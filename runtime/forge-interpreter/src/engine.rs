@@ -4,6 +4,8 @@
 //! (two-pass managed exception handling).
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use forge_cil::{CilDecoder, DecodedInstruction, Instruction};
 use forge_corelib::{
@@ -17,7 +19,7 @@ use forge_corelib::{
     dispatch_task_of_t_instance,
 };
 use forge_cts::{
-    FieldDescriptor, ObjectIntrinsic, StaticStorage, TypeTable, VTableTarget,
+    CctorState, FieldDescriptor, ObjectIntrinsic, StaticStorage, TypeTable, VTableTarget,
     default_value_for_element_type, substitute_element_type,
 };
 use forge_eh::{
@@ -43,12 +45,15 @@ use forge_metadata::{
 };
 use forge_pe::PeImage;
 use forge_reflection::ReflectionRegistry;
-use forge_threading::{ManagedThreadId, MonitorTable};
+use forge_threading::{ManagedThreadId, MonitorFault, MonitorTable, ThreadIdAllocator};
 
 use crate::config::ExecutionConfig;
 use crate::frame::{CallFrame, FrameCompletion};
 use crate::heap::Value;
-use crate::io::HostIo;
+use crate::io::{HostIo, PLATFORM_NEWLINE};
+use crate::threading::{
+    BlockingAction, PendingContinuation, ThreadCompletion, ThreadRegistry, lock_unpoisoned,
+};
 
 /// Maximum single 1D array element count permitted to prevent host allocation panics on
 /// adversarial inputs.
@@ -83,13 +88,6 @@ struct CompiledMethod {
     exception_clauses: Vec<ExceptionClause>,
 }
 
-#[derive(Debug, Clone)]
-struct PendingContinuation {
-    state_machine: GcRef,
-    move_next_token: MetadataToken,
-    type_args: Vec<ElementType>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ResolvedMethodTarget {
     method_token: MetadataToken,
@@ -107,6 +105,129 @@ struct TieredAttachment<'a> {
     all_tier1_unwinds_verified: bool,
 }
 
+/// Level 1 shared managed runtime state protected by a `Mutex` during multi-threaded
+/// execution (`Phase 11C`).
+///
+/// All spawned OS worker threads share this state (managed heap, static fields, dynamic
+/// generic types, reflection registry, interned strings/types, delegate targets, and
+/// buffered console output) while running independent per-thread [`CallFrame`] stacks.
+#[derive(Debug)]
+struct SharedRuntimeState {
+    types: TypeTable,
+    reflection: ReflectionRegistry,
+    statics: StaticStorage,
+    heap: GcHeap,
+    interned_strings: HashMap<MetadataToken, GcRef>,
+    interned_types: HashMap<TypeId, GcRef>,
+    method_cache: HashMap<MetadataToken, CompiledMethod>,
+    method_targets: Vec<ResolvedMethodTarget>,
+    method_target_cache: HashMap<ResolvedMethodTarget, MethodHandle>,
+    pending_continuations: HashMap<GcRef, Vec<PendingContinuation>>,
+    thread_objects: HashMap<ManagedThreadId, GcRef>,
+    cctor_owners: HashMap<TypeId, ManagedThreadId>,
+    active_worker_threads: usize,
+    pinned_worker_roots: HashMap<ManagedThreadId, Vec<GcRef>>,
+    uncaught_thread_exceptions: Vec<GcRef>,
+    pending_stdout: Vec<String>,
+}
+
+impl SharedRuntimeState {
+    fn new(
+        types: TypeTable,
+        reflection: ReflectionRegistry,
+        statics: StaticStorage,
+        heap: GcHeap,
+    ) -> Self {
+        Self {
+            types,
+            reflection,
+            statics,
+            heap,
+            interned_strings: HashMap::new(),
+            interned_types: HashMap::new(),
+            method_cache: HashMap::new(),
+            method_targets: Vec::new(),
+            method_target_cache: HashMap::new(),
+            pending_continuations: HashMap::new(),
+            thread_objects: HashMap::new(),
+            cctor_owners: HashMap::new(),
+            active_worker_threads: 0,
+            pinned_worker_roots: HashMap::new(),
+            uncaught_thread_exceptions: Vec::new(),
+            pending_stdout: Vec::new(),
+        }
+    }
+
+    fn empty_placeholder() -> Self {
+        Self::new(
+            TypeTable::builtin_only(),
+            ReflectionRegistry::default(),
+            StaticStorage::default(),
+            GcHeap::default(),
+        )
+    }
+
+    fn collect_shared_roots(&self, out: &mut Vec<GcRef>) {
+        self.statics.collect_roots(out);
+        out.extend(self.interned_strings.values().copied());
+        out.extend(self.interned_types.values().copied());
+        out.extend(self.thread_objects.values().copied());
+        out.extend(self.uncaught_thread_exceptions.iter().copied());
+        for roots in self.pinned_worker_roots.values() {
+            out.extend(roots.iter().copied());
+        }
+        for (&task_ref, conts) in &self.pending_continuations {
+            out.push(task_ref);
+            for c in conts {
+                out.push(c.state_machine);
+            }
+        }
+    }
+
+    fn drain_stdout_into(&mut self, host_io: &mut dyn HostIo) -> Result<()> {
+        if self.pending_stdout.is_empty() {
+            return Ok(());
+        }
+        let chunks = core::mem::take(&mut self.pending_stdout);
+        for chunk in chunks {
+            host_io.write_stdout(&chunk)?;
+        }
+        Ok(())
+    }
+
+    fn compiled_method(&self, token: MetadataToken) -> Result<&CompiledMethod> {
+        self.method_cache.get(&token).ok_or_else(|| {
+            ForgeError::runtime(536, format!("method {token} not loaded in method cache"))
+        })
+    }
+
+    fn ensure_compiled(
+        &mut self,
+        pe: &PeImage<'_>,
+        metadata: &Metadata<'_>,
+        token: MetadataToken,
+    ) -> Result<&CompiledMethod> {
+        if let std::collections::hash_map::Entry::Vacant(entry) = self.method_cache.entry(token) {
+            let compiled = compile_method_body(pe, metadata, token)?;
+            entry.insert(compiled);
+        }
+        self.compiled_method(token)
+    }
+
+    fn release_thread_cctors(&mut self, tid: ManagedThreadId, threads: &ThreadRegistry) {
+        let owned: Vec<TypeId> = self
+            .cctor_owners
+            .iter()
+            .filter_map(|(&ty, &owner)| (owner == tid).then_some(ty))
+            .collect();
+        for ty in owned {
+            self.cctor_owners.remove(&ty);
+            self.statics.mark_cctor_initialized(ty);
+            threads.mark_cctor_initialized(ty);
+        }
+    }
+}
+
 /// Clean-room `ECMA-335` stack-based `CIL` reference interpreter operating over a parsed
 /// [`PeImage`], [`Metadata`], [`TypeTable`], [`StaticStorage`], [`GcHeap`], and `forge-eh`.
 #[derive(Debug)]
@@ -114,21 +235,9 @@ pub struct Interpreter<'a, H: HostIo> {
     pe: &'a PeImage<'a>,
     metadata: &'a Metadata<'a>,
     config: ExecutionConfig,
-    types: TypeTable,
-    reflection: ReflectionRegistry,
-    statics: StaticStorage,
-    heap: GcHeap,
+    state: SharedRuntimeState,
     monitors: MonitorTable,
-    thread_id: ManagedThreadId,
     host_io: H,
-    interned_strings: HashMap<MetadataToken, GcRef>,
-    interned_types: HashMap<TypeId, GcRef>,
-    method_cache: HashMap<MetadataToken, CompiledMethod>,
-    unwind_stack: Vec<UnwindPlan>,
-    method_targets: Vec<ResolvedMethodTarget>,
-    method_target_cache: HashMap<ResolvedMethodTarget, MethodHandle>,
-    pending_constrained: Option<MetadataToken>,
-    pending_continuations: HashMap<GcRef, Vec<PendingContinuation>>,
     tiered: Option<TieredAttachment<'a>>,
 }
 
@@ -175,21 +284,9 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
             pe,
             metadata,
             config,
-            types,
-            reflection,
-            statics,
-            heap,
+            state: SharedRuntimeState::new(types, reflection, statics, heap),
             monitors: MonitorTable::new(),
-            thread_id: ManagedThreadId::MAIN,
             host_io,
-            interned_strings: HashMap::new(),
-            interned_types: HashMap::new(),
-            method_cache: HashMap::new(),
-            unwind_stack: Vec::new(),
-            method_targets: Vec::new(),
-            method_target_cache: HashMap::new(),
-            pending_constrained: None,
-            pending_continuations: HashMap::new(),
             tiered: None,
         })
     }
@@ -215,21 +312,9 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
             pe,
             metadata,
             config,
-            types,
-            reflection,
-            statics,
-            heap,
+            state: SharedRuntimeState::new(types, reflection, statics, heap),
             monitors: MonitorTable::new(),
-            thread_id: ManagedThreadId::MAIN,
             host_io,
-            interned_strings: HashMap::new(),
-            interned_types: HashMap::new(),
-            method_cache: HashMap::new(),
-            unwind_stack: Vec::new(),
-            method_targets: Vec::new(),
-            method_target_cache: HashMap::new(),
-            pending_constrained: None,
-            pending_continuations: HashMap::new(),
             tiered: None,
         })
     }
@@ -274,27 +359,27 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
 
     /// Returns a shared reference to the interpreter's [`GcHeap`].
     pub const fn heap(&self) -> &GcHeap {
-        &self.heap
+        &self.state.heap
     }
 
     /// Returns a mutable reference to the interpreter's [`GcHeap`].
     pub const fn heap_mut(&mut self) -> &mut GcHeap {
-        &mut self.heap
+        &mut self.state.heap
     }
 
     /// Returns a shared reference to the loaded [`TypeTable`].
     pub const fn types(&self) -> &TypeTable {
-        &self.types
+        &self.state.types
     }
 
     /// Returns a shared reference to the assembly's [`StaticStorage`].
     pub const fn statics(&self) -> &StaticStorage {
-        &self.statics
+        &self.state.statics
     }
 
     /// Returns current cumulative [`GcStats`] from the managed heap.
     pub const fn gc_stats(&self) -> GcStats {
-        self.heap.stats()
+        self.state.heap.stats()
     }
 
     /// Returns a shared reference to the managed object [`MonitorTable`].
@@ -310,18 +395,10 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
     /// Returns a [`ForgeError`] if any root handle is stale or invalid.
     pub fn collect_garbage(&mut self, extra_roots: &[GcRef]) -> Result<GcCycleReport> {
         let mut roots = Vec::new();
-        self.statics.collect_roots(&mut roots);
-        roots.extend(self.interned_strings.values().copied());
-        roots.extend(self.interned_types.values().copied());
-        for (&task_ref, conts) in &self.pending_continuations {
-            roots.push(task_ref);
-            for c in conts {
-                roots.push(c.state_machine);
-            }
-        }
+        self.state.collect_shared_roots(&mut roots);
         roots.extend_from_slice(extra_roots);
-        let report = self.heap.collect(&roots)?;
-        let heap = &self.heap;
+        let report = self.state.heap.collect(&roots)?;
+        let heap = &self.state.heap;
         self.monitors.release_dead_objects(|r| heap.is_live(r));
         Ok(report)
     }
@@ -338,7 +415,7 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
 
     /// Consumes the interpreter and returns its `(GcHeap, StaticStorage, HostIo)` state.
     pub fn into_parts(self) -> (GcHeap, StaticStorage, H) {
-        (self.heap, self.statics, self.host_io)
+        (self.state.heap, self.state.statics, self.host_io)
     }
 
     /// Executes the managed `MethodDef` identified by `method_token` with the supplied `args`.
@@ -380,104 +457,69 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         method_token: MetadataToken,
         args: Vec<Value>,
     ) -> Result<MethodExecutionResult> {
-        let root_frame = self.prepare_frame(method_token, args)?;
-        let mut call_stack = vec![root_frame];
+        let taken_state =
+            core::mem::replace(&mut self.state, SharedRuntimeState::empty_placeholder());
+        let shared = Arc::new(Mutex::new(taken_state));
+        let thread_ids = Arc::new(ThreadIdAllocator::new());
+        let threads = Arc::new(ThreadRegistry::new());
+        let monitors = self.monitors.clone();
+        let pe = self.pe;
+        let metadata = self.metadata;
+        let config = self.config;
 
-        // Trigger the declaring type's `.cctor` before entering the initial method if needed.
-        if let Some(owner_type) = self.types.method_owner(method_token)
-            && let Some(cctor_tok) = self.statics.needs_cctor(&self.types, owner_type)
-            && cctor_tok != method_token
-        {
-            if call_stack.len() >= self.config.max_call_depth {
-                return Err(ForgeError::runtime(
-                    514,
-                    format!(
-                        "maximum call depth ({}) exceeded entering .cctor {cctor_tok}",
-                        self.config.max_call_depth
-                    ),
-                ));
+        let run_result = std::thread::scope(|scope| {
+            let mut main_runner = ThreadRunner::new(
+                pe,
+                metadata,
+                config,
+                Arc::clone(&shared),
+                monitors.clone(),
+                Arc::clone(&thread_ids),
+                Arc::clone(&threads),
+                scope,
+                ManagedThreadId::MAIN,
+            );
+            main_runner.prepare_root_call(method_token, args)?;
+            main_runner.run_loop(Some(&mut self.host_io), self.tiered.as_mut())
+        });
+
+        // All scoped OS threads are guaranteed joined before `std::thread::scope` returns,
+        // so `Arc::try_unwrap` cleanly recovers owned `SharedRuntimeState` without cloning.
+        match Arc::try_unwrap(shared) {
+            Ok(mutex) => {
+                self.state = mutex
+                    .into_inner()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
             }
-            self.statics.mark_cctor_running(owner_type);
-            let cctor_frame = self
-                .prepare_frame(cctor_tok, Vec::new())?
-                .with_completion(FrameCompletion::MarkCctorInitialized(owner_type));
-            call_stack.push(cctor_frame);
-        }
-
-        let mut instructions_executed: u64 = 0;
-
-        loop {
-            let (frame_token, frame_pc) = {
-                let Some(frame) = call_stack.last() else {
-                    return Err(ForgeError::runtime(
-                        515,
-                        "interpreter internal error: call stack unexpectedly empty",
-                    ));
-                };
-                (frame.method_token(), frame.pc())
-            };
-
-            let compiled_inst = {
-                let compiled = self.compiled_method(frame_token)?;
-                if frame_pc >= compiled.instructions.len() {
-                    return Err(ForgeError::runtime(
-                        517,
-                        format!(
-                            "method {} fell off end of CIL instruction stream without ret",
-                            compiled.name
-                        ),
-                    )
-                    .with_context(format!("token={frame_token}, pc={frame_pc}")));
-                }
-                compiled.instructions[frame_pc]
-            };
-
-            if instructions_executed >= self.config.max_steps {
-                return Err(ForgeError::runtime(
-                    518,
-                    format!(
-                        "maximum instruction step limit ({}) exceeded",
-                        self.config.max_steps
-                    ),
-                )
-                .with_context(format!(
-                    "token={frame_token}, offset=0x{:04X}",
-                    compiled_inst.decoded.offset
-                )));
-            }
-            instructions_executed += 1;
-
-            // Record exact instruction byte offset for two-pass EH fault sites, then
-            // advance PC optimistically; branch/cctor-rewind/call/throw/leave/ret update it.
-            if let Some(frame) = call_stack.last_mut() {
-                frame.set_last_inst_offset(compiled_inst.decoded.offset);
-                frame.set_pc(frame_pc + 1);
-            }
-
-            match self.step_instruction(&mut call_stack, frame_pc, compiled_inst)? {
-                StepOutcome::Continue => {}
-                StepOutcome::Returned(return_value) => {
-                    return Ok(MethodExecutionResult {
-                        return_value,
-                        instructions_executed,
-                    });
-                }
+            Err(still_shared) => {
+                let mut guard = lock_unpoisoned(&still_shared);
+                self.state =
+                    core::mem::replace(&mut *guard, SharedRuntimeState::empty_placeholder());
             }
         }
+        let flush_res = self.state.drain_stdout_into(&mut self.host_io);
+        let outcome = run_result?;
+        flush_res?;
+        Ok(outcome)
     }
 
     fn run_cctor_synchronously(&mut self, owner_type: TypeId) -> Result<()> {
-        let Some(cctor_tok) = self.statics.needs_cctor(&self.types, owner_type) else {
+        let Some(cctor_tok) = self
+            .state
+            .statics
+            .needs_cctor(&self.state.types, owner_type)
+        else {
             return Ok(());
         };
-        self.statics.mark_cctor_running(owner_type);
+        self.state.statics.mark_cctor_running(owner_type);
         let result = self.execute_method_tier0(cctor_tok, Vec::new());
         if result.is_ok() {
-            self.statics.mark_cctor_initialized(owner_type);
+            self.state.statics.mark_cctor_initialized(owner_type);
         }
         result.map(|_| ())
     }
 
+    #[allow(clippy::too_many_lines)]
     fn try_execute_root_tiered(
         &mut self,
         method_token: MetadataToken,
@@ -492,7 +534,9 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         };
 
         let (has_this, generic_count, is_cctor) = {
-            let compiled = self.ensure_compiled(method_token)?;
+            let compiled = self
+                .state
+                .ensure_compiled(self.pe, self.metadata, method_token)?;
             (
                 compiled.signature.has_this,
                 compiled.signature.generic_param_count,
@@ -504,7 +548,7 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         }
 
         // Trigger the declaring type's `.cctor` on Tier 0 before profiling/promoting.
-        if !has_this && let Some(owner_type) = self.types.method_owner(method_token) {
+        if !has_this && let Some(owner_type) = self.state.types.method_owner(method_token) {
             self.run_cctor_synchronously(owner_type)?;
         }
 
@@ -544,14 +588,21 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
 
         // Ensure every type whose method or static field is referenced by the compiled
         // module has completed its `.cctor` before entering native Tier 1 code.
-        let required_owners = self.collect_uninitialized_cctor_owners_for_key(key)?;
+        let required_owners = collect_uninitialized_cctor_owners(
+            &self.state.types,
+            &self.state.statics,
+            self.tiered.as_ref(),
+            key,
+        )?;
         for owner_type in required_owners {
             self.run_cctor_synchronously(owner_type)?;
         }
 
-        let field_descs = self.resolve_compiled_static_fields_for_key(key)?;
-        let mut external_roots: Vec<GcRef> = self.interned_strings.values().copied().collect();
-        external_roots.extend(self.interned_types.values().copied());
+        let field_descs =
+            resolve_compiled_static_fields(&self.state.types, self.tiered.as_ref(), key)?;
+        let mut external_roots: Vec<GcRef> =
+            self.state.interned_strings.values().copied().collect();
+        external_roots.extend(self.state.interned_types.values().copied());
 
         let (invoke_res, safepoint_cycles, safepoint_reclaimed) = {
             let Some(tiered) = self.tiered.as_mut() else {
@@ -562,8 +613,8 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                 return Ok(None);
             };
             let mut ctx = JitRuntimeContext::new(
-                &mut self.heap,
-                &mut self.statics,
+                &mut self.state.heap,
+                &mut self.state.statics,
                 &field_descs,
                 &external_roots,
             )
@@ -585,7 +636,7 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
             tiered.all_tier1_unwinds_verified &= unwind_ok;
         }
         if safepoint_cycles > 0 {
-            let heap = &self.heap;
+            let heap = &self.state.heap;
             self.monitors.release_dead_objects(|r| heap.is_live(r));
         }
 
@@ -595,49 +646,938 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
             instructions_executed: 0,
         }))
     }
+}
 
-    fn collect_uninitialized_cctor_owners_for_key(
-        &self,
-        key: MethodCacheKey,
-    ) -> Result<Vec<TypeId>> {
-        let Some(compiled) = self.tiered.as_ref().and_then(|t| t.cache.get_compiled(key)) else {
-            return Ok(Vec::new());
-        };
-        let mut needed = Vec::new();
-        for &m_tok in compiled.method_tokens() {
-            if let Some(owner) = self.types.method_owner(m_tok)
-                && self.statics.needs_cctor(&self.types, owner).is_some()
-                && !needed.contains(&owner)
-            {
-                needed.push(owner);
-            }
+/// Per-OS-thread managed execution runner sharing Level 1 [`SharedRuntimeState`],
+/// Level 2 [`MonitorTable`], and Level 3 [`ThreadRegistry`] across a `std::thread::scope`.
+struct ThreadRunner<'a, 'scope, 'env> {
+    pe: &'a PeImage<'a>,
+    metadata: &'a Metadata<'a>,
+    config: ExecutionConfig,
+    shared: Arc<Mutex<SharedRuntimeState>>,
+    monitors: MonitorTable,
+    thread_ids: Arc<ThreadIdAllocator>,
+    threads: Arc<ThreadRegistry>,
+    scope: &'scope std::thread::Scope<'scope, 'env>,
+    thread_id: ManagedThreadId,
+    call_stack: Vec<CallFrame>,
+    unwind_stack: Vec<UnwindPlan>,
+    pending_constrained: Option<MetadataToken>,
+    unhandled_exception: Option<GcRef>,
+}
+
+impl<'a, 'scope, 'env> ThreadRunner<'a, 'scope, 'env>
+where
+    'a: 'env,
+{
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        pe: &'a PeImage<'a>,
+        metadata: &'a Metadata<'a>,
+        config: ExecutionConfig,
+        shared: Arc<Mutex<SharedRuntimeState>>,
+        monitors: MonitorTable,
+        thread_ids: Arc<ThreadIdAllocator>,
+        threads: Arc<ThreadRegistry>,
+        scope: &'scope std::thread::Scope<'scope, 'env>,
+        thread_id: ManagedThreadId,
+    ) -> Self {
+        Self {
+            pe,
+            metadata,
+            config,
+            shared,
+            monitors,
+            thread_ids,
+            threads,
+            scope,
+            thread_id,
+            call_stack: Vec::new(),
+            unwind_stack: Vec::new(),
+            pending_constrained: None,
+            unhandled_exception: None,
         }
-        for sf in compiled.static_fields() {
-            let field = self.types.field_by_token(sf.token)?;
-            if self
-                .statics
-                .needs_cctor(&self.types, field.owner_type_id)
-                .is_some()
-                && !needed.contains(&field.owner_type_id)
-            {
-                needed.push(field.owner_type_id);
-            }
-        }
-        Ok(needed)
     }
 
-    fn resolve_compiled_static_fields_for_key(
-        &self,
-        key: MethodCacheKey,
-    ) -> Result<Vec<FieldDescriptor>> {
-        let Some(compiled) = self.tiered.as_ref().and_then(|t| t.cache.get_compiled(key)) else {
-            return Ok(Vec::new());
-        };
-        let mut descs = Vec::with_capacity(compiled.static_fields().len());
-        for sf in compiled.static_fields() {
-            descs.push(self.types.field_by_token(sf.token)?.clone());
+    fn prepare_root_call(&mut self, method_token: MetadataToken, args: Vec<Value>) -> Result<()> {
+        let mut state = lock_unpoisoned(&self.shared);
+        let mut exec = StepExec::new(
+            self.pe,
+            self.metadata,
+            self.config,
+            &mut state,
+            &self.monitors,
+            &self.thread_ids,
+            &self.threads,
+            self.thread_id,
+            &mut self.unwind_stack,
+            &mut self.pending_constrained,
+            &mut self.unhandled_exception,
+            None,
+        );
+        let root_frame = exec.prepare_frame(method_token, args)?;
+        self.call_stack.push(root_frame);
+
+        if let Some(owner_type) = exec.state.types.method_owner(method_token)
+            && let Some(cctor_tok) = exec
+                .state
+                .statics
+                .needs_cctor(&exec.state.types, owner_type)
+            && cctor_tok != method_token
+        {
+            if self.call_stack.len() >= self.config.max_call_depth {
+                return Err(ForgeError::runtime(
+                    514,
+                    format!(
+                        "maximum call depth ({}) exceeded entering .cctor {cctor_tok}",
+                        self.config.max_call_depth
+                    ),
+                ));
+            }
+            exec.state.statics.mark_cctor_running(owner_type);
+            exec.state.cctor_owners.insert(owner_type, self.thread_id);
+            self.threads.register_cctor(owner_type);
+            let cctor_frame = exec
+                .prepare_frame(cctor_tok, Vec::new())?
+                .with_completion(FrameCompletion::MarkCctorInitialized(owner_type));
+            self.call_stack.push(cctor_frame);
         }
-        Ok(descs)
+        Ok(())
+    }
+
+    fn prepare_delegate_call(&mut self, delegate_ref: GcRef) -> Result<()> {
+        let mut wait_cctor: Option<TypeId> = None;
+        loop {
+            if let Some(ty) = wait_cctor.take() {
+                self.threads.wait_cctor(ty);
+            }
+            let mut state = lock_unpoisoned(&self.shared);
+            let (_, bound_target, method_handle) = state.heap.get_delegate(delegate_ref)?;
+            let target = state
+                .method_targets
+                .get(usize::try_from(method_handle.raw()).unwrap_or(usize::MAX))
+                .cloned()
+                .ok_or_else(|| {
+                    ForgeError::runtime(
+                        531,
+                        format!("unresolved delegate target handle {method_handle}"),
+                    )
+                })?;
+
+            let callee_has_this = state
+                .ensure_compiled(self.pe, self.metadata, target.method_token)?
+                .signature
+                .has_this;
+
+            let mut needs_cctor_frame: Option<(TypeId, MetadataToken)> = None;
+            if !callee_has_this
+                && let Some(owner_type) = state.types.method_owner(target.method_token)
+            {
+                match state.statics.cctor_state(owner_type) {
+                    CctorState::Initialized => {}
+                    CctorState::Running => {
+                        if state.cctor_owners.get(&owner_type) != Some(&self.thread_id) {
+                            wait_cctor = Some(owner_type);
+                            continue;
+                        }
+                    }
+                    CctorState::Uninitialized => {
+                        if let Some(cctor_tok) = state.statics.needs_cctor(&state.types, owner_type)
+                            && cctor_tok != target.method_token
+                        {
+                            state.statics.mark_cctor_running(owner_type);
+                            state.cctor_owners.insert(owner_type, self.thread_id);
+                            self.threads.register_cctor(owner_type);
+                            needs_cctor_frame = Some((owner_type, cctor_tok));
+                        }
+                    }
+                }
+            }
+
+            let mut initial_args = Vec::with_capacity(usize::from(callee_has_this));
+            if callee_has_this {
+                match bound_target {
+                    Some(t) => initial_args.push(Value::ObjectRef(t)),
+                    None => initial_args.push(Value::Null),
+                }
+            }
+
+            let mut exec = StepExec::new(
+                self.pe,
+                self.metadata,
+                self.config,
+                &mut state,
+                &self.monitors,
+                &self.thread_ids,
+                &self.threads,
+                self.thread_id,
+                &mut self.unwind_stack,
+                &mut self.pending_constrained,
+                &mut self.unhandled_exception,
+                None,
+            );
+            let frame = exec.prepare_frame_with_generics(
+                target.method_token,
+                initial_args,
+                target.type_args,
+                target.method_args,
+            )?;
+            self.call_stack.push(frame);
+            if let Some((owner_type, cctor_tok)) = needs_cctor_frame {
+                let cctor_frame = exec
+                    .prepare_frame(cctor_tok, Vec::new())?
+                    .with_completion(FrameCompletion::MarkCctorInitialized(owner_type));
+                self.call_stack.push(cctor_frame);
+            }
+            return Ok(());
+        }
+    }
+
+    fn flush_stdout_if_main(&self, host_io: &mut Option<&mut dyn HostIo>) -> Result<()> {
+        if let Some(io) = host_io.as_deref_mut() {
+            let mut state = lock_unpoisoned(&self.shared);
+            state.drain_stdout_into(io)?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn run_loop(
+        &mut self,
+        mut host_io: Option<&mut dyn HostIo>,
+        mut tiered: Option<&mut TieredAttachment<'a>>,
+    ) -> Result<MethodExecutionResult> {
+        let mut instructions_executed: u64 = 0;
+
+        loop {
+            let outcome = {
+                // Level 1 lock is acquired strictly for ONE non-blocking CIL step and
+                // guaranteed dropped before any blocking wait or OS thread spawn!
+                let mut state = lock_unpoisoned(&self.shared);
+                let (frame_token, frame_pc) = {
+                    let Some(frame) = self.call_stack.last() else {
+                        return Err(ForgeError::runtime(
+                            515,
+                            "interpreter internal error: call stack unexpectedly empty",
+                        ));
+                    };
+                    (frame.method_token(), frame.pc())
+                };
+
+                let compiled_inst = {
+                    let compiled = state.compiled_method(frame_token)?;
+                    if frame_pc >= compiled.instructions.len() {
+                        return Err(ForgeError::runtime(
+                            517,
+                            format!(
+                                "method {} fell off end of CIL instruction stream without ret",
+                                compiled.name
+                            ),
+                        )
+                        .with_context(format!("token={frame_token}, pc={frame_pc}")));
+                    }
+                    compiled.instructions[frame_pc]
+                };
+
+                if instructions_executed >= self.config.max_steps {
+                    return Err(ForgeError::runtime(
+                        518,
+                        format!(
+                            "maximum instruction step limit ({}) exceeded",
+                            self.config.max_steps
+                        ),
+                    )
+                    .with_context(format!(
+                        "token={frame_token}, offset=0x{:04X}",
+                        compiled_inst.decoded.offset
+                    )));
+                }
+                instructions_executed += 1;
+
+                if let Some(frame) = self.call_stack.last_mut() {
+                    frame.set_last_inst_offset(compiled_inst.decoded.offset);
+                    frame.set_pc(frame_pc + 1);
+                }
+
+                let mut exec = StepExec::new(
+                    self.pe,
+                    self.metadata,
+                    self.config,
+                    &mut state,
+                    &self.monitors,
+                    &self.thread_ids,
+                    &self.threads,
+                    self.thread_id,
+                    &mut self.unwind_stack,
+                    &mut self.pending_constrained,
+                    &mut self.unhandled_exception,
+                    tiered.as_deref_mut(),
+                );
+                let step = exec.step_instruction(&mut self.call_stack, frame_pc, compiled_inst)?;
+                if let Some(io) = host_io.as_deref_mut() {
+                    state.drain_stdout_into(io)?;
+                }
+                step
+            };
+
+            match outcome {
+                StepOutcome::Continue => {}
+                StepOutcome::Returned(return_value) => {
+                    return Ok(MethodExecutionResult {
+                        return_value,
+                        instructions_executed,
+                    });
+                }
+                StepOutcome::Block(action) => {
+                    self.perform_blocking_action(action, &mut host_io)?;
+                }
+                StepOutcome::SpawnThread {
+                    thread_id,
+                    delegate_ref,
+                } => {
+                    self.spawn_managed_thread(thread_id, delegate_ref);
+                }
+                StepOutcome::SpawnTaskRun {
+                    worker_tid,
+                    task_ref,
+                    delegate_ref,
+                    result_type,
+                    unwrap_inner_task,
+                } => {
+                    self.spawn_task_run(
+                        worker_tid,
+                        task_ref,
+                        delegate_ref,
+                        result_type,
+                        unwrap_inner_task,
+                    );
+                }
+                StepOutcome::SpawnTaskWhenAll {
+                    worker_tid,
+                    combined_task_ref,
+                    input_tasks,
+                    result_element_type,
+                } => {
+                    self.spawn_task_when_all(
+                        worker_tid,
+                        combined_task_ref,
+                        input_tasks,
+                        result_element_type,
+                    );
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn perform_blocking_action(
+        &mut self,
+        action: BlockingAction,
+        host_io: &mut Option<&mut dyn HostIo>,
+    ) -> Result<()> {
+        match action {
+            BlockingAction::MonitorEnter {
+                obj,
+                lock_taken_target,
+            } => match self.monitors.enter(obj, self.thread_id) {
+                Ok(()) => {
+                    if let Some(target) = lock_taken_target {
+                        let mut state = lock_unpoisoned(&self.shared);
+                        let mut exec = StepExec::new(
+                            self.pe,
+                            self.metadata,
+                            self.config,
+                            &mut state,
+                            &self.monitors,
+                            &self.thread_ids,
+                            &self.threads,
+                            self.thread_id,
+                            &mut self.unwind_stack,
+                            &mut self.pending_constrained,
+                            &mut self.unhandled_exception,
+                            None,
+                        );
+                        exec.write_managed_address(
+                            &mut self.call_stack,
+                            Value::from_core_value(CoreValue::ByRef(target)),
+                            Value::I32(1),
+                            0,
+                        )?;
+                    }
+                    Ok(())
+                }
+                Err(fault) => self.throw_monitor_fault(fault),
+            },
+            BlockingAction::MonitorWait { obj } => match self.monitors.wait(obj, self.thread_id) {
+                Ok(signaled) => {
+                    current_frame_mut(&mut self.call_stack)?
+                        .push(Value::I32(i32::from(signaled)))?;
+                    Ok(())
+                }
+                Err(fault) => self.throw_monitor_fault(fault),
+            },
+            BlockingAction::ThreadJoin { target_thread_id } => {
+                if target_thread_id == self.thread_id {
+                    return Ok(());
+                }
+                let completion = self.threads.join_thread(target_thread_id)?;
+                self.flush_stdout_if_main(host_io)?;
+                match completion {
+                    ThreadCompletion::Normal => Ok(()),
+                    ThreadCompletion::UncaughtException(ex_ref) => {
+                        let mut state = lock_unpoisoned(&self.shared);
+                        let mut exec = StepExec::new(
+                            self.pe,
+                            self.metadata,
+                            self.config,
+                            &mut state,
+                            &self.monitors,
+                            &self.thread_ids,
+                            &self.threads,
+                            self.thread_id,
+                            &mut self.unwind_stack,
+                            &mut self.pending_constrained,
+                            &mut self.unhandled_exception,
+                            None,
+                        );
+                        exec.dispatch_managed_exception(&mut self.call_stack, ex_ref)
+                    }
+                    ThreadCompletion::HostError(msg) => Err(ForgeError::runtime(575, msg)),
+                }
+            }
+            BlockingAction::WaitTaskForWait { task_ref } => {
+                self.threads.wait_task(task_ref)?;
+                self.flush_stdout_if_main(host_io)?;
+                let mut state = lock_unpoisoned(&self.shared);
+                let (_, task_state, _, exception) = state.heap.task_info(task_ref)?;
+                let mut exec = StepExec::new(
+                    self.pe,
+                    self.metadata,
+                    self.config,
+                    &mut state,
+                    &self.monitors,
+                    &self.thread_ids,
+                    &self.threads,
+                    self.thread_id,
+                    &mut self.unwind_stack,
+                    &mut self.pending_constrained,
+                    &mut self.unhandled_exception,
+                    None,
+                );
+                match task_state {
+                    TaskState::Completed => Ok(()),
+                    TaskState::Faulted => {
+                        let msg = if let Some(ex_ref) = exception {
+                            let inner =
+                                exception_message(&exec.state.heap, &exec.state.types, ex_ref)?;
+                            Some(format!("One or more errors occurred. ({inner})"))
+                        } else {
+                            None
+                        };
+                        exec.throw_builtin_with_message(
+                            &mut self.call_stack,
+                            BuiltInExceptionKind::AggregateException,
+                            msg.as_deref(),
+                        )
+                    }
+                    TaskState::Pending => exec.throw_builtin_with_message(
+                        &mut self.call_stack,
+                        BuiltInExceptionKind::InvalidOperationException,
+                        Some("Cannot synchronously complete a pending Task."),
+                    ),
+                }
+            }
+            BlockingAction::WaitTaskForResult { task_ref } => {
+                self.threads.wait_task(task_ref)?;
+                self.flush_stdout_if_main(host_io)?;
+                let mut state = lock_unpoisoned(&self.shared);
+                let (_, task_state, result, exception) = state.heap.task_info(task_ref)?;
+                let mut exec = StepExec::new(
+                    self.pe,
+                    self.metadata,
+                    self.config,
+                    &mut state,
+                    &self.monitors,
+                    &self.thread_ids,
+                    &self.threads,
+                    self.thread_id,
+                    &mut self.unwind_stack,
+                    &mut self.pending_constrained,
+                    &mut self.unhandled_exception,
+                    None,
+                );
+                match task_state {
+                    TaskState::Completed => {
+                        current_frame_mut(&mut self.call_stack)?.push(Value::from_managed(result))
+                    }
+                    TaskState::Faulted => {
+                        let msg = if let Some(ex_ref) = exception {
+                            let inner =
+                                exception_message(&exec.state.heap, &exec.state.types, ex_ref)?;
+                            Some(format!("One or more errors occurred. ({inner})"))
+                        } else {
+                            None
+                        };
+                        exec.throw_builtin_with_message(
+                            &mut self.call_stack,
+                            BuiltInExceptionKind::AggregateException,
+                            msg.as_deref(),
+                        )
+                    }
+                    TaskState::Pending => exec.throw_builtin_with_message(
+                        &mut self.call_stack,
+                        BuiltInExceptionKind::InvalidOperationException,
+                        Some("Cannot synchronously complete a pending Task."),
+                    ),
+                }
+            }
+            BlockingAction::WaitTaskForAwaiterGetResult {
+                task_ref,
+                is_generic,
+            } => {
+                self.threads.wait_task(task_ref)?;
+                self.flush_stdout_if_main(host_io)?;
+                let mut state = lock_unpoisoned(&self.shared);
+                let (_, task_state, result, exception) = state.heap.task_info(task_ref)?;
+                let mut exec = StepExec::new(
+                    self.pe,
+                    self.metadata,
+                    self.config,
+                    &mut state,
+                    &self.monitors,
+                    &self.thread_ids,
+                    &self.threads,
+                    self.thread_id,
+                    &mut self.unwind_stack,
+                    &mut self.pending_constrained,
+                    &mut self.unhandled_exception,
+                    None,
+                );
+                match task_state {
+                    TaskState::Completed => {
+                        if is_generic {
+                            current_frame_mut(&mut self.call_stack)?
+                                .push(Value::from_managed(result))?;
+                        }
+                        Ok(())
+                    }
+                    TaskState::Faulted => match exception {
+                        Some(ex_ref) => {
+                            exec.dispatch_managed_exception(&mut self.call_stack, ex_ref)
+                        }
+                        None => exec.throw_builtin(
+                            &mut self.call_stack,
+                            BuiltInExceptionKind::InvalidOperationException,
+                        ),
+                    },
+                    TaskState::Pending => exec.throw_builtin_with_message(
+                        &mut self.call_stack,
+                        BuiltInExceptionKind::InvalidOperationException,
+                        Some("Cannot synchronously complete a pending Task."),
+                    ),
+                }
+            }
+            BlockingAction::WaitTaskForAsyncResume {
+                task_ref,
+                continuation,
+            } => {
+                self.threads.wait_task(task_ref)?;
+                self.flush_stdout_if_main(host_io)?;
+                if self.call_stack.len() >= self.config.max_call_depth {
+                    return Err(ForgeError::runtime(
+                        514,
+                        format!(
+                            "maximum call depth ({}) exceeded resuming async state machine",
+                            self.config.max_call_depth
+                        ),
+                    ));
+                }
+                let mut state = lock_unpoisoned(&self.shared);
+                let mut exec = StepExec::new(
+                    self.pe,
+                    self.metadata,
+                    self.config,
+                    &mut state,
+                    &self.monitors,
+                    &self.thread_ids,
+                    &self.threads,
+                    self.thread_id,
+                    &mut self.unwind_stack,
+                    &mut self.pending_constrained,
+                    &mut self.unhandled_exception,
+                    None,
+                );
+                let frame = exec.prepare_frame_with_generics(
+                    continuation.move_next_token,
+                    vec![Value::ObjectRef(continuation.state_machine)],
+                    continuation.type_args,
+                    Vec::new(),
+                )?;
+                self.call_stack.push(frame);
+                Ok(())
+            }
+            BlockingAction::WaitCctor { type_id, rewind_pc } => {
+                self.threads.wait_cctor(type_id);
+                current_frame_mut(&mut self.call_stack)?.set_pc(rewind_pc);
+                Ok(())
+            }
+            BlockingAction::Sleep { millis } => {
+                if millis == 0 {
+                    std::thread::yield_now();
+                } else {
+                    std::thread::sleep(Duration::from_millis(millis));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn throw_monitor_fault(&mut self, fault: MonitorFault) -> Result<()> {
+        let mut state = lock_unpoisoned(&self.shared);
+        let mut exec = StepExec::new(
+            self.pe,
+            self.metadata,
+            self.config,
+            &mut state,
+            &self.monitors,
+            &self.thread_ids,
+            &self.threads,
+            self.thread_id,
+            &mut self.unwind_stack,
+            &mut self.pending_constrained,
+            &mut self.unhandled_exception,
+            None,
+        );
+        match fault {
+            MonitorFault::ArgumentNull { .. } => exec.throw_builtin(
+                &mut self.call_stack,
+                BuiltInExceptionKind::ArgumentNullException,
+            ),
+            MonitorFault::SynchronizationLock { .. } => exec.throw_builtin(
+                &mut self.call_stack,
+                BuiltInExceptionKind::SynchronizationLockException,
+            ),
+            other => Err(other.into_forge_error()),
+        }
+    }
+
+    fn spawn_managed_thread(&self, thread_id: ManagedThreadId, delegate_ref: GcRef) {
+        let pe = self.pe;
+        let metadata = self.metadata;
+        let config = self.config;
+        let shared = Arc::clone(&self.shared);
+        let monitors = self.monitors.clone();
+        let thread_ids = Arc::clone(&self.thread_ids);
+        let threads = Arc::clone(&self.threads);
+        let scope = self.scope;
+
+        scope.spawn(move || {
+            let mut worker = ThreadRunner::new(
+                pe,
+                metadata,
+                config,
+                Arc::clone(&shared),
+                monitors,
+                thread_ids,
+                Arc::clone(&threads),
+                scope,
+                thread_id,
+            );
+            let run_res = worker
+                .prepare_delegate_call(delegate_ref)
+                .and_then(|()| worker.run_loop(None, None));
+            let completion = match run_res {
+                Ok(_) => ThreadCompletion::Normal,
+                Err(err) => match worker.unhandled_exception {
+                    Some(ex_ref) => ThreadCompletion::UncaughtException(ex_ref),
+                    None => ThreadCompletion::HostError(err.to_string()),
+                },
+            };
+            {
+                let mut state = lock_unpoisoned(&shared);
+                if let ThreadCompletion::UncaughtException(ex_ref) = completion {
+                    state.uncaught_thread_exceptions.push(ex_ref);
+                }
+                state.pinned_worker_roots.remove(&thread_id);
+                state.active_worker_threads = state.active_worker_threads.saturating_sub(1);
+                state.release_thread_cctors(thread_id, &threads);
+            }
+            threads.complete_thread(thread_id, completion);
+        });
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn spawn_task_run(
+        &self,
+        worker_tid: ManagedThreadId,
+        task_ref: GcRef,
+        delegate_ref: GcRef,
+        result_type: Option<ElementType>,
+        unwrap_inner_task: bool,
+    ) {
+        let pe = self.pe;
+        let metadata = self.metadata;
+        let config = self.config;
+        let shared = Arc::clone(&self.shared);
+        let monitors = self.monitors.clone();
+        let thread_ids = Arc::clone(&self.thread_ids);
+        let threads = Arc::clone(&self.threads);
+        let scope = self.scope;
+
+        scope.spawn(move || {
+            let mut worker = ThreadRunner::new(
+                pe,
+                metadata,
+                config,
+                Arc::clone(&shared),
+                monitors,
+                thread_ids,
+                Arc::clone(&threads),
+                scope,
+                worker_tid,
+            );
+            let run_res = worker
+                .prepare_delegate_call(delegate_ref)
+                .and_then(|()| worker.run_loop(None, None));
+
+            let host_err = match run_res {
+                Ok(exec_res) => {
+                    if unwrap_inner_task {
+                        let inner_ref = match exec_res.return_value {
+                            Some(Value::ObjectRef(r)) => Some(r),
+                            _ => None,
+                        };
+                        if let Some(inner_task) = inner_ref {
+                            if let Err(err) = threads.wait_task(inner_task) {
+                                Some(err.to_string())
+                            } else {
+                                let mut state = lock_unpoisoned(&shared);
+                                let state_mut = &mut *state;
+                                match state_mut.heap.task_info(inner_task) {
+                                    Ok((_, TaskState::Completed, val, _)) => state_mut
+                                        .heap
+                                        .complete_task(task_ref, val)
+                                        .err()
+                                        .map(|e| e.to_string()),
+                                    Ok((_, TaskState::Faulted, _, Some(ex_ref))) => state_mut
+                                        .heap
+                                        .fault_task(task_ref, ex_ref)
+                                        .err()
+                                        .map(|e| e.to_string()),
+                                    Ok(_) => {
+                                        let alloc_res = allocate_exception(
+                                            &mut state_mut.heap,
+                                            &state_mut.types,
+                                            TypeId::INVALID_OPERATION_EXCEPTION,
+                                            Some("Inner task did not settle cleanly."),
+                                        );
+                                        match alloc_res {
+                                            Ok(ex_ref) => state_mut
+                                                .heap
+                                                .fault_task(task_ref, ex_ref)
+                                                .err()
+                                                .map(|e| e.to_string()),
+                                            Err(e) => Some(e.to_string()),
+                                        }
+                                    }
+                                    Err(e) => Some(e.to_string()),
+                                }
+                            }
+                        } else {
+                            let mut state = lock_unpoisoned(&shared);
+                            state
+                                .heap
+                                .complete_task(task_ref, ManagedValue::Null)
+                                .err()
+                                .map(|e| e.to_string())
+                        }
+                    } else {
+                        let mut state = lock_unpoisoned(&shared);
+                        let managed_res = match (exec_res.return_value, result_type.as_ref()) {
+                            (Some(val), Some(res_ty)) => val.into_managed(res_ty),
+                            (None, Some(res_ty)) => Ok(default_value_for_element_type(res_ty)),
+                            (_, None) => Ok(ManagedValue::Null),
+                        };
+                        match managed_res {
+                            Ok(mv) => state
+                                .heap
+                                .complete_task(task_ref, mv)
+                                .err()
+                                .map(|e| e.to_string()),
+                            Err(e) => Some(e.to_string()),
+                        }
+                    }
+                }
+                Err(err) => {
+                    if let Some(ex_ref) = worker.unhandled_exception {
+                        let mut state = lock_unpoisoned(&shared);
+                        state
+                            .heap
+                            .fault_task(task_ref, ex_ref)
+                            .err()
+                            .map(|e| e.to_string())
+                    } else {
+                        Some(err.to_string())
+                    }
+                }
+            };
+
+            {
+                let mut state = lock_unpoisoned(&shared);
+                state.pinned_worker_roots.remove(&worker_tid);
+                state.active_worker_threads = state.active_worker_threads.saturating_sub(1);
+                state.release_thread_cctors(worker_tid, &threads);
+            }
+            threads.complete_task(task_ref, host_err);
+        });
+    }
+
+    fn spawn_task_when_all(
+        &self,
+        worker_tid: ManagedThreadId,
+        combined_task_ref: GcRef,
+        input_tasks: Vec<GcRef>,
+        result_element_type: Option<ElementType>,
+    ) {
+        let metadata = self.metadata;
+        let shared = Arc::clone(&self.shared);
+        let threads = Arc::clone(&self.threads);
+        let scope = self.scope;
+
+        scope.spawn(move || {
+            let mut host_err: Option<String> = None;
+            for &t in &input_tasks {
+                if let Err(err) = threads.wait_task(t)
+                    && host_err.is_none()
+                {
+                    host_err = Some(err.to_string());
+                }
+            }
+
+            {
+                let mut state = lock_unpoisoned(&shared);
+                if host_err.is_none() {
+                    let settle_res = settle_when_all_locked(
+                        &mut state,
+                        metadata,
+                        combined_task_ref,
+                        &input_tasks,
+                        result_element_type.as_ref(),
+                    );
+                    if let Err(err) = settle_res {
+                        host_err = Some(err.to_string());
+                    }
+                }
+                state.pinned_worker_roots.remove(&worker_tid);
+                state.active_worker_threads = state.active_worker_threads.saturating_sub(1);
+            }
+            threads.complete_task(combined_task_ref, host_err);
+        });
+    }
+}
+
+fn settle_when_all_locked(
+    state: &mut SharedRuntimeState,
+    metadata: &Metadata<'_>,
+    combined_task_ref: GcRef,
+    input_tasks: &[GcRef],
+    result_element_type: Option<&ElementType>,
+) -> Result<()> {
+    let mut first_fault: Option<Option<GcRef>> = None;
+    let mut results = Vec::with_capacity(input_tasks.len());
+
+    for &t in input_tasks {
+        let (_, task_state, result, exception) = state.heap.task_info(t)?;
+        match task_state {
+            TaskState::Completed => results.push(result),
+            TaskState::Faulted => {
+                if first_fault.is_none() {
+                    first_fault = Some(exception);
+                }
+            }
+            TaskState::Pending => {
+                return Err(ForgeError::runtime(
+                    575,
+                    "Task.WhenAll observed an unsettled non-background Task",
+                ));
+            }
+        }
+    }
+
+    if let Some(opt_ex) = first_fault {
+        let ex_ref = match opt_ex {
+            Some(r) => r,
+            None => allocate_exception(
+                &mut state.heap,
+                &state.types,
+                TypeId::INVALID_OPERATION_EXCEPTION,
+                Some("One or more tasks faulted."),
+            )?,
+        };
+        state.heap.fault_task(combined_task_ref, ex_ref)?;
+    } else if let Some(elem_ty) = result_element_type {
+        let elem_kind = element_type_to_array_kind_in_table(&mut state.types, metadata, elem_ty)?;
+        let arr_ref = state.heap.alloc_array_with_elements(elem_kind, results)?;
+        state
+            .heap
+            .complete_task(combined_task_ref, ManagedValue::Object(arr_ref))?;
+    } else {
+        state
+            .heap
+            .complete_task(combined_task_ref, ManagedValue::Null)?;
+    }
+    Ok(())
+}
+
+/// Short-lived execution view holding the Level 1 [`SharedRuntimeState`] lock for a single
+/// non-blocking `CIL` instruction step.
+struct StepExec<'a, 'b> {
+    pe: &'a PeImage<'a>,
+    metadata: &'a Metadata<'a>,
+    config: ExecutionConfig,
+    state: &'b mut SharedRuntimeState,
+    monitors: &'b MonitorTable,
+    thread_ids: &'b ThreadIdAllocator,
+    threads: &'b ThreadRegistry,
+    thread_id: ManagedThreadId,
+    unwind_stack: &'b mut Vec<UnwindPlan>,
+    pending_constrained: &'b mut Option<MetadataToken>,
+    unhandled_exception: &'b mut Option<GcRef>,
+    pending_step_override: Option<StepOutcome>,
+    tiered: Option<&'b mut TieredAttachment<'a>>,
+}
+
+impl<'a, 'b> StepExec<'a, 'b> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        pe: &'a PeImage<'a>,
+        metadata: &'a Metadata<'a>,
+        config: ExecutionConfig,
+        state: &'b mut SharedRuntimeState,
+        monitors: &'b MonitorTable,
+        thread_ids: &'b ThreadIdAllocator,
+        threads: &'b ThreadRegistry,
+        thread_id: ManagedThreadId,
+        unwind_stack: &'b mut Vec<UnwindPlan>,
+        pending_constrained: &'b mut Option<MetadataToken>,
+        unhandled_exception: &'b mut Option<GcRef>,
+        tiered: Option<&'b mut TieredAttachment<'a>>,
+    ) -> Self {
+        Self {
+            pe,
+            metadata,
+            config,
+            state,
+            monitors,
+            thread_ids,
+            threads,
+            thread_id,
+            unwind_stack,
+            pending_constrained,
+            unhandled_exception,
+            pending_step_override: None,
+            tiered,
+        }
     }
 
     fn maybe_collect_garbage(
@@ -645,28 +1585,20 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         call_stack: &[CallFrame],
         extra_roots: &[GcRef],
     ) -> Result<()> {
-        if !self.heap.should_collect() {
+        if self.state.active_worker_threads > 0 || !self.state.heap.should_collect() {
             return Ok(());
         }
         let mut roots = Vec::new();
         for frame in call_stack {
             frame.collect_roots(&mut roots);
         }
-        for plan in &self.unwind_stack {
+        for plan in self.unwind_stack.iter() {
             roots.push(plan.exception_ref);
         }
-        for (&task_ref, conts) in &self.pending_continuations {
-            roots.push(task_ref);
-            for c in conts {
-                roots.push(c.state_machine);
-            }
-        }
-        self.statics.collect_roots(&mut roots);
-        roots.extend(self.interned_strings.values().copied());
-        roots.extend(self.interned_types.values().copied());
+        self.state.collect_shared_roots(&mut roots);
         roots.extend_from_slice(extra_roots);
-        let _ = self.heap.collect(&roots)?;
-        let heap = &self.heap;
+        let _ = self.state.heap.collect(&roots)?;
+        let heap = &self.state.heap;
         self.monitors.release_dead_objects(|r| heap.is_live(r));
         Ok(())
     }
@@ -678,7 +1610,21 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         type_id: TypeId,
         current_method: Option<MetadataToken>,
     ) -> Result<bool> {
-        let Some(cctor_tok) = self.statics.needs_cctor(&self.types, type_id) else {
+        match self.state.statics.cctor_state(type_id) {
+            CctorState::Initialized => return Ok(false),
+            CctorState::Running => {
+                if self.state.cctor_owners.get(&type_id) == Some(&self.thread_id) {
+                    return Ok(false);
+                }
+                self.pending_step_override = Some(StepOutcome::Block(BlockingAction::WaitCctor {
+                    type_id,
+                    rewind_pc: caller_pc,
+                }));
+                return Ok(true);
+            }
+            CctorState::Uninitialized => {}
+        }
+        let Some(cctor_tok) = self.state.statics.needs_cctor(&self.state.types, type_id) else {
             return Ok(false);
         };
         if current_method == Some(cctor_tok) {
@@ -695,7 +1641,9 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         }
         // Rewind caller PC so the instruction re-executes immediately after `.cctor` returns.
         current_frame_mut(call_stack)?.set_pc(caller_pc);
-        self.statics.mark_cctor_running(type_id);
+        self.state.statics.mark_cctor_running(type_id);
+        self.state.cctor_owners.insert(type_id, self.thread_id);
+        self.threads.register_cctor(type_id);
         let cctor_frame = self
             .prepare_frame(cctor_tok, Vec::new())?
             .with_completion(FrameCompletion::MarkCctorInitialized(type_id));
@@ -976,6 +1924,9 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
             Instruction::LdSFld(token) => {
                 self.execute_ldsfld(call_stack, caller_pc, token, offset)?;
             }
+            Instruction::LdSFldA(token) => {
+                self.execute_ldsflda(call_stack, caller_pc, token, offset)?;
+            }
             Instruction::StSFld(token) => {
                 self.execute_stsfld(call_stack, caller_pc, token, offset)?;
             }
@@ -991,7 +1942,7 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                 else {
                     return Ok(StepOutcome::Continue);
                 };
-                let (_, len) = self.heap.array_info(arr_ref)?;
+                let (_, len) = self.state.heap.array_info(arr_ref)?;
                 let len_i32 = i32::try_from(len).map_err(|_| {
                     ForgeError::runtime(541, "array length exceeds int32 range")
                         .with_context(format!("offset=0x{offset:04X}"))
@@ -1057,13 +2008,16 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                 self.execute_initobj(call_stack, token, offset)?;
             }
             Instruction::Constrained(token) => {
-                self.pending_constrained = Some(token);
+                *self.pending_constrained = Some(token);
             }
             Instruction::Ret => {
                 return self.execute_ret(call_stack);
             }
         }
 
+        if let Some(override_outcome) = self.pending_step_override.take() {
+            return Ok(override_outcome);
+        }
         Ok(StepOutcome::Continue)
     }
 
@@ -1077,7 +2031,7 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
     ) -> Result<()> {
         match token.table() {
             Some(TableId::MethodDef) => {
-                let type_id = self.types.method_owner(token).ok_or_else(|| {
+                let type_id = self.state.types.method_owner(token).ok_or_else(|| {
                     ForgeError::runtime(
                         546,
                         format!("newobj target {token} has no declaring TypeDef"),
@@ -1086,7 +2040,7 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                 })?;
 
                 // Delegate constructor (`newobj MyDelegate::.ctor(object, native int)`).
-                if self.types.is_subtype_of(type_id, TypeId::DELEGATE) {
+                if self.state.types.is_subtype_of(type_id, TypeId::DELEGATE) {
                     return self.execute_delegate_newobj(call_stack, type_id, offset);
                 }
 
@@ -1111,9 +2065,29 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                             && sig.params.is_empty()
                         {
                             self.maybe_collect_garbage(call_stack, &[])?;
-                            let obj_ref = self.heap.alloc_instance(TypeId::OBJECT, Vec::new())?;
+                            let obj_ref =
+                                self.state.heap.alloc_instance(TypeId::OBJECT, Vec::new())?;
                             current_frame_mut(call_stack)?.push(Value::ObjectRef(obj_ref))?;
                             return Ok(());
+                        }
+                        if member_ref.name == ".ctor"
+                            && matches!(
+                                (tr.type_namespace, tr.type_name),
+                                ("System", "Action") | ("System.Threading", "ThreadStart")
+                            )
+                        {
+                            return self.execute_delegate_newobj(
+                                call_stack,
+                                TypeId::ACTION,
+                                offset,
+                            );
+                        }
+                        if tr.type_namespace == "System.Threading"
+                            && tr.type_name == "Thread"
+                            && member_ref.name == ".ctor"
+                            && sig.params.len() == 1
+                        {
+                            return self.execute_thread_newobj(call_stack, offset);
                         }
                         if member_ref.name == ".ctor"
                             && let Some(ex_kind) = BuiltInExceptionKind::from_namespace_and_name(
@@ -1157,19 +2131,21 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                             let frame = current_frame_mut(call_stack)?;
                             (frame.type_args().to_vec(), frame.method_args().to_vec())
                         };
-                        let owner_type_id = self.types.resolve_type_token_in_context(
+                        let owner_type_id = self.state.types.resolve_type_token_in_context(
                             member_ref.class,
                             self.metadata,
                             &cur_type_args,
                             &cur_method_args,
                         )?;
-                        self.statics.ensure_type(self.types.get(owner_type_id)?);
+                        self.state
+                            .statics
+                            .ensure_type(self.state.types.get(owner_type_id)?);
 
-                        if self.types.get(owner_type_id)?.generic_def == Some(TypeId::LIST)
+                        if self.state.types.get(owner_type_id)?.generic_def == Some(TypeId::LIST)
                             && member_ref.name == ".ctor"
                         {
                             let elem_ty = self
-                                .types
+                                .state.types
                                 .get(owner_type_id)?
                                 .generic_type_args
                                 .first()
@@ -1196,7 +2172,8 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                             }
                         }
 
-                        if self.types.get(owner_type_id)?.generic_def == Some(TypeId::DICTIONARY)
+                        if self.state.types.get(owner_type_id)?.generic_def
+                            == Some(TypeId::DICTIONARY)
                             && member_ref.name == ".ctor"
                         {
                             let core_args = pop_core_args(call_stack, sig.params.len())?;
@@ -1208,14 +2185,17 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                             }
                         }
 
-                        if self.types.is_subtype_of(owner_type_id, TypeId::DELEGATE)
+                        if self
+                            .state
+                            .types
+                            .is_subtype_of(owner_type_id, TypeId::DELEGATE)
                             && member_ref.name == ".ctor"
                         {
                             return self.execute_delegate_newobj(call_stack, owner_type_id, offset);
                         }
 
                         let ctor_token = self
-                            .types
+                            .state.types
                             .find_method_on_type(owner_type_id, member_ref.name, &sig)
                             .ok_or_else(|| {
                                 ForgeError::runtime(
@@ -1227,8 +2207,12 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                                 )
                                 .with_context(format!("token={token}, offset=0x{offset:04X}"))
                             })?;
-                        let callee_type_args =
-                            self.types.get(owner_type_id)?.generic_type_args.clone();
+                        let callee_type_args = self
+                            .state
+                            .types
+                            .get(owner_type_id)?
+                            .generic_type_args
+                            .clone();
                         self.instantiate_and_call_ctor(
                             call_stack,
                             caller_pc,
@@ -1296,6 +2280,7 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         let extra_roots: Vec<GcRef> = target.into_iter().collect();
         self.maybe_collect_garbage(call_stack, &extra_roots)?;
         let del_ref = self
+            .state
             .heap
             .alloc_delegate(delegate_type_id, target, method_handle)?;
         current_frame_mut(call_stack)?.push(Value::ObjectRef(del_ref))
@@ -1311,7 +2296,12 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         match params {
             [] => {
                 self.maybe_collect_garbage(call_stack, &[])?;
-                let ex_ref = allocate_exception(&mut self.heap, &self.types, kind.type_id(), None)?;
+                let ex_ref = allocate_exception(
+                    &mut self.state.heap,
+                    &self.state.types,
+                    kind.type_id(),
+                    None,
+                )?;
                 current_frame_mut(call_stack)?.push(Value::ObjectRef(ex_ref))
             }
             [ElementType::String] => {
@@ -1331,8 +2321,13 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                 };
                 let extra_roots: Vec<GcRef> = msg_ref.into_iter().collect();
                 self.maybe_collect_garbage(call_stack, &extra_roots)?;
-                let ex_ref = allocate_exception(&mut self.heap, &self.types, kind.type_id(), None)?;
-                set_exception_message(&mut self.heap, ex_ref, msg_ref)?;
+                let ex_ref = allocate_exception(
+                    &mut self.state.heap,
+                    &self.state.types,
+                    kind.type_id(),
+                    None,
+                )?;
+                set_exception_message(&mut self.state.heap, ex_ref, msg_ref)?;
                 current_frame_mut(call_stack)?.push(Value::ObjectRef(ex_ref))
             }
             [ElementType::String, ElementType::String]
@@ -1370,8 +2365,13 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                 };
                 let extra_roots: Vec<GcRef> = msg_ref.into_iter().collect();
                 self.maybe_collect_garbage(call_stack, &extra_roots)?;
-                let ex_ref = allocate_exception(&mut self.heap, &self.types, kind.type_id(), None)?;
-                set_exception_message(&mut self.heap, ex_ref, msg_ref)?;
+                let ex_ref = allocate_exception(
+                    &mut self.state.heap,
+                    &self.state.types,
+                    kind.type_id(),
+                    None,
+                )?;
+                set_exception_message(&mut self.state.heap, ex_ref, msg_ref)?;
                 current_frame_mut(call_stack)?.push(Value::ObjectRef(ex_ref))
             }
             other => Err(ForgeError::runtime(
@@ -1435,8 +2435,8 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         }
         popped_args.reverse();
 
-        let default_fields = self.types.default_instance_fields(type_id)?;
-        let obj_ref = self.heap.alloc_instance(type_id, default_fields)?;
+        let default_fields = self.state.types.default_instance_fields(type_id)?;
+        let obj_ref = self.state.heap.alloc_instance(type_id, default_fields)?;
 
         current_frame_mut(call_stack)?.push(Value::ObjectRef(obj_ref))?;
 
@@ -1460,10 +2460,10 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
     ) -> Result<FieldDescriptor> {
         match token.table() {
             Some(TableId::Field) => {
-                let base = self.types.field_by_token(token)?.clone();
+                let base = self.state.types.field_by_token(token)?.clone();
                 if !is_static
                     && let Some(rt) = receiver_type
-                    && let Ok(rt_desc) = self.types.get(rt)
+                    && let Ok(rt_desc) = self.state.types.get(rt)
                     && let Some(sub) = rt_desc.instance_fields.find_by_token(token)
                 {
                     return Ok(sub.clone());
@@ -1471,15 +2471,18 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                 if is_static && let Some(frame) = call_stack.last() {
                     let type_args = frame.type_args();
                     if !type_args.is_empty()
-                        && let Some(owner_tok) = self.types.get(base.owner_type_id)?.token
+                        && let Some(owner_tok) = self.state.types.get(base.owner_type_id)?.token
                     {
-                        let closed_id = self.types.instantiate_generic_type(
+                        let closed_id = self.state.types.instantiate_generic_type(
                             owner_tok,
                             type_args.to_vec(),
                             self.metadata,
                         )?;
-                        self.statics.ensure_type(self.types.get(closed_id)?);
+                        self.state
+                            .statics
+                            .ensure_type(self.state.types.get(closed_id)?);
                         if let Some(sub) = self
+                            .state
                             .types
                             .get(closed_id)?
                             .static_fields
@@ -1498,14 +2501,14 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                     || (Vec::new(), Vec::new()),
                     |f| (f.type_args().to_vec(), f.method_args().to_vec()),
                 );
-                let owner_id = self.types.resolve_type_token_in_context(
+                let owner_id = self.state.types.resolve_type_token_in_context(
                     member_ref.class,
                     self.metadata,
                     &type_args,
                     &method_args,
                 )?;
-                let desc = self.types.get(owner_id)?.clone();
-                self.statics.ensure_type(&desc);
+                let desc = self.state.types.get(owner_id)?.clone();
+                self.state.statics.ensure_type(&desc);
                 if is_static {
                     desc.static_fields
                         .iter()
@@ -1557,11 +2560,15 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
             Value::LocalRef(idx) => frame.load_local(idx),
             Value::ArgRef(idx) => frame.load_arg(idx),
             Value::FieldRef(obj_ref, slot) => {
-                let mv = self.heap.get_field(obj_ref, slot)?;
+                let mv = self.state.heap.get_field(obj_ref, slot)?;
+                Ok(Value::from_managed(mv))
+            }
+            Value::StaticFieldRef(owner_ty, slot) => {
+                let mv = self.state.statics.get_field_by_slot(owner_ty, slot)?;
                 Ok(Value::from_managed(mv))
             }
             Value::ArrayElemRef(arr_ref, idx) => {
-                let (_, mv) = self.heap.get_array_element(arr_ref, idx)?;
+                let (_, mv) = self.state.heap.get_array_element(arr_ref, idx)?;
                 Ok(Value::from_managed(mv))
             }
             other => Err(ForgeError::runtime(
@@ -1583,8 +2590,9 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
             Value::LocalRef(idx) => current_frame_mut(call_stack)?.store_local(idx, val),
             Value::ArgRef(idx) => current_frame_mut(call_stack)?.store_arg(idx, val),
             Value::FieldRef(obj_ref, slot) => {
-                let obj_ty = self.heap.object_type_id(obj_ref)?;
+                let obj_ty = self.state.heap.object_type_id(obj_ref)?;
                 let field_ty = self
+                    .state
                     .types
                     .get(obj_ty)?
                     .instance_fields
@@ -1599,10 +2607,29 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                     .field_type
                     .clone();
                 let mv = val.into_managed(&field_ty)?;
-                self.heap.set_field(obj_ref, slot, mv)
+                self.state.heap.set_field(obj_ref, slot, mv)
+            }
+            Value::StaticFieldRef(owner_ty, slot) => {
+                let field_ty = self
+                    .state
+                    .types
+                    .get(owner_ty)?
+                    .static_fields
+                    .get(slot)
+                    .ok_or_else(|| {
+                        ForgeError::runtime(
+                            544,
+                            format!("static field slot {slot} out of bounds on {owner_ty}"),
+                        )
+                        .with_context(format!("offset=0x{offset:04X}"))
+                    })?
+                    .field_type
+                    .clone();
+                let mv = val.into_managed(&field_ty)?;
+                self.state.statics.set_field_by_slot(owner_ty, slot, mv)
             }
             Value::ArrayElemRef(arr_ref, idx) => {
-                let (elem_kind, _) = self.heap.array_info(arr_ref)?;
+                let (elem_kind, _) = self.state.heap.array_info(arr_ref)?;
                 let elem_ty = match elem_kind {
                     ArrayElementKind::Bool => ElementType::Boolean,
                     ArrayElementKind::I32 => ElementType::I4,
@@ -1611,7 +2638,7 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                     ArrayElementKind::Object(_) => ElementType::Object,
                 };
                 let mv = val.into_managed(&elem_ty)?;
-                self.heap.set_array_element(arr_ref, idx, mv)
+                self.state.heap.set_array_element(arr_ref, idx, mv)
             }
             other => Err(ForgeError::runtime(
                 509,
@@ -1651,9 +2678,11 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                             offset,
                         )?;
                         let owner_id = field_desc.owner_type_id;
-                        if self.types.get(owner_id)?.base_type == Some(TypeId::VALUE_TYPE) {
-                            let default_fields = self.types.default_instance_fields(owner_id)?;
-                            let new_ref = self.heap.alloc_instance(owner_id, default_fields)?;
+                        if self.state.types.get(owner_id)?.base_type == Some(TypeId::VALUE_TYPE) {
+                            let default_fields =
+                                self.state.types.default_instance_fields(owner_id)?;
+                            let new_ref =
+                                self.state.heap.alloc_instance(owner_id, default_fields)?;
                             self.write_managed_address(
                                 call_stack,
                                 addr,
@@ -1696,7 +2725,7 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         else {
             return Ok(());
         };
-        let runtime_type = self.heap.object_type_id(obj_ref)?;
+        let runtime_type = self.state.heap.object_type_id(obj_ref)?;
         let field =
             self.resolve_field_descriptor(call_stack, token, Some(runtime_type), false, offset)?;
         if field.is_static {
@@ -1716,7 +2745,7 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
             )
             .with_context(format!("token={token}, offset=0x{offset:04X}")));
         }
-        let mv = self.heap.get_field(obj_ref, field.slot_index)?;
+        let mv = self.state.heap.get_field(obj_ref, field.slot_index)?;
         current_frame_mut(call_stack)?.push(Value::from_managed(mv))
     }
 
@@ -1732,7 +2761,7 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         else {
             return Ok(());
         };
-        let runtime_type = self.heap.object_type_id(obj_ref)?;
+        let runtime_type = self.state.heap.object_type_id(obj_ref)?;
         let field =
             self.resolve_field_descriptor(call_stack, token, Some(runtime_type), false, offset)?;
         if field.is_static {
@@ -1775,7 +2804,7 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         else {
             return Ok(());
         };
-        let runtime_type = self.heap.object_type_id(obj_ref)?;
+        let runtime_type = self.state.heap.object_type_id(obj_ref)?;
         let field =
             self.resolve_field_descriptor(call_stack, token, Some(runtime_type), false, offset)?;
         if field.is_static {
@@ -1796,7 +2825,7 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
             .with_context(format!("token={token}, offset=0x{offset:04X}")));
         }
         let mv = val.into_managed(&field.field_type)?;
-        self.heap.set_field(obj_ref, field.slot_index, mv)
+        self.state.heap.set_field(obj_ref, field.slot_index, mv)
     }
 
     fn execute_ldobj(
@@ -1809,11 +2838,11 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         let val = self.read_managed_address(call_stack, addr, offset)?;
         // Copy user-defined struct instances by value on `ldobj`.
         let copied = if let Value::ObjectRef(obj_ref) = val
-            && let HeapObject::Instance { type_id, fields } = self.heap.get(obj_ref)?.clone()
-            && self.types.get(type_id)?.base_type == Some(TypeId::VALUE_TYPE)
+            && let HeapObject::Instance { type_id, fields } = self.state.heap.get(obj_ref)?.clone()
+            && self.state.types.get(type_id)?.base_type == Some(TypeId::VALUE_TYPE)
         {
             self.maybe_collect_garbage(call_stack, &[obj_ref])?;
-            let cloned_ref = self.heap.alloc_instance(type_id, fields)?;
+            let cloned_ref = self.state.heap.alloc_instance(type_id, fields)?;
             Value::ObjectRef(cloned_ref)
         } else {
             val
@@ -1837,12 +2866,12 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
     }
 
     fn is_field_owner_compatible(&self, runtime_type: TypeId, owner_type: TypeId) -> bool {
-        if self.types.is_subtype_of(runtime_type, owner_type) {
+        if self.state.types.is_subtype_of(runtime_type, owner_type) {
             return true;
         }
-        if let Ok(rt_desc) = self.types.get(runtime_type)
+        if let Ok(rt_desc) = self.state.types.get(runtime_type)
             && let Some(def_id) = rt_desc.generic_def
-            && self.types.is_subtype_of(def_id, owner_type)
+            && self.state.types.is_subtype_of(def_id, owner_type)
         {
             return true;
         }
@@ -1867,8 +2896,33 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         if self.trigger_cctor_if_needed(call_stack, caller_pc, field.owner_type_id, None)? {
             return Ok(());
         }
-        let mv = self.statics.get_field(&field)?;
+        let mv = self.state.statics.get_field(&field)?;
         current_frame_mut(call_stack)?.push(Value::from_managed(mv))
+    }
+
+    fn execute_ldsflda(
+        &mut self,
+        call_stack: &mut Vec<CallFrame>,
+        caller_pc: usize,
+        token: MetadataToken,
+        offset: usize,
+    ) -> Result<()> {
+        let field = self.resolve_field_descriptor(call_stack, token, None, true, offset)?;
+        if !field.is_static {
+            return Err(ForgeError::runtime(
+                544,
+                format!(
+                    "ldsflda cannot take address of instance field `{}`",
+                    field.name
+                ),
+            )
+            .with_context(format!("token={token}, offset=0x{offset:04X}")));
+        }
+        if self.trigger_cctor_if_needed(call_stack, caller_pc, field.owner_type_id, None)? {
+            return Ok(());
+        }
+        current_frame_mut(call_stack)?
+            .push(Value::StaticFieldRef(field.owner_type_id, field.slot_index))
     }
 
     fn execute_stsfld(
@@ -1891,7 +2945,7 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         }
         let val = current_frame_mut(call_stack)?.pop()?;
         let mv = val.into_managed(&field.field_type)?;
-        self.statics.set_field(&field, mv)
+        self.state.statics.set_field(&field, mv)
     }
 
     fn execute_type_check(
@@ -1913,14 +2967,14 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         match val {
             Value::Null => current_frame_mut(call_stack)?.push(Value::Null),
             Value::ObjectRef(obj_ref) => {
-                let runtime_type = self.heap.object_type_id(obj_ref)?;
-                let target_type = self.types.resolve_type_token_in_context(
+                let runtime_type = self.state.heap.object_type_id(obj_ref)?;
+                let target_type = self.state.types.resolve_type_token_in_context(
                     token,
                     self.metadata,
                     &type_args,
                     &method_args,
                 )?;
-                if self.types.is_assignable_to(runtime_type, target_type) {
+                if self.state.types.is_assignable_to(runtime_type, target_type) {
                     current_frame_mut(call_stack)?.push(Value::ObjectRef(obj_ref))
                 } else if throw_on_failure {
                     self.throw_builtin(call_stack, BuiltInExceptionKind::InvalidCastException)
@@ -1978,44 +3032,19 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
             .with_context(format!("offset=0x{offset:04X}")));
         }
 
-        let elem_ty = self.types.resolve_type_token_to_element_type(
+        let elem_ty = self.state.types.resolve_type_token_to_element_type(
             token,
             self.metadata,
             &type_args,
             &method_args,
         )?;
         let elem_kind = self.element_type_to_array_kind(&elem_ty)?;
-        let arr_ref = self.heap.alloc_array(elem_kind, len)?;
+        let arr_ref = self.state.heap.alloc_array(elem_kind, len)?;
         current_frame_mut(call_stack)?.push(Value::ObjectRef(arr_ref))
     }
 
     fn element_type_to_array_kind(&mut self, elem_ty: &ElementType) -> Result<ArrayElementKind> {
-        match elem_ty {
-            ElementType::Boolean => Ok(ArrayElementKind::Bool),
-            ElementType::Char
-            | ElementType::I1
-            | ElementType::U1
-            | ElementType::I2
-            | ElementType::U2
-            | ElementType::I4
-            | ElementType::U4 => Ok(ArrayElementKind::I32),
-            ElementType::I8 | ElementType::U8 | ElementType::IntPtr | ElementType::UIntPtr => {
-                Ok(ArrayElementKind::I64)
-            }
-            ElementType::String => Ok(ArrayElementKind::String),
-            ElementType::Object => Ok(ArrayElementKind::Object(TypeId::OBJECT)),
-            ElementType::SzArray(_) => Ok(ArrayElementKind::Object(TypeId::ARRAY)),
-            ElementType::Class(_) | ElementType::ValueType(_) | ElementType::GenericInst { .. } => {
-                let id = self
-                    .types
-                    .resolve_element_type_to_type_id(elem_ty, self.metadata)?;
-                Ok(ArrayElementKind::Object(id))
-            }
-            other => Err(ForgeError::runtime(
-                546,
-                format!("unsupported newarr element type {other:?}"),
-            )),
-        }
+        element_type_to_array_kind_in_table(&mut self.state.types, self.metadata, elem_ty)
     }
 
     fn execute_ldelema(
@@ -2033,7 +3062,7 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         let Some(arr_ref) = self.expect_non_null_or_throw(call_stack, arr_val, "ldelema")? else {
             return Ok(());
         };
-        let (_, len) = self.heap.array_info(arr_ref)?;
+        let (_, len) = self.state.heap.array_info(arr_ref)?;
         let Some(idx) = self.extract_array_index_or_throw(call_stack, idx_val, len, offset)? else {
             return Ok(());
         };
@@ -2057,11 +3086,11 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         else {
             return Ok(());
         };
-        let (elem_kind, len) = self.heap.array_info(arr_ref)?;
+        let (elem_kind, len) = self.state.heap.array_info(arr_ref)?;
         let Some(idx) = self.extract_array_index_or_throw(call_stack, idx_val, len, offset)? else {
             return Ok(());
         };
-        let (_, mv) = self.heap.get_array_element(arr_ref, idx)?;
+        let (_, mv) = self.state.heap.get_array_element(arr_ref, idx)?;
 
         let value = match (inst, mv) {
             (Instruction::LdElemI1, ManagedValue::I32(v)) => {
@@ -2114,7 +3143,7 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         else {
             return Ok(());
         };
-        let (elem_kind, len) = self.heap.array_info(arr_ref)?;
+        let (elem_kind, len) = self.state.heap.array_info(arr_ref)?;
         let Some(idx) = self.extract_array_index_or_throw(call_stack, idx_val, len, offset)? else {
             return Ok(());
         };
@@ -2207,8 +3236,8 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                 match val {
                     Value::Null => ManagedValue::Null,
                     Value::ObjectRef(child_ref) => {
-                        let child_type = self.heap.object_type_id(child_ref)?;
-                        if !self.types.is_assignable_to(child_type, expected_type) {
+                        let child_type = self.state.heap.object_type_id(child_ref)?;
+                        if !self.state.types.is_assignable_to(child_type, expected_type) {
                             return Err(ForgeError::runtime(
                                 543,
                                 format!(
@@ -2236,7 +3265,7 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
             }
         };
 
-        self.heap.set_array_element(arr_ref, idx, managed)
+        self.state.heap.set_array_element(arr_ref, idx, managed)
     }
 
     fn execute_ldelem_typed(
@@ -2259,17 +3288,17 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         let Some(arr_ref) = self.expect_non_null_or_throw(call_stack, arr_val, "ldelem")? else {
             return Ok(());
         };
-        let (_, len) = self.heap.array_info(arr_ref)?;
+        let (_, len) = self.state.heap.array_info(arr_ref)?;
         let Some(idx) = self.extract_array_index_or_throw(call_stack, idx_val, len, offset)? else {
             return Ok(());
         };
-        let _elem_ty = self.types.resolve_type_token_to_element_type(
+        let _elem_ty = self.state.types.resolve_type_token_to_element_type(
             token,
             self.metadata,
             &type_args,
             &method_args,
         )?;
-        let (_, mv) = self.heap.get_array_element(arr_ref, idx)?;
+        let (_, mv) = self.state.heap.get_array_element(arr_ref, idx)?;
         current_frame_mut(call_stack)?.push(Value::from_managed(mv))
     }
 
@@ -2295,18 +3324,18 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         let Some(arr_ref) = self.expect_non_null_or_throw(call_stack, arr_val, "stelem")? else {
             return Ok(());
         };
-        let (_, len) = self.heap.array_info(arr_ref)?;
+        let (_, len) = self.state.heap.array_info(arr_ref)?;
         let Some(idx) = self.extract_array_index_or_throw(call_stack, idx_val, len, offset)? else {
             return Ok(());
         };
-        let elem_ty = self.types.resolve_type_token_to_element_type(
+        let elem_ty = self.state.types.resolve_type_token_to_element_type(
             token,
             self.metadata,
             &type_args,
             &method_args,
         )?;
         let mv = val.into_managed(&elem_ty)?;
-        self.heap.set_array_element(arr_ref, idx, mv)
+        self.state.heap.set_array_element(arr_ref, idx, mv)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -2320,9 +3349,9 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         match token.table() {
             Some(TableId::MethodDef) => {
                 // Delegate `Invoke` via non-virtual `call` (rare, e.g. sealed delegate call).
-                if let Some(owner_type) = self.types.method_owner(token)
-                    && self.types.is_subtype_of(owner_type, TypeId::DELEGATE)
-                    && let Some(desc) = self.types.method_descriptor(token)
+                if let Some(owner_type) = self.state.types.method_owner(token)
+                    && self.state.types.is_subtype_of(owner_type, TypeId::DELEGATE)
+                    && let Some(desc) = self.state.types.method_descriptor(token)
                     && desc.name == "Invoke"
                 {
                     let param_count = desc.signature.params.len();
@@ -2385,6 +3414,23 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
             Some(TableId::TypeRef) => {
                 let tr = self.metadata.type_ref(member_ref.class.row_index())?;
                 match (tr.type_namespace, tr.type_name, member_ref.name) {
+                    ("System.Threading.Tasks", "Task", "Run") => {
+                        let result_ty = method_args.first().cloned().ok_or_else(|| {
+                            ForgeError::runtime(546, "Task.Run<T> missing generic type argument")
+                        })?;
+                        self.execute_task_run(call_stack, Some(result_ty), offset)?;
+                        Ok(true)
+                    }
+                    ("System.Threading.Tasks", "Task", "WhenAll") => {
+                        let elem_ty = method_args.first().cloned().ok_or_else(|| {
+                            ForgeError::runtime(
+                                546,
+                                "Task.WhenAll<T> missing generic type argument",
+                            )
+                        })?;
+                        self.execute_task_when_all(call_stack, Some(elem_ty), offset)?;
+                        Ok(true)
+                    }
                     ("System.Threading.Tasks", "Task", "FromResult" | "FromException") => {
                         let result_ty = method_args.first().cloned().ok_or_else(|| {
                             ForgeError::runtime(
@@ -2392,7 +3438,7 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                                 format!("Task.{}<T> missing generic argument", member_ref.name),
                             )
                         })?;
-                        let closed_task_id = self.types.instantiate_generic_type_by_id(
+                        let closed_task_id = self.state.types.instantiate_generic_type_by_id(
                             TypeId::TASK_OF_T,
                             vec![result_ty.clone()],
                             self.metadata,
@@ -2443,9 +3489,9 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                         let extra_roots: Vec<GcRef> = json_arg.as_gc_ref().into_iter().collect();
                         self.maybe_collect_garbage(call_stack, &extra_roots)?;
                         let outcome = dispatch_json_deserialize(
-                            &mut self.heap,
-                            &mut self.types,
-                            &self.reflection,
+                            &mut self.state.heap,
+                            &mut self.state.types,
+                            &self.state.reflection,
                             self.metadata,
                             &target_ty,
                             json_arg,
@@ -2456,13 +3502,13 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                 }
             }
             Some(TableId::TypeSpec) => {
-                let owner_id = self.types.resolve_type_token_in_context(
+                let owner_id = self.state.types.resolve_type_token_in_context(
                     member_ref.class,
                     self.metadata,
                     &cur_type_args,
                     &cur_method_args,
                 )?;
-                if self.types.get(owner_id)?.generic_def
+                if self.state.types.get(owner_id)?.generic_def
                     == Some(TypeId::ASYNC_TASK_METHOD_BUILDER_OF_T)
                 {
                     match member_ref.name {
@@ -2508,10 +3554,11 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
             return_type: ElementType::Void,
             params: Vec::new(),
         };
-        self.types
+        self.state
+            .types
             .find_method_on_type(sm_type_id, "MoveNext", &move_next_sig)
             .or_else(|| {
-                self.types.find_method_on_type(
+                self.state.types.find_method_on_type(
                     sm_type_id,
                     "System.Runtime.CompilerServices.IAsyncStateMachine.MoveNext",
                     &move_next_sig,
@@ -2537,9 +3584,9 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
             (sm_arg, builder)
         };
         let sm_ref = self.resolve_state_machine_ref(call_stack, sm_arg, offset)?;
-        let sm_type_id = self.heap.object_type_id(sm_ref)?;
+        let sm_type_id = self.state.heap.object_type_id(sm_ref)?;
         let move_next_tok = self.find_state_machine_move_next(sm_type_id)?;
-        let sm_type_args = self.types.get(sm_type_id)?.generic_type_args.clone();
+        let sm_type_args = self.state.types.get(sm_type_id)?.generic_type_args.clone();
 
         if call_stack.len() >= self.config.max_call_depth {
             return Err(ForgeError::runtime(
@@ -2575,9 +3622,9 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
             (sm_arg, awaiter_arg, builder)
         };
         let sm_ref = self.resolve_state_machine_ref(call_stack, sm_arg, offset)?;
-        let sm_type_id = self.heap.object_type_id(sm_ref)?;
+        let sm_type_id = self.state.heap.object_type_id(sm_ref)?;
         let move_next_tok = self.find_state_machine_move_next(sm_type_id)?;
-        let sm_type_args = self.types.get(sm_type_id)?.generic_type_args.clone();
+        let sm_type_args = self.state.types.get(sm_type_id)?.generic_type_args.clone();
 
         let awaited_val = match awaiter_arg {
             Value::LocalRef(_) | Value::ArgRef(_) | Value::FieldRef(_, _) => {
@@ -2586,17 +3633,27 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
             other => other,
         };
         let awaited_task_ref = awaited_val.expect_non_null_ref("AwaitUnsafeOnCompleted awaiter")?;
-        let (_, state, _, _) = self.heap.task_info(awaited_task_ref)?;
+        let (_, state, _, _) = self.state.heap.task_info(awaited_task_ref)?;
 
         if state == TaskState::Pending {
-            self.pending_continuations
+            let cont = PendingContinuation {
+                state_machine: sm_ref,
+                move_next_token: move_next_tok,
+                type_args: sm_type_args,
+            };
+            if self.threads.has_task_latch(awaited_task_ref) {
+                self.pending_step_override =
+                    Some(StepOutcome::Block(BlockingAction::WaitTaskForAsyncResume {
+                        task_ref: awaited_task_ref,
+                        continuation: cont,
+                    }));
+                return Ok(());
+            }
+            self.state
+                .pending_continuations
                 .entry(awaited_task_ref)
                 .or_default()
-                .push(PendingContinuation {
-                    state_machine: sm_ref,
-                    move_next_token: move_next_tok,
-                    type_args: sm_type_args,
-                });
+                .push(cont);
             return Ok(());
         }
 
@@ -2648,7 +3705,7 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         };
 
         if !has_this
-            && let Some(owner_type) = self.types.method_owner(token)
+            && let Some(owner_type) = self.state.types.method_owner(token)
             && self.trigger_cctor_if_needed(call_stack, caller_pc, owner_type, Some(token))?
         {
             return Ok(());
@@ -2675,11 +3732,12 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         }
         args.reverse();
 
-        // Tiered hot-method promotion for non-generic static MethodDefs.
+        // Tiered hot-method promotion for non-generic static MethodDefs (single-threaded only).
         if !has_this
             && !is_cctor
             && type_args.is_empty()
             && method_args.is_empty()
+            && self.state.active_worker_threads == 0
             && let Some((assembly_hash, assembly_len, tiered_cfg)) = self
                 .tiered
                 .as_ref()
@@ -2696,7 +3754,12 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                         .prepare_call(key, tiered_cfg, self.pe, self.metadata)?
                 };
                 if decision == TierDecision::ExecuteTier1 {
-                    let needed_cctors = self.collect_uninitialized_cctor_owners_for_key(key)?;
+                    let needed_cctors = collect_uninitialized_cctor_owners(
+                        &self.state.types,
+                        &self.state.statics,
+                        self.tiered.as_deref(),
+                        key,
+                    )?;
                     if let Some(&owner_to_init) = needed_cctors.first() {
                         // Restore caller's evaluation stack and run `.cctor` before entering Tier 1.
                         {
@@ -2714,16 +3777,20 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                         return Ok(());
                     }
 
-                    let field_descs = self.resolve_compiled_static_fields_for_key(key)?;
+                    let field_descs = resolve_compiled_static_fields(
+                        &self.state.types,
+                        self.tiered.as_deref(),
+                        key,
+                    )?;
                     let mut external_roots = Vec::new();
                     for frame in call_stack.iter() {
                         frame.collect_roots(&mut external_roots);
                     }
-                    for plan in &self.unwind_stack {
+                    for plan in self.unwind_stack.iter() {
                         external_roots.push(plan.exception_ref);
                     }
-                    external_roots.extend(self.interned_strings.values().copied());
-                    external_roots.extend(self.interned_types.values().copied());
+                    external_roots.extend(self.state.interned_strings.values().copied());
+                    external_roots.extend(self.state.interned_types.values().copied());
 
                     let (invoke_res, safepoint_cycles, safepoint_reclaimed) = {
                         let Some(tiered) = self.tiered.as_mut() else {
@@ -2737,12 +3804,12 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                             ));
                         };
                         let mut ctx = JitRuntimeContext::new(
-                            &mut self.heap,
-                            &mut self.statics,
+                            &mut self.state.heap,
+                            &mut self.state.statics,
                             &field_descs,
                             &external_roots,
                         )
-                        .with_type_table(&self.types)
+                        .with_type_table(&self.state.types)
                         .with_force_collect_once(force_gc);
                         let res = compiled.invoke_with_context(&jit_args, &mut ctx);
                         (
@@ -2762,7 +3829,7 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                         tiered.all_tier1_unwinds_verified &= unwind_ok;
                     }
                     if safepoint_cycles > 0 {
-                        let heap = &self.heap;
+                        let heap = &self.state.heap;
                         self.monitors.release_dead_objects(|r| heap.is_live(r));
                     }
 
@@ -2821,7 +3888,7 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         md_row: &MethodDefRow<'_>,
         offset: usize,
     ) -> Result<()> {
-        if let Some(owner_type) = self.types.method_owner(token)
+        if let Some(owner_type) = self.state.types.method_owner(token)
             && self.trigger_cctor_if_needed(call_stack, caller_pc, owner_type, Some(token))?
         {
             return Ok(());
@@ -2890,7 +3957,7 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                 }
                 (Value::Null, ElementType::String) => PInvokeArg::NullPtr,
                 (Value::ObjectRef(str_ref), ElementType::String) => {
-                    let text = self.heap.get_string(str_ref)?.to_owned();
+                    let text = self.state.heap.get_string(str_ref)?.to_owned();
                     if interop_charset.uses_wide_strings() {
                         PInvokeArg::Utf16Z(text)
                     } else {
@@ -2993,9 +4060,9 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         match token.table() {
             Some(TableId::MethodDef) => {
                 // Delegate `Invoke` via `callvirt` (`op(x, y)`).
-                if let Some(owner_type) = self.types.method_owner(token)
-                    && self.types.is_subtype_of(owner_type, TypeId::DELEGATE)
-                    && let Some(desc) = self.types.method_descriptor(token)
+                if let Some(owner_type) = self.state.types.method_owner(token)
+                    && self.state.types.is_subtype_of(owner_type, TypeId::DELEGATE)
+                    && let Some(desc) = self.state.types.method_descriptor(token)
                     && desc.name == "Invoke"
                 {
                     let param_count = desc.signature.params.len();
@@ -3030,9 +4097,14 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                 else {
                     return Ok(());
                 };
-                let runtime_type = self.heap.object_type_id(receiver_ref)?;
-                let target = self.types.resolve_virtual_call(runtime_type, token)?;
-                let runtime_type_args = self.types.get(runtime_type)?.generic_type_args.clone();
+                let runtime_type = self.state.heap.object_type_id(receiver_ref)?;
+                let target = self.state.types.resolve_virtual_call(runtime_type, token)?;
+                let runtime_type_args = self
+                    .state
+                    .types
+                    .get(runtime_type)?
+                    .generic_type_args
+                    .clone();
 
                 match target {
                     VTableTarget::MethodDef(resolved_token) => {
@@ -3087,8 +4159,9 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                 else {
                     return Ok(());
                 };
-                let runtime_type = self.heap.object_type_id(receiver_ref)?;
+                let runtime_type = self.state.heap.object_type_id(receiver_ref)?;
                 let resolved_tok = match self
+                    .state
                     .types
                     .resolve_virtual_call(runtime_type, target.method_token)?
                 {
@@ -3113,7 +4186,7 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
             }
             Some(TableId::MemberRef) => {
                 if let Some(ctok) = constrained_token {
-                    self.pending_constrained = Some(ctok);
+                    *self.pending_constrained = Some(ctok);
                 }
                 self.invoke_member_ref(call_stack, caller_pc, token, true, offset)
             }
@@ -3147,8 +4220,9 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         else {
             return Ok(());
         };
-        let (_, bound_target, method_handle) = self.heap.get_delegate(del_ref)?;
+        let (_, bound_target, method_handle) = self.state.heap.get_delegate(del_ref)?;
         let target = self
+            .state
             .method_targets
             .get(usize::try_from(method_handle.raw()).unwrap_or(usize::MAX))
             .cloned()
@@ -3165,7 +4239,7 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
             .signature
             .has_this;
         if !callee_has_this
-            && let Some(owner_type) = self.types.method_owner(target.method_token)
+            && let Some(owner_type) = self.state.types.method_owner(target.method_token)
             && self.trigger_cctor_if_needed(
                 call_stack,
                 caller_pc,
@@ -3235,7 +4309,7 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                 frame.method_args().to_vec(),
             )
         };
-        let elem = self.types.resolve_type_token_to_element_type(
+        let elem = self.state.types.resolve_type_token_to_element_type(
             constrained_tok,
             self.metadata,
             &type_args,
@@ -3244,7 +4318,7 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         if let Some(box_ty) = primitive_box_type_id(&elem) {
             let mv = raw_val.into_managed(&elem)?;
             self.maybe_collect_garbage(call_stack, &[])?;
-            let boxed = self.heap.alloc_boxed(box_ty, mv)?;
+            let boxed = self.state.heap.alloc_boxed(box_ty, mv)?;
             Ok(Value::ObjectRef(boxed))
         } else {
             Ok(raw_val)
@@ -3270,13 +4344,13 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                         if receiver == other_ref {
                             true
                         } else if let (Ok(s1), Ok(s2)) = (
-                            self.heap.get_string(receiver),
-                            self.heap.get_string(other_ref),
+                            self.state.heap.get_string(receiver),
+                            self.state.heap.get_string(other_ref),
                         ) {
                             s1 == s2
                         } else if let (Ok((t1, v1)), Ok((t2, v2))) = (
-                            self.heap.get_boxed(receiver),
-                            self.heap.get_boxed(other_ref),
+                            self.state.heap.get_boxed(receiver),
+                            self.state.heap.get_boxed(other_ref),
                         ) {
                             t1 == t2 && v1 == v2
                         } else {
@@ -3302,6 +4376,7 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         self.run_corelib(call_stack, |ctx| corelib_default_to_string(ctx, receiver))
     }
 
+    #[allow(clippy::too_many_lines)]
     fn execute_ret(&mut self, call_stack: &mut Vec<CallFrame>) -> Result<StepOutcome> {
         let mut frame = call_stack.pop().ok_or_else(|| {
             ForgeError::runtime(515, "interpreter internal error: empty call stack on ret")
@@ -3349,7 +4424,9 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
 
         match frame.completion().clone() {
             FrameCompletion::MarkCctorInitialized(type_id) => {
-                self.statics.mark_cctor_initialized(type_id);
+                self.state.statics.mark_cctor_initialized(type_id);
+                self.state.cctor_owners.remove(&type_id);
+                self.threads.mark_cctor_initialized(type_id);
                 if call_stack.is_empty() {
                     return Ok(StepOutcome::Returned(None));
                 }
@@ -3362,10 +4439,13 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                     }
                     None => String::new(),
                 };
+                if !text.is_empty() {
+                    self.state.pending_stdout.push(text);
+                }
                 if newline {
-                    self.host_io.write_stdout_line(&text)?;
-                } else {
-                    self.host_io.write_stdout(&text)?;
+                    self.state
+                        .pending_stdout
+                        .push(String::from(PLATFORM_NEWLINE));
                 }
                 if call_stack.is_empty() {
                     return Ok(StepOutcome::Returned(None));
@@ -3379,7 +4459,7 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                     if let Some(box_ty) = primitive_box_type_id(&expected_ret_ty) {
                         let mv = val.into_managed(&expected_ret_ty)?;
                         self.maybe_collect_garbage(call_stack, &[])?;
-                        let boxed_ref = self.heap.alloc_boxed(box_ty, mv)?;
+                        let boxed_ref = self.state.heap.alloc_boxed(box_ty, mv)?;
                         Value::ObjectRef(boxed_ref)
                     } else {
                         val
@@ -3428,16 +4508,19 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                 let frame = current_frame_mut(call_stack)?;
                 (frame.type_args().to_vec(), frame.method_args().to_vec())
             };
-            let owner_type_id = self.types.resolve_type_token_in_context(
+            let owner_type_id = self.state.types.resolve_type_token_in_context(
                 member_ref.class,
                 self.metadata,
                 &cur_type_args,
                 &cur_method_args,
             )?;
-            self.statics.ensure_type(self.types.get(owner_type_id)?);
+            self.state
+                .statics
+                .ensure_type(self.state.types.get(owner_type_id)?);
 
-            if self.types.get(owner_type_id)?.generic_def == Some(TypeId::LIST) {
+            if self.state.types.get(owner_type_id)?.generic_def == Some(TypeId::LIST) {
                 let elem_ty = self
+                    .state
                     .types
                     .get(owner_type_id)?
                     .generic_type_args
@@ -3459,9 +4542,9 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                 }
             }
 
-            if self.types.get(owner_type_id)?.generic_def == Some(TypeId::DICTIONARY) {
+            if self.state.types.get(owner_type_id)?.generic_def == Some(TypeId::DICTIONARY) {
                 let (key_ty, val_ty) = {
-                    let gargs = &self.types.get(owner_type_id)?.generic_type_args;
+                    let gargs = &self.state.types.get(owner_type_id)?.generic_type_args;
                     let key = gargs.first().cloned().ok_or_else(|| {
                         ForgeError::runtime(
                             546,
@@ -3494,9 +4577,22 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                 }
             }
 
-            if self.types.get(owner_type_id)?.generic_def == Some(TypeId::TASK_OF_T) {
+            if self.state.types.get(owner_type_id)?.generic_def == Some(TypeId::TASK_OF_T) {
                 let (receiver, _core_args) =
                     pop_core_receiver_and_args(call_stack, sig.params.len())?;
+                if matches!(member_ref.name, "get_Result" | "Wait")
+                    && sig.params.is_empty()
+                    && let Some(task_ref) =
+                        self.resolve_pending_background_task(call_stack, receiver, offset)?
+                {
+                    self.pending_step_override =
+                        Some(StepOutcome::Block(if member_ref.name == "get_Result" {
+                            BlockingAction::WaitTaskForResult { task_ref }
+                        } else {
+                            BlockingAction::WaitTaskForWait { task_ref }
+                        }));
+                    return Ok(());
+                }
                 let outcome = self.run_corelib(call_stack, |ctx| {
                     dispatch_task_of_t_instance(ctx, member_ref.name, &sig, receiver)
                 })?;
@@ -3505,9 +4601,22 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                 }
             }
 
-            if self.types.get(owner_type_id)?.generic_def == Some(TypeId::TASK_AWAITER_OF_T) {
+            if self.state.types.get(owner_type_id)?.generic_def == Some(TypeId::TASK_AWAITER_OF_T) {
                 let (receiver, _core_args) =
                     pop_core_receiver_and_args(call_stack, sig.params.len())?;
+                if member_ref.name == "GetResult"
+                    && sig.params.is_empty()
+                    && let Some(task_ref) =
+                        self.resolve_pending_background_task(call_stack, receiver, offset)?
+                {
+                    self.pending_step_override = Some(StepOutcome::Block(
+                        BlockingAction::WaitTaskForAwaiterGetResult {
+                            task_ref,
+                            is_generic: true,
+                        },
+                    ));
+                    return Ok(());
+                }
                 let outcome = self.run_corelib(call_stack, |ctx| {
                     dispatch_task_awaiter_instance(ctx, member_ref.name, true, &sig, receiver)
                 })?;
@@ -3516,10 +4625,11 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                 }
             }
 
-            if self.types.get(owner_type_id)?.generic_def
+            if self.state.types.get(owner_type_id)?.generic_def
                 == Some(TypeId::ASYNC_TASK_METHOD_BUILDER_OF_T)
             {
                 let result_ty = self
+                    .state
                     .types
                     .get(owner_type_id)?
                     .generic_type_args
@@ -3531,7 +4641,7 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                             "AsyncTaskMethodBuilder<T> missing generic type argument",
                         )
                     })?;
-                let closed_task_id = self.types.instantiate_generic_type_by_id(
+                let closed_task_id = self.state.types.instantiate_generic_type_by_id(
                     TypeId::TASK_OF_T,
                     vec![result_ty.clone()],
                     self.metadata,
@@ -3570,13 +4680,17 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                 }
             }
 
-            if self.types.is_subtype_of(owner_type_id, TypeId::DELEGATE)
+            if self
+                .state
+                .types
+                .is_subtype_of(owner_type_id, TypeId::DELEGATE)
                 && member_ref.name == "Invoke"
             {
                 return self.invoke_delegate(call_stack, caller_pc, sig.params.len(), offset);
             }
 
             let target_method_tok = self
+                .state
                 .types
                 .find_method_on_type(owner_type_id, member_ref.name, &sig)
                 .ok_or_else(|| {
@@ -3589,7 +4703,12 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                     )
                     .with_context(format!("token={token}, offset=0x{offset:04X}"))
                 })?;
-            let callee_type_args = self.types.get(owner_type_id)?.generic_type_args.clone();
+            let callee_type_args = self
+                .state
+                .types
+                .get(owner_type_id)?
+                .generic_type_args
+                .clone();
 
             if !is_virtual || !sig.has_this {
                 return self.invoke_method_def(
@@ -3619,14 +4738,20 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
             else {
                 return Ok(());
             };
-            let runtime_type = self.heap.object_type_id(receiver_ref)?;
-            let runtime_type_args = self.types.get(runtime_type)?.generic_type_args.clone();
+            let runtime_type = self.state.heap.object_type_id(receiver_ref)?;
+            let runtime_type_args = self
+                .state
+                .types
+                .get(runtime_type)?
+                .generic_type_args
+                .clone();
             let final_type_args = if runtime_type_args.is_empty() {
                 callee_type_args
             } else {
                 runtime_type_args
             };
             match self
+                .state
                 .types
                 .resolve_virtual_call(runtime_type, target_method_tok)?
             {
@@ -3678,8 +4803,24 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
             format!("{}.{}", type_ref.type_namespace, type_ref.type_name)
         };
 
-        // Instance MemberRef intrinsics (`System.Object`, `System.String`, `System.Exception`).
+        // Instance MemberRef intrinsics (`System.Object`, `System.String`, `System.Exception`,
+        // `System.Threading.Thread`, `System.Action`, `System.Threading.ThreadStart`).
         if sig.has_this && sig.generic_param_count == 0 {
+            if matches!(
+                (type_ref.type_namespace, type_ref.type_name),
+                ("System", "Action") | ("System.Threading", "ThreadStart")
+            ) && member_ref.name == "Invoke"
+            {
+                return self.invoke_delegate(call_stack, caller_pc, sig.params.len(), offset);
+            }
+
+            if type_ref.type_namespace == "System.Threading"
+                && type_ref.type_name == "Thread"
+                && self.try_dispatch_thread_instance(call_stack, member_ref.name, &sig, offset)?
+            {
+                return Ok(());
+            }
+
             // `System.Runtime.CompilerServices.IAsyncStateMachine` interface calls.
             if type_ref.type_namespace == "System.Runtime.CompilerServices"
                 && type_ref.type_name == "IAsyncStateMachine"
@@ -3693,9 +4834,10 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                         }
                         let sm_ref =
                             self.resolve_state_machine_ref(call_stack, receiver, offset)?;
-                        let sm_type_id = self.heap.object_type_id(sm_ref)?;
+                        let sm_type_id = self.state.heap.object_type_id(sm_ref)?;
                         let move_next_tok = self.find_state_machine_move_next(sm_type_id)?;
-                        let sm_type_args = self.types.get(sm_type_id)?.generic_type_args.clone();
+                        let sm_type_args =
+                            self.state.types.get(sm_type_id)?.generic_type_args.clone();
                         if call_stack.len() >= self.config.max_call_depth {
                             return Err(ForgeError::runtime(
                                 514,
@@ -3764,7 +4906,7 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                                 ));
                             }
                         };
-                        set_exception_message(&mut self.heap, this_ref, msg_ref)?;
+                        set_exception_message(&mut self.state.heap, this_ref, msg_ref)?;
                         return Ok(());
                     }
                     _ => {}
@@ -3791,15 +4933,16 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                     return Ok(());
                 };
                 if let Ok(ManagedValue::Object(existing_msg)) = self
+                    .state
                     .heap
                     .get_field(this_ref, forge_cts::EXCEPTION_MESSAGE_FIELD_SLOT)
                 {
                     current_frame_mut(call_stack)?.push(Value::ObjectRef(existing_msg))?;
                     return Ok(());
                 }
-                let text = exception_message(&self.heap, &self.types, this_ref)?;
+                let text = exception_message(&self.state.heap, &self.state.types, this_ref)?;
                 self.maybe_collect_garbage(call_stack, &[this_ref])?;
-                let msg_ref = self.heap.alloc_string(text)?;
+                let msg_ref = self.state.heap.alloc_string(text)?;
                 current_frame_mut(call_stack)?.push(Value::ObjectRef(msg_ref))?;
                 return Ok(());
             }
@@ -3829,8 +4972,10 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                     else {
                         return Ok(());
                     };
-                    let runtime_type = self.heap.object_type_id(this_ref)?;
-                    self.reflection.ensure_type(&self.types, runtime_type);
+                    let runtime_type = self.state.heap.object_type_id(this_ref)?;
+                    self.state
+                        .reflection
+                        .ensure_type(&self.state.types, runtime_type);
                     let rt_ref = self.intern_runtime_type_ref(call_stack, runtime_type)?;
                     current_frame_mut(call_stack)?.push(Value::ObjectRef(rt_ref))?;
                     return Ok(());
@@ -3850,8 +4995,9 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                         return Ok(());
                     };
                     if is_virtual {
-                        let runtime_type = self.heap.object_type_id(this_ref)?;
+                        let runtime_type = self.state.heap.object_type_id(this_ref)?;
                         match self
+                            .state
                             .types
                             .resolve_object_virtual(runtime_type, ObjectIntrinsic::ToString)?
                         {
@@ -3865,8 +5011,12 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                                         ),
                                     ));
                                 }
-                                let rt_type_args =
-                                    self.types.get(runtime_type)?.generic_type_args.clone();
+                                let rt_type_args = self
+                                    .state
+                                    .types
+                                    .get(runtime_type)?
+                                    .generic_type_args
+                                    .clone();
                                 let frame = self.prepare_frame_with_generics(
                                     override_tok,
                                     vec![Value::ObjectRef(this_ref)],
@@ -3913,8 +5063,9 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                         return Ok(());
                     };
                     if is_virtual {
-                        let runtime_type = self.heap.object_type_id(this_ref)?;
+                        let runtime_type = self.state.heap.object_type_id(this_ref)?;
                         if let VTableTarget::MethodDef(override_tok) = self
+                            .state
                             .types
                             .resolve_object_virtual(runtime_type, ObjectIntrinsic::Equals)?
                         {
@@ -3955,8 +5106,9 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                         return Ok(());
                     };
                     if is_virtual {
-                        let runtime_type = self.heap.object_type_id(this_ref)?;
+                        let runtime_type = self.state.heap.object_type_id(this_ref)?;
                         if let VTableTarget::MethodDef(override_tok) = self
+                            .state
                             .types
                             .resolve_object_virtual(runtime_type, ObjectIntrinsic::GetHashCode)?
                         {
@@ -3987,12 +5139,12 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
             // `System.Net.Http.HttpClient` and `HttpContent` async methods need closed `Task<T>` TypeIds.
             if type_ref.type_namespace == "System.Net.Http" && type_ref.type_name == "HttpClient" {
                 let task_type_id = match member_ref.name {
-                    "GetStringAsync" => self.types.instantiate_generic_type_by_id(
+                    "GetStringAsync" => self.state.types.instantiate_generic_type_by_id(
                         TypeId::TASK_OF_T,
                         vec![ElementType::String],
                         self.metadata,
                     )?,
-                    "GetAsync" => self.types.instantiate_generic_type_by_id(
+                    "GetAsync" => self.state.types.instantiate_generic_type_by_id(
                         TypeId::TASK_OF_T,
                         vec![ElementType::Object],
                         self.metadata,
@@ -4019,7 +5171,7 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
             }
 
             if type_ref.type_namespace == "System.Net.Http" && type_ref.type_name == "HttpContent" {
-                let task_string_id = self.types.instantiate_generic_type_by_id(
+                let task_string_id = self.state.types.instantiate_generic_type_by_id(
                     TypeId::TASK_OF_T,
                     vec![ElementType::String],
                     self.metadata,
@@ -4071,7 +5223,9 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
             }
 
             // Delegate remaining CoreLib instance intrinsics (`System.String`,
-            // `System.Text.StringBuilder`, primitive `.ToString()`) to `forge-corelib`.
+            // `System.Text.StringBuilder`, `Task`, `TaskAwaiter`, primitive `.ToString()`)
+            // to `forge-corelib`, intercepting blocking `Task.Wait` / `TaskAwaiter.GetResult`
+            // on pending background tasks BEFORE acquiring/holding Level 1 across a wait!
             if let Some((mut receiver, core_args)) =
                 try_pop_core_receiver_and_args(call_stack, sig.params.len())?
             {
@@ -4082,6 +5236,34 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                         ctok,
                     )?;
                     receiver = mat.to_core_value()?;
+                }
+                if type_ref.type_namespace == "System.Threading.Tasks"
+                    && type_ref.type_name == "Task"
+                    && member_ref.name == "Wait"
+                    && sig.params.is_empty()
+                    && let Some(task_ref) =
+                        self.resolve_pending_background_task(call_stack, receiver, offset)?
+                {
+                    self.pending_step_override =
+                        Some(StepOutcome::Block(BlockingAction::WaitTaskForWait {
+                            task_ref,
+                        }));
+                    return Ok(());
+                }
+                if type_ref.type_namespace == "System.Runtime.CompilerServices"
+                    && type_ref.type_name == "TaskAwaiter"
+                    && member_ref.name == "GetResult"
+                    && sig.params.is_empty()
+                    && let Some(task_ref) =
+                        self.resolve_pending_background_task(call_stack, receiver, offset)?
+                {
+                    self.pending_step_override = Some(StepOutcome::Block(
+                        BlockingAction::WaitTaskForAwaiterGetResult {
+                            task_ref,
+                            is_generic: false,
+                        },
+                    ));
+                    return Ok(());
                 }
                 let outcome = self.run_corelib(call_stack, |ctx| {
                     dispatch_instance_method(
@@ -4101,9 +5283,38 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         }
 
         // Static MemberRef intrinsics (`System.Console`, `System.String`, `System.Threading.Monitor`,
+        // `System.Threading.Interlocked`, `System.Threading.Thread`, `System.Threading.Tasks.Task`,
         // `System.Math`, `System.Environment`, `System.Object`, `System.Type`, `JsonSerializer`,
-        // `RuntimeHelpers.InitializeArray`) via `forge-corelib`.
+        // `RuntimeHelpers.InitializeArray`) via `forge-corelib` / multi-threaded runtime hooks.
         if !sig.has_this && sig.generic_param_count == 0 {
+            if type_ref.type_namespace == "System.Threading"
+                && type_ref.type_name == "Monitor"
+                && self.try_intercept_blocking_monitor(call_stack, member_ref.name, &sig, offset)?
+            {
+                return Ok(());
+            }
+
+            if type_ref.type_namespace == "System.Threading"
+                && type_ref.type_name == "Thread"
+                && self.try_dispatch_thread_static(call_stack, member_ref.name, &sig, offset)?
+            {
+                return Ok(());
+            }
+
+            if type_ref.type_namespace == "System.Threading.Tasks" && type_ref.type_name == "Task" {
+                match (member_ref.name, sig.params.as_slice()) {
+                    ("Run", [_]) => {
+                        self.execute_task_run(call_stack, None, offset)?;
+                        return Ok(());
+                    }
+                    ("WhenAll", [_]) => {
+                        self.execute_task_when_all(call_stack, None, offset)?;
+                        return Ok(());
+                    }
+                    _ => {}
+                }
+            }
+
             if type_ref.type_namespace == "System.Runtime.CompilerServices"
                 && type_ref.type_name == "RuntimeHelpers"
                 && member_ref.name == "InitializeArray"
@@ -4145,14 +5356,14 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                     )
                 })?;
                 let raw_data = self.pe.slice_from_rva(rva)?;
-                let (elem_kind, len) = self.heap.array_info(arr_ref)?;
+                let (elem_kind, len) = self.state.heap.array_info(arr_ref)?;
                 match elem_kind {
                     ArrayElementKind::Bool => {
                         for idx in 0..len {
                             let byte = *raw_data.get(idx).ok_or_else(|| {
                                 ForgeError::runtime(541, "truncated FieldRVA bool array data")
                             })?;
-                            self.heap.set_array_element(
+                            self.state.heap.set_array_element(
                                 arr_ref,
                                 idx,
                                 ManagedValue::Bool(byte != 0),
@@ -4166,8 +5377,11 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                                 ForgeError::runtime(541, "truncated FieldRVA int32 array data")
                             })?;
                             let v = i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-                            self.heap
-                                .set_array_element(arr_ref, idx, ManagedValue::I32(v))?;
+                            self.state.heap.set_array_element(
+                                arr_ref,
+                                idx,
+                                ManagedValue::I32(v),
+                            )?;
                         }
                     }
                     ArrayElementKind::I64 => {
@@ -4180,8 +5394,11 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                                 bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5],
                                 bytes[6], bytes[7],
                             ]);
-                            self.heap
-                                .set_array_element(arr_ref, idx, ManagedValue::I64(v))?;
+                            self.state.heap.set_array_element(
+                                arr_ref,
+                                idx,
+                                ManagedValue::I64(v),
+                            )?;
                         }
                     }
                     other => {
@@ -4274,23 +5491,28 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         F: FnOnce(&mut CoreLibContext<'_>, &ReflectionRegistry) -> Result<T>,
     {
         let mut host = InterpreterCoreHost {
-            host_io: &mut self.host_io,
+            pending_stdout: &mut self.state.pending_stdout,
             call_stack,
-            statics: &self.statics,
-            interned_strings: &self.interned_strings,
-            interned_types: &mut self.interned_types,
-            unwind_stack: &self.unwind_stack,
-            pending_continuations: &self.pending_continuations,
+            types: &self.state.types,
+            statics: &mut self.state.statics,
+            interned_strings: &self.state.interned_strings,
+            interned_types: &mut self.state.interned_types,
+            thread_objects: &self.state.thread_objects,
+            pinned_worker_roots: &self.state.pinned_worker_roots,
+            uncaught_thread_exceptions: &self.state.uncaught_thread_exceptions,
+            active_worker_threads: self.state.active_worker_threads,
+            unwind_stack: self.unwind_stack,
+            pending_continuations: &self.state.pending_continuations,
         };
         let mut ctx = CoreLibContext {
-            heap: &mut self.heap,
-            types: &self.types,
-            monitors: &mut self.monitors,
+            heap: &mut self.state.heap,
+            types: &self.state.types,
+            monitors: self.monitors,
             thread_id: self.thread_id,
             host: &mut host,
         };
-        let result = f(&mut ctx, &self.reflection);
-        let heap = &self.heap;
+        let result = f(&mut ctx, &self.state.reflection);
+        let heap = &self.state.heap;
         self.monitors.release_dead_objects(|r| heap.is_live(r));
         result
     }
@@ -4300,20 +5522,27 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         call_stack: &[CallFrame],
         type_id: TypeId,
     ) -> Result<GcRef> {
-        if let Some(&existing) = self.interned_types.get(&type_id)
-            && self.heap.is_live(existing)
+        if let Some(&existing) = self.state.interned_types.get(&type_id)
+            && self.state.heap.is_live(existing)
         {
             return Ok(existing);
         }
         let full_name = self
+            .state
             .reflection
             .get_by_type_id(type_id)
             .map(|rt| rt.full_name.clone())
-            .or_else(|| self.types.get(type_id).ok().map(|d| d.full_name.clone()))
+            .or_else(|| {
+                self.state
+                    .types
+                    .get(type_id)
+                    .ok()
+                    .map(|d| d.full_name.clone())
+            })
             .ok_or_else(|| ForgeError::runtime(546, format!("unknown runtime TypeId {type_id}")))?;
         self.maybe_collect_garbage(call_stack, &[])?;
-        let rt_ref = self.heap.alloc_runtime_type(type_id, full_name)?;
-        self.interned_types.insert(type_id, rt_ref);
+        let rt_ref = self.state.heap.alloc_runtime_type(type_id, full_name)?;
+        self.state.interned_types.insert(type_id, rt_ref);
         Ok(rt_ref)
     }
 
@@ -4349,10 +5578,11 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                     ));
                 }
                 let rt_type_args = self
+                    .state
                     .heap
                     .object_type_id(receiver)
                     .ok()
-                    .and_then(|id| self.types.get(id).ok())
+                    .and_then(|id| self.state.types.get(id).ok())
                     .map_or_default(|d| d.generic_type_args.clone());
                 let frame = self
                     .prepare_frame_with_generics(
@@ -4370,7 +5600,7 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                 Ok(true)
             }
             CoreLibOutcome::TaskSettled(task_ref) => {
-                if let Some(conts) = self.pending_continuations.remove(&task_ref) {
+                if let Some(conts) = self.state.pending_continuations.remove(&task_ref) {
                     for cont in conts.into_iter().rev() {
                         if call_stack.len() >= self.config.max_call_depth {
                             return Err(ForgeError::runtime(
@@ -4411,9 +5641,15 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                 let mut final_args =
                     Vec::with_capacity(args.len() + usize::from(receiver.is_some()));
                 let (resolved_token, type_args) = if let Some(recv_ref) = receiver {
-                    let runtime_type = self.heap.object_type_id(recv_ref)?;
-                    let rt_type_args = self.types.get(runtime_type)?.generic_type_args.clone();
+                    let runtime_type = self.state.heap.object_type_id(recv_ref)?;
+                    let rt_type_args = self
+                        .state
+                        .types
+                        .get(runtime_type)?
+                        .generic_type_args
+                        .clone();
                     match self
+                        .state
                         .types
                         .resolve_virtual_call(runtime_type, method_token)?
                     {
@@ -4429,16 +5665,13 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                                 let top = current_frame_mut(call_stack)?.pop()?;
                                 let mv = top.into_managed(&return_type)?;
                                 self.maybe_collect_garbage(call_stack, &[])?;
-                                let boxed = self.heap.alloc_boxed(box_ty, mv)?;
+                                let boxed = self.state.heap.alloc_boxed(box_ty, mv)?;
                                 current_frame_mut(call_stack)?.push(Value::ObjectRef(boxed))?;
                             }
                             return Ok(true);
                         }
                     }
                 } else {
-                    if let Some(owner_type) = self.types.method_owner(method_token) {
-                        self.run_cctor_synchronously(owner_type)?;
-                    }
                     (method_token, Vec::new())
                 };
 
@@ -4450,13 +5683,29 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                     .prepare_frame_with_generics(resolved_token, final_args, type_args, Vec::new())?
                     .with_completion(FrameCompletion::BoxReflectionReturn(return_type));
                 call_stack.push(frame);
+                if receiver.is_none()
+                    && let Some(owner_type) = self.state.types.method_owner(method_token)
+                    && let Some(cctor_tok) = self
+                        .state
+                        .statics
+                        .needs_cctor(&self.state.types, owner_type)
+                    && cctor_tok != method_token
+                {
+                    self.state.statics.mark_cctor_running(owner_type);
+                    self.state.cctor_owners.insert(owner_type, self.thread_id);
+                    self.threads.register_cctor(owner_type);
+                    let cctor_frame = self
+                        .prepare_frame(cctor_tok, Vec::new())?
+                        .with_completion(FrameCompletion::MarkCctorInitialized(owner_type));
+                    call_stack.push(cctor_frame);
+                }
                 Ok(true)
             }
         }
     }
 
     fn method_def_call_info(&self, token: MetadataToken) -> Result<(bool, usize, String)> {
-        if let Some(desc) = self.types.method_descriptor(token) {
+        if let Some(desc) = self.state.types.method_descriptor(token) {
             return Ok((
                 desc.signature.has_this,
                 desc.signature.params.len(),
@@ -4471,7 +5720,7 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
     fn extract_string_or_empty(&self, value: Value, context: &str) -> Result<String> {
         match value {
             Value::Null => Ok(String::new()),
-            Value::ObjectRef(id) => Ok(self.heap.get_string(id)?.to_owned()),
+            Value::ObjectRef(id) => Ok(self.state.heap.get_string(id)?.to_owned()),
             other => Err(ForgeError::runtime(
                 509,
                 format!("expected System.String or null, found {other}"),
@@ -4485,13 +5734,13 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         call_stack: &[CallFrame],
         token: MetadataToken,
     ) -> Result<GcRef> {
-        if let Some(&existing) = self.interned_strings.get(&token) {
+        if let Some(&existing) = self.state.interned_strings.get(&token) {
             return Ok(existing);
         }
         self.maybe_collect_garbage(call_stack, &[])?;
         let decoded = self.metadata.user_string_by_token(token)?;
-        let gc_ref = self.heap.alloc_string(decoded)?;
-        self.interned_strings.insert(token, gc_ref);
+        let gc_ref = self.state.heap.alloc_string(decoded)?;
+        self.state.interned_strings.insert(token, gc_ref);
         Ok(gc_ref)
     }
 
@@ -4587,7 +5836,12 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
     ) -> Result<()> {
         self.maybe_collect_garbage(call_stack, &[])?;
         let msg = custom_message.unwrap_or(kind.default_message());
-        let ex_ref = allocate_exception(&mut self.heap, &self.types, kind.type_id(), Some(msg))?;
+        let ex_ref = allocate_exception(
+            &mut self.state.heap,
+            &self.state.types,
+            kind.type_id(),
+            Some(msg),
+        )?;
         self.dispatch_managed_exception(call_stack, ex_ref)
     }
 
@@ -4596,7 +5850,7 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         call_stack: &mut Vec<CallFrame>,
         ex_ref: GcRef,
     ) -> Result<()> {
-        let thrown_type = self.heap.object_type_id(ex_ref)?;
+        let thrown_type = self.state.heap.object_type_id(ex_ref)?;
         let views: Vec<EhFrameView<'_>> = call_stack
             .iter()
             .enumerate()
@@ -4607,16 +5861,18 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
             })
             .collect();
 
-        match ExceptionDispatcher::plan_throw(&views, thrown_type, ex_ref, &self.types) {
+        match ExceptionDispatcher::plan_throw(&views, thrown_type, ex_ref, &self.state.types) {
             ThrowResolution::Unhandled {
                 exception_ref,
                 exception_type,
             } => {
+                *self.unhandled_exception = Some(exception_ref);
                 let type_name = self
+                    .state
                     .types
                     .get(exception_type)
                     .map_or("System.Exception", |d| d.full_name.as_str());
-                let msg = exception_message(&self.heap, &self.types, exception_ref)?;
+                let msg = exception_message(&self.state.heap, &self.state.types, exception_ref)?;
                 Err(ForgeError::runtime(560, format!("{type_name}: {msg}")))
             }
             ThrowResolution::Handled(plan) => {
@@ -4798,7 +6054,7 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                 frame.method_args().to_vec(),
             )
         };
-        let elem_ty = self.types.resolve_type_token_to_element_type(
+        let elem_ty = self.state.types.resolve_type_token_to_element_type(
             token,
             self.metadata,
             &type_args,
@@ -4807,7 +6063,7 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         if let Some(boxed_type_id) = primitive_box_type_id(&elem_ty) {
             let mv = val.into_managed(&elem_ty)?;
             self.maybe_collect_garbage(call_stack, &[])?;
-            let boxed_ref = self.heap.alloc_boxed(boxed_type_id, mv)?;
+            let boxed_ref = self.state.heap.alloc_boxed(boxed_type_id, mv)?;
             current_frame_mut(call_stack)?.push(Value::ObjectRef(boxed_ref))
         } else {
             // ECMA-335 III.4.1: `box` on a reference type leaves the reference unchanged.
@@ -4837,7 +6093,7 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                 frame.method_args().to_vec(),
             )
         };
-        let elem_ty = self.types.resolve_type_token_to_element_type(
+        let elem_ty = self.state.types.resolve_type_token_to_element_type(
             token,
             self.metadata,
             &type_args,
@@ -4848,7 +6104,7 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                 Value::Null => {
                     self.throw_builtin(call_stack, BuiltInExceptionKind::NullReferenceException)
                 }
-                Value::ObjectRef(obj_ref) => match self.heap.get(obj_ref)? {
+                Value::ObjectRef(obj_ref) => match self.state.heap.get(obj_ref)? {
                     HeapObject::Boxed { type_id, value } if *type_id == expected_type_id => {
                         let stack_val = Value::from_managed(*value);
                         current_frame_mut(call_stack)?.push(stack_val)
@@ -4866,11 +6122,12 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
             match val {
                 Value::Null => current_frame_mut(call_stack)?.push(Value::Null),
                 Value::ObjectRef(obj_ref) => {
-                    let runtime_type = self.heap.object_type_id(obj_ref)?;
+                    let runtime_type = self.state.heap.object_type_id(obj_ref)?;
                     let target_type = self
+                        .state
                         .types
                         .resolve_element_type_to_type_id(&elem_ty, self.metadata)?;
-                    if self.types.is_assignable_to(runtime_type, target_type) {
+                    if self.state.types.is_assignable_to(runtime_type, target_type) {
                         current_frame_mut(call_stack)?.push(Value::ObjectRef(obj_ref))
                     } else {
                         self.throw_builtin(call_stack, BuiltInExceptionKind::InvalidCastException)
@@ -4897,13 +6154,15 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                     let frame = current_frame_mut(call_stack)?;
                     (frame.type_args().to_vec(), frame.method_args().to_vec())
                 };
-                let type_id = self.types.resolve_type_token_in_context(
+                let type_id = self.state.types.resolve_type_token_in_context(
                     token,
                     self.metadata,
                     &type_args,
                     &method_args,
                 )?;
-                self.reflection.ensure_type(&self.types, type_id);
+                self.state
+                    .reflection
+                    .ensure_type(&self.state.types, type_id);
                 i64::from(type_id.raw())
             }
             _ => i64::from(token.raw()),
@@ -4933,8 +6192,9 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
             return Ok(());
         };
         let declared = self.resolve_function_token(call_stack, token, offset)?;
-        let runtime_type = self.heap.object_type_id(obj_ref)?;
+        let runtime_type = self.state.heap.object_type_id(obj_ref)?;
         let resolved_tok = match self
+            .state
             .types
             .resolve_virtual_call(runtime_type, declared.method_token)?
         {
@@ -4950,7 +6210,12 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                 .with_context(format!("token={token}, offset=0x{offset:04X}")));
             }
         };
-        let runtime_type_args = self.types.get(runtime_type)?.generic_type_args.clone();
+        let runtime_type_args = self
+            .state
+            .types
+            .get(runtime_type)?
+            .generic_type_args
+            .clone();
         let type_args = if runtime_type_args.is_empty() {
             declared.type_args
         } else {
@@ -4976,11 +6241,12 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         };
         if is_user_struct {
             let type_id = self
+                .state
                 .types
                 .resolve_element_type_to_type_id(elem_ty, self.metadata)?;
-            if self.types.get(type_id)?.base_type == Some(TypeId::VALUE_TYPE) {
-                let default_fields = self.types.default_instance_fields(type_id)?;
-                let obj_ref = self.heap.alloc_instance(type_id, default_fields)?;
+            if self.state.types.get(type_id)?.base_type == Some(TypeId::VALUE_TYPE) {
+                let default_fields = self.state.types.default_instance_fields(type_id)?;
+                let obj_ref = self.state.heap.alloc_instance(type_id, default_fields)?;
                 return Ok(Value::ObjectRef(obj_ref));
             }
         }
@@ -5002,7 +6268,7 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                 frame.method_args().to_vec(),
             )
         };
-        let elem_ty = self.types.resolve_type_token_to_element_type(
+        let elem_ty = self.state.types.resolve_type_token_to_element_type(
             token,
             self.metadata,
             &type_args,
@@ -5032,13 +6298,14 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                     || (Vec::new(), Vec::new()),
                     |f| (f.type_args().to_vec(), f.method_args().to_vec()),
                 );
-                let owner_id = self.types.resolve_type_token_in_context(
+                let owner_id = self.state.types.resolve_type_token_in_context(
                     member_ref.class,
                     self.metadata,
                     &cur_type_args,
                     &cur_method_args,
                 )?;
                 let method_token = self
+                    .state
                     .types
                     .find_method_on_type(owner_id, member_ref.name, &sig)
                     .ok_or_else(|| {
@@ -5051,7 +6318,7 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                         )
                         .with_context(format!("token={token}, offset=0x{offset:04X}"))
                     })?;
-                let type_args = self.types.get(owner_id)?.generic_type_args.clone();
+                let type_args = self.state.types.get(owner_id)?.generic_type_args.clone();
                 Ok(ResolvedMethodTarget {
                     method_token,
                     type_args,
@@ -5110,15 +6377,15 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
     }
 
     fn intern_method_target(&mut self, target: ResolvedMethodTarget) -> Result<MethodHandle> {
-        if let Some(&existing) = self.method_target_cache.get(&target) {
+        if let Some(&existing) = self.state.method_target_cache.get(&target) {
             return Ok(existing);
         }
-        let idx = u32::try_from(self.method_targets.len()).map_err(|_| {
+        let idx = u32::try_from(self.state.method_targets.len()).map_err(|_| {
             ForgeError::runtime(531, "delegate method handle table exceeded u32 capacity")
         })?;
         let handle = MethodHandle::from_raw(idx);
-        self.method_targets.push(target.clone());
-        self.method_target_cache.insert(target, handle);
+        self.state.method_targets.push(target.clone());
+        self.state.method_target_cache.insert(target, handle);
         Ok(handle)
     }
 
@@ -5209,7 +6476,7 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
 
         let resolved_clauses = resolve_clauses(
             &compiled.exception_clauses,
-            &mut self.types,
+            &mut self.state.types,
             self.metadata,
             &type_args,
             &method_args,
@@ -5226,154 +6493,523 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
     }
 
     fn compiled_method(&self, token: MetadataToken) -> Result<&CompiledMethod> {
-        self.method_cache.get(&token).ok_or_else(|| {
-            ForgeError::runtime(536, format!("method {token} not loaded in method cache"))
-        })
+        self.state.compiled_method(token)
     }
 
     fn ensure_compiled(&mut self, token: MetadataToken) -> Result<&CompiledMethod> {
-        if !self.method_cache.contains_key(&token) {
-            let compiled = self.compile_method(token)?;
-            self.method_cache.insert(token, compiled);
+        self.state.ensure_compiled(self.pe, self.metadata, token)
+    }
+
+    fn execute_thread_newobj(
+        &mut self,
+        call_stack: &mut Vec<CallFrame>,
+        offset: usize,
+    ) -> Result<()> {
+        let start_val = current_frame_mut(call_stack)?.pop()?;
+        let del_ref = match start_val {
+            Value::Null => {
+                return self.throw_builtin_with_message(
+                    call_stack,
+                    BuiltInExceptionKind::ArgumentNullException,
+                    Some("Value cannot be null. (Parameter 'start')"),
+                );
+            }
+            Value::ObjectRef(r) => r,
+            other => {
+                return Err(ForgeError::runtime(
+                    509,
+                    format!("Thread..ctor(ThreadStart) expected delegate, found {other}"),
+                )
+                .with_context(format!("offset=0x{offset:04X}")));
+            }
+        };
+        let _ = self.state.heap.get_delegate(del_ref)?;
+        let tid = self.thread_ids.allocate()?;
+        self.maybe_collect_garbage(call_stack, &[del_ref])?;
+        let thread_ref = self.state.heap.alloc_instance(
+            TypeId::THREAD,
+            vec![
+                ManagedValue::I32(tid.raw().cast_signed()),
+                ManagedValue::Object(del_ref),
+            ],
+        )?;
+        self.threads.register_thread(tid);
+        self.state.thread_objects.insert(tid, thread_ref);
+        current_frame_mut(call_stack)?.push(Value::ObjectRef(thread_ref))
+    }
+
+    fn try_dispatch_thread_instance(
+        &mut self,
+        call_stack: &mut Vec<CallFrame>,
+        method_name: &str,
+        sig: &MethodSig,
+        offset: usize,
+    ) -> Result<bool> {
+        if !sig.params.is_empty() {
+            return Ok(false);
         }
-        self.compiled_method(token)
+        match method_name {
+            "Start" => {
+                let recv = current_frame_mut(call_stack)?.pop()?;
+                let Some(thread_ref) =
+                    self.expect_non_null_or_throw(call_stack, recv, "Thread.Start")?
+                else {
+                    return Ok(true);
+                };
+                let tid = self.read_thread_id_field(thread_ref, offset)?;
+                let del_mv = self.state.heap.get_field(thread_ref, 1)?;
+                let ManagedValue::Object(del_ref) = del_mv else {
+                    return Err(ForgeError::runtime(
+                        576,
+                        format!("Thread {tid} missing start delegate"),
+                    ));
+                };
+                if !self.threads.try_start_thread(tid) {
+                    self.throw_builtin_with_message(
+                        call_stack,
+                        BuiltInExceptionKind::InvalidOperationException,
+                        Some("Thread is running or terminated; it can not restart."),
+                    )?;
+                    return Ok(true);
+                }
+                self.state.active_worker_threads =
+                    self.state.active_worker_threads.saturating_add(1);
+                self.state
+                    .pinned_worker_roots
+                    .insert(tid, vec![thread_ref, del_ref]);
+                self.pending_step_override = Some(StepOutcome::SpawnThread {
+                    thread_id: tid,
+                    delegate_ref: del_ref,
+                });
+                Ok(true)
+            }
+            "Join" => {
+                let recv = current_frame_mut(call_stack)?.pop()?;
+                let Some(thread_ref) =
+                    self.expect_non_null_or_throw(call_stack, recv, "Thread.Join")?
+                else {
+                    return Ok(true);
+                };
+                let tid = self.read_thread_id_field(thread_ref, offset)?;
+                self.pending_step_override = Some(StepOutcome::Block(BlockingAction::ThreadJoin {
+                    target_thread_id: tid,
+                }));
+                Ok(true)
+            }
+            "get_ManagedThreadId" => {
+                let recv = current_frame_mut(call_stack)?.pop()?;
+                let Some(thread_ref) =
+                    self.expect_non_null_or_throw(call_stack, recv, "Thread.ManagedThreadId")?
+                else {
+                    return Ok(true);
+                };
+                let tid = self.read_thread_id_field(thread_ref, offset)?;
+                current_frame_mut(call_stack)?.push(Value::I32(tid.raw().cast_signed()))?;
+                Ok(true)
+            }
+            "get_IsAlive" => {
+                let recv = current_frame_mut(call_stack)?.pop()?;
+                let Some(thread_ref) =
+                    self.expect_non_null_or_throw(call_stack, recv, "Thread.IsAlive")?
+                else {
+                    return Ok(true);
+                };
+                let tid = self.read_thread_id_field(thread_ref, offset)?;
+                let alive = self.threads.is_thread_alive(tid);
+                current_frame_mut(call_stack)?.push(Value::I32(i32::from(alive)))?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn try_dispatch_thread_static(
+        &mut self,
+        call_stack: &mut Vec<CallFrame>,
+        method_name: &str,
+        sig: &MethodSig,
+        offset: usize,
+    ) -> Result<bool> {
+        match (method_name, sig.params.as_slice()) {
+            ("get_CurrentThread", []) => {
+                let tid = self.thread_id;
+                let existing = self
+                    .state
+                    .thread_objects
+                    .get(&tid)
+                    .copied()
+                    .filter(|&r| self.state.heap.is_live(r));
+                let thread_ref = if let Some(r) = existing {
+                    r
+                } else {
+                    self.maybe_collect_garbage(call_stack, &[])?;
+                    let r = self.state.heap.alloc_instance(
+                        TypeId::THREAD,
+                        vec![
+                            ManagedValue::I32(tid.raw().cast_signed()),
+                            ManagedValue::Null,
+                        ],
+                    )?;
+                    self.state.thread_objects.insert(tid, r);
+                    r
+                };
+                current_frame_mut(call_stack)?.push(Value::ObjectRef(thread_ref))?;
+                Ok(true)
+            }
+            ("Sleep", [ElementType::I4]) => {
+                let ms = current_frame_mut(call_stack)?
+                    .pop()?
+                    .expect_i32("Thread.Sleep(int)")?;
+                if ms < -1 {
+                    self.throw_builtin(
+                        call_stack,
+                        BuiltInExceptionKind::ArgumentOutOfRangeException,
+                    )?;
+                    return Ok(true);
+                }
+                let millis = u64::try_from(ms.max(0)).map_err(|_| {
+                    ForgeError::runtime(509, "invalid Thread.Sleep duration")
+                        .with_context(format!("offset=0x{offset:04X}"))
+                })?;
+                self.pending_step_override =
+                    Some(StepOutcome::Block(BlockingAction::Sleep { millis }));
+                Ok(true)
+            }
+            ("Yield", []) => {
+                std::thread::yield_now();
+                current_frame_mut(call_stack)?.push(Value::I32(1))?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn read_thread_id_field(&self, thread_ref: GcRef, offset: usize) -> Result<ManagedThreadId> {
+        match self.state.heap.get_field(thread_ref, 0)? {
+            ManagedValue::I32(raw) if raw > 0 => Ok(ManagedThreadId::from_raw(raw.cast_unsigned())),
+            other => Err(ForgeError::runtime(
+                576,
+                format!("corrupt Thread._managedThreadId field on {thread_ref}: {other}"),
+            )
+            .with_context(format!("offset=0x{offset:04X}"))),
+        }
+    }
+
+    fn try_intercept_blocking_monitor(
+        &mut self,
+        call_stack: &mut Vec<CallFrame>,
+        method_name: &str,
+        sig: &MethodSig,
+        offset: usize,
+    ) -> Result<bool> {
+        match (method_name, sig.params.as_slice(), &sig.return_type) {
+            ("Enter", [ElementType::Object], ElementType::Void) => {
+                let obj_val = current_frame_mut(call_stack)?.pop()?;
+                let obj = extract_nullable_object_ref(
+                    obj_val,
+                    "System.Threading.Monitor::Enter(object)",
+                    offset,
+                )?;
+                self.pending_step_override =
+                    Some(StepOutcome::Block(BlockingAction::MonitorEnter {
+                        obj,
+                        lock_taken_target: None,
+                    }));
+                Ok(true)
+            }
+            ("Enter", [ElementType::Object, ElementType::ByRef(inner)], ElementType::Void)
+                if **inner == ElementType::Boolean =>
+            {
+                let (obj_val, flag_val) = {
+                    let caller = current_frame_mut(call_stack)?;
+                    let flag_val = caller.pop()?;
+                    let obj_val = caller.pop()?;
+                    (obj_val, flag_val)
+                };
+                let obj = extract_nullable_object_ref(
+                    obj_val,
+                    "System.Threading.Monitor::Enter(object, ref bool)",
+                    offset,
+                )?;
+                let flag_target = flag_val
+                    .to_core_value()?
+                    .expect_byref("System.Threading.Monitor::Enter(object, ref bool)")?;
+                let current_flag = self
+                    .read_managed_address(call_stack, flag_val, offset)?
+                    .expect_i32("Monitor.Enter ref bool lockTaken")?;
+                if current_flag != 0 {
+                    self.throw_builtin_with_message(
+                        call_stack,
+                        BuiltInExceptionKind::ArgumentException,
+                        Some("Argument must be initialized to false"),
+                    )?;
+                    return Ok(true);
+                }
+                self.pending_step_override =
+                    Some(StepOutcome::Block(BlockingAction::MonitorEnter {
+                        obj,
+                        lock_taken_target: Some(flag_target),
+                    }));
+                Ok(true)
+            }
+            ("Wait", [ElementType::Object], ElementType::Boolean) => {
+                let obj_val = current_frame_mut(call_stack)?.pop()?;
+                let obj = extract_nullable_object_ref(
+                    obj_val,
+                    "System.Threading.Monitor::Wait(object)",
+                    offset,
+                )?;
+                self.pending_step_override =
+                    Some(StepOutcome::Block(BlockingAction::MonitorWait { obj }));
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn resolve_pending_background_task(
+        &self,
+        call_stack: &[CallFrame],
+        receiver: CoreValue,
+        offset: usize,
+    ) -> Result<Option<GcRef>> {
+        let val = Value::from_core_value(receiver);
+        let raw = match val {
+            Value::LocalRef(_)
+            | Value::ArgRef(_)
+            | Value::FieldRef(_, _)
+            | Value::StaticFieldRef(_, _)
+            | Value::ArrayElemRef(_, _) => self.read_managed_address(call_stack, val, offset)?,
+            other => other,
+        };
+        let Value::ObjectRef(task_ref) = raw else {
+            return Ok(None);
+        };
+        let (_, state, _, _) = self.state.heap.task_info(task_ref)?;
+        if state == TaskState::Pending && self.threads.has_task_latch(task_ref) {
+            Ok(Some(task_ref))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn execute_task_run(
+        &mut self,
+        call_stack: &mut Vec<CallFrame>,
+        result_type: Option<ElementType>,
+        offset: usize,
+    ) -> Result<()> {
+        let del_val = current_frame_mut(call_stack)?.pop()?;
+        let del_ref = match del_val {
+            Value::Null => {
+                return self.throw_builtin_with_message(
+                    call_stack,
+                    BuiltInExceptionKind::ArgumentNullException,
+                    Some("Value cannot be null. (Parameter 'action')"),
+                );
+            }
+            Value::ObjectRef(r) => r,
+            other => {
+                return Err(ForgeError::runtime(
+                    509,
+                    format!("Task.Run expected delegate, found {other}"),
+                )
+                .with_context(format!("offset=0x{offset:04X}")));
+            }
+        };
+
+        let (_, _, method_handle) = self.state.heap.get_delegate(del_ref)?;
+        let target = self
+            .state
+            .method_targets
+            .get(usize::try_from(method_handle.raw()).unwrap_or(usize::MAX))
+            .cloned()
+            .ok_or_else(|| {
+                ForgeError::runtime(
+                    531,
+                    format!("unresolved Task.Run delegate target handle {method_handle}"),
+                )
+                .with_context(format!("offset=0x{offset:04X}"))
+            })?;
+
+        let compiled_ret_ty = {
+            let compiled = self.ensure_compiled(target.method_token)?;
+            substitute_element_type(
+                &compiled.signature.return_type,
+                &target.type_args,
+                &target.method_args,
+            )?
+        };
+
+        let unwrap_inner_task = match (&result_type, &compiled_ret_ty) {
+            (None, ElementType::Void) => false,
+            (None, _) => true,
+            (Some(res_ty), delegate_ret_ty) => {
+                if let ElementType::GenericInst { generic_type, .. } = delegate_ret_ty {
+                    let is_task_of_t = self
+                        .state
+                        .types
+                        .resolve_type_token(*generic_type, self.metadata)
+                        .ok()
+                        == Some(TypeId::TASK_OF_T);
+                    is_task_of_t && delegate_ret_ty != res_ty
+                } else {
+                    false
+                }
+            }
+        };
+
+        let (closed_task_id, default_res) = if let Some(ref res_ty) = result_type {
+            let closed = self.state.types.instantiate_generic_type_by_id(
+                TypeId::TASK_OF_T,
+                vec![res_ty.clone()],
+                self.metadata,
+            )?;
+            (closed, default_value_for_element_type(res_ty))
+        } else {
+            (TypeId::TASK, ManagedValue::Null)
+        };
+
+        let worker_tid = self.thread_ids.allocate()?;
+        self.maybe_collect_garbage(call_stack, &[del_ref])?;
+        let task_ref =
+            self.state
+                .heap
+                .alloc_task(closed_task_id, TaskState::Pending, default_res, None)?;
+        self.threads.register_task(task_ref);
+        self.state.active_worker_threads = self.state.active_worker_threads.saturating_add(1);
+        self.state
+            .pinned_worker_roots
+            .insert(worker_tid, vec![task_ref, del_ref]);
+        current_frame_mut(call_stack)?.push(Value::ObjectRef(task_ref))?;
+        self.pending_step_override = Some(StepOutcome::SpawnTaskRun {
+            worker_tid,
+            task_ref,
+            delegate_ref: del_ref,
+            result_type,
+            unwrap_inner_task,
+        });
+        Ok(())
     }
 
     #[allow(clippy::too_many_lines)]
-    fn compile_method(&self, token: MetadataToken) -> Result<CompiledMethod> {
-        if token.table() != Some(TableId::MethodDef) || token.is_null() {
-            return Err(ForgeError::runtime(
-                537,
-                format!("expected non-null MethodDef token, got {token}"),
-            ));
-        }
-
-        let row = self.metadata.method_def(token.row_index())?;
-        if row.rva == 0 {
-            return Err(ForgeError::runtime(
-                538,
-                format!(
-                    "method {} has RVA 0 (abstract, extern, or runtime-implemented)",
-                    row.name
-                ),
-            )
-            .with_context(format!("token={token}")));
-        }
-
-        let signature = MethodSig::parse(row.signature)?;
-        let body = self.metadata.method_body(self.pe, row.rva)?;
-        let decoded = CilDecoder::decode_all(body.code)?;
-
-        let mut offset_to_index = BTreeMap::new();
-        for (idx, inst) in decoded.iter().enumerate() {
-            offset_to_index.insert(inst.offset, idx);
-        }
-
-        let mut instructions = Vec::with_capacity(decoded.len());
-        let mut switch_targets = Vec::new();
-        for inst in decoded {
-            let branch_target_index = if inst.instruction.branch_delta().is_some() {
-                let target_offset = inst
-                    .branch_target()
-                    .map_err(|err| {
-                        ForgeError::runtime(
-                            520,
-                            format!(
-                                "invalid branch target in method {} at offset 0x{:04X}",
-                                row.name, inst.offset
-                            ),
-                        )
-                        .with_context(format!("token={token}"))
-                        .with_source(err)
-                    })?
-                    .ok_or_else(|| {
-                        ForgeError::runtime(520, "missing branch target for branch instruction")
-                    })?;
-
-                let &target_idx = offset_to_index.get(&target_offset).ok_or_else(|| {
-                    ForgeError::runtime(
-                        520,
-                        format!(
-                            "branch target 0x{target_offset:04X} does not point to an instruction boundary in method {}",
-                            row.name
-                        ),
-                    )
-                    .with_context(format!("token={token}, offset=0x{:04X}", inst.offset))
-                })?;
-                Some(target_idx)
-            } else {
-                None
-            };
-
-            let switch_range = if matches!(inst.instruction, Instruction::Switch(_)) {
-                let raw_targets = inst.switch_targets(body.code).map_err(|err| {
-                    ForgeError::runtime(
-                        520,
-                        format!(
-                            "invalid switch jump table in method {} at offset 0x{:04X}",
-                            row.name, inst.offset
-                        ),
-                    )
-                    .with_context(format!("token={token}"))
-                    .with_source(err)
-                })?;
-                let start = switch_targets.len();
-                for target_offset in raw_targets {
-                    let &target_idx = offset_to_index.get(&target_offset).ok_or_else(|| {
-                        ForgeError::runtime(
-                            520,
-                            format!(
-                                "switch target 0x{target_offset:04X} does not point to an instruction boundary in method {}",
-                                row.name
-                            ),
-                        )
-                        .with_context(format!("token={token}, offset=0x{:04X}", inst.offset))
-                    })?;
-                    switch_targets.push(target_idx);
-                }
-                let len = switch_targets.len() - start;
-                Some((start, len))
-            } else {
-                None
-            };
-
-            instructions.push(CompiledInstruction {
-                decoded: inst,
-                branch_target_index,
-                switch_range,
-            });
-        }
-
-        let local_types = if body.local_var_sig_token.is_null() {
-            Vec::new()
-        } else {
-            if body.local_var_sig_token.table() != Some(TableId::StandAloneSig) {
-                return Err(ForgeError::runtime(
-                    539,
-                    format!(
-                        "method {} LocalVarSig token {} is not a StandAloneSig",
-                        row.name, body.local_var_sig_token
-                    ),
-                )
-                .with_context(format!("token={token}")));
+    fn execute_task_when_all(
+        &mut self,
+        call_stack: &mut Vec<CallFrame>,
+        result_element_type: Option<ElementType>,
+        offset: usize,
+    ) -> Result<()> {
+        let tasks_val = current_frame_mut(call_stack)?.pop()?;
+        let tasks_ref = match tasks_val {
+            Value::Null => {
+                return self.throw_builtin_with_message(
+                    call_stack,
+                    BuiltInExceptionKind::ArgumentNullException,
+                    Some("Value cannot be null. (Parameter 'tasks')"),
+                );
             }
-            let stand_alone = self
-                .metadata
-                .stand_alone_sig(body.local_var_sig_token.row_index())?;
-            LocalVarSig::parse(stand_alone.signature)?.locals
+            Value::ObjectRef(r) => r,
+            other => {
+                return Err(ForgeError::runtime(
+                    509,
+                    format!("Task.WhenAll expected Task[] or List<Task>, found {other}"),
+                )
+                .with_context(format!("offset=0x{offset:04X}")));
+            }
         };
 
-        Ok(CompiledMethod {
-            token,
-            name: row.name.to_owned(),
-            signature,
-            max_stack: usize::from(body.max_stack),
-            local_types,
-            instructions,
-            switch_targets,
-            offset_to_index,
-            exception_clauses: body.exception_clauses,
-        })
+        let raw_items: Vec<ManagedValue> = match self.state.heap.get(tasks_ref)? {
+            HeapObject::Array { elements, .. } => elements.clone(),
+            HeapObject::List { items, .. } => items.clone(),
+            other => {
+                return Err(ForgeError::runtime(
+                    509,
+                    format!(
+                        "Task.WhenAll expected Task array or List, found type {}",
+                        other.runtime_type_id()
+                    ),
+                )
+                .with_context(format!("offset=0x{offset:04X}")));
+            }
+        };
+
+        let mut input_tasks = Vec::with_capacity(raw_items.len());
+        let mut any_pending = false;
+        for mv in raw_items {
+            match mv {
+                ManagedValue::Null => {
+                    return self.throw_builtin_with_message(
+                        call_stack,
+                        BuiltInExceptionKind::ArgumentException,
+                        Some("The tasks array included at least one null element."),
+                    );
+                }
+                ManagedValue::Object(t_ref) => {
+                    let (_, st, _, _) = self.state.heap.task_info(t_ref)?;
+                    if st == TaskState::Pending {
+                        any_pending = true;
+                    }
+                    input_tasks.push(t_ref);
+                }
+                other => {
+                    return Err(ForgeError::runtime(
+                        509,
+                        format!("Task.WhenAll element must be a Task object, found {other}"),
+                    )
+                    .with_context(format!("offset=0x{offset:04X}")));
+                }
+            }
+        }
+
+        let closed_task_id = if let Some(ref elem_ty) = result_element_type {
+            self.state.types.instantiate_generic_type_by_id(
+                TypeId::TASK_OF_T,
+                vec![ElementType::SzArray(Box::new(elem_ty.clone()))],
+                self.metadata,
+            )?
+        } else {
+            TypeId::TASK
+        };
+
+        let mut extra_roots = Vec::with_capacity(input_tasks.len() + 1);
+        extra_roots.push(tasks_ref);
+        extra_roots.extend_from_slice(&input_tasks);
+        self.maybe_collect_garbage(call_stack, &extra_roots)?;
+
+        let combined_task_ref = self.state.heap.alloc_task(
+            closed_task_id,
+            TaskState::Pending,
+            ManagedValue::Null,
+            None,
+        )?;
+
+        if !any_pending {
+            settle_when_all_locked(
+                self.state,
+                self.metadata,
+                combined_task_ref,
+                &input_tasks,
+                result_element_type.as_ref(),
+            )?;
+            current_frame_mut(call_stack)?.push(Value::ObjectRef(combined_task_ref))?;
+            return Ok(());
+        }
+
+        let worker_tid = self.thread_ids.allocate()?;
+        self.threads.register_task(combined_task_ref);
+        self.state.active_worker_threads = self.state.active_worker_threads.saturating_add(1);
+        let mut pinned = Vec::with_capacity(input_tasks.len() + 1);
+        pinned.push(combined_task_ref);
+        pinned.extend_from_slice(&input_tasks);
+        self.state.pinned_worker_roots.insert(worker_tid, pinned);
+        current_frame_mut(call_stack)?.push(Value::ObjectRef(combined_task_ref))?;
+        self.pending_step_override = Some(StepOutcome::SpawnTaskWhenAll {
+            worker_tid,
+            combined_task_ref,
+            input_tasks,
+            result_element_type,
+        });
+        Ok(())
     }
 
     fn execute_ldind(
@@ -5484,6 +7120,254 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
 enum StepOutcome {
     Continue,
     Returned(Option<Value>),
+    Block(BlockingAction),
+    SpawnThread {
+        thread_id: ManagedThreadId,
+        delegate_ref: GcRef,
+    },
+    SpawnTaskRun {
+        worker_tid: ManagedThreadId,
+        task_ref: GcRef,
+        delegate_ref: GcRef,
+        result_type: Option<ElementType>,
+        unwrap_inner_task: bool,
+    },
+    SpawnTaskWhenAll {
+        worker_tid: ManagedThreadId,
+        combined_task_ref: GcRef,
+        input_tasks: Vec<GcRef>,
+        result_element_type: Option<ElementType>,
+    },
+}
+
+fn extract_nullable_object_ref(
+    value: Value,
+    context: &str,
+    offset: usize,
+) -> Result<Option<GcRef>> {
+    match value {
+        Value::Null => Ok(None),
+        Value::ObjectRef(r) => Ok(Some(r)),
+        other => Err(ForgeError::runtime(
+            509,
+            format!("{context} expected object reference or null, found {other}"),
+        )
+        .with_context(format!("offset=0x{offset:04X}"))),
+    }
+}
+
+fn element_type_to_array_kind_in_table(
+    types: &mut TypeTable,
+    metadata: &Metadata<'_>,
+    elem_ty: &ElementType,
+) -> Result<ArrayElementKind> {
+    match elem_ty {
+        ElementType::Boolean => Ok(ArrayElementKind::Bool),
+        ElementType::Char
+        | ElementType::I1
+        | ElementType::U1
+        | ElementType::I2
+        | ElementType::U2
+        | ElementType::I4
+        | ElementType::U4 => Ok(ArrayElementKind::I32),
+        ElementType::I8 | ElementType::U8 | ElementType::IntPtr | ElementType::UIntPtr => {
+            Ok(ArrayElementKind::I64)
+        }
+        ElementType::String => Ok(ArrayElementKind::String),
+        ElementType::Object => Ok(ArrayElementKind::Object(TypeId::OBJECT)),
+        ElementType::SzArray(_) => Ok(ArrayElementKind::Object(TypeId::ARRAY)),
+        ElementType::Class(_) | ElementType::ValueType(_) | ElementType::GenericInst { .. } => {
+            let id = types.resolve_element_type_to_type_id(elem_ty, metadata)?;
+            Ok(ArrayElementKind::Object(id))
+        }
+        other => Err(ForgeError::runtime(
+            546,
+            format!("unsupported array element type {other:?}"),
+        )),
+    }
+}
+
+fn collect_uninitialized_cctor_owners(
+    types: &TypeTable,
+    statics: &StaticStorage,
+    tiered: Option<&TieredAttachment<'_>>,
+    key: MethodCacheKey,
+) -> Result<Vec<TypeId>> {
+    let Some(compiled) = tiered.and_then(|t| t.cache.get_compiled(key)) else {
+        return Ok(Vec::new());
+    };
+    let mut needed = Vec::new();
+    for &m_tok in compiled.method_tokens() {
+        if let Some(owner) = types.method_owner(m_tok)
+            && statics.needs_cctor(types, owner).is_some()
+            && !needed.contains(&owner)
+        {
+            needed.push(owner);
+        }
+    }
+    for sf in compiled.static_fields() {
+        let field = types.field_by_token(sf.token)?;
+        if statics.needs_cctor(types, field.owner_type_id).is_some()
+            && !needed.contains(&field.owner_type_id)
+        {
+            needed.push(field.owner_type_id);
+        }
+    }
+    Ok(needed)
+}
+
+fn resolve_compiled_static_fields(
+    types: &TypeTable,
+    tiered: Option<&TieredAttachment<'_>>,
+    key: MethodCacheKey,
+) -> Result<Vec<FieldDescriptor>> {
+    let Some(compiled) = tiered.and_then(|t| t.cache.get_compiled(key)) else {
+        return Ok(Vec::new());
+    };
+    let mut descs = Vec::with_capacity(compiled.static_fields().len());
+    for sf in compiled.static_fields() {
+        descs.push(types.field_by_token(sf.token)?.clone());
+    }
+    Ok(descs)
+}
+
+#[allow(clippy::too_many_lines)]
+fn compile_method_body(
+    pe: &PeImage<'_>,
+    metadata: &Metadata<'_>,
+    token: MetadataToken,
+) -> Result<CompiledMethod> {
+    if token.table() != Some(TableId::MethodDef) || token.is_null() {
+        return Err(ForgeError::runtime(
+            537,
+            format!("expected non-null MethodDef token, got {token}"),
+        ));
+    }
+
+    let row = metadata.method_def(token.row_index())?;
+    if row.rva == 0 {
+        return Err(ForgeError::runtime(
+            538,
+            format!(
+                "method {} has RVA 0 (abstract, extern, or runtime-implemented)",
+                row.name
+            ),
+        )
+        .with_context(format!("token={token}")));
+    }
+
+    let signature = MethodSig::parse(row.signature)?;
+    let body = metadata.method_body(pe, row.rva)?;
+    let decoded = CilDecoder::decode_all(body.code)?;
+
+    let mut offset_to_index = BTreeMap::new();
+    for (idx, inst) in decoded.iter().enumerate() {
+        offset_to_index.insert(inst.offset, idx);
+    }
+
+    let mut instructions = Vec::with_capacity(decoded.len());
+    let mut switch_targets = Vec::new();
+    for inst in decoded {
+        let branch_target_index = if inst.instruction.branch_delta().is_some() {
+            let target_offset = inst
+                .branch_target()
+                .map_err(|err| {
+                    ForgeError::runtime(
+                        520,
+                        format!(
+                            "invalid branch target in method {} at offset 0x{:04X}",
+                            row.name, inst.offset
+                        ),
+                    )
+                    .with_context(format!("token={token}"))
+                    .with_source(err)
+                })?
+                .ok_or_else(|| {
+                    ForgeError::runtime(520, "missing branch target for branch instruction")
+                })?;
+
+            let &target_idx = offset_to_index.get(&target_offset).ok_or_else(|| {
+                ForgeError::runtime(
+                    520,
+                    format!(
+                        "branch target 0x{target_offset:04X} does not point to an instruction boundary in method {}",
+                        row.name
+                    ),
+                )
+                .with_context(format!("token={token}, offset=0x{:04X}", inst.offset))
+            })?;
+            Some(target_idx)
+        } else {
+            None
+        };
+
+        let switch_range = if matches!(inst.instruction, Instruction::Switch(_)) {
+            let raw_targets = inst.switch_targets(body.code).map_err(|err| {
+                ForgeError::runtime(
+                    520,
+                    format!(
+                        "invalid switch jump table in method {} at offset 0x{:04X}",
+                        row.name, inst.offset
+                    ),
+                )
+                .with_context(format!("token={token}"))
+                .with_source(err)
+            })?;
+            let start = switch_targets.len();
+            for target_offset in raw_targets {
+                let &target_idx = offset_to_index.get(&target_offset).ok_or_else(|| {
+                    ForgeError::runtime(
+                        520,
+                        format!(
+                            "switch target 0x{target_offset:04X} does not point to an instruction boundary in method {}",
+                            row.name
+                        ),
+                    )
+                    .with_context(format!("token={token}, offset=0x{:04X}", inst.offset))
+                })?;
+                switch_targets.push(target_idx);
+            }
+            let len = switch_targets.len() - start;
+            Some((start, len))
+        } else {
+            None
+        };
+
+        instructions.push(CompiledInstruction {
+            decoded: inst,
+            branch_target_index,
+            switch_range,
+        });
+    }
+
+    let local_types = if body.local_var_sig_token.is_null() {
+        Vec::new()
+    } else {
+        if body.local_var_sig_token.table() != Some(TableId::StandAloneSig) {
+            return Err(ForgeError::runtime(
+                539,
+                format!(
+                    "method {} LocalVarSig token {} is not a StandAloneSig",
+                    row.name, body.local_var_sig_token
+                ),
+            )
+            .with_context(format!("token={token}")));
+        }
+        let stand_alone = metadata.stand_alone_sig(body.local_var_sig_token.row_index())?;
+        LocalVarSig::parse(stand_alone.signature)?.locals
+    };
+
+    Ok(CompiledMethod {
+        token,
+        name: row.name.to_owned(),
+        signature,
+        max_stack: usize::from(body.max_stack),
+        local_types,
+        instructions,
+        switch_targets,
+        offset_to_index,
+        exception_clauses: body.exception_clauses,
+    })
 }
 
 enum ArithError {
@@ -5510,23 +7394,35 @@ const fn primitive_box_type_id(elem: &ElementType) -> Option<TypeId> {
     }
 }
 
-struct InterpreterCoreHost<'a, H: HostIo> {
-    host_io: &'a mut H,
+struct InterpreterCoreHost<'a> {
+    pending_stdout: &'a mut Vec<String>,
     call_stack: &'a mut [CallFrame],
-    statics: &'a StaticStorage,
+    types: &'a TypeTable,
+    statics: &'a mut StaticStorage,
     interned_strings: &'a HashMap<MetadataToken, GcRef>,
     interned_types: &'a mut HashMap<TypeId, GcRef>,
+    thread_objects: &'a HashMap<ManagedThreadId, GcRef>,
+    pinned_worker_roots: &'a HashMap<ManagedThreadId, Vec<GcRef>>,
+    uncaught_thread_exceptions: &'a [GcRef],
+    active_worker_threads: usize,
     unwind_stack: &'a [UnwindPlan],
     pending_continuations: &'a HashMap<GcRef, Vec<PendingContinuation>>,
 }
 
-impl<H: HostIo> CoreLibHost for InterpreterCoreHost<'_, H> {
+impl CoreLibHost for InterpreterCoreHost<'_> {
     fn write_stdout(&mut self, text: &str) -> Result<()> {
-        self.host_io.write_stdout(text)
+        if !text.is_empty() {
+            self.pending_stdout.push(text.to_owned());
+        }
+        Ok(())
     }
 
     fn write_stdout_line(&mut self, text: &str) -> Result<()> {
-        self.host_io.write_stdout_line(text)
+        if !text.is_empty() {
+            self.pending_stdout.push(text.to_owned());
+        }
+        self.pending_stdout.push(String::from(PLATFORM_NEWLINE));
+        Ok(())
     }
 
     fn load_byref(&self, target: ByRefTarget) -> Result<CoreValue> {
@@ -5536,6 +7432,10 @@ impl<H: HostIo> CoreLibHost for InterpreterCoreHost<'_, H> {
         let val = match target {
             ByRefTarget::Local(idx) => frame.load_local(idx)?,
             ByRefTarget::Arg(idx) => frame.load_arg(idx)?,
+            ByRefTarget::StaticField(owner_ty, slot) => {
+                let mv = self.statics.get_field_by_slot(owner_ty, slot)?;
+                Value::from_managed(mv)
+            }
             ByRefTarget::Field(obj, slot) => {
                 return Err(ForgeError::runtime(
                     515,
@@ -5553,11 +7453,27 @@ impl<H: HostIo> CoreLibHost for InterpreterCoreHost<'_, H> {
     }
 
     fn store_byref(&mut self, target: ByRefTarget, value: CoreValue) -> Result<()> {
-        let frame = current_frame_mut(self.call_stack)?;
         let val = Value::from_core_value(value);
         match target {
-            ByRefTarget::Local(idx) => frame.store_local(idx, val),
-            ByRefTarget::Arg(idx) => frame.store_arg(idx, val),
+            ByRefTarget::Local(idx) => current_frame_mut(self.call_stack)?.store_local(idx, val),
+            ByRefTarget::Arg(idx) => current_frame_mut(self.call_stack)?.store_arg(idx, val),
+            ByRefTarget::StaticField(owner_ty, slot) => {
+                let field_ty = self
+                    .types
+                    .get(owner_ty)?
+                    .static_fields
+                    .get(slot)
+                    .ok_or_else(|| {
+                        ForgeError::runtime(
+                            544,
+                            format!("static field slot {slot} out of bounds on {owner_ty}"),
+                        )
+                    })?
+                    .field_type
+                    .clone();
+                let mv = val.into_managed(&field_ty)?;
+                self.statics.set_field_by_slot(owner_ty, slot, mv)
+            }
             ByRefTarget::Field(obj, slot) => Err(ForgeError::runtime(
                 515,
                 format!("field byref ({obj}#{slot}) must be stored via CoreLibContext"),
@@ -5570,7 +7486,7 @@ impl<H: HostIo> CoreLibHost for InterpreterCoreHost<'_, H> {
     }
 
     fn maybe_collect_garbage(&mut self, heap: &mut GcHeap, extra_roots: &[GcRef]) -> Result<()> {
-        if !heap.should_collect() {
+        if self.active_worker_threads > 0 || !heap.should_collect() {
             return Ok(());
         }
         let mut roots = Vec::new();
@@ -5589,6 +7505,11 @@ impl<H: HostIo> CoreLibHost for InterpreterCoreHost<'_, H> {
         self.statics.collect_roots(&mut roots);
         roots.extend(self.interned_strings.values().copied());
         roots.extend(self.interned_types.values().copied());
+        roots.extend(self.thread_objects.values().copied());
+        roots.extend(self.uncaught_thread_exceptions.iter().copied());
+        for pinned in self.pinned_worker_roots.values() {
+            roots.extend(pinned.iter().copied());
+        }
         roots.extend_from_slice(extra_roots);
         let _ = heap.collect(&roots)?;
         Ok(())

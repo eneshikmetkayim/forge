@@ -45,6 +45,7 @@ mod console;
 mod dictionary;
 mod environment;
 mod http;
+mod interlocked;
 mod io;
 mod json;
 mod list;
@@ -93,6 +94,8 @@ pub enum ByRefTarget {
     Arg(u16),
     /// Instance field slot on a managed heap object (`ldflda`).
     Field(GcRef, usize),
+    /// Static field slot on a runtime type (`ldsflda`).
+    StaticField(TypeId, usize),
     /// Array element slot on a managed 1D array (`ldelema`).
     ArrayElem(GcRef, usize),
 }
@@ -243,6 +246,7 @@ impl fmt::Display for CoreValue {
             Self::ByRef(ByRefTarget::Local(idx)) => write!(f, "&loc({idx})"),
             Self::ByRef(ByRefTarget::Arg(idx)) => write!(f, "&arg({idx})"),
             Self::ByRef(ByRefTarget::Field(obj, slot)) => write!(f, "&field({obj}#{slot})"),
+            Self::ByRef(ByRefTarget::StaticField(ty, slot)) => write!(f, "&sfield({ty}#{slot})"),
             Self::ByRef(ByRefTarget::ArrayElem(arr, idx)) => write!(f, "&elem({arr}[{idx}])"),
         }
     }
@@ -373,7 +377,7 @@ pub struct CoreLibContext<'a> {
     /// Loaded Common Type System table.
     pub types: &'a TypeTable,
     /// Managed monitor lock table.
-    pub monitors: &'a mut MonitorTable,
+    pub monitors: &'a MonitorTable,
     /// Active managed thread identifier.
     pub thread_id: ManagedThreadId,
     /// Host callbacks for stdout, byref slot access, and GC safepoints.
@@ -392,7 +396,9 @@ impl CoreLibContext<'_> {
     /// Returns a [`ForgeError`] if the slot or field handle is invalid.
     pub fn load_byref(&self, target: ByRefTarget) -> Result<CoreValue> {
         match target {
-            ByRefTarget::Local(_) | ByRefTarget::Arg(_) => self.host.load_byref(target),
+            ByRefTarget::Local(_) | ByRefTarget::Arg(_) | ByRefTarget::StaticField(_, _) => {
+                self.host.load_byref(target)
+            }
             ByRefTarget::Field(obj_ref, slot) => {
                 let mv = self.heap.get_field(obj_ref, slot)?;
                 Ok(CoreValue::from_managed(mv))
@@ -411,7 +417,9 @@ impl CoreLibContext<'_> {
     /// Returns a [`ForgeError`] if the slot, field handle, or field type conversion fails.
     pub fn store_byref(&mut self, target: ByRefTarget, value: CoreValue) -> Result<()> {
         match target {
-            ByRefTarget::Local(_) | ByRefTarget::Arg(_) => self.host.store_byref(target, value),
+            ByRefTarget::Local(_) | ByRefTarget::Arg(_) | ByRefTarget::StaticField(_, _) => {
+                self.host.store_byref(target, value)
+            }
             ByRefTarget::Field(obj_ref, slot) => {
                 let obj_ty = self.heap.object_type_id(obj_ref)?;
                 let field_ty = self
@@ -679,6 +687,9 @@ pub fn dispatch_static_method(
     match (namespace, type_name) {
         ("System", "String") => string::dispatch_static(ctx, method_name, sig, args),
         ("System.Threading", "Monitor") => monitor::dispatch_static(ctx, method_name, sig, args),
+        ("System.Threading", "Interlocked") => {
+            interlocked::dispatch_static(ctx, method_name, sig, args)
+        }
         ("System", "Math") => math::dispatch_static(ctx, method_name, sig, args),
         ("System", "Environment") => environment::dispatch_static(ctx, method_name, sig, args),
         ("System", "Console") => console::dispatch_static(ctx, method_name, sig, args),

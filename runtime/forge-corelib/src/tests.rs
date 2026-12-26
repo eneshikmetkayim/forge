@@ -49,7 +49,9 @@ impl CoreLibHost for TestHost {
                 .get(usize::from(idx))
                 .copied()
                 .ok_or_else(|| ForgeError::runtime(513, "slot out of bounds")),
-            ByRefTarget::Field(_, _) | ByRefTarget::ArrayElem(_, _) => Err(ForgeError::runtime(
+            ByRefTarget::Field(_, _)
+            | ByRefTarget::StaticField(_, _)
+            | ByRefTarget::ArrayElem(_, _) => Err(ForgeError::runtime(
                 515,
                 "field/elem byref handled by context",
             )),
@@ -66,7 +68,9 @@ impl CoreLibHost for TestHost {
                 *slot = value;
                 Ok(())
             }
-            ByRefTarget::Field(_, _) | ByRefTarget::ArrayElem(_, _) => Err(ForgeError::runtime(
+            ByRefTarget::Field(_, _)
+            | ByRefTarget::StaticField(_, _)
+            | ByRefTarget::ArrayElem(_, _) => Err(ForgeError::runtime(
                 515,
                 "field/elem byref handled by context",
             )),
@@ -93,7 +97,7 @@ fn sig(has_this: bool, params: Vec<ElementType>, return_type: ElementType) -> Me
 fn string_intrinsics_and_bounds_checks() -> Result<()> {
     let mut heap = GcHeap::new(GcPolicy::default());
     let types = TypeTable::builtin_only();
-    let mut monitors = MonitorTable::new();
+    let monitors = MonitorTable::new();
     let mut host = TestHost::new(2);
 
     let s = heap.alloc_string("  Hello, ForgeCLR!  ")?;
@@ -102,7 +106,7 @@ fn string_intrinsics_and_bounds_checks() -> Result<()> {
     let mut ctx = CoreLibContext {
         heap: &mut heap,
         types: &types,
-        monitors: &mut monitors,
+        monitors: &monitors,
         thread_id: ManagedThreadId::MAIN,
         host: &mut host,
     };
@@ -203,14 +207,14 @@ fn string_intrinsics_and_bounds_checks() -> Result<()> {
 fn string_builder_and_list_gc_survival() -> Result<()> {
     let mut heap = GcHeap::new(GcPolicy::default());
     let types = TypeTable::builtin_only();
-    let mut monitors = MonitorTable::new();
+    let monitors = MonitorTable::new();
     let mut host = TestHost::new(2);
     let sb_class = ElementType::Class(MetadataToken::NULL);
 
     let mut ctx = CoreLibContext {
         heap: &mut heap,
         types: &types,
-        monitors: &mut monitors,
+        monitors: &monitors,
         thread_id: ManagedThreadId::MAIN,
         host: &mut host,
     };
@@ -329,14 +333,14 @@ fn string_builder_and_list_gc_survival() -> Result<()> {
 fn monitor_math_and_environment_intrinsics() -> Result<()> {
     let mut heap = GcHeap::new(GcPolicy::default());
     let types = TypeTable::builtin_only();
-    let mut monitors = MonitorTable::new();
+    let monitors = MonitorTable::new();
     let mut host = TestHost::new(2);
     let gate = heap.alloc_string("gate")?;
 
     let mut ctx = CoreLibContext {
         heap: &mut heap,
         types: &types,
-        monitors: &mut monitors,
+        monitors: &monitors,
         thread_id: ManagedThreadId::MAIN,
         host: &mut host,
     };
@@ -444,13 +448,13 @@ fn monitor_math_and_environment_intrinsics() -> Result<()> {
 fn dictionary_operations_structural_keys_try_get_value_and_exceptions() -> Result<()> {
     let mut heap = GcHeap::new(GcPolicy::default());
     let types = TypeTable::builtin_only();
-    let mut monitors = MonitorTable::new();
+    let monitors = MonitorTable::new();
     let mut host = TestHost::new(2);
 
     let mut ctx = CoreLibContext {
         heap: &mut heap,
         types: &types,
-        monitors: &mut monitors,
+        monitors: &monitors,
         thread_id: ManagedThreadId::MAIN,
         host: &mut host,
     };
@@ -688,13 +692,13 @@ fn system_io_path_file_and_directory_in_raii_temp_dir() -> Result<()> {
 
     let mut heap = GcHeap::new(GcPolicy::default());
     let types = TypeTable::builtin_only();
-    let mut monitors = MonitorTable::new();
+    let monitors = MonitorTable::new();
     let mut host = TestHost::new(2);
 
     let mut ctx = CoreLibContext {
         heap: &mut heap,
         types: &types,
-        monitors: &mut monitors,
+        monitors: &monitors,
         thread_id: ManagedThreadId::MAIN,
         host: &mut host,
     };
@@ -975,13 +979,13 @@ fn system_io_path_file_and_directory_in_raii_temp_dir() -> Result<()> {
 fn task_awaiter_and_async_builder_intrinsics() -> Result<()> {
     let mut heap = GcHeap::new(GcPolicy::default());
     let types = TypeTable::builtin_only();
-    let mut monitors = MonitorTable::new();
+    let monitors = MonitorTable::new();
     let mut host = TestHost::new(4);
 
     let mut ctx = CoreLibContext {
         heap: &mut heap,
         types: &types,
-        monitors: &mut monitors,
+        monitors: &monitors,
         thread_id: ManagedThreadId::MAIN,
         host: &mut host,
     };
@@ -1111,5 +1115,155 @@ fn task_awaiter_and_async_builder_intrinsics() -> Result<()> {
             ..
         }
     ));
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn interlocked_i32_and_i64_intrinsics_cover_all_operations() -> Result<()> {
+    let mut heap = GcHeap::new(GcPolicy::default());
+    let types = TypeTable::builtin_only();
+    let monitors = MonitorTable::new();
+    let mut host = TestHost::new(2);
+    host.locals[0] = CoreValue::I32(10);
+    host.locals[1] = CoreValue::I64(100);
+
+    let mut ctx = CoreLibContext {
+        heap: &mut heap,
+        types: &types,
+        monitors: &monitors,
+        thread_id: ManagedThreadId::MAIN,
+        host: &mut host,
+    };
+
+    let ref_i32 = ElementType::ByRef(Box::new(ElementType::I4));
+    let ref_i64 = ElementType::ByRef(Box::new(ElementType::I8));
+
+    assert_eq!(
+        dispatch_static_method(
+            &mut ctx,
+            "System.Threading",
+            "Interlocked",
+            "Increment",
+            &sig(false, vec![ref_i32.clone()], ElementType::I4),
+            &[CoreValue::ByRef(ByRefTarget::Local(0))],
+        )?,
+        CoreLibOutcome::Returned(Some(CoreValue::I32(11)))
+    );
+    assert_eq!(
+        dispatch_static_method(
+            &mut ctx,
+            "System.Threading",
+            "Interlocked",
+            "Decrement",
+            &sig(false, vec![ref_i32.clone()], ElementType::I4),
+            &[CoreValue::ByRef(ByRefTarget::Local(0))],
+        )?,
+        CoreLibOutcome::Returned(Some(CoreValue::I32(10)))
+    );
+    assert_eq!(
+        dispatch_static_method(
+            &mut ctx,
+            "System.Threading",
+            "Interlocked",
+            "Add",
+            &sig(
+                false,
+                vec![ref_i32.clone(), ElementType::I4],
+                ElementType::I4
+            ),
+            &[CoreValue::ByRef(ByRefTarget::Local(0)), CoreValue::I32(5)],
+        )?,
+        CoreLibOutcome::Returned(Some(CoreValue::I32(15)))
+    );
+    assert_eq!(
+        dispatch_static_method(
+            &mut ctx,
+            "System.Threading",
+            "Interlocked",
+            "CompareExchange",
+            &sig(
+                false,
+                vec![ref_i32.clone(), ElementType::I4, ElementType::I4],
+                ElementType::I4,
+            ),
+            &[
+                CoreValue::ByRef(ByRefTarget::Local(0)),
+                CoreValue::I32(99),
+                CoreValue::I32(15),
+            ],
+        )?,
+        CoreLibOutcome::Returned(Some(CoreValue::I32(15)))
+    );
+    assert_eq!(
+        dispatch_static_method(
+            &mut ctx,
+            "System.Threading",
+            "Interlocked",
+            "Exchange",
+            &sig(false, vec![ref_i32, ElementType::I4], ElementType::I4),
+            &[CoreValue::ByRef(ByRefTarget::Local(0)), CoreValue::I32(42)],
+        )?,
+        CoreLibOutcome::Returned(Some(CoreValue::I32(99)))
+    );
+    assert_eq!(ctx.load_byref(ByRefTarget::Local(0))?, CoreValue::I32(42));
+
+    assert_eq!(
+        dispatch_static_method(
+            &mut ctx,
+            "System.Threading",
+            "Interlocked",
+            "Increment",
+            &sig(false, vec![ref_i64.clone()], ElementType::I8),
+            &[CoreValue::ByRef(ByRefTarget::Local(1))],
+        )?,
+        CoreLibOutcome::Returned(Some(CoreValue::I64(101)))
+    );
+    assert_eq!(
+        dispatch_static_method(
+            &mut ctx,
+            "System.Threading",
+            "Interlocked",
+            "Add",
+            &sig(
+                false,
+                vec![ref_i64.clone(), ElementType::I8],
+                ElementType::I8
+            ),
+            &[CoreValue::ByRef(ByRefTarget::Local(1)), CoreValue::I64(49)],
+        )?,
+        CoreLibOutcome::Returned(Some(CoreValue::I64(150)))
+    );
+    assert_eq!(
+        dispatch_static_method(
+            &mut ctx,
+            "System.Threading",
+            "Interlocked",
+            "CompareExchange",
+            &sig(
+                false,
+                vec![ref_i64.clone(), ElementType::I8, ElementType::I8],
+                ElementType::I8,
+            ),
+            &[
+                CoreValue::ByRef(ByRefTarget::Local(1)),
+                CoreValue::I64(300),
+                CoreValue::I64(150),
+            ],
+        )?,
+        CoreLibOutcome::Returned(Some(CoreValue::I64(150)))
+    );
+    assert_eq!(
+        dispatch_static_method(
+            &mut ctx,
+            "System.Threading",
+            "Interlocked",
+            "Exchange",
+            &sig(false, vec![ref_i64, ElementType::I8], ElementType::I8),
+            &[CoreValue::ByRef(ByRefTarget::Local(1)), CoreValue::I64(500)],
+        )?,
+        CoreLibOutcome::Returned(Some(CoreValue::I64(300)))
+    );
+    assert_eq!(ctx.load_byref(ByRefTarget::Local(1))?, CoreValue::I64(500));
     Ok(())
 }

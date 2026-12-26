@@ -58,6 +58,7 @@ mod engine;
 mod frame;
 mod heap;
 mod io;
+mod threading;
 
 #[cfg(test)]
 mod tests;

@@ -172,6 +172,59 @@ impl StaticStorage {
         Ok(())
     }
 
+    /// Reads the [`ManagedValue`] stored at `(owner_type_id, slot_index)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] in [`forge_foundation::ErrorDomain::Runtime`] if the type
+    /// or static field slot index is out of bounds.
+    pub fn get_field_by_slot(
+        &self,
+        owner_type_id: TypeId,
+        slot_index: usize,
+    ) -> Result<ManagedValue> {
+        let entry = self.entries.get(&owner_type_id).ok_or_else(|| {
+            ForgeError::runtime(
+                544,
+                format!("static storage missing for type {owner_type_id}"),
+            )
+        })?;
+        entry.fields.get(slot_index).copied().ok_or_else(|| {
+            ForgeError::runtime(
+                544,
+                format!("static field slot {slot_index} out of bounds on {owner_type_id}"),
+            )
+        })
+    }
+
+    /// Writes `value` into the static field slot `(owner_type_id, slot_index)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] in [`forge_foundation::ErrorDomain::Runtime`] if the type
+    /// or static field slot index is out of bounds.
+    pub fn set_field_by_slot(
+        &mut self,
+        owner_type_id: TypeId,
+        slot_index: usize,
+        value: ManagedValue,
+    ) -> Result<()> {
+        let entry = self.entries.get_mut(&owner_type_id).ok_or_else(|| {
+            ForgeError::runtime(
+                544,
+                format!("static storage missing for type {owner_type_id}"),
+            )
+        })?;
+        let slot = entry.fields.get_mut(slot_index).ok_or_else(|| {
+            ForgeError::runtime(
+                544,
+                format!("static field slot {slot_index} out of bounds on {owner_type_id}"),
+            )
+        })?;
+        *slot = value;
+        Ok(())
+    }
+
     /// Appends every live [`GcRef`] stored in any static field to `out` for precise GC root
     /// scanning.
     pub fn collect_roots(&self, out: &mut Vec<GcRef>) {
