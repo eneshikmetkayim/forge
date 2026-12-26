@@ -44,8 +44,8 @@ pub use heaps::{BlobHeap, GuidHeap, StringsHeap, UserStringsHeap};
 pub use method_body::{ExceptionClause, ExceptionClauseKind, MethodBody};
 pub use signature::{ElementType, FieldSig, LocalVarSig, MethodSig, MethodSpecSig, TypeSpecSig};
 pub use tables::{
-    AssemblyRefRow, AssemblyRow, AssemblyVersion, FieldRow, GenericParamRow, MemberRefRow,
-    Metadata, MethodDefRow, MethodSpecRow, ModuleRow, ParamRow, StandAloneSigRow, TablesHeader,
-    TypeDefRow, TypeRefRow, TypeSpecRow,
+    AssemblyRefRow, AssemblyRow, AssemblyVersion, FieldRow, GenericParamRow, InterfaceImplRow,
+    MemberRefRow, Metadata, MethodDefRow, MethodSpecRow, ModuleRow, ParamRow, StandAloneSigRow,
+    TablesHeader, TypeDefRow, TypeRefRow, TypeSpecRow,
 };
 pub use token::{MetadataToken, TableId, USER_STRING_TABLE_ID, read_compressed_uint};

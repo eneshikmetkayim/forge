@@ -259,6 +259,132 @@ impl GcHeap {
         })
     }
 
+    /// Allocates a managed `System.Text.StringBuilder` initialized with `initial`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] in [`forge_foundation::ErrorDomain::Runtime`] if the heap
+    /// has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_string_builder(&mut self, initial: impl Into<String>) -> Result<GcRef> {
+        self.alloc(HeapObject::StringBuilder {
+            buffer: initial.into(),
+        })
+    }
+
+    /// Returns the current contents of the `System.Text.StringBuilder` referenced by `r`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or is not a [`HeapObject::StringBuilder`].
+    pub fn string_builder(&self, r: GcRef) -> Result<&str> {
+        match self.get(r)? {
+            HeapObject::StringBuilder { buffer } => Ok(buffer.as_str()),
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a System.Text.StringBuilder"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Returns mutable access to the buffer of the `System.Text.StringBuilder` referenced by `r`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or is not a [`HeapObject::StringBuilder`].
+    pub fn string_builder_mut(&mut self, r: GcRef) -> Result<&mut String> {
+        match self.get_mut(r)? {
+            HeapObject::StringBuilder { buffer } => Ok(buffer),
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a System.Text.StringBuilder"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Allocates a managed `System.Collections.Generic.List<T>` with initial `capacity`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] in [`forge_foundation::ErrorDomain::Runtime`] if the heap
+    /// has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_list(
+        &mut self,
+        type_id: TypeId,
+        element_kind: ArrayElementKind,
+        capacity: usize,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::List {
+            type_id,
+            element_kind,
+            items: Vec::with_capacity(capacity.min(65_536)),
+        })
+    }
+
+    /// Returns `(type_id, element_kind, count)` for the `List<T>` referenced by `r`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or is not a [`HeapObject::List`].
+    pub fn list_info(&self, r: GcRef) -> Result<(TypeId, ArrayElementKind, usize)> {
+        match self.get(r)? {
+            HeapObject::List {
+                type_id,
+                element_kind,
+                items,
+            } => Ok((*type_id, *element_kind, items.len())),
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a System.Collections.Generic.List<T>"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Returns shared access to `(element_kind, items)` for the `List<T>` referenced by `r`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or is not a [`HeapObject::List`].
+    pub fn list_items(&self, r: GcRef) -> Result<(ArrayElementKind, &[ManagedValue])> {
+        match self.get(r)? {
+            HeapObject::List {
+                element_kind,
+                items,
+                ..
+            } => Ok((*element_kind, items.as_slice())),
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a System.Collections.Generic.List<T>"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Returns mutable access to `(element_kind, items)` for the `List<T>` referenced by `r`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or is not a [`HeapObject::List`].
+    pub fn list_items_mut(
+        &mut self,
+        r: GcRef,
+    ) -> Result<(ArrayElementKind, &mut Vec<ManagedValue>)> {
+        match self.get_mut(r)? {
+            HeapObject::List {
+                element_kind,
+                items,
+                ..
+            } => Ok((*element_kind, items)),
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a System.Collections.Generic.List<T>"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
     /// Reads `(type_id, value)` from a boxed value-type object referenced by `r`.
     ///
     /// # Errors
@@ -640,7 +766,7 @@ impl GcHeap {
 
     fn push_child_references(obj: &HeapObject, out: &mut Vec<GcRef>) {
         match obj {
-            HeapObject::String(_) => {}
+            HeapObject::String(_) | HeapObject::StringBuilder { .. } => {}
             HeapObject::Instance { fields, .. } => {
                 for val in fields {
                     if let ManagedValue::Object(child) = val {
@@ -663,6 +789,13 @@ impl GcHeap {
             HeapObject::Delegate { target, .. } => {
                 if let Some(child) = target {
                     out.push(*child);
+                }
+            }
+            HeapObject::List { items, .. } => {
+                for val in items {
+                    if let ManagedValue::Object(child) = val {
+                        out.push(*child);
+                    }
                 }
             }
         }
@@ -925,6 +1058,45 @@ mod tests {
         assert_eq!(heap.get_delegate(del)?, (delegate_ty, Some(target), method));
         assert_eq!(heap.get_field(target, 0)?, ManagedValue::I32(7));
         assert!(!heap.is_live(unrooted_boxed));
+        Ok(())
+    }
+
+    #[test]
+    fn traces_and_reclaims_list_elements_and_string_builders() -> Result<()> {
+        let mut heap = GcHeap::new(GcPolicy::default());
+        let list_ty = TypeId::from_raw(TypeId::FIRST_USER_TYPE_ID);
+        let list = heap.alloc_list(list_ty, ArrayElementKind::String, 4)?;
+        let sb = heap.alloc_string_builder("hello")?;
+        let kept_a = heap.alloc_string("alpha")?;
+        let kept_b = heap.alloc_string("beta")?;
+        let dropped = heap.alloc_string("gamma")?;
+
+        {
+            let (_, items) = heap.list_items_mut(list)?;
+            items.push(ManagedValue::Object(kept_a));
+            items.push(ManagedValue::Object(kept_b));
+        }
+
+        // Only root `list` and `sb`: both strings inside `list` must survive, `dropped` must sweep.
+        let report = heap.collect(&[list, sb])?;
+        assert_eq!(report.marked_objects, 4);
+        assert_eq!(report.reclaimed_objects, 1);
+        assert!(heap.is_live(kept_a));
+        assert!(heap.is_live(kept_b));
+        assert!(!heap.is_live(dropped));
+        assert_eq!(heap.string_builder(sb)?, "hello");
+
+        // Remove `kept_b` from the list and collect again: `kept_b` must now be reclaimed.
+        {
+            let (_, items) = heap.list_items_mut(list)?;
+            items.remove(1);
+        }
+        let report2 = heap.collect(&[list])?;
+        assert_eq!(report2.marked_objects, 2);
+        assert_eq!(report2.reclaimed_objects, 2);
+        assert!(heap.is_live(kept_a));
+        assert!(!heap.is_live(kept_b));
+        assert!(!heap.is_live(sb));
         Ok(())
     }
 }

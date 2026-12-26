@@ -6,6 +6,11 @@
 use std::collections::{BTreeMap, HashMap};
 
 use forge_cil::{CilDecoder, DecodedInstruction, Instruction};
+use forge_corelib::{
+    ByRefTarget, CoreLibContext, CoreLibHost, CoreLibOutcome, CoreValue,
+    default_object_to_string as corelib_default_to_string, dispatch_instance_method,
+    dispatch_list_method, dispatch_list_newobj, dispatch_newobj, dispatch_static_method,
+};
 use forge_cts::{
     FieldDescriptor, ObjectIntrinsic, StaticStorage, TypeTable, VTableTarget,
     substitute_element_type,
@@ -24,6 +29,7 @@ use forge_metadata::{
     TableId,
 };
 use forge_pe::PeImage;
+use forge_threading::{ManagedThreadId, MonitorTable};
 
 use crate::config::ExecutionConfig;
 use crate::frame::{CallFrame, FrameCompletion};
@@ -78,6 +84,8 @@ pub struct Interpreter<'a, H: HostIo> {
     types: TypeTable,
     statics: StaticStorage,
     heap: GcHeap,
+    monitors: MonitorTable,
+    thread_id: ManagedThreadId,
     host_io: H,
     interned_strings: HashMap<MetadataToken, GcRef>,
     method_cache: HashMap<MetadataToken, CompiledMethod>,
@@ -132,6 +140,8 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
             types,
             statics,
             heap,
+            monitors: MonitorTable::new(),
+            thread_id: ManagedThreadId::MAIN,
             host_io,
             interned_strings: HashMap::new(),
             method_cache: HashMap::new(),
@@ -167,6 +177,11 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         self.heap.stats()
     }
 
+    /// Returns a shared reference to the managed object [`MonitorTable`].
+    pub const fn monitors(&self) -> &MonitorTable {
+        &self.monitors
+    }
+
     /// Runs a deterministic mark-sweep GC cycle using all static fields and interned string
     /// literals (plus any caller-provided `extra_roots`) as the precise root set.
     ///
@@ -178,7 +193,10 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         self.statics.collect_roots(&mut roots);
         roots.extend(self.interned_strings.values().copied());
         roots.extend_from_slice(extra_roots);
-        self.heap.collect(&roots)
+        let report = self.heap.collect(&roots)?;
+        let heap = &self.heap;
+        self.monitors.release_dead_objects(|r| heap.is_live(r));
+        Ok(report)
     }
 
     /// Returns a shared reference to the configured [`HostIo`] sink.
@@ -323,6 +341,8 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         roots.extend(self.interned_strings.values().copied());
         roots.extend_from_slice(extra_roots);
         let _ = self.heap.collect(&roots)?;
+        let heap = &self.heap;
+        self.monitors.release_dead_objects(|r| heap.is_live(r));
         Ok(())
     }
 
@@ -423,6 +443,25 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                 let frame = current_frame_mut(call_stack)?;
                 let val = frame.pop()?;
                 frame.store_local(idx, val)?;
+            }
+            Instruction::LdIndI1
+            | Instruction::LdIndU1
+            | Instruction::LdIndI2
+            | Instruction::LdIndU2
+            | Instruction::LdIndI4
+            | Instruction::LdIndU4
+            | Instruction::LdIndI8
+            | Instruction::LdIndI
+            | Instruction::LdIndRef => {
+                execute_ldind(call_stack, inst, offset)?;
+            }
+            Instruction::StIndRef
+            | Instruction::StIndI1
+            | Instruction::StIndI2
+            | Instruction::StIndI4
+            | Instruction::StIndI8
+            | Instruction::StIndI => {
+                execute_stind(call_stack, inst, offset)?;
             }
             Instruction::Add
             | Instruction::Sub
@@ -721,6 +760,21 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                                 offset,
                             );
                         }
+                        if member_ref.name == ".ctor" {
+                            let core_args = try_pop_core_args(call_stack, sig.params.len())?;
+                            let outcome = self.run_corelib(call_stack, |ctx| {
+                                dispatch_newobj(
+                                    ctx,
+                                    tr.type_namespace,
+                                    tr.type_name,
+                                    &sig,
+                                    &core_args,
+                                )
+                            })?;
+                            if self.apply_corelib_outcome(call_stack, outcome)? {
+                                return Ok(());
+                            }
+                        }
                         Err(ForgeError::runtime(
                             531,
                             format!(
@@ -742,6 +796,37 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                             &cur_method_args,
                         )?;
                         self.statics.ensure_type(self.types.get(owner_type_id)?);
+
+                        if self.types.get(owner_type_id)?.generic_def == Some(TypeId::LIST)
+                            && member_ref.name == ".ctor"
+                        {
+                            let elem_ty = self
+                                .types
+                                .get(owner_type_id)?
+                                .generic_type_args
+                                .first()
+                                .cloned()
+                                .ok_or_else(|| {
+                                    ForgeError::runtime(
+                                        546,
+                                        "List<T> instantiation missing generic element type argument",
+                                    )
+                                })?;
+                            let elem_kind = self.element_type_to_array_kind(&elem_ty)?;
+                            let core_args = pop_core_args(call_stack, sig.params.len())?;
+                            let outcome = self.run_corelib(call_stack, |ctx| {
+                                dispatch_list_newobj(
+                                    ctx,
+                                    owner_type_id,
+                                    elem_kind,
+                                    &sig,
+                                    &core_args,
+                                )
+                            })?;
+                            if self.apply_corelib_outcome(call_stack, outcome)? {
+                                return Ok(());
+                            }
+                        }
 
                         if self.types.is_subtype_of(owner_type_id, TypeId::DELEGATE)
                             && member_ref.name == ".ctor"
@@ -859,6 +944,45 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                             509,
                             format!(
                                 "exception .ctor(string) expected string or null, found {other}"
+                            ),
+                        )
+                        .with_context(format!("offset=0x{offset:04X}")));
+                    }
+                };
+                let extra_roots: Vec<GcRef> = msg_ref.into_iter().collect();
+                self.maybe_collect_garbage(call_stack, &extra_roots)?;
+                let ex_ref = allocate_exception(&mut self.heap, &self.types, kind.type_id(), None)?;
+                set_exception_message(&mut self.heap, ex_ref, msg_ref)?;
+                current_frame_mut(call_stack)?.push(Value::ObjectRef(ex_ref))
+            }
+            [ElementType::String, ElementType::String]
+                if matches!(
+                    kind,
+                    BuiltInExceptionKind::ArgumentException
+                        | BuiltInExceptionKind::ArgumentNullException
+                        | BuiltInExceptionKind::ArgumentOutOfRangeException
+                ) =>
+            {
+                let (first_val, second_val) = {
+                    let caller = current_frame_mut(call_stack)?;
+                    let second = caller.pop()?;
+                    let first = caller.pop()?;
+                    (first, second)
+                };
+                // `ArgumentException(message, paramName)` vs `ArgumentNullException(paramName, message)`.
+                let msg_val = if kind == BuiltInExceptionKind::ArgumentException {
+                    first_val
+                } else {
+                    second_val
+                };
+                let msg_ref = match msg_val {
+                    Value::Null => None,
+                    Value::ObjectRef(r) => Some(r),
+                    other => {
+                        return Err(ForgeError::runtime(
+                            509,
+                            format!(
+                                "exception .ctor(string, string) expected string or null, found {other}"
                             ),
                         )
                         .with_context(format!("offset=0x{offset:04X}")));
@@ -1197,7 +1321,7 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                     &type_args,
                     &method_args,
                 )?;
-                if self.types.is_subtype_of(runtime_type, target_type) {
+                if self.types.is_assignable_to(runtime_type, target_type) {
                     current_frame_mut(call_stack)?.push(Value::ObjectRef(obj_ref))
                 } else if throw_on_failure {
                     self.throw_builtin(call_stack, BuiltInExceptionKind::InvalidCastException)
@@ -1463,7 +1587,7 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                     Value::Null => ManagedValue::Null,
                     Value::ObjectRef(child_ref) => {
                         let child_type = self.heap.object_type_id(child_ref)?;
-                        if !self.types.is_subtype_of(child_type, expected_type) {
+                        if !self.types.is_assignable_to(child_type, expected_type) {
                             return Err(ForgeError::runtime(
                                 543,
                                 format!(
@@ -1676,17 +1800,14 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                     return self.invoke_delegate(call_stack, caller_pc, param_count, offset);
                 }
 
-                let param_count = {
-                    let declared = self.ensure_compiled(token)?;
-                    if !declared.signature.has_this {
-                        return Err(ForgeError::runtime(
-                            532,
-                            format!("callvirt cannot target static method {}", declared.name),
-                        )
-                        .with_context(format!("token={token}, offset=0x{offset:04X}")));
-                    }
-                    declared.signature.params.len()
-                };
+                let (has_this, param_count, declared_name) = self.method_def_call_info(token)?;
+                if !has_this {
+                    return Err(ForgeError::runtime(
+                        532,
+                        format!("callvirt cannot target static method {declared_name}"),
+                    )
+                    .with_context(format!("token={token}, offset=0x{offset:04X}")));
+                }
 
                 let total_args = param_count + 1;
                 let mut args = Vec::with_capacity(total_args);
@@ -1744,11 +1865,7 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
             }
             Some(TableId::MethodSpec) => {
                 let target = self.resolve_method_spec(call_stack, token, offset)?;
-                let param_count = self
-                    .ensure_compiled(target.method_token)?
-                    .signature
-                    .params
-                    .len();
+                let (_, param_count, _) = self.method_def_call_info(target.method_token)?;
                 let mut args = Vec::with_capacity(param_count + 1);
                 {
                     let caller = current_frame_mut(call_stack)?;
@@ -1970,31 +2087,10 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
 
     fn default_object_to_string(
         &mut self,
-        call_stack: &[CallFrame],
+        call_stack: &mut [CallFrame],
         receiver: GcRef,
     ) -> Result<GcRef> {
-        let display_name = match self.heap.get(receiver)? {
-            HeapObject::String(_) => return Ok(receiver),
-            HeapObject::Instance { type_id, .. } | HeapObject::Delegate { type_id, .. } => {
-                self.types.get(*type_id)?.full_name.clone()
-            }
-            HeapObject::Boxed { type_id, value } => format_boxed_value(*type_id, *value),
-            HeapObject::Array { element_kind, .. } => match element_kind {
-                ArrayElementKind::Bool => String::from("System.Boolean[]"),
-                ArrayElementKind::I32 => String::from("System.Int32[]"),
-                ArrayElementKind::I64 => String::from("System.Int64[]"),
-                ArrayElementKind::String => String::from("System.String[]"),
-                ArrayElementKind::Object(ty) => {
-                    let elem_name = self
-                        .types
-                        .get(*ty)
-                        .map_or("System.Object", |d| d.full_name.as_str());
-                    format!("{elem_name}[]")
-                }
-            },
-        };
-        self.maybe_collect_garbage(call_stack, &[receiver])?;
-        self.heap.alloc_string(display_name)
+        self.run_corelib(call_stack, |ctx| corelib_default_to_string(ctx, receiver))
     }
 
     fn execute_ret(&mut self, call_stack: &mut Vec<CallFrame>) -> Result<StepOutcome> {
@@ -2109,6 +2205,29 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                 &cur_method_args,
             )?;
             self.statics.ensure_type(self.types.get(owner_type_id)?);
+
+            if self.types.get(owner_type_id)?.generic_def == Some(TypeId::LIST) {
+                let elem_ty = self
+                    .types
+                    .get(owner_type_id)?
+                    .generic_type_args
+                    .first()
+                    .cloned()
+                    .ok_or_else(|| {
+                        ForgeError::runtime(
+                            546,
+                            "List<T> instantiation missing generic element type argument",
+                        )
+                    })?;
+                let (receiver, core_args) =
+                    pop_core_receiver_and_args(call_stack, sig.params.len())?;
+                let outcome = self.run_corelib(call_stack, |ctx| {
+                    dispatch_list_method(ctx, member_ref.name, &elem_ty, &sig, receiver, &core_args)
+                })?;
+                if self.apply_corelib_outcome(call_stack, outcome)? {
+                    return Ok(());
+                }
+            }
 
             if self.types.is_subtype_of(owner_type_id, TypeId::DELEGATE)
                 && member_ref.name == "Invoke"
@@ -2457,370 +2576,55 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                         &[],
                     );
                 }
-                ("System", "String", "get_Length", [], ElementType::I4) => {
-                    let this_val = current_frame_mut(call_stack)?.pop()?;
-                    let Some(this_ref) = self.expect_non_null_or_throw(
-                        call_stack,
-                        this_val,
-                        "System.String::get_Length",
-                    )?
-                    else {
-                        return Ok(());
-                    };
-                    let utf16_len = self.heap.get_string(this_ref)?.encode_utf16().count();
-                    let len_i32 = i32::try_from(utf16_len)
-                        .map_err(|_| ForgeError::runtime(541, "string length exceeds int32"))?;
-                    current_frame_mut(call_stack)?.push(Value::I32(len_i32))?;
-                    return Ok(());
-                }
-                ("System", "String", "Equals", [ElementType::String], ElementType::Boolean) => {
-                    let (this_val, other_val) = {
-                        let caller = current_frame_mut(call_stack)?;
-                        let other = caller.pop()?;
-                        let this = caller.pop()?;
-                        (this, other)
-                    };
-                    let Some(this_ref) = self.expect_non_null_or_throw(
-                        call_stack,
-                        this_val,
-                        "System.String::Equals",
-                    )?
-                    else {
-                        return Ok(());
-                    };
-                    let lhs = self.heap.get_string(this_ref)?;
-                    let eq = match other_val {
-                        Value::Null => false,
-                        Value::ObjectRef(other_ref) => lhs == self.heap.get_string(other_ref)?,
-                        other => {
-                            return Err(ForgeError::runtime(
-                                509,
-                                format!(
-                                    "expected string or null for String::Equals, found {other}"
-                                ),
-                            ));
-                        }
-                    };
-                    current_frame_mut(call_stack)?.push(Value::I32(i32::from(eq)))?;
-                    return Ok(());
-                }
                 _ => {}
+            }
+
+            // Delegate remaining CoreLib instance intrinsics (`System.String`,
+            // `System.Text.StringBuilder`, primitive `.ToString()`) to `forge-corelib`.
+            if let Some((mut receiver, core_args)) =
+                try_pop_core_receiver_and_args(call_stack, sig.params.len())?
+            {
+                if let Some(ctok) = constrained_token {
+                    let mat = self.materialize_constrained_receiver(
+                        call_stack,
+                        Value::from_core_value(receiver),
+                        ctok,
+                    )?;
+                    receiver = mat.to_core_value()?;
+                }
+                let outcome = self.run_corelib(call_stack, |ctx| {
+                    dispatch_instance_method(
+                        ctx,
+                        type_ref.type_namespace,
+                        type_ref.type_name,
+                        member_ref.name,
+                        &sig,
+                        receiver,
+                        &core_args,
+                    )
+                })?;
+                if self.apply_corelib_outcome(call_stack, outcome)? {
+                    return Ok(());
+                }
             }
         }
 
-        // Static MemberRef intrinsics (`System.Console`, `System.String`).
+        // Static MemberRef intrinsics (`System.Console`, `System.String`, `System.Threading.Monitor`,
+        // `System.Math`, `System.Environment`, `System.Object`) via `forge-corelib`.
         if !sig.has_this && sig.generic_param_count == 0 {
-            match (
-                type_ref.type_namespace,
-                type_ref.type_name,
-                member_ref.name,
-                sig.params.as_slice(),
-                &sig.return_type,
-            ) {
-                ("System", "Console", "WriteLine", [], ElementType::Void) => {
-                    self.host_io.write_stdout_line("")?;
-                    return Ok(());
-                }
-                ("System", "Console", "WriteLine", [ElementType::String], ElementType::Void) => {
-                    let arg = current_frame_mut(call_stack)?.pop()?;
-                    let text = self.extract_string_or_empty(arg, "System.Console::WriteLine")?;
-                    self.host_io.write_stdout_line(&text)?;
-                    return Ok(());
-                }
-                ("System", "Console", "WriteLine", [ElementType::Object], ElementType::Void) => {
-                    let arg = current_frame_mut(call_stack)?.pop()?;
-                    return self.console_write_object(call_stack, arg, true);
-                }
-                ("System", "Console", "WriteLine", [ElementType::I4], ElementType::Void) => {
-                    let val = current_frame_mut(call_stack)?
-                        .pop()?
-                        .expect_i32("System.Console::WriteLine(int32)")?;
-                    self.host_io.write_stdout_line(&val.to_string())?;
-                    return Ok(());
-                }
-                ("System", "Console", "WriteLine", [ElementType::U4], ElementType::Void) => {
-                    let val = current_frame_mut(call_stack)?
-                        .pop()?
-                        .expect_i32("System.Console::WriteLine(uint32)")?;
-                    self.host_io
-                        .write_stdout_line(&val.cast_unsigned().to_string())?;
-                    return Ok(());
-                }
-                ("System", "Console", "WriteLine", [ElementType::I8], ElementType::Void) => {
-                    let val = current_frame_mut(call_stack)?
-                        .pop()?
-                        .expect_i64("System.Console::WriteLine(int64)")?;
-                    self.host_io.write_stdout_line(&val.to_string())?;
-                    return Ok(());
-                }
-                ("System", "Console", "WriteLine", [ElementType::U8], ElementType::Void) => {
-                    let val = current_frame_mut(call_stack)?
-                        .pop()?
-                        .expect_i64("System.Console::WriteLine(uint64)")?;
-                    self.host_io
-                        .write_stdout_line(&val.cast_unsigned().to_string())?;
-                    return Ok(());
-                }
-                ("System", "Console", "WriteLine", [ElementType::Boolean], ElementType::Void) => {
-                    let val = current_frame_mut(call_stack)?
-                        .pop()?
-                        .expect_i32("System.Console::WriteLine(bool)")?;
-                    let text = if val != 0 { "True" } else { "False" };
-                    self.host_io.write_stdout_line(text)?;
-                    return Ok(());
-                }
-                ("System", "Console", "Write", [ElementType::String], ElementType::Void) => {
-                    let arg = current_frame_mut(call_stack)?.pop()?;
-                    let text = self.extract_string_or_empty(arg, "System.Console::Write")?;
-                    self.host_io.write_stdout(&text)?;
-                    return Ok(());
-                }
-                ("System", "Console", "Write", [ElementType::Object], ElementType::Void) => {
-                    let arg = current_frame_mut(call_stack)?.pop()?;
-                    return self.console_write_object(call_stack, arg, false);
-                }
-                ("System", "Console", "Write", [ElementType::I4], ElementType::Void) => {
-                    let val = current_frame_mut(call_stack)?
-                        .pop()?
-                        .expect_i32("System.Console::Write(int32)")?;
-                    self.host_io.write_stdout(&val.to_string())?;
-                    return Ok(());
-                }
-                ("System", "Console", "Write", [ElementType::U4], ElementType::Void) => {
-                    let val = current_frame_mut(call_stack)?
-                        .pop()?
-                        .expect_i32("System.Console::Write(uint32)")?;
-                    self.host_io
-                        .write_stdout(&val.cast_unsigned().to_string())?;
-                    return Ok(());
-                }
-                ("System", "Console", "Write", [ElementType::I8], ElementType::Void) => {
-                    let val = current_frame_mut(call_stack)?
-                        .pop()?
-                        .expect_i64("System.Console::Write(int64)")?;
-                    self.host_io.write_stdout(&val.to_string())?;
-                    return Ok(());
-                }
-                ("System", "Console", "Write", [ElementType::U8], ElementType::Void) => {
-                    let val = current_frame_mut(call_stack)?
-                        .pop()?
-                        .expect_i64("System.Console::Write(uint64)")?;
-                    self.host_io
-                        .write_stdout(&val.cast_unsigned().to_string())?;
-                    return Ok(());
-                }
-                ("System", "Console", "Write", [ElementType::Boolean], ElementType::Void) => {
-                    let val = current_frame_mut(call_stack)?
-                        .pop()?
-                        .expect_i32("System.Console::Write(bool)")?;
-                    let text = if val != 0 { "True" } else { "False" };
-                    self.host_io.write_stdout(text)?;
-                    return Ok(());
-                }
-                (
-                    "System",
-                    "String",
-                    "op_Equality" | "op_Inequality",
-                    [ElementType::String, ElementType::String],
-                    ElementType::Boolean,
-                ) => {
-                    let (lhs_val, rhs_val) = {
-                        let caller = current_frame_mut(call_stack)?;
-                        let rhs = caller.pop()?;
-                        let lhs = caller.pop()?;
-                        (lhs, rhs)
-                    };
-                    let eq = match (lhs_val, rhs_val) {
-                        (Value::Null, Value::Null) => true,
-                        (Value::ObjectRef(a), Value::ObjectRef(b)) => {
-                            self.heap.get_string(a)? == self.heap.get_string(b)?
-                        }
-                        (Value::Null, Value::ObjectRef(_)) | (Value::ObjectRef(_), Value::Null) => {
-                            false
-                        }
-                        _ => {
-                            return Err(ForgeError::runtime(
-                                509,
-                                format!(
-                                    "expected strings for System.String::{}, found ({lhs_val}, {rhs_val})",
-                                    member_ref.name
-                                ),
-                            ));
-                        }
-                    };
-                    let result = if member_ref.name == "op_Inequality" {
-                        !eq
-                    } else {
-                        eq
-                    };
-                    current_frame_mut(call_stack)?.push(Value::I32(i32::from(result)))?;
-                    return Ok(());
-                }
-                (
-                    "System",
-                    "String",
-                    "Concat",
-                    [ElementType::String, ElementType::String],
-                    ElementType::String,
-                ) => {
-                    self.maybe_collect_garbage(call_stack, &[])?;
-                    let (lhs_val, rhs_val) = {
-                        let caller = current_frame_mut(call_stack)?;
-                        let rhs = caller.pop()?;
-                        let lhs = caller.pop()?;
-                        (lhs, rhs)
-                    };
-                    let lhs = self.extract_string_or_empty(lhs_val, "System.String::Concat")?;
-                    let rhs = self.extract_string_or_empty(rhs_val, "System.String::Concat")?;
-                    let mut combined = String::with_capacity(lhs.len() + rhs.len());
-                    combined.push_str(&lhs);
-                    combined.push_str(&rhs);
-                    let id = self.heap.alloc_string(combined)?;
-                    current_frame_mut(call_stack)?.push(Value::ObjectRef(id))?;
-                    return Ok(());
-                }
-                (
-                    "System",
-                    "String",
-                    "Concat",
-                    [
-                        ElementType::String,
-                        ElementType::String,
-                        ElementType::String,
-                    ],
-                    ElementType::String,
-                ) => {
-                    self.maybe_collect_garbage(call_stack, &[])?;
-                    let (s1_val, s2_val, s3_val) = {
-                        let caller = current_frame_mut(call_stack)?;
-                        let s3 = caller.pop()?;
-                        let s2 = caller.pop()?;
-                        let s1 = caller.pop()?;
-                        (s1, s2, s3)
-                    };
-                    let s1 = self.extract_string_or_empty(s1_val, "System.String::Concat")?;
-                    let s2 = self.extract_string_or_empty(s2_val, "System.String::Concat")?;
-                    let s3 = self.extract_string_or_empty(s3_val, "System.String::Concat")?;
-                    let mut combined = String::with_capacity(s1.len() + s2.len() + s3.len());
-                    combined.push_str(&s1);
-                    combined.push_str(&s2);
-                    combined.push_str(&s3);
-                    let id = self.heap.alloc_string(combined)?;
-                    current_frame_mut(call_stack)?.push(Value::ObjectRef(id))?;
-                    return Ok(());
-                }
-                (
-                    "System",
-                    "String",
-                    "Concat",
-                    [
-                        ElementType::String,
-                        ElementType::String,
-                        ElementType::String,
-                        ElementType::String,
-                    ],
-                    ElementType::String,
-                ) => {
-                    self.maybe_collect_garbage(call_stack, &[])?;
-                    let (s1_val, s2_val, s3_val, s4_val) = {
-                        let caller = current_frame_mut(call_stack)?;
-                        let s4 = caller.pop()?;
-                        let s3 = caller.pop()?;
-                        let s2 = caller.pop()?;
-                        let s1 = caller.pop()?;
-                        (s1, s2, s3, s4)
-                    };
-                    let s1 = self.extract_string_or_empty(s1_val, "System.String::Concat")?;
-                    let s2 = self.extract_string_or_empty(s2_val, "System.String::Concat")?;
-                    let s3 = self.extract_string_or_empty(s3_val, "System.String::Concat")?;
-                    let s4 = self.extract_string_or_empty(s4_val, "System.String::Concat")?;
-                    let mut combined =
-                        String::with_capacity(s1.len() + s2.len() + s3.len() + s4.len());
-                    combined.push_str(&s1);
-                    combined.push_str(&s2);
-                    combined.push_str(&s3);
-                    combined.push_str(&s4);
-                    let id = self.heap.alloc_string(combined)?;
-                    current_frame_mut(call_stack)?.push(Value::ObjectRef(id))?;
-                    return Ok(());
-                }
-                (
-                    "System",
-                    "String",
-                    "Concat",
-                    [ElementType::Object, ElementType::Object],
-                    ElementType::String,
-                ) => {
-                    self.maybe_collect_garbage(call_stack, &[])?;
-                    let (lhs_val, rhs_val) = {
-                        let caller = current_frame_mut(call_stack)?;
-                        let rhs = caller.pop()?;
-                        let lhs = caller.pop()?;
-                        (lhs, rhs)
-                    };
-                    let lhs = self.format_object_value_to_string(call_stack, lhs_val)?;
-                    let rhs = self.format_object_value_to_string(call_stack, rhs_val)?;
-                    let mut combined = String::with_capacity(lhs.len() + rhs.len());
-                    combined.push_str(&lhs);
-                    combined.push_str(&rhs);
-                    let id = self.heap.alloc_string(combined)?;
-                    current_frame_mut(call_stack)?.push(Value::ObjectRef(id))?;
-                    return Ok(());
-                }
-                (
-                    "System",
-                    "String",
-                    "Concat",
-                    [
-                        ElementType::Object,
-                        ElementType::Object,
-                        ElementType::Object,
-                    ],
-                    ElementType::String,
-                ) => {
-                    self.maybe_collect_garbage(call_stack, &[])?;
-                    let (s1_val, s2_val, s3_val) = {
-                        let caller = current_frame_mut(call_stack)?;
-                        let s3 = caller.pop()?;
-                        let s2 = caller.pop()?;
-                        let s1 = caller.pop()?;
-                        (s1, s2, s3)
-                    };
-                    let s1 = self.format_object_value_to_string(call_stack, s1_val)?;
-                    let s2 = self.format_object_value_to_string(call_stack, s2_val)?;
-                    let s3 = self.format_object_value_to_string(call_stack, s3_val)?;
-                    let mut combined = String::with_capacity(s1.len() + s2.len() + s3.len());
-                    combined.push_str(&s1);
-                    combined.push_str(&s2);
-                    combined.push_str(&s3);
-                    let id = self.heap.alloc_string(combined)?;
-                    current_frame_mut(call_stack)?.push(Value::ObjectRef(id))?;
-                    return Ok(());
-                }
-                (
-                    "System",
-                    "String",
-                    "Concat",
-                    [ElementType::SzArray(inner)],
-                    ElementType::String,
-                ) if **inner == ElementType::String => {
-                    self.maybe_collect_garbage(call_stack, &[])?;
-                    let arr_val = current_frame_mut(call_stack)?.pop()?;
-                    let mut combined = String::new();
-                    if let Value::ObjectRef(arr_ref) = arr_val {
-                        let (_, len) = self.heap.array_info(arr_ref)?;
-                        for idx in 0..len {
-                            let (_, elem) = self.heap.get_array_element(arr_ref, idx)?;
-                            if let ManagedValue::Object(str_ref) = elem {
-                                combined.push_str(self.heap.get_string(str_ref)?);
-                            }
-                        }
-                    }
-                    let id = self.heap.alloc_string(combined)?;
-                    current_frame_mut(call_stack)?.push(Value::ObjectRef(id))?;
-                    return Ok(());
-                }
-                _ => {}
+            let core_args = try_pop_core_args(call_stack, sig.params.len())?;
+            let outcome = self.run_corelib(call_stack, |ctx| {
+                dispatch_static_method(
+                    ctx,
+                    type_ref.type_namespace,
+                    type_ref.type_name,
+                    member_ref.name,
+                    &sig,
+                    &core_args,
+                )
+            })?;
+            if self.apply_corelib_outcome(call_stack, outcome)? {
+                return Ok(());
             }
         }
 
@@ -2834,60 +2638,91 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         .with_context(format!("token={token}, offset=0x{offset:04X}")))
     }
 
-    fn console_write_object(
+    fn run_corelib<T, F>(&mut self, call_stack: &mut [CallFrame], f: F) -> Result<T>
+    where
+        F: FnOnce(&mut CoreLibContext<'_>) -> Result<T>,
+    {
+        let mut host = InterpreterCoreHost {
+            host_io: &mut self.host_io,
+            call_stack,
+            statics: &self.statics,
+            interned_strings: &self.interned_strings,
+            unwind_stack: &self.unwind_stack,
+        };
+        let mut ctx = CoreLibContext {
+            heap: &mut self.heap,
+            types: &self.types,
+            monitors: &mut self.monitors,
+            thread_id: self.thread_id,
+            host: &mut host,
+        };
+        let result = f(&mut ctx);
+        let heap = &self.heap;
+        self.monitors.release_dead_objects(|r| heap.is_live(r));
+        result
+    }
+
+    fn apply_corelib_outcome(
         &mut self,
         call_stack: &mut Vec<CallFrame>,
-        arg: Value,
-        newline: bool,
-    ) -> Result<()> {
-        match arg {
-            Value::Null => {
-                if newline {
-                    self.host_io.write_stdout_line("")
-                } else {
-                    self.host_io.write_stdout("")
-                }
+        outcome: CoreLibOutcome,
+    ) -> Result<bool> {
+        match outcome {
+            CoreLibOutcome::NotHandled => Ok(false),
+            CoreLibOutcome::Returned(Some(val)) => {
+                current_frame_mut(call_stack)?.push(Value::from_core_value(val))?;
+                Ok(true)
             }
-            Value::ObjectRef(obj_ref) => {
-                let runtime_type = self.heap.object_type_id(obj_ref)?;
-                match self
-                    .types
-                    .resolve_object_virtual(runtime_type, ObjectIntrinsic::ToString)?
-                {
-                    VTableTarget::MethodDef(override_tok) => {
-                        if call_stack.len() >= self.config.max_call_depth {
-                            return Err(ForgeError::runtime(
-                                514,
-                                format!(
-                                    "maximum call depth ({}) exceeded printing object via ToString",
-                                    self.config.max_call_depth
-                                ),
-                            ));
-                        }
-                        let frame = self
-                            .prepare_frame(override_tok, vec![Value::ObjectRef(obj_ref)])?
-                            .with_completion(FrameCompletion::PrintString { newline });
-                        call_stack.push(frame);
-                        Ok(())
-                    }
-                    VTableTarget::Intrinsic(_) => {
-                        let str_ref = self.default_object_to_string(call_stack, obj_ref)?;
-                        let text = self.heap.get_string(str_ref)?.to_owned();
-                        if newline {
-                            self.host_io.write_stdout_line(&text)
-                        } else {
-                            self.host_io.write_stdout(&text)
-                        }
-                    }
-                }
+            CoreLibOutcome::Returned(None) => Ok(true),
+            CoreLibOutcome::Thrown { kind, message } => {
+                self.throw_builtin_with_message(call_stack, kind, message.as_deref())?;
+                Ok(true)
             }
-            other => Err(ForgeError::runtime(
-                509,
-                format!(
-                    "expected object reference or null for Console.Write(object), found {other}"
-                ),
-            )),
+            CoreLibOutcome::InvokeToStringAndPrint {
+                receiver,
+                method_token,
+                newline,
+            } => {
+                if call_stack.len() >= self.config.max_call_depth {
+                    return Err(ForgeError::runtime(
+                        514,
+                        format!(
+                            "maximum call depth ({}) exceeded printing object via ToString",
+                            self.config.max_call_depth
+                        ),
+                    ));
+                }
+                let rt_type_args = self
+                    .heap
+                    .object_type_id(receiver)
+                    .ok()
+                    .and_then(|id| self.types.get(id).ok())
+                    .map_or_default(|d| d.generic_type_args.clone());
+                let frame = self
+                    .prepare_frame_with_generics(
+                        method_token,
+                        vec![Value::ObjectRef(receiver)],
+                        rt_type_args,
+                        Vec::new(),
+                    )?
+                    .with_completion(FrameCompletion::PrintString { newline });
+                call_stack.push(frame);
+                Ok(true)
+            }
         }
+    }
+
+    fn method_def_call_info(&self, token: MetadataToken) -> Result<(bool, usize, String)> {
+        if let Some(desc) = self.types.method_descriptor(token) {
+            return Ok((
+                desc.signature.has_this,
+                desc.signature.params.len(),
+                desc.name.clone(),
+            ));
+        }
+        let row = self.metadata.method_def(token.row_index())?;
+        let sig = MethodSig::parse(row.signature)?;
+        Ok((sig.has_this, sig.params.len(), row.name.to_owned()))
     }
 
     fn extract_string_or_empty(&self, value: Value, context: &str) -> Result<String> {
@@ -2915,26 +2750,6 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         let gc_ref = self.heap.alloc_string(decoded)?;
         self.interned_strings.insert(token, gc_ref);
         Ok(gc_ref)
-    }
-
-    fn format_object_value_to_string(
-        &mut self,
-        call_stack: &[CallFrame],
-        value: Value,
-    ) -> Result<String> {
-        match value {
-            Value::Null => Ok(String::new()),
-            Value::ObjectRef(id) => {
-                let str_ref = self.default_object_to_string(call_stack, id)?;
-                Ok(self.heap.get_string(str_ref)?.to_owned())
-            }
-            Value::I32(v) => Ok(v.to_string()),
-            Value::I64(v) => Ok(v.to_string()),
-            other => Err(ForgeError::runtime(
-                509,
-                format!("cannot format value {other} as string"),
-            )),
-        }
     }
 
     fn expect_non_null_or_throw(
@@ -3018,13 +2833,18 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         call_stack: &mut Vec<CallFrame>,
         kind: BuiltInExceptionKind,
     ) -> Result<()> {
+        self.throw_builtin_with_message(call_stack, kind, None)
+    }
+
+    fn throw_builtin_with_message(
+        &mut self,
+        call_stack: &mut Vec<CallFrame>,
+        kind: BuiltInExceptionKind,
+        custom_message: Option<&str>,
+    ) -> Result<()> {
         self.maybe_collect_garbage(call_stack, &[])?;
-        let ex_ref = allocate_exception(
-            &mut self.heap,
-            &self.types,
-            kind.type_id(),
-            Some(kind.default_message()),
-        )?;
+        let msg = custom_message.unwrap_or(kind.default_message());
+        let ex_ref = allocate_exception(&mut self.heap, &self.types, kind.type_id(), Some(msg))?;
         self.dispatch_managed_exception(call_stack, ex_ref)
     }
 
@@ -3307,7 +3127,7 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                     let target_type = self
                         .types
                         .resolve_element_type_to_type_id(&elem_ty, self.metadata)?;
-                    if self.types.is_subtype_of(runtime_type, target_type) {
+                    if self.types.is_assignable_to(runtime_type, target_type) {
                         current_frame_mut(call_stack)?.push(Value::ObjectRef(obj_ref))
                     } else {
                         self.throw_builtin(call_stack, BuiltInExceptionKind::InvalidCastException)
@@ -3766,23 +3586,221 @@ const fn primitive_box_type_id(elem: &ElementType) -> Option<TypeId> {
     }
 }
 
-fn format_boxed_value(type_id: TypeId, value: ManagedValue) -> String {
-    match (type_id, value) {
-        (TypeId::CHAR, ManagedValue::I32(v)) => {
-            char::from_u32(v.cast_unsigned()).map_or_else(|| v.to_string(), |c| c.to_string())
+struct InterpreterCoreHost<'a, H: HostIo> {
+    host_io: &'a mut H,
+    call_stack: &'a mut [CallFrame],
+    statics: &'a StaticStorage,
+    interned_strings: &'a HashMap<MetadataToken, GcRef>,
+    unwind_stack: &'a [UnwindPlan],
+}
+
+impl<H: HostIo> CoreLibHost for InterpreterCoreHost<'_, H> {
+    fn write_stdout(&mut self, text: &str) -> Result<()> {
+        self.host_io.write_stdout(text)
+    }
+
+    fn write_stdout_line(&mut self, text: &str) -> Result<()> {
+        self.host_io.write_stdout_line(text)
+    }
+
+    fn load_byref(&self, target: ByRefTarget) -> Result<CoreValue> {
+        let frame = self.call_stack.last().ok_or_else(|| {
+            ForgeError::runtime(515, "interpreter internal error: call stack is empty")
+        })?;
+        let val = match target {
+            ByRefTarget::Local(idx) => frame.load_local(idx)?,
+            ByRefTarget::Arg(idx) => frame.load_arg(idx)?,
+        };
+        val.to_core_value()
+    }
+
+    fn store_byref(&mut self, target: ByRefTarget, value: CoreValue) -> Result<()> {
+        let frame = current_frame_mut(self.call_stack)?;
+        let val = Value::from_core_value(value);
+        match target {
+            ByRefTarget::Local(idx) => frame.store_local(idx, val),
+            ByRefTarget::Arg(idx) => frame.store_arg(idx, val),
         }
-        (TypeId::UINT32, ManagedValue::I32(v)) => v.cast_unsigned().to_string(),
-        (TypeId::UINT64 | TypeId::UINT_PTR, ManagedValue::I64(v)) => v.cast_unsigned().to_string(),
-        (_, ManagedValue::I32(v)) => v.to_string(),
-        (_, ManagedValue::I64(v)) => v.to_string(),
-        (_, ManagedValue::Bool(b)) => {
-            if b {
-                String::from("True")
-            } else {
-                String::from("False")
+    }
+
+    fn maybe_collect_garbage(&mut self, heap: &mut GcHeap, extra_roots: &[GcRef]) -> Result<()> {
+        if !heap.should_collect() {
+            return Ok(());
+        }
+        let mut roots = Vec::new();
+        for frame in self.call_stack.iter() {
+            frame.collect_roots(&mut roots);
+        }
+        for plan in self.unwind_stack {
+            roots.push(plan.exception_ref);
+        }
+        self.statics.collect_roots(&mut roots);
+        roots.extend(self.interned_strings.values().copied());
+        roots.extend_from_slice(extra_roots);
+        let _ = heap.collect(&roots)?;
+        Ok(())
+    }
+}
+
+fn try_pop_core_args(call_stack: &mut [CallFrame], count: usize) -> Result<Vec<CoreValue>> {
+    let caller = current_frame_mut(call_stack)?;
+    if caller.stack_depth() < count {
+        return Ok(Vec::new());
+    }
+    let mut args = Vec::with_capacity(count);
+    for _ in 0..count {
+        args.push(caller.pop()?.to_core_value()?);
+    }
+    args.reverse();
+    Ok(args)
+}
+
+fn try_pop_core_receiver_and_args(
+    call_stack: &mut [CallFrame],
+    param_count: usize,
+) -> Result<Option<(CoreValue, Vec<CoreValue>)>> {
+    let caller = current_frame_mut(call_stack)?;
+    if caller.stack_depth() < param_count + 1 {
+        return Ok(None);
+    }
+    let mut args = Vec::with_capacity(param_count);
+    for _ in 0..param_count {
+        args.push(caller.pop()?.to_core_value()?);
+    }
+    args.reverse();
+    let receiver = caller.pop()?.to_core_value()?;
+    Ok(Some((receiver, args)))
+}
+
+fn pop_core_args(call_stack: &mut [CallFrame], count: usize) -> Result<Vec<CoreValue>> {
+    let caller = current_frame_mut(call_stack)?;
+    let mut args = Vec::with_capacity(count);
+    for _ in 0..count {
+        args.push(caller.pop()?.to_core_value()?);
+    }
+    args.reverse();
+    Ok(args)
+}
+
+fn pop_core_receiver_and_args(
+    call_stack: &mut [CallFrame],
+    param_count: usize,
+) -> Result<(CoreValue, Vec<CoreValue>)> {
+    let caller = current_frame_mut(call_stack)?;
+    let mut args = Vec::with_capacity(param_count);
+    for _ in 0..param_count {
+        args.push(caller.pop()?.to_core_value()?);
+    }
+    args.reverse();
+    let receiver = caller.pop()?.to_core_value()?;
+    Ok((receiver, args))
+}
+
+fn execute_ldind(call_stack: &mut [CallFrame], inst: Instruction, offset: usize) -> Result<()> {
+    let frame = current_frame_mut(call_stack)?;
+    let addr = frame.pop()?;
+    let loaded = match addr {
+        Value::LocalRef(idx) => frame.load_local(idx)?,
+        Value::ArgRef(idx) => frame.load_arg(idx)?,
+        other => {
+            return Err(ForgeError::runtime(
+                509,
+                format!("{inst} requires managed local/arg address, found {other}"),
+            )
+            .with_context(format!("offset=0x{offset:04X}")));
+        }
+    };
+    let result = match inst {
+        Instruction::LdIndI1 => {
+            let raw = loaded.expect_i32("ldind.i1")?;
+            let b = raw.to_le_bytes()[0];
+            Value::I32(i32::from(i8::from_le_bytes([b])))
+        }
+        Instruction::LdIndU1 => Value::I32(loaded.expect_i32("ldind.u1")? & 0xFF),
+        Instruction::LdIndI2 => {
+            let raw = loaded.expect_i32("ldind.i2")?;
+            let b = raw.to_le_bytes();
+            Value::I32(i32::from(i16::from_le_bytes([b[0], b[1]])))
+        }
+        Instruction::LdIndU2 => Value::I32(loaded.expect_i32("ldind.u2")? & 0xFFFF),
+        Instruction::LdIndI4 | Instruction::LdIndU4 => Value::I32(loaded.expect_i32("ldind.i4")?),
+        Instruction::LdIndI8 => Value::I64(loaded.expect_i64("ldind.i8")?),
+        Instruction::LdIndI => match loaded {
+            Value::I64(v) => Value::I64(v),
+            Value::I32(v) => Value::I64(i64::from(v)),
+            other => {
+                return Err(ForgeError::runtime(
+                    509,
+                    format!("ldind.i requires integer value, found {other}"),
+                )
+                .with_context(format!("offset=0x{offset:04X}")));
             }
+        },
+        Instruction::LdIndRef => match loaded {
+            Value::Null | Value::ObjectRef(_) => loaded,
+            other => {
+                return Err(ForgeError::runtime(
+                    509,
+                    format!("ldind.ref requires object reference or null, found {other}"),
+                )
+                .with_context(format!("offset=0x{offset:04X}")));
+            }
+        },
+        _ => {
+            return Err(ForgeError::runtime(
+                529,
+                format!("unexpected instruction `{inst}` in execute_ldind"),
+            ));
         }
-        (_, other) => other.to_string(),
+    };
+    frame.push(result)
+}
+
+fn execute_stind(call_stack: &mut [CallFrame], inst: Instruction, offset: usize) -> Result<()> {
+    let frame = current_frame_mut(call_stack)?;
+    let val = frame.pop()?;
+    let addr = frame.pop()?;
+    let stored = match inst {
+        Instruction::StIndI1 => Value::I32(val.expect_i32("stind.i1")? & 0xFF),
+        Instruction::StIndI2 => Value::I32(val.expect_i32("stind.i2")? & 0xFFFF),
+        Instruction::StIndI4 => Value::I32(val.expect_i32("stind.i4")?),
+        Instruction::StIndI8 => Value::I64(val.expect_i64("stind.i8")?),
+        Instruction::StIndI => match val {
+            Value::I64(v) => Value::I64(v),
+            Value::I32(v) => Value::I64(i64::from(v)),
+            other => {
+                return Err(ForgeError::runtime(
+                    509,
+                    format!("stind.i requires integer value, found {other}"),
+                )
+                .with_context(format!("offset=0x{offset:04X}")));
+            }
+        },
+        Instruction::StIndRef => match val {
+            Value::Null | Value::ObjectRef(_) => val,
+            other => {
+                return Err(ForgeError::runtime(
+                    509,
+                    format!("stind.ref requires object reference or null, found {other}"),
+                )
+                .with_context(format!("offset=0x{offset:04X}")));
+            }
+        },
+        _ => {
+            return Err(ForgeError::runtime(
+                529,
+                format!("unexpected instruction `{inst}` in execute_stind"),
+            ));
+        }
+    };
+    match addr {
+        Value::LocalRef(idx) => frame.store_local(idx, stored),
+        Value::ArgRef(idx) => frame.store_arg(idx, stored),
+        other => Err(ForgeError::runtime(
+            509,
+            format!("{inst} requires managed local/arg address, found {other}"),
+        )
+        .with_context(format!("offset=0x{offset:04X}"))),
     }
 }
 

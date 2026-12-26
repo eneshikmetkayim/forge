@@ -57,8 +57,20 @@ impl TypeId {
     pub const INT_PTR: Self = Self(24);
     /// Built-in runtime type identifier for `System.UIntPtr`.
     pub const UINT_PTR: Self = Self(25);
+    /// Built-in runtime type identifier for `System.ArgumentException`.
+    pub const ARGUMENT_EXCEPTION: Self = Self(26);
+    /// Built-in runtime type identifier for `System.ArgumentNullException`.
+    pub const ARGUMENT_NULL_EXCEPTION: Self = Self(27);
+    /// Built-in runtime type identifier for `System.ArgumentOutOfRangeException`.
+    pub const ARGUMENT_OUT_OF_RANGE_EXCEPTION: Self = Self(28);
+    /// Built-in runtime type identifier for `System.Threading.SynchronizationLockException`.
+    pub const SYNCHRONIZATION_LOCK_EXCEPTION: Self = Self(29);
+    /// Built-in runtime type identifier for `System.Text.StringBuilder`.
+    pub const STRING_BUILDER: Self = Self(30);
+    /// Built-in runtime type identifier for open generic `System.Collections.Generic.List<T>`.
+    pub const LIST: Self = Self(31);
     /// First runtime type identifier allocated for user-defined assembly `TypeDef` rows.
-    pub const FIRST_USER_TYPE_ID: u32 = 32;
+    pub const FIRST_USER_TYPE_ID: u32 = 64;
 
     /// Constructs a [`TypeId`] from a raw non-zero numeric identifier.
     pub const fn from_raw(raw: u32) -> Self {
@@ -259,6 +271,21 @@ pub enum HeapObject {
         /// Managed target method handle loaded via `ldftn` or `ldvirtftn`.
         method: MethodHandle,
     },
+    /// Managed mutable `System.Text.StringBuilder` instance backed by an owned UTF-8 buffer.
+    StringBuilder {
+        /// Accumulated character contents.
+        buffer: String,
+    },
+    /// Managed growable `System.Collections.Generic.List<T>` instance whose elements are
+    /// precisely traced by [`crate::GcHeap`].
+    List {
+        /// Concrete closed generic [`TypeId`] of this `List<T>` instantiation.
+        type_id: TypeId,
+        /// Element classification of items stored in this list.
+        element_kind: ArrayElementKind,
+        /// Growable element storage traced during GC mark traversal.
+        items: Vec<ManagedValue>,
+    },
 }
 
 impl HeapObject {
@@ -268,8 +295,10 @@ impl HeapObject {
             Self::String(_) => TypeId::STRING,
             Self::Instance { type_id, .. }
             | Self::Boxed { type_id, .. }
-            | Self::Delegate { type_id, .. } => *type_id,
+            | Self::Delegate { type_id, .. }
+            | Self::List { type_id, .. } => *type_id,
             Self::Array { .. } => TypeId::ARRAY,
+            Self::StringBuilder { .. } => TypeId::STRING_BUILDER,
         }
     }
 }

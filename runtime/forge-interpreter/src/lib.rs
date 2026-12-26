@@ -73,6 +73,7 @@ pub use forge_gc::{
     ArrayElementKind, GcCycleReport, GcHeap, GcPolicy, GcRef, GcStats, HeapObject, ManagedValue,
     MethodHandle, TypeId,
 };
+pub use forge_threading::{ManagedThreadId, MonitorFault, MonitorTable};
 pub use frame::{CallFrame, FrameCompletion};
 pub use heap::Value;
 pub use io::{BufferedHostIo, HostIo, PLATFORM_NEWLINE, StandardHostIo};

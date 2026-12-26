@@ -1,0 +1,17 @@
+[package]
+name = "forge-threading"
+description = "Clean-room managed threading and Monitor synchronization primitives for ForgeCLR."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+forge-foundation = { path = "../../crates/forge-foundation" }
+forge-gc = { path = "../forge-gc" }
+
+[lints]
+workspace = true

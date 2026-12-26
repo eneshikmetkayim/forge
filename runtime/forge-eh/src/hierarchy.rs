@@ -21,6 +21,14 @@ pub enum BuiltInExceptionKind {
     InvalidCastException,
     /// `System.OverflowException`.
     OverflowException,
+    /// `System.ArgumentException`.
+    ArgumentException,
+    /// `System.ArgumentNullException`.
+    ArgumentNullException,
+    /// `System.ArgumentOutOfRangeException`.
+    ArgumentOutOfRangeException,
+    /// `System.Threading.SynchronizationLockException`.
+    SynchronizationLockException,
 }
 
 impl BuiltInExceptionKind {
@@ -34,10 +42,14 @@ impl BuiltInExceptionKind {
             Self::IndexOutOfRangeException => TypeId::INDEX_OUT_OF_RANGE_EXCEPTION,
             Self::InvalidCastException => TypeId::INVALID_CAST_EXCEPTION,
             Self::OverflowException => TypeId::OVERFLOW_EXCEPTION,
+            Self::ArgumentException => TypeId::ARGUMENT_EXCEPTION,
+            Self::ArgumentNullException => TypeId::ARGUMENT_NULL_EXCEPTION,
+            Self::ArgumentOutOfRangeException => TypeId::ARGUMENT_OUT_OF_RANGE_EXCEPTION,
+            Self::SynchronizationLockException => TypeId::SYNCHRONIZATION_LOCK_EXCEPTION,
         }
     }
 
-    /// Returns the fully qualified .NET type name (`"System.*"`).
+    /// Returns the fully qualified .NET type name (`"System.*"` or `"System.Threading.*"`).
     pub const fn full_name(self) -> &'static str {
         match self {
             Self::Exception => "System.Exception",
@@ -47,6 +59,10 @@ impl BuiltInExceptionKind {
             Self::IndexOutOfRangeException => "System.IndexOutOfRangeException",
             Self::InvalidCastException => "System.InvalidCastException",
             Self::OverflowException => "System.OverflowException",
+            Self::ArgumentException => "System.ArgumentException",
+            Self::ArgumentNullException => "System.ArgumentNullException",
+            Self::ArgumentOutOfRangeException => "System.ArgumentOutOfRangeException",
+            Self::SynchronizationLockException => "System.Threading.SynchronizationLockException",
         }
     }
 
@@ -60,22 +76,33 @@ impl BuiltInExceptionKind {
             Self::IndexOutOfRangeException => "Index was outside the bounds of the array.",
             Self::InvalidCastException => "Specified cast is not valid.",
             Self::OverflowException => "Arithmetic operation resulted in an overflow.",
+            Self::ArgumentException => "Value does not fall within the expected range.",
+            Self::ArgumentNullException => "Value cannot be null.",
+            Self::ArgumentOutOfRangeException => {
+                "Specified argument was out of the range of valid values."
+            }
+            Self::SynchronizationLockException => {
+                "Object synchronization method was called from an unsynchronized block of code."
+            }
         }
     }
 
     /// Maps a `(namespace, name)` pair from a `TypeRef` to a [`BuiltInExceptionKind`], if any.
     pub fn from_namespace_and_name(namespace: &str, name: &str) -> Option<Self> {
-        if namespace != "System" {
-            return None;
-        }
-        match name {
-            "Exception" => Some(Self::Exception),
-            "SystemException" => Some(Self::SystemException),
-            "NullReferenceException" => Some(Self::NullReferenceException),
-            "DivideByZeroException" => Some(Self::DivideByZeroException),
-            "IndexOutOfRangeException" => Some(Self::IndexOutOfRangeException),
-            "InvalidCastException" => Some(Self::InvalidCastException),
-            "OverflowException" => Some(Self::OverflowException),
+        match (namespace, name) {
+            ("System", "Exception") => Some(Self::Exception),
+            ("System", "SystemException") => Some(Self::SystemException),
+            ("System", "NullReferenceException") => Some(Self::NullReferenceException),
+            ("System", "DivideByZeroException") => Some(Self::DivideByZeroException),
+            ("System", "IndexOutOfRangeException") => Some(Self::IndexOutOfRangeException),
+            ("System", "InvalidCastException") => Some(Self::InvalidCastException),
+            ("System", "OverflowException") => Some(Self::OverflowException),
+            ("System", "ArgumentException") => Some(Self::ArgumentException),
+            ("System", "ArgumentNullException") => Some(Self::ArgumentNullException),
+            ("System", "ArgumentOutOfRangeException") => Some(Self::ArgumentOutOfRangeException),
+            ("System.Threading", "SynchronizationLockException") => {
+                Some(Self::SynchronizationLockException)
+            }
             _ => None,
         }
     }
@@ -90,6 +117,10 @@ impl BuiltInExceptionKind {
             TypeId::INDEX_OUT_OF_RANGE_EXCEPTION => Some(Self::IndexOutOfRangeException),
             TypeId::INVALID_CAST_EXCEPTION => Some(Self::InvalidCastException),
             TypeId::OVERFLOW_EXCEPTION => Some(Self::OverflowException),
+            TypeId::ARGUMENT_EXCEPTION => Some(Self::ArgumentException),
+            TypeId::ARGUMENT_NULL_EXCEPTION => Some(Self::ArgumentNullException),
+            TypeId::ARGUMENT_OUT_OF_RANGE_EXCEPTION => Some(Self::ArgumentOutOfRangeException),
+            TypeId::SYNCHRONIZATION_LOCK_EXCEPTION => Some(Self::SynchronizationLockException),
             _ => None,
         }
     }

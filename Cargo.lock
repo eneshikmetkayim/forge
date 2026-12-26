@@ -58,6 +58,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-corelib"
+version = "0.1.0"
+dependencies = [
+ "forge-cts",
+ "forge-eh",
+ "forge-foundation",
+ "forge-gc",
+ "forge-metadata",
+ "forge-threading",
+]
+
+[[package]]
 name = "forge-cts"
 version = "0.1.0"
 dependencies = [
@@ -149,12 +161,14 @@ name = "forge-interpreter"
 version = "0.1.0"
 dependencies = [
  "forge-cil",
+ "forge-corelib",
  "forge-cts",
  "forge-eh",
  "forge-foundation",
  "forge-gc",
  "forge-metadata",
  "forge-pe",
+ "forge-threading",
 ]
 
 [[package]]
@@ -211,6 +225,14 @@ version = "0.1.0"
 dependencies = [
  "forge-clr",
  "forge-foundation",
+]
+
+[[package]]
+name = "forge-threading"
+version = "0.1.0"
+dependencies = [
+ "forge-foundation",
+ "forge-gc",
 ]
 
 [[package]]
