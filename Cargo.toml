@@ -4,6 +4,10 @@ members = [
     "crates/forge-foundation",
     "platforms/forge-win32",
     "platforms/forge-windows",
+    "runtime/forge-pe",
+    "runtime/forge-metadata",
+    "runtime/forge-cil",
+    "tools/forge-inspect",
     "examples/native-window",
 ]
 
