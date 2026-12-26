@@ -7,7 +7,10 @@ members = [
     "runtime/forge-pe",
     "runtime/forge-metadata",
     "runtime/forge-cil",
+    "runtime/forge-interpreter",
+    "runtime/forge-clr",
     "tools/forge-inspect",
+    "tools/forge-run",
     "examples/native-window",
 ]
 
