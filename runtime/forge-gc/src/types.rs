@@ -83,6 +83,24 @@ impl TypeId {
     pub const DLL_NOT_FOUND_EXCEPTION: Self = Self(37);
     /// Built-in runtime type identifier for `System.EntryPointNotFoundException`.
     pub const ENTRY_POINT_NOT_FOUND_EXCEPTION: Self = Self(38);
+    /// Built-in runtime type identifier for `System.InvalidOperationException`.
+    pub const INVALID_OPERATION_EXCEPTION: Self = Self(39);
+    /// Built-in runtime type identifier for `System.AggregateException`.
+    pub const AGGREGATE_EXCEPTION: Self = Self(40);
+    /// Built-in runtime type identifier for `System.Threading.Tasks.Task`.
+    pub const TASK: Self = Self(41);
+    /// Built-in runtime type identifier for open generic `System.Threading.Tasks.Task<T>`.
+    pub const TASK_OF_T: Self = Self(42);
+    /// Built-in runtime type identifier for `System.Runtime.CompilerServices.TaskAwaiter`.
+    pub const TASK_AWAITER: Self = Self(43);
+    /// Built-in runtime type identifier for open generic `System.Runtime.CompilerServices.TaskAwaiter<T>`.
+    pub const TASK_AWAITER_OF_T: Self = Self(44);
+    /// Built-in runtime type identifier for `System.Runtime.CompilerServices.AsyncTaskMethodBuilder`.
+    pub const ASYNC_TASK_METHOD_BUILDER: Self = Self(45);
+    /// Built-in runtime type identifier for open generic `System.Runtime.CompilerServices.AsyncTaskMethodBuilder<T>`.
+    pub const ASYNC_TASK_METHOD_BUILDER_OF_T: Self = Self(46);
+    /// Built-in runtime type identifier for `System.Runtime.CompilerServices.IAsyncStateMachine`.
+    pub const IASYNC_STATE_MACHINE: Self = Self(47);
     /// First runtime type identifier allocated for user-defined assembly `TypeDef` rows.
     pub const FIRST_USER_TYPE_ID: u32 = 64;
 
@@ -269,6 +287,17 @@ impl ArrayElementKind {
     }
 }
 
+/// Lifecycle state of a managed `System.Threading.Tasks.Task` or `Task<T>` object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TaskState {
+    /// Task has not yet completed.
+    Pending,
+    /// Task ran to completion without faulting.
+    Completed,
+    /// Task faulted with an unhandled managed exception.
+    Faulted,
+}
+
 /// Managed object allocated inside [`crate::GcHeap`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HeapObject {
@@ -327,6 +356,18 @@ pub enum HeapObject {
         /// Key-value entries traced during GC mark traversal (both keys and values).
         entries: Vec<(ManagedValue, ManagedValue)>,
     },
+    /// Managed `System.Threading.Tasks.Task` or `Task<T>` instance whose `result` and
+    /// `exception` references are both precisely traced by [`crate::GcHeap`].
+    Task {
+        /// Runtime [`TypeId`] (`TypeId::TASK` or closed `Task<T>` instantiation).
+        type_id: TypeId,
+        /// Lifecycle state of this task (`Pending`, `Completed`, or `Faulted`).
+        state: TaskState,
+        /// Completed result payload (`ManagedValue::Null` for non-generic `Task` or pending).
+        result: ManagedValue,
+        /// Captured managed exception object when `state == TaskState::Faulted`.
+        exception: Option<GcRef>,
+    },
 }
 
 impl HeapObject {
@@ -338,7 +379,8 @@ impl HeapObject {
             | Self::Boxed { type_id, .. }
             | Self::Delegate { type_id, .. }
             | Self::List { type_id, .. }
-            | Self::Dictionary { type_id, .. } => *type_id,
+            | Self::Dictionary { type_id, .. }
+            | Self::Task { type_id, .. } => *type_id,
             Self::Array { .. } => TypeId::ARRAY,
             Self::StringBuilder { .. } => TypeId::STRING_BUILDER,
         }

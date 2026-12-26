@@ -205,8 +205,9 @@ impl CallFrame {
     /// stack, and active `catch` handlers to `out` for precise garbage collection root scanning.
     pub fn collect_roots(&self, out: &mut Vec<GcRef>) {
         for val in self.args.iter().chain(&self.locals).chain(&self.stack) {
-            if let Value::ObjectRef(r) = val {
-                out.push(*r);
+            match *val {
+                Value::ObjectRef(r) | Value::FieldRef(r, _) => out.push(r),
+                _ => {}
             }
         }
         for catch in &self.active_catches {

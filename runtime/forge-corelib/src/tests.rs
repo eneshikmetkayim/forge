@@ -10,8 +10,10 @@ use forge_threading::{ManagedThreadId, MonitorTable};
 
 use crate::{
     ByRefTarget, CoreLibContext, CoreLibHost, CoreLibOutcome, CoreValue, PLATFORM_NEWLINE,
-    dispatch_dictionary_method, dispatch_dictionary_newobj, dispatch_instance_method,
-    dispatch_list_method, dispatch_list_newobj, dispatch_newobj, dispatch_static_method,
+    dispatch_builder_of_t_instance, dispatch_builder_of_t_static, dispatch_dictionary_method,
+    dispatch_dictionary_newobj, dispatch_instance_method, dispatch_list_method,
+    dispatch_list_newobj, dispatch_newobj, dispatch_static_method, dispatch_task_awaiter_instance,
+    dispatch_task_generic_static, dispatch_task_of_t_instance,
 };
 
 struct TestHost {
@@ -47,6 +49,9 @@ impl CoreLibHost for TestHost {
                 .get(usize::from(idx))
                 .copied()
                 .ok_or_else(|| ForgeError::runtime(513, "slot out of bounds")),
+            ByRefTarget::Field(_, _) => {
+                Err(ForgeError::runtime(515, "field byref handled by context"))
+            }
         }
     }
 
@@ -59,6 +64,9 @@ impl CoreLibHost for TestHost {
                     .ok_or_else(|| ForgeError::runtime(513, "slot out of bounds"))?;
                 *slot = value;
                 Ok(())
+            }
+            ByRefTarget::Field(_, _) => {
+                Err(ForgeError::runtime(515, "field byref handled by context"))
             }
         }
     }
@@ -957,5 +965,149 @@ fn system_io_path_file_and_directory_in_raii_temp_dir() -> Result<()> {
         )?,
         CoreLibOutcome::Returned(Some(CoreValue::I32(0)))
     );
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn task_awaiter_and_async_builder_intrinsics() -> Result<()> {
+    let mut heap = GcHeap::new(GcPolicy::default());
+    let types = TypeTable::builtin_only();
+    let mut monitors = MonitorTable::new();
+    let mut host = TestHost::new(4);
+
+    let mut ctx = CoreLibContext {
+        heap: &mut heap,
+        types: &types,
+        monitors: &mut monitors,
+        thread_id: ManagedThreadId::MAIN,
+        host: &mut host,
+    };
+
+    // Task.CompletedTask
+    let completed = match dispatch_static_method(
+        &mut ctx,
+        "System.Threading.Tasks",
+        "Task",
+        "get_CompletedTask",
+        &sig(false, vec![], ElementType::Object),
+        &[],
+    )? {
+        CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(r))) => r,
+        other => return Err(ForgeError::runtime(599, format!("unexpected {other:?}"))),
+    };
+    assert_eq!(
+        dispatch_instance_method(
+            &mut ctx,
+            "System.Threading.Tasks",
+            "Task",
+            "get_IsCompletedSuccessfully",
+            &sig(true, vec![], ElementType::Boolean),
+            CoreValue::ObjectRef(completed),
+            &[],
+        )?,
+        CoreLibOutcome::Returned(Some(CoreValue::I32(1)))
+    );
+
+    // Task.FromResult<int>(42) + GetAwaiter().GetResult()
+    let t_int = match dispatch_task_generic_static(
+        &mut ctx,
+        "FromResult",
+        TypeId::TASK_OF_T,
+        &ElementType::I4,
+        &[CoreValue::I32(42)],
+    )? {
+        CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(r))) => r,
+        other => return Err(ForgeError::runtime(599, format!("unexpected {other:?}"))),
+    };
+    assert_eq!(
+        dispatch_task_of_t_instance(
+            &mut ctx,
+            "get_Result",
+            &sig(true, vec![], ElementType::I4),
+            CoreValue::ObjectRef(t_int),
+        )?,
+        CoreLibOutcome::Returned(Some(CoreValue::I32(42)))
+    );
+    assert_eq!(
+        dispatch_task_awaiter_instance(
+            &mut ctx,
+            "GetResult",
+            true,
+            &sig(true, vec![], ElementType::I4),
+            CoreValue::ObjectRef(t_int),
+        )?,
+        CoreLibOutcome::Returned(Some(CoreValue::I32(42)))
+    );
+
+    // AsyncTaskMethodBuilder<int>: Create -> SetException -> awaiter rethrows original exception
+    let builder_task = match dispatch_builder_of_t_static(
+        &mut ctx,
+        "Create",
+        TypeId::TASK_OF_T,
+        forge_gc::ManagedValue::I32(0),
+        &sig(false, vec![], ElementType::Object),
+    )? {
+        CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(r))) => r,
+        other => return Err(ForgeError::runtime(599, format!("unexpected {other:?}"))),
+    };
+    ctx.store_byref(ByRefTarget::Local(0), CoreValue::ObjectRef(builder_task))?;
+
+    // Pending task GetResult throws InvalidOperationException rather than hanging.
+    let pending_res = dispatch_task_awaiter_instance(
+        &mut ctx,
+        "GetResult",
+        true,
+        &sig(true, vec![], ElementType::I4),
+        CoreValue::ByRef(ByRefTarget::Local(0)),
+    )?;
+    assert!(matches!(
+        pending_res,
+        CoreLibOutcome::Thrown {
+            kind: BuiltInExceptionKind::InvalidOperationException,
+            ..
+        }
+    ));
+
+    let ex_ref = forge_eh::allocate_exception(
+        ctx.heap,
+        ctx.types,
+        TypeId::INVALID_OPERATION_EXCEPTION,
+        Some("builder-fault"),
+    )?;
+    assert_eq!(
+        dispatch_builder_of_t_instance(
+            &mut ctx,
+            "SetException",
+            TypeId::TASK_OF_T,
+            &ElementType::I4,
+            &sig(true, vec![ElementType::Object], ElementType::Void),
+            CoreValue::ByRef(ByRefTarget::Local(0)),
+            &[CoreValue::ObjectRef(ex_ref)],
+        )?,
+        CoreLibOutcome::TaskSettled(builder_task)
+    );
+    assert_eq!(
+        dispatch_task_awaiter_instance(
+            &mut ctx,
+            "GetResult",
+            true,
+            &sig(true, vec![], ElementType::I4),
+            CoreValue::ObjectRef(builder_task),
+        )?,
+        CoreLibOutcome::RethrowObject(ex_ref)
+    );
+    assert!(matches!(
+        dispatch_task_of_t_instance(
+            &mut ctx,
+            "get_Result",
+            &sig(true, vec![], ElementType::I4),
+            CoreValue::ObjectRef(builder_task),
+        )?,
+        CoreLibOutcome::Thrown {
+            kind: BuiltInExceptionKind::AggregateException,
+            ..
+        }
+    ));
     Ok(())
 }

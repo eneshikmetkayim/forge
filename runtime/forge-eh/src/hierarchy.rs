@@ -41,6 +41,10 @@ pub enum BuiltInExceptionKind {
     DllNotFoundException,
     /// `System.EntryPointNotFoundException`.
     EntryPointNotFoundException,
+    /// `System.InvalidOperationException`.
+    InvalidOperationException,
+    /// `System.AggregateException`.
+    AggregateException,
 }
 
 impl BuiltInExceptionKind {
@@ -64,6 +68,8 @@ impl BuiltInExceptionKind {
             Self::DirectoryNotFoundException => TypeId::DIRECTORY_NOT_FOUND_EXCEPTION,
             Self::DllNotFoundException => TypeId::DLL_NOT_FOUND_EXCEPTION,
             Self::EntryPointNotFoundException => TypeId::ENTRY_POINT_NOT_FOUND_EXCEPTION,
+            Self::InvalidOperationException => TypeId::INVALID_OPERATION_EXCEPTION,
+            Self::AggregateException => TypeId::AGGREGATE_EXCEPTION,
         }
     }
 
@@ -87,6 +93,8 @@ impl BuiltInExceptionKind {
             Self::DirectoryNotFoundException => "System.IO.DirectoryNotFoundException",
             Self::DllNotFoundException => "System.DllNotFoundException",
             Self::EntryPointNotFoundException => "System.EntryPointNotFoundException",
+            Self::InvalidOperationException => "System.InvalidOperationException",
+            Self::AggregateException => "System.AggregateException",
         }
     }
 
@@ -116,6 +124,10 @@ impl BuiltInExceptionKind {
             }
             Self::DllNotFoundException => "Dll was not found.",
             Self::EntryPointNotFoundException => "Entry point was not found.",
+            Self::InvalidOperationException => {
+                "Operation is not valid due to the current state of the object."
+            }
+            Self::AggregateException => "One or more errors occurred.",
         }
     }
 
@@ -143,6 +155,8 @@ impl BuiltInExceptionKind {
             ("System.IO", "DirectoryNotFoundException") => Some(Self::DirectoryNotFoundException),
             ("System", "DllNotFoundException") => Some(Self::DllNotFoundException),
             ("System", "EntryPointNotFoundException") => Some(Self::EntryPointNotFoundException),
+            ("System", "InvalidOperationException") => Some(Self::InvalidOperationException),
+            ("System", "AggregateException") => Some(Self::AggregateException),
             _ => None,
         }
     }
@@ -167,6 +181,8 @@ impl BuiltInExceptionKind {
             TypeId::DIRECTORY_NOT_FOUND_EXCEPTION => Some(Self::DirectoryNotFoundException),
             TypeId::DLL_NOT_FOUND_EXCEPTION => Some(Self::DllNotFoundException),
             TypeId::ENTRY_POINT_NOT_FOUND_EXCEPTION => Some(Self::EntryPointNotFoundException),
+            TypeId::INVALID_OPERATION_EXCEPTION => Some(Self::InvalidOperationException),
+            TypeId::AGGREGATE_EXCEPTION => Some(Self::AggregateException),
             _ => None,
         }
     }

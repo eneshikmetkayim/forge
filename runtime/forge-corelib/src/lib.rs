@@ -51,6 +51,7 @@ mod monitor;
 mod object;
 mod string;
 mod string_builder;
+mod task;
 
 #[cfg(test)]
 mod tests;
@@ -65,6 +66,10 @@ use forge_metadata::{ElementType, MetadataToken, MethodSig};
 use forge_threading::{ManagedThreadId, MonitorTable};
 
 pub use object::{default_object_to_string, format_boxed_value};
+pub use task::{
+    dispatch_builder_of_t_instance, dispatch_builder_of_t_static, dispatch_task_awaiter_instance,
+    dispatch_task_generic_static, dispatch_task_of_t_instance,
+};
 
 /// Platform-native line terminator matching `.NET 10 LTS` (`System.Environment.NewLine`):
 /// `"\r\n"` on Windows and `"\n"` on Unix-like platforms.
@@ -78,6 +83,8 @@ pub enum ByRefTarget {
     Local(u16),
     /// Argument slot in the active call frame (`ldarga` / `ldarga.s`).
     Arg(u16),
+    /// Instance field slot on a managed heap object (`ldflda`).
+    Field(GcRef, usize),
 }
 
 /// Evaluation-stack value passed across the `forge-interpreter` <-> `forge-corelib` boundary.
@@ -142,22 +149,18 @@ impl CoreValue {
                 ElementType::String
                 | ElementType::Object
                 | ElementType::Class(_)
+                | ElementType::ValueType(_)
                 | ElementType::SzArray(_)
-                | ElementType::GenericInst {
-                    is_value_type: false,
-                    ..
-                },
+                | ElementType::GenericInst { .. },
             ) => Ok(ManagedValue::Null),
             (
                 Self::ObjectRef(r),
                 ElementType::String
                 | ElementType::Object
                 | ElementType::Class(_)
+                | ElementType::ValueType(_)
                 | ElementType::SzArray(_)
-                | ElementType::GenericInst {
-                    is_value_type: false,
-                    ..
-                },
+                | ElementType::GenericInst { .. },
             ) => Ok(ManagedValue::Object(r)),
             (other, ty) => Err(ForgeError::runtime(
                 509,
@@ -229,6 +232,7 @@ impl fmt::Display for CoreValue {
             Self::ObjectRef(r) => write!(f, "ref({r})"),
             Self::ByRef(ByRefTarget::Local(idx)) => write!(f, "&loc({idx})"),
             Self::ByRef(ByRefTarget::Arg(idx)) => write!(f, "&arg({idx})"),
+            Self::ByRef(ByRefTarget::Field(obj, slot)) => write!(f, "&field({obj}#{slot})"),
         }
     }
 }
@@ -257,6 +261,13 @@ pub enum CoreLibOutcome {
         /// Whether to append [`PLATFORM_NEWLINE`] after printing.
         newline: bool,
     },
+    /// Re-throws an existing managed exception object (for example when awaiting a faulted
+    /// `Task` via `TaskAwaiter::GetResult()`).
+    RethrowObject(GcRef),
+    /// Signals that the managed `Task` referenced by the inner [`GcRef`] has transitioned
+    /// to a terminal state (`Completed` or `Faulted`) so any registered async continuations
+    /// should be resumed.
+    TaskSettled(GcRef),
 }
 
 impl CoreLibOutcome {
@@ -334,6 +345,50 @@ impl CoreLibContext<'_> {
     pub(crate) fn maybe_gc(&mut self, extra_roots: &[GcRef]) -> Result<()> {
         self.host.maybe_collect_garbage(self.heap, extra_roots)
     }
+
+    /// Reads the current [`CoreValue`] stored at `target` (local, argument, or instance field).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the slot or field handle is invalid.
+    pub fn load_byref(&self, target: ByRefTarget) -> Result<CoreValue> {
+        match target {
+            ByRefTarget::Local(_) | ByRefTarget::Arg(_) => self.host.load_byref(target),
+            ByRefTarget::Field(obj_ref, slot) => {
+                let mv = self.heap.get_field(obj_ref, slot)?;
+                Ok(CoreValue::from_managed(mv))
+            }
+        }
+    }
+
+    /// Writes `value` into `target` (local, argument, or instance field).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the slot, field handle, or field type conversion fails.
+    pub fn store_byref(&mut self, target: ByRefTarget, value: CoreValue) -> Result<()> {
+        match target {
+            ByRefTarget::Local(_) | ByRefTarget::Arg(_) => self.host.store_byref(target, value),
+            ByRefTarget::Field(obj_ref, slot) => {
+                let obj_ty = self.heap.object_type_id(obj_ref)?;
+                let field_ty = self
+                    .types
+                    .get(obj_ty)?
+                    .instance_fields
+                    .get(slot)
+                    .ok_or_else(|| {
+                        ForgeError::runtime(
+                            507,
+                            format!("field slot {slot} out of bounds on {obj_ty}"),
+                        )
+                    })?
+                    .field_type
+                    .clone();
+                let mv = value.into_managed(&field_ty)?;
+                self.heap.set_field(obj_ref, slot, mv)
+            }
+        }
+    }
 }
 
 pub(crate) fn require_arg(args: &[CoreValue], index: usize) -> Result<CoreValue> {
@@ -344,12 +399,13 @@ pub(crate) fn require_arg(args: &[CoreValue], index: usize) -> Result<CoreValue>
 
 pub(crate) fn collect_roots(receiver: Option<CoreValue>, args: &[CoreValue]) -> Vec<GcRef> {
     let mut roots = Vec::with_capacity(args.len() + usize::from(receiver.is_some()));
-    if let Some(CoreValue::ObjectRef(r)) = receiver {
+    if let Some(CoreValue::ObjectRef(r) | CoreValue::ByRef(ByRefTarget::Field(r, _))) = receiver {
         roots.push(r);
     }
     for arg in args {
-        if let CoreValue::ObjectRef(r) = arg {
-            roots.push(*r);
+        match *arg {
+            CoreValue::ObjectRef(r) | CoreValue::ByRef(ByRefTarget::Field(r, _)) => roots.push(r),
+            _ => {}
         }
     }
     roots
@@ -460,6 +516,15 @@ pub fn dispatch_instance_method(
         ("System.Text", "StringBuilder") => {
             string_builder::dispatch_instance(ctx, method_name, sig, receiver, args)
         }
+        ("System.Threading.Tasks", "Task") => {
+            task::dispatch_task_instance(ctx, method_name, sig, receiver)
+        }
+        ("System.Runtime.CompilerServices", "TaskAwaiter") => {
+            dispatch_task_awaiter_instance(ctx, method_name, false, sig, receiver)
+        }
+        ("System.Runtime.CompilerServices", "AsyncTaskMethodBuilder") => {
+            task::dispatch_builder_instance(ctx, method_name, sig, receiver, args)
+        }
         (
             "System",
             "Int32" | "UInt32" | "Int64" | "UInt64" | "Boolean" | "Char" | "Byte" | "SByte"
@@ -469,7 +534,7 @@ pub fn dispatch_instance_method(
             && sig.return_type == ElementType::String =>
         {
             let raw = match receiver {
-                CoreValue::ByRef(target) => ctx.host.load_byref(target)?,
+                CoreValue::ByRef(target) => ctx.load_byref(target)?,
                 other => other,
             };
             let text = match (type_name, raw) {
@@ -529,6 +594,12 @@ pub fn dispatch_static_method(
         ("System.IO", "Path") => io::dispatch_path_static(ctx, method_name, sig, args),
         ("System.IO", "File") => io::dispatch_file_static(ctx, method_name, sig, args),
         ("System.IO", "Directory") => io::dispatch_directory_static(ctx, method_name, sig, args),
+        ("System.Threading.Tasks", "Task") => {
+            task::dispatch_task_static(ctx, method_name, sig, args)
+        }
+        ("System.Runtime.CompilerServices", "AsyncTaskMethodBuilder") => {
+            task::dispatch_builder_static(ctx, method_name, sig)
+        }
         _ => Ok(CoreLibOutcome::NotHandled),
     }
 }

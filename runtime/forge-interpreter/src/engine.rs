@@ -8,13 +8,15 @@ use std::collections::{BTreeMap, HashMap};
 use forge_cil::{CilDecoder, DecodedInstruction, Instruction};
 use forge_corelib::{
     ByRefTarget, CoreLibContext, CoreLibHost, CoreLibOutcome, CoreValue,
-    default_object_to_string as corelib_default_to_string, dispatch_dictionary_method,
-    dispatch_dictionary_newobj, dispatch_instance_method, dispatch_list_method,
-    dispatch_list_newobj, dispatch_newobj, dispatch_static_method,
+    default_object_to_string as corelib_default_to_string, dispatch_builder_of_t_instance,
+    dispatch_builder_of_t_static, dispatch_dictionary_method, dispatch_dictionary_newobj,
+    dispatch_instance_method, dispatch_list_method, dispatch_list_newobj, dispatch_newobj,
+    dispatch_static_method, dispatch_task_awaiter_instance, dispatch_task_generic_static,
+    dispatch_task_of_t_instance,
 };
 use forge_cts::{
     FieldDescriptor, ObjectIntrinsic, StaticStorage, TypeTable, VTableTarget,
-    substitute_element_type,
+    default_value_for_element_type, substitute_element_type,
 };
 use forge_eh::{
     ActiveCatch, BuiltInExceptionKind, EhFrameView, ExceptionDispatcher, ThrowResolution,
@@ -23,7 +25,7 @@ use forge_eh::{
 use forge_foundation::{ForgeError, Result};
 use forge_gc::{
     ArrayElementKind, GcCycleReport, GcHeap, GcRef, GcStats, HeapObject, ManagedValue,
-    MethodHandle, TypeId,
+    MethodHandle, TaskState, TypeId,
 };
 use forge_interop::{
     PInvokeArg, PInvokeCharSet as InteropCharSet, PInvokeDispatcher, PInvokeError,
@@ -62,6 +64,7 @@ pub struct MethodExecutionResult {
 struct CompiledInstruction {
     decoded: DecodedInstruction,
     branch_target_index: Option<usize>,
+    switch_range: Option<(usize, usize)>,
 }
 
 #[derive(Debug, Clone)]
@@ -72,8 +75,16 @@ struct CompiledMethod {
     max_stack: usize,
     local_types: Vec<ElementType>,
     instructions: Vec<CompiledInstruction>,
+    switch_targets: Vec<usize>,
     offset_to_index: BTreeMap<usize, usize>,
     exception_clauses: Vec<ExceptionClause>,
+}
+
+#[derive(Debug, Clone)]
+struct PendingContinuation {
+    state_machine: GcRef,
+    move_next_token: MetadataToken,
+    type_args: Vec<ElementType>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -112,6 +123,7 @@ pub struct Interpreter<'a, H: HostIo> {
     method_targets: Vec<ResolvedMethodTarget>,
     method_target_cache: HashMap<ResolvedMethodTarget, MethodHandle>,
     pending_constrained: Option<MetadataToken>,
+    pending_continuations: HashMap<GcRef, Vec<PendingContinuation>>,
     tiered: Option<TieredAttachment<'a>>,
 }
 
@@ -169,6 +181,7 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
             method_targets: Vec::new(),
             method_target_cache: HashMap::new(),
             pending_constrained: None,
+            pending_continuations: HashMap::new(),
             tiered: None,
         })
     }
@@ -205,6 +218,7 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
             method_targets: Vec::new(),
             method_target_cache: HashMap::new(),
             pending_constrained: None,
+            pending_continuations: HashMap::new(),
             tiered: None,
         })
     }
@@ -287,6 +301,12 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         let mut roots = Vec::new();
         self.statics.collect_roots(&mut roots);
         roots.extend(self.interned_strings.values().copied());
+        for (&task_ref, conts) in &self.pending_continuations {
+            roots.push(task_ref);
+            for c in conts {
+                roots.push(c.state_machine);
+            }
+        }
         roots.extend_from_slice(extra_roots);
         let report = self.heap.collect(&roots)?;
         let heap = &self.heap;
@@ -622,6 +642,12 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         for plan in &self.unwind_stack {
             roots.push(plan.exception_ref);
         }
+        for (&task_ref, conts) in &self.pending_continuations {
+            roots.push(task_ref);
+            for c in conts {
+                roots.push(c.state_machine);
+            }
+        }
         self.statics.collect_roots(&mut roots);
         roots.extend(self.interned_strings.values().copied());
         roots.extend_from_slice(extra_roots);
@@ -738,7 +764,7 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
             | Instruction::LdIndI8
             | Instruction::LdIndI
             | Instruction::LdIndRef => {
-                execute_ldind(call_stack, inst, offset)?;
+                self.execute_ldind(call_stack, inst, offset)?;
             }
             Instruction::StIndRef
             | Instruction::StIndI1
@@ -746,7 +772,7 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
             | Instruction::StIndI4
             | Instruction::StIndI8
             | Instruction::StIndI => {
-                execute_stind(call_stack, inst, offset)?;
+                self.execute_stind(call_stack, inst, offset)?;
             }
             Instruction::Add
             | Instruction::Sub
@@ -878,11 +904,42 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                     frame.set_pc(target_index);
                 }
             }
+            Instruction::Switch(_) => {
+                let (method_token, idx_val) = {
+                    let frame = current_frame_mut(call_stack)?;
+                    let idx_val = frame.pop()?;
+                    (frame.method_token(), idx_val)
+                };
+                let raw_idx = idx_val.expect_i32("switch")?;
+                if let Some((start, len)) = compiled_inst.switch_range
+                    && let Ok(case_idx) = usize::try_from(raw_idx.cast_unsigned())
+                    && case_idx < len
+                {
+                    let target_pc = {
+                        let compiled = self.compiled_method(method_token)?;
+                        compiled
+                            .switch_targets
+                            .get(start + case_idx)
+                            .copied()
+                            .ok_or_else(|| {
+                                ForgeError::runtime(
+                                    520,
+                                    "switch target index out of compiled jump-table bounds",
+                                )
+                                .with_context(format!("offset=0x{offset:04X}, case={case_idx}"))
+                            })?
+                    };
+                    current_frame_mut(call_stack)?.set_pc(target_pc);
+                }
+            }
             Instruction::Call(token) => {
                 self.execute_call(call_stack, caller_pc, token, offset)?;
             }
             Instruction::CallVirt(token) => {
                 self.execute_callvirt(call_stack, caller_pc, token, offset)?;
+            }
+            Instruction::LdObj(token) => {
+                self.execute_ldobj(call_stack, token, offset)?;
             }
             Instruction::NewObj(token) => {
                 self.execute_newobj(call_stack, caller_pc, token, offset)?;
@@ -896,6 +953,9 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
             Instruction::LdFld(token) => {
                 self.execute_ldfld(call_stack, token, offset)?;
             }
+            Instruction::LdFldA(token) => {
+                self.execute_ldflda(call_stack, token, offset)?;
+            }
             Instruction::StFld(token) => {
                 self.execute_stfld(call_stack, token, offset)?;
             }
@@ -904,6 +964,9 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
             }
             Instruction::StSFld(token) => {
                 self.execute_stsfld(call_stack, caller_pc, token, offset)?;
+            }
+            Instruction::StObj(token) => {
+                self.execute_stobj(call_stack, token, offset)?;
             }
             Instruction::NewArr(token) => {
                 self.execute_newarr(call_stack, token, offset)?;
@@ -1461,6 +1524,127 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         }
     }
 
+    fn read_managed_address(
+        &self,
+        call_stack: &[CallFrame],
+        addr: Value,
+        offset: usize,
+    ) -> Result<Value> {
+        let frame = call_stack.last().ok_or_else(|| {
+            ForgeError::runtime(515, "interpreter internal error: call stack is empty")
+        })?;
+        match addr {
+            Value::LocalRef(idx) => frame.load_local(idx),
+            Value::ArgRef(idx) => frame.load_arg(idx),
+            Value::FieldRef(obj_ref, slot) => {
+                let mv = self.heap.get_field(obj_ref, slot)?;
+                Ok(Value::from_managed(mv))
+            }
+            other => Err(ForgeError::runtime(
+                509,
+                format!("expected managed address (local/arg/field ref), found {other}"),
+            )
+            .with_context(format!("offset=0x{offset:04X}"))),
+        }
+    }
+
+    fn write_managed_address(
+        &mut self,
+        call_stack: &mut [CallFrame],
+        addr: Value,
+        val: Value,
+        offset: usize,
+    ) -> Result<()> {
+        match addr {
+            Value::LocalRef(idx) => current_frame_mut(call_stack)?.store_local(idx, val),
+            Value::ArgRef(idx) => current_frame_mut(call_stack)?.store_arg(idx, val),
+            Value::FieldRef(obj_ref, slot) => {
+                let obj_ty = self.heap.object_type_id(obj_ref)?;
+                let field_ty = self
+                    .types
+                    .get(obj_ty)?
+                    .instance_fields
+                    .get(slot)
+                    .ok_or_else(|| {
+                        ForgeError::runtime(
+                            507,
+                            format!("field slot {slot} out of bounds on {obj_ty}"),
+                        )
+                        .with_context(format!("offset=0x{offset:04X}"))
+                    })?
+                    .field_type
+                    .clone();
+                let mv = val.into_managed(&field_ty)?;
+                self.heap.set_field(obj_ref, slot, mv)
+            }
+            other => Err(ForgeError::runtime(
+                509,
+                format!("expected managed address (local/arg/field ref), found {other}"),
+            )
+            .with_context(format!("offset=0x{offset:04X}"))),
+        }
+    }
+
+    fn resolve_field_receiver(
+        &mut self,
+        call_stack: &mut Vec<CallFrame>,
+        obj_val: Value,
+        field_token: MetadataToken,
+        op: &str,
+        offset: usize,
+    ) -> Result<Option<GcRef>> {
+        match obj_val {
+            Value::ObjectRef(r) => Ok(Some(r)),
+            Value::Null => {
+                self.throw_builtin(call_stack, BuiltInExceptionKind::NullReferenceException)?;
+                Ok(None)
+            }
+            addr @ (Value::LocalRef(_) | Value::ArgRef(_) | Value::FieldRef(_, _)) => {
+                let loaded = self.read_managed_address(call_stack, addr, offset)?;
+                match loaded {
+                    Value::ObjectRef(r) => Ok(Some(r)),
+                    Value::Null => {
+                        let field_desc = self.resolve_field_descriptor(
+                            call_stack,
+                            field_token,
+                            None,
+                            false,
+                            offset,
+                        )?;
+                        let owner_id = field_desc.owner_type_id;
+                        if self.types.get(owner_id)?.base_type == Some(TypeId::VALUE_TYPE) {
+                            let default_fields = self.types.default_instance_fields(owner_id)?;
+                            let new_ref = self.heap.alloc_instance(owner_id, default_fields)?;
+                            self.write_managed_address(
+                                call_stack,
+                                addr,
+                                Value::ObjectRef(new_ref),
+                                offset,
+                            )?;
+                            Ok(Some(new_ref))
+                        } else {
+                            self.throw_builtin(
+                                call_stack,
+                                BuiltInExceptionKind::NullReferenceException,
+                            )?;
+                            Ok(None)
+                        }
+                    }
+                    other => Err(ForgeError::runtime(
+                        509,
+                        format!("expected managed object/struct reference in {op}, found {other}"),
+                    )
+                    .with_context(format!("offset=0x{offset:04X}"))),
+                }
+            }
+            other => Err(ForgeError::runtime(
+                509,
+                format!("expected managed object reference in {op}, found {other}"),
+            )
+            .with_context(format!("offset=0x{offset:04X}"))),
+        }
+    }
+
     fn execute_ldfld(
         &mut self,
         call_stack: &mut Vec<CallFrame>,
@@ -1468,7 +1652,9 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         offset: usize,
     ) -> Result<()> {
         let obj_val = current_frame_mut(call_stack)?.pop()?;
-        let Some(obj_ref) = self.expect_non_null_or_throw(call_stack, obj_val, "ldfld")? else {
+        let Some(obj_ref) =
+            self.resolve_field_receiver(call_stack, obj_val, token, "ldfld", offset)?
+        else {
             return Ok(());
         };
         let runtime_type = self.heap.object_type_id(obj_ref)?;
@@ -1495,6 +1681,44 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         current_frame_mut(call_stack)?.push(Value::from_managed(mv))
     }
 
+    fn execute_ldflda(
+        &mut self,
+        call_stack: &mut Vec<CallFrame>,
+        token: MetadataToken,
+        offset: usize,
+    ) -> Result<()> {
+        let obj_val = current_frame_mut(call_stack)?.pop()?;
+        let Some(obj_ref) =
+            self.resolve_field_receiver(call_stack, obj_val, token, "ldflda", offset)?
+        else {
+            return Ok(());
+        };
+        let runtime_type = self.heap.object_type_id(obj_ref)?;
+        let field =
+            self.resolve_field_descriptor(call_stack, token, Some(runtime_type), false, offset)?;
+        if field.is_static {
+            return Err(ForgeError::runtime(
+                544,
+                format!(
+                    "ldflda cannot take address of static field `{}`",
+                    field.name
+                ),
+            )
+            .with_context(format!("token={token}, offset=0x{offset:04X}")));
+        }
+        if !self.is_field_owner_compatible(runtime_type, field.owner_type_id) {
+            return Err(ForgeError::runtime(
+                545,
+                format!(
+                    "field `{}` belongs to {}, incompatible with runtime instance type {}",
+                    field.name, field.owner_type_id, runtime_type
+                ),
+            )
+            .with_context(format!("token={token}, offset=0x{offset:04X}")));
+        }
+        current_frame_mut(call_stack)?.push(Value::FieldRef(obj_ref, field.slot_index))
+    }
+
     fn execute_stfld(
         &mut self,
         call_stack: &mut Vec<CallFrame>,
@@ -1507,7 +1731,9 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
             let obj_val = frame.pop()?;
             (obj_val, val)
         };
-        let Some(obj_ref) = self.expect_non_null_or_throw(call_stack, obj_val, "stfld")? else {
+        let Some(obj_ref) =
+            self.resolve_field_receiver(call_stack, obj_val, token, "stfld", offset)?
+        else {
             return Ok(());
         };
         let runtime_type = self.heap.object_type_id(obj_ref)?;
@@ -1532,6 +1758,43 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         }
         let mv = val.into_managed(&field.field_type)?;
         self.heap.set_field(obj_ref, field.slot_index, mv)
+    }
+
+    fn execute_ldobj(
+        &mut self,
+        call_stack: &mut [CallFrame],
+        _token: MetadataToken,
+        offset: usize,
+    ) -> Result<()> {
+        let addr = current_frame_mut(call_stack)?.pop()?;
+        let val = self.read_managed_address(call_stack, addr, offset)?;
+        // Copy user-defined struct instances by value on `ldobj`.
+        let copied = if let Value::ObjectRef(obj_ref) = val
+            && let HeapObject::Instance { type_id, fields } = self.heap.get(obj_ref)?.clone()
+            && self.types.get(type_id)?.base_type == Some(TypeId::VALUE_TYPE)
+        {
+            self.maybe_collect_garbage(call_stack, &[obj_ref])?;
+            let cloned_ref = self.heap.alloc_instance(type_id, fields)?;
+            Value::ObjectRef(cloned_ref)
+        } else {
+            val
+        };
+        current_frame_mut(call_stack)?.push(copied)
+    }
+
+    fn execute_stobj(
+        &mut self,
+        call_stack: &mut [CallFrame],
+        _token: MetadataToken,
+        offset: usize,
+    ) -> Result<()> {
+        let (addr, val) = {
+            let frame = current_frame_mut(call_stack)?;
+            let val = frame.pop()?;
+            let addr = frame.pop()?;
+            (addr, val)
+        };
+        self.write_managed_address(call_stack, addr, val, offset)
     }
 
     fn is_field_owner_compatible(&self, runtime_type: TypeId, owner_type: TypeId) -> bool {
@@ -2007,6 +2270,9 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                 self.invoke_method_def(call_stack, caller_pc, token, Vec::new(), Vec::new(), offset)
             }
             Some(TableId::MethodSpec) => {
+                if self.try_execute_external_method_spec(call_stack, token, offset)? {
+                    return Ok(());
+                }
                 let target = self.resolve_method_spec(call_stack, token, offset)?;
                 self.invoke_method_def(
                     call_stack,
@@ -2026,6 +2292,240 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
             )
             .with_context(format!("offset=0x{offset:04X}, token={token}"))),
         }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn try_execute_external_method_spec(
+        &mut self,
+        call_stack: &mut Vec<CallFrame>,
+        token: MetadataToken,
+        offset: usize,
+    ) -> Result<bool> {
+        let row = self.metadata.method_spec(token.row_index())?;
+        if row.method.table() != Some(TableId::MemberRef) {
+            return Ok(false);
+        }
+        let member_ref = self.metadata.member_ref(row.method.row_index())?;
+        let ms_sig = MethodSpecSig::parse(row.instantiation)?;
+        let (cur_type_args, cur_method_args) = call_stack.last().map_or_else(
+            || (Vec::new(), Vec::new()),
+            |f| (f.type_args().to_vec(), f.method_args().to_vec()),
+        );
+        let mut method_args = Vec::with_capacity(ms_sig.type_args.len());
+        for arg in &ms_sig.type_args {
+            method_args.push(substitute_element_type(
+                arg,
+                &cur_type_args,
+                &cur_method_args,
+            )?);
+        }
+
+        match member_ref.class.table() {
+            Some(TableId::TypeRef) => {
+                let tr = self.metadata.type_ref(member_ref.class.row_index())?;
+                match (tr.type_namespace, tr.type_name, member_ref.name) {
+                    ("System.Threading.Tasks", "Task", "FromResult" | "FromException") => {
+                        let result_ty = method_args.first().cloned().ok_or_else(|| {
+                            ForgeError::runtime(
+                                546,
+                                format!("Task.{}<T> missing generic argument", member_ref.name),
+                            )
+                        })?;
+                        let closed_task_id = self.types.instantiate_generic_type_by_id(
+                            TypeId::TASK_OF_T,
+                            vec![result_ty.clone()],
+                            self.metadata,
+                        )?;
+                        let core_args = pop_core_args(call_stack, 1)?;
+                        let outcome = self.run_corelib(call_stack, |ctx| {
+                            dispatch_task_generic_static(
+                                ctx,
+                                member_ref.name,
+                                closed_task_id,
+                                &result_ty,
+                                &core_args,
+                            )
+                        })?;
+                        self.apply_corelib_outcome(call_stack, outcome)
+                    }
+                    ("System.Runtime.CompilerServices", "AsyncTaskMethodBuilder", "Start") => {
+                        self.invoke_async_builder_start(call_stack, offset)?;
+                        Ok(true)
+                    }
+                    (
+                        "System.Runtime.CompilerServices",
+                        "AsyncTaskMethodBuilder",
+                        "AwaitUnsafeOnCompleted" | "AwaitOnCompleted",
+                    ) => {
+                        self.invoke_async_builder_await(call_stack, offset)?;
+                        Ok(true)
+                    }
+                    _ => Ok(false),
+                }
+            }
+            Some(TableId::TypeSpec) => {
+                let owner_id = self.types.resolve_type_token_in_context(
+                    member_ref.class,
+                    self.metadata,
+                    &cur_type_args,
+                    &cur_method_args,
+                )?;
+                if self.types.get(owner_id)?.generic_def
+                    == Some(TypeId::ASYNC_TASK_METHOD_BUILDER_OF_T)
+                {
+                    match member_ref.name {
+                        "Start" => {
+                            self.invoke_async_builder_start(call_stack, offset)?;
+                            return Ok(true);
+                        }
+                        "AwaitUnsafeOnCompleted" | "AwaitOnCompleted" => {
+                            self.invoke_async_builder_await(call_stack, offset)?;
+                            return Ok(true);
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(false)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn resolve_state_machine_ref(
+        &self,
+        call_stack: &[CallFrame],
+        sm_arg: Value,
+        offset: usize,
+    ) -> Result<GcRef> {
+        let resolved = match sm_arg {
+            Value::LocalRef(_) | Value::ArgRef(_) | Value::FieldRef(_, _) => {
+                self.read_managed_address(call_stack, sm_arg, offset)?
+            }
+            other => other,
+        };
+        resolved.expect_non_null_ref("IAsyncStateMachine")
+    }
+
+    fn find_state_machine_move_next(&self, sm_type_id: TypeId) -> Result<MetadataToken> {
+        let move_next_sig = MethodSig {
+            calling_convention: 0x20,
+            has_this: true,
+            explicit_this: false,
+            generic_param_count: 0,
+            return_type: ElementType::Void,
+            params: Vec::new(),
+        };
+        self.types
+            .find_method_on_type(sm_type_id, "MoveNext", &move_next_sig)
+            .or_else(|| {
+                self.types.find_method_on_type(
+                    sm_type_id,
+                    "System.Runtime.CompilerServices.IAsyncStateMachine.MoveNext",
+                    &move_next_sig,
+                )
+            })
+            .ok_or_else(|| {
+                ForgeError::runtime(
+                    531,
+                    format!("async state machine type {sm_type_id} is missing MoveNext()"),
+                )
+            })
+    }
+
+    fn invoke_async_builder_start(
+        &mut self,
+        call_stack: &mut Vec<CallFrame>,
+        offset: usize,
+    ) -> Result<()> {
+        let (sm_arg, _builder_receiver) = {
+            let caller = current_frame_mut(call_stack)?;
+            let sm_arg = caller.pop()?;
+            let builder = caller.pop()?;
+            (sm_arg, builder)
+        };
+        let sm_ref = self.resolve_state_machine_ref(call_stack, sm_arg, offset)?;
+        let sm_type_id = self.heap.object_type_id(sm_ref)?;
+        let move_next_tok = self.find_state_machine_move_next(sm_type_id)?;
+        let sm_type_args = self.types.get(sm_type_id)?.generic_type_args.clone();
+
+        if call_stack.len() >= self.config.max_call_depth {
+            return Err(ForgeError::runtime(
+                514,
+                format!(
+                    "maximum call depth ({}) exceeded starting async state machine",
+                    self.config.max_call_depth
+                ),
+            )
+            .with_context(format!("offset=0x{offset:04X}")));
+        }
+
+        let frame = self.prepare_frame_with_generics(
+            move_next_tok,
+            vec![Value::ObjectRef(sm_ref)],
+            sm_type_args,
+            Vec::new(),
+        )?;
+        call_stack.push(frame);
+        Ok(())
+    }
+
+    fn invoke_async_builder_await(
+        &mut self,
+        call_stack: &mut Vec<CallFrame>,
+        offset: usize,
+    ) -> Result<()> {
+        let (sm_arg, awaiter_arg, _builder_receiver) = {
+            let caller = current_frame_mut(call_stack)?;
+            let sm_arg = caller.pop()?;
+            let awaiter_arg = caller.pop()?;
+            let builder = caller.pop()?;
+            (sm_arg, awaiter_arg, builder)
+        };
+        let sm_ref = self.resolve_state_machine_ref(call_stack, sm_arg, offset)?;
+        let sm_type_id = self.heap.object_type_id(sm_ref)?;
+        let move_next_tok = self.find_state_machine_move_next(sm_type_id)?;
+        let sm_type_args = self.types.get(sm_type_id)?.generic_type_args.clone();
+
+        let awaited_val = match awaiter_arg {
+            Value::LocalRef(_) | Value::ArgRef(_) | Value::FieldRef(_, _) => {
+                self.read_managed_address(call_stack, awaiter_arg, offset)?
+            }
+            other => other,
+        };
+        let awaited_task_ref = awaited_val.expect_non_null_ref("AwaitUnsafeOnCompleted awaiter")?;
+        let (_, state, _, _) = self.heap.task_info(awaited_task_ref)?;
+
+        if state == TaskState::Pending {
+            self.pending_continuations
+                .entry(awaited_task_ref)
+                .or_default()
+                .push(PendingContinuation {
+                    state_machine: sm_ref,
+                    move_next_token: move_next_tok,
+                    type_args: sm_type_args,
+                });
+            return Ok(());
+        }
+
+        if call_stack.len() >= self.config.max_call_depth {
+            return Err(ForgeError::runtime(
+                514,
+                format!(
+                    "maximum call depth ({}) exceeded resuming async state machine",
+                    self.config.max_call_depth
+                ),
+            )
+            .with_context(format!("offset=0x{offset:04X}")));
+        }
+
+        let frame = self.prepare_frame_with_generics(
+            move_next_tok,
+            vec![Value::ObjectRef(sm_ref)],
+            sm_type_args,
+            Vec::new(),
+        )?;
+        call_stack.push(frame);
+        Ok(())
     }
 
     #[allow(clippy::too_many_lines)]
@@ -2459,6 +2959,9 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                 }
             }
             Some(TableId::MethodSpec) => {
+                if self.try_execute_external_method_spec(call_stack, token, offset)? {
+                    return Ok(());
+                }
                 let target = self.resolve_method_spec(call_stack, token, offset)?;
                 let (_, param_count, _) = self.method_def_call_info(target.method_token)?;
                 let mut args = Vec::with_capacity(param_count + 1);
@@ -2609,12 +3112,13 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         constrained_tok: MetadataToken,
     ) -> Result<Value> {
         let (raw_val, type_args, method_args) = {
-            let frame = current_frame_mut(call_stack)?;
             let val = match addr_val {
-                Value::LocalRef(idx) => frame.load_local(idx)?,
-                Value::ArgRef(idx) => frame.load_arg(idx)?,
+                Value::LocalRef(_) | Value::ArgRef(_) | Value::FieldRef(_, _) => {
+                    self.read_managed_address(call_stack, addr_val, 0)?
+                }
                 other => other,
             };
+            let frame = current_frame_mut(call_stack)?;
             (
                 val,
                 frame.type_args().to_vec(),
@@ -2859,6 +3363,82 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                 }
             }
 
+            if self.types.get(owner_type_id)?.generic_def == Some(TypeId::TASK_OF_T) {
+                let (receiver, _core_args) =
+                    pop_core_receiver_and_args(call_stack, sig.params.len())?;
+                let outcome = self.run_corelib(call_stack, |ctx| {
+                    dispatch_task_of_t_instance(ctx, member_ref.name, &sig, receiver)
+                })?;
+                if self.apply_corelib_outcome(call_stack, outcome)? {
+                    return Ok(());
+                }
+            }
+
+            if self.types.get(owner_type_id)?.generic_def == Some(TypeId::TASK_AWAITER_OF_T) {
+                let (receiver, _core_args) =
+                    pop_core_receiver_and_args(call_stack, sig.params.len())?;
+                let outcome = self.run_corelib(call_stack, |ctx| {
+                    dispatch_task_awaiter_instance(ctx, member_ref.name, true, &sig, receiver)
+                })?;
+                if self.apply_corelib_outcome(call_stack, outcome)? {
+                    return Ok(());
+                }
+            }
+
+            if self.types.get(owner_type_id)?.generic_def
+                == Some(TypeId::ASYNC_TASK_METHOD_BUILDER_OF_T)
+            {
+                let result_ty = self
+                    .types
+                    .get(owner_type_id)?
+                    .generic_type_args
+                    .first()
+                    .cloned()
+                    .ok_or_else(|| {
+                        ForgeError::runtime(
+                            546,
+                            "AsyncTaskMethodBuilder<T> missing generic type argument",
+                        )
+                    })?;
+                let closed_task_id = self.types.instantiate_generic_type_by_id(
+                    TypeId::TASK_OF_T,
+                    vec![result_ty.clone()],
+                    self.metadata,
+                )?;
+                let default_res = default_value_for_element_type(&result_ty);
+                if sig.has_this {
+                    let (receiver, core_args) =
+                        pop_core_receiver_and_args(call_stack, sig.params.len())?;
+                    let outcome = self.run_corelib(call_stack, |ctx| {
+                        dispatch_builder_of_t_instance(
+                            ctx,
+                            member_ref.name,
+                            closed_task_id,
+                            &result_ty,
+                            &sig,
+                            receiver,
+                            &core_args,
+                        )
+                    })?;
+                    if self.apply_corelib_outcome(call_stack, outcome)? {
+                        return Ok(());
+                    }
+                } else {
+                    let outcome = self.run_corelib(call_stack, |ctx| {
+                        dispatch_builder_of_t_static(
+                            ctx,
+                            member_ref.name,
+                            closed_task_id,
+                            default_res,
+                            &sig,
+                        )
+                    })?;
+                    if self.apply_corelib_outcome(call_stack, outcome)? {
+                        return Ok(());
+                    }
+                }
+            }
+
             if self.types.is_subtype_of(owner_type_id, TypeId::DELEGATE)
                 && member_ref.name == "Invoke"
             {
@@ -2969,6 +3549,50 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
 
         // Instance MemberRef intrinsics (`System.Object`, `System.String`, `System.Exception`).
         if sig.has_this && sig.generic_param_count == 0 {
+            // `System.Runtime.CompilerServices.IAsyncStateMachine` interface calls.
+            if type_ref.type_namespace == "System.Runtime.CompilerServices"
+                && type_ref.type_name == "IAsyncStateMachine"
+            {
+                match member_ref.name {
+                    "MoveNext" if sig.params.is_empty() => {
+                        let mut receiver = current_frame_mut(call_stack)?.pop()?;
+                        if let Some(ctok) = constrained_token {
+                            receiver =
+                                self.materialize_constrained_receiver(call_stack, receiver, ctok)?;
+                        }
+                        let sm_ref =
+                            self.resolve_state_machine_ref(call_stack, receiver, offset)?;
+                        let sm_type_id = self.heap.object_type_id(sm_ref)?;
+                        let move_next_tok = self.find_state_machine_move_next(sm_type_id)?;
+                        let sm_type_args = self.types.get(sm_type_id)?.generic_type_args.clone();
+                        if call_stack.len() >= self.config.max_call_depth {
+                            return Err(ForgeError::runtime(
+                                514,
+                                format!(
+                                    "maximum call depth ({}) exceeded invoking IAsyncStateMachine.MoveNext",
+                                    self.config.max_call_depth
+                                ),
+                            ));
+                        }
+                        let frame = self.prepare_frame_with_generics(
+                            move_next_tok,
+                            vec![Value::ObjectRef(sm_ref)],
+                            sm_type_args,
+                            Vec::new(),
+                        )?;
+                        call_stack.push(frame);
+                        return Ok(());
+                    }
+                    "SetStateMachine" if sig.params.len() == 1 => {
+                        let caller = current_frame_mut(call_stack)?;
+                        let _arg = caller.pop()?;
+                        let _receiver = caller.pop()?;
+                        return Ok(());
+                    }
+                    _ => {}
+                }
+            }
+
             // Built-in exception constructors (`base()` / `base(string)` inside derived exception `.ctor`).
             if member_ref.name == ".ctor"
                 && BuiltInExceptionKind::from_namespace_and_name(
@@ -3278,6 +3902,7 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
             statics: &self.statics,
             interned_strings: &self.interned_strings,
             unwind_stack: &self.unwind_stack,
+            pending_continuations: &self.pending_continuations,
         };
         let mut ctx = CoreLibContext {
             heap: &mut self.heap,
@@ -3337,6 +3962,33 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                     )?
                     .with_completion(FrameCompletion::PrintString { newline });
                 call_stack.push(frame);
+                Ok(true)
+            }
+            CoreLibOutcome::RethrowObject(ex_ref) => {
+                self.dispatch_managed_exception(call_stack, ex_ref)?;
+                Ok(true)
+            }
+            CoreLibOutcome::TaskSettled(task_ref) => {
+                if let Some(conts) = self.pending_continuations.remove(&task_ref) {
+                    for cont in conts.into_iter().rev() {
+                        if call_stack.len() >= self.config.max_call_depth {
+                            return Err(ForgeError::runtime(
+                                514,
+                                format!(
+                                    "maximum call depth ({}) exceeded resuming async continuation",
+                                    self.config.max_call_depth
+                                ),
+                            ));
+                        }
+                        let frame = self.prepare_frame_with_generics(
+                            cont.move_next_token,
+                            vec![Value::ObjectRef(cont.state_machine)],
+                            cont.type_args,
+                            Vec::new(),
+                        )?;
+                        call_stack.push(frame);
+                    }
+                }
                 Ok(true)
             }
         }
@@ -3825,6 +4477,29 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         current_frame_mut(call_stack)?.push(Value::MethodPtr(handle))
     }
 
+    fn default_value_for_element_type_alloc(&mut self, elem_ty: &ElementType) -> Result<Value> {
+        let is_user_struct = match elem_ty {
+            ElementType::ValueType(tok) => tok.table() == Some(TableId::TypeDef),
+            ElementType::GenericInst {
+                is_value_type: true,
+                generic_type,
+                ..
+            } => generic_type.table() == Some(TableId::TypeDef),
+            _ => false,
+        };
+        if is_user_struct {
+            let type_id = self
+                .types
+                .resolve_element_type_to_type_id(elem_ty, self.metadata)?;
+            if self.types.get(type_id)?.base_type == Some(TypeId::VALUE_TYPE) {
+                let default_fields = self.types.default_instance_fields(type_id)?;
+                let obj_ref = self.heap.alloc_instance(type_id, default_fields)?;
+                return Ok(Value::ObjectRef(obj_ref));
+            }
+        }
+        Value::default_for_element_type(elem_ty)
+    }
+
     fn execute_initobj(
         &mut self,
         call_stack: &mut [CallFrame],
@@ -3846,17 +4521,8 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
             &type_args,
             &method_args,
         )?;
-        let default_val = Value::default_for_element_type(&elem_ty)?;
-        let frame = current_frame_mut(call_stack)?;
-        match addr {
-            Value::LocalRef(idx) => frame.store_local(idx, default_val),
-            Value::ArgRef(idx) => frame.store_arg(idx, default_val),
-            other => Err(ForgeError::runtime(
-                509,
-                format!("initobj expected local/arg managed address, found {other}"),
-            )
-            .with_context(format!("token={token}, offset=0x{offset:04X}"))),
-        }
+        let default_val = self.default_value_for_element_type_alloc(&elem_ty)?;
+        self.write_managed_address(call_stack, addr, default_val, offset)
     }
 
     fn resolve_function_token(
@@ -4051,7 +4717,7 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         let mut local_defaults = Vec::with_capacity(compiled.local_types.len());
         for raw_local_ty in &compiled.local_types {
             let sub_ty = substitute_element_type(raw_local_ty, &type_args, &method_args)?;
-            local_defaults.push(Value::default_for_element_type(&sub_ty)?);
+            local_defaults.push(self.default_value_for_element_type_alloc(&sub_ty)?);
         }
 
         let resolved_clauses = resolve_clauses(
@@ -4086,6 +4752,7 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         self.compiled_method(token)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn compile_method(&self, token: MetadataToken) -> Result<CompiledMethod> {
         if token.table() != Some(TableId::MethodDef) || token.is_null() {
             return Err(ForgeError::runtime(
@@ -4116,6 +4783,7 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         }
 
         let mut instructions = Vec::with_capacity(decoded.len());
+        let mut switch_targets = Vec::new();
         for inst in decoded {
             let branch_target_index = if inst.instruction.branch_delta().is_some() {
                 let target_offset = inst
@@ -4149,9 +4817,43 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
             } else {
                 None
             };
+
+            let switch_range = if matches!(inst.instruction, Instruction::Switch(_)) {
+                let raw_targets = inst.switch_targets(body.code).map_err(|err| {
+                    ForgeError::runtime(
+                        520,
+                        format!(
+                            "invalid switch jump table in method {} at offset 0x{:04X}",
+                            row.name, inst.offset
+                        ),
+                    )
+                    .with_context(format!("token={token}"))
+                    .with_source(err)
+                })?;
+                let start = switch_targets.len();
+                for target_offset in raw_targets {
+                    let &target_idx = offset_to_index.get(&target_offset).ok_or_else(|| {
+                        ForgeError::runtime(
+                            520,
+                            format!(
+                                "switch target 0x{target_offset:04X} does not point to an instruction boundary in method {}",
+                                row.name
+                            ),
+                        )
+                        .with_context(format!("token={token}, offset=0x{:04X}", inst.offset))
+                    })?;
+                    switch_targets.push(target_idx);
+                }
+                let len = switch_targets.len() - start;
+                Some((start, len))
+            } else {
+                None
+            };
+
             instructions.push(CompiledInstruction {
                 decoded: inst,
                 branch_target_index,
+                switch_range,
             });
         }
 
@@ -4181,9 +4883,114 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
             max_stack: usize::from(body.max_stack),
             local_types,
             instructions,
+            switch_targets,
             offset_to_index,
             exception_clauses: body.exception_clauses,
         })
+    }
+
+    fn execute_ldind(
+        &self,
+        call_stack: &mut [CallFrame],
+        inst: Instruction,
+        offset: usize,
+    ) -> Result<()> {
+        let addr = current_frame_mut(call_stack)?.pop()?;
+        let loaded = self.read_managed_address(call_stack, addr, offset)?;
+        let result = match inst {
+            Instruction::LdIndI1 => {
+                let raw = loaded.expect_i32("ldind.i1")?;
+                let b = raw.to_le_bytes()[0];
+                Value::I32(i32::from(i8::from_le_bytes([b])))
+            }
+            Instruction::LdIndU1 => Value::I32(loaded.expect_i32("ldind.u1")? & 0xFF),
+            Instruction::LdIndI2 => {
+                let raw = loaded.expect_i32("ldind.i2")?;
+                let b = raw.to_le_bytes();
+                Value::I32(i32::from(i16::from_le_bytes([b[0], b[1]])))
+            }
+            Instruction::LdIndU2 => Value::I32(loaded.expect_i32("ldind.u2")? & 0xFFFF),
+            Instruction::LdIndI4 | Instruction::LdIndU4 => {
+                Value::I32(loaded.expect_i32("ldind.i4")?)
+            }
+            Instruction::LdIndI8 => Value::I64(loaded.expect_i64("ldind.i8")?),
+            Instruction::LdIndI => match loaded {
+                Value::I64(v) => Value::I64(v),
+                Value::I32(v) => Value::I64(i64::from(v)),
+                other => {
+                    return Err(ForgeError::runtime(
+                        509,
+                        format!("ldind.i requires integer value, found {other}"),
+                    )
+                    .with_context(format!("offset=0x{offset:04X}")));
+                }
+            },
+            Instruction::LdIndRef => match loaded {
+                Value::Null | Value::ObjectRef(_) => loaded,
+                other => {
+                    return Err(ForgeError::runtime(
+                        509,
+                        format!("ldind.ref requires object reference or null, found {other}"),
+                    )
+                    .with_context(format!("offset=0x{offset:04X}")));
+                }
+            },
+            _ => {
+                return Err(ForgeError::runtime(
+                    529,
+                    format!("unexpected instruction `{inst}` in execute_ldind"),
+                ));
+            }
+        };
+        current_frame_mut(call_stack)?.push(result)
+    }
+
+    fn execute_stind(
+        &mut self,
+        call_stack: &mut [CallFrame],
+        inst: Instruction,
+        offset: usize,
+    ) -> Result<()> {
+        let (addr, val) = {
+            let frame = current_frame_mut(call_stack)?;
+            let val = frame.pop()?;
+            let addr = frame.pop()?;
+            (addr, val)
+        };
+        let stored = match inst {
+            Instruction::StIndI1 => Value::I32(val.expect_i32("stind.i1")? & 0xFF),
+            Instruction::StIndI2 => Value::I32(val.expect_i32("stind.i2")? & 0xFFFF),
+            Instruction::StIndI4 => Value::I32(val.expect_i32("stind.i4")?),
+            Instruction::StIndI8 => Value::I64(val.expect_i64("stind.i8")?),
+            Instruction::StIndI => match val {
+                Value::I64(v) => Value::I64(v),
+                Value::I32(v) => Value::I64(i64::from(v)),
+                other => {
+                    return Err(ForgeError::runtime(
+                        509,
+                        format!("stind.i requires integer value, found {other}"),
+                    )
+                    .with_context(format!("offset=0x{offset:04X}")));
+                }
+            },
+            Instruction::StIndRef => match val {
+                Value::Null | Value::ObjectRef(_) => val,
+                other => {
+                    return Err(ForgeError::runtime(
+                        509,
+                        format!("stind.ref requires object reference or null, found {other}"),
+                    )
+                    .with_context(format!("offset=0x{offset:04X}")));
+                }
+            },
+            _ => {
+                return Err(ForgeError::runtime(
+                    529,
+                    format!("unexpected instruction `{inst}` in execute_stind"),
+                ));
+            }
+        };
+        self.write_managed_address(call_stack, addr, stored, offset)
     }
 }
 
@@ -4222,6 +5029,7 @@ struct InterpreterCoreHost<'a, H: HostIo> {
     statics: &'a StaticStorage,
     interned_strings: &'a HashMap<MetadataToken, GcRef>,
     unwind_stack: &'a [UnwindPlan],
+    pending_continuations: &'a HashMap<GcRef, Vec<PendingContinuation>>,
 }
 
 impl<H: HostIo> CoreLibHost for InterpreterCoreHost<'_, H> {
@@ -4240,6 +5048,12 @@ impl<H: HostIo> CoreLibHost for InterpreterCoreHost<'_, H> {
         let val = match target {
             ByRefTarget::Local(idx) => frame.load_local(idx)?,
             ByRefTarget::Arg(idx) => frame.load_arg(idx)?,
+            ByRefTarget::Field(obj, slot) => {
+                return Err(ForgeError::runtime(
+                    515,
+                    format!("field byref ({obj}#{slot}) must be loaded via CoreLibContext"),
+                ));
+            }
         };
         val.to_core_value()
     }
@@ -4250,6 +5064,10 @@ impl<H: HostIo> CoreLibHost for InterpreterCoreHost<'_, H> {
         match target {
             ByRefTarget::Local(idx) => frame.store_local(idx, val),
             ByRefTarget::Arg(idx) => frame.store_arg(idx, val),
+            ByRefTarget::Field(obj, slot) => Err(ForgeError::runtime(
+                515,
+                format!("field byref ({obj}#{slot}) must be stored via CoreLibContext"),
+            )),
         }
     }
 
@@ -4263,6 +5081,12 @@ impl<H: HostIo> CoreLibHost for InterpreterCoreHost<'_, H> {
         }
         for plan in self.unwind_stack {
             roots.push(plan.exception_ref);
+        }
+        for (&task_ref, conts) in self.pending_continuations {
+            roots.push(task_ref);
+            for c in conts {
+                roots.push(c.state_machine);
+            }
         }
         self.statics.collect_roots(&mut roots);
         roots.extend(self.interned_strings.values().copied());
@@ -4324,114 +5148,6 @@ fn pop_core_receiver_and_args(
     args.reverse();
     let receiver = caller.pop()?.to_core_value()?;
     Ok((receiver, args))
-}
-
-fn execute_ldind(call_stack: &mut [CallFrame], inst: Instruction, offset: usize) -> Result<()> {
-    let frame = current_frame_mut(call_stack)?;
-    let addr = frame.pop()?;
-    let loaded = match addr {
-        Value::LocalRef(idx) => frame.load_local(idx)?,
-        Value::ArgRef(idx) => frame.load_arg(idx)?,
-        other => {
-            return Err(ForgeError::runtime(
-                509,
-                format!("{inst} requires managed local/arg address, found {other}"),
-            )
-            .with_context(format!("offset=0x{offset:04X}")));
-        }
-    };
-    let result = match inst {
-        Instruction::LdIndI1 => {
-            let raw = loaded.expect_i32("ldind.i1")?;
-            let b = raw.to_le_bytes()[0];
-            Value::I32(i32::from(i8::from_le_bytes([b])))
-        }
-        Instruction::LdIndU1 => Value::I32(loaded.expect_i32("ldind.u1")? & 0xFF),
-        Instruction::LdIndI2 => {
-            let raw = loaded.expect_i32("ldind.i2")?;
-            let b = raw.to_le_bytes();
-            Value::I32(i32::from(i16::from_le_bytes([b[0], b[1]])))
-        }
-        Instruction::LdIndU2 => Value::I32(loaded.expect_i32("ldind.u2")? & 0xFFFF),
-        Instruction::LdIndI4 | Instruction::LdIndU4 => Value::I32(loaded.expect_i32("ldind.i4")?),
-        Instruction::LdIndI8 => Value::I64(loaded.expect_i64("ldind.i8")?),
-        Instruction::LdIndI => match loaded {
-            Value::I64(v) => Value::I64(v),
-            Value::I32(v) => Value::I64(i64::from(v)),
-            other => {
-                return Err(ForgeError::runtime(
-                    509,
-                    format!("ldind.i requires integer value, found {other}"),
-                )
-                .with_context(format!("offset=0x{offset:04X}")));
-            }
-        },
-        Instruction::LdIndRef => match loaded {
-            Value::Null | Value::ObjectRef(_) => loaded,
-            other => {
-                return Err(ForgeError::runtime(
-                    509,
-                    format!("ldind.ref requires object reference or null, found {other}"),
-                )
-                .with_context(format!("offset=0x{offset:04X}")));
-            }
-        },
-        _ => {
-            return Err(ForgeError::runtime(
-                529,
-                format!("unexpected instruction `{inst}` in execute_ldind"),
-            ));
-        }
-    };
-    frame.push(result)
-}
-
-fn execute_stind(call_stack: &mut [CallFrame], inst: Instruction, offset: usize) -> Result<()> {
-    let frame = current_frame_mut(call_stack)?;
-    let val = frame.pop()?;
-    let addr = frame.pop()?;
-    let stored = match inst {
-        Instruction::StIndI1 => Value::I32(val.expect_i32("stind.i1")? & 0xFF),
-        Instruction::StIndI2 => Value::I32(val.expect_i32("stind.i2")? & 0xFFFF),
-        Instruction::StIndI4 => Value::I32(val.expect_i32("stind.i4")?),
-        Instruction::StIndI8 => Value::I64(val.expect_i64("stind.i8")?),
-        Instruction::StIndI => match val {
-            Value::I64(v) => Value::I64(v),
-            Value::I32(v) => Value::I64(i64::from(v)),
-            other => {
-                return Err(ForgeError::runtime(
-                    509,
-                    format!("stind.i requires integer value, found {other}"),
-                )
-                .with_context(format!("offset=0x{offset:04X}")));
-            }
-        },
-        Instruction::StIndRef => match val {
-            Value::Null | Value::ObjectRef(_) => val,
-            other => {
-                return Err(ForgeError::runtime(
-                    509,
-                    format!("stind.ref requires object reference or null, found {other}"),
-                )
-                .with_context(format!("offset=0x{offset:04X}")));
-            }
-        },
-        _ => {
-            return Err(ForgeError::runtime(
-                529,
-                format!("unexpected instruction `{inst}` in execute_stind"),
-            ));
-        }
-    };
-    match addr {
-        Value::LocalRef(idx) => frame.store_local(idx, stored),
-        Value::ArgRef(idx) => frame.store_arg(idx, stored),
-        other => Err(ForgeError::runtime(
-            509,
-            format!("{inst} requires managed local/arg address, found {other}"),
-        )
-        .with_context(format!("offset=0x{offset:04X}"))),
-    }
 }
 
 fn current_frame_mut(call_stack: &mut [CallFrame]) -> Result<&mut CallFrame> {

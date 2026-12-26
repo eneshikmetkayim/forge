@@ -44,4 +44,6 @@ pub use heap::{
     DEFAULT_COLLECTION_THRESHOLD, DEFAULT_MAX_HEAP_OBJECTS, GcCycleReport, GcHeap, GcPolicy,
     GcStats,
 };
-pub use types::{ArrayElementKind, GcRef, HeapObject, ManagedValue, MethodHandle, TypeId};
+pub use types::{
+    ArrayElementKind, GcRef, HeapObject, ManagedValue, MethodHandle, TaskState, TypeId,
+};

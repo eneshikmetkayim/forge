@@ -787,6 +787,22 @@ impl TypeTable {
         }
 
         let def_id = self.resolve_type_token(generic_def_token, metadata)?;
+        self.instantiate_generic_type_by_id(def_id, type_args, metadata)
+    }
+
+    /// Returns (or instantiates and caches) the concrete closed generic [`TypeId`] for an
+    /// already-resolved open generic [`TypeId`] (for example [`TypeId::TASK_OF_T`])
+    /// specialized with `type_args`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `def_id` is unknown or field type substitution fails.
+    pub fn instantiate_generic_type_by_id(
+        &mut self,
+        def_id: TypeId,
+        type_args: Vec<ElementType>,
+        metadata: &Metadata<'_>,
+    ) -> Result<TypeId> {
         let key = (def_id, type_args.clone());
         if let Some(&existing) = self.generic_instantiations.get(&key) {
             return Ok(existing);
@@ -1262,7 +1278,79 @@ impl TypeTable {
                 "EntryPointNotFoundException",
                 0x0000_0001,
                 Some(TypeId::SYSTEM_EXCEPTION),
+                exception_fields.clone(),
+            ),
+            make_builtin(
+                TypeId::INVALID_OPERATION_EXCEPTION,
+                "System",
+                "InvalidOperationException",
+                0x0000_0001,
+                Some(TypeId::SYSTEM_EXCEPTION),
+                exception_fields.clone(),
+            ),
+            make_builtin(
+                TypeId::AGGREGATE_EXCEPTION,
+                "System",
+                "AggregateException",
+                0x0000_0001,
+                Some(TypeId::EXCEPTION),
                 exception_fields,
+            ),
+            make_builtin(
+                TypeId::TASK,
+                "System.Threading.Tasks",
+                "Task",
+                0x0000_0001,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::TASK_OF_T,
+                "System.Threading.Tasks",
+                "Task`1",
+                0x0000_0001,
+                Some(TypeId::TASK),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::TASK_AWAITER,
+                "System.Runtime.CompilerServices",
+                "TaskAwaiter",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::TASK_AWAITER_OF_T,
+                "System.Runtime.CompilerServices",
+                "TaskAwaiter`1",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::ASYNC_TASK_METHOD_BUILDER,
+                "System.Runtime.CompilerServices",
+                "AsyncTaskMethodBuilder",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::ASYNC_TASK_METHOD_BUILDER_OF_T,
+                "System.Runtime.CompilerServices",
+                "AsyncTaskMethodBuilder`1",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::IASYNC_STATE_MACHINE,
+                "System.Runtime.CompilerServices",
+                "IAsyncStateMachine",
+                TYPE_ATTR_INTERFACE | 0x0000_0081,
+                None,
+                FieldLayout::new(),
             ),
             make_builtin(
                 TypeId::STRING_BUILDER,
@@ -1445,6 +1533,21 @@ fn builtin_type_id_by_name(namespace: &str, name: &str) -> Option<TypeId> {
         ("System.IO", "DirectoryNotFoundException") => Some(TypeId::DIRECTORY_NOT_FOUND_EXCEPTION),
         ("System", "DllNotFoundException") => Some(TypeId::DLL_NOT_FOUND_EXCEPTION),
         ("System", "EntryPointNotFoundException") => Some(TypeId::ENTRY_POINT_NOT_FOUND_EXCEPTION),
+        ("System", "InvalidOperationException") => Some(TypeId::INVALID_OPERATION_EXCEPTION),
+        ("System", "AggregateException") => Some(TypeId::AGGREGATE_EXCEPTION),
+        ("System.Threading.Tasks", "Task") => Some(TypeId::TASK),
+        ("System.Threading.Tasks", "Task`1") => Some(TypeId::TASK_OF_T),
+        ("System.Runtime.CompilerServices", "TaskAwaiter") => Some(TypeId::TASK_AWAITER),
+        ("System.Runtime.CompilerServices", "TaskAwaiter`1") => Some(TypeId::TASK_AWAITER_OF_T),
+        ("System.Runtime.CompilerServices", "AsyncTaskMethodBuilder") => {
+            Some(TypeId::ASYNC_TASK_METHOD_BUILDER)
+        }
+        ("System.Runtime.CompilerServices", "AsyncTaskMethodBuilder`1") => {
+            Some(TypeId::ASYNC_TASK_METHOD_BUILDER_OF_T)
+        }
+        ("System.Runtime.CompilerServices", "IAsyncStateMachine") => {
+            Some(TypeId::IASYNC_STATE_MACHINE)
+        }
         ("System.Text", "StringBuilder") => Some(TypeId::STRING_BUILDER),
         ("System.Collections.Generic", "List`1") => Some(TypeId::LIST),
         ("System.Collections.Generic", "Dictionary`2") => Some(TypeId::DICTIONARY),
