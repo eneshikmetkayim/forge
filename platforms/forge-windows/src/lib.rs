@@ -34,13 +34,16 @@
 #![deny(missing_docs)]
 
 pub mod probe;
+pub mod surface;
 pub mod theme;
 pub mod window;
 
 pub use forge_win32::{
-    ColorRgba, CornerStyle, DpiInfo, FramePalette, FrameStats, STANDARD_DPI, SystemTheme,
-    WindowSize, WindowVisibility, WindowsVersion,
+    ColorRgba, CornerStyle, DpiInfo, DrawPrimitive, FramePalette, FrameStats, STANDARD_DPI,
+    SystemTheme, TextAlignment, TextMetrics, TextStyleKind, Win32Event, Win32Key, WindowSize,
+    WindowVisibility, WindowsVersion,
 };
 pub use probe::{PlatformProbe, WindowsEnvironment};
+pub use surface::{Direct2DSurface, DirectWriteMeasurer, SurfaceBuilder, SurfaceLoopContext};
 pub use theme::SurfaceTheme;
 pub use window::{AppWindow, WindowBuilder};

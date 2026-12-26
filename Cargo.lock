@@ -32,6 +32,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-fluent-gallery"
+version = "0.1.0"
+dependencies = [
+ "forge-foundation",
+ "forge-ui-core",
+ "forge-ui-d2d",
+ "forge-ui-fluent",
+ "forge-windows",
+]
+
+[[package]]
 name = "forge-foundation"
 version = "0.1.0"
 dependencies = [
@@ -89,6 +100,31 @@ version = "0.1.0"
 dependencies = [
  "forge-clr",
  "forge-foundation",
+]
+
+[[package]]
+name = "forge-ui-core"
+version = "0.1.0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
+name = "forge-ui-d2d"
+version = "0.1.0"
+dependencies = [
+ "forge-foundation",
+ "forge-ui-core",
+ "forge-ui-fluent",
+ "forge-windows",
+]
+
+[[package]]
+name = "forge-ui-fluent"
+version = "0.1.0"
+dependencies = [
+ "forge-ui-core",
+ "serde",
 ]
 
 [[package]]

@@ -1,0 +1,24 @@
+[package]
+name = "forge-fluent-gallery"
+description = "Phase 9A Windows 11 native Fluent 2 component gallery built on forge-ui-core, forge-ui-fluent, and forge-ui-d2d."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "forge-fluent-gallery"
+path = "src/main.rs"
+
+[dependencies]
+forge-foundation = { path = "../../crates/forge-foundation" }
+forge-ui-core = { path = "../../desktop/forge-ui-core" }
+forge-ui-d2d = { path = "../../desktop/forge-ui-d2d" }
+forge-ui-fluent = { path = "../../desktop/forge-ui-fluent" }
+forge-windows = { path = "../../platforms/forge-windows" }
+
+[lints]
+workspace = true
