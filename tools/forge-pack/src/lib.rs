@@ -1,0 +1,72 @@
+//! Deterministic Windows 11 packaging, `AppxManifest.xml` generation/validation, and
+//! programmatic workspace `unsafe` security auditing for **FORGE**.
+//!
+//! `forge-pack` sits at Layer 6 (`tools/`) of the FORGE workspace dependency graph.
+//! It enforces `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]`, and zero panic/unwrap
+//! workspace lints while reusing [`forge_security::sha256_hex`] and
+//! [`forge_security::ct_eq_bytes`] for cryptographic integrity verification.
+//!
+//! # Provided Capabilities
+//!
+//! - **Deterministic Portable ZIP Bundles ([`bundle`], [`zip`]):** Pure-Rust stored ZIP
+//!   writer and CRC-32 verifier with normalized DOS timestamps (`1980-01-01 00:00:00`) and
+//!   sorted entry paths so identical inputs produce byte-for-byte identical archives, paired
+//!   with deterministic `SHA256SUMS.txt` manifests.
+//! - **Windows 11 `AppxManifest.xml` ([`manifest`]):** Strict schema input validation,
+//!   XML-injection-safe escaping, well-formed Windows 11 manifest generation, and structural
+//!   manifest verification.
+//! - **Programmatic Workspace `unsafe` Auditor ([`audit`]):** Token-accurate Rust scanner
+//!   verifying `#![forbid(unsafe_code)]` crates, enforcing the approved FFI/JIT allowlist,
+//!   and checking `// SAFETY:` / `# Safety` documentation coverage across all `src/` files.
+//! - **CLI (`forge-pack` binary, [`cli`]):** `bundle`, `verify`, and `manifest` subcommands
+//!   with `--json` machine-readable output.
+
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+
+pub mod audit;
+pub mod bundle;
+pub mod cli;
+pub mod manifest;
+pub mod zip;
+
+use forge_foundation::{ErrorCode, ErrorDomain};
+
+pub use audit::{
+    APPROVED_UNSAFE_CRATES, CrateUnsafeStatus, UnsafeSite, UnsafeSiteKind, WorkspaceUnsafeAudit,
+    audit_workspace,
+};
+pub use bundle::{
+    BundleEntryDigest, PortableBundleReport, PortableBundleSpec, SHA256SUMS_HEADER,
+    VerifyBundleReport, create_portable_bundle, format_sha256sums, parse_sha256sums,
+    verify_portable_bundle,
+};
+pub use cli::{
+    BundleArgs, CliCommand, CliOutput, ManifestArgs, VerifyArgs, execute_command, parse_args,
+};
+pub use manifest::{
+    DEFAULT_MAX_VERSION_TESTED, DEFAULT_MIN_WINDOWS_11_VERSION, ManifestValidationReport,
+    MsixManifestSpec, generate_appx_manifest, validate_appx_manifest, xml_escape,
+};
+pub use zip::{
+    FIXED_DOS_DATE, FIXED_DOS_TIME, ZipEntry, crc32_ieee, normalize_archive_path, read_zip_archive,
+    write_deterministic_zip,
+};
+
+/// Error code for invalid CLI arguments or packaging inputs.
+pub const ERR_PACK_INVALID_ARGUMENT: ErrorCode = ErrorCode::new(ErrorDomain::Tooling, 200);
+
+/// Error code for filesystem I/O errors during packaging or verification.
+pub const ERR_PACK_IO: ErrorCode = ErrorCode::new(ErrorDomain::Tooling, 201);
+
+/// Error code for malformed, truncated, or CRC-corrupted ZIP archives.
+pub const ERR_PACK_INVALID_ZIP: ErrorCode = ErrorCode::new(ErrorDomain::Tooling, 202);
+
+/// Error code for SHA-256 digest mismatch, missing entry, or tampered bundle verification.
+pub const ERR_PACK_VERIFICATION_FAILED: ErrorCode = ErrorCode::new(ErrorDomain::Tooling, 203);
+
+/// Error code for invalid MSIX `AppxManifest.xml` specification or schema violation.
+pub const ERR_PACK_INVALID_MANIFEST: ErrorCode = ErrorCode::new(ErrorDomain::Tooling, 204);
+
+/// Error code for workspace `unsafe` policy audit violations.
+pub const ERR_PACK_AUDIT_VIOLATION: ErrorCode = ErrorCode::new(ErrorDomain::Tooling, 205);
