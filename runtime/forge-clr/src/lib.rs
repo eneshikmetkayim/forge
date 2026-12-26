@@ -58,5 +58,8 @@ pub use forge_interpreter::{
     StaticStorage, TypeId, TypeTable, Value,
 };
 pub use forge_ir::JitEligibility;
-pub use forge_jit::{JitStats, JitValue};
+pub use forge_jit::{
+    DEFAULT_HOT_CALL_THRESHOLD, JitCodeCache, JitHelperTable, JitRuntimeContext, JitStats,
+    JitValue, MethodCacheKey, MethodTierState, TierDecision, TieredConfig, TieredStats,
+};
 pub use runtime::{ExecutionMode, ExecutionResult, ForgeClrRuntime};

@@ -382,11 +382,49 @@ pub enum IrInst {
         /// Callee return type (`None` for `void`).
         return_type: Option<IrType>,
     },
-    /// Explicit GC safepoint recording live GC-tracked stack slots for precise root maps.
+    /// Load a 32-bit managed static field from `StaticStorage` via the JIT runtime helper.
+    LoadStaticI32 {
+        /// Destination `I32` SSA value.
+        dst: ValueId,
+        /// Dense static field slot index within [`IrModule::static_fields`].
+        field_slot: u32,
+    },
+    /// Store a 32-bit value into a managed static field in `StaticStorage` via the JIT helper.
+    StoreStaticI32 {
+        /// Dense static field slot index within [`IrModule::static_fields`].
+        field_slot: u32,
+        /// Source `I32` SSA value.
+        value: ValueId,
+    },
+    /// Load a 64-bit managed static field from `StaticStorage` via the JIT runtime helper.
+    LoadStaticI64 {
+        /// Destination `I64` SSA value.
+        dst: ValueId,
+        /// Dense static field slot index within [`IrModule::static_fields`].
+        field_slot: u32,
+    },
+    /// Store a 64-bit value into a managed static field in `StaticStorage` via the JIT helper.
+    StoreStaticI64 {
+        /// Dense static field slot index within [`IrModule::static_fields`].
+        field_slot: u32,
+        /// Source `I64` SSA value.
+        value: ValueId,
+    },
+    /// Passive GC safepoint metadata marker recording live GC-tracked stack slots.
     Safepoint {
         /// Unique safepoint identifier referencing [`IrFunction::safepoints`].
         id: SafepointId,
         /// Local variable slot indices containing live GC references at this safepoint.
+        live_gc_slots: Vec<u16>,
+    },
+    /// Active GC safepoint poll emitted at loop back-edges or explicit safepoint sites.
+    ///
+    /// Records exact `GcStackMap` `RBP` offsets and emits a Win64 ABI helper call into the
+    /// runtime GC safepoint poll passing all live GC reference handles from the JIT frame.
+    SafepointPoll {
+        /// Unique safepoint identifier referencing [`IrFunction::safepoints`].
+        id: SafepointId,
+        /// Local variable slot indices containing live GC references at this poll site.
         live_gc_slots: Vec<u16>,
     },
 }
@@ -627,7 +665,14 @@ impl IrFunction {
                             check_val(arg, "call_arg")?;
                         }
                     }
-                    IrInst::Safepoint { id, live_gc_slots } => {
+                    IrInst::LoadStaticI32 { dst, .. } | IrInst::LoadStaticI64 { dst, .. } => {
+                        check_val(*dst, "load_static")?;
+                    }
+                    IrInst::StoreStaticI32 { value, .. } | IrInst::StoreStaticI64 { value, .. } => {
+                        check_val(*value, "store_static")?;
+                    }
+                    IrInst::Safepoint { id, live_gc_slots }
+                    | IrInst::SafepointPoll { id, live_gc_slots } => {
                         let sp_idx = usize::try_from(id.0).unwrap_or(usize::MAX);
                         if sp_idx >= self.safepoints.len() {
                             return Err(ForgeError::runtime(
@@ -705,6 +750,17 @@ impl IrFunction {
     }
 }
 
+/// Reference to an intra-assembly managed static field lowered into a dense `field_slot`
+/// for [`IrInst::LoadStaticI32`], [`IrInst::StoreStaticI32`], [`IrInst::LoadStaticI64`],
+/// and [`IrInst::StoreStaticI64`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct StaticFieldRef {
+    /// Originating `ECMA-335` `Field` metadata token (`0x04xxxxxx`).
+    pub token: MetadataToken,
+    /// Lowered IR storage type (`IrType::I32` or `IrType::I64`).
+    pub ty: IrType,
+}
+
 /// Self-contained group of intra-assembly static [`IrFunction`]s lowered together for
 /// native compilation with direct intra-module calls (`call rel32`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -715,6 +771,9 @@ pub struct IrModule {
     pub entry_index: usize,
     /// `MethodDef` metadata tokens corresponding 1:1 with [`Self::functions`].
     pub method_tokens: Vec<MetadataToken>,
+    /// Static fields referenced by [`IrInst::LoadStaticI32`]/[`IrInst::StoreStaticI32`]
+    /// and [`IrInst::LoadStaticI64`]/[`IrInst::StoreStaticI64`], indexed by `field_slot`.
+    pub static_fields: Vec<StaticFieldRef>,
 }
 
 impl IrModule {
@@ -774,6 +833,28 @@ impl IrModule {
                                 ),
                             ));
                         }
+                    } else if !self.static_fields.is_empty() {
+                        match inst {
+                            IrInst::LoadStaticI32 { field_slot, .. }
+                            | IrInst::StoreStaticI32 { field_slot, .. } => {
+                                validate_static_slot(
+                                    &func.name,
+                                    &self.static_fields,
+                                    *field_slot,
+                                    IrType::I32,
+                                )?;
+                            }
+                            IrInst::LoadStaticI64 { field_slot, .. }
+                            | IrInst::StoreStaticI64 { field_slot, .. } => {
+                                validate_static_slot(
+                                    &func.name,
+                                    &self.static_fields,
+                                    *field_slot,
+                                    IrType::I64,
+                                )?;
+                            }
+                            _ => {}
+                        }
                     }
                 }
             }
@@ -781,4 +862,32 @@ impl IrModule {
 
         Ok(())
     }
+}
+
+fn validate_static_slot(
+    fn_name: &str,
+    static_fields: &[StaticFieldRef],
+    field_slot: u32,
+    expected_ty: IrType,
+) -> Result<()> {
+    let idx = usize::try_from(field_slot).unwrap_or(usize::MAX);
+    let Some(field) = static_fields.get(idx) else {
+        return Err(ForgeError::runtime(
+            713,
+            format!(
+                "IR function `{fn_name}` references out-of-bounds static field slot {field_slot} (count={})",
+                static_fields.len()
+            ),
+        ));
+    };
+    if field.ty != expected_ty {
+        return Err(ForgeError::runtime(
+            714,
+            format!(
+                "IR function `{fn_name}` static field slot {field_slot} type mismatch: expected {}, got {}",
+                field.ty, expected_ty
+            ),
+        ));
+    }
+    Ok(())
 }

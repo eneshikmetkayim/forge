@@ -1,13 +1,17 @@
 //! High-level `ForgeCLR` runtime facade (`VS-004` direct method invocation, `VS-005`
-//! managed console entry-point execution, and `Phase 5A` objects/GC observation).
+//! managed console entry-point execution, `Phase 5A` objects/GC observation, and
+//! `Phase 7A/7B` tiered Windows x64 JIT compilation).
 
-use forge_cts::StaticStorage;
+use forge_cts::{StaticStorage, TypeTable};
 use forge_foundation::{ForgeError, Result};
 use forge_gc::{ArrayElementKind, GcCycleReport, GcHeap, GcRef, GcStats};
 use forge_interpreter::{
     BufferedHostIo, ExecutionConfig, HostIo, Interpreter, PLATFORM_NEWLINE, StandardHostIo, Value,
 };
-use forge_jit::{JitCompileOutcome, JitExecutionEngine, JitStats, JitValue};
+use forge_jit::{
+    CompiledModule, JitCodeCache, JitCompileOutcome, JitExecutionEngine, JitRuntimeContext,
+    JitStats, JitValue, TieredConfig, TieredStats, assembly_fingerprint,
+};
 use forge_metadata::{ElementType, Metadata, MetadataToken, MethodSig, TableId};
 use forge_pe::PeImage;
 
@@ -19,10 +23,13 @@ pub enum ExecutionMode {
     /// Always execute managed methods on the reference `forge-interpreter` (default).
     #[default]
     InterpreterOnly,
-    /// Attempt Phase 7A custom Windows x64 JIT compilation (`forge-jit`) and seamlessly
+    /// Attempt eager custom Windows x64 JIT compilation (`forge-jit`) on entry and seamlessly
     /// fall back to `forge-interpreter` whenever a method uses constructs outside the JIT
     /// subset.
     JitWithInterpreterFallback,
+    /// Tiered Tier 0 (`forge-interpreter`) -> Tier 1 (custom Windows x64 JIT) execution with
+    /// hot-method promotion, per-runtime [`JitCodeCache`], and Win64 runtime helper bridge.
+    TieredJit(TieredConfig),
 }
 
 /// Outcome of executing a managed assembly's entry point via
@@ -69,15 +76,17 @@ impl HostIo for TeeHostIo<'_> {
 /// Independent pure-Rust `ForgeCLR` execution runtime.
 ///
 /// Combines [`forge_pe`], [`forge_metadata`], [`forge_cil`], [`forge_gc`], [`forge_cts`],
-/// and [`forge_interpreter`] to execute managed `.NET 10` assemblies without hosting
-/// Microsoft's `CoreCLR`.
+/// [`forge_interpreter`], and [`forge_jit`] to execute managed `.NET 10` assemblies without
+/// hosting Microsoft's `CoreCLR`.
 pub struct ForgeClrRuntime {
     config: ExecutionConfig,
     execution_mode: ExecutionMode,
     host_io: Box<dyn HostIo>,
     heap: GcHeap,
     statics: StaticStorage,
+    statics_assembly_fp: Option<(u64, usize)>,
     jit: JitExecutionEngine,
+    jit_cache: JitCodeCache,
     last_instructions_executed: u64,
     last_execution_used_jit: bool,
     last_unwind_entry_verified: bool,
@@ -118,7 +127,9 @@ impl ForgeClrRuntime {
             host_io: Box::new(host_io),
             heap: GcHeap::new(config.gc_policy()),
             statics: StaticStorage::default(),
+            statics_assembly_fp: None,
             jit: JitExecutionEngine::new(),
+            jit_cache: JitCodeCache::new(),
             last_instructions_executed: 0,
             last_execution_used_jit: false,
             last_unwind_entry_verified: false,
@@ -143,9 +154,34 @@ impl ForgeClrRuntime {
         self.execution_mode = mode;
     }
 
-    /// Returns cumulative native x64 JIT compilation and execution statistics.
+    /// Returns cumulative native x64 JIT compilation and execution statistics across both
+    /// eager JIT and tiered JIT modes.
     pub const fn jit_stats(&self) -> JitStats {
-        self.jit.stats()
+        let a = self.jit.stats();
+        let b = self.jit_cache.engine_stats();
+        JitStats {
+            jit_compiled_methods: a.jit_compiled_methods + b.jit_compiled_methods,
+            compiled_modules: a.compiled_modules + b.compiled_modules,
+            jit_invocations: a.jit_invocations + b.jit_invocations,
+            interpreter_fallbacks: a.interpreter_fallbacks + b.interpreter_fallbacks,
+            unwind_entries_verified: a.unwind_entries_verified + b.unwind_entries_verified,
+            safepoints_recorded: a.safepoints_recorded + b.safepoints_recorded,
+        }
+    }
+
+    /// Returns deterministic tiered compilation and safepoint GC metrics.
+    pub const fn tiered_stats(&self) -> TieredStats {
+        self.jit_cache.stats()
+    }
+
+    /// Returns a shared reference to the runtime's per-runtime [`JitCodeCache`].
+    pub const fn jit_cache(&self) -> &JitCodeCache {
+        &self.jit_cache
+    }
+
+    /// Returns a mutable reference to the runtime's per-runtime [`JitCodeCache`].
+    pub const fn jit_cache_mut(&mut self) -> &mut JitCodeCache {
+        &mut self.jit_cache
     }
 
     /// Returns `true` if the most recent invocation executed via native x64 JIT code.
@@ -159,8 +195,7 @@ impl ForgeClrRuntime {
         self.last_unwind_entry_verified
     }
 
-    /// Returns the diagnostic fallback reason if the most recent
-    /// [`ExecutionMode::JitWithInterpreterFallback`] invocation fell back to
+    /// Returns the diagnostic fallback reason if the most recent JIT invocation fell back to
     /// `forge-interpreter`.
     pub fn last_jit_fallback_reason(&self) -> Option<&str> {
         self.last_jit_fallback_reason.as_deref()
@@ -239,6 +274,7 @@ impl ForgeClrRuntime {
     /// # Errors
     ///
     /// Returns a structured [`ForgeError`] if the token is invalid or interpretation fails.
+    #[allow(clippy::too_many_lines)]
     pub fn invoke_method_token(
         &mut self,
         assembly: &ManagedAssembly,
@@ -252,29 +288,72 @@ impl ForgeClrRuntime {
         self.last_unwind_entry_verified = false;
         self.last_jit_fallback_reason = None;
 
-        if self.execution_mode == ExecutionMode::JitWithInterpreterFallback {
-            if let Some(jit_args) = convert_to_jit_args(args) {
-                match self.jit.try_compile_method(&pe, &metadata, token)? {
-                    JitCompileOutcome::Compiled(compiled) => {
-                        let unwind_ok = compiled.unwind_entry_verified();
-                        let result = compiled.invoke(&jit_args)?;
-                        self.jit.record_invocation();
-                        self.last_execution_used_jit = true;
-                        self.last_unwind_entry_verified = unwind_ok;
-                        self.last_instructions_executed = 0;
-                        return Ok(result.map(value_from_jit));
+        match self.execution_mode {
+            ExecutionMode::JitWithInterpreterFallback => {
+                if let Some(jit_args) = convert_to_jit_args(args) {
+                    match self.jit.try_compile_method(&pe, &metadata, token)? {
+                        JitCompileOutcome::Compiled(compiled) => {
+                            let unwind_ok = compiled.unwind_entry_verified();
+                            let result = self.invoke_eager_compiled_with_context(
+                                &pe, &metadata, &compiled, &jit_args,
+                            )?;
+                            self.jit.record_invocation();
+                            self.last_execution_used_jit = true;
+                            self.last_unwind_entry_verified = unwind_ok;
+                            self.last_instructions_executed = 0;
+                            return Ok(result.map(value_from_jit));
+                        }
+                        JitCompileOutcome::Fallback(elig) => {
+                            self.last_jit_fallback_reason =
+                                elig.unsupported_reason().map(ToOwned::to_owned);
+                        }
                     }
-                    JitCompileOutcome::Fallback(elig) => {
-                        self.last_jit_fallback_reason =
-                            elig.unsupported_reason().map(ToOwned::to_owned);
-                    }
+                } else {
+                    self.jit.record_fallback();
+                    self.last_jit_fallback_reason = Some(String::from(
+                        "arguments contain non-primitive or >6 values outside JIT ABI subset",
+                    ));
                 }
-            } else {
-                self.jit.record_fallback();
-                self.last_jit_fallback_reason = Some(String::from(
-                    "arguments contain non-primitive or >6 values outside Phase 7A JIT subset",
-                ));
             }
+            ExecutionMode::TieredJit(tiered_cfg) => {
+                let fp = assembly_fingerprint(assembly.bytes());
+                let fresh_heap = GcHeap::new(self.config.gc_policy());
+                let mut interp = if self.statics_assembly_fp == Some(fp) {
+                    let prev_statics = core::mem::take(&mut self.statics);
+                    Interpreter::with_state(
+                        &pe,
+                        &metadata,
+                        self.config,
+                        fresh_heap,
+                        prev_statics,
+                        &mut *self.host_io,
+                    )?
+                } else {
+                    Interpreter::with_heap(
+                        &pe,
+                        &metadata,
+                        self.config,
+                        fresh_heap,
+                        &mut *self.host_io,
+                    )?
+                }
+                .with_tiered_jit(&mut self.jit_cache, tiered_cfg, assembly.bytes());
+
+                let outcome = interp.execute_method(token, args.to_vec())?;
+                let used_jit = interp.last_run_used_tier1_jit();
+                let unwind_ok = interp.last_run_unwind_verified();
+                let (heap, statics, _) = interp.into_parts();
+                self.heap = heap;
+                self.statics = statics;
+                self.statics_assembly_fp = Some(fp);
+                self.last_instructions_executed = outcome.instructions_executed;
+                self.last_execution_used_jit = used_jit;
+                self.last_unwind_entry_verified = unwind_ok;
+                self.last_jit_fallback_reason =
+                    self.jit_cache.last_fallback_reason().map(ToOwned::to_owned);
+                return Ok(outcome.return_value);
+            }
+            ExecutionMode::InterpreterOnly => {}
         }
 
         let fresh_heap = GcHeap::new(self.config.gc_policy());
@@ -284,6 +363,7 @@ impl ForgeClrRuntime {
         let (heap, statics, _) = interp.into_parts();
         self.heap = heap;
         self.statics = statics;
+        self.statics_assembly_fp = None;
         self.last_instructions_executed = outcome.instructions_executed;
         Ok(outcome.return_value)
     }
@@ -379,7 +459,12 @@ impl ForgeClrRuntime {
                 match self.jit.try_compile_method(&pe, &metadata, entry_token)? {
                     JitCompileOutcome::Compiled(compiled) => {
                         let unwind_ok = compiled.unwind_entry_verified();
-                        let jit_ret = compiled.invoke(&[])?;
+                        let jit_ret = self.invoke_eager_compiled_with_context(
+                            &pe,
+                            &metadata,
+                            &compiled,
+                            &[],
+                        )?;
                         self.jit.record_invocation();
                         self.last_execution_used_jit = true;
                         self.last_unwind_entry_verified = unwind_ok;
@@ -416,14 +501,19 @@ impl ForgeClrRuntime {
             } else {
                 self.jit.record_fallback();
                 self.last_jit_fallback_reason = Some(String::from(
-                    "entry point takes managed string[] args outside Phase 7A JIT subset",
+                    "entry point takes managed string[] args outside JIT ABI subset",
                 ));
             }
         }
 
         let tee = TeeHostIo::new(&mut *self.host_io);
         let mut interp = Interpreter::with_heap(&pe, &metadata, self.config, heap, tee)?;
+        if let ExecutionMode::TieredJit(tiered_cfg) = self.execution_mode {
+            interp = interp.with_tiered_jit(&mut self.jit_cache, tiered_cfg, assembly.bytes());
+        }
         let outcome = interp.execute_method(entry_token, args)?;
+        let used_jit = interp.last_run_used_tier1_jit();
+        let unwind_ok = interp.last_run_unwind_verified();
         let (final_heap, statics, tee) = interp.into_parts();
 
         let exit_code = if expects_i32_exit {
@@ -445,13 +535,82 @@ impl ForgeClrRuntime {
 
         self.heap = final_heap;
         self.statics = statics;
+        self.statics_assembly_fp = Some(assembly_fingerprint(assembly.bytes()));
         self.last_instructions_executed = outcome.instructions_executed;
+        if matches!(self.execution_mode, ExecutionMode::TieredJit(_)) {
+            self.last_execution_used_jit = used_jit;
+            self.last_unwind_entry_verified = unwind_ok;
+            self.last_jit_fallback_reason =
+                self.jit_cache.last_fallback_reason().map(ToOwned::to_owned);
+        }
 
         Ok(ExecutionResult {
             exit_code,
             stdout: tee.captured,
             instructions_executed: outcome.instructions_executed,
         })
+    }
+
+    fn invoke_eager_compiled_with_context(
+        &mut self,
+        pe: &PeImage<'_>,
+        metadata: &Metadata<'_>,
+        compiled: &CompiledModule,
+        jit_args: &[JitValue],
+    ) -> Result<Option<JitValue>> {
+        if compiled.static_fields().is_empty() {
+            return compiled.invoke(jit_args);
+        }
+
+        let types = TypeTable::from_metadata(metadata)?;
+        let mut statics = StaticStorage::from_type_table(&types);
+        let mut heap = GcHeap::new(self.config.gc_policy());
+
+        // Run any required `.cctor` initializers on Tier 0 before entering native JIT code.
+        let mut required_owners = Vec::new();
+        for &m_tok in compiled.method_tokens() {
+            if let Some(owner) = types.method_owner(m_tok)
+                && statics.needs_cctor(&types, owner).is_some()
+                && !required_owners.contains(&owner)
+            {
+                required_owners.push(owner);
+            }
+        }
+        let mut field_descs = Vec::with_capacity(compiled.static_fields().len());
+        for sf in compiled.static_fields() {
+            let field = types.field_by_token(sf.token)?.clone();
+            if statics.needs_cctor(&types, field.owner_type_id).is_some()
+                && !required_owners.contains(&field.owner_type_id)
+            {
+                required_owners.push(field.owner_type_id);
+            }
+            field_descs.push(field);
+        }
+
+        if !required_owners.is_empty() {
+            let mut interp = Interpreter::with_state(
+                pe,
+                metadata,
+                self.config,
+                heap,
+                statics,
+                &mut *self.host_io,
+            )?;
+            for owner in required_owners {
+                if let Some(cctor_tok) = interp.statics().needs_cctor(interp.types(), owner) {
+                    let _ = interp.execute_method(cctor_tok, Vec::new())?;
+                }
+            }
+            let (h, s, _) = interp.into_parts();
+            heap = h;
+            statics = s;
+        }
+
+        let mut ctx = JitRuntimeContext::new(&mut heap, &mut statics, &field_descs, &[]);
+        let res = compiled.invoke_with_context(jit_args, &mut ctx);
+        self.heap = heap;
+        self.statics = statics;
+        res
     }
 }
 
@@ -474,5 +633,7 @@ const fn value_from_jit(val: JitValue) -> Value {
     match val {
         JitValue::I32(v) => Value::I32(v),
         JitValue::I64(v) => Value::I64(v),
+        JitValue::GcRef(Some(r)) => Value::ObjectRef(r),
+        JitValue::GcRef(None) => Value::Null,
     }
 }

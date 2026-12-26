@@ -55,6 +55,7 @@
 
 pub mod compiler;
 pub mod engine;
+pub mod tiered;
 mod trampoline;
 pub mod unwind;
 pub mod x64;
@@ -63,6 +64,13 @@ pub mod x64;
 mod tests;
 
 pub use compiler::{CompiledCodeArtifact, GcStackMap, GcStackMapEntry, compile_module};
-pub use engine::{CompiledModule, JitCompileOutcome, JitExecutionEngine, JitStats, JitValue};
+pub use engine::{
+    CompiledModule, JitCompileOutcome, JitExecutionEngine, JitRuntimeContext, JitStats, JitValue,
+};
+pub use tiered::{
+    DEFAULT_HOT_CALL_THRESHOLD, JitCodeCache, MethodCacheKey, MethodTierState, TierDecision,
+    TieredConfig, TieredStats, assembly_fingerprint,
+};
+pub use trampoline::{JitHelperTable, OpaqueJitContext};
 pub use unwind::{UnwindInfoBuilder, UnwindOp};
 pub use x64::{Assembler, Cond, Label, Reg};
