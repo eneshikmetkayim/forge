@@ -1,0 +1,17 @@
+[package]
+name = "forge-cache"
+description = "Deterministic clock abstraction and bounded thread-safe TTL + LRU in-memory cache for FORGE."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+forge-foundation = { path = "../../crates/forge-foundation" }
+serde.workspace = true
+
+[lints]
+workspace = true
