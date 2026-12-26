@@ -1,0 +1,784 @@
+//! Typed SSA/CFG intermediate representation data structures and structural validator.
+
+use forge_foundation::{ForgeError, Result};
+use forge_metadata::MetadataToken;
+
+use crate::types::{BlockId, IrType, SafepointId, SafepointMetadata, ValueId};
+
+/// Two-operand conditional branch predicate matching `ECMA-335` Partition III branch opcodes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CondBranchKind {
+    /// Branch if equal (`beq`).
+    Beq,
+    /// Branch if signed greater-or-equal (`bge`).
+    Bge,
+    /// Branch if unsigned greater-or-equal (`bge.un`).
+    BgeUn,
+    /// Branch if signed greater-than (`bgt`).
+    Bgt,
+    /// Branch if unsigned greater-than (`bgt.un`).
+    BgtUn,
+    /// Branch if signed less-or-equal (`ble`).
+    Ble,
+    /// Branch if unsigned less-or-equal (`ble.un`).
+    BleUn,
+    /// Branch if signed less-than (`blt`).
+    Blt,
+    /// Branch if unsigned less-than (`blt.un`).
+    BltUn,
+    /// Branch if not-equal (`bne.un`).
+    BneUn,
+}
+
+/// Single non-terminating SSA instruction within a [`BasicBlock`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IrInst {
+    /// Materialize a 32-bit signed integer constant.
+    ConstI32 {
+        /// Destination SSA value.
+        dst: ValueId,
+        /// Constant value.
+        value: i32,
+    },
+    /// Materialize a 64-bit signed integer constant.
+    ConstI64 {
+        /// Destination SSA value.
+        dst: ValueId,
+        /// Constant value.
+        value: i64,
+    },
+    /// Load parameter slot `index`.
+    LoadArg {
+        /// Destination SSA value.
+        dst: ValueId,
+        /// Zero-based parameter index.
+        index: u16,
+        /// Parameter IR type.
+        ty: IrType,
+    },
+    /// Store `value` into parameter slot `index`.
+    StoreArg {
+        /// Zero-based parameter index.
+        index: u16,
+        /// Source SSA value.
+        value: ValueId,
+        /// Parameter IR type.
+        ty: IrType,
+    },
+    /// Load local variable slot `index`.
+    LoadLocal {
+        /// Destination SSA value.
+        dst: ValueId,
+        /// Zero-based local slot index.
+        index: u16,
+        /// Local IR type.
+        ty: IrType,
+    },
+    /// Store `value` into local variable slot `index`.
+    StoreLocal {
+        /// Zero-based local slot index.
+        index: u16,
+        /// Source SSA value.
+        value: ValueId,
+        /// Local IR type.
+        ty: IrType,
+    },
+    /// Wrapping integer addition (`add`).
+    Add {
+        /// Destination SSA value.
+        dst: ValueId,
+        /// Left-hand operand.
+        lhs: ValueId,
+        /// Right-hand operand.
+        rhs: ValueId,
+        /// Operand and result type (`I32` or `I64`).
+        ty: IrType,
+    },
+    /// Wrapping integer subtraction (`sub`).
+    Sub {
+        /// Destination SSA value.
+        dst: ValueId,
+        /// Left-hand operand.
+        lhs: ValueId,
+        /// Right-hand operand.
+        rhs: ValueId,
+        /// Operand and result type (`I32` or `I64`).
+        ty: IrType,
+    },
+    /// Wrapping integer multiplication (`mul`).
+    Mul {
+        /// Destination SSA value.
+        dst: ValueId,
+        /// Left-hand operand.
+        lhs: ValueId,
+        /// Right-hand operand.
+        rhs: ValueId,
+        /// Operand and result type (`I32` or `I64`).
+        ty: IrType,
+    },
+    /// Signed integer division (`div`), guarding divide-by-zero and `MIN / -1` overflow.
+    Div {
+        /// Destination SSA value.
+        dst: ValueId,
+        /// Dividend operand.
+        lhs: ValueId,
+        /// Divisor operand.
+        rhs: ValueId,
+        /// Operand and result type (`I32` or `I64`).
+        ty: IrType,
+    },
+    /// Unsigned integer division (`div.un`), guarding divide-by-zero.
+    DivUn {
+        /// Destination SSA value.
+        dst: ValueId,
+        /// Dividend operand.
+        lhs: ValueId,
+        /// Divisor operand.
+        rhs: ValueId,
+        /// Operand and result type (`I32` or `I64`).
+        ty: IrType,
+    },
+    /// Signed integer remainder (`rem`), guarding divide-by-zero and `MIN % -1` overflow.
+    Rem {
+        /// Destination SSA value.
+        dst: ValueId,
+        /// Dividend operand.
+        lhs: ValueId,
+        /// Divisor operand.
+        rhs: ValueId,
+        /// Operand and result type (`I32` or `I64`).
+        ty: IrType,
+    },
+    /// Unsigned integer remainder (`rem.un`), guarding divide-by-zero.
+    RemUn {
+        /// Destination SSA value.
+        dst: ValueId,
+        /// Dividend operand.
+        lhs: ValueId,
+        /// Divisor operand.
+        rhs: ValueId,
+        /// Operand and result type (`I32` or `I64`).
+        ty: IrType,
+    },
+    /// Two's-complement wrapping negation (`neg`).
+    Neg {
+        /// Destination SSA value.
+        dst: ValueId,
+        /// Source operand.
+        src: ValueId,
+        /// Operand and result type (`I32` or `I64`).
+        ty: IrType,
+    },
+    /// Bitwise AND (`and`).
+    And {
+        /// Destination SSA value.
+        dst: ValueId,
+        /// Left-hand operand.
+        lhs: ValueId,
+        /// Right-hand operand.
+        rhs: ValueId,
+        /// Operand and result type (`I32` or `I64`).
+        ty: IrType,
+    },
+    /// Bitwise OR (`or`).
+    Or {
+        /// Destination SSA value.
+        dst: ValueId,
+        /// Left-hand operand.
+        lhs: ValueId,
+        /// Right-hand operand.
+        rhs: ValueId,
+        /// Operand and result type (`I32` or `I64`).
+        ty: IrType,
+    },
+    /// Bitwise XOR (`xor`).
+    Xor {
+        /// Destination SSA value.
+        dst: ValueId,
+        /// Left-hand operand.
+        lhs: ValueId,
+        /// Right-hand operand.
+        rhs: ValueId,
+        /// Operand and result type (`I32` or `I64`).
+        ty: IrType,
+    },
+    /// Bitwise one's-complement NOT (`not`).
+    Not {
+        /// Destination SSA value.
+        dst: ValueId,
+        /// Source operand.
+        src: ValueId,
+        /// Operand and result type (`I32` or `I64`).
+        ty: IrType,
+    },
+    /// Shift left (`shl`), masking shift amount by width (`& 31` for `I32`, `& 63` for `I64`).
+    Shl {
+        /// Destination SSA value.
+        dst: ValueId,
+        /// Value to shift (`ty`).
+        lhs: ValueId,
+        /// Shift count (`I32` or `I64`).
+        rhs: ValueId,
+        /// Value and result type (`I32` or `I64`).
+        ty: IrType,
+    },
+    /// Arithmetic shift right (`shr`), preserving sign bit.
+    Shr {
+        /// Destination SSA value.
+        dst: ValueId,
+        /// Value to shift (`ty`).
+        lhs: ValueId,
+        /// Shift count (`I32` or `I64`).
+        rhs: ValueId,
+        /// Value and result type (`I32` or `I64`).
+        ty: IrType,
+    },
+    /// Logical/unsigned shift right (`shr.un`), zero-filling upper bits.
+    ShrUn {
+        /// Destination SSA value.
+        dst: ValueId,
+        /// Value to shift (`ty`).
+        lhs: ValueId,
+        /// Shift count (`I32` or `I64`).
+        rhs: ValueId,
+        /// Value and result type (`I32` or `I64`).
+        ty: IrType,
+    },
+    /// Compare equal (`ceq`), producing `I32` (`0` or `1`).
+    Ceq {
+        /// Destination `I32` SSA value.
+        dst: ValueId,
+        /// Left-hand operand.
+        lhs: ValueId,
+        /// Right-hand operand.
+        rhs: ValueId,
+        /// Operand comparison width (`I32` or `I64`).
+        operand_ty: IrType,
+    },
+    /// Compare signed greater-than (`cgt`), producing `I32` (`0` or `1`).
+    Cgt {
+        /// Destination `I32` SSA value.
+        dst: ValueId,
+        /// Left-hand operand.
+        lhs: ValueId,
+        /// Right-hand operand.
+        rhs: ValueId,
+        /// Operand comparison width (`I32` or `I64`).
+        operand_ty: IrType,
+    },
+    /// Compare unsigned greater-than (`cgt.un`), producing `I32` (`0` or `1`).
+    CgtUn {
+        /// Destination `I32` SSA value.
+        dst: ValueId,
+        /// Left-hand operand.
+        lhs: ValueId,
+        /// Right-hand operand.
+        rhs: ValueId,
+        /// Operand comparison width (`I32` or `I64`).
+        operand_ty: IrType,
+    },
+    /// Compare signed less-than (`clt`), producing `I32` (`0` or `1`).
+    Clt {
+        /// Destination `I32` SSA value.
+        dst: ValueId,
+        /// Left-hand operand.
+        lhs: ValueId,
+        /// Right-hand operand.
+        rhs: ValueId,
+        /// Operand comparison width (`I32` or `I64`).
+        operand_ty: IrType,
+    },
+    /// Compare unsigned less-than (`clt.un`), producing `I32` (`0` or `1`).
+    CltUn {
+        /// Destination `I32` SSA value.
+        dst: ValueId,
+        /// Left-hand operand.
+        lhs: ValueId,
+        /// Right-hand operand.
+        rhs: ValueId,
+        /// Operand comparison width (`I32` or `I64`).
+        operand_ty: IrType,
+    },
+    /// Convert to signed `int8` sign-extended to `I32` (`conv.i1`).
+    ConvI1 {
+        /// Destination `I32` SSA value.
+        dst: ValueId,
+        /// Source operand.
+        src: ValueId,
+        /// Source operand type.
+        src_ty: IrType,
+    },
+    /// Convert to signed `int16` sign-extended to `I32` (`conv.i2`).
+    ConvI2 {
+        /// Destination `I32` SSA value.
+        dst: ValueId,
+        /// Source operand.
+        src: ValueId,
+        /// Source operand type.
+        src_ty: IrType,
+    },
+    /// Convert to `I32` (`conv.i4`).
+    ConvI4 {
+        /// Destination `I32` SSA value.
+        dst: ValueId,
+        /// Source operand.
+        src: ValueId,
+        /// Source operand type.
+        src_ty: IrType,
+    },
+    /// Convert to `I64` with sign extension from `I32` (`conv.i8` / `conv.i`).
+    ConvI8 {
+        /// Destination `I64` SSA value.
+        dst: ValueId,
+        /// Source operand.
+        src: ValueId,
+        /// Source operand type.
+        src_ty: IrType,
+    },
+    /// Convert to unsigned `uint8` zero-extended to `I32` (`conv.u1`).
+    ConvU1 {
+        /// Destination `I32` SSA value.
+        dst: ValueId,
+        /// Source operand.
+        src: ValueId,
+        /// Source operand type.
+        src_ty: IrType,
+    },
+    /// Convert to unsigned `uint16` zero-extended to `I32` (`conv.u2`).
+    ConvU2 {
+        /// Destination `I32` SSA value.
+        dst: ValueId,
+        /// Source operand.
+        src: ValueId,
+        /// Source operand type.
+        src_ty: IrType,
+    },
+    /// Convert to unsigned `uint32` stored in `I32` (`conv.u4`).
+    ConvU4 {
+        /// Destination `I32` SSA value.
+        dst: ValueId,
+        /// Source operand.
+        src: ValueId,
+        /// Source operand type.
+        src_ty: IrType,
+    },
+    /// Convert to unsigned `uint64` stored in `I64`, zero-extending from `I32` (`conv.u8` / `conv.u`).
+    ConvU8 {
+        /// Destination `I64` SSA value.
+        dst: ValueId,
+        /// Source operand.
+        src: ValueId,
+        /// Source operand type.
+        src_ty: IrType,
+    },
+    /// Direct intra-module native call to function `callee_index` in [`IrModule::functions`].
+    Call {
+        /// Optional destination SSA value (`None` for `void` callees).
+        dst: Option<ValueId>,
+        /// Target function index within [`IrModule::functions`].
+        callee_index: usize,
+        /// Argument SSA values in parameter order.
+        args: Vec<ValueId>,
+        /// Callee return type (`None` for `void`).
+        return_type: Option<IrType>,
+    },
+    /// Explicit GC safepoint recording live GC-tracked stack slots for precise root maps.
+    Safepoint {
+        /// Unique safepoint identifier referencing [`IrFunction::safepoints`].
+        id: SafepointId,
+        /// Local variable slot indices containing live GC references at this safepoint.
+        live_gc_slots: Vec<u16>,
+    },
+}
+
+/// Control-flow terminator ending a [`BasicBlock`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Terminator {
+    /// Unconditional branch to `target`.
+    Br {
+        /// Target basic block.
+        target: BlockId,
+    },
+    /// Branch to `target` if `cond == 0`, otherwise jump to `fallthrough`.
+    BrFalse {
+        /// Condition SSA value.
+        cond: ValueId,
+        /// Type of `cond` (`I32`, `I64`, or `Ptr`).
+        cond_ty: IrType,
+        /// Target taken when `cond == 0`.
+        target: BlockId,
+        /// Target taken when `cond != 0`.
+        fallthrough: BlockId,
+    },
+    /// Branch to `target` if `cond != 0`, otherwise jump to `fallthrough`.
+    BrTrue {
+        /// Condition SSA value.
+        cond: ValueId,
+        /// Type of `cond` (`I32`, `I64`, or `Ptr`).
+        cond_ty: IrType,
+        /// Target taken when `cond != 0`.
+        target: BlockId,
+        /// Target taken when `cond == 0`.
+        fallthrough: BlockId,
+    },
+    /// Two-operand conditional branch (`beq`, `bge`, `bgt`, `ble`, `blt`, unsigned variants).
+    CondBr {
+        /// Comparison predicate.
+        kind: CondBranchKind,
+        /// Left-hand operand.
+        lhs: ValueId,
+        /// Right-hand operand.
+        rhs: ValueId,
+        /// Operand comparison type (`I32` or `I64`).
+        operand_ty: IrType,
+        /// Target taken when predicate holds.
+        target: BlockId,
+        /// Target taken when predicate is false.
+        fallthrough: BlockId,
+    },
+    /// Return from the current function with an optional typed value.
+    Ret(Option<(ValueId, IrType)>),
+}
+
+/// Basic block in an [`IrFunction`] control-flow graph.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BasicBlock {
+    /// Dense zero-based block identifier.
+    pub id: BlockId,
+    /// Originating `CIL` byte offset where this block begins.
+    pub il_start_offset: usize,
+    /// Straight-line SSA instructions executed in sequence.
+    pub instructions: Vec<IrInst>,
+    /// Control-flow transfer ending this block.
+    pub terminator: Terminator,
+}
+
+/// Complete typed SSA/CFG intermediate representation of a single compiled managed method.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IrFunction {
+    /// Diagnostic method name (typically `Type::Method` or bare method name).
+    pub name: String,
+    /// Parameter types in positional order (`0..params.len()`).
+    pub params: Vec<IrType>,
+    /// Optional return type (`None` for `void`).
+    pub return_type: Option<IrType>,
+    /// Local variable slot types (declared CIL locals followed by any CFG stack-spill slots).
+    pub locals: Vec<IrType>,
+    /// Type table indexed by [`ValueId::0`] for all SSA values defined in this function.
+    pub value_types: Vec<IrType>,
+    /// Control-flow graph basic blocks (`blocks[0]` is always the function entry block).
+    pub blocks: Vec<BasicBlock>,
+    /// GC safepoint descriptors recorded during lowering.
+    pub safepoints: Vec<SafepointMetadata>,
+}
+
+impl IrFunction {
+    /// Validates structural invariants of this [`IrFunction`]: non-empty CFG, valid block
+    /// targets, valid argument/local/value indices, and matching return type.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] in [`forge_foundation::ErrorDomain::Runtime`] if any IR
+    /// structural invariant is violated.
+    #[allow(clippy::too_many_lines)]
+    pub fn validate(&self) -> Result<()> {
+        if self.blocks.is_empty() {
+            return Err(ForgeError::runtime(
+                700,
+                format!("IR function `{}` has no basic blocks", self.name),
+            ));
+        }
+
+        let block_count = self.blocks.len();
+        let value_count = self.value_types.len();
+
+        let check_val = |v: ValueId, ctx: &str| -> Result<()> {
+            if usize::try_from(v.0).unwrap_or(usize::MAX) >= value_count {
+                return Err(ForgeError::runtime(
+                    701,
+                    format!(
+                        "IR function `{}` references out-of-bounds value {v} (count={value_count})",
+                        self.name
+                    ),
+                )
+                .with_context(ctx.to_owned()));
+            }
+            Ok(())
+        };
+
+        let check_block = |b: BlockId, ctx: &str| -> Result<()> {
+            if usize::try_from(b.0).unwrap_or(usize::MAX) >= block_count {
+                return Err(ForgeError::runtime(
+                    702,
+                    format!(
+                        "IR function `{}` branches to out-of-bounds block {b} (count={block_count})",
+                        self.name
+                    ),
+                )
+                .with_context(ctx.to_owned()));
+            }
+            Ok(())
+        };
+
+        for (expected_idx, block) in self.blocks.iter().enumerate() {
+            if usize::try_from(block.id.0).unwrap_or(usize::MAX) != expected_idx {
+                return Err(ForgeError::runtime(
+                    703,
+                    format!(
+                        "IR function `{}` has misaligned block id {} at index {expected_idx}",
+                        self.name, block.id
+                    ),
+                ));
+            }
+
+            for inst in &block.instructions {
+                match inst {
+                    IrInst::ConstI32 { dst, .. } | IrInst::ConstI64 { dst, .. } => {
+                        check_val(*dst, "const")?;
+                    }
+                    IrInst::LoadArg { dst, index, .. } => {
+                        check_val(*dst, "load_arg")?;
+                        if usize::from(*index) >= self.params.len() {
+                            return Err(ForgeError::runtime(
+                                704,
+                                format!(
+                                    "IR function `{}` loads out-of-bounds arg {index}",
+                                    self.name
+                                ),
+                            ));
+                        }
+                    }
+                    IrInst::StoreArg { index, value, .. } => {
+                        check_val(*value, "store_arg")?;
+                        if usize::from(*index) >= self.params.len() {
+                            return Err(ForgeError::runtime(
+                                704,
+                                format!(
+                                    "IR function `{}` stores out-of-bounds arg {index}",
+                                    self.name
+                                ),
+                            ));
+                        }
+                    }
+                    IrInst::LoadLocal { dst, index, .. } => {
+                        check_val(*dst, "load_local")?;
+                        if usize::from(*index) >= self.locals.len() {
+                            return Err(ForgeError::runtime(
+                                705,
+                                format!(
+                                    "IR function `{}` loads out-of-bounds local {index}",
+                                    self.name
+                                ),
+                            ));
+                        }
+                    }
+                    IrInst::StoreLocal { index, value, .. } => {
+                        check_val(*value, "store_local")?;
+                        if usize::from(*index) >= self.locals.len() {
+                            return Err(ForgeError::runtime(
+                                705,
+                                format!(
+                                    "IR function `{}` stores out-of-bounds local {index}",
+                                    self.name
+                                ),
+                            ));
+                        }
+                    }
+                    IrInst::Add { dst, lhs, rhs, .. }
+                    | IrInst::Sub { dst, lhs, rhs, .. }
+                    | IrInst::Mul { dst, lhs, rhs, .. }
+                    | IrInst::Div { dst, lhs, rhs, .. }
+                    | IrInst::DivUn { dst, lhs, rhs, .. }
+                    | IrInst::Rem { dst, lhs, rhs, .. }
+                    | IrInst::RemUn { dst, lhs, rhs, .. }
+                    | IrInst::And { dst, lhs, rhs, .. }
+                    | IrInst::Or { dst, lhs, rhs, .. }
+                    | IrInst::Xor { dst, lhs, rhs, .. }
+                    | IrInst::Shl { dst, lhs, rhs, .. }
+                    | IrInst::Shr { dst, lhs, rhs, .. }
+                    | IrInst::ShrUn { dst, lhs, rhs, .. }
+                    | IrInst::Ceq { dst, lhs, rhs, .. }
+                    | IrInst::Cgt { dst, lhs, rhs, .. }
+                    | IrInst::CgtUn { dst, lhs, rhs, .. }
+                    | IrInst::Clt { dst, lhs, rhs, .. }
+                    | IrInst::CltUn { dst, lhs, rhs, .. } => {
+                        check_val(*dst, "binary_dst")?;
+                        check_val(*lhs, "binary_lhs")?;
+                        check_val(*rhs, "binary_rhs")?;
+                    }
+                    IrInst::Neg { dst, src, .. }
+                    | IrInst::Not { dst, src, .. }
+                    | IrInst::ConvI1 { dst, src, .. }
+                    | IrInst::ConvI2 { dst, src, .. }
+                    | IrInst::ConvI4 { dst, src, .. }
+                    | IrInst::ConvI8 { dst, src, .. }
+                    | IrInst::ConvU1 { dst, src, .. }
+                    | IrInst::ConvU2 { dst, src, .. }
+                    | IrInst::ConvU4 { dst, src, .. }
+                    | IrInst::ConvU8 { dst, src, .. } => {
+                        check_val(*dst, "unary_dst")?;
+                        check_val(*src, "unary_src")?;
+                    }
+                    IrInst::Call { dst, args, .. } => {
+                        if let Some(d) = dst {
+                            check_val(*d, "call_dst")?;
+                        }
+                        for &arg in args {
+                            check_val(arg, "call_arg")?;
+                        }
+                    }
+                    IrInst::Safepoint { id, live_gc_slots } => {
+                        let sp_idx = usize::try_from(id.0).unwrap_or(usize::MAX);
+                        if sp_idx >= self.safepoints.len() {
+                            return Err(ForgeError::runtime(
+                                706,
+                                format!(
+                                    "IR function `{}` references unknown safepoint {id}",
+                                    self.name
+                                ),
+                            ));
+                        }
+                        for &slot in live_gc_slots {
+                            if usize::from(slot) >= self.locals.len() {
+                                return Err(ForgeError::runtime(
+                                    707,
+                                    format!(
+                                        "IR function `{}` safepoint {id} references invalid slot {slot}",
+                                        self.name
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+
+            match block.terminator {
+                Terminator::Br { target } => check_block(target, "br")?,
+                Terminator::BrFalse {
+                    cond,
+                    target,
+                    fallthrough,
+                    ..
+                }
+                | Terminator::BrTrue {
+                    cond,
+                    target,
+                    fallthrough,
+                    ..
+                } => {
+                    check_val(cond, "branch_cond")?;
+                    check_block(target, "branch_target")?;
+                    check_block(fallthrough, "branch_fallthrough")?;
+                }
+                Terminator::CondBr {
+                    lhs,
+                    rhs,
+                    target,
+                    fallthrough,
+                    ..
+                } => {
+                    check_val(lhs, "cond_br_lhs")?;
+                    check_val(rhs, "cond_br_rhs")?;
+                    check_block(target, "cond_br_target")?;
+                    check_block(fallthrough, "cond_br_fallthrough")?;
+                }
+                Terminator::Ret(ret_val) => match (self.return_type, ret_val) {
+                    (None, None) => {}
+                    (Some(expected), Some((val, actual))) if expected == actual => {
+                        check_val(val, "ret")?;
+                    }
+                    (expected, actual) => {
+                        return Err(ForgeError::runtime(
+                            708,
+                            format!(
+                                "IR function `{}` return terminator mismatch: expected {expected:?}, got {actual:?}",
+                                self.name
+                            ),
+                        ));
+                    }
+                },
+            }
+        }
+
+        Ok(())
+    }
+}
+
+/// Self-contained group of intra-assembly static [`IrFunction`]s lowered together for
+/// native compilation with direct intra-module calls (`call rel32`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IrModule {
+    /// All lowered functions in the compilation unit (`functions[entry_index]` is the root).
+    pub functions: Vec<IrFunction>,
+    /// Index of the requested entry function inside [`Self::functions`].
+    pub entry_index: usize,
+    /// `MethodDef` metadata tokens corresponding 1:1 with [`Self::functions`].
+    pub method_tokens: Vec<MetadataToken>,
+}
+
+impl IrModule {
+    /// Validates every function in this [`IrModule`] as well as all intra-module `Call`
+    /// targets and argument arities/types.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] in [`forge_foundation::ErrorDomain::Runtime`] if any
+    /// function or call target fails validation.
+    pub fn validate(&self) -> Result<()> {
+        if self.functions.is_empty() || self.entry_index >= self.functions.len() {
+            return Err(ForgeError::runtime(
+                709,
+                "IR module must contain at least one function and a valid entry_index",
+            ));
+        }
+
+        for func in &self.functions {
+            func.validate()?;
+            for block in &func.blocks {
+                for inst in &block.instructions {
+                    if let IrInst::Call {
+                        callee_index,
+                        args,
+                        return_type,
+                        ..
+                    } = inst
+                    {
+                        let Some(callee) = self.functions.get(*callee_index) else {
+                            return Err(ForgeError::runtime(
+                                710,
+                                format!(
+                                    "IR function `{}` calls out-of-bounds callee_index {callee_index}",
+                                    func.name
+                                ),
+                            ));
+                        };
+                        if callee.params.len() != args.len() {
+                            return Err(ForgeError::runtime(
+                                711,
+                                format!(
+                                    "IR call from `{}` to `{}` passes {} args, expected {}",
+                                    func.name,
+                                    callee.name,
+                                    args.len(),
+                                    callee.params.len()
+                                ),
+                            ));
+                        }
+                        if callee.return_type != *return_type {
+                            return Err(ForgeError::runtime(
+                                712,
+                                format!(
+                                    "IR call from `{}` to `{}` return type mismatch: expected {:?}, got {:?}",
+                                    func.name, callee.name, callee.return_type, return_type
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+}

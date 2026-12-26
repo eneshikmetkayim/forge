@@ -1,0 +1,21 @@
+[package]
+name = "forge-jit"
+description = "Custom Windows x64 baseline JIT compiler, machine code emitter, PE32+ SEH UNWIND_INFO generator, and W^X execution engine for ForgeCLR (ADR-005)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+forge-cil = { path = "../forge-cil" }
+forge-foundation = { path = "../../crates/forge-foundation" }
+forge-ir = { path = "../forge-ir" }
+forge-metadata = { path = "../forge-metadata" }
+forge-pe = { path = "../forge-pe" }
+forge-windows = { path = "../../platforms/forge-windows" }
+
+[lints]
+workspace = true

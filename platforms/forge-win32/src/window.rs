@@ -510,9 +510,11 @@ mod ffi {
     use core::mem::size_of;
     use core::pin::Pin;
     use std::panic::{AssertUnwindSafe, catch_unwind};
-    use std::sync::OnceLock;
+    use std::sync::{Mutex, OnceLock};
 
-    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+    use windows::Win32::Foundation::{
+        ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    };
     use windows::Win32::Graphics::Dwm::{
         DWM_WINDOW_CORNER_PREFERENCE, DWMWA_USE_IMMERSIVE_DARK_MODE,
         DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DEFAULT, DWMWCP_ROUND, DwmSetWindowAttribute,
@@ -550,6 +552,7 @@ mod ffi {
     const WINDOW_CLASS_NAME: PCWSTR = w!("ForgeWin32WindowClass");
     const WM_MOUSELEAVE: u32 = 0x02A3;
     static REGISTERED_CLASS_ATOM: OnceLock<u16> = OnceLock::new();
+    static CLASS_REGISTRATION_LOCK: Mutex<()> = Mutex::new(());
 
     fn unpack_signed_point(lparam: LPARAM) -> (i32, i32) {
         let raw = lparam.0.cast_unsigned();
@@ -642,6 +645,18 @@ mod ffi {
             return Ok(atom);
         }
 
+        let _guard = CLASS_REGISTRATION_LOCK.lock().map_err(|_| {
+            platform_message(
+                PLATFORM_CODE_WINDOW,
+                "RegisterClassExW",
+                "window class registration mutex poisoned",
+            )
+        })?;
+
+        if let Some(&atom) = REGISTERED_CLASS_ATOM.get() {
+            return Ok(atom);
+        }
+
         // SAFETY: Passing `None` retrieves the `HMODULE` of the current executable image.
         let module = unsafe { GetModuleHandleW(None) }
             .map_err(|err| from_windows_error(PLATFORM_CODE_WINDOW, "GetModuleHandleW", err))?;
@@ -670,12 +685,18 @@ mod ffi {
 
         // SAFETY: `wc` is fully initialized with a `'static` class name string and valid
         // `extern "system"` `window_proc`. `RegisterClassExW` returns a non-zero atom on
-        // success or `0` on failure.
+        // success or `0` on failure. Access is serialized by `CLASS_REGISTRATION_LOCK`.
         let atom = unsafe { RegisterClassExW(&raw const wc) };
         if atom == 0 {
             let last_err = windows_core::Error::from_thread();
             if let Some(&existing) = REGISTERED_CLASS_ATOM.get() {
                 return Ok(existing);
+            }
+            if last_err.code() == ERROR_CLASS_ALREADY_EXISTS.to_hresult() {
+                // Class was already registered in this process (idempotent success).
+                let sentinel = 1u16;
+                let _ = REGISTERED_CLASS_ATOM.set(sentinel);
+                return Ok(sentinel);
             }
             return Err(from_windows_error(
                 PLATFORM_CODE_WINDOW,
@@ -1340,5 +1361,47 @@ mod tests {
             ..WindowConfig::default()
         };
         assert!(Win32Window::create(&config).is_err());
+    }
+
+    #[test]
+    fn concurrent_window_class_registration_is_thread_safe() -> forge_foundation::Result<()> {
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        const THREAD_COUNT: usize = 8;
+        let barrier = Arc::new(Barrier::new(THREAD_COUNT));
+        let mut handles = Vec::with_capacity(THREAD_COUNT);
+
+        for idx in 0..THREAD_COUNT {
+            let b = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || -> forge_foundation::Result<()> {
+                b.wait();
+                let config = WindowConfig {
+                    title: format!("FORGE Concurrent Window {idx}"),
+                    size: WindowSize::new(320, 200),
+                    visibility: WindowVisibility::Hidden,
+                    titlebar: TitlebarAppearance::Dark,
+                    corners: CornerStyle::Rounded,
+                    resizable: false,
+                };
+                let win = Win32Window::create(&config)?;
+                assert!(!win.hwnd().is_invalid());
+                drop(win);
+                Ok(())
+            }));
+        }
+
+        for handle in handles {
+            let res = handle.join().map_err(|_| {
+                platform_message(
+                    PLATFORM_CODE_WINDOW,
+                    "concurrent_window_class_registration_is_thread_safe",
+                    "worker thread panicked",
+                )
+            })?;
+            res?;
+        }
+
+        Ok(())
     }
 }

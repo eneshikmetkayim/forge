@@ -37,6 +37,7 @@
 
 pub mod accessibility;
 pub mod clipboard;
+pub mod jit_mem;
 pub mod probe;
 pub mod surface;
 pub mod theme;
@@ -50,6 +51,10 @@ pub use forge_win32::{
     ColorRgba, CornerStyle, DpiInfo, DrawPrimitive, FramePalette, FrameStats, STANDARD_DPI,
     SystemTheme, TextAlignment, TextMetrics, TextStyleKind, Win32Event, Win32Key, Win32Modifiers,
     WindowSize, WindowVisibility, WindowsVersion,
+};
+pub use jit_mem::{
+    ExecutableCodeBuffer, JIT_PAGE_SIZE, UnwindFunctionEntry, UnwindRegionSpec,
+    verify_unwind_entry_registered,
 };
 pub use probe::{PlatformProbe, WindowsEnvironment};
 pub use surface::{Direct2DSurface, DirectWriteMeasurer, SurfaceBuilder, SurfaceLoopContext};

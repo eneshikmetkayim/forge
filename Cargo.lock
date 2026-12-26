@@ -74,6 +74,8 @@ dependencies = [
  "forge-foundation",
  "forge-gc",
  "forge-interpreter",
+ "forge-ir",
+ "forge-jit",
  "forge-metadata",
  "forge-pe",
 ]
@@ -220,6 +222,28 @@ dependencies = [
  "forge-metadata",
  "forge-pe",
  "forge-threading",
+]
+
+[[package]]
+name = "forge-ir"
+version = "0.1.0"
+dependencies = [
+ "forge-cil",
+ "forge-foundation",
+ "forge-metadata",
+ "forge-pe",
+]
+
+[[package]]
+name = "forge-jit"
+version = "0.1.0"
+dependencies = [
+ "forge-cil",
+ "forge-foundation",
+ "forge-ir",
+ "forge-metadata",
+ "forge-pe",
+ "forge-windows",
 ]
 
 [[package]]

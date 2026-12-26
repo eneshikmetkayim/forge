@@ -57,4 +57,6 @@ pub use forge_interpreter::{
     GcRef, GcStats, HeapObject, HostIo, ManagedValue, PLATFORM_NEWLINE, StandardHostIo,
     StaticStorage, TypeId, TypeTable, Value,
 };
-pub use runtime::{ExecutionResult, ForgeClrRuntime};
+pub use forge_ir::JitEligibility;
+pub use forge_jit::{JitStats, JitValue};
+pub use runtime::{ExecutionMode, ExecutionResult, ForgeClrRuntime};

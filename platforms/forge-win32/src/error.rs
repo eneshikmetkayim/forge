@@ -15,6 +15,8 @@ pub const PLATFORM_CODE_DIRECT2D: u16 = 30;
 pub const PLATFORM_CODE_CLIPBOARD: u16 = 40;
 /// Platform error number for Windows UI Automation provider operations.
 pub const PLATFORM_CODE_ACCESSIBILITY: u16 = 50;
+/// Platform error number for JIT W^X executable memory and x64 SEH unwind registration.
+pub const PLATFORM_CODE_JIT_MEM: u16 = 60;
 
 /// Maps a [`windows_core::Error`] into a [`ForgeError`] in [`ErrorDomain::Platform`].
 pub fn from_windows_error(

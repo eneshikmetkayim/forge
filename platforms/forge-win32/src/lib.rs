@@ -28,6 +28,7 @@
 pub mod clipboard;
 pub mod direct2d;
 pub mod error;
+pub mod jit_mem;
 pub mod probe;
 pub mod uia;
 pub mod window;
@@ -39,8 +40,12 @@ pub use direct2d::{
 };
 pub use error::{
     PLATFORM_CODE_ACCESSIBILITY, PLATFORM_CODE_CLIPBOARD, PLATFORM_CODE_DIRECT2D,
-    PLATFORM_CODE_OS_PROBE, PLATFORM_CODE_WINDOW, from_hresult, from_ntstatus, from_win32_error,
-    from_windows_error,
+    PLATFORM_CODE_JIT_MEM, PLATFORM_CODE_OS_PROBE, PLATFORM_CODE_WINDOW, from_hresult,
+    from_ntstatus, from_win32_error, from_windows_error,
+};
+pub use jit_mem::{
+    ExecutableCodeRegion, JIT_PAGE_SIZE, UnwindFunctionSpec, UnwindRegistrationSpec,
+    WritableCodeBuffer, lookup_registered_function,
 };
 pub use probe::{
     DpiInfo, STANDARD_DPI, SystemTheme, WindowsVersion, enable_per_monitor_dpi_awareness_v2,
