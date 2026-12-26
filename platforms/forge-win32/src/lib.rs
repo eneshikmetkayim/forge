@@ -1,0 +1,45 @@
+//! Low-level Windows 11 FFI, Win32 windowing, DWM, and `Direct2D`/`DirectWrite` isolation.
+//!
+//! `forge-win32` sits at Layer 2 (`platforms/`) of the FORGE dependency graph. It is the
+//! sole boundary permitted to invoke `unsafe` Win32, COM, DWM, `Direct2D`, and
+//! `DirectWrite` APIs via `windows-rs` (`0.101.x`) per ADR-004.
+//!
+//! Higher-level crates—including `forge-windows` and desktop applications—consume safe,
+//! idiomatic Rust wrappers that never expose raw Win32 handles or require `unsafe`.
+//!
+//! # Examples
+//!
+//! ```
+//! use forge_win32::{query_system_dpi, query_system_theme, query_windows_version};
+//!
+//! # fn main() -> forge_foundation::Result<()> {
+//! let version = query_windows_version()?;
+//! assert!(version.major() >= 10);
+//! let _theme = query_system_theme();
+//! let dpi = query_system_dpi()?;
+//! assert!(dpi.dpi() >= 96);
+//! # Ok(())
+//! # }
+//! ```
+
+#![deny(missing_docs)]
+
+pub mod direct2d;
+pub mod error;
+pub mod probe;
+pub mod window;
+
+pub use direct2d::{
+    ColorRgba, Direct2DContext, FrameContent, FramePalette, FrameStats, HwndRenderer,
+};
+pub use error::{
+    PLATFORM_CODE_DIRECT2D, PLATFORM_CODE_OS_PROBE, PLATFORM_CODE_WINDOW, from_hresult,
+    from_ntstatus, from_win32_error, from_windows_error,
+};
+pub use probe::{
+    DpiInfo, STANDARD_DPI, SystemTheme, WindowsVersion, enable_per_monitor_dpi_awareness_v2,
+    query_system_dpi, query_system_theme, query_window_dpi, query_windows_version,
+};
+pub use window::{
+    CornerStyle, TitlebarAppearance, Win32Window, WindowConfig, WindowSize, WindowVisibility,
+};
