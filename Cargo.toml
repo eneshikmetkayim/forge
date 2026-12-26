@@ -6,6 +6,7 @@ members = [
     "crates/forge-logging",
     "crates/forge-telemetry",
     "crates/forge-interop",
+    "crates/forge-security",
     "platforms/forge-win32",
     "platforms/forge-windows",
     "desktop/forge-ui-core",
@@ -18,6 +19,7 @@ members = [
     "frameworks/forge-web",
     "frameworks/forge-cache",
     "frameworks/forge-resilience",
+    "frameworks/forge-data",
     "runtime/forge-pe",
     "runtime/forge-metadata",
     "runtime/forge-cil",
@@ -51,6 +53,7 @@ publish = false
 
 [workspace.dependencies]
 bytes = "1.12"
+hmac = { version = "0.13", features = ["zeroize"] }
 http = "1.6"
 http-body-util = "0.1"
 hyper = { version = "1.13", features = ["client", "server", "http1", "http2"] }
@@ -59,6 +62,8 @@ opentelemetry = { version = "0.33", features = ["trace", "metrics"] }
 opentelemetry_sdk = { version = "0.33", features = ["trace", "metrics", "testing"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+sha2 = { version = "0.11", features = ["zeroize"] }
+subtle = "2.6"
 thiserror = "2.0"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }
 tower = { version = "0.5", features = ["util"] }
@@ -66,6 +71,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt", "json", "env-filter"] }
 windows = "0.101"
 windows-core = "0.101"
+zeroize = { version = "1.9", features = ["derive"] }
 
 [workspace.lints.rust]
 missing_docs = "deny"
