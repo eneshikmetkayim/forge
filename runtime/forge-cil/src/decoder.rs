@@ -187,6 +187,8 @@ pub enum Instruction {
     StFld(MetadataToken),
     /// `0x7E`: Load static field (`ldsfld`).
     LdSFld(MetadataToken),
+    /// `0x7F`: Load address of static field (`ldsflda`).
+    LdSFldA(MetadataToken),
     /// `0x80`: Store static field (`stsfld`).
     StSFld(MetadataToken),
     /// `0x81`: Store value type to managed address (`stobj <typeTok>`).
@@ -371,6 +373,7 @@ impl fmt::Display for Instruction {
             Self::LdFldA(tok) => write!(f, "ldflda {tok}"),
             Self::StFld(tok) => write!(f, "stfld {tok}"),
             Self::LdSFld(tok) => write!(f, "ldsfld {tok}"),
+            Self::LdSFldA(tok) => write!(f, "ldsflda {tok}"),
             Self::StSFld(tok) => write!(f, "stsfld {tok}"),
             Self::StObj(tok) => write!(f, "stobj {tok}"),
             Self::NewArr(tok) => write!(f, "newarr {tok}"),
@@ -775,6 +778,10 @@ impl CilDecoder {
             0x7C => (Instruction::LdFldA(read_token(code, offset, 1, opcode)?), 5),
             0x7D => (Instruction::StFld(read_token(code, offset, 1, opcode)?), 5),
             0x7E => (Instruction::LdSFld(read_token(code, offset, 1, opcode)?), 5),
+            0x7F => (
+                Instruction::LdSFldA(read_token(code, offset, 1, opcode)?),
+                5,
+            ),
             0x80 => (Instruction::StSFld(read_token(code, offset, 1, opcode)?), 5),
             0x81 => (Instruction::StObj(read_token(code, offset, 1, opcode)?), 5),
             0x8D => (Instruction::NewArr(read_token(code, offset, 1, opcode)?), 5),
@@ -1368,21 +1375,24 @@ mod tests {
         code.extend_from_slice(&5i32.to_le_bytes()); // case 1 -> offset 18
         code.push(0x7C);
         code.extend_from_slice(&field_tok.raw().to_le_bytes()); // ldflda at offset 13 (len 5)
+        code.push(0x7F);
+        code.extend_from_slice(&field_tok.raw().to_le_bytes()); // ldsflda at offset 18 (len 5)
         code.push(0x71);
-        code.extend_from_slice(&type_tok.raw().to_le_bytes()); // ldobj at offset 18 (len 5)
+        code.extend_from_slice(&type_tok.raw().to_le_bytes()); // ldobj at offset 23 (len 5)
         code.push(0x81);
-        code.extend_from_slice(&type_tok.raw().to_le_bytes()); // stobj at offset 23 (len 5)
+        code.extend_from_slice(&type_tok.raw().to_le_bytes()); // stobj at offset 28 (len 5)
         code.push(0x2A); // ret
 
         let decoded = CilDecoder::decode_all(&code)?;
-        assert_eq!(decoded.len(), 5);
+        assert_eq!(decoded.len(), 6);
         assert_eq!(decoded[0].instruction, Instruction::Switch(2));
         assert_eq!(decoded[0].length, 13);
         assert_eq!(decoded[0].switch_targets(&code)?, vec![13, 18]);
         assert_eq!(decoded[1].instruction, Instruction::LdFldA(field_tok));
-        assert_eq!(decoded[2].instruction, Instruction::LdObj(type_tok));
-        assert_eq!(decoded[3].instruction, Instruction::StObj(type_tok));
-        assert_eq!(decoded[4].instruction, Instruction::Ret);
+        assert_eq!(decoded[2].instruction, Instruction::LdSFldA(field_tok));
+        assert_eq!(decoded[3].instruction, Instruction::LdObj(type_tok));
+        assert_eq!(decoded[4].instruction, Instruction::StObj(type_tok));
+        assert_eq!(decoded[5].instruction, Instruction::Ret);
 
         // Overflowing switch count (0xFFFF_FFFF) and truncated switch tables fail cleanly.
         let mut overflow_switch = vec![0x45];

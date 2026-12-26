@@ -127,6 +127,12 @@ impl TypeId {
     pub const HTTP_REQUEST_EXCEPTION: Self = Self(59);
     /// Built-in runtime type identifier for `System.Reflection.TargetInvocationException`.
     pub const TARGET_INVOCATION_EXCEPTION: Self = Self(60);
+    /// Built-in runtime type identifier for `System.Threading.Thread`.
+    pub const THREAD: Self = Self(61);
+    /// Built-in runtime type identifier for open generic `System.Func<TResult>`.
+    pub const FUNC_1: Self = Self(62);
+    /// Built-in runtime type identifier for `System.Action` (and `System.Threading.ThreadStart`).
+    pub const ACTION: Self = Self(63);
     /// First runtime type identifier allocated for user-defined assembly `TypeDef` rows.
     pub const FIRST_USER_TYPE_ID: u32 = 64;
 

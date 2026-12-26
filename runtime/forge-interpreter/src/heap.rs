@@ -5,7 +5,7 @@ use core::fmt;
 
 use forge_corelib::{ByRefTarget, CoreValue};
 use forge_foundation::{ForgeError, Result};
-use forge_gc::{GcRef, ManagedValue, MethodHandle};
+use forge_gc::{GcRef, ManagedValue, MethodHandle, TypeId};
 use forge_metadata::ElementType;
 
 /// Runtime value residing on the `ECMA-335` evaluation stack, argument slots, or locals.
@@ -31,6 +31,8 @@ pub enum Value {
     ArgRef(u16),
     /// Managed address of an instance field slot on a heap object (`ldflda`).
     FieldRef(GcRef, usize),
+    /// Managed address of a static field slot on a runtime type (`ldsflda`).
+    StaticFieldRef(TypeId, usize),
     /// Managed address of an array element (`ldelema`).
     ArrayElemRef(GcRef, usize),
 }
@@ -46,6 +48,7 @@ impl Value {
             CoreValue::ByRef(ByRefTarget::Local(idx)) => Self::LocalRef(idx),
             CoreValue::ByRef(ByRefTarget::Arg(idx)) => Self::ArgRef(idx),
             CoreValue::ByRef(ByRefTarget::Field(obj, slot)) => Self::FieldRef(obj, slot),
+            CoreValue::ByRef(ByRefTarget::StaticField(ty, slot)) => Self::StaticFieldRef(ty, slot),
             CoreValue::ByRef(ByRefTarget::ArrayElem(arr, idx)) => Self::ArrayElemRef(arr, idx),
         }
     }
@@ -65,6 +68,9 @@ impl Value {
             Self::LocalRef(idx) => Ok(CoreValue::ByRef(ByRefTarget::Local(idx))),
             Self::ArgRef(idx) => Ok(CoreValue::ByRef(ByRefTarget::Arg(idx))),
             Self::FieldRef(obj, slot) => Ok(CoreValue::ByRef(ByRefTarget::Field(obj, slot))),
+            Self::StaticFieldRef(ty, slot) => {
+                Ok(CoreValue::ByRef(ByRefTarget::StaticField(ty, slot)))
+            }
             Self::ArrayElemRef(arr, idx) => Ok(CoreValue::ByRef(ByRefTarget::ArrayElem(arr, idx))),
             Self::MethodPtr(h) => Err(ForgeError::runtime(
                 509,
@@ -214,6 +220,7 @@ impl Value {
                 Self::LocalRef(_)
                     | Self::ArgRef(_)
                     | Self::FieldRef(_, _)
+                    | Self::StaticFieldRef(_, _)
                     | Self::ArrayElemRef(_, _),
                 ElementType::ByRef(_),
             ) | (
@@ -294,6 +301,7 @@ impl Value {
             | Self::LocalRef(_)
             | Self::ArgRef(_)
             | Self::FieldRef(_, _)
+            | Self::StaticFieldRef(_, _)
             | Self::ArrayElemRef(_, _) => true,
         }
     }
@@ -310,6 +318,7 @@ impl fmt::Display for Value {
             Self::LocalRef(idx) => write!(f, "&loc({idx})"),
             Self::ArgRef(idx) => write!(f, "&arg({idx})"),
             Self::FieldRef(obj, slot) => write!(f, "&field({obj}#{slot})"),
+            Self::StaticFieldRef(ty, slot) => write!(f, "&sfield({ty}#{slot})"),
             Self::ArrayElemRef(arr, idx) => write!(f, "&elem({arr}[{idx}])"),
         }
     }
