@@ -8,23 +8,25 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_TARGET_DIR: G:\actions-runner\forge\_cargo_target
   RUSTFLAGS: "-D warnings"
 
 jobs:
   verify:
     name: Format, Lint, and Test (Windows x64)
-    runs-on: windows-latest
+    runs-on: [self-hosted, windows, X64]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install pinned Rust toolchain
+      - name: Verify Rust toolchain and .NET SDK
         shell: pwsh
         run: |
           rustup install --no-self-update
           rustup show active-toolchain
           rustc --version
           cargo --version
+          dotnet --version
 
       - name: Check formatting
         shell: pwsh
