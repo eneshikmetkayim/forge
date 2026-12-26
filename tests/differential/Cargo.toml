@@ -1,0 +1,19 @@
+[package]
+name = "forge-differential"
+description = "Automated .NET 10 LTS vs ForgeCLR differential testing harness and verification suite (VS-007)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+forge-clr = { path = "../../runtime/forge-clr" }
+forge-foundation = { path = "../../crates/forge-foundation" }
+serde.workspace = true
+serde_json = "1.0"
+
+[lints]
+workspace = true

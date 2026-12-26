@@ -22,6 +22,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-differential"
+version = "0.1.0"
+dependencies = [
+ "forge-clr",
+ "forge-foundation",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "forge-foundation"
 version = "0.1.0"
 dependencies = [

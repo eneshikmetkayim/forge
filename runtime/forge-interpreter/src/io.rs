@@ -4,6 +4,10 @@ use std::io::{self, Write};
 
 use forge_foundation::{ForgeError, Result};
 
+/// Platform-native line terminator matching `.NET 10 LTS` (`System.Environment.NewLine`):
+/// `"\r\n"` on Windows and `"\n"` on Unix-like platforms.
+pub const PLATFORM_NEWLINE: &str = if cfg!(windows) { "\r\n" } else { "\n" };
+
 /// Host I/O sink invoked by `ForgeCLR` managed console intrinsics (`System.Console`).
 ///
 /// Implementations decouple the `ForgeCLR` execution plane from direct OS/terminal I/O so
@@ -17,14 +21,15 @@ pub trait HostIo {
     /// Returns a [`ForgeError`] in [`forge_foundation::ErrorDomain::Runtime`] if writing fails.
     fn write_stdout(&mut self, text: &str) -> Result<()>;
 
-    /// Writes `text` followed by a line terminator (`\n`) to managed standard output.
+    /// Writes `text` followed by [`PLATFORM_NEWLINE`] (`"\r\n"` on Windows, `"\n"` on
+    /// Unix, matching `.NET 10 LTS` `System.Environment.NewLine`) to managed standard output.
     ///
     /// # Errors
     ///
     /// Returns a [`ForgeError`] in [`forge_foundation::ErrorDomain::Runtime`] if writing fails.
     fn write_stdout_line(&mut self, text: &str) -> Result<()> {
         self.write_stdout(text)?;
-        self.write_stdout("\n")
+        self.write_stdout(PLATFORM_NEWLINE)
     }
 }
 

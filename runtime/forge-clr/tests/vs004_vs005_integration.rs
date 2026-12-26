@@ -13,7 +13,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use forge_clr::{ExecutionConfig, ForgeClrRuntime, HostIo, ManagedAssembly, Value};
+use forge_clr::{
+    ExecutionConfig, ForgeClrRuntime, HostIo, ManagedAssembly, PLATFORM_NEWLINE, Value,
+};
 use forge_foundation::{ErrorDomain, Result as ForgeResult};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -96,7 +98,9 @@ fn build_managed_hello_fixture(
 #[test]
 fn executes_managed_hello_example_in_release_and_debug_without_coreclr()
 -> Result<(), Box<dyn Error>> {
-    let expected_stdout = "Hello from ForgeCLR!\nSum(1..10) = 55\nFactorial(5) = 120\nStatus: OK\n";
+    let nl = PLATFORM_NEWLINE;
+    let expected_stdout =
+        format!("Hello from ForgeCLR!{nl}Sum(1..10) = 55{nl}Factorial(5) = 120{nl}Status: OK{nl}");
 
     for config in ["Release", "Debug"] {
         let temp = TempDirGuard::create(&format!("vs005_managed_hello_{config}"))?;
@@ -196,7 +200,11 @@ namespace ExitAndMath
     let mut runtime = ForgeClrRuntime::new();
     let result = runtime.execute_entry_point(&assembly)?;
     assert_eq!(result.exit_code, 42);
-    assert_eq!(result.stdout, "Big=5000000007\nBits=171\nTrue\n");
+    let nl = PLATFORM_NEWLINE;
+    assert_eq!(
+        result.stdout,
+        format!("Big=5000000007{nl}Bits=171{nl}True{nl}")
+    );
     assert!(result.instructions_executed > 0);
     Ok(())
 }
@@ -252,10 +260,12 @@ public static class Program
     let mut runtime = ForgeClrRuntime::with_host_io(ExecutionConfig::default(), sink);
     let result = runtime.execute_entry_point(&assembly)?;
     assert_eq!(result.exit_code, 0);
-    assert_eq!(result.stdout, "Line 1\n\nLine 3\n");
+    let nl = PLATFORM_NEWLINE;
+    let expected = format!("Line 1{nl}{nl}Line 3{nl}");
+    assert_eq!(result.stdout, expected);
     assert!(result.instructions_executed > 0);
     if let Ok(guard) = recorded.lock() {
-        assert_eq!(guard.concat(), "Line 1\n\nLine 3\n");
+        assert_eq!(guard.concat(), expected);
     }
     Ok(())
 }

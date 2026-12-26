@@ -28,9 +28,10 @@
 //!   `callvirt`, `ldfld`/`stfld`, `ldsfld`/`stsfld`, instance methods (`HASTHIS`), and
 //!   generic instantiations fail deterministically with structured runtime errors.
 //! - **Limited Host Intrinsics:** Only static `System.Console` (`WriteLine` / `Write` for
-//!   empty, `string`, `int32`, `int64`, and `bool`) and `System.String::Concat` (2- and
-//!   3-string overloads) are dispatched; all other external `MemberRef` calls fail with an
-//!   explicit diagnostic naming the unsupported symbol.
+//!   empty, `string`, `int32`, `uint32`, `int64`, `uint64`, and `bool`) and
+//!   `System.String::Concat` (2-, 3-, and 4-string overloads) are dispatched; all other
+//!   external `MemberRef` calls fail with an explicit diagnostic naming the unsupported
+//!   symbol.
 //! - **Integer & Reference Stack Subset:** Floating-point (`r4`/`r8`), managed pointers
 //!   (`byref`), and arbitrary user-defined value types (`struct`) are not yet modeled.
 //!
@@ -68,4 +69,4 @@ pub use config::{
 pub use engine::{Interpreter, MethodExecutionResult};
 pub use frame::CallFrame;
 pub use heap::{HeapId, ManagedHeap, ManagedObject, Value};
-pub use io::{BufferedHostIo, HostIo, StandardHostIo};
+pub use io::{BufferedHostIo, HostIo, PLATFORM_NEWLINE, StandardHostIo};
