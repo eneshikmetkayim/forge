@@ -1,0 +1,46 @@
+//! Safe, idiomatic Rust-native Windows 11 platform layer for **FORGE**.
+//!
+//! `forge-windows` sits at Layer 2 (`platforms/`) on top of `forge-win32` and
+//! `forge-foundation`. It is strictly `#![forbid(unsafe_code)]` and never exposes raw
+//! Win32 handles (`HWND`), COM pointers, or `windows-rs` types to downstream callers.
+//!
+//! # Key Types
+//!
+//! - [`PlatformProbe`] & [`WindowsEnvironment`]: Safe inspection of true Windows 11
+//!   version/build (`RtlGetVersion`), system Light/Dark theme, and Per-Monitor DPI v2.
+//! - [`SurfaceTheme`]: Fluent 2–inspired Light and Dark color tokens synchronized with
+//!   Windows DWM titlebar appearance.
+//! - [`WindowBuilder`] & [`AppWindow`]: Safe native Windows 11 window backed by our
+//!   custom `Direct2D` + `DirectWrite` renderer (ADR-004).
+//!
+//! # Examples
+//!
+//! ```
+//! use forge_windows::{PlatformProbe, SurfaceTheme};
+//!
+//! # fn main() -> forge_foundation::Result<()> {
+//! let _ = PlatformProbe::enable_high_dpi()?;
+//! let env = PlatformProbe::inspect()?;
+//! assert!(env.version().major() >= 10);
+//! assert!(env.system_dpi().dpi() >= 96);
+//!
+//! let surface = SurfaceTheme::from_system_theme(env.theme());
+//! assert_eq!(surface.system_theme(), env.theme());
+//! # Ok(())
+//! # }
+//! ```
+
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+
+pub mod probe;
+pub mod theme;
+pub mod window;
+
+pub use forge_win32::{
+    ColorRgba, CornerStyle, DpiInfo, FramePalette, FrameStats, STANDARD_DPI, SystemTheme,
+    WindowSize, WindowVisibility, WindowsVersion,
+};
+pub use probe::{PlatformProbe, WindowsEnvironment};
+pub use theme::SurfaceTheme;
+pub use window::{AppWindow, WindowBuilder};

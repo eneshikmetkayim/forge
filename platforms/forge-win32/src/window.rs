@@ -1,0 +1,885 @@
+//! Native Win32 window lifecycle, DWM titlebar/corner attributes, and message loop.
+
+use core::cell::Cell;
+use core::pin::Pin;
+use serde::{Deserialize, Serialize};
+use windows::Win32::Foundation::HWND;
+
+use crate::error::{PLATFORM_CODE_WINDOW, platform_message};
+use crate::probe::{DpiInfo, query_window_dpi};
+
+/// Initial visibility of a native Win32 window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowVisibility {
+    /// Window is created hidden (`SW_HIDE`), ideal for smoke tests and offscreen warm-up.
+    Hidden,
+    /// Window is shown normally (`SW_SHOWNORMAL`) upon creation.
+    Visible,
+}
+
+/// DWM titlebar color theme applied via `DWMWA_USE_IMMERSIVE_DARK_MODE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TitlebarAppearance {
+    /// Light DWM titlebar chrome.
+    Light,
+    /// Immersive dark DWM titlebar chrome.
+    Dark,
+}
+
+/// Windows 11 DWM corner preference applied via `DWMWA_WINDOW_CORNER_PREFERENCE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CornerStyle {
+    /// Let DWM select the default corner style (`DWMWCP_DEFAULT`).
+    Default,
+    /// Request standard Windows 11 rounded corners (`DWMWCP_ROUND`).
+    Rounded,
+}
+
+/// Client-area dimensions of a native Win32 window in physical pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct WindowSize {
+    /// Client width in physical pixels.
+    pub width: u32,
+    /// Client height in physical pixels.
+    pub height: u32,
+}
+
+impl WindowSize {
+    /// Creates a [`WindowSize`] with the given pixel `width` and `height`.
+    pub const fn new(width: u32, height: u32) -> Self {
+        Self { width, height }
+    }
+
+    /// Returns `true` if either dimension is zero (e.g. minimized window).
+    pub const fn is_empty(self) -> bool {
+        self.width == 0 || self.height == 0
+    }
+}
+
+/// Configuration used to construct a [`Win32Window`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowConfig {
+    /// Native window caption displayed in the titlebar and taskbar.
+    pub title: String,
+    /// Desired initial client-area size in physical pixels.
+    pub size: WindowSize,
+    /// Initial visibility state.
+    pub visibility: WindowVisibility,
+    /// Initial DWM titlebar light/dark appearance.
+    pub titlebar: TitlebarAppearance,
+    /// Requested Windows 11 DWM corner rounding preference.
+    pub corners: CornerStyle,
+    /// Whether the window includes a thick resizable border and maximize box.
+    pub resizable: bool,
+}
+
+impl Default for WindowConfig {
+    fn default() -> Self {
+        Self {
+            title: String::from("FORGE — Windows 11 Native"),
+            size: WindowSize::new(960, 600),
+            visibility: WindowVisibility::Visible,
+            titlebar: TitlebarAppearance::Dark,
+            corners: CornerStyle::Rounded,
+            resizable: true,
+        }
+    }
+}
+
+/// Per-window message-loop state referenced by `wndproc` via `GWLP_USERDATA`.
+///
+/// Pinned inside [`Win32Window`] so its address stays fixed for the entire lifetime of
+/// the underlying `HWND`. `Win32Window::drop` destroys the `HWND` and zeroes
+/// `GWLP_USERDATA` before this state is deallocated.
+#[derive(Debug, Default)]
+pub(crate) struct WindowState {
+    close_requested: Cell<bool>,
+    destroyed: Cell<bool>,
+    in_message_loop: Cell<bool>,
+    needs_paint: Cell<bool>,
+    pending_resize: Cell<Option<WindowSize>>,
+    latest_dpi: Cell<u32>,
+}
+
+/// RAII wrapper around a native Win32 top-level window (`HWND`).
+///
+/// Destroying [`Win32Window`] automatically invokes `DestroyWindow` if the window has not
+/// already been destroyed, detaching `GWLP_USERDATA` before dropping internal state.
+#[derive(Debug)]
+pub struct Win32Window {
+    hwnd: HWND,
+    style: u32,
+    ex_style: u32,
+    dark_titlebar_applied: bool,
+    rounded_corners_applied: bool,
+    state: Pin<Box<WindowState>>,
+}
+
+impl Win32Window {
+    /// Registers the shared FORGE window class (once per process) and creates a native
+    /// Win32 window with the requested configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`](forge_foundation::ForgeError) in
+    /// [`ErrorDomain::Platform`](forge_foundation::ErrorDomain::Platform) if the window
+    /// dimensions are zero, class registration fails, or `CreateWindowExW` fails.
+    pub fn create(config: &WindowConfig) -> forge_foundation::Result<Self> {
+        if config.size.is_empty() {
+            return Err(platform_message(
+                PLATFORM_CODE_WINDOW,
+                "Win32Window::create",
+                "window client width and height must both be greater than zero",
+            ));
+        }
+
+        ffi::create_window(config)
+    }
+
+    /// Returns the underlying Win32 `HWND`.
+    pub const fn hwnd(&self) -> HWND {
+        self.hwnd
+    }
+
+    /// Returns whether DWM accepted the initial immersive dark-mode titlebar attribute.
+    pub const fn dark_titlebar_applied(&self) -> bool {
+        self.dark_titlebar_applied
+    }
+
+    /// Returns whether DWM accepted the Windows 11 rounded-corners attribute.
+    pub const fn rounded_corners_applied(&self) -> bool {
+        self.rounded_corners_applied
+    }
+
+    /// Updates the DWM immersive dark-mode titlebar attribute (`DWMWA_USE_IMMERSIVE_DARK_MODE`).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`](forge_foundation::ForgeError) in
+    /// [`ErrorDomain::Platform`](forge_foundation::ErrorDomain::Platform) if
+    /// `DwmSetWindowAttribute` fails.
+    pub fn set_titlebar_appearance(
+        &mut self,
+        appearance: TitlebarAppearance,
+    ) -> forge_foundation::Result<()> {
+        ffi::apply_dark_titlebar(self.hwnd, matches!(appearance, TitlebarAppearance::Dark))?;
+        self.dark_titlebar_applied = true;
+        Ok(())
+    }
+
+    /// Updates the Windows 11 DWM corner preference (`DWMWA_WINDOW_CORNER_PREFERENCE`).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`](forge_foundation::ForgeError) in
+    /// [`ErrorDomain::Platform`](forge_foundation::ErrorDomain::Platform) if
+    /// `DwmSetWindowAttribute` fails.
+    pub fn set_corner_style(&mut self, style: CornerStyle) -> forge_foundation::Result<()> {
+        ffi::apply_corner_style(self.hwnd, style)?;
+        self.rounded_corners_applied = true;
+        Ok(())
+    }
+
+    /// Queries the current client-area dimensions in physical pixels via `GetClientRect`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`](forge_foundation::ForgeError) in
+    /// [`ErrorDomain::Platform`](forge_foundation::ErrorDomain::Platform) if
+    /// `GetClientRect` fails.
+    pub fn client_size(&self) -> forge_foundation::Result<WindowSize> {
+        ffi::get_client_size(self.hwnd)
+    }
+
+    /// Queries the effective DPI for this window via `GetDpiForWindow`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`](forge_foundation::ForgeError) in
+    /// [`ErrorDomain::Platform`](forge_foundation::ErrorDomain::Platform) if
+    /// `GetDpiForWindow` returns zero.
+    pub fn dpi(&self) -> forge_foundation::Result<DpiInfo> {
+        query_window_dpi(self.hwnd)
+    }
+
+    /// Shows the window (`SW_SHOWNORMAL`) and triggers an initial update.
+    pub fn show(&self) {
+        ffi::show_window(self.hwnd, true);
+    }
+
+    /// Hides the window (`SW_HIDE`).
+    pub fn hide(&self) {
+        ffi::show_window(self.hwnd, false);
+    }
+
+    /// Resizes the window so its client area matches `size` in physical pixels.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`](forge_foundation::ForgeError) in
+    /// [`ErrorDomain::Platform`](forge_foundation::ErrorDomain::Platform) if `size` is
+    /// empty or `SetWindowPos` fails.
+    pub fn resize_client(&self, size: WindowSize) -> forge_foundation::Result<()> {
+        if size.is_empty() {
+            return Err(platform_message(
+                PLATFORM_CODE_WINDOW,
+                "Win32Window::resize_client",
+                "target client size must have non-zero width and height",
+            ));
+        }
+        ffi::resize_client_area(self.hwnd, self.style, self.ex_style, size)
+    }
+
+    /// Marks the entire client area as needing repaint (`InvalidateRect`).
+    pub fn request_redraw(&self) {
+        self.state.needs_paint.set(true);
+        ffi::invalidate_client(self.hwnd);
+    }
+
+    /// Returns `true` if a close has been requested (via `WM_CLOSE`, `WM_QUIT`, or
+    /// [`Self::request_close`]).
+    pub fn should_close(&self) -> bool {
+        self.state.close_requested.get() || self.state.destroyed.get()
+    }
+
+    /// Programmatically requests the window's message loop to exit cleanly.
+    pub fn request_close(&self) {
+        self.state.close_requested.set(true);
+    }
+
+    /// Takes the most recent pending client resize observed from `WM_SIZE`, if any.
+    pub fn take_pending_resize(&self) -> Option<WindowSize> {
+        self.state.pending_resize.take()
+    }
+
+    /// Takes and clears the pending repaint flag observed from `WM_PAINT` or resize.
+    pub fn take_needs_paint(&self) -> bool {
+        self.state.needs_paint.replace(false)
+    }
+
+    /// Returns the most recent DPI reported via `WM_DPICHANGED`, if one has occurred.
+    pub fn last_dpi_change(&self) -> Option<u32> {
+        let dpi = self.state.latest_dpi.get();
+        if dpi == 0 { None } else { Some(dpi) }
+    }
+
+    /// Drains all currently queued Win32 messages for this thread without blocking.
+    ///
+    /// Returns the number of dispatched messages.
+    ///
+    /// # Errors
+    ///
+    /// Currently infallible in normal Win32 operation; returns
+    /// [`forge_foundation::Result`] for forward compatibility with platform event hooks.
+    pub fn pump_pending_messages(&self) -> forge_foundation::Result<usize> {
+        Ok(ffi::pump_pending_messages(&self.state))
+    }
+
+    /// Runs a blocking Win32 message loop until the window is closed, invoking `on_frame`
+    /// whenever the window needs an initial draw, resize synchronization, or repaint.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any [`ForgeError`](forge_foundation::ForgeError) returned by `on_frame`
+    /// or `GetMessageW`.
+    pub fn run<F>(&self, mut on_frame: F) -> forge_foundation::Result<()>
+    where
+        F: FnMut(&Self, Option<WindowSize>) -> forge_foundation::Result<()>,
+    {
+        // Render an initial frame immediately before blocking in `GetMessageW`.
+        let initial_resize = self.take_pending_resize();
+        let _ = self.take_needs_paint();
+        on_frame(self, initial_resize)?;
+
+        self.state.in_message_loop.set(true);
+        let loop_result = ffi::run_message_loop(self, &mut on_frame);
+        self.state.in_message_loop.set(false);
+        loop_result
+    }
+}
+
+impl Drop for Win32Window {
+    fn drop(&mut self) {
+        ffi::destroy_window(self.hwnd, &self.state);
+    }
+}
+
+#[allow(unsafe_code)]
+mod ffi {
+    use core::ffi::c_void;
+    use core::mem::size_of;
+    use core::pin::Pin;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::OnceLock;
+
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows::Win32::Graphics::Dwm::{
+        DWM_WINDOW_CORNER_PREFERENCE, DWMWA_USE_IMMERSIVE_DARK_MODE,
+        DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DEFAULT, DWMWCP_ROUND, DwmSetWindowAttribute,
+    };
+    use windows::Win32::Graphics::Gdi::{
+        BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT, UpdateWindow,
+    };
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW,
+        DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetClientRect, GetMessageW,
+        GetWindowLongPtrW, IDC_ARROW, LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage,
+        RegisterClassExW, SW_HIDE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
+        SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WINDOW_EX_STYLE,
+        WINDOW_STYLE, WM_CLOSE, WM_DPICHANGED, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_QUIT,
+        WM_SIZE, WNDCLASSEXW, WS_CAPTION, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED,
+        WS_OVERLAPPEDWINDOW, WS_SYSMENU,
+    };
+    use windows_core::{BOOL, HSTRING, PCWSTR, w};
+
+    use super::{
+        CornerStyle, TitlebarAppearance, Win32Window, WindowConfig, WindowSize, WindowState,
+        WindowVisibility,
+    };
+    use crate::error::{PLATFORM_CODE_WINDOW, from_windows_error, platform_message};
+    use crate::probe::{DpiInfo, STANDARD_DPI, query_system_dpi};
+
+    const WINDOW_CLASS_NAME: PCWSTR = w!("ForgeWin32WindowClass");
+    static REGISTERED_CLASS_ATOM: OnceLock<u16> = OnceLock::new();
+
+    fn ensure_window_class_registered() -> forge_foundation::Result<u16> {
+        if let Some(&atom) = REGISTERED_CLASS_ATOM.get() {
+            return Ok(atom);
+        }
+
+        // SAFETY: Passing `None` retrieves the `HMODULE` of the current executable image.
+        let module = unsafe { GetModuleHandleW(None) }
+            .map_err(|err| from_windows_error(PLATFORM_CODE_WINDOW, "GetModuleHandleW", err))?;
+
+        // SAFETY: `IDC_ARROW` is a built-in system cursor resource identifier.
+        let cursor = unsafe { LoadCursorW(None, IDC_ARROW) }
+            .map_err(|err| from_windows_error(PLATFORM_CODE_WINDOW, "LoadCursorW", err))?;
+
+        let cb_size = u32::try_from(size_of::<WNDCLASSEXW>()).map_err(|_| {
+            platform_message(
+                PLATFORM_CODE_WINDOW,
+                "RegisterClassExW",
+                "WNDCLASSEXW size exceeded u32::MAX",
+            )
+        })?;
+
+        let wc = WNDCLASSEXW {
+            cbSize: cb_size,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(window_proc),
+            hInstance: module.into(),
+            hCursor: cursor,
+            lpszClassName: WINDOW_CLASS_NAME,
+            ..Default::default()
+        };
+
+        // SAFETY: `wc` is fully initialized with a `'static` class name string and valid
+        // `extern "system"` `window_proc`. `RegisterClassExW` returns a non-zero atom on
+        // success or `0` on failure.
+        let atom = unsafe { RegisterClassExW(&raw const wc) };
+        if atom == 0 {
+            let last_err = windows_core::Error::from_thread();
+            // Another thread may have won the race and registered the same class name.
+            if let Some(&existing) = REGISTERED_CLASS_ATOM.get() {
+                return Ok(existing);
+            }
+            return Err(from_windows_error(
+                PLATFORM_CODE_WINDOW,
+                "RegisterClassExW",
+                last_err,
+            ));
+        }
+
+        let _ = REGISTERED_CLASS_ATOM.set(atom);
+        Ok(atom)
+    }
+
+    fn compute_outer_window_size(
+        client: WindowSize,
+        style: WINDOW_STYLE,
+        ex_style: WINDOW_EX_STYLE,
+        dpi: u32,
+    ) -> forge_foundation::Result<(i32, i32)> {
+        let width_i32 = i32::try_from(client.width).map_err(|_| {
+            platform_message(
+                PLATFORM_CODE_WINDOW,
+                "AdjustWindowRectExForDpi",
+                "client width exceeded i32::MAX",
+            )
+        })?;
+        let height_i32 = i32::try_from(client.height).map_err(|_| {
+            platform_message(
+                PLATFORM_CODE_WINDOW,
+                "AdjustWindowRectExForDpi",
+                "client height exceeded i32::MAX",
+            )
+        })?;
+
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: width_i32,
+            bottom: height_i32,
+        };
+
+        // SAFETY: `rect` is a valid stack-allocated `RECT`. `AdjustWindowRectExForDpi`
+        // adjusts `rect` in place and does not retain any pointers.
+        unsafe { AdjustWindowRectExForDpi(&raw mut rect, style, false, ex_style, dpi) }.map_err(
+            |err| from_windows_error(PLATFORM_CODE_WINDOW, "AdjustWindowRectExForDpi", err),
+        )?;
+
+        Ok((rect.right - rect.left, rect.bottom - rect.top))
+    }
+
+    pub(super) fn create_window(config: &WindowConfig) -> forge_foundation::Result<Win32Window> {
+        let _atom = ensure_window_class_registered()?;
+
+        // SAFETY: Passing `None` retrieves the `HMODULE` for the current process image.
+        let module = unsafe { GetModuleHandleW(None) }
+            .map_err(|err| from_windows_error(PLATFORM_CODE_WINDOW, "GetModuleHandleW", err))?;
+
+        let style = if config.resizable {
+            WS_OVERLAPPEDWINDOW
+        } else {
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX
+        };
+        let ex_style = WINDOW_EX_STYLE(0);
+
+        let initial_dpi = query_system_dpi().map_or(STANDARD_DPI, DpiInfo::dpi);
+        let (outer_w, outer_h) =
+            compute_outer_window_size(config.size, style, ex_style, initial_dpi)?;
+
+        let state = Box::pin(WindowState::default());
+        let state_ptr: *const WindowState = &raw const *state;
+        let title_wide = HSTRING::from(config.title.as_str());
+
+        // SAFETY: `WINDOW_CLASS_NAME` is a registered class in this module, `title_wide`
+        // stays alive for the duration of `CreateWindowExW`, and `state_ptr` points to a
+        // pinned heap allocation owned by the returned `Win32Window` (which destroys the
+        // `HWND` before dropping `state`).
+        let hwnd = unsafe {
+            CreateWindowExW(
+                ex_style,
+                WINDOW_CLASS_NAME,
+                &title_wide,
+                style,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                outer_w,
+                outer_h,
+                None,
+                None,
+                Some(module.into()),
+                Some(state_ptr.cast::<c_void>()),
+            )
+        }
+        .map_err(|err| from_windows_error(PLATFORM_CODE_WINDOW, "CreateWindowExW", err))?;
+
+        let dark_titlebar_applied =
+            apply_dark_titlebar(hwnd, matches!(config.titlebar, TitlebarAppearance::Dark)).is_ok();
+        let rounded_corners_applied = apply_corner_style(hwnd, config.corners).is_ok();
+
+        match config.visibility {
+            WindowVisibility::Visible => show_window(hwnd, true),
+            WindowVisibility::Hidden => show_window(hwnd, false),
+        }
+
+        Ok(Win32Window {
+            hwnd,
+            style: style.0,
+            ex_style: ex_style.0,
+            dark_titlebar_applied,
+            rounded_corners_applied,
+            state,
+        })
+    }
+
+    pub(super) fn apply_dark_titlebar(hwnd: HWND, enabled: bool) -> forge_foundation::Result<()> {
+        let value = BOOL::from(enabled);
+        let size = u32::try_from(size_of::<BOOL>()).map_err(|_| {
+            platform_message(
+                PLATFORM_CODE_WINDOW,
+                "DwmSetWindowAttribute(DWMWA_USE_IMMERSIVE_DARK_MODE)",
+                "BOOL size exceeded u32::MAX",
+            )
+        })?;
+
+        // SAFETY: `hwnd` is a valid top-level window handle and `value` is a stack-local
+        // `BOOL` whose exact byte size is passed via `size`.
+        unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                (&raw const value).cast::<c_void>(),
+                size,
+            )
+        }
+        .map_err(|err| {
+            from_windows_error(
+                PLATFORM_CODE_WINDOW,
+                "DwmSetWindowAttribute(DWMWA_USE_IMMERSIVE_DARK_MODE)",
+                err,
+            )
+        })
+    }
+
+    pub(super) fn apply_corner_style(
+        hwnd: HWND,
+        style: CornerStyle,
+    ) -> forge_foundation::Result<()> {
+        let preference = match style {
+            CornerStyle::Default => DWMWCP_DEFAULT,
+            CornerStyle::Rounded => DWMWCP_ROUND,
+        };
+        let size = u32::try_from(size_of::<DWM_WINDOW_CORNER_PREFERENCE>()).map_err(|_| {
+            platform_message(
+                PLATFORM_CODE_WINDOW,
+                "DwmSetWindowAttribute(DWMWA_WINDOW_CORNER_PREFERENCE)",
+                "DWM_WINDOW_CORNER_PREFERENCE size exceeded u32::MAX",
+            )
+        })?;
+
+        // SAFETY: `hwnd` is a valid top-level window handle and `preference` is a stack
+        // local matching `DWMWA_WINDOW_CORNER_PREFERENCE` (`DWM_WINDOW_CORNER_PREFERENCE`).
+        unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&raw const preference).cast::<c_void>(),
+                size,
+            )
+        }
+        .map_err(|err| {
+            from_windows_error(
+                PLATFORM_CODE_WINDOW,
+                "DwmSetWindowAttribute(DWMWA_WINDOW_CORNER_PREFERENCE)",
+                err,
+            )
+        })
+    }
+
+    pub(super) fn get_client_size(hwnd: HWND) -> forge_foundation::Result<WindowSize> {
+        let mut rect = RECT::default();
+        // SAFETY: `rect` is a valid stack-allocated `RECT` written by `GetClientRect`.
+        unsafe { GetClientRect(hwnd, &raw mut rect) }
+            .map_err(|err| from_windows_error(PLATFORM_CODE_WINDOW, "GetClientRect", err))?;
+
+        let width = u32::try_from(rect.right.saturating_sub(rect.left)).unwrap_or(0);
+        let height = u32::try_from(rect.bottom.saturating_sub(rect.top)).unwrap_or(0);
+        Ok(WindowSize::new(width, height))
+    }
+
+    pub(super) fn show_window(hwnd: HWND, visible: bool) {
+        let cmd = if visible { SW_SHOWNORMAL } else { SW_HIDE };
+        // SAFETY: `hwnd` is owned by `Win32Window` and remains valid while `&self` is live.
+        unsafe {
+            let _ = ShowWindow(hwnd, cmd);
+            if visible {
+                let _ = UpdateWindow(hwnd);
+            }
+        }
+    }
+
+    pub(super) fn resize_client_area(
+        hwnd: HWND,
+        raw_style: u32,
+        raw_ex_style: u32,
+        target_client: WindowSize,
+    ) -> forge_foundation::Result<()> {
+        // SAFETY: `hwnd` is a valid window owned by `Win32Window`.
+        let raw_dpi = unsafe { GetDpiForWindow(hwnd) };
+        let dpi = if raw_dpi == 0 { STANDARD_DPI } else { raw_dpi };
+
+        let (outer_w, outer_h) = compute_outer_window_size(
+            target_client,
+            WINDOW_STYLE(raw_style),
+            WINDOW_EX_STYLE(raw_ex_style),
+            dpi,
+        )?;
+
+        // SAFETY: `hwnd` is a valid window owned by `Win32Window`; `SetWindowPos`
+        // resizes the window synchronously and delivers `WM_SIZE` to `window_proc`.
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                outer_w,
+                outer_h,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        }
+        .map_err(|err| from_windows_error(PLATFORM_CODE_WINDOW, "SetWindowPos", err))
+    }
+
+    pub(super) fn invalidate_client(hwnd: HWND) {
+        // SAFETY: `hwnd` is valid while `Win32Window` is alive; `None` invalidates the
+        // entire client area without erasing background (Direct2D paints the full frame).
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+    }
+
+    pub(super) fn pump_pending_messages(state: &Pin<Box<WindowState>>) -> usize {
+        let mut count = 0_usize;
+        let mut msg = MSG::default();
+        loop {
+            // SAFETY: `msg` is a valid stack-allocated `MSG`; `PeekMessageW` with
+            // `PM_REMOVE` removes the next queued thread message without blocking.
+            let has_msg = unsafe { PeekMessageW(&raw mut msg, None, 0, 0, PM_REMOVE) }.as_bool();
+            if !has_msg {
+                break;
+            }
+            if msg.message == WM_QUIT {
+                state.close_requested.set(true);
+                break;
+            }
+            // SAFETY: `msg` was populated by `PeekMessageW` and is dispatched on the
+            // owning UI thread.
+            unsafe {
+                let _ = TranslateMessage(&raw const msg);
+                let _ = DispatchMessageW(&raw const msg);
+            }
+            count = count.saturating_add(1);
+        }
+        count
+    }
+
+    pub(super) fn run_message_loop<F>(
+        window: &Win32Window,
+        on_frame: &mut F,
+    ) -> forge_foundation::Result<()>
+    where
+        F: FnMut(&Win32Window, Option<WindowSize>) -> forge_foundation::Result<()>,
+    {
+        let mut msg = MSG::default();
+        while !window.should_close() {
+            // SAFETY: `msg` is a valid stack-allocated `MSG` struct. `GetMessageW` blocks
+            // until a message arrives, returning `> 0` for normal messages, `0` for
+            // `WM_QUIT`, and `-1` on error.
+            let result = unsafe { GetMessageW(&raw mut msg, None, 0, 0) };
+            if result.0 == -1 {
+                return Err(from_windows_error(
+                    PLATFORM_CODE_WINDOW,
+                    "GetMessageW",
+                    windows_core::Error::from_thread(),
+                ));
+            }
+            if result.0 == 0 {
+                window.state.close_requested.set(true);
+                break;
+            }
+
+            // SAFETY: `msg` was populated by `GetMessageW` on this UI thread.
+            unsafe {
+                let _ = TranslateMessage(&raw const msg);
+                let _ = DispatchMessageW(&raw const msg);
+            }
+
+            let pending_resize = window.take_pending_resize();
+            let needs_paint = window.take_needs_paint();
+            if !window.should_close() && (pending_resize.is_some() || needs_paint) {
+                on_frame(window, pending_resize)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn destroy_window(hwnd: HWND, state: &Pin<Box<WindowState>>) {
+        if !state.destroyed.get() && !hwnd.is_invalid() {
+            // SAFETY: Clearing `GWLP_USERDATA` before destroying ensures `window_proc`
+            // never dereferences `state` during or after teardown.
+            unsafe {
+                let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                let _ = DestroyWindow(hwnd);
+            }
+            state.destroyed.set(true);
+        }
+    }
+
+    fn state_from_hwnd<'a>(hwnd: HWND) -> Option<&'a WindowState> {
+        // SAFETY: `GWLP_USERDATA` is either `0` or the pinned `WindowState` pointer stored
+        // during `WM_NCCREATE` and cleared before `WindowState` is dropped.
+        let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const WindowState;
+        if ptr.is_null() {
+            None
+        } else {
+            // SAFETY: `ptr` is non-null, properly aligned, and points to a live pinned
+            // `WindowState` owned by the `Win32Window` on this thread.
+            Some(unsafe { &*ptr })
+        }
+    }
+
+    extern "system" fn window_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        let handled = catch_unwind(AssertUnwindSafe(|| {
+            handle_window_message(hwnd, msg, wparam, lparam)
+        }));
+
+        match handled {
+            Ok(result) => result,
+            Err(_) => {
+                // SAFETY: Fallback to `DefWindowProcW` so a panic never unwinds across
+                // the `extern "system"` Win32 ABI boundary.
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+        }
+    }
+
+    fn handle_window_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        match msg {
+            WM_NCCREATE => {
+                let create_struct = lparam.0 as *const CREATESTRUCTW;
+                if !create_struct.is_null() {
+                    // SAFETY: During `WM_NCCREATE`, Win32 passes a valid `CREATESTRUCTW`
+                    // pointer in `lparam` whose `lpCreateParams` holds our pinned
+                    // `WindowState` pointer.
+                    let user_data = unsafe { (*create_struct).lpCreateParams as isize };
+                    // SAFETY: Storing the pinned pointer in `GWLP_USERDATA` associates
+                    // `WindowState` with `hwnd` until `WM_NCDESTROY` or `Drop`.
+                    unsafe {
+                        let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, user_data);
+                    }
+                }
+                // SAFETY: Forward `WM_NCCREATE` to `DefWindowProcW` to complete creation.
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+            WM_SIZE => {
+                if let Some(state) = state_from_hwnd(hwnd) {
+                    let raw = lparam.0.cast_unsigned();
+                    let width = u32::try_from(raw & 0xFFFF).unwrap_or(0);
+                    let height = u32::try_from((raw >> 16) & 0xFFFF).unwrap_or(0);
+                    state
+                        .pending_resize
+                        .set(Some(WindowSize::new(width, height)));
+                    state.needs_paint.set(true);
+                }
+                LRESULT(0)
+            }
+            WM_DPICHANGED => {
+                if let Some(state) = state_from_hwnd(hwnd) {
+                    let new_dpi = u32::try_from(wparam.0 & 0xFFFF).unwrap_or(STANDARD_DPI);
+                    state.latest_dpi.set(new_dpi);
+                    state.needs_paint.set(true);
+                }
+                let suggested_rect = lparam.0 as *const RECT;
+                if !suggested_rect.is_null() {
+                    // SAFETY: During `WM_DPICHANGED`, Windows passes a pointer to the
+                    // suggested new window `RECT` in `lparam`.
+                    let rect = unsafe { *suggested_rect };
+                    // SAFETY: Apply the Windows-suggested DPI bounds to `hwnd`.
+                    unsafe {
+                        let _ = SetWindowPos(
+                            hwnd,
+                            None,
+                            rect.left,
+                            rect.top,
+                            rect.right - rect.left,
+                            rect.bottom - rect.top,
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                // SAFETY: `BeginPaint` / `EndPaint` validate the dirty client region so
+                // Windows does not re-issue `WM_PAINT` continuously.
+                unsafe {
+                    let _hdc = BeginPaint(hwnd, &raw mut ps);
+                    let _ = EndPaint(hwnd, &raw const ps);
+                }
+                if let Some(state) = state_from_hwnd(hwnd) {
+                    state.needs_paint.set(true);
+                }
+                LRESULT(0)
+            }
+            WM_CLOSE => {
+                if let Some(state) = state_from_hwnd(hwnd) {
+                    state.close_requested.set(true);
+                    if state.in_message_loop.get() {
+                        // SAFETY: Wakes the active `GetMessageW` loop on this thread.
+                        unsafe { PostQuitMessage(0) };
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_NCDESTROY => {
+                if let Some(state) = state_from_hwnd(hwnd) {
+                    state.destroyed.set(true);
+                }
+                // SAFETY: Detach `GWLP_USERDATA` on final window destruction.
+                unsafe {
+                    let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
+                }
+            }
+            _ => {
+                // SAFETY: All unhandled messages are forwarded to `DefWindowProcW`.
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn create_resize_pump_and_drop_hidden_window() -> forge_foundation::Result<()> {
+        let config = WindowConfig {
+            title: String::from("FORGE Win32 Lifecycle Test"),
+            size: WindowSize::new(640, 400),
+            visibility: WindowVisibility::Hidden,
+            titlebar: TitlebarAppearance::Dark,
+            corners: CornerStyle::Rounded,
+            resizable: true,
+        };
+
+        let window = Win32Window::create(&config)?;
+        assert!(!window.hwnd().is_invalid());
+
+        let initial = window.client_size()?;
+        assert!(initial.width > 0);
+        assert!(initial.height > 0);
+
+        let dpi = window.dpi()?;
+        assert!(dpi.dpi() >= 96);
+
+        window.resize_client(WindowSize::new(800, 500))?;
+        let _dispatched = window.pump_pending_messages()?;
+
+        let resized = window.client_size()?;
+        assert_eq!(resized.width, 800);
+        assert_eq!(resized.height, 500);
+
+        let pending = window.take_pending_resize();
+        assert_eq!(pending, Some(WindowSize::new(800, 500)));
+
+        window.request_close();
+        assert!(window.should_close());
+        drop(window);
+        Ok(())
+    }
+
+    #[test]
+    fn zero_window_size_is_rejected() {
+        let config = WindowConfig {
+            size: WindowSize::new(0, 400),
+            ..WindowConfig::default()
+        };
+        assert!(Win32Window::create(&config).is_err());
+    }
+}
