@@ -281,3 +281,223 @@ namespace TieredSafepointGcTest
 
     Ok(())
 }
+
+const PHASE7C_INTEGRATION_PROGRAM_CS: &str = r#"using System;
+
+namespace Phase7CIntegrationApp
+{
+    public class Node
+    {
+        public int Value;
+        public Node Next;
+
+        public Node(int value, Node next)
+        {
+            Value = value;
+            Next = next;
+        }
+    }
+
+    public static class Program
+    {
+        public static void AllocateCyclicGarbage()
+        {
+            Node a = new Node(1, null);
+            Node b = new Node(2, a);
+            a.Next = b;
+        }
+
+        public static int SumNewArray(int n)
+        {
+            int[] arr = new int[n];
+            for (int i = 0; i < arr.Length; i++)
+            {
+                arr[i] = (i * 5) + 2;
+            }
+            int sum = 0;
+            for (int i = 0; i < arr.Length; i++)
+            {
+                sum += arr[i];
+            }
+            return sum;
+        }
+
+        public static int BuildLinkedNodes(int count)
+        {
+            Node head = null;
+            for (int i = 1; i <= count; i++)
+            {
+                head = new Node(i * 3, head);
+            }
+            Node tail = new Node(50, null);
+            tail.Next = head;
+            int total = 0;
+            Node cur = tail;
+            while (cur != null)
+            {
+                total += cur.Value;
+                cur = cur.Next;
+            }
+            return total;
+        }
+
+        public static int SafeDivide(int a, int b)
+        {
+            return a / b;
+        }
+
+        public static int ReadArrayAt(int len, int idx)
+        {
+            int[] arr = new int[len];
+            for (int i = 0; i < arr.Length; i++)
+            {
+                arr[i] = i + 10;
+            }
+            return arr[idx];
+        }
+
+        public static int ReadNullField(int triggerNull)
+        {
+            Node n = triggerNull != 0 ? null : new Node(7, null);
+            return n.Value;
+        }
+
+        public static int Main()
+        {
+            AllocateCyclicGarbage();
+            AllocateCyclicGarbage();
+
+            int arrSum = 0;
+            int nodeSum = 0;
+            for (int i = 0; i < 6; i++)
+            {
+                arrSum += SumNewArray(5);
+                nodeSum += BuildLinkedNodes(4);
+            }
+
+            // Warm up fault helpers past Tier 1 promotion threshold (2).
+            int divOk = SafeDivide(20, 2) + SafeDivide(30, 3);
+            int readOk = ReadArrayAt(4, 2) + ReadArrayAt(4, 3);
+            int nullOk = ReadNullField(0) + ReadNullField(0);
+
+            int caught = 0;
+            int fin = 0;
+
+            try
+            {
+                SafeDivide(42, 0);
+            }
+            catch (DivideByZeroException)
+            {
+                caught += 1;
+            }
+            finally
+            {
+                fin += 1;
+            }
+
+            try
+            {
+                ReadArrayAt(3, 99);
+            }
+            catch (IndexOutOfRangeException)
+            {
+                caught += 10;
+            }
+            finally
+            {
+                fin += 10;
+            }
+
+            try
+            {
+                ReadArrayAt(-2, 0);
+            }
+            catch (OverflowException)
+            {
+                caught += 100;
+            }
+            finally
+            {
+                fin += 100;
+            }
+
+            try
+            {
+                ReadNullField(1);
+            }
+            catch (NullReferenceException)
+            {
+                caught += 1000;
+            }
+            finally
+            {
+                fin += 1000;
+            }
+
+            Console.WriteLine(
+                "Arr=" + arrSum.ToString()
+                + ":Nodes=" + nodeSum.ToString()
+                + ":Ok=" + (divOk + readOk + nullOk).ToString()
+                + ":Caught=" + caught.ToString()
+                + ":Fin=" + fin.ToString()
+            );
+            return caught == 1111 && fin == 1111 ? 42 : 1;
+        }
+    }
+}
+"#;
+
+#[test]
+fn proves_phase7c_jit_array_alloc_object_write_barrier_gc_survival_and_eh_unwinding()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempDirGuard::create("phase7c_integration")?;
+    let assembly = build_csharp_assembly(
+        &temp.path,
+        "Phase7CApp",
+        PHASE7C_INTEGRATION_PROGRAM_CS,
+        "Release",
+    )?;
+
+    let mut interp = ForgeClrRuntime::with_config(
+        ExecutionConfig::default().with_gc_collection_threshold(Some(10)),
+    )
+    .with_execution_mode(ExecutionMode::InterpreterOnly);
+    let interp_res = interp.execute_entry_point(&assembly)?;
+
+    let mut tiered = ForgeClrRuntime::with_config(
+        ExecutionConfig::default().with_gc_collection_threshold(Some(10)),
+    )
+    .with_execution_mode(ExecutionMode::TieredJit(TieredConfig::new(2)));
+    let tiered_res = tiered.execute_entry_point(&assembly)?;
+
+    assert_eq!(interp_res.exit_code, 42);
+    assert_eq!(tiered_res.exit_code, 42);
+    assert_eq!(interp_res.stdout, tiered_res.stdout);
+    assert!(tiered.last_execution_used_jit());
+    assert!(tiered.last_unwind_entry_verified());
+
+    let stats = tiered.tiered_stats();
+    assert!(
+        stats.jit_allocations > 0,
+        "expected native JIT heap allocations > 0, got {stats:?}"
+    );
+    assert!(
+        stats.write_barrier_hits > 0,
+        "expected generational write barrier hits > 0, got {stats:?}"
+    );
+    assert!(
+        stats.jit_exceptions_unwound >= 4,
+        "expected >= 4 JIT exceptions unwound into managed catch handlers, got {stats:?}"
+    );
+    assert!(
+        stats.safepoint_gc_cycles >= 1,
+        "expected >= 1 GC cycle triggered during JIT allocations/safepoints, got {stats:?}"
+    );
+    assert!(
+        stats.safepoint_reclaimed_objects >= 2,
+        "expected cyclic garbage reclaimed during JIT GC, got {stats:?}"
+    );
+
+    Ok(())
+}

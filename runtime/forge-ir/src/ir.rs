@@ -47,6 +47,11 @@ pub enum IrInst {
         /// Constant value.
         value: i64,
     },
+    /// Materialize a null managed GC reference (`0`, `IrType::GC_REF`).
+    ConstNull {
+        /// Destination GC-tracked SSA value.
+        dst: ValueId,
+    },
     /// Load parameter slot `index`.
     LoadArg {
         /// Destination SSA value.
@@ -410,6 +415,94 @@ pub enum IrInst {
         /// Source `I64` SSA value.
         value: ValueId,
     },
+    /// Allocate a zero-based 1D managed `int[]` array in `GcHeap` via the JIT allocation
+    /// helper (passing all live JIT frame `GcRef` roots for GC safety).
+    AllocArrayI32 {
+        /// Destination GC-tracked SSA value (`IrType::GC_REF`).
+        dst: ValueId,
+        /// Requested element count (`IrType::I32`); negative values fault with
+        /// [`crate::JitFaultKind::NegativeArrayLength`].
+        length: ValueId,
+    },
+    /// Load the element length of a 1D managed array (`ldlen`); null references fault with
+    /// [`crate::JitFaultKind::NullReference`].
+    LoadArrayLen {
+        /// Destination `I32` SSA value.
+        dst: ValueId,
+        /// Managed array reference (`IrType::GC_REF`).
+        array: ValueId,
+    },
+    /// Load a 32-bit integer element from a 1D `int[]` array (`ldelem.i4`); performs null
+    /// and bounds checks (`NullReference` / `IndexOutOfRange`).
+    LoadArrayElemI32 {
+        /// Destination `I32` SSA value.
+        dst: ValueId,
+        /// Managed `int[]` array reference (`IrType::GC_REF`).
+        array: ValueId,
+        /// Zero-based element index (`IrType::I32`).
+        index: ValueId,
+    },
+    /// Store a 32-bit integer element into a 1D `int[]` array (`stelem.i4`); performs null
+    /// and bounds checks (`NullReference` / `IndexOutOfRange`).
+    StoreArrayElemI32 {
+        /// Managed `int[]` array reference (`IrType::GC_REF`).
+        array: ValueId,
+        /// Zero-based element index (`IrType::I32`).
+        index: ValueId,
+        /// Value to store (`IrType::I32`).
+        value: ValueId,
+    },
+    /// Allocate a managed class instance (`HeapObject::Instance`) in `GcHeap` via the JIT
+    /// allocation helper (passing all live JIT frame `GcRef` roots for GC safety).
+    AllocInstance {
+        /// Destination GC-tracked SSA value (`IrType::GC_REF`).
+        dst: ValueId,
+        /// Runtime `TypeId` raw numeric identifier assigned by `forge-cts`.
+        type_id: u32,
+        /// Number of instance field slots to initialize.
+        field_count: u32,
+    },
+    /// Load a 32-bit integer instance field from a managed object (`ldfld`); null references
+    /// fault with [`crate::JitFaultKind::NullReference`].
+    LoadFieldI32 {
+        /// Destination `I32` SSA value.
+        dst: ValueId,
+        /// Managed object instance reference (`IrType::GC_REF`).
+        object: ValueId,
+        /// Zero-based instance field slot index.
+        field_slot: u32,
+    },
+    /// Store a 32-bit integer instance field on a managed object (`stfld`); null references
+    /// fault with [`crate::JitFaultKind::NullReference`].
+    StoreFieldI32 {
+        /// Managed object instance reference (`IrType::GC_REF`).
+        object: ValueId,
+        /// Zero-based instance field slot index.
+        field_slot: u32,
+        /// Value to store (`IrType::I32`).
+        value: ValueId,
+    },
+    /// Load a managed reference instance field from a managed object (`ldfld`); null
+    /// references fault with [`crate::JitFaultKind::NullReference`].
+    LoadFieldRef {
+        /// Destination GC-tracked SSA value (`IrType::GC_REF`).
+        dst: ValueId,
+        /// Managed object instance reference (`IrType::GC_REF`).
+        object: ValueId,
+        /// Zero-based instance field slot index.
+        field_slot: u32,
+    },
+    /// Store a managed reference instance field on a managed object (`stfld`), automatically
+    /// invoking the runtime generational write-barrier hook; null containers fault with
+    /// [`crate::JitFaultKind::NullReference`].
+    StoreFieldRef {
+        /// Managed container object reference (`IrType::GC_REF`).
+        object: ValueId,
+        /// Zero-based instance field slot index.
+        field_slot: u32,
+        /// Stored managed reference value (`IrType::GC_REF`, may be null).
+        value: ValueId,
+    },
     /// Passive GC safepoint metadata marker recording live GC-tracked stack slots.
     Safepoint {
         /// Unique safepoint identifier referencing [`IrFunction::safepoints`].
@@ -574,6 +667,18 @@ impl IrFunction {
                     IrInst::ConstI32 { dst, .. } | IrInst::ConstI64 { dst, .. } => {
                         check_val(*dst, "const")?;
                     }
+                    IrInst::ConstNull { dst } => {
+                        check_val(*dst, "const_null")?;
+                        if !self.value_types[dst.0 as usize].is_gc_ref() {
+                            return Err(ForgeError::runtime(
+                                701,
+                                format!(
+                                    "IR function `{}` ConstNull dst {dst} must have is_gc_ref=true",
+                                    self.name
+                                ),
+                            ));
+                        }
+                    }
                     IrInst::LoadArg { dst, index, .. } => {
                         check_val(*dst, "load_arg")?;
                         if usize::from(*index) >= self.params.len() {
@@ -670,6 +775,74 @@ impl IrFunction {
                     }
                     IrInst::StoreStaticI32 { value, .. } | IrInst::StoreStaticI64 { value, .. } => {
                         check_val(*value, "store_static")?;
+                    }
+                    IrInst::AllocArrayI32 { dst, length } => {
+                        check_val(*dst, "alloc_array_dst")?;
+                        check_val(*length, "alloc_array_len")?;
+                        if !self.value_types[dst.0 as usize].is_gc_ref() {
+                            return Err(ForgeError::runtime(
+                                701,
+                                format!(
+                                    "IR function `{}` AllocArrayI32 dst {dst} must have is_gc_ref=true",
+                                    self.name
+                                ),
+                            ));
+                        }
+                    }
+                    IrInst::LoadArrayLen { dst, array } => {
+                        check_val(*dst, "load_array_len_dst")?;
+                        check_val(*array, "load_array_len_arr")?;
+                    }
+                    IrInst::LoadArrayElemI32 { dst, array, index } => {
+                        check_val(*dst, "load_array_elem_dst")?;
+                        check_val(*array, "load_array_elem_arr")?;
+                        check_val(*index, "load_array_elem_idx")?;
+                    }
+                    IrInst::StoreArrayElemI32 {
+                        array,
+                        index,
+                        value,
+                    } => {
+                        check_val(*array, "store_array_elem_arr")?;
+                        check_val(*index, "store_array_elem_idx")?;
+                        check_val(*value, "store_array_elem_val")?;
+                    }
+                    IrInst::AllocInstance { dst, .. } => {
+                        check_val(*dst, "alloc_instance_dst")?;
+                        if !self.value_types[dst.0 as usize].is_gc_ref() {
+                            return Err(ForgeError::runtime(
+                                701,
+                                format!(
+                                    "IR function `{}` AllocInstance dst {dst} must have is_gc_ref=true",
+                                    self.name
+                                ),
+                            ));
+                        }
+                    }
+                    IrInst::LoadFieldI32 { dst, object, .. } => {
+                        check_val(*dst, "load_field_i32_dst")?;
+                        check_val(*object, "load_field_i32_obj")?;
+                    }
+                    IrInst::StoreFieldI32 { object, value, .. } => {
+                        check_val(*object, "store_field_i32_obj")?;
+                        check_val(*value, "store_field_i32_val")?;
+                    }
+                    IrInst::LoadFieldRef { dst, object, .. } => {
+                        check_val(*dst, "load_field_ref_dst")?;
+                        check_val(*object, "load_field_ref_obj")?;
+                        if !self.value_types[dst.0 as usize].is_gc_ref() {
+                            return Err(ForgeError::runtime(
+                                701,
+                                format!(
+                                    "IR function `{}` LoadFieldRef dst {dst} must have is_gc_ref=true",
+                                    self.name
+                                ),
+                            ));
+                        }
+                    }
+                    IrInst::StoreFieldRef { object, value, .. } => {
+                        check_val(*object, "store_field_ref_obj")?;
+                        check_val(*value, "store_field_ref_val")?;
                     }
                     IrInst::Safepoint { id, live_gc_slots }
                     | IrInst::SafepointPoll { id, live_gc_slots } => {

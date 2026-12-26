@@ -856,3 +856,342 @@ fn proves_live_gc_safepoint_preserves_jit_frame_roots_and_reclaims_cyclic_garbag
     assert!(!heap.is_live(cycle_b));
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn executes_jit_array_alloc_mutation_gc_survival_and_fault_guards() -> Result<()> {
+    use forge_cts::StaticStorage;
+    use forge_gc::{GcHeap, GcPolicy, ManagedValue, TypeId};
+
+    use crate::{JitFaultKind, JitRuntimeContext};
+
+    // Function: AllocAndRead(len: i32, idx: i32) -> i32
+    // Allocates `int[len]`, stores `len * 10 + 7` at slot 0, triggers a second allocation
+    // while holding the first array in local 0 (testing live GC survival across allocation!),
+    // returns `arr1[idx] + arr1.Length`.
+    let func = IrFunction {
+        name: String::from("AllocAndRead"),
+        params: vec![IrType::I32, IrType::I32],
+        return_type: Some(IrType::I32),
+        locals: vec![IrType::GC_REF],
+        value_types: vec![
+            IrType::I32,    // v0: len
+            IrType::I32,    // v1: idx
+            IrType::GC_REF, // v2: arr1
+            IrType::I32,    // v3: 0
+            IrType::I32,    // v4: 10
+            IrType::I32,    // v5: len * 10
+            IrType::I32,    // v6: 7
+            IrType::I32,    // v7: len * 10 + 7
+            IrType::I32,    // v8: 2 (len for arr2)
+            IrType::GC_REF, // v9: arr2 (triggers forced GC while arr1 is rooted!)
+            IrType::GC_REF, // v10: reloaded arr1
+            IrType::I32,    // v11: arr1.Length
+            IrType::I32,    // v12: arr1[idx]
+            IrType::I32,    // v13: arr1[idx] + arr1.Length
+        ],
+        blocks: vec![BasicBlock {
+            id: BlockId(0),
+            il_start_offset: 0,
+            instructions: vec![
+                IrInst::LoadArg {
+                    dst: ValueId(0),
+                    index: 0,
+                    ty: IrType::I32,
+                },
+                IrInst::LoadArg {
+                    dst: ValueId(1),
+                    index: 1,
+                    ty: IrType::I32,
+                },
+                IrInst::AllocArrayI32 {
+                    dst: ValueId(2),
+                    length: ValueId(0),
+                },
+                IrInst::StoreLocal {
+                    index: 0,
+                    value: ValueId(2),
+                    ty: IrType::GC_REF,
+                },
+                IrInst::ConstI32 {
+                    dst: ValueId(3),
+                    value: 0,
+                },
+                IrInst::ConstI32 {
+                    dst: ValueId(4),
+                    value: 10,
+                },
+                IrInst::Mul {
+                    dst: ValueId(5),
+                    lhs: ValueId(0),
+                    rhs: ValueId(4),
+                    ty: IrType::I32,
+                },
+                IrInst::ConstI32 {
+                    dst: ValueId(6),
+                    value: 7,
+                },
+                IrInst::Add {
+                    dst: ValueId(7),
+                    lhs: ValueId(5),
+                    rhs: ValueId(6),
+                    ty: IrType::I32,
+                },
+                IrInst::StoreArrayElemI32 {
+                    array: ValueId(2),
+                    index: ValueId(3),
+                    value: ValueId(7),
+                },
+                IrInst::ConstI32 {
+                    dst: ValueId(8),
+                    value: 2,
+                },
+                IrInst::AllocArrayI32 {
+                    dst: ValueId(9),
+                    length: ValueId(8),
+                },
+                IrInst::LoadLocal {
+                    dst: ValueId(10),
+                    index: 0,
+                    ty: IrType::GC_REF,
+                },
+                IrInst::LoadArrayLen {
+                    dst: ValueId(11),
+                    array: ValueId(10),
+                },
+                IrInst::LoadArrayElemI32 {
+                    dst: ValueId(12),
+                    array: ValueId(10),
+                    index: ValueId(1),
+                },
+                IrInst::Add {
+                    dst: ValueId(13),
+                    lhs: ValueId(12),
+                    rhs: ValueId(11),
+                    ty: IrType::I32,
+                },
+            ],
+            terminator: Terminator::Ret(Some((ValueId(13), IrType::I32))),
+        }],
+        safepoints: Vec::new(),
+    };
+
+    let mut engine = JitExecutionEngine::new();
+    let compiled = engine.compile_ir_function(&func)?;
+    assert!(compiled.is_execute_read_only()?);
+    assert!(compiled.unwind_entry_verified());
+
+    // Seed unreachable cyclic garbage on the heap.
+    let mut heap = GcHeap::new(GcPolicy::new().with_collection_threshold(None));
+    let mut statics = StaticStorage::default();
+    let cyc_a = heap.alloc_instance(TypeId::OBJECT, vec![ManagedValue::Null])?;
+    let cyc_b = heap.alloc_instance(TypeId::OBJECT, vec![ManagedValue::Object(cyc_a)])?;
+    heap.set_field(cyc_a, 0, ManagedValue::Object(cyc_b))?;
+
+    // 1. Happy path with forced GC during allocation: arr1 survives, cyclic garbage reclaimed!
+    {
+        let mut ctx =
+            JitRuntimeContext::new(&mut heap, &mut statics, &[], &[]).with_force_collect_once(true);
+        let ret = compiled.invoke_with_context(&[JitValue::I32(4), JitValue::I32(0)], &mut ctx)?;
+        assert_eq!(ret, Some(JitValue::I32(47 + 4)));
+        assert_eq!(ctx.jit_allocations(), 2);
+        assert_eq!(ctx.safepoint_gc_cycles(), 1);
+        assert!(ctx.safepoint_reclaimed_objects() >= 2);
+        assert_eq!(ctx.fault(), JitFaultKind::None);
+    }
+    assert!(!heap.is_live(cyc_a));
+    assert!(!heap.is_live(cyc_b));
+
+    // 2. Negative array length -> JitFaultKind::NegativeArrayLength (code 523), zero panics!
+    {
+        let mut ctx = JitRuntimeContext::new(&mut heap, &mut statics, &[], &[]);
+        let err = compiled
+            .invoke_with_context(&[JitValue::I32(-3), JitValue::I32(0)], &mut ctx)
+            .err()
+            .ok_or_else(|| ForgeError::runtime(799, "expected NegativeArrayLength fault"))?;
+        assert_eq!(err.code().number(), 523);
+        assert_eq!(ctx.fault(), JitFaultKind::NegativeArrayLength);
+        assert_eq!(ctx.jit_exceptions_unwound(), 1);
+    }
+
+    // 3. Out-of-bounds index -> JitFaultKind::IndexOutOfRange (code 542), zero panics!
+    {
+        let mut ctx = JitRuntimeContext::new(&mut heap, &mut statics, &[], &[]);
+        let err = compiled
+            .invoke_with_context(&[JitValue::I32(4), JitValue::I32(99)], &mut ctx)
+            .err()
+            .ok_or_else(|| ForgeError::runtime(799, "expected IndexOutOfRange fault"))?;
+        assert_eq!(err.code().number(), 542);
+        assert_eq!(ctx.fault(), JitFaultKind::IndexOutOfRange);
+        assert_eq!(ctx.jit_exceptions_unwound(), 1);
+    }
+
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn executes_jit_instance_alloc_write_barrier_gc_survival_and_null_guard() -> Result<()> {
+    use forge_cts::StaticStorage;
+    use forge_gc::{GcHeap, GcPolicy};
+
+    use crate::{JitFaultKind, JitRuntimeContext};
+
+    // Allocates `child` (slot0 = val, slot1 = null), allocates `parent` (slot0 = 100, slot1 = child),
+    // triggers a GC safepoint with ONLY `parent` in local 0, then reads `parent.slot1.slot0 + parent.slot0`.
+    let func = IrFunction {
+        name: String::from("LinkAndRead"),
+        params: vec![IrType::I32],
+        return_type: Some(IrType::I32),
+        locals: vec![IrType::GC_REF],
+        value_types: vec![
+            IrType::I32,    // v0: arg val
+            IrType::GC_REF, // v1: child
+            IrType::GC_REF, // v2: parent
+            IrType::GC_REF, // v3: null
+            IrType::I32,    // v4: 100
+            IrType::GC_REF, // v5: reloaded parent
+            IrType::GC_REF, // v6: parent.slot1 (child)
+            IrType::I32,    // v7: child.slot0
+            IrType::I32,    // v8: parent.slot0
+            IrType::I32,    // v9: sum
+        ],
+        blocks: vec![BasicBlock {
+            id: BlockId(0),
+            il_start_offset: 0,
+            instructions: vec![
+                IrInst::LoadArg {
+                    dst: ValueId(0),
+                    index: 0,
+                    ty: IrType::I32,
+                },
+                IrInst::AllocInstance {
+                    dst: ValueId(1),
+                    type_id: 64,
+                    field_count: 2,
+                },
+                IrInst::StoreFieldI32 {
+                    object: ValueId(1),
+                    field_slot: 0,
+                    value: ValueId(0),
+                },
+                IrInst::ConstNull { dst: ValueId(3) },
+                IrInst::StoreFieldRef {
+                    object: ValueId(1),
+                    field_slot: 1,
+                    value: ValueId(3),
+                },
+                IrInst::AllocInstance {
+                    dst: ValueId(2),
+                    type_id: 64,
+                    field_count: 2,
+                },
+                IrInst::ConstI32 {
+                    dst: ValueId(4),
+                    value: 100,
+                },
+                IrInst::StoreFieldI32 {
+                    object: ValueId(2),
+                    field_slot: 0,
+                    value: ValueId(4),
+                },
+                IrInst::StoreFieldRef {
+                    object: ValueId(2),
+                    field_slot: 1,
+                    value: ValueId(1),
+                },
+                IrInst::StoreLocal {
+                    index: 0,
+                    value: ValueId(2),
+                    ty: IrType::GC_REF,
+                },
+                IrInst::SafepointPoll {
+                    id: SafepointId(0),
+                    live_gc_slots: vec![0],
+                },
+                IrInst::LoadLocal {
+                    dst: ValueId(5),
+                    index: 0,
+                    ty: IrType::GC_REF,
+                },
+                IrInst::LoadFieldRef {
+                    dst: ValueId(6),
+                    object: ValueId(5),
+                    field_slot: 1,
+                },
+                IrInst::LoadFieldI32 {
+                    dst: ValueId(7),
+                    object: ValueId(6),
+                    field_slot: 0,
+                },
+                IrInst::LoadFieldI32 {
+                    dst: ValueId(8),
+                    object: ValueId(5),
+                    field_slot: 0,
+                },
+                IrInst::Add {
+                    dst: ValueId(9),
+                    lhs: ValueId(7),
+                    rhs: ValueId(8),
+                    ty: IrType::I32,
+                },
+            ],
+            terminator: Terminator::Ret(Some((ValueId(9), IrType::I32))),
+        }],
+        safepoints: vec![SafepointMetadata {
+            id: SafepointId(0),
+            block: BlockId(0),
+            il_offset: 20,
+            live_gc_slots: vec![0],
+        }],
+    };
+
+    let mut engine = JitExecutionEngine::new();
+    let compiled = engine.compile_ir_function(&func)?;
+    assert!(compiled.is_execute_read_only()?);
+    assert!(compiled.unwind_entry_verified());
+
+    let mut heap = GcHeap::new(GcPolicy::new().with_collection_threshold(None));
+    let mut statics = StaticStorage::default();
+    let mut ctx =
+        JitRuntimeContext::new(&mut heap, &mut statics, &[], &[]).with_force_collect_once(true);
+    let ret = compiled.invoke_with_context(&[JitValue::I32(23)], &mut ctx)?;
+    assert_eq!(ret, Some(JitValue::I32(123)));
+    assert_eq!(ctx.jit_allocations(), 2);
+    assert_eq!(ctx.write_barrier_hits(), 2);
+    assert_eq!(ctx.safepoint_gc_cycles(), 1);
+    assert_eq!(ctx.fault(), JitFaultKind::None);
+
+    // Null dereference guard via LoadFieldI32 on ConstNull -> NullReference (code 540).
+    let null_fn = IrFunction {
+        name: String::from("DerefNull"),
+        params: Vec::new(),
+        return_type: Some(IrType::I32),
+        locals: Vec::new(),
+        value_types: vec![IrType::GC_REF, IrType::I32],
+        blocks: vec![BasicBlock {
+            id: BlockId(0),
+            il_start_offset: 0,
+            instructions: vec![
+                IrInst::ConstNull { dst: ValueId(0) },
+                IrInst::LoadFieldI32 {
+                    dst: ValueId(1),
+                    object: ValueId(0),
+                    field_slot: 0,
+                },
+            ],
+            terminator: Terminator::Ret(Some((ValueId(1), IrType::I32))),
+        }],
+        safepoints: Vec::new(),
+    };
+    let compiled_null = engine.compile_ir_function(&null_fn)?;
+    let mut ctx2 = JitRuntimeContext::new(&mut heap, &mut statics, &[], &[]);
+    let err = compiled_null
+        .invoke_with_context(&[], &mut ctx2)
+        .err()
+        .ok_or_else(|| ForgeError::runtime(799, "expected NullReference fault"))?;
+    assert_eq!(err.code().number(), 540);
+    assert_eq!(ctx2.fault(), JitFaultKind::NullReference);
+    assert_eq!(ctx2.jit_exceptions_unwound(), 1);
+    Ok(())
+}
