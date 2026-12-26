@@ -1,7 +1,7 @@
 //! Assembly `TypeDef` loader, topological inheritance resolution, field layout, and
 //! virtual method table construction.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use forge_foundation::{ForgeError, Result};
 use forge_gc::{ManagedValue, TypeId};
@@ -15,6 +15,9 @@ use crate::layout::{
     default_value_for_element_type, substitute_element_type,
 };
 use crate::vtable::{NormalizedMethodSig, ObjectIntrinsic, VTable, VTableTarget};
+
+/// `ECMA-335` II.23.1.15 `TypeAttributes::Interface` (`ClassSemanticsMask`).
+const TYPE_ATTR_INTERFACE: u32 = 0x0000_0020;
 
 /// Complete resolved metadata and runtime layout descriptor for a managed reference type.
 #[derive(Debug, Clone)]
@@ -44,12 +47,25 @@ pub struct TypeDescriptor {
     pub methods: Vec<MethodDescriptor>,
     /// Single-inheritance virtual method table (`VTable`).
     pub vtable: VTable,
+    /// Resolved interfaces implemented by this type (directly, inherited from base classes,
+    /// or transitively via super-interfaces).
+    pub interfaces: Vec<TypeId>,
+    /// Interface method dispatch table mapping an interface `MethodDef` token to the
+    /// concrete [`VTableTarget`] implementation on this runtime class.
+    pub interface_dispatch: HashMap<MetadataToken, VTableTarget>,
     /// Static constructor (`MethodDef` token for `.cctor`), if declared on this type.
     pub cctor: Option<MetadataToken>,
     /// Open generic type definition [`TypeId`] if this descriptor is a closed generic instantiation.
     pub generic_def: Option<TypeId>,
     /// Concrete generic type arguments if this descriptor is a closed generic instantiation.
     pub generic_type_args: Vec<ElementType>,
+}
+
+impl TypeDescriptor {
+    /// Returns `true` if `TypeAttributes::Interface` (`0x0000_0020`) is set on this type.
+    pub const fn is_interface(&self) -> bool {
+        (self.flags & TYPE_ATTR_INTERFACE) != 0
+    }
 }
 
 /// Complete Common Type System table for a loaded `ECMA-335` assembly.
@@ -176,7 +192,7 @@ impl TypeTable {
         }
 
         // Pass 3: Construct each TypeDescriptor in base-before-derived topological order.
-        for idx in topo_order {
+        for &idx in &topo_order {
             let (type_id, token, ref td) = ordered_defs[idx];
             let (base_type, external_base) =
                 resolve_base_type(td.extends, metadata, &table.by_token)?;
@@ -296,6 +312,8 @@ impl TypeTable {
                 static_fields,
                 methods,
                 vtable,
+                interfaces: Vec::new(),
+                interface_dispatch: HashMap::new(),
                 cctor,
                 generic_def: None,
                 generic_type_args: Vec::new(),
@@ -307,7 +325,214 @@ impl TypeTable {
             table.by_full_name.entry(full_name).or_insert(type_id);
         }
 
+        // Pass 4: Resolve `InterfaceImpl` rows, transitive interface closures (including base
+        // classes and super-interfaces), and per-class interface method dispatch maps.
+        table.resolve_interfaces(metadata, &ordered_defs, &topo_order)?;
+
         Ok(table)
+    }
+
+    fn resolve_interfaces(
+        &mut self,
+        metadata: &Metadata<'_>,
+        ordered_defs: &[(TypeId, MetadataToken, forge_metadata::TypeDefRow<'_>)],
+        topo_order: &[usize],
+    ) -> Result<()> {
+        let mut direct_ifaces: HashMap<TypeId, Vec<TypeId>> = HashMap::new();
+        for row in metadata.interface_impls()? {
+            let Some(&class_id) = self.by_token.get(&row.class) else {
+                continue;
+            };
+            let resolved_iface = match row.interface.table() {
+                Some(TableId::TypeDef) => self.by_token.get(&row.interface).copied(),
+                Some(TableId::TypeRef) => {
+                    let tr = metadata.type_ref(row.interface.row_index())?;
+                    builtin_type_id_by_name(tr.type_namespace, tr.type_name).or_else(|| {
+                        let full = format_full_name(tr.type_namespace, tr.type_name);
+                        self.by_full_name.get(&full).copied()
+                    })
+                }
+                _ => None,
+            };
+            if let Some(iface_id) = resolved_iface {
+                direct_ifaces.entry(class_id).or_default().push(iface_id);
+            }
+        }
+
+        // Compute transitive interface closure in base-before-derived topological order.
+        for &def_idx in topo_order {
+            let type_id = ordered_defs[def_idx].0;
+            let base_ifaces = self
+                .get(type_id)?
+                .base_type
+                .and_then(|b| self.get(b).ok())
+                .map_or_default(|d| d.interfaces.clone());
+
+            let mut resolved = Vec::new();
+            let mut seen = HashSet::new();
+            let mut worklist = Vec::new();
+            for iface_id in base_ifaces {
+                worklist.push(iface_id);
+            }
+            if let Some(direct) = direct_ifaces.get(&type_id) {
+                for &iface_id in direct {
+                    worklist.push(iface_id);
+                }
+            }
+
+            while let Some(iface_id) = worklist.pop() {
+                if iface_id == type_id || !seen.insert(iface_id) {
+                    continue;
+                }
+                resolved.push(iface_id);
+                if let Some(super_ifaces) = direct_ifaces.get(&iface_id) {
+                    for &sup in super_ifaces {
+                        if !seen.contains(&sup) {
+                            worklist.push(sup);
+                        }
+                    }
+                }
+            }
+
+            if let Some(&vec_idx) = self.by_id.get(&type_id) {
+                self.types[vec_idx].interfaces = resolved;
+            }
+        }
+
+        // Build per-class interface method dispatch maps for all concrete (non-interface) types.
+        for &def_idx in topo_order {
+            let class_id = ordered_defs[def_idx].0;
+            let (is_iface, class_ifaces) = {
+                let desc = self.get(class_id)?;
+                (desc.is_interface(), desc.interfaces.clone())
+            };
+            if is_iface || class_ifaces.is_empty() {
+                continue;
+            }
+
+            let mut dispatch = HashMap::new();
+            for iface_id in class_ifaces {
+                let (iface_name, iface_full_name, iface_methods) = {
+                    let iface_desc = self.get(iface_id)?;
+                    (
+                        iface_desc.name.clone(),
+                        iface_desc.full_name.clone(),
+                        iface_desc.methods.clone(),
+                    )
+                };
+                for im in &iface_methods {
+                    if im.is_static() {
+                        continue;
+                    }
+                    let im_norm =
+                        NormalizedMethodSig::from_method_sig(&im.signature, Some(metadata), &|t| {
+                            self.by_token.get(&t).copied()
+                        });
+                    if let Some(target) = self.find_interface_method_impl(
+                        class_id,
+                        &iface_name,
+                        &iface_full_name,
+                        im,
+                        &im_norm,
+                        metadata,
+                    ) {
+                        dispatch.insert(im.token, target);
+                    }
+                }
+            }
+
+            if let Some(&vec_idx) = self.by_id.get(&class_id) {
+                self.types[vec_idx].interface_dispatch = dispatch;
+            }
+        }
+
+        Ok(())
+    }
+
+    fn find_interface_method_impl(
+        &self,
+        class_id: TypeId,
+        iface_name: &str,
+        iface_full_name: &str,
+        iface_method: &MethodDescriptor,
+        iface_norm_sig: &NormalizedMethodSig,
+        metadata: &Metadata<'_>,
+    ) -> Option<VTableTarget> {
+        let class_desc = self.get(class_id).ok()?;
+        let explicit_full = format!("{iface_full_name}.{}", iface_method.name);
+        let explicit_short = format!("{iface_name}.{}", iface_method.name);
+
+        let resolve_target = |m: &MethodDescriptor| -> VTableTarget {
+            if let Some(slot_idx) = m.vtable_slot
+                && let Some(slot) = class_desc.vtable.get(slot_idx)
+            {
+                return slot.target;
+            }
+            VTableTarget::MethodDef(m.token)
+        };
+
+        // Pass A: Exact normalized signature match walking from `class_id` up base classes
+        // (checking explicit interface implementations first, then implicit public methods).
+        let mut cursor = Some(class_id);
+        let mut steps = 0usize;
+        while let Some(cur) = cursor {
+            if steps > self.types.len() {
+                break;
+            }
+            steps += 1;
+            let desc = self.get(cur).ok()?;
+
+            if let Some(m) = desc.methods.iter().find(|m| {
+                !m.is_static()
+                    && !m.is_abstract()
+                    && (m.name == explicit_full || m.name == explicit_short)
+                    && NormalizedMethodSig::from_method_sig(&m.signature, Some(metadata), &|t| {
+                        self.by_token.get(&t).copied()
+                    }) == *iface_norm_sig
+            }) {
+                return Some(resolve_target(m));
+            }
+
+            if let Some(m) = desc.methods.iter().find(|m| {
+                !m.is_static()
+                    && !m.is_abstract()
+                    && m.name == iface_method.name
+                    && NormalizedMethodSig::from_method_sig(&m.signature, Some(metadata), &|t| {
+                        self.by_token.get(&t).copied()
+                    }) == *iface_norm_sig
+            }) {
+                return Some(resolve_target(m));
+            }
+
+            cursor = desc.base_type;
+        }
+
+        // Pass B: Fallback matching name, generic arity, and parameter count.
+        let mut cursor = Some(class_id);
+        let mut steps = 0usize;
+        while let Some(cur) = cursor {
+            if steps > self.types.len() {
+                break;
+            }
+            steps += 1;
+            let desc = self.get(cur).ok()?;
+
+            if let Some(m) = desc.methods.iter().find(|m| {
+                !m.is_static()
+                    && !m.is_abstract()
+                    && (m.name == iface_method.name
+                        || m.name == explicit_full
+                        || m.name == explicit_short)
+                    && m.signature.generic_param_count == iface_method.signature.generic_param_count
+                    && m.signature.params.len() == iface_method.signature.params.len()
+            }) {
+                return Some(resolve_target(m));
+            }
+
+            cursor = desc.base_type;
+        }
+
+        None
     }
 
     /// Returns all registered [`TypeDescriptor`]s (built-ins followed by assembly types).
@@ -513,6 +738,7 @@ impl TypeTable {
     ///
     /// Returns a [`ForgeError`] if `generic_def_token` is not a known generic type definition
     /// or field type substitution fails.
+    #[allow(clippy::too_many_lines)]
     pub fn instantiate_generic_type(
         &mut self,
         generic_def_token: MetadataToken,
@@ -545,6 +771,8 @@ impl TypeTable {
                     static_fields: Vec::new(),
                     methods: Vec::new(),
                     vtable: VTable::system_object(),
+                    interfaces: Vec::new(),
+                    interface_dispatch: HashMap::new(),
                     cctor: None,
                     generic_def: Some(TypeId::MULTICAST_DELEGATE),
                     generic_type_args: type_args,
@@ -615,6 +843,8 @@ impl TypeTable {
             static_fields: substituted_static_fields,
             methods: template.methods,
             vtable: template.vtable,
+            interfaces: template.interfaces,
+            interface_dispatch: template.interface_dispatch,
             cctor: template.cctor,
             generic_def: Some(def_id),
             generic_type_args: type_args,
@@ -714,18 +944,41 @@ impl TypeTable {
     /// Dispatches a `callvirt` targeting `declared_method` on a receiver whose dynamic runtime
     /// type is `runtime_type`.
     ///
-    /// If `declared_method` is non-virtual (for example Roslyn emitting `callvirt` for a
-    /// non-virtual instance method to enforce a null check), returns
-    /// `VTableTarget::MethodDef(declared_method)`.
+    /// Supports both single-inheritance `VTable` dispatch and polymorphic interface dispatch
+    /// (when `declared_method` is declared on an interface type). If `declared_method` is
+    /// non-virtual (for example Roslyn emitting `callvirt` for a non-virtual instance method
+    /// to enforce a null check), returns `VTableTarget::MethodDef(declared_method)`.
     ///
     /// # Errors
     ///
-    /// Returns a [`ForgeError`] if `runtime_type` is unknown or the virtual slot is missing.
+    /// Returns a [`ForgeError`] if `runtime_type` is unknown, does not implement the target
+    /// interface method, or the virtual slot is missing.
     pub fn resolve_virtual_call(
         &self,
         runtime_type: TypeId,
         declared_method: MetadataToken,
     ) -> Result<VTableTarget> {
+        if let Some(owner_id) = self.method_owner(declared_method)
+            && let Ok(owner_desc) = self.get(owner_id)
+            && owner_desc.is_interface()
+        {
+            let desc = self.get(runtime_type)?;
+            return desc
+                .interface_dispatch
+                .get(&declared_method)
+                .copied()
+                .ok_or_else(|| {
+                    ForgeError::runtime(
+                        548,
+                        format!(
+                            "runtime type `{}` does not implement interface method `{}` ({declared_method})",
+                            desc.full_name, owner_desc.full_name
+                        ),
+                    )
+                    .with_context(format!("declared_method={declared_method}"))
+                });
+        }
+
         let Some(slot_index) = self.vtable_slot_for_method(declared_method) else {
             return Ok(VTableTarget::MethodDef(declared_method));
         };
@@ -788,6 +1041,19 @@ impl TypeTable {
         false
     }
 
+    /// Returns `true` if a value of runtime type `source` is assignable to `target`,
+    /// covering exact identity, class single-inheritance, and implemented/inherited
+    /// interfaces (`isinst` / `castclass` / array covariance / exception catch matching).
+    pub fn is_assignable_to(&self, source: TypeId, target: TypeId) -> bool {
+        if self.is_subtype_of(source, target) {
+            return true;
+        }
+        if let Ok(desc) = self.get(source) {
+            return desc.interfaces.contains(&target);
+        }
+        false
+    }
+
     /// Returns the default-initialized instance field vector for allocating a new instance
     /// of `type_id`.
     ///
@@ -813,15 +1079,16 @@ impl TypeTable {
 
         let make_builtin =
             |id: TypeId,
+             namespace: &str,
              name: &str,
              flags: u32,
              base_type: Option<TypeId>,
              instance_fields: FieldLayout| TypeDescriptor {
                 id,
                 token: None,
-                namespace: String::from("System"),
+                namespace: String::from(namespace),
                 name: String::from(name),
-                full_name: format!("System.{name}"),
+                full_name: format_full_name(namespace, name),
                 flags,
                 base_type,
                 external_base: None,
@@ -829,6 +1096,8 @@ impl TypeTable {
                 static_fields: Vec::new(),
                 methods: Vec::new(),
                 vtable: VTable::system_object(),
+                interfaces: Vec::new(),
+                interface_dispatch: HashMap::new(),
                 cctor: None,
                 generic_def: None,
                 generic_type_args: Vec::new(),
@@ -837,6 +1106,7 @@ impl TypeTable {
         let builtins = [
             make_builtin(
                 TypeId::OBJECT,
+                "System",
                 "Object",
                 0x0000_0001,
                 None,
@@ -844,6 +1114,7 @@ impl TypeTable {
             ),
             make_builtin(
                 TypeId::STRING,
+                "System",
                 "String",
                 0x0000_0101,
                 Some(TypeId::OBJECT),
@@ -851,6 +1122,7 @@ impl TypeTable {
             ),
             make_builtin(
                 TypeId::ARRAY,
+                "System",
                 "Array",
                 0x0000_0081,
                 Some(TypeId::OBJECT),
@@ -858,6 +1130,7 @@ impl TypeTable {
             ),
             make_builtin(
                 TypeId::EXCEPTION,
+                "System",
                 "Exception",
                 0x0000_0001,
                 Some(TypeId::OBJECT),
@@ -865,6 +1138,7 @@ impl TypeTable {
             ),
             make_builtin(
                 TypeId::SYSTEM_EXCEPTION,
+                "System",
                 "SystemException",
                 0x0000_0001,
                 Some(TypeId::EXCEPTION),
@@ -872,6 +1146,7 @@ impl TypeTable {
             ),
             make_builtin(
                 TypeId::NULL_REFERENCE_EXCEPTION,
+                "System",
                 "NullReferenceException",
                 0x0000_0001,
                 Some(TypeId::SYSTEM_EXCEPTION),
@@ -879,6 +1154,7 @@ impl TypeTable {
             ),
             make_builtin(
                 TypeId::DIVIDE_BY_ZERO_EXCEPTION,
+                "System",
                 "DivideByZeroException",
                 0x0000_0001,
                 Some(TypeId::SYSTEM_EXCEPTION),
@@ -886,6 +1162,7 @@ impl TypeTable {
             ),
             make_builtin(
                 TypeId::INDEX_OUT_OF_RANGE_EXCEPTION,
+                "System",
                 "IndexOutOfRangeException",
                 0x0000_0101,
                 Some(TypeId::SYSTEM_EXCEPTION),
@@ -893,6 +1170,7 @@ impl TypeTable {
             ),
             make_builtin(
                 TypeId::INVALID_CAST_EXCEPTION,
+                "System",
                 "InvalidCastException",
                 0x0000_0001,
                 Some(TypeId::SYSTEM_EXCEPTION),
@@ -900,13 +1178,63 @@ impl TypeTable {
             ),
             make_builtin(
                 TypeId::OVERFLOW_EXCEPTION,
+                "System",
                 "OverflowException",
+                0x0000_0001,
+                Some(TypeId::SYSTEM_EXCEPTION),
+                exception_fields.clone(),
+            ),
+            make_builtin(
+                TypeId::ARGUMENT_EXCEPTION,
+                "System",
+                "ArgumentException",
+                0x0000_0001,
+                Some(TypeId::SYSTEM_EXCEPTION),
+                exception_fields.clone(),
+            ),
+            make_builtin(
+                TypeId::ARGUMENT_NULL_EXCEPTION,
+                "System",
+                "ArgumentNullException",
+                0x0000_0001,
+                Some(TypeId::ARGUMENT_EXCEPTION),
+                exception_fields.clone(),
+            ),
+            make_builtin(
+                TypeId::ARGUMENT_OUT_OF_RANGE_EXCEPTION,
+                "System",
+                "ArgumentOutOfRangeException",
+                0x0000_0001,
+                Some(TypeId::ARGUMENT_EXCEPTION),
+                exception_fields.clone(),
+            ),
+            make_builtin(
+                TypeId::SYNCHRONIZATION_LOCK_EXCEPTION,
+                "System.Threading",
+                "SynchronizationLockException",
                 0x0000_0001,
                 Some(TypeId::SYSTEM_EXCEPTION),
                 exception_fields,
             ),
             make_builtin(
+                TypeId::STRING_BUILDER,
+                "System.Text",
+                "StringBuilder",
+                0x0000_0101,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::LIST,
+                "System.Collections.Generic",
+                "List`1",
+                0x0000_0001,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
                 TypeId::DELEGATE,
+                "System",
                 "Delegate",
                 0x0000_0081,
                 Some(TypeId::OBJECT),
@@ -914,6 +1242,7 @@ impl TypeTable {
             ),
             make_builtin(
                 TypeId::MULTICAST_DELEGATE,
+                "System",
                 "MulticastDelegate",
                 0x0000_0081,
                 Some(TypeId::DELEGATE),
@@ -921,6 +1250,7 @@ impl TypeTable {
             ),
             make_builtin(
                 TypeId::VALUE_TYPE,
+                "System",
                 "ValueType",
                 0x0000_0081,
                 Some(TypeId::OBJECT),
@@ -928,6 +1258,7 @@ impl TypeTable {
             ),
             make_builtin(
                 TypeId::BOOLEAN,
+                "System",
                 "Boolean",
                 0x0000_0101,
                 Some(TypeId::VALUE_TYPE),
@@ -935,6 +1266,7 @@ impl TypeTable {
             ),
             make_builtin(
                 TypeId::CHAR,
+                "System",
                 "Char",
                 0x0000_0101,
                 Some(TypeId::VALUE_TYPE),
@@ -942,6 +1274,7 @@ impl TypeTable {
             ),
             make_builtin(
                 TypeId::SBYTE,
+                "System",
                 "SByte",
                 0x0000_0101,
                 Some(TypeId::VALUE_TYPE),
@@ -949,6 +1282,7 @@ impl TypeTable {
             ),
             make_builtin(
                 TypeId::BYTE,
+                "System",
                 "Byte",
                 0x0000_0101,
                 Some(TypeId::VALUE_TYPE),
@@ -956,6 +1290,7 @@ impl TypeTable {
             ),
             make_builtin(
                 TypeId::INT16,
+                "System",
                 "Int16",
                 0x0000_0101,
                 Some(TypeId::VALUE_TYPE),
@@ -963,6 +1298,7 @@ impl TypeTable {
             ),
             make_builtin(
                 TypeId::UINT16,
+                "System",
                 "UInt16",
                 0x0000_0101,
                 Some(TypeId::VALUE_TYPE),
@@ -970,6 +1306,7 @@ impl TypeTable {
             ),
             make_builtin(
                 TypeId::INT32,
+                "System",
                 "Int32",
                 0x0000_0101,
                 Some(TypeId::VALUE_TYPE),
@@ -977,6 +1314,7 @@ impl TypeTable {
             ),
             make_builtin(
                 TypeId::UINT32,
+                "System",
                 "UInt32",
                 0x0000_0101,
                 Some(TypeId::VALUE_TYPE),
@@ -984,6 +1322,7 @@ impl TypeTable {
             ),
             make_builtin(
                 TypeId::INT64,
+                "System",
                 "Int64",
                 0x0000_0101,
                 Some(TypeId::VALUE_TYPE),
@@ -991,6 +1330,7 @@ impl TypeTable {
             ),
             make_builtin(
                 TypeId::UINT64,
+                "System",
                 "UInt64",
                 0x0000_0101,
                 Some(TypeId::VALUE_TYPE),
@@ -998,6 +1338,7 @@ impl TypeTable {
             ),
             make_builtin(
                 TypeId::INT_PTR,
+                "System",
                 "IntPtr",
                 0x0000_0101,
                 Some(TypeId::VALUE_TYPE),
@@ -1005,6 +1346,7 @@ impl TypeTable {
             ),
             make_builtin(
                 TypeId::UINT_PTR,
+                "System",
                 "UIntPtr",
                 0x0000_0101,
                 Some(TypeId::VALUE_TYPE),
@@ -1022,35 +1364,40 @@ impl TypeTable {
 }
 
 fn builtin_type_id_by_name(namespace: &str, name: &str) -> Option<TypeId> {
-    if namespace != "System" {
-        return None;
-    }
-    match name {
-        "Object" => Some(TypeId::OBJECT),
-        "String" => Some(TypeId::STRING),
-        "Array" => Some(TypeId::ARRAY),
-        "Exception" => Some(TypeId::EXCEPTION),
-        "SystemException" => Some(TypeId::SYSTEM_EXCEPTION),
-        "NullReferenceException" => Some(TypeId::NULL_REFERENCE_EXCEPTION),
-        "DivideByZeroException" => Some(TypeId::DIVIDE_BY_ZERO_EXCEPTION),
-        "IndexOutOfRangeException" => Some(TypeId::INDEX_OUT_OF_RANGE_EXCEPTION),
-        "InvalidCastException" => Some(TypeId::INVALID_CAST_EXCEPTION),
-        "OverflowException" => Some(TypeId::OVERFLOW_EXCEPTION),
-        "Delegate" => Some(TypeId::DELEGATE),
-        "MulticastDelegate" => Some(TypeId::MULTICAST_DELEGATE),
-        "ValueType" => Some(TypeId::VALUE_TYPE),
-        "Boolean" => Some(TypeId::BOOLEAN),
-        "Char" => Some(TypeId::CHAR),
-        "SByte" => Some(TypeId::SBYTE),
-        "Byte" => Some(TypeId::BYTE),
-        "Int16" => Some(TypeId::INT16),
-        "UInt16" => Some(TypeId::UINT16),
-        "Int32" => Some(TypeId::INT32),
-        "UInt32" => Some(TypeId::UINT32),
-        "Int64" => Some(TypeId::INT64),
-        "UInt64" => Some(TypeId::UINT64),
-        "IntPtr" => Some(TypeId::INT_PTR),
-        "UIntPtr" => Some(TypeId::UINT_PTR),
+    match (namespace, name) {
+        ("System", "Object") => Some(TypeId::OBJECT),
+        ("System", "String") => Some(TypeId::STRING),
+        ("System", "Array") => Some(TypeId::ARRAY),
+        ("System", "Exception") => Some(TypeId::EXCEPTION),
+        ("System", "SystemException") => Some(TypeId::SYSTEM_EXCEPTION),
+        ("System", "NullReferenceException") => Some(TypeId::NULL_REFERENCE_EXCEPTION),
+        ("System", "DivideByZeroException") => Some(TypeId::DIVIDE_BY_ZERO_EXCEPTION),
+        ("System", "IndexOutOfRangeException") => Some(TypeId::INDEX_OUT_OF_RANGE_EXCEPTION),
+        ("System", "InvalidCastException") => Some(TypeId::INVALID_CAST_EXCEPTION),
+        ("System", "OverflowException") => Some(TypeId::OVERFLOW_EXCEPTION),
+        ("System", "ArgumentException") => Some(TypeId::ARGUMENT_EXCEPTION),
+        ("System", "ArgumentNullException") => Some(TypeId::ARGUMENT_NULL_EXCEPTION),
+        ("System", "ArgumentOutOfRangeException") => Some(TypeId::ARGUMENT_OUT_OF_RANGE_EXCEPTION),
+        ("System.Threading", "SynchronizationLockException") => {
+            Some(TypeId::SYNCHRONIZATION_LOCK_EXCEPTION)
+        }
+        ("System.Text", "StringBuilder") => Some(TypeId::STRING_BUILDER),
+        ("System.Collections.Generic", "List`1") => Some(TypeId::LIST),
+        ("System", "Delegate") => Some(TypeId::DELEGATE),
+        ("System", "MulticastDelegate") => Some(TypeId::MULTICAST_DELEGATE),
+        ("System", "ValueType") => Some(TypeId::VALUE_TYPE),
+        ("System", "Boolean") => Some(TypeId::BOOLEAN),
+        ("System", "Char") => Some(TypeId::CHAR),
+        ("System", "SByte") => Some(TypeId::SBYTE),
+        ("System", "Byte") => Some(TypeId::BYTE),
+        ("System", "Int16") => Some(TypeId::INT16),
+        ("System", "UInt16") => Some(TypeId::UINT16),
+        ("System", "Int32") => Some(TypeId::INT32),
+        ("System", "UInt32") => Some(TypeId::UINT32),
+        ("System", "Int64") => Some(TypeId::INT64),
+        ("System", "UInt64") => Some(TypeId::UINT64),
+        ("System", "IntPtr") => Some(TypeId::INT_PTR),
+        ("System", "UIntPtr") => Some(TypeId::UINT_PTR),
         _ => None,
     }
 }

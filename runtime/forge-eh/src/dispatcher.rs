@@ -222,7 +222,7 @@ impl ExceptionDispatcher {
                     continue;
                 }
                 if let ResolvedClauseKind::Catch(catch_type) = clause.kind
-                    && types.is_subtype_of(thrown_type, catch_type)
+                    && types.is_assignable_to(thrown_type, catch_type)
                 {
                     matched = Some((view_idx, clause_idx, clause));
                     break;

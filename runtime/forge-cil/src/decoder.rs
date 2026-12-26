@@ -38,6 +38,38 @@ pub enum Instruction {
     /// `0x0A..=0x0D`, `0x13`, `0xFE 0x0E`: Store top stack value into local variable (`stloc.*`).
     StLoc(u16),
 
+    // --- Indirect managed-pointer load/store ---
+    /// `0x46`: Load `int8` indirectly via managed pointer (`ldind.i1`).
+    LdIndI1,
+    /// `0x47`: Load `uint8` / `bool` indirectly via managed pointer (`ldind.u1`).
+    LdIndU1,
+    /// `0x48`: Load `int16` indirectly via managed pointer (`ldind.i2`).
+    LdIndI2,
+    /// `0x49`: Load `uint16` / `char` indirectly via managed pointer (`ldind.u2`).
+    LdIndU2,
+    /// `0x4A`: Load `int32` indirectly via managed pointer (`ldind.i4`).
+    LdIndI4,
+    /// `0x4B`: Load `uint32` indirectly via managed pointer (`ldind.u4`).
+    LdIndU4,
+    /// `0x4C`: Load `int64` indirectly via managed pointer (`ldind.i8`).
+    LdIndI8,
+    /// `0x4D`: Load `native int` indirectly via managed pointer (`ldind.i`).
+    LdIndI,
+    /// `0x50`: Load object reference indirectly via managed pointer (`ldind.ref`).
+    LdIndRef,
+    /// `0x51`: Store object reference indirectly via managed pointer (`stind.ref`).
+    StIndRef,
+    /// `0x52`: Store `int8` / `bool` indirectly via managed pointer (`stind.i1`).
+    StIndI1,
+    /// `0x53`: Store `int16` / `char` indirectly via managed pointer (`stind.i2`).
+    StIndI2,
+    /// `0x54`: Store `int32` indirectly via managed pointer (`stind.i4`).
+    StIndI4,
+    /// `0x55`: Store `int64` indirectly via managed pointer (`stind.i8`).
+    StIndI8,
+    /// `0xDF`: Store `native int` indirectly via managed pointer (`stind.i`).
+    StIndI,
+
     // --- Arithmetic & bitwise ---
     /// `0x58`: Add two values (`add`).
     Add,
@@ -242,6 +274,7 @@ impl Instruction {
 }
 
 impl fmt::Display for Instruction {
+    #[allow(clippy::too_many_lines)]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Nop => f.write_str("nop"),
@@ -257,6 +290,21 @@ impl fmt::Display for Instruction {
             Self::LdLoc(idx) => write!(f, "ldloc {idx}"),
             Self::LdLocA(idx) => write!(f, "ldloca {idx}"),
             Self::StLoc(idx) => write!(f, "stloc {idx}"),
+            Self::LdIndI1 => f.write_str("ldind.i1"),
+            Self::LdIndU1 => f.write_str("ldind.u1"),
+            Self::LdIndI2 => f.write_str("ldind.i2"),
+            Self::LdIndU2 => f.write_str("ldind.u2"),
+            Self::LdIndI4 => f.write_str("ldind.i4"),
+            Self::LdIndU4 => f.write_str("ldind.u4"),
+            Self::LdIndI8 => f.write_str("ldind.i8"),
+            Self::LdIndI => f.write_str("ldind.i"),
+            Self::LdIndRef => f.write_str("ldind.ref"),
+            Self::StIndRef => f.write_str("stind.ref"),
+            Self::StIndI1 => f.write_str("stind.i1"),
+            Self::StIndI2 => f.write_str("stind.i2"),
+            Self::StIndI4 => f.write_str("stind.i4"),
+            Self::StIndI8 => f.write_str("stind.i8"),
+            Self::StIndI => f.write_str("stind.i"),
             Self::Add => f.write_str("add"),
             Self::Sub => f.write_str("sub"),
             Self::Mul => f.write_str("mul"),
@@ -569,6 +617,23 @@ impl CilDecoder {
             0x42 => (Instruction::BgtUn(read_i32(code, offset, 1, opcode)?), 5),
             0x43 => (Instruction::BleUn(read_i32(code, offset, 1, opcode)?), 5),
             0x44 => (Instruction::BltUn(read_i32(code, offset, 1, opcode)?), 5),
+
+            // Indirect managed-pointer load/store
+            0x46 => (Instruction::LdIndI1, 1),
+            0x47 => (Instruction::LdIndU1, 1),
+            0x48 => (Instruction::LdIndI2, 1),
+            0x49 => (Instruction::LdIndU2, 1),
+            0x4A => (Instruction::LdIndI4, 1),
+            0x4B => (Instruction::LdIndU4, 1),
+            0x4C => (Instruction::LdIndI8, 1),
+            0x4D => (Instruction::LdIndI, 1),
+            0x50 => (Instruction::LdIndRef, 1),
+            0x51 => (Instruction::StIndRef, 1),
+            0x52 => (Instruction::StIndI1, 1),
+            0x53 => (Instruction::StIndI2, 1),
+            0x54 => (Instruction::StIndI4, 1),
+            0x55 => (Instruction::StIndI8, 1),
+            0xDF => (Instruction::StIndI, 1),
 
             // Arithmetic & bitwise
             0x58 => (Instruction::Add, 1),
@@ -1095,6 +1160,38 @@ mod tests {
         }
         assert_eq!(decoded[3].instruction.branch_delta(), Some(6));
         assert_eq!(decoded[4].instruction.branch_delta(), Some(-12));
+        Ok(())
+    }
+
+    #[test]
+    fn decodes_indirect_load_and_store_opcodes() -> Result<()> {
+        let code = [
+            0x46, 0x47, 0x48, 0x49, 0x4A, 0x4B, 0x4C, 0x4D, 0x50, 0x51, 0x52, 0x53, 0x54, 0x55,
+            0xDF,
+        ];
+        let decoded = CilDecoder::decode_all(&code)?;
+        let expected = [
+            Instruction::LdIndI1,
+            Instruction::LdIndU1,
+            Instruction::LdIndI2,
+            Instruction::LdIndU2,
+            Instruction::LdIndI4,
+            Instruction::LdIndU4,
+            Instruction::LdIndI8,
+            Instruction::LdIndI,
+            Instruction::LdIndRef,
+            Instruction::StIndRef,
+            Instruction::StIndI1,
+            Instruction::StIndI2,
+            Instruction::StIndI4,
+            Instruction::StIndI8,
+            Instruction::StIndI,
+        ];
+        assert_eq!(decoded.len(), expected.len());
+        for (dec, exp) in decoded.iter().zip(expected) {
+            assert_eq!(dec.instruction, exp);
+            assert_ne!(dec.to_string(), "");
+        }
         Ok(())
     }
 

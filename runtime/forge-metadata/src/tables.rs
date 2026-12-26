@@ -425,6 +425,17 @@ pub struct ParamRow<'a> {
     pub name: &'a str,
 }
 
+/// Decoded row from the `InterfaceImpl` table (`0x09`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InterfaceImplRow {
+    /// 1-based row index.
+    pub row_index: u32,
+    /// Implementing class or interface (`TypeDef` metadata token).
+    pub class: MetadataToken,
+    /// Implemented interface (`TypeDef`, `TypeRef`, or `TypeSpec` token decoded via `TypeDefOrRef`).
+    pub interface: MetadataToken,
+}
+
 /// Decoded row from the `MemberRef` table (`0x0A`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemberRefRow<'a> {
@@ -918,6 +929,44 @@ impl<'a> Metadata<'a> {
         let mut rows = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
         for idx in 1..=count {
             rows.push(self.param(idx)?);
+        }
+        Ok(rows)
+    }
+
+    /// Reads a 1-based row from the `InterfaceImpl` (`0x09`) table.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `row_index` is out of range or malformed.
+    pub fn interface_impl(&self, row_index: u32) -> Result<InterfaceImplRow> {
+        let mut cur = self.row_cursor(TableId::InterfaceImpl, row_index)?;
+        let class_idx = cur.read_index(self.header.table_index_size(TableId::TypeDef))?;
+        let class = if class_idx == 0 {
+            MetadataToken::NULL
+        } else {
+            MetadataToken::for_table(TableId::TypeDef, class_idx)?
+        };
+        let iface_size = self
+            .header
+            .coded_index_size(&[TableId::TypeDef, TableId::TypeRef, TableId::TypeSpec], 2);
+        let interface = decode_type_def_or_ref(cur.read_index(iface_size)?)?;
+        Ok(InterfaceImplRow {
+            row_index,
+            class,
+            interface,
+        })
+    }
+
+    /// Reads all rows in the `InterfaceImpl` (`0x09`) table.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if any row is malformed.
+    pub fn interface_impls(&self) -> Result<Vec<InterfaceImplRow>> {
+        let count = self.row_count(TableId::InterfaceImpl);
+        let mut rows = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
+        for idx in 1..=count {
+            rows.push(self.interface_impl(idx)?);
         }
         Ok(rows)
     }
@@ -1735,6 +1784,105 @@ mod tests {
             MetadataToken::for_table(TableId::MethodDef, 1)?
         );
         assert_eq!(method_specs[0].instantiation, &[0x0A, 0x01, 0x08]);
+        Ok(())
+    }
+
+    #[test]
+    fn parses_interface_impl_rows() -> Result<()> {
+        // #Strings: "\0IGreet\0Greeter\0IDisposable\0System\0"
+        let strings: &[u8] = b"\0IGreet\0Greeter\0IDisposable\0System\0";
+        let off_igreet = 1u16;
+        let off_greeter = 8u16;
+        let off_idisposable = 16u16;
+        let off_system = 28u16;
+
+        let valid: u64 = (1u64 << 0x01) | (1u64 << 0x02) | (1u64 << 0x09);
+
+        let mut tables = Vec::new();
+        tables.extend_from_slice(&0u32.to_le_bytes());
+        tables.push(2);
+        tables.push(0);
+        tables.push(0);
+        tables.push(1);
+        tables.extend_from_slice(&valid.to_le_bytes());
+        tables.extend_from_slice(&0u64.to_le_bytes());
+        tables.extend_from_slice(&1u32.to_le_bytes()); // TypeRef
+        tables.extend_from_slice(&2u32.to_le_bytes()); // TypeDef
+        tables.extend_from_slice(&2u32.to_le_bytes()); // InterfaceImpl
+
+        // TypeRef row 1: System.IDisposable
+        tables.extend_from_slice(&0u16.to_le_bytes());
+        tables.extend_from_slice(&off_idisposable.to_le_bytes());
+        tables.extend_from_slice(&off_system.to_le_bytes());
+
+        // TypeDef row 1: IGreet (interface flag 0x20)
+        tables.extend_from_slice(&0x0000_00A1u32.to_le_bytes());
+        tables.extend_from_slice(&off_igreet.to_le_bytes());
+        tables.extend_from_slice(&0u16.to_le_bytes());
+        tables.extend_from_slice(&0u16.to_le_bytes());
+        tables.extend_from_slice(&1u16.to_le_bytes());
+        tables.extend_from_slice(&1u16.to_le_bytes());
+
+        // TypeDef row 2: Greeter
+        tables.extend_from_slice(&0x0000_0001u32.to_le_bytes());
+        tables.extend_from_slice(&off_greeter.to_le_bytes());
+        tables.extend_from_slice(&0u16.to_le_bytes());
+        tables.extend_from_slice(&0u16.to_le_bytes());
+        tables.extend_from_slice(&1u16.to_le_bytes());
+        tables.extend_from_slice(&1u16.to_le_bytes());
+
+        // InterfaceImpl row 1: class=TypeDef#2, interface=TypeDef#1 ((1<<2)|0 = 4)
+        tables.extend_from_slice(&2u16.to_le_bytes());
+        tables.extend_from_slice(&4u16.to_le_bytes());
+
+        // InterfaceImpl row 2: class=TypeDef#2, interface=TypeRef#1 ((1<<2)|1 = 5)
+        tables.extend_from_slice(&2u16.to_le_bytes());
+        tables.extend_from_slice(&5u16.to_le_bytes());
+
+        let mut root = Vec::new();
+        root.extend_from_slice(&METADATA_ROOT_SIGNATURE.to_le_bytes());
+        root.extend_from_slice(&1u16.to_le_bytes());
+        root.extend_from_slice(&1u16.to_le_bytes());
+        root.extend_from_slice(&0u32.to_le_bytes());
+        root.extend_from_slice(&12u32.to_le_bytes());
+        root.extend_from_slice(b"v4.0.30319\0\0");
+        root.extend_from_slice(&0u16.to_le_bytes());
+        root.extend_from_slice(&2u16.to_le_bytes());
+
+        let header_end = 32 + 12 + 20;
+        let off_tables = header_end;
+        let off_strings = off_tables + tables.len();
+
+        let write_stream_hdr = |buf: &mut Vec<u8>, off: usize, len: usize, name: &[u8]| {
+            buf.extend_from_slice(&(u32::try_from(off).unwrap_or(0)).to_le_bytes());
+            buf.extend_from_slice(&(u32::try_from(len).unwrap_or(0)).to_le_bytes());
+            buf.extend_from_slice(name);
+        };
+        write_stream_hdr(&mut root, off_tables, tables.len(), b"#~\0\0");
+        write_stream_hdr(&mut root, off_strings, strings.len(), b"#Strings\0\0\0\0");
+        root.extend_from_slice(&tables);
+        root.extend_from_slice(strings);
+
+        let parsed_root = MetadataRoot::parse(&root)?;
+        let md = Metadata::parse(parsed_root)?;
+        let impls = md.interface_impls()?;
+        assert_eq!(impls.len(), 2);
+        assert_eq!(
+            impls[0].class,
+            MetadataToken::for_table(TableId::TypeDef, 2)?
+        );
+        assert_eq!(
+            impls[0].interface,
+            MetadataToken::for_table(TableId::TypeDef, 1)?
+        );
+        assert_eq!(
+            impls[1].class,
+            MetadataToken::for_table(TableId::TypeDef, 2)?
+        );
+        assert_eq!(
+            impls[1].interface,
+            MetadataToken::for_table(TableId::TypeRef, 1)?
+        );
         Ok(())
     }
 }

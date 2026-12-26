@@ -1,0 +1,21 @@
+[package]
+name = "forge-corelib"
+description = "Clean-room CoreLib / BCL intrinsic runtime crate for ForgeCLR (String, StringBuilder, List<T>, Monitor, Math, Environment, Console, Object)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+forge-cts = { path = "../forge-cts" }
+forge-eh = { path = "../forge-eh" }
+forge-foundation = { path = "../../crates/forge-foundation" }
+forge-gc = { path = "../forge-gc" }
+forge-metadata = { path = "../forge-metadata" }
+forge-threading = { path = "../forge-threading" }
+
+[lints]
+workspace = true

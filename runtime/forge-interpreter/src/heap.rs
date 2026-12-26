@@ -3,6 +3,7 @@
 
 use core::fmt;
 
+use forge_corelib::{ByRefTarget, CoreValue};
 use forge_foundation::{ForgeError, Result};
 use forge_gc::{GcRef, ManagedValue, MethodHandle};
 use forge_metadata::ElementType;
@@ -31,6 +32,39 @@ pub enum Value {
 }
 
 impl Value {
+    /// Converts a [`CoreValue`] returned by `forge-corelib` back onto the interpreter stack.
+    pub const fn from_core_value(value: CoreValue) -> Self {
+        match value {
+            CoreValue::I32(v) => Self::I32(v),
+            CoreValue::I64(v) => Self::I64(v),
+            CoreValue::Null => Self::Null,
+            CoreValue::ObjectRef(r) => Self::ObjectRef(r),
+            CoreValue::ByRef(ByRefTarget::Local(idx)) => Self::LocalRef(idx),
+            CoreValue::ByRef(ByRefTarget::Arg(idx)) => Self::ArgRef(idx),
+        }
+    }
+
+    /// Converts this interpreter stack [`Value`] into a [`CoreValue`] for `forge-corelib`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `self` is a raw [`Value::MethodPtr`] that cannot be
+    /// passed directly to a `CoreLib` intrinsic.
+    pub fn to_core_value(self) -> Result<CoreValue> {
+        match self {
+            Self::I32(v) => Ok(CoreValue::I32(v)),
+            Self::I64(v) => Ok(CoreValue::I64(v)),
+            Self::Null => Ok(CoreValue::Null),
+            Self::ObjectRef(r) => Ok(CoreValue::ObjectRef(r)),
+            Self::LocalRef(idx) => Ok(CoreValue::ByRef(ByRefTarget::Local(idx))),
+            Self::ArgRef(idx) => Ok(CoreValue::ByRef(ByRefTarget::Arg(idx))),
+            Self::MethodPtr(h) => Err(ForgeError::runtime(
+                509,
+                format!("method pointer {h} cannot be passed as a CoreLib intrinsic argument"),
+            )),
+        }
+    }
+
     /// Converts a heap/storage [`ManagedValue`] onto the `ECMA-335` evaluation stack.
     pub const fn from_managed(value: ManagedValue) -> Self {
         match value {
@@ -163,17 +197,18 @@ impl Value {
             ) | (
                 Self::MethodPtr(_),
                 ElementType::IntPtr | ElementType::UIntPtr,
-            ) | (
-                Self::Null | Self::ObjectRef(_),
-                ElementType::String
-                    | ElementType::Object
-                    | ElementType::Class(_)
-                    | ElementType::SzArray(_)
-                    | ElementType::GenericInst {
-                        is_value_type: false,
-                        ..
-                    },
-            )
+            ) | (Self::LocalRef(_) | Self::ArgRef(_), ElementType::ByRef(_),)
+                | (
+                    Self::Null | Self::ObjectRef(_),
+                    ElementType::String
+                        | ElementType::Object
+                        | ElementType::Class(_)
+                        | ElementType::SzArray(_)
+                        | ElementType::GenericInst {
+                            is_value_type: false,
+                            ..
+                        },
+                )
         )
     }
 

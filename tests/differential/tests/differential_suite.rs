@@ -1930,3 +1930,638 @@ fn diff_16_generics_closed_classes_and_generic_methods_debug_and_release()
     }
     Ok(())
 }
+
+const PHASE6A_INTERFACES_CS: &str = r#"using System;
+
+namespace DiffInterfaces
+{
+    public interface IIdentifiable
+    {
+        string GetId();
+    }
+
+    public interface IGreeter : IIdentifiable
+    {
+        string Greet(string target);
+        int Weight();
+    }
+
+    public class Robot : IGreeter
+    {
+        private readonly string _serial;
+        private readonly int _weight;
+
+        public Robot(string serial, int weight)
+        {
+            _serial = serial;
+            _weight = weight;
+        }
+
+        public string GetId()
+        {
+            return _serial;
+        }
+
+        public string Greet(string target)
+        {
+            return "BEEP:" + _serial + "->" + target;
+        }
+
+        public int Weight()
+        {
+            return _weight;
+        }
+    }
+
+    public class Person : IGreeter
+    {
+        protected readonly string _name;
+
+        public Person(string name)
+        {
+            _name = name;
+        }
+
+        public string GetId()
+        {
+            return "person:" + _name;
+        }
+
+        public virtual string Greet(string target)
+        {
+            return "Hello " + target + " from " + _name;
+        }
+
+        public virtual int Weight()
+        {
+            return 10;
+        }
+    }
+
+    public class FormalPerson : Person
+    {
+        private readonly string _title;
+
+        public FormalPerson(string title, string name)
+            : base(name)
+        {
+            _title = title;
+        }
+
+        public override string Greet(string target)
+        {
+            return "Good day " + target + ", " + _title + " " + _name;
+        }
+
+        public override int Weight()
+        {
+            return 25;
+        }
+    }
+
+    public class Rock
+    {
+        public int Mass;
+        public Rock(int mass) { Mass = mass; }
+    }
+
+    public static class Program
+    {
+        public static string InvokeGreeter(IGreeter g, string who)
+        {
+            return g.GetId() + "|" + g.Greet(who);
+        }
+
+        public static int SumWeights(IGreeter[] greeters)
+        {
+            int total = 0;
+            for (int i = 0; i < greeters.Length; i++)
+            {
+                total = total + greeters[i].Weight();
+            }
+            return total;
+        }
+
+        public static int Main()
+        {
+            IGreeter[] list = new IGreeter[3];
+            list[0] = new Robot("R2", 5);
+            list[1] = new Person("Ada");
+            list[2] = new FormalPerson("Dr.", "Lovelace");
+
+            for (int i = 0; i < list.Length; i++)
+            {
+                Console.WriteLine(InvokeGreeter(list[i], "Forge"));
+            }
+
+            int totalWeight = SumWeights(list);
+            Console.Write("weight=");
+            Console.WriteLine(totalWeight);
+
+            // Interface `is` / `as` checks including inherited interface & super-interface.
+            object o1 = new FormalPerson("Prof.", "Turing");
+            object o2 = new Rock(99);
+            bool isGreeter1 = o1 is IGreeter;
+            bool isId1 = o1 is IIdentifiable;
+            bool isGreeter2 = o2 is IGreeter;
+            IGreeter as1 = o1 as IGreeter;
+            IGreeter as2 = o2 as IGreeter;
+
+            Console.Write("checks=");
+            Console.Write(isGreeter1);
+            Console.Write(",");
+            Console.Write(isId1);
+            Console.Write(",");
+            Console.Write(isGreeter2);
+            Console.Write(",");
+            Console.Write(as1 != null);
+            Console.Write(",");
+            Console.WriteLine(as2 == null);
+
+            if (as1 != null)
+            {
+                Console.WriteLine(as1.Greet("World"));
+            }
+
+            int badCasts = 0;
+            try
+            {
+                IGreeter fail = (IGreeter)o2;
+                Console.WriteLine(fail.Weight());
+            }
+            catch (InvalidCastException)
+            {
+                badCasts = badCasts + 1;
+                Console.WriteLine("caught-iface-cast");
+            }
+
+            return (totalWeight == 40 && isGreeter1 && isId1 && !isGreeter2 && badCasts == 1) ? 0 : 17;
+        }
+    }
+}
+"#;
+
+const PHASE6A_STRING_AND_SB_CS: &str = r#"using System;
+using System.Text;
+
+namespace DiffStringAndSb
+{
+    public static class Program
+    {
+        public static int Main()
+        {
+            string raw = "  Hello, ForgeCLR 2026!  ";
+            string trimmed = raw.Trim();
+            string upper = trimmed.ToUpperInvariant();
+            string lower = trimmed.ToLowerInvariant();
+            string sub1 = trimmed.Substring(7);
+            string sub2 = trimmed.Substring(7, 8);
+
+            Console.WriteLine(trimmed);
+            Console.WriteLine(trimmed.Length);
+            Console.WriteLine(upper);
+            Console.WriteLine(lower);
+            Console.WriteLine(sub1);
+            Console.WriteLine(sub2);
+
+            bool c1 = trimmed.Contains("ForgeCLR");
+            bool c2 = trimmed.Contains("Missing");
+            bool sw = trimmed.StartsWith("Hello");
+            bool ew = trimmed.EndsWith("2026!");
+            int idxStr = trimmed.IndexOf("Forge");
+            int idxMissing = trimmed.IndexOf("XYZ");
+            int idxChar = trimmed.IndexOf('!');
+
+            Console.Write("pred=");
+            Console.Write(c1);
+            Console.Write(",");
+            Console.Write(c2);
+            Console.Write(",");
+            Console.Write(sw);
+            Console.Write(",");
+            Console.Write(ew);
+            Console.Write(",");
+            Console.Write(idxStr);
+            Console.Write(",");
+            Console.Write(idxMissing);
+            Console.Write(",");
+            Console.WriteLine(idxChar);
+
+            string built = "Forge" + "CLR";
+            bool eqOp = built == sub2;
+            bool neqOp = built != "Other";
+            bool eqStatic = string.Equals(built, sub2);
+            bool eqInst = built.Equals(sub2);
+            Console.Write("eq=");
+            Console.Write(eqOp);
+            Console.Write(",");
+            Console.Write(neqOp);
+            Console.Write(",");
+            Console.Write(eqStatic);
+            Console.Write(",");
+            Console.WriteLine(eqInst);
+
+            int oobCaught = 0;
+            try
+            {
+                string bad = trimmed.Substring(100);
+                Console.WriteLine(bad);
+            }
+            catch (ArgumentOutOfRangeException)
+            {
+                oobCaught = oobCaught + 1;
+                Console.WriteLine("caught-substr-oob-1");
+            }
+
+            try
+            {
+                string bad2 = trimmed.Substring(5, 50);
+                Console.WriteLine(bad2);
+            }
+            catch (ArgumentOutOfRangeException)
+            {
+                oobCaught = oobCaught + 1;
+                Console.WriteLine("caught-substr-oob-2");
+            }
+
+            // StringBuilder loop assembly
+            StringBuilder sb = new StringBuilder("Items:");
+            for (int i = 1; i <= 5; i++)
+            {
+                if (i > 1)
+                {
+                    sb.Append(',');
+                }
+                sb.Append(i);
+            }
+            sb.Append(" ok=");
+            sb.Append(true);
+            sb.Append(" big=");
+            sb.Append(123456789012L);
+            int sbLen = sb.Length;
+            string assembled = sb.ToString();
+            Console.WriteLine(assembled);
+            Console.Write("sbLen=");
+            Console.WriteLine(sbLen);
+
+            sb.Clear();
+            sb.AppendLine("LineA");
+            sb.Append("LineB");
+            sb.AppendLine();
+            string multi = sb.ToString();
+            string expectedMulti = "LineA" + Environment.NewLine + "LineB" + Environment.NewLine;
+            bool nlMatch = multi == expectedMulti;
+            Console.Write("nlMatch=");
+            Console.WriteLine(nlMatch);
+            Console.Write(multi);
+
+            return (oobCaught == 2 && nlMatch && eqOp && neqOp && eqStatic && eqInst && idxStr == 7) ? 0 : 18;
+        }
+    }
+}
+"#;
+
+const PHASE6A_LIST_AND_GC_CS: &str = r#"using System;
+using System.Collections.Generic;
+
+namespace DiffListAndGc
+{
+    public class Tag
+    {
+        public string Label;
+        public int Id;
+
+        public Tag(string label, int id)
+        {
+            Label = label;
+            Id = id;
+        }
+    }
+
+    public static class Program
+    {
+        public static int Main()
+        {
+            List<int> nums = new List<int>(4);
+            for (int i = 1; i <= 6; i++)
+            {
+                nums.Add(i * 10);
+            }
+            nums[2] = 999; // replace 30 with 999
+            nums.RemoveAt(0); // remove 10 -> [20, 999, 40, 50, 60]
+
+            int sum = 0;
+            for (int i = 0; i < nums.Count; i++)
+            {
+                sum = sum + nums[i];
+            }
+            bool has999 = nums.Contains(999);
+            bool has10 = nums.Contains(10);
+            Console.Write("nums=");
+            Console.Write(nums.Count);
+            Console.Write(",");
+            Console.Write(sum);
+            Console.Write(",");
+            Console.Write(has999);
+            Console.Write(",");
+            Console.WriteLine(has10);
+
+            // List<string> + List<Tag> under heavy GC stress!
+            List<string> words = new List<string>();
+            List<Tag> tags = new List<Tag>();
+            for (int i = 0; i < 12; i++)
+            {
+                string label = "item-" + i.ToString();
+                words.Add(label);
+                tags.Add(new Tag(label, i * 3));
+            }
+
+            // Allocate heavy temporary garbage to trigger multiple mark-sweep GC cycles.
+            for (int g = 0; g < 600; g++)
+            {
+                Tag temp = new Tag("garbage", g);
+                if (temp.Id < 0)
+                {
+                    Console.WriteLine(temp.Label);
+                }
+            }
+
+            bool hasItem7 = words.Contains("item-" + "7");
+            bool hasMissing = words.Contains("nope");
+            words.RemoveAt(0); // remove "item-0"
+            words[0] = "updated-1";
+
+            Console.Write("words=");
+            Console.Write(words.Count);
+            Console.Write(",");
+            Console.Write(words[0]);
+            Console.Write(",");
+            Console.Write(words[words.Count - 1]);
+            Console.Write(",");
+            Console.Write(hasItem7);
+            Console.Write(",");
+            Console.WriteLine(hasMissing);
+
+            int tagSum = 0;
+            for (int i = 0; i < tags.Count; i++)
+            {
+                tagSum = tagSum + tags[i].Id;
+            }
+            Console.Write("tags=");
+            Console.Write(tags.Count);
+            Console.Write(",");
+            Console.Write(tags[5].Label);
+            Console.Write(",");
+            Console.WriteLine(tagSum);
+
+            int oobCount = 0;
+            try
+            {
+                int bad = nums[99];
+                Console.WriteLine(bad);
+            }
+            catch (ArgumentOutOfRangeException)
+            {
+                oobCount = oobCount + 1;
+                Console.WriteLine("caught-list-get-oob");
+            }
+
+            try
+            {
+                nums[-1] = 5;
+            }
+            catch (ArgumentOutOfRangeException)
+            {
+                oobCount = oobCount + 1;
+                Console.WriteLine("caught-list-set-oob");
+            }
+
+            nums.Clear();
+            Console.Write("cleared=");
+            Console.WriteLine(nums.Count);
+
+            return (sum == 1169 && has999 && !has10 && hasItem7 && !hasMissing && tagSum == 198 && oobCount == 2 && nums.Count == 0)
+                ? 0
+                : 19;
+        }
+    }
+}
+"#;
+
+const PHASE6A_MONITOR_AND_MATH_CS: &str = r#"using System;
+using System.Threading;
+
+namespace DiffMonitorAndMath
+{
+    public static class Program
+    {
+        public static int NestedLockWork(object gate, int depth)
+        {
+            lock (gate)
+            {
+                if (depth <= 1)
+                {
+                    return Monitor.IsEntered(gate) ? 1 : 0;
+                }
+                return 1 + NestedLockWork(gate, depth - 1);
+            }
+        }
+
+        public static int Main()
+        {
+            object gate = new object();
+            bool before = Monitor.IsEntered(gate);
+            int depthSum = NestedLockWork(gate, 4);
+            bool after = Monitor.IsEntered(gate);
+
+            Console.Write("nested=");
+            Console.Write(before);
+            Console.Write(",");
+            Console.Write(depthSum);
+            Console.Write(",");
+            Console.WriteLine(after);
+
+            // Exception inside `lock` must release the monitor via `finally`!
+            int caughtInside = 0;
+            try
+            {
+                lock (gate)
+                {
+                    if (Monitor.IsEntered(gate))
+                    {
+                        throw new Exception("boom-inside-lock");
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                caughtInside = 1;
+                Console.WriteLine(ex.Message);
+            }
+
+            bool afterEx = Monitor.IsEntered(gate);
+            int reacquired = 0;
+            lock (gate)
+            {
+                if (Monitor.IsEntered(gate))
+                {
+                    reacquired = 1;
+                }
+            }
+
+            // Calling Monitor.Exit without holding lock throws SynchronizationLockException.
+            int syncFault = 0;
+            try
+            {
+                Monitor.Exit(gate);
+            }
+            catch (SynchronizationLockException)
+            {
+                syncFault = 1;
+                Console.WriteLine("caught-sync-lock");
+            }
+
+            // Calling Monitor.Enter(null) throws ArgumentNullException.
+            int nullFault = 0;
+            try
+            {
+                Monitor.Enter(null);
+            }
+            catch (ArgumentNullException)
+            {
+                nullFault = 1;
+                Console.WriteLine("caught-monitor-null");
+            }
+
+            Console.Write("lockState=");
+            Console.Write(afterEx);
+            Console.Write(",");
+            Console.Write(reacquired);
+            Console.Write(",");
+            Console.Write(syncFault);
+            Console.Write(",");
+            Console.WriteLine(nullFault);
+
+            // System.Math intrinsics
+            int a32 = Math.Abs(-42);
+            long a64 = Math.Abs(-9000000000123L);
+            int min32 = Math.Min(17, -9);
+            long min64 = Math.Min(10000000000L, -5000000000L);
+            int max32 = Math.Max(17, -9);
+            long max64 = Math.Max(10000000000L, -5000000000L);
+            int cl32a = Math.Clamp(-5, 0, 100);
+            int cl32b = Math.Clamp(50, 0, 100);
+            int cl32c = Math.Clamp(250, 0, 100);
+            long cl64 = Math.Clamp(50000000000L, -10L, 9999999999L);
+
+            Console.Write("math32=");
+            Console.Write(a32);
+            Console.Write(",");
+            Console.Write(min32);
+            Console.Write(",");
+            Console.Write(max32);
+            Console.Write(",");
+            Console.Write(cl32a);
+            Console.Write(",");
+            Console.Write(cl32b);
+            Console.Write(",");
+            Console.WriteLine(cl32c);
+
+            Console.Write("math64=");
+            Console.Write(a64);
+            Console.Write(",");
+            Console.Write(min64);
+            Console.Write(",");
+            Console.Write(max64);
+            Console.Write(",");
+            Console.WriteLine(cl64);
+
+            // Object.ReferenceEquals
+            object other = new object();
+            bool refSame = object.ReferenceEquals(gate, gate);
+            bool refDiff = object.ReferenceEquals(gate, other);
+            Console.Write("refEq=");
+            Console.Write(refSame);
+            Console.Write(",");
+            Console.WriteLine(refDiff);
+
+            return (!before
+                && depthSum == 4
+                && !after
+                && caughtInside == 1
+                && !afterEx
+                && reacquired == 1
+                && syncFault == 1
+                && nullFault == 1
+                && a32 == 42
+                && a64 == 9000000000123L
+                && cl32a == 0
+                && cl32b == 50
+                && cl32c == 100
+                && cl64 == 9999999999L
+                && refSame
+                && !refDiff)
+                ? 0
+                : 20;
+        }
+    }
+}
+"#;
+
+#[test]
+fn diff_17_interfaces_dispatch_inheritance_and_casts_debug_and_release()
+-> Result<(), Box<dyn Error>> {
+    let runner = DifferentialRunner::new();
+    for config in BuildConfiguration::all() {
+        let outcome =
+            runner.compare_csharp_source("DiffInterfaces", PHASE6A_INTERFACES_CS, config)?;
+        assert_differential_parity(&outcome)?;
+        assert_eq!(outcome.dotnet_exit_code, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn diff_18_string_and_stringbuilder_corelib_debug_and_release() -> Result<(), Box<dyn Error>> {
+    let runner = DifferentialRunner::new();
+    for config in BuildConfiguration::all() {
+        let outcome =
+            runner.compare_csharp_source("DiffStringAndSb", PHASE6A_STRING_AND_SB_CS, config)?;
+        assert_differential_parity(&outcome)?;
+        assert_eq!(outcome.dotnet_exit_code, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn diff_19_list_generic_operations_and_gc_survival_debug_and_release() -> Result<(), Box<dyn Error>>
+{
+    let gc_config = ExecutionConfig::new()
+        .with_max_steps(2_000_000)
+        .with_max_heap_objects(4_096)
+        .with_gc_collection_threshold(Some(64));
+    let runner = DifferentialRunner::new().with_config(gc_config);
+    for config in BuildConfiguration::all() {
+        let outcome =
+            runner.compare_csharp_source("DiffListAndGc", PHASE6A_LIST_AND_GC_CS, config)?;
+        assert_differential_parity(&outcome)?;
+        assert_eq!(outcome.dotnet_exit_code, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn diff_20_monitor_lock_reentrancy_exception_release_and_math_debug_and_release()
+-> Result<(), Box<dyn Error>> {
+    let runner = DifferentialRunner::new();
+    for config in BuildConfiguration::all() {
+        let outcome = runner.compare_csharp_source(
+            "DiffMonitorAndMath",
+            PHASE6A_MONITOR_AND_MATH_CS,
+            config,
+        )?;
+        assert_differential_parity(&outcome)?;
+        assert_eq!(outcome.dotnet_exit_code, 0);
+    }
+    Ok(())
+}
