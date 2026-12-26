@@ -1,0 +1,482 @@
+//! Live accessibility session tracking focus, value, toggle, and modal dialog changes
+//! and producing Windows UI Automation snapshots.
+
+use forge_ui_core::{AccessibilityTree, AccessibleNode, AccessibleRole, NodeId};
+use forge_windows::{UiaControlKind, UiaSnapshot, uia_clients_are_listening, uia_control_type_id};
+use serde::{Deserialize, Serialize};
+
+/// Maps an OS-independent [`AccessibleRole`] to its Windows UI Automation [`UiaControlKind`].
+pub const fn role_to_uia_control_kind(role: AccessibleRole) -> UiaControlKind {
+    match role {
+        AccessibleRole::Window => UiaControlKind::Window,
+        AccessibleRole::Group => UiaControlKind::Group,
+        AccessibleRole::Button => UiaControlKind::Button,
+        AccessibleRole::Text => UiaControlKind::Text,
+        AccessibleRole::TextInput => UiaControlKind::Edit,
+        AccessibleRole::CheckBox => UiaControlKind::CheckBox,
+        AccessibleRole::ToggleSwitch => UiaControlKind::ToggleSwitch,
+        AccessibleRole::ProgressBar => UiaControlKind::ProgressBar,
+        AccessibleRole::ScrollArea => UiaControlKind::ScrollArea,
+        AccessibleRole::Dialog => UiaControlKind::Dialog,
+    }
+}
+
+/// Maps an OS-independent [`AccessibleRole`] to its native Windows `UIA_*ControlTypeId` value.
+pub const fn role_to_uia_control_type_id(role: AccessibleRole) -> i32 {
+    uia_control_type_id(role_to_uia_control_kind(role))
+}
+
+/// Live accessibility change announcement emitted by [`AccessibilitySession::update_tree`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AccessibilityEvent {
+    /// Keyboard focus moved to another node or was cleared.
+    FocusChanged {
+        /// Newly focused node identifier, if any.
+        node_id: Option<NodeId>,
+        /// Role of the newly focused node, if any.
+        role: Option<AccessibleRole>,
+        /// Accessible name of the newly focused node, if any.
+        name: Option<String>,
+    },
+    /// A control's textual value changed (e.g., `TextInput`, `ProgressBar`, `ScrollArea`).
+    ValueChanged {
+        /// Node identifier whose value changed.
+        node_id: NodeId,
+        /// Accessible name of the node.
+        name: String,
+        /// Updated textual value.
+        value: Option<String>,
+    },
+    /// A binary toggle or checkbox control changed its checked state.
+    CheckedChanged {
+        /// Node identifier whose checked state changed.
+        node_id: NodeId,
+        /// Role (`CheckBox` or `ToggleSwitch`).
+        role: AccessibleRole,
+        /// Accessible name of the control.
+        name: String,
+        /// New checked state.
+        checked: bool,
+    },
+    /// A modal [`AccessibleRole::Dialog`] became active.
+    DialogOpened {
+        /// Dialog node identifier.
+        node_id: NodeId,
+        /// Dialog title/name.
+        name: String,
+    },
+    /// A previously active [`AccessibleRole::Dialog`] was dismissed.
+    DialogClosed {
+        /// Previously active dialog title/name.
+        name: String,
+    },
+}
+
+/// Deterministic inspection and validation summary of the active [`AccessibilityTree`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccessibilityReport {
+    /// Total number of nodes in the accessibility tree.
+    pub node_count: usize,
+    /// `true` when the tree passes structural validation and has no invalid interactive nodes.
+    pub valid: bool,
+    /// Distinct [`AccessibleRole`]s present in the tree.
+    pub roles_present: Vec<AccessibleRole>,
+    /// Currently focused node identifier, if any.
+    pub focused_node: Option<NodeId>,
+    /// Interactive nodes whose computed bounding rectangle is empty (`width <= 0 || height <= 0`).
+    pub empty_bounds_nodes: Vec<NodeId>,
+    /// Interactive nodes missing a non-empty accessible `name`.
+    pub unnamed_interactive_nodes: Vec<NodeId>,
+}
+
+impl AccessibilityReport {
+    /// Returns `true` if `role` is present in the inspected tree.
+    pub fn has_role(&self, role: AccessibleRole) -> bool {
+        self.roles_present.contains(&role)
+    }
+}
+
+/// Stateful accessibility bridge managing the latest [`AccessibilityTree`], live change
+/// announcements, and Windows UI Automation [`UiaSnapshot`] generation.
+#[derive(Debug, Clone)]
+pub struct AccessibilitySession {
+    window_title: String,
+    tree: Option<AccessibilityTree>,
+    announcements: Vec<AccessibilityEvent>,
+    update_count: u64,
+}
+
+impl AccessibilitySession {
+    /// Creates a new [`AccessibilitySession`] for a window titled `window_title`.
+    pub fn new(window_title: impl Into<String>) -> Self {
+        Self {
+            window_title: window_title.into(),
+            tree: None,
+            announcements: Vec::new(),
+            update_count: 0,
+        }
+    }
+
+    /// Returns the window title associated with this accessibility session.
+    pub fn window_title(&self) -> &str {
+        &self.window_title
+    }
+
+    /// Returns the latest synchronized [`AccessibilityTree`], if any frame has been published.
+    pub const fn tree(&self) -> Option<&AccessibilityTree> {
+        self.tree.as_ref()
+    }
+
+    /// Returns the number of nodes in the latest [`AccessibilityTree`] (`0` if none yet).
+    pub fn node_count(&self) -> usize {
+        self.tree.as_ref().map_or(0, AccessibilityTree::len)
+    }
+
+    /// Returns the total number of tree updates applied to this session.
+    pub const fn update_count(&self) -> u64 {
+        self.update_count
+    }
+
+    /// Returns all accumulated [`AccessibilityEvent`] announcements.
+    pub fn announcements(&self) -> &[AccessibilityEvent] {
+        &self.announcements
+    }
+
+    /// Drains and returns all accumulated [`AccessibilityEvent`] announcements.
+    pub fn take_announcements(&mut self) -> Vec<AccessibilityEvent> {
+        core::mem::take(&mut self.announcements)
+    }
+
+    /// Queries Windows UI Automation (`UiaClientsAreListening`) to check whether any
+    /// assistive-technology client is currently attached.
+    pub fn uia_clients_listening() -> bool {
+        uia_clients_are_listening()
+    }
+
+    /// Replaces the active [`AccessibilityTree`], diffs it against the prior snapshot to
+    /// emit live [`AccessibilityEvent`] announcements, and returns the newly emitted events.
+    pub fn update_tree(&mut self, next_tree: AccessibilityTree) -> Vec<AccessibilityEvent> {
+        let mut emitted = Vec::new();
+        if let Some(prev) = &self.tree {
+            diff_trees(prev, &next_tree, &mut emitted);
+        } else if let Some(focused) = next_tree.focused_node() {
+            emitted.push(AccessibilityEvent::FocusChanged {
+                node_id: Some(focused.id),
+                role: Some(focused.role),
+                name: Some(focused.name.clone()),
+            });
+        }
+
+        self.announcements.extend(emitted.iter().cloned());
+        self.tree = Some(next_tree);
+        self.update_count = self.update_count.saturating_add(1);
+        emitted
+    }
+
+    /// Produces a [`UiaSnapshot`] suitable for publishing to `forge-windows` / `forge-win32`'s
+    /// `WM_GETOBJECT` UIA COM provider.
+    pub fn to_uia_snapshot(&self) -> UiaSnapshot {
+        let Some(tree) = &self.tree else {
+            return UiaSnapshot::new(&self.window_title);
+        };
+        let focused = tree.focused_node();
+        UiaSnapshot {
+            window_name: self.window_title.clone(),
+            focused_name: focused.map(|node| node.name.clone()),
+            focused_kind: focused.map(|node| role_to_uia_control_kind(node.role)),
+            focused_value: focused.and_then(|node| node.value.clone()),
+            node_count: tree.len(),
+            enabled: tree.root_node().is_none_or(|root| root.enabled),
+        }
+    }
+
+    /// Runs deterministic accessibility validation against the latest [`AccessibilityTree`].
+    pub fn inspect(&self) -> AccessibilityReport {
+        let Some(tree) = &self.tree else {
+            return AccessibilityReport {
+                node_count: 0,
+                valid: false,
+                roles_present: Vec::new(),
+                focused_node: None,
+                empty_bounds_nodes: Vec::new(),
+                unnamed_interactive_nodes: Vec::new(),
+            };
+        };
+
+        let mut roles_present = Vec::new();
+        let mut empty_bounds_nodes = Vec::new();
+        let mut unnamed_interactive_nodes = Vec::new();
+
+        for node in &tree.nodes {
+            if !roles_present.contains(&node.role) {
+                roles_present.push(node.role);
+            }
+            if is_interactive_role(node.role) {
+                if node.bounds.is_empty() {
+                    empty_bounds_nodes.push(node.id);
+                }
+                if node.name.trim().is_empty() {
+                    unnamed_interactive_nodes.push(node.id);
+                }
+            }
+        }
+
+        let valid = tree.validate()
+            && empty_bounds_nodes.is_empty()
+            && unnamed_interactive_nodes.is_empty();
+
+        AccessibilityReport {
+            node_count: tree.len(),
+            valid,
+            roles_present,
+            focused_node: tree.focused_node().map(|node| node.id),
+            empty_bounds_nodes,
+            unnamed_interactive_nodes,
+        }
+    }
+}
+
+const fn is_interactive_role(role: AccessibleRole) -> bool {
+    matches!(
+        role,
+        AccessibleRole::Button
+            | AccessibleRole::TextInput
+            | AccessibleRole::CheckBox
+            | AccessibleRole::ToggleSwitch
+            | AccessibleRole::Dialog
+    )
+}
+
+fn diff_trees(
+    prev: &AccessibilityTree,
+    next: &AccessibilityTree,
+    out: &mut Vec<AccessibilityEvent>,
+) {
+    let prev_focus = prev.focused_node();
+    let next_focus = next.focused_node();
+    let focus_changed = match (prev_focus, next_focus) {
+        (None, None) => false,
+        (Some(a), Some(b)) => a.id != b.id || a.name != b.name || a.role != b.role,
+        _ => true,
+    };
+    if focus_changed {
+        out.push(AccessibilityEvent::FocusChanged {
+            node_id: next_focus.map(|n| n.id),
+            role: next_focus.map(|n| n.role),
+            name: next_focus.map(|n| n.name.clone()),
+        });
+    }
+
+    for next_node in &next.nodes {
+        if let Some(prev_node) = find_matching_node(prev, next_node) {
+            if prev_node.checked != next_node.checked
+                && let Some(checked) = next_node.checked
+            {
+                out.push(AccessibilityEvent::CheckedChanged {
+                    node_id: next_node.id,
+                    role: next_node.role,
+                    name: next_node.name.clone(),
+                    checked,
+                });
+            }
+            if prev_node.value != next_node.value
+                && matches!(
+                    next_node.role,
+                    AccessibleRole::TextInput | AccessibleRole::ProgressBar
+                )
+            {
+                out.push(AccessibilityEvent::ValueChanged {
+                    node_id: next_node.id,
+                    name: next_node.name.clone(),
+                    value: next_node.value.clone(),
+                });
+            }
+        }
+    }
+
+    let prev_dialogs = prev.nodes_by_role(AccessibleRole::Dialog);
+    let next_dialogs = next.nodes_by_role(AccessibleRole::Dialog);
+    for dialog in &next_dialogs {
+        if !prev_dialogs.iter().any(|old| old.name == dialog.name) {
+            out.push(AccessibilityEvent::DialogOpened {
+                node_id: dialog.id,
+                name: dialog.name.clone(),
+            });
+        }
+    }
+    for old_dialog in &prev_dialogs {
+        if !next_dialogs.iter().any(|cur| cur.name == old_dialog.name) {
+            out.push(AccessibilityEvent::DialogClosed {
+                name: old_dialog.name.clone(),
+            });
+        }
+    }
+}
+
+fn find_matching_node<'a>(
+    tree: &'a AccessibilityTree,
+    target: &AccessibleNode,
+) -> Option<&'a AccessibleNode> {
+    if let Some(by_id) = tree.node(target.id)
+        && by_id.role == target.role
+        && by_id.name == target.name
+    {
+        return Some(by_id);
+    }
+    tree.nodes
+        .iter()
+        .find(|candidate| candidate.role == target.role && candidate.name == target.name)
+}
+
+#[cfg(test)]
+mod tests {
+    use forge_ui_core::Rect;
+
+    use super::*;
+
+    fn sample_tree(
+        focused_input: bool,
+        text_value: &str,
+        checked: bool,
+        with_dialog: bool,
+    ) -> AccessibilityTree {
+        let root_id = NodeId::new(0);
+        let input_id = NodeId::new(1);
+        let check_id = NodeId::new(2);
+        let dialog_id = NodeId::new(3);
+
+        let mut children = vec![input_id, check_id];
+        if with_dialog {
+            children.push(dialog_id);
+        }
+
+        let mut nodes = vec![
+            AccessibleNode {
+                id: root_id,
+                role: AccessibleRole::Window,
+                name: String::from("FORGE Gallery"),
+                value: None,
+                bounds: Rect::new(0.0, 0.0, 960.0, 700.0),
+                enabled: true,
+                focused: false,
+                checked: None,
+                children,
+            },
+            AccessibleNode {
+                id: input_id,
+                role: AccessibleRole::TextInput,
+                name: String::from("Message"),
+                value: Some(text_value.to_owned()),
+                bounds: Rect::new(24.0, 80.0, 320.0, 36.0),
+                enabled: true,
+                focused: focused_input,
+                checked: None,
+                children: Vec::new(),
+            },
+            AccessibleNode {
+                id: check_id,
+                role: AccessibleRole::CheckBox,
+                name: String::from("Show Banner"),
+                value: None,
+                bounds: Rect::new(24.0, 130.0, 160.0, 30.0),
+                enabled: true,
+                focused: false,
+                checked: Some(checked),
+                children: Vec::new(),
+            },
+        ];
+
+        if with_dialog {
+            nodes.push(AccessibleNode {
+                id: dialog_id,
+                role: AccessibleRole::Dialog,
+                name: String::from("Confirm"),
+                value: Some(String::from("Save changes?")),
+                bounds: Rect::new(240.0, 200.0, 420.0, 200.0),
+                enabled: true,
+                focused: false,
+                checked: None,
+                children: Vec::new(),
+            });
+        }
+
+        AccessibilityTree::new(root_id, nodes)
+    }
+
+    #[test]
+    fn session_tracks_focus_value_toggle_and_dialog_announcements() {
+        let mut session = AccessibilitySession::new("FORGE Gallery");
+
+        // Initial snapshot.
+        let init_events = session.update_tree(sample_tree(false, "", false, false));
+        assert_eq!(init_events, Vec::new());
+        let report = session.inspect();
+        assert!(report.valid);
+        assert_eq!(report.node_count, 3);
+        assert!(report.has_role(AccessibleRole::TextInput));
+        assert!(report.has_role(AccessibleRole::CheckBox));
+
+        // Focus text input, enter text, toggle checkbox, and open modal dialog.
+        let events = session.update_tree(sample_tree(true, "FORGE 9B", true, true));
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            AccessibilityEvent::FocusChanged {
+                role: Some(AccessibleRole::TextInput),
+                ..
+            }
+        )));
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            AccessibilityEvent::ValueChanged { value: Some(v), .. } if v == "FORGE 9B"
+        )));
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            AccessibilityEvent::CheckedChanged {
+                role: AccessibleRole::CheckBox,
+                checked: true,
+                ..
+            }
+        )));
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            AccessibilityEvent::DialogOpened { name, .. } if name == "Confirm"
+        )));
+
+        // UIA snapshot reflects live focus and node count.
+        let snap = session.to_uia_snapshot();
+        assert_eq!(snap.window_name, "FORGE Gallery");
+        assert_eq!(snap.focused_name.as_deref(), Some("Message"));
+        assert_eq!(snap.focused_kind, Some(UiaControlKind::Edit));
+        assert_eq!(snap.focused_value.as_deref(), Some("FORGE 9B"));
+        assert_eq!(snap.node_count, 4);
+
+        // Close dialog -> DialogClosed emitted.
+        let close_events = session.update_tree(sample_tree(true, "FORGE 9B", true, false));
+        assert!(close_events.iter().any(|ev| matches!(
+            ev,
+            AccessibilityEvent::DialogClosed { name } if name == "Confirm"
+        )));
+    }
+
+    #[test]
+    fn role_to_uia_control_type_id_mapping_is_valid() {
+        assert_eq!(role_to_uia_control_type_id(AccessibleRole::Button), 50000);
+        assert_eq!(role_to_uia_control_type_id(AccessibleRole::CheckBox), 50002);
+        assert_eq!(
+            role_to_uia_control_type_id(AccessibleRole::TextInput),
+            50004
+        );
+        assert_eq!(
+            role_to_uia_control_type_id(AccessibleRole::ProgressBar),
+            50012
+        );
+        assert_eq!(role_to_uia_control_type_id(AccessibleRole::Text), 50020);
+        assert_eq!(role_to_uia_control_type_id(AccessibleRole::Group), 50026);
+        assert_eq!(role_to_uia_control_type_id(AccessibleRole::Window), 50032);
+        assert_eq!(
+            role_to_uia_control_type_id(AccessibleRole::ScrollArea),
+            50033
+        );
+        let _listening = AccessibilitySession::uia_clients_listening();
+    }
+}

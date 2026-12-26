@@ -1,9 +1,11 @@
-//! OS-independent UI geometry, layout engine, display list, and input state machine
-//! for **FORGE** desktop applications (ADR-004).
+//! OS-independent UI geometry, layout engine, display list, scroll/text-editing state,
+//! input state machine, and accessibility tree model for **FORGE** desktop applications
+//! (ADR-004).
 //!
 //! `forge-ui-core` sits in Layer 5 (`desktop/`) and is strictly `#![forbid(unsafe_code)]`
-//! with zero OS or rendering-backend dependencies, making all layout, clipping,
-//! hit-testing, and interaction logic deterministically unit-testable without a window.
+//! with zero OS or rendering-backend dependencies, making all layout, clipping, scrolling,
+//! text editing, hit-testing, and accessibility logic deterministically unit-testable
+//! without a window.
 //!
 //! # Examples
 //!
@@ -36,15 +38,21 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod accessibility;
 pub mod draw;
 pub mod geometry;
 pub mod input;
 pub mod layout;
+pub mod scroll;
+pub mod text_edit;
 
+pub use accessibility::{AccessibilityTree, AccessibleNode, AccessibleRole};
 pub use draw::{DisplayList, DrawCommand, TextAlign, TextStyleId};
 pub use geometry::{Color, CornerRadius, Edges, Point, Rect, Size};
-pub use input::{InputState, InteractiveNode, KeyEvent, PointerEvent, UiEvent};
+pub use input::{InputState, InteractiveNode, KeyEvent, Modifiers, PointerEvent, UiEvent};
 pub use layout::{
     ComputedLayout, CrossAlign, EstimatedTextMeasurer, InteractionMode, LayoutEngine, LayoutEntry,
     LayoutKind, LayoutStyle, Length, NodeId, TextMeasurer, UiNode, UiTree,
 };
+pub use scroll::{ScrollState, ScrollThumbMetrics};
+pub use text_edit::{Clipboard, MockClipboard, TextEditState};

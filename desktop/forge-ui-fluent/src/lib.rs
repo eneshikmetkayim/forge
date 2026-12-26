@@ -2,13 +2,14 @@
 //! **FORGE** desktop applications (ADR-004).
 //!
 //! `forge-ui-fluent` compiles declarative [`Widget`] trees into `forge-ui-core` retained
-//! layouts and [`DrawCommand`](forge_ui_core::DrawCommand) display lists without any OS
+//! layouts, [`DrawCommand`](forge_ui_core::DrawCommand) display lists, and synchronized
+//! [`AccessibilityTree`](forge_ui_core::AccessibilityTree) snapshots without any OS
 //! dependency or `unsafe` code.
 //!
 //! # Examples
 //!
 //! ```
-//! use forge_ui_core::{EstimatedTextMeasurer, InputState, Size};
+//! use forge_ui_core::{AccessibleRole, EstimatedTextMeasurer, InputState, Size};
 //! use forge_ui_fluent::{ButtonVariant, ComponentTree, FluentTheme, TextStyle, Widget};
 //!
 //! let tree = ComponentTree::new(Widget::card(vec![
@@ -22,7 +23,7 @@
 //!     &EstimatedTextMeasurer,
 //! );
 //! assert!(scene.rect_by_key("run_btn").is_some());
-//! assert!(!scene.commands.is_empty());
+//! assert!(scene.accessibility.has_role(AccessibleRole::Button));
 //! ```
 
 #![forbid(unsafe_code)]
@@ -32,7 +33,7 @@ pub mod scene;
 pub mod theme;
 pub mod widget;
 
-pub use scene::{BuiltScene, build_scene};
+pub use scene::{BuiltScene, ScrollViewMetrics, build_scene};
 pub use theme::{
     FluentCornerRadius, FluentSpacing, FluentTheme, FontWeight, TextStyle, TextStyleMetrics,
     ThemeMode,

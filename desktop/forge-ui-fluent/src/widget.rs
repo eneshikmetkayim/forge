@@ -1,6 +1,9 @@
 //! Declarative Fluent 2 component builders (`Widget` and `ComponentTree`).
 
-use forge_ui_core::{Color, CrossAlign, Edges, InputState, Length, Size, TextAlign, TextMeasurer};
+use forge_ui_core::{
+    Color, CrossAlign, Edges, InputState, Length, ScrollState, Size, TextAlign, TextEditState,
+    TextMeasurer,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::scene::{BuiltScene, build_scene};
@@ -19,15 +22,15 @@ pub enum ButtonVariant {
     Subtle,
 }
 
-/// Resolved interactive visual state for a Fluent 2 button.
+/// Resolved interactive visual state for a Fluent 2 button or control.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ButtonVisualState {
     /// Resting enabled appearance.
     Normal,
-    /// Pointer hovering over the enabled button.
+    /// Pointer hovering over the enabled control.
     Hovered,
-    /// Pointer actively pressed on the enabled button.
+    /// Pointer actively pressed on the enabled control.
     Pressed,
     /// Non-interactive disabled appearance.
     Disabled,
@@ -125,6 +128,28 @@ pub enum Widget {
         /// Whether children are clipped to this container's bounds.
         clip: bool,
     },
+    /// Layered overlay stack (used to place modal dialogs above base page content).
+    Overlay {
+        /// Child layers painted back-to-front.
+        children: Vec<Self>,
+    },
+    /// Vertically scrollable viewport with clipping and Fluent 2 scrollbar thumb.
+    ScrollView {
+        /// Scrollable child widgets laid out vertically.
+        children: Vec<Self>,
+        /// Current scroll state (offset, content height, viewport height).
+        scroll: ScrollState,
+        /// Spacing between consecutive children in DIPs.
+        gap: f32,
+        /// Inner content padding in DIPs.
+        padding: Edges,
+        /// Width sizing behavior.
+        width: Length,
+        /// Height sizing behavior.
+        height: Length,
+        /// Optional stable scroll-area key.
+        key: Option<String>,
+    },
     /// Elevated rounded Fluent 2 surface container.
     Card {
         /// Child widgets arranged vertically inside the card.
@@ -165,6 +190,68 @@ pub enum Widget {
         key: Option<String>,
         /// Width sizing behavior.
         width: Length,
+    },
+    /// Single-line Fluent 2 editable text box with focus accent underline, selection
+    /// highlight, placeholder, and caret.
+    TextBox {
+        /// Current editable UTF-8 text value.
+        text: String,
+        /// Placeholder hint rendered when `text` is empty.
+        placeholder: String,
+        /// Caret byte offset within `text` (must lie on a UTF-8 char boundary).
+        caret: usize,
+        /// Optional ordered `(start, end)` selection byte range.
+        selection: Option<(usize, usize)>,
+        /// Whether the text box accepts interaction and editing.
+        enabled: bool,
+        /// Optional stable key used to route keyboard and clipboard events.
+        key: Option<String>,
+        /// Width sizing behavior.
+        width: Length,
+    },
+    /// Fluent 2 pill toggle switch (`On` / `Off`).
+    ToggleSwitch {
+        /// Accessible and visible label for the switch.
+        label: String,
+        /// Current binary toggle state (`true` = On, `false` = Off).
+        on: bool,
+        /// Optional caption appended when toggled on (defaults to `"On"`).
+        on_label: Option<String>,
+        /// Optional caption appended when toggled off (defaults to `"Off"`).
+        off_label: Option<String>,
+        /// Whether the switch accepts interaction.
+        enabled: bool,
+        /// Optional stable action key emitted when clicked or keyboard-activated.
+        key: Option<String>,
+    },
+    /// Fluent 2 20×20 rounded-square check box with label.
+    CheckBox {
+        /// Accessible and visible label next to the check box.
+        label: String,
+        /// Current checked state.
+        checked: bool,
+        /// Whether the check box accepts interaction.
+        enabled: bool,
+        /// Optional stable action key emitted when clicked or keyboard-activated.
+        key: Option<String>,
+    },
+    /// Fluent 2 elevated modal dialog overlay with translucent backdrop scrim, title, body,
+    /// and primary/secondary action buttons.
+    ModalDialog {
+        /// Dialog heading text.
+        title: String,
+        /// Dialog explanatory body copy.
+        body: String,
+        /// Primary accent button label.
+        primary_label: String,
+        /// Action key emitted when the primary button is activated.
+        primary_key: String,
+        /// Optional secondary standard button label.
+        secondary_label: Option<String>,
+        /// Action key emitted when the secondary button is activated.
+        secondary_key: Option<String>,
+        /// Optional stable key for the dialog container.
+        key: Option<String>,
     },
     /// Compact pill-shaped status badge.
     Badge {
@@ -223,6 +310,24 @@ impl Widget {
         }
     }
 
+    /// Creates a layered [`Widget::Overlay`] placing later children above earlier ones.
+    pub const fn overlay(children: Vec<Self>) -> Self {
+        Self::Overlay { children }
+    }
+
+    /// Creates a vertically scrollable [`Widget::ScrollView`] driven by `scroll`.
+    pub fn scroll_view(scroll: ScrollState, children: Vec<Self>) -> Self {
+        Self::ScrollView {
+            children,
+            scroll,
+            gap: FluentSpacing::LG,
+            padding: Edges::all(FluentSpacing::XL),
+            width: Length::Fill,
+            height: Length::Fill,
+            key: None,
+        }
+    }
+
     /// Creates an elevated Fluent 2 [`Widget::Card`] wrapping `children`.
     pub fn card(children: Vec<Self>) -> Self {
         Self::Card {
@@ -235,7 +340,7 @@ impl Widget {
         }
     }
 
-    /// Creates a [`Widget::Text`] with [`TextStyle::Body`] and [`TextTone::Primary`].
+    /// Creates a [`Widget::Text`] with the requested [`TextStyle`] and [`TextTone::Primary`].
     pub fn text(content: impl Into<String>, style: TextStyle) -> Self {
         Self::Text {
             content: content.into(),
@@ -254,6 +359,59 @@ impl Widget {
             enabled: true,
             key: None,
             width: Length::Auto,
+        }
+    }
+
+    /// Creates an enabled [`Widget::TextBox`] mirroring a [`TextEditState`] with `placeholder`.
+    pub fn text_box(state: &TextEditState, placeholder: impl Into<String>) -> Self {
+        Self::TextBox {
+            text: state.text().to_owned(),
+            placeholder: placeholder.into(),
+            caret: state.caret(),
+            selection: state.selection_range(),
+            enabled: true,
+            key: None,
+            width: Length::Fill,
+        }
+    }
+
+    /// Creates an enabled [`Widget::ToggleSwitch`] with `label` and binary state `on`.
+    pub fn toggle_switch(label: impl Into<String>, on: bool) -> Self {
+        Self::ToggleSwitch {
+            label: label.into(),
+            on,
+            on_label: Some(String::from("On")),
+            off_label: Some(String::from("Off")),
+            enabled: true,
+            key: None,
+        }
+    }
+
+    /// Creates an enabled [`Widget::CheckBox`] with `label` and `checked` state.
+    pub fn check_box(label: impl Into<String>, checked: bool) -> Self {
+        Self::CheckBox {
+            label: label.into(),
+            checked,
+            enabled: true,
+            key: None,
+        }
+    }
+
+    /// Creates a Fluent 2 [`Widget::ModalDialog`] overlay with a primary action button.
+    pub fn modal_dialog(
+        title: impl Into<String>,
+        body: impl Into<String>,
+        primary_label: impl Into<String>,
+        primary_key: impl Into<String>,
+    ) -> Self {
+        Self::ModalDialog {
+            title: title.into(),
+            body: body.into(),
+            primary_label: primary_label.into(),
+            primary_key: primary_key.into(),
+            secondary_label: None,
+            secondary_key: None,
+            key: None,
         }
     }
 
@@ -287,11 +445,14 @@ impl Widget {
         }
     }
 
-    /// Sets inter-child spacing for `Column`, `Row`, or `Card`.
+    /// Sets inter-child spacing for `Column`, `Row`, `ScrollView`, or `Card`.
     #[must_use]
     pub fn gap(mut self, value: f32) -> Self {
         match &mut self {
-            Self::Column { gap, .. } | Self::Row { gap, .. } | Self::Card { gap, .. } => {
+            Self::Column { gap, .. }
+            | Self::Row { gap, .. }
+            | Self::ScrollView { gap, .. }
+            | Self::Card { gap, .. } => {
                 *gap = value;
             }
             _ => {}
@@ -299,12 +460,13 @@ impl Widget {
         self
     }
 
-    /// Sets inner padding for `Column`, `Row`, or `Card`.
+    /// Sets inner padding for `Column`, `Row`, `ScrollView`, or `Card`.
     #[must_use]
     pub fn padding(mut self, edges: Edges) -> Self {
         match &mut self {
             Self::Column { padding, .. }
             | Self::Row { padding, .. }
+            | Self::ScrollView { padding, .. }
             | Self::Card { padding, .. } => {
                 *padding = edges;
             }
@@ -331,14 +493,16 @@ impl Widget {
         match &mut self {
             Self::Column { width, .. }
             | Self::Row { width, .. }
+            | Self::ScrollView { width, .. }
             | Self::Card { width, .. }
             | Self::Text { width, .. }
             | Self::Button { width, .. }
+            | Self::TextBox { width, .. }
             | Self::ProgressBar { width, .. }
             | Self::Spacer { width, .. } => {
                 *width = value;
             }
-            Self::Badge { .. } | Self::Divider { .. } => {}
+            _ => {}
         }
         self
     }
@@ -349,6 +513,7 @@ impl Widget {
         match &mut self {
             Self::Column { height, .. }
             | Self::Row { height, .. }
+            | Self::ScrollView { height, .. }
             | Self::Card { height, .. }
             | Self::Spacer { height, .. } => {
                 *height = value;
@@ -388,20 +553,71 @@ impl Widget {
         self
     }
 
-    /// Sets whether a [`Widget::Button`] is enabled.
+    /// Sets whether an interactive widget (`Button`, `TextBox`, `ToggleSwitch`, `CheckBox`)
+    /// is enabled.
     #[must_use]
     pub fn enabled(mut self, value: bool) -> Self {
-        if let Self::Button { enabled, .. } = &mut self {
-            *enabled = value;
+        match &mut self {
+            Self::Button { enabled, .. }
+            | Self::TextBox { enabled, .. }
+            | Self::ToggleSwitch { enabled, .. }
+            | Self::CheckBox { enabled, .. } => {
+                *enabled = value;
+            }
+            _ => {}
         }
         self
     }
 
-    /// Attaches a stable lookup/action key to a [`Widget::Button`] or [`Widget::Card`].
+    /// Customizes the On/Off state captions of a [`Widget::ToggleSwitch`].
+    #[must_use]
+    pub fn on_off_labels(
+        mut self,
+        on_text: impl Into<String>,
+        off_text: impl Into<String>,
+    ) -> Self {
+        if let Self::ToggleSwitch {
+            on_label,
+            off_label,
+            ..
+        } = &mut self
+        {
+            *on_label = Some(on_text.into());
+            *off_label = Some(off_text.into());
+        }
+        self
+    }
+
+    /// Adds a secondary standard action button to a [`Widget::ModalDialog`].
+    #[must_use]
+    pub fn secondary_action(
+        mut self,
+        label: impl Into<String>,
+        action_key: impl Into<String>,
+    ) -> Self {
+        if let Self::ModalDialog {
+            secondary_label,
+            secondary_key,
+            ..
+        } = &mut self
+        {
+            *secondary_label = Some(label.into());
+            *secondary_key = Some(action_key.into());
+        }
+        self
+    }
+
+    /// Attaches a stable lookup/action key to a widget.
     #[must_use]
     pub fn key(mut self, value: impl Into<String>) -> Self {
         match &mut self {
-            Self::Button { key, .. } | Self::Card { key, .. } => {
+            Self::Button { key, .. }
+            | Self::Card { key, .. }
+            | Self::TextBox { key, .. }
+            | Self::ToggleSwitch { key, .. }
+            | Self::CheckBox { key, .. }
+            | Self::ScrollView { key, .. }
+            | Self::ModalDialog { key, .. } => {
                 *key = Some(value.into());
             }
             _ => {}

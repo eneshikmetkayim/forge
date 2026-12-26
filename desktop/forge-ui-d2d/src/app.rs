@@ -1,8 +1,13 @@
 //! High-level [`FluentApp`] trait and [`FluentWindow`] runtime uniting `forge-ui-core`,
-//! `forge-ui-fluent`, and `forge-windows` (`Direct2D` + `DirectWrite`).
+//! `forge-ui-fluent`, `forge-ui-accessibility`, and `forge-windows` (`Direct2D` + `DirectWrite`).
+
+use core::fmt;
 
 use forge_foundation::Result;
-use forge_ui_core::{InputState, KeyEvent, Point, PointerEvent, Size, UiEvent};
+use forge_ui_accessibility::AccessibilitySession;
+use forge_ui_core::{
+    Clipboard, InputState, KeyEvent, MockClipboard, Point, PointerEvent, ScrollState, Size, UiEvent,
+};
 use forge_ui_fluent::{BuiltScene, FluentTheme, ThemeMode, Widget, build_scene};
 use forge_windows::{
     CornerStyle, Direct2DSurface, DpiInfo, FrameStats, PlatformProbe, SurfaceBuilder, Win32Event,
@@ -10,11 +15,11 @@ use forge_windows::{
 };
 
 use crate::bridge::{
-    DirectWriteTextMeasurer, commands_to_primitives, mode_to_system_theme, physical_px_to_dip,
-    system_theme_to_mode, translate_key,
+    DirectWriteTextMeasurer, WindowsClipboard, commands_to_primitives, mode_to_system_theme,
+    physical_px_to_dip, system_theme_to_mode, translate_key, wheel_delta_to_dip,
 };
 
-/// Read-only environmental and rendering context supplied to [`FluentApp::view`].
+/// Read-only environmental, accessibility, and rendering context supplied to [`FluentApp::view`].
 #[derive(Debug, Clone, Copy)]
 pub struct ViewContext<'a> {
     /// Captured Windows 11 platform environment snapshot.
@@ -27,9 +32,11 @@ pub struct ViewContext<'a> {
     pub viewport: Size,
     /// Number of frames rendered so far.
     pub frames_rendered: u64,
+    /// Number of nodes in the most recent synchronized accessibility tree.
+    pub accessibility_node_count: usize,
 }
 
-/// Mutable action context supplied to [`FluentApp::on_action`].
+/// Mutable action context supplied to [`FluentApp`] callbacks.
 #[derive(Debug, Default)]
 pub struct AppContext {
     requested_theme: Option<ThemeMode>,
@@ -65,6 +72,36 @@ pub trait FluentApp {
     /// Handles an activation event from an interactive widget registered with `action`.
     fn on_action(&mut self, action: &str, ctx: &mut AppContext);
 
+    /// Handles a keyboard/character/clipboard editing event directed to a focused
+    /// `TextBox` registered under `key`. Returns `true` when state changed.
+    fn on_text_input(
+        &mut self,
+        _key: &str,
+        _event: KeyEvent,
+        _clipboard: &mut dyn Clipboard,
+        _ctx: &mut AppContext,
+    ) -> bool {
+        false
+    }
+
+    /// Handles a mouse wheel scroll event over a `ScrollView` registered under `scroll_key`.
+    /// Returns `true` when scroll state changed.
+    fn on_scroll(
+        &mut self,
+        _scroll_key: &str,
+        _delta_y: f32,
+        _metrics: ScrollState,
+        _ctx: &mut AppContext,
+    ) -> bool {
+        false
+    }
+
+    /// Handles an `Escape` key press (e.g., to dismiss an open `ModalDialog`).
+    /// Returns `true` when state changed.
+    fn on_escape(&mut self, _ctx: &mut AppContext) -> bool {
+        false
+    }
+
     /// Optional notification invoked whenever the active [`ThemeMode`] changes.
     fn on_theme_changed(&mut self, _mode: ThemeMode) {}
 }
@@ -84,6 +121,9 @@ pub struct FluentWindowConfig {
     pub initial_theme: Option<ThemeMode>,
     /// Whether the window can be resized interactively.
     pub resizable: bool,
+    /// Use an in-memory [`MockClipboard`] instead of the real Windows clipboard (recommended
+    /// for automated tests and smoke tests so the developer's clipboard is never clobbered).
+    pub use_mock_clipboard: bool,
 }
 
 impl FluentWindowConfig {
@@ -96,6 +136,7 @@ impl FluentWindowConfig {
             visibility: WindowVisibility::Visible,
             initial_theme: None,
             resizable: true,
+            use_mock_clipboard: false,
         }
     }
 
@@ -127,27 +168,51 @@ impl FluentWindowConfig {
         self.resizable = resizable;
         self
     }
+
+    /// Configures whether the window uses an in-memory [`MockClipboard`] instead of the
+    /// Windows system clipboard.
+    #[must_use]
+    pub const fn mock_clipboard(mut self, enabled: bool) -> Self {
+        self.use_mock_clipboard = enabled;
+        self
+    }
 }
 
-/// Native Windows 11 Fluent 2 application window backed by `Direct2D` and `DirectWrite`.
+/// Native Windows 11 Fluent 2 application window backed by `Direct2D`, `DirectWrite`,
+/// `forge-ui-accessibility`, and Win32 clipboard/input.
 ///
 /// Supports both interactive execution (`run`) and deterministic headless/smoke-test
-/// stepping (`render_frame`, `simulate_pointer_click`, `simulate_key`, `toggle_theme`,
-/// `resize`).
-#[derive(Debug)]
+/// stepping (`render_frame`, `simulate_pointer_click`, `simulate_key`, `simulate_char`,
+/// `simulate_text`, `simulate_wheel`, `toggle_theme`, `resize`).
 pub struct FluentWindow<A: FluentApp> {
     surface: Direct2DSurface,
     measurer: DirectWriteTextMeasurer,
     app: A,
     theme: FluentTheme,
     input_state: InputState,
+    accessibility: AccessibilitySession,
+    clipboard: Box<dyn Clipboard>,
     last_scene: Option<BuiltScene>,
     last_frame: Option<FrameStats>,
 }
 
+impl<A: FluentApp + fmt::Debug> fmt::Debug for FluentWindow<A> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FluentWindow")
+            .field("surface", &self.surface)
+            .field("app", &self.app)
+            .field("theme", &self.theme)
+            .field("input_state", &self.input_state)
+            .field("accessibility", &self.accessibility)
+            .field("last_frame", &self.last_frame)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<A: FluentApp> FluentWindow<A> {
-    /// Creates the native Win32 window, initializes `Direct2D`/`DirectWrite`, and synchronizes
-    /// the initial Fluent 2 theme with the Windows 11 DWM titlebar.
+    /// Creates the native Win32 window, initializes `Direct2D`/`DirectWrite` and
+    /// `AccessibilitySession`, and synchronizes the initial Fluent 2 theme with the
+    /// Windows 11 DWM titlebar.
     ///
     /// # Errors
     ///
@@ -160,6 +225,7 @@ impl<A: FluentApp> FluentWindow<A> {
             .initial_theme
             .unwrap_or_else(|| system_theme_to_mode(env.theme()));
         let theme = FluentTheme::for_mode(mode);
+        let window_title = config.title.clone();
 
         let surface = SurfaceBuilder::new(config.title)
             .size(config.width, config.height)
@@ -169,6 +235,11 @@ impl<A: FluentApp> FluentWindow<A> {
             .resizable(config.resizable)
             .build()?;
         let measurer = DirectWriteTextMeasurer::from_inner(surface.measurer());
+        let clipboard: Box<dyn Clipboard> = if config.use_mock_clipboard {
+            Box::new(MockClipboard::new())
+        } else {
+            Box::new(WindowsClipboard::new())
+        };
 
         Ok(Self {
             surface,
@@ -176,6 +247,8 @@ impl<A: FluentApp> FluentWindow<A> {
             app,
             theme,
             input_state: InputState::new(),
+            accessibility: AccessibilitySession::new(window_title),
+            clipboard,
             last_scene: None,
             last_frame: None,
         })
@@ -194,6 +267,26 @@ impl<A: FluentApp> FluentWindow<A> {
     /// Returns the active [`FluentTheme`].
     pub const fn theme(&self) -> &FluentTheme {
         &self.theme
+    }
+
+    /// Returns the synchronized [`AccessibilitySession`].
+    pub const fn accessibility(&self) -> &AccessibilitySession {
+        &self.accessibility
+    }
+
+    /// Returns a mutable reference to the [`AccessibilitySession`].
+    pub const fn accessibility_mut(&mut self) -> &mut AccessibilitySession {
+        &mut self.accessibility
+    }
+
+    /// Returns a mutable reference to the active [`Clipboard`] backend.
+    pub fn clipboard_mut(&mut self) -> &mut dyn Clipboard {
+        self.clipboard.as_mut()
+    }
+
+    /// Replaces the active [`Clipboard`] backend (for example, with [`MockClipboard`]).
+    pub fn set_clipboard(&mut self, clipboard: Box<dyn Clipboard>) {
+        self.clipboard = clipboard;
     }
 
     /// Returns the most recently built [`BuiltScene`], if at least one frame has been rendered.
@@ -255,8 +348,8 @@ impl<A: FluentApp> FluentWindow<A> {
         self.surface.frames_rendered()
     }
 
-    /// Builds the current Fluent 2 scene using real `DirectWrite` text measurement and
-    /// renders its display list via `Direct2D`.
+    /// Builds the current Fluent 2 scene using real `DirectWrite` text measurement,
+    /// synchronizes [`AccessibilitySession`] + Windows UIA snapshot, and renders via `Direct2D`.
     ///
     /// # Errors
     ///
@@ -271,6 +364,7 @@ impl<A: FluentApp> FluentWindow<A> {
             dpi,
             viewport,
             frames_rendered: self.surface.frames_rendered(),
+            accessibility_node_count: self.accessibility.node_count(),
         };
         let root_widget = self.app.view(&view_ctx);
         let scene = build_scene(
@@ -281,6 +375,9 @@ impl<A: FluentApp> FluentWindow<A> {
             &self.measurer,
         );
         self.input_state.reconcile(&scene.interactive_nodes);
+        let _events = self.accessibility.update_tree(scene.accessibility.clone());
+        self.surface
+            .update_uia_snapshot(self.accessibility.to_uia_snapshot());
 
         let primitives = commands_to_primitives(&scene.commands);
         let stats = self.surface.render_primitives(&primitives)?;
@@ -290,7 +387,7 @@ impl<A: FluentApp> FluentWindow<A> {
     }
 
     /// Switches to `mode`, synchronizes the Windows 11 DWM titlebar appearance, notifies
-    /// the app, and requests a redraw.
+    /// the app, and updates theme tokens.
     ///
     /// # Errors
     ///
@@ -368,24 +465,53 @@ impl<A: FluentApp> FluentWindow<A> {
                 let emitted = self
                     .input_state
                     .handle_pointer(pointer_ev, &scene.interactive_nodes);
-                for ev in &emitted {
-                    if let UiEvent::Activated(node_id) = ev
-                        && let Some(key) = scene.key_for_node(*node_id)
-                    {
-                        activated_keys.push(key.to_owned());
-                    }
-                }
+                collect_activated_keys(&emitted, scene, &mut activated_keys);
                 all_events.extend(emitted);
             }
         }
 
-        self.dispatch_actions(&activated_keys)?;
+        let mut action_ctx = AppContext::default();
+        for action in &activated_keys {
+            self.app.on_action(action, &mut action_ctx);
+        }
+        self.apply_action_context(&action_ctx)?;
         let _ = self.render_frame()?;
         Ok(all_events)
     }
 
-    /// Deterministically simulates a [`KeyEvent`], dispatching any keyboard activation to
-    /// [`FluentApp::on_action`] and re-rendering the updated `Direct2D` frame.
+    /// Deterministically simulates a mouse wheel scroll at `point` (in DIPs) with vertical
+    /// offset delta `delta_y` DIPs (positive scrolls down), routing to [`FluentApp::on_scroll`]
+    /// and re-rendering when changed.
+    ///
+    /// # Errors
+    ///
+    /// Returns a platform [`ForgeError`](forge_foundation::ForgeError) if rendering fails.
+    pub fn simulate_wheel(&mut self, point: Point, delta_y: f32) -> Result<bool> {
+        if self.last_scene.is_none() {
+            let _ = self.render_frame()?;
+        }
+        let target = self
+            .last_scene
+            .as_ref()
+            .and_then(|scene| scene.scroll_target_at(point))
+            .map(|view| (view.key.clone(), view.state));
+
+        let Some((scroll_key, metrics)) = target else {
+            return Ok(false);
+        };
+        let mut action_ctx = AppContext::default();
+        let changed = self
+            .app
+            .on_scroll(&scroll_key, delta_y, metrics, &mut action_ctx);
+        self.apply_action_context(&action_ctx)?;
+        if changed {
+            let _ = self.render_frame()?;
+        }
+        Ok(changed)
+    }
+
+    /// Deterministically simulates a [`KeyEvent`], dispatching focus/activation, text input
+    /// (`on_text_input`), or `Escape` (`on_escape`) and re-rendering the updated frame.
     ///
     /// # Errors
     ///
@@ -397,27 +523,62 @@ impl<A: FluentApp> FluentWindow<A> {
         }
 
         let mut activated_keys = Vec::new();
+        let mut text_keys = Vec::new();
         let emitted = if let Some(scene) = &self.last_scene {
             let events = self.input_state.handle_key(key, &scene.interactive_nodes);
-            for ev in &events {
-                if let UiEvent::Activated(node_id) = ev
-                    && let Some(action_key) = scene.key_for_node(*node_id)
-                {
-                    activated_keys.push(action_key.to_owned());
-                }
-            }
+            collect_key_dispatches(&events, scene, &mut activated_keys, &mut text_keys);
             events
         } else {
             Vec::new()
         };
 
-        self.dispatch_actions(&activated_keys)?;
+        let mut action_ctx = AppContext::default();
+        if matches!(key, KeyEvent::Escape) {
+            let _ = self.app.on_escape(&mut action_ctx);
+        }
+        for action in &activated_keys {
+            self.app.on_action(action, &mut action_ctx);
+        }
+        for (input_key, text_event) in &text_keys {
+            let _ = self.app.on_text_input(
+                input_key,
+                *text_event,
+                self.clipboard.as_mut(),
+                &mut action_ctx,
+            );
+        }
+        self.apply_action_context(&action_ctx)?;
         let _ = self.render_frame()?;
         Ok(emitted)
     }
 
+    /// Deterministically simulates typing a single character into the currently focused text box.
+    ///
+    /// # Errors
+    ///
+    /// Returns a platform [`ForgeError`](forge_foundation::ForgeError) if rendering fails.
+    pub fn simulate_char(&mut self, ch: char) -> Result<bool> {
+        let events = self.simulate_key(KeyEvent::Char(ch))?;
+        Ok(events
+            .iter()
+            .any(|ev| matches!(ev, UiEvent::TextKey { .. })))
+    }
+
+    /// Deterministically simulates typing every character of `text` into the currently focused
+    /// text box.
+    ///
+    /// # Errors
+    ///
+    /// Returns a platform [`ForgeError`](forge_foundation::ForgeError) if rendering fails.
+    pub fn simulate_text(&mut self, text: &str) -> Result<()> {
+        for ch in text.chars() {
+            let _ = self.simulate_char(ch)?;
+        }
+        Ok(())
+    }
+
     /// Runs the interactive Win32 message loop until the window is closed, forwarding
-    /// real pointer, keyboard, resize, DPI, and live Windows theme change events.
+    /// real pointer, wheel, keyboard, character, resize, DPI, and live Windows theme events.
     ///
     /// # Errors
     ///
@@ -425,15 +586,19 @@ impl<A: FluentApp> FluentWindow<A> {
     /// `Direct2D`.
     pub fn run(&mut self) -> Result<()> {
         let measurer = self.measurer.clone();
-        let app = &mut self.app;
-        let theme = &mut self.theme;
-        let input_state = &mut self.input_state;
-        let last_scene = &mut self.last_scene;
-        let last_frame = &mut self.last_frame;
+        let mut loop_state = LoopState {
+            app: &mut self.app,
+            theme: &mut self.theme,
+            input_state: &mut self.input_state,
+            accessibility: &mut self.accessibility,
+            clipboard: self.clipboard.as_mut(),
+            last_scene: &mut self.last_scene,
+            last_frame: &mut self.last_frame,
+        };
 
         self.surface.run_event_loop(|ctx, events| {
-            let mut needs_render = last_scene.is_none();
-            let mut activated_keys = Vec::new();
+            let mut needs_render = loop_state.last_scene.is_none();
+            let mut batch = EventDispatchBatch::default();
             let dpi = ctx.window_dpi()?;
 
             for event in events {
@@ -441,43 +606,24 @@ impl<A: FluentApp> FluentWindow<A> {
                     *event,
                     dpi,
                     ctx,
-                    app,
-                    theme,
-                    input_state,
-                    last_scene.as_ref(),
-                    &mut activated_keys,
+                    &mut loop_state,
+                    &mut batch,
                     &mut needs_render,
                 );
             }
 
-            if !activated_keys.is_empty() {
-                apply_loop_actions(&activated_keys, ctx, app, theme);
-                needs_render = true;
+            if batch.has_work() {
+                apply_loop_batch(&batch, ctx, &mut loop_state, &mut needs_render);
             }
 
             if needs_render {
-                render_loop_frame(
-                    ctx,
-                    app,
-                    theme,
-                    input_state,
-                    &measurer,
-                    last_scene,
-                    last_frame,
-                )?;
+                render_loop_frame(ctx, &mut loop_state, &measurer)?;
             }
             Ok(())
         })
     }
 
-    fn dispatch_actions(&mut self, actions: &[String]) -> Result<()> {
-        if actions.is_empty() {
-            return Ok(());
-        }
-        let mut action_ctx = AppContext::default();
-        for action in actions {
-            self.app.on_action(action, &mut action_ctx);
-        }
+    fn apply_action_context(&mut self, action_ctx: &AppContext) -> Result<()> {
         if let Some(requested_mode) = action_ctx.requested_theme {
             self.set_theme(requested_mode)?;
         } else if action_ctx.toggle_theme_requested {
@@ -490,67 +636,131 @@ impl<A: FluentApp> FluentWindow<A> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+struct LoopState<'a, A: FluentApp> {
+    app: &'a mut A,
+    theme: &'a mut FluentTheme,
+    input_state: &'a mut InputState,
+    accessibility: &'a mut AccessibilitySession,
+    clipboard: &'a mut dyn Clipboard,
+    last_scene: &'a mut Option<BuiltScene>,
+    last_frame: &'a mut Option<FrameStats>,
+}
+
+#[derive(Default)]
+struct EventDispatchBatch {
+    activated_keys: Vec<String>,
+    text_keys: Vec<(String, KeyEvent)>,
+    scrolls: Vec<(String, f32, ScrollState)>,
+    escape_pressed: bool,
+}
+
+impl EventDispatchBatch {
+    fn has_work(&self) -> bool {
+        !self.activated_keys.is_empty()
+            || !self.text_keys.is_empty()
+            || !self.scrolls.is_empty()
+            || self.escape_pressed
+    }
+}
+
 fn process_win32_event<A: FluentApp>(
     event: Win32Event,
     dpi: DpiInfo,
     ctx: &forge_windows::SurfaceLoopContext<'_>,
-    app: &mut A,
-    theme: &mut FluentTheme,
-    input_state: &mut InputState,
-    last_scene: Option<&BuiltScene>,
-    activated_keys: &mut Vec<String>,
+    state: &mut LoopState<'_, A>,
+    batch: &mut EventDispatchBatch,
     needs_render: &mut bool,
 ) {
     match event {
         Win32Event::PointerMove { x_px, y_px } => {
-            if let Some(scene) = last_scene {
+            if let Some(scene) = state.last_scene.as_ref() {
                 let pt = physical_px_to_dip(x_px, y_px, dpi);
-                let ui_events =
-                    input_state.handle_pointer(PointerEvent::Move(pt), &scene.interactive_nodes);
+                let ui_events = state
+                    .input_state
+                    .handle_pointer(PointerEvent::Move(pt), &scene.interactive_nodes);
                 if !ui_events.is_empty() {
                     *needs_render = true;
                 }
             }
         }
         Win32Event::PointerDown { x_px, y_px } => {
-            if let Some(scene) = last_scene {
+            if let Some(scene) = state.last_scene.as_ref() {
                 let pt = physical_px_to_dip(x_px, y_px, dpi);
-                let _ =
-                    input_state.handle_pointer(PointerEvent::Down(pt), &scene.interactive_nodes);
+                let _ = state
+                    .input_state
+                    .handle_pointer(PointerEvent::Down(pt), &scene.interactive_nodes);
                 *needs_render = true;
             }
         }
         Win32Event::PointerUp { x_px, y_px } => {
-            if let Some(scene) = last_scene {
+            if let Some(scene) = state.last_scene.as_ref() {
                 let pt = physical_px_to_dip(x_px, y_px, dpi);
-                let ui_events =
-                    input_state.handle_pointer(PointerEvent::Up(pt), &scene.interactive_nodes);
-                collect_activated_keys(&ui_events, scene, activated_keys);
+                let ui_events = state
+                    .input_state
+                    .handle_pointer(PointerEvent::Up(pt), &scene.interactive_nodes);
+                collect_activated_keys(&ui_events, scene, &mut batch.activated_keys);
                 *needs_render = true;
             }
         }
         Win32Event::PointerLeave => {
-            if let Some(scene) = last_scene {
-                let ui_events =
-                    input_state.handle_pointer(PointerEvent::Leave, &scene.interactive_nodes);
+            if let Some(scene) = state.last_scene.as_ref() {
+                let ui_events = state
+                    .input_state
+                    .handle_pointer(PointerEvent::Leave, &scene.interactive_nodes);
                 if !ui_events.is_empty() {
                     *needs_render = true;
                 }
             }
         }
-        Win32Event::KeyDown(win_key) => {
-            if let (Some(key_ev), Some(scene)) = (translate_key(win_key), last_scene) {
-                let ui_events = input_state.handle_key(key_ev, &scene.interactive_nodes);
-                collect_activated_keys(&ui_events, scene, activated_keys);
+        Win32Event::PointerWheel { x_px, y_px, delta } => {
+            if let Some(scene) = state.last_scene.as_ref() {
+                let pt = physical_px_to_dip(x_px, y_px, dpi);
+                let delta_y = wheel_delta_to_dip(delta);
+                if let Some(view) = scene.scroll_target_at(pt) {
+                    batch.scrolls.push((view.key.clone(), delta_y, view.state));
+                }
+            }
+        }
+        Win32Event::KeyDown { key, modifiers } => {
+            if let (Some(key_ev), Some(scene)) =
+                (translate_key(key, modifiers), state.last_scene.as_ref())
+            {
+                if matches!(key_ev, KeyEvent::Escape) {
+                    batch.escape_pressed = true;
+                }
+                let ui_events = state
+                    .input_state
+                    .handle_key(key_ev, &scene.interactive_nodes);
+                collect_key_dispatches(
+                    &ui_events,
+                    scene,
+                    &mut batch.activated_keys,
+                    &mut batch.text_keys,
+                );
                 *needs_render = true;
+            }
+        }
+        Win32Event::Char(ch) => {
+            if let Some(scene) = state.last_scene.as_ref() {
+                let ui_events = state
+                    .input_state
+                    .handle_key(KeyEvent::Char(ch), &scene.interactive_nodes);
+                collect_key_dispatches(
+                    &ui_events,
+                    scene,
+                    &mut batch.activated_keys,
+                    &mut batch.text_keys,
+                );
+                if !ui_events.is_empty() {
+                    *needs_render = true;
+                }
             }
         }
         Win32Event::ThemeChanged(sys_theme) => {
             let new_mode = system_theme_to_mode(sys_theme);
-            *theme = FluentTheme::for_mode(new_mode);
+            *state.theme = FluentTheme::for_mode(new_mode);
             let _ = ctx.set_titlebar_theme(sys_theme);
-            app.on_theme_changed(new_mode);
+            state.app.on_theme_changed(new_mode);
             *needs_render = true;
         }
         Win32Event::Resized(_) | Win32Event::DpiChanged(_) | Win32Event::RedrawRequested => {
@@ -569,25 +779,71 @@ fn collect_activated_keys(events: &[UiEvent], scene: &BuiltScene, out: &mut Vec<
     }
 }
 
-fn apply_loop_actions<A: FluentApp>(
-    activated_keys: &[String],
+fn collect_key_dispatches(
+    events: &[UiEvent],
+    scene: &BuiltScene,
+    activated: &mut Vec<String>,
+    text_keys: &mut Vec<(String, KeyEvent)>,
+) {
+    for ev in events {
+        match *ev {
+            UiEvent::Activated(node_id) => {
+                if let Some(key) = scene.key_for_node(node_id) {
+                    activated.push(key.to_owned());
+                }
+            }
+            UiEvent::TextKey { node, key } => {
+                if let Some(input_key) = scene.key_for_node(node) {
+                    text_keys.push((input_key.to_owned(), key));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn apply_loop_batch<A: FluentApp>(
+    batch: &EventDispatchBatch,
     ctx: &forge_windows::SurfaceLoopContext<'_>,
-    app: &mut A,
-    theme: &mut FluentTheme,
+    state: &mut LoopState<'_, A>,
+    needs_render: &mut bool,
 ) {
     let mut action_ctx = AppContext::default();
-    for action in activated_keys {
-        app.on_action(action, &mut action_ctx);
+    if batch.escape_pressed && state.app.on_escape(&mut action_ctx) {
+        *needs_render = true;
     }
+    for action in &batch.activated_keys {
+        state.app.on_action(action, &mut action_ctx);
+        *needs_render = true;
+    }
+    for (input_key, key_ev) in &batch.text_keys {
+        if state
+            .app
+            .on_text_input(input_key, *key_ev, state.clipboard, &mut action_ctx)
+        {
+            *needs_render = true;
+        }
+    }
+    for (scroll_key, delta_y, metrics) in &batch.scrolls {
+        if state
+            .app
+            .on_scroll(scroll_key, *delta_y, *metrics, &mut action_ctx)
+        {
+            *needs_render = true;
+        }
+    }
+
     if let Some(requested_mode) = action_ctx.requested_theme {
-        *theme = FluentTheme::for_mode(requested_mode);
+        *state.theme = FluentTheme::for_mode(requested_mode);
         let _ = ctx.set_titlebar_theme(mode_to_system_theme(requested_mode));
-        app.on_theme_changed(requested_mode);
+        state.app.on_theme_changed(requested_mode);
+        *needs_render = true;
     } else if action_ctx.toggle_theme_requested {
-        let toggled = theme.mode.toggled();
-        *theme = FluentTheme::for_mode(toggled);
+        let toggled = state.theme.mode.toggled();
+        *state.theme = FluentTheme::for_mode(toggled);
         let _ = ctx.set_titlebar_theme(mode_to_system_theme(toggled));
-        app.on_theme_changed(toggled);
+        state.app.on_theme_changed(toggled);
+        *needs_render = true;
     }
     if action_ctx.close_requested {
         ctx.request_close();
@@ -596,71 +852,144 @@ fn apply_loop_actions<A: FluentApp>(
 
 fn render_loop_frame<A: FluentApp>(
     ctx: &mut forge_windows::SurfaceLoopContext<'_>,
-    app: &A,
-    theme: &FluentTheme,
-    input_state: &mut InputState,
+    state: &mut LoopState<'_, A>,
     measurer: &DirectWriteTextMeasurer,
-    last_scene: &mut Option<BuiltScene>,
-    last_frame: &mut Option<FrameStats>,
 ) -> Result<()> {
     let (dip_w, dip_h) = ctx.dip_size();
     let viewport = Size::new(dip_w, dip_h);
     let live_dpi = ctx.window_dpi()?;
-    let frame_count = last_frame.map_or(0, |f| f.frames_rendered);
+    let frame_count = state.last_frame.map_or(0, |f| f.frames_rendered);
     let view_ctx = ViewContext {
         environment: ctx.environment(),
-        theme,
+        theme: state.theme,
         dpi: live_dpi,
         viewport,
         frames_rendered: frame_count,
+        accessibility_node_count: state.accessibility.node_count(),
     };
-    let root = app.view(&view_ctx);
-    let scene = build_scene(&root, viewport, theme, input_state, measurer);
-    input_state.reconcile(&scene.interactive_nodes);
+    let root = state.app.view(&view_ctx);
+    let scene = build_scene(&root, viewport, state.theme, state.input_state, measurer);
+    state.input_state.reconcile(&scene.interactive_nodes);
+    let _events = state.accessibility.update_tree(scene.accessibility.clone());
+    ctx.update_uia_snapshot(state.accessibility.to_uia_snapshot());
+
     let primitives = commands_to_primitives(&scene.commands);
-    let stats = ctx.render_primitives(&primitives)?;
-    *last_scene = Some(scene);
-    *last_frame = Some(stats);
+    let frame_stats = ctx.render_primitives(&primitives)?;
+    *state.last_scene = Some(scene);
+    *state.last_frame = Some(frame_stats);
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use forge_ui_core::{Edges, Length};
+    use forge_ui_core::{AccessibleRole, Edges, TextEditState};
     use forge_ui_fluent::{ButtonVariant, TextStyle};
 
     use super::*;
 
     #[derive(Debug, Default)]
-    struct CounterTestApp {
+    struct ControlsTestApp {
         count: u32,
         theme_notifications: u32,
+        text: TextEditState,
+        checked: bool,
+        scroll: ScrollState,
+        dialog_open: bool,
     }
 
-    impl FluentApp for CounterTestApp {
-        fn view(&self, _ctx: &ViewContext<'_>) -> Widget {
-            Widget::column(vec![
-                Widget::text(format!("Count: {}", self.count), TextStyle::Title),
-                Widget::progress_bar(
-                    f32::from(u16::try_from(self.count.min(10)).unwrap_or(10)) / 10.0,
-                ),
-                Widget::row(vec![
-                    Widget::button("Increment", ButtonVariant::Accent).key("inc"),
-                    Widget::button("Toggle Theme", ButtonVariant::Standard).key("theme"),
-                    Widget::button("Disabled", ButtonVariant::Standard)
-                        .enabled(false)
-                        .key("disabled"),
-                ]),
-            ])
+    impl FluentApp for ControlsTestApp {
+        fn view(&self, ctx: &ViewContext<'_>) -> Widget {
+            let main = Widget::scroll_view(
+                self.scroll,
+                vec![
+                    Widget::text(format!("Count: {}", self.count), TextStyle::Title),
+                    Widget::text_box(&self.text, "Type here").key("input"),
+                    Widget::row(vec![
+                        Widget::toggle_switch("Dark theme", ctx.theme.is_dark())
+                            .key("theme_toggle"),
+                        Widget::check_box("Enable banner", self.checked).key("banner_check"),
+                    ]),
+                    Widget::progress_bar(
+                        f32::from(u16::try_from(self.count.min(10)).unwrap_or(10)) / 10.0,
+                    ),
+                    Widget::row(vec![
+                        Widget::button("Increment", ButtonVariant::Accent).key("inc"),
+                        Widget::button("Open Dialog", ButtonVariant::Standard).key("open_dialog"),
+                        Widget::button("Disabled", ButtonVariant::Standard)
+                            .enabled(false)
+                            .key("disabled"),
+                    ]),
+                    Widget::card(vec![
+                        Widget::text("Scrollable spacer 1", TextStyle::Display),
+                        Widget::text("Scrollable spacer 2", TextStyle::Display),
+                        Widget::text("Scrollable spacer 3", TextStyle::Display),
+                        Widget::text("Scrollable spacer 4", TextStyle::Display),
+                    ]),
+                ],
+            )
             .padding(Edges::all(20.0))
-            .height(Length::Fill)
+            .key("main_scroll");
+
+            if self.dialog_open {
+                Widget::overlay(vec![
+                    main,
+                    Widget::modal_dialog("Confirm", "Close dialog?", "OK", "close_dialog")
+                        .key("confirm_dialog"),
+                ])
+            } else {
+                main
+            }
         }
 
         fn on_action(&mut self, action: &str, ctx: &mut AppContext) {
             match action {
                 "inc" => self.count += 1,
-                "theme" => ctx.toggle_theme(),
+                "theme_toggle" => ctx.toggle_theme(),
+                "banner_check" => self.checked = !self.checked,
+                "open_dialog" => self.dialog_open = true,
+                "close_dialog" => self.dialog_open = false,
                 _ => {}
+            }
+        }
+
+        fn on_text_input(
+            &mut self,
+            key: &str,
+            event: KeyEvent,
+            clipboard: &mut dyn Clipboard,
+            _ctx: &mut AppContext,
+        ) -> bool {
+            if key == "input" {
+                self.text.handle_key(event, clipboard)
+            } else {
+                false
+            }
+        }
+
+        fn on_scroll(
+            &mut self,
+            scroll_key: &str,
+            delta_y: f32,
+            metrics: ScrollState,
+            _ctx: &mut AppContext,
+        ) -> bool {
+            if scroll_key == "main_scroll" {
+                self.scroll
+                    .set_metrics(metrics.content_height, metrics.viewport_height);
+                let before = self.scroll.offset_y;
+                let after = self.scroll.scroll_by(delta_y);
+                (after - before).abs() > f32::EPSILON
+            } else {
+                false
+            }
+        }
+
+        fn on_escape(&mut self, _ctx: &mut AppContext) -> bool {
+            if self.dialog_open {
+                self.dialog_open = false;
+                true
+            } else {
+                false
             }
         }
 
@@ -670,69 +999,103 @@ mod tests {
     }
 
     #[test]
-    fn fluent_window_renders_clicks_keyboard_toggles_theme_and_resizes() -> Result<()> {
+    fn fluent_window_verifies_controls_clipboard_scroll_modal_and_uia() -> Result<()> {
         let mut window = FluentWindow::new(
-            FluentWindowConfig::new("FORGE Phase 9A Integration Test")
-                .size(720, 480)
+            FluentWindowConfig::new("FORGE Phase 9B Integration Test")
+                .size(720, 420)
                 .visibility(WindowVisibility::Hidden)
-                .initial_theme(ThemeMode::Dark),
-            CounterTestApp::default(),
+                .initial_theme(ThemeMode::Dark)
+                .mock_clipboard(true),
+            ControlsTestApp::default(),
         )?;
 
         let frame1 = window.render_frame()?;
         assert_eq!(frame1.frames_rendered, 1);
-        assert_eq!(window.app().count, 0);
-        assert_eq!(window.theme().mode, ThemeMode::Dark);
 
-        // Simulate clicking Increment button using its real hit-tested rect center.
-        let inc_rect = window
+        // Accessibility report is valid and includes all expected roles.
+        let report = window.accessibility().inspect();
+        assert!(report.valid);
+        assert!(report.has_role(AccessibleRole::TextInput));
+        assert!(report.has_role(AccessibleRole::ToggleSwitch));
+        assert!(report.has_role(AccessibleRole::CheckBox));
+        assert!(report.has_role(AccessibleRole::ProgressBar));
+        assert!(report.has_role(AccessibleRole::ScrollArea));
+        assert!(report.has_role(AccessibleRole::Button));
+
+        // Click into TextBox, type, backspace, copy/paste via MockClipboard.
+        let input_rect = window
             .last_scene()
-            .and_then(|scene| scene.rect_by_key("inc"));
-        assert!(inc_rect.is_some());
-        if let Some(rect) = inc_rect {
-            let events = window.simulate_pointer_click(rect.center())?;
-            assert!(events.iter().any(|ev| matches!(ev, UiEvent::Activated(_))));
+            .and_then(|scene| scene.rect_by_key("input"));
+        assert!(input_rect.is_some());
+        if let Some(rect) = input_rect {
+            let _ = window.simulate_pointer_click(rect.center())?;
         }
-        assert_eq!(window.app().count, 1);
+        window.simulate_text("FORGE!")?;
+        let _ = window.simulate_key(KeyEvent::Backspace)?;
+        assert_eq!(window.app().text.text(), "FORGE");
+        let _ = window.simulate_key(KeyEvent::SelectAll)?;
+        let _ = window.simulate_key(KeyEvent::Copy)?;
+        let _ = window.simulate_key(KeyEvent::End(forge_ui_core::Modifiers::NONE))?;
+        let _ = window.simulate_key(KeyEvent::Paste)?;
+        assert_eq!(window.app().text.text(), "FORGEFORGE");
 
-        // Clicking disabled button must NOT activate or change state.
-        let disabled_rect = window
+        // ToggleSwitch flips dark -> light and CheckBox flips false -> true.
+        if let Some(rect) = window
             .last_scene()
-            .and_then(|scene| scene.rect_by_key("disabled"));
-        if let Some(rect) = disabled_rect {
-            let events = window.simulate_pointer_click(rect.center())?;
-            assert!(!events.iter().any(|ev| matches!(ev, UiEvent::Activated(_))));
+            .and_then(|scene| scene.rect_by_key("theme_toggle"))
+        {
+            let _ = window.simulate_pointer_click(rect.center())?;
         }
-        assert_eq!(window.app().count, 1);
-
-        // Keyboard Tab focuses first enabled button (`inc`), then Enter activates it (1 -> 2).
-        let tab_events = window.simulate_key(KeyEvent::Tab)?;
-        assert!(
-            tab_events
-                .iter()
-                .any(|ev| matches!(ev, UiEvent::FocusChanged(Some(_))))
-        );
-        let key_events = window.simulate_key(KeyEvent::Enter)?;
-        assert!(
-            key_events
-                .iter()
-                .any(|ev| matches!(ev, UiEvent::Activated(_)))
-        );
-        assert_eq!(window.app().count, 2);
-
-        // Toggle theme (Dark -> Light) and render updated frame.
-        let toggled_mode = window.toggle_theme()?;
-        assert_eq!(toggled_mode, ThemeMode::Light);
+        assert_eq!(window.theme().mode, ThemeMode::Light);
         assert_eq!(window.app().theme_notifications, 1);
-        let frame_after_theme = window.render_frame()?;
-        assert!(frame_after_theme.frames_rendered >= 4);
+
+        if let Some(rect) = window
+            .last_scene()
+            .and_then(|scene| scene.rect_by_key("banner_check"))
+        {
+            let _ = window.simulate_pointer_click(rect.center())?;
+        }
+        assert!(window.app().checked);
+
+        // ScrollView advances on wheel event.
+        let scrolled = window.simulate_wheel(Point::new(200.0, 200.0), 72.0)?;
+        assert!(scrolled);
+        assert!(window.app().scroll.offset_y > 0.0);
+
+        // Open and close ModalDialog via Escape.
+        window.app_mut().scroll.set_offset(0.0);
+        let _ = window.render_frame()?;
+        if let Some(rect) = window
+            .last_scene()
+            .and_then(|scene| scene.rect_by_key("open_dialog"))
+        {
+            let _ = window.simulate_pointer_click(rect.center())?;
+        }
+        assert!(window.app().dialog_open);
+        assert!(
+            window
+                .accessibility()
+                .inspect()
+                .has_role(AccessibleRole::Dialog)
+        );
+        let _ = window.simulate_key(KeyEvent::Escape)?;
+        assert!(!window.app().dialog_open);
+
+        // Click Increment button (0 -> 1).
+        if let Some(rect) = window
+            .last_scene()
+            .and_then(|scene| scene.rect_by_key("inc"))
+        {
+            let _ = window.simulate_pointer_click(rect.center())?;
+        }
+        assert_eq!(window.app().count, 1);
 
         // Resize window and re-render.
         let resized = window.resize(860, 540)?;
         assert_eq!(resized, WindowSize::new(860, 540));
-        let frame_after_resize = window.render_frame()?;
-        assert_eq!(frame_after_resize.pixel_width, 860);
-        assert_eq!(frame_after_resize.pixel_height, 540);
+        let final_frame = window.render_frame()?;
+        assert_eq!(final_frame.pixel_width, 860);
+        assert_eq!(final_frame.pixel_height, 540);
         Ok(())
     }
 }
