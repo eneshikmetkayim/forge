@@ -2648,6 +2648,7 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                             &field_descs,
                             &external_roots,
                         )
+                        .with_type_table(&self.types)
                         .with_force_collect_once(force_gc);
                         let res = compiled.invoke_with_context(&jit_args, &mut ctx);
                         (
@@ -2687,6 +2688,18 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                             return self.throw_builtin(
                                 call_stack,
                                 BuiltInExceptionKind::OverflowException,
+                            );
+                        }
+                        Err(err) if err.code().number() == 540 => {
+                            return self.throw_builtin(
+                                call_stack,
+                                BuiltInExceptionKind::NullReferenceException,
+                            );
+                        }
+                        Err(err) if err.code().number() == 542 => {
+                            return self.throw_builtin(
+                                call_stack,
+                                BuiltInExceptionKind::IndexOutOfRangeException,
                             );
                         }
                         Err(err) => return Err(err),
@@ -5490,6 +5503,8 @@ fn convert_values_to_jit(args: &[Value]) -> Option<Vec<JitValue>> {
         match *arg {
             Value::I32(v) => out.push(JitValue::I32(v)),
             Value::I64(v) => out.push(JitValue::I64(v)),
+            Value::ObjectRef(r) => out.push(JitValue::GcRef(Some(r))),
+            Value::Null => out.push(JitValue::GcRef(None)),
             _ => return None,
         }
     }

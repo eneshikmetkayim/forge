@@ -2,27 +2,27 @@
 //! ([`JitExecutionEngine`], [`CompiledModule`], and [`JitRuntimeContext`]).
 
 use core::pin::Pin;
-use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-use forge_cts::{FieldDescriptor, StaticStorage};
+use forge_cts::{FieldDescriptor, StaticStorage, TypeTable};
 use forge_foundation::{ForgeError, Result};
-use forge_gc::{GcHeap, GcRef, ManagedValue};
+use forge_gc::{ArrayElementKind, GcHeap, GcRef, ManagedValue, TypeId};
 use forge_ir::{
-    IrFunction, IrModule, IrType, JitEligibility, LoweringOutcome, StaticFieldRef,
+    IrFunction, IrModule, IrType, JitEligibility, JitFaultKind, LoweringOutcome, StaticFieldRef,
     lower_assembly_method_group,
 };
 use forge_metadata::{Metadata, MetadataToken};
 use forge_pe::PeImage;
 use forge_windows::ExecutableCodeBuffer;
 
-use crate::compiler::{
-    GcStackMap, RuntimeCodegenBindings, TRAP_ARITHMETIC_OVERFLOW, TRAP_DIVIDE_BY_ZERO,
-    TRAP_HELPER_ERROR, compile_module_with_bindings,
-};
+use crate::compiler::{GcStackMap, RuntimeCodegenBindings, compile_module_with_bindings};
 use crate::trampoline::{
     JitHelperTable, invoke_sealed, invoke_sealed_with_context, managed_value_from_jit_i64,
 };
+
+/// Upper bound on single JIT array allocation length matching `forge-interpreter`.
+const MAX_JIT_ARRAY_LENGTH: usize = 16_777_216;
 
 /// Typed primitive or GC-reference value passed to or returned from a JIT-compiled method.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -56,17 +56,24 @@ impl JitValue {
 }
 
 /// Safe Rust runtime context bridged into executing native Windows x64 JIT code via
-/// [`JitHelperTable`] for static field access (`StaticStorage`) and live GC safepoint polls
-/// (`GcHeap::collect`).
+/// [`JitHelperTable`] for static field access (`StaticStorage`), managed heap/array/object
+/// allocation (`GcHeap`), generational write-barrier hooks, managed fault tracking, and live
+/// GC safepoint polls (`GcHeap::collect`).
 pub struct JitRuntimeContext<'a> {
     heap: &'a mut GcHeap,
     statics: &'a mut StaticStorage,
     static_fields: &'a [FieldDescriptor],
     external_roots: &'a [GcRef],
+    types: Option<&'a TypeTable>,
+    jit_root_stack: Vec<GcRef>,
     force_collect_once: bool,
     safepoint_polls: u64,
     safepoint_gc_cycles: u64,
     safepoint_reclaimed_objects: u64,
+    jit_allocations: u64,
+    write_barrier_hits: u64,
+    jit_exceptions_unwound: u64,
+    fault: JitFaultKind,
     last_error: Option<ForgeError>,
 }
 
@@ -85,17 +92,31 @@ impl<'a> JitRuntimeContext<'a> {
             statics,
             static_fields,
             external_roots,
+            types: None,
+            jit_root_stack: Vec::new(),
             force_collect_once: false,
             safepoint_polls: 0,
             safepoint_gc_cycles: 0,
             safepoint_reclaimed_objects: 0,
+            jit_allocations: 0,
+            write_barrier_hits: 0,
+            jit_exceptions_unwound: 0,
+            fault: JitFaultKind::None,
             last_error: None,
         }
     }
 
-    /// Forces the next native JIT [`forge_ir::IrInst::SafepointPoll`] encountered during
-    /// this invocation to run a full deterministic `GcHeap::collect` cycle even if the
-    /// automatic allocation threshold has not yet been reached.
+    /// Binds the assembly's [`TypeTable`] so JIT `AllocInstance` initializes instance field
+    /// slots with exact `forge-cts` default values (matching Tier 0 `newobj` 1:1).
+    #[must_use]
+    pub const fn with_type_table(mut self, types: &'a TypeTable) -> Self {
+        self.types = Some(types);
+        self
+    }
+
+    /// Forces the next native JIT safepoint or allocation encountered during this invocation
+    /// to run a full deterministic `GcHeap::collect` cycle even if the automatic allocation
+    /// threshold has not yet been reached.
     #[must_use]
     pub const fn with_force_collect_once(mut self, force: bool) -> Self {
         self.force_collect_once = force;
@@ -107,15 +128,38 @@ impl<'a> JitRuntimeContext<'a> {
         self.safepoint_polls
     }
 
-    /// Returns the number of `GcHeap::collect` cycles triggered by native JIT safepoint polls.
+    /// Returns the number of `GcHeap::collect` cycles triggered by native JIT safepoints or
+    /// allocations during this invocation.
     pub const fn safepoint_gc_cycles(&self) -> u64 {
         self.safepoint_gc_cycles
     }
 
-    /// Returns the total number of unreachable objects reclaimed during native JIT safepoint
-    /// GC cycles.
+    /// Returns the total number of unreachable objects reclaimed during native JIT GC cycles.
     pub const fn safepoint_reclaimed_objects(&self) -> u64 {
         self.safepoint_reclaimed_objects
+    }
+
+    /// Returns the number of managed heap allocations (arrays and class instances) performed
+    /// by native JIT helpers during this invocation.
+    pub const fn jit_allocations(&self) -> u64 {
+        self.jit_allocations
+    }
+
+    /// Returns the number of generational write-barrier hooks executed on reference-field
+    /// stores during this invocation.
+    pub const fn write_barrier_hits(&self) -> u64 {
+        self.write_barrier_hits
+    }
+
+    /// Returns the number of managed CLR exceptions unwound from native JIT frames during
+    /// this invocation.
+    pub const fn jit_exceptions_unwound(&self) -> u64 {
+        self.jit_exceptions_unwound
+    }
+
+    /// Returns the active [`JitFaultKind`] recorded during this invocation.
+    pub const fn fault(&self) -> JitFaultKind {
+        self.fault
     }
 
     /// Takes the structured [`ForgeError`] recorded by a failed JIT runtime helper, if any.
@@ -123,10 +167,29 @@ impl<'a> JitRuntimeContext<'a> {
         self.last_error.take()
     }
 
+    pub(crate) const fn set_fault(&mut self, fault: JitFaultKind) {
+        if !self.fault.is_fault() {
+            self.fault = fault;
+        }
+    }
+
+    pub(crate) const fn record_exception_unwound(&mut self) {
+        self.jit_exceptions_unwound += 1;
+    }
+
     pub(crate) fn record_error(&mut self, err: ForgeError) {
         if self.last_error.is_none() {
             self.last_error = Some(err);
         }
+    }
+
+    pub(crate) fn push_frame_roots(&mut self, roots: &[GcRef]) {
+        self.jit_root_stack.extend_from_slice(roots);
+    }
+
+    pub(crate) fn pop_frame_roots(&mut self, count: usize) {
+        let new_len = self.jit_root_stack.len().saturating_sub(count);
+        self.jit_root_stack.truncate(new_len);
     }
 
     pub(crate) fn load_static_i64(&self, field_slot: u32) -> Result<i64> {
@@ -171,17 +234,18 @@ impl<'a> JitRuntimeContext<'a> {
         self.statics.set_field(field, managed)
     }
 
-    pub(crate) fn poll_safepoint(&mut self, jit_frame_roots: &[GcRef]) -> Result<()> {
-        self.safepoint_polls += 1;
+    fn maybe_collect_with_frame_roots(&mut self, jit_frame_roots: &[GcRef]) -> Result<()> {
         let should_collect = self.force_collect_once || self.heap.should_collect();
         if !should_collect {
             return Ok(());
         }
         self.force_collect_once = false;
 
-        let mut all_roots =
-            Vec::with_capacity(self.external_roots.len() + jit_frame_roots.len() + 8);
+        let mut all_roots = Vec::with_capacity(
+            self.external_roots.len() + self.jit_root_stack.len() + jit_frame_roots.len() + 8,
+        );
         all_roots.extend_from_slice(self.external_roots);
+        all_roots.extend_from_slice(&self.jit_root_stack);
         all_roots.extend_from_slice(jit_frame_roots);
         self.statics.collect_roots(&mut all_roots);
 
@@ -190,6 +254,243 @@ impl<'a> JitRuntimeContext<'a> {
         self.safepoint_reclaimed_objects +=
             u64::try_from(report.reclaimed_objects).unwrap_or(u64::MAX);
         Ok(())
+    }
+
+    pub(crate) fn poll_safepoint(&mut self, jit_frame_roots: &[GcRef]) -> Result<()> {
+        self.safepoint_polls += 1;
+        self.maybe_collect_with_frame_roots(jit_frame_roots)
+    }
+
+    pub(crate) fn alloc_array_i32(
+        &mut self,
+        length: i32,
+        jit_frame_roots: &[GcRef],
+    ) -> Result<u64> {
+        if length < 0 {
+            self.set_fault(JitFaultKind::NegativeArrayLength);
+            return Err(ForgeError::runtime(
+                523,
+                format!("System.OverflowException: negative array length {length} in JIT"),
+            ));
+        }
+        let Ok(len) = usize::try_from(length) else {
+            self.set_fault(JitFaultKind::NegativeArrayLength);
+            return Err(ForgeError::runtime(
+                523,
+                "System.OverflowException: array length exceeds platform usize",
+            ));
+        };
+        if len > MAX_JIT_ARRAY_LENGTH {
+            self.set_fault(JitFaultKind::RuntimeError);
+            return Err(ForgeError::runtime(
+                541,
+                format!("JIT array length {len} exceeds guardrail limit {MAX_JIT_ARRAY_LENGTH}"),
+            ));
+        }
+
+        self.maybe_collect_with_frame_roots(jit_frame_roots)?;
+        let gc_ref = self.heap.alloc_array(ArrayElementKind::I32, len)?;
+        self.jit_allocations += 1;
+        Ok(gc_ref.to_raw_u64())
+    }
+
+    pub(crate) fn array_len(&mut self, array_handle: u64) -> Result<i64> {
+        let arr_ref = self.decode_non_null_ref(array_handle, "ldlen")?;
+        let (_, len) = self.heap.array_info(arr_ref)?;
+        i64::try_from(len)
+            .map_err(|_| ForgeError::runtime(541, "array length exceeds i64 range in JIT"))
+    }
+
+    pub(crate) fn array_load_i32(&mut self, array_handle: u64, index: i32) -> Result<i64> {
+        let arr_ref = self.decode_non_null_ref(array_handle, "ldelem.i4")?;
+        let idx = self.check_array_bounds(arr_ref, index)?;
+        let (_, val) = self.heap.get_array_element(arr_ref, idx)?;
+        match val {
+            ManagedValue::I32(v) => Ok(i64::from(v)),
+            other => Err(ForgeError::runtime(
+                787,
+                format!("JIT array_load_i32 encountered non-i32 element {other}"),
+            )),
+        }
+    }
+
+    pub(crate) fn array_store_i32(
+        &mut self,
+        array_handle: u64,
+        index: i32,
+        value: i32,
+    ) -> Result<()> {
+        let arr_ref = self.decode_non_null_ref(array_handle, "stelem.i4")?;
+        let idx = self.check_array_bounds(arr_ref, index)?;
+        self.heap
+            .set_array_element(arr_ref, idx, ManagedValue::I32(value))
+    }
+
+    pub(crate) fn alloc_instance(
+        &mut self,
+        type_id: u32,
+        field_count: u32,
+        jit_frame_roots: &[GcRef],
+    ) -> Result<u64> {
+        self.maybe_collect_with_frame_roots(jit_frame_roots)?;
+        let tid = TypeId::from_raw(type_id);
+        let expected_fields = usize::try_from(field_count)
+            .map_err(|_| ForgeError::runtime(787, "JIT field_count exceeds usize"))?;
+        let fields = if let Some(types) = self.types
+            && let Ok(desc) = types.get(tid)
+            && desc.instance_fields.len() == expected_fields
+        {
+            desc.instance_fields.default_values()
+        } else {
+            vec![ManagedValue::Null; expected_fields]
+        };
+        let gc_ref = self.heap.alloc_instance(tid, fields)?;
+        self.jit_allocations += 1;
+        Ok(gc_ref.to_raw_u64())
+    }
+
+    pub(crate) fn load_field_i32(&mut self, object_handle: u64, field_slot: u32) -> Result<i64> {
+        let obj_ref = self.decode_non_null_ref(object_handle, "ldfld.i32")?;
+        let slot = usize::try_from(field_slot)
+            .map_err(|_| ForgeError::runtime(787, "JIT field_slot exceeds usize"))?;
+        match self.heap.get_field(obj_ref, slot)? {
+            ManagedValue::I32(v) => Ok(i64::from(v)),
+            ManagedValue::Bool(b) => Ok(i64::from(b)),
+            ManagedValue::Null => Ok(0),
+            other => Err(ForgeError::runtime(
+                787,
+                format!("JIT load_field_i32 slot {field_slot} held non-i32 value {other}"),
+            )),
+        }
+    }
+
+    pub(crate) fn store_field_i32(
+        &mut self,
+        object_handle: u64,
+        field_slot: u32,
+        value: i32,
+    ) -> Result<()> {
+        let obj_ref = self.decode_non_null_ref(object_handle, "stfld.i32")?;
+        let slot = usize::try_from(field_slot)
+            .map_err(|_| ForgeError::runtime(787, "JIT field_slot exceeds usize"))?;
+        self.heap.set_field(obj_ref, slot, ManagedValue::I32(value))
+    }
+
+    pub(crate) fn load_field_ref(&mut self, object_handle: u64, field_slot: u32) -> Result<u64> {
+        let obj_ref = self.decode_non_null_ref(object_handle, "ldfld.ref")?;
+        let slot = usize::try_from(field_slot)
+            .map_err(|_| ForgeError::runtime(787, "JIT field_slot exceeds usize"))?;
+        match self.heap.get_field(obj_ref, slot)? {
+            ManagedValue::Null => Ok(0),
+            ManagedValue::Object(child) => Ok(child.to_raw_u64()),
+            other => Err(ForgeError::runtime(
+                787,
+                format!("JIT load_field_ref slot {field_slot} held non-reference value {other}"),
+            )),
+        }
+    }
+
+    /// Generational write-barrier hook invoked on every reference-field store from native JIT
+    /// code: validates both `container_ref` and any non-null `stored_ref` are live handles in
+    /// `GcHeap` and increments `write_barrier_hits`.
+    pub(crate) fn record_write_barrier(
+        &mut self,
+        container_ref: GcRef,
+        stored_ref: Option<GcRef>,
+    ) -> Result<()> {
+        if !self.heap.is_live(container_ref) {
+            self.set_fault(JitFaultKind::RuntimeError);
+            return Err(ForgeError::runtime(
+                505,
+                format!("write barrier observed stale container handle {container_ref}"),
+            ));
+        }
+        if let Some(child) = stored_ref
+            && !self.heap.is_live(child)
+        {
+            self.set_fault(JitFaultKind::RuntimeError);
+            return Err(ForgeError::runtime(
+                505,
+                format!("write barrier observed stale stored reference {child}"),
+            ));
+        }
+        self.write_barrier_hits += 1;
+        Ok(())
+    }
+
+    pub(crate) fn store_field_ref(
+        &mut self,
+        object_handle: u64,
+        field_slot: u32,
+        value_handle: u64,
+    ) -> Result<()> {
+        let container_ref = self.decode_non_null_ref(object_handle, "stfld.ref")?;
+        let stored_ref = if value_handle == 0 {
+            None
+        } else {
+            let Some(child) = GcRef::from_raw_u64(value_handle) else {
+                self.set_fault(JitFaultKind::RuntimeError);
+                return Err(ForgeError::runtime(
+                    789,
+                    format!(
+                        "JIT store_field_ref passed invalid GcRef bit pattern 0x{value_handle:016X}"
+                    ),
+                ));
+            };
+            Some(child)
+        };
+        self.record_write_barrier(container_ref, stored_ref)?;
+        let slot = usize::try_from(field_slot)
+            .map_err(|_| ForgeError::runtime(787, "JIT field_slot exceeds usize"))?;
+        let managed = stored_ref.map_or(ManagedValue::Null, ManagedValue::Object);
+        self.heap.set_field(container_ref, slot, managed)
+    }
+
+    fn decode_non_null_ref(&mut self, handle: u64, op: &str) -> Result<GcRef> {
+        if handle == 0 {
+            self.set_fault(JitFaultKind::NullReference);
+            return Err(ForgeError::runtime(
+                540,
+                format!("System.NullReferenceException: null object reference in JIT {op}"),
+            ));
+        }
+        GcRef::from_raw_u64(handle).ok_or_else(|| {
+            self.set_fault(JitFaultKind::RuntimeError);
+            ForgeError::runtime(
+                789,
+                format!("JIT {op} passed invalid GcRef bit pattern 0x{handle:016X}"),
+            )
+        })
+    }
+
+    fn check_array_bounds(&mut self, arr_ref: GcRef, index: i32) -> Result<usize> {
+        let (_, len) = self.heap.array_info(arr_ref)?;
+        if index < 0 {
+            self.set_fault(JitFaultKind::IndexOutOfRange);
+            return Err(ForgeError::runtime(
+                542,
+                format!(
+                    "System.IndexOutOfRangeException: negative array index {index} (length={len})"
+                ),
+            ));
+        }
+        let Ok(idx) = usize::try_from(index) else {
+            self.set_fault(JitFaultKind::IndexOutOfRange);
+            return Err(ForgeError::runtime(
+                542,
+                format!("System.IndexOutOfRangeException: index {index} out of bounds"),
+            ));
+        };
+        if idx >= len {
+            self.set_fault(JitFaultKind::IndexOutOfRange);
+            return Err(ForgeError::runtime(
+                542,
+                format!(
+                    "System.IndexOutOfRangeException: array index {idx} out of bounds (length={len})"
+                ),
+            ));
+        }
+        Ok(idx)
     }
 }
 
@@ -221,6 +522,19 @@ pub enum JitCompileOutcome {
     Fallback(JitEligibility),
 }
 
+#[derive(Debug)]
+struct CompiledModuleMeta {
+    function_offsets: Vec<usize>,
+    function_names: Vec<String>,
+    method_tokens: Vec<MetadataToken>,
+    static_fields: Vec<StaticFieldRef>,
+    entry_index: usize,
+    entry_params: Vec<IrType>,
+    entry_return_type: Option<IrType>,
+    stack_maps: Vec<GcStackMap>,
+    unwind_verified: bool,
+}
+
 /// Sealed, immutable Windows x64 native code unit ready for safe execution via typed Win64
 /// trampolines.
 ///
@@ -236,47 +550,42 @@ pub struct CompiledModule {
     ctx_slot: Pin<Box<AtomicUsize>>,
     helper_table: Pin<Box<JitHelperTable>>,
     invoke_lock: Mutex<()>,
-    function_offsets: Vec<usize>,
-    function_names: Vec<String>,
-    method_tokens: Vec<MetadataToken>,
-    static_fields: Vec<StaticFieldRef>,
-    entry_index: usize,
-    entry_params: Vec<IrType>,
-    entry_return_type: Option<IrType>,
-    stack_maps: Vec<GcStackMap>,
-    unwind_verified: bool,
+    pending_jit_allocations: AtomicU64,
+    pending_write_barrier_hits: AtomicU64,
+    pending_exceptions_unwound: AtomicU64,
+    meta: Box<CompiledModuleMeta>,
 }
 
 impl CompiledModule {
     /// Returns the number of individual methods compiled into this executable code region.
     pub const fn compiled_method_count(&self) -> usize {
-        self.function_offsets.len()
+        self.meta.function_offsets.len()
     }
 
     /// Returns the names of all compiled functions in this module.
     pub fn function_names(&self) -> &[String] {
-        &self.function_names
+        &self.meta.function_names
     }
 
     /// Returns the `MethodDef` tokens compiled into this module (1:1 with `function_names`).
     pub fn method_tokens(&self) -> &[MetadataToken] {
-        &self.method_tokens
+        &self.meta.method_tokens
     }
 
     /// Returns all managed static fields referenced by this compiled module, indexed by
     /// dense `field_slot`.
     pub fn static_fields(&self) -> &[StaticFieldRef] {
-        &self.static_fields
+        &self.meta.static_fields
     }
 
     /// Returns the entry function's parameter types.
     pub fn entry_params(&self) -> &[IrType] {
-        &self.entry_params
+        &self.meta.entry_params
     }
 
     /// Returns the entry function's optional return type (`None` for `void`).
     pub const fn entry_return_type(&self) -> Option<IrType> {
-        self.entry_return_type
+        self.meta.entry_return_type
     }
 
     /// Returns the base address of the sealed W^X code buffer.
@@ -292,14 +601,15 @@ impl CompiledModule {
     /// Returns `true` if `RtlLookupFunctionEntry` verified every compiled function's SEH
     /// unwind entry immediately after sealing.
     pub const fn unwind_entry_verified(&self) -> bool {
-        self.unwind_verified
+        self.meta.unwind_verified
     }
 
     /// Queries the Windows OS SEH table (`RtlLookupFunctionEntry`) live for the entry
     /// function's instruction pointer.
     pub fn verify_unwind_registered(&self) -> bool {
-        self.function_offsets
-            .get(self.entry_index)
+        self.meta
+            .function_offsets
+            .get(self.meta.entry_index)
             .is_some_and(|&off| self.code.verify_unwind_entry_at(off))
     }
 
@@ -315,12 +625,22 @@ impl CompiledModule {
 
     /// Returns all emitted GC safepoint stack maps for this compiled module.
     pub fn stack_maps(&self) -> &[GcStackMap] {
-        &self.stack_maps
+        &self.meta.stack_maps
     }
 
     /// Returns a reference to the pinned [`JitHelperTable`] wired into this compiled module.
     pub fn helper_table(&self) -> &JitHelperTable {
         &self.helper_table
+    }
+
+    /// Atomically drains pending Phase 7C metrics (`jit_allocations`, `write_barrier_hits`,
+    /// `jit_exceptions_unwound`) accumulated during the most recent native invocation(s).
+    pub(crate) fn take_pending_metrics(&self) -> (u64, u64, u64) {
+        (
+            self.pending_jit_allocations.swap(0, Ordering::AcqRel),
+            self.pending_write_barrier_hits.swap(0, Ordering::AcqRel),
+            self.pending_exceptions_unwound.swap(0, Ordering::AcqRel),
+        )
     }
 
     /// Invokes the module's entry function on the native x64 CPU with typed `args` and no
@@ -340,7 +660,7 @@ impl CompiledModule {
         self.trap_slot.store(0, Ordering::Release);
         self.ctx_slot.store(0, Ordering::Release);
 
-        let raw_ret = invoke_sealed(entry_addr, self.entry_return_type, &raw_args)?;
+        let raw_ret = invoke_sealed(entry_addr, self.meta.entry_return_type, &raw_args)?;
         self.finish_invocation(raw_ret, None)
     }
 
@@ -365,7 +685,7 @@ impl CompiledModule {
 
         let raw_ret = invoke_sealed_with_context(
             entry_addr,
-            self.entry_return_type,
+            self.meta.entry_return_type,
             &raw_args,
             &self.ctx_slot,
             &self.trap_slot,
@@ -375,19 +695,19 @@ impl CompiledModule {
     }
 
     fn prepare_invocation(&self, args: &[JitValue]) -> Result<(usize, Vec<i64>)> {
-        if args.len() != self.entry_params.len() {
+        if args.len() != self.meta.entry_params.len() {
             return Err(ForgeError::runtime(
                 780,
                 format!(
                     "JIT invocation argument count mismatch: expected {}, got {}",
-                    self.entry_params.len(),
+                    self.meta.entry_params.len(),
                     args.len()
                 ),
             ));
         }
 
         let mut raw_args = Vec::with_capacity(args.len());
-        for (idx, (&arg, &expected)) in args.iter().zip(self.entry_params.iter()).enumerate() {
+        for (idx, (&arg, &expected)) in args.iter().zip(self.meta.entry_params.iter()).enumerate() {
             if arg.ir_type() != expected {
                 return Err(ForgeError::runtime(
                     781,
@@ -401,8 +721,9 @@ impl CompiledModule {
         }
 
         let entry_offset = *self
+            .meta
             .function_offsets
-            .get(self.entry_index)
+            .get(self.meta.entry_index)
             .ok_or_else(|| ForgeError::runtime(782, "compiled module entry_index out of bounds"))?;
         let entry_addr = self
             .code
@@ -416,43 +737,77 @@ impl CompiledModule {
     fn finish_invocation(
         &self,
         raw_ret: Option<i64>,
-        ctx: Option<&mut JitRuntimeContext<'_>>,
+        mut ctx: Option<&mut JitRuntimeContext<'_>>,
     ) -> Result<Option<JitValue>> {
-        let trap = self.trap_slot.load(Ordering::Acquire);
-        match trap {
-            0 => {}
-            TRAP_DIVIDE_BY_ZERO => {
-                return Err(ForgeError::runtime(
-                    522,
-                    "attempted to divide by zero in JIT-compiled method",
-                ));
+        if let Some(ctx_ref) = ctx.as_deref() {
+            if ctx_ref.jit_allocations() > 0 {
+                self.pending_jit_allocations
+                    .fetch_add(ctx_ref.jit_allocations(), Ordering::Relaxed);
             }
-            TRAP_ARITHMETIC_OVERFLOW => {
-                return Err(ForgeError::runtime(
-                    523,
-                    "arithmetic overflow during signed division in JIT-compiled method",
-                ));
-            }
-            TRAP_HELPER_ERROR => {
-                if let Some(ctx_ref) = ctx
-                    && let Some(err) = ctx_ref.take_error()
-                {
-                    return Err(err);
-                }
-                return Err(ForgeError::runtime(
-                    787,
-                    "JIT runtime helper fault (missing JitRuntimeContext or invalid helper call)",
-                ));
-            }
-            other => {
-                return Err(ForgeError::runtime(
-                    784,
-                    format!("unknown JIT runtime trap code {other}"),
-                ));
+            if ctx_ref.write_barrier_hits() > 0 {
+                self.pending_write_barrier_hits
+                    .fetch_add(ctx_ref.write_barrier_hits(), Ordering::Relaxed);
             }
         }
 
-        match (self.entry_return_type, raw_ret) {
+        let raw_trap = self.trap_slot.load(Ordering::Acquire);
+        let mut fault = JitFaultKind::from_u32(raw_trap);
+        if !fault.is_fault()
+            && let Some(ctx_ref) = ctx.as_deref()
+            && ctx_ref.fault().is_fault()
+        {
+            fault = ctx_ref.fault();
+        }
+
+        if fault.is_fault() {
+            if fault.is_managed_exception() {
+                self.pending_exceptions_unwound
+                    .fetch_add(1, Ordering::Relaxed);
+                if let Some(ctx_ref) = ctx.as_deref_mut() {
+                    ctx_ref.set_fault(fault);
+                    ctx_ref.record_exception_unwound();
+                }
+            } else if let Some(ctx_ref) = ctx.as_deref_mut() {
+                ctx_ref.set_fault(fault);
+            }
+
+            return match fault {
+                JitFaultKind::None => unreachable!(),
+                JitFaultKind::DivideByZero => Err(ForgeError::runtime(
+                    522,
+                    "System.DivideByZeroException: attempted to divide by zero in JIT-compiled method",
+                )),
+                JitFaultKind::ArithmeticOverflow => Err(ForgeError::runtime(
+                    523,
+                    "System.OverflowException: arithmetic overflow during signed division in JIT-compiled method",
+                )),
+                JitFaultKind::NegativeArrayLength => Err(ForgeError::runtime(
+                    523,
+                    "System.OverflowException: negative array length in JIT-compiled method",
+                )),
+                JitFaultKind::NullReference => Err(ForgeError::runtime(
+                    540,
+                    "System.NullReferenceException: null object reference in JIT-compiled method",
+                )),
+                JitFaultKind::IndexOutOfRange => Err(ForgeError::runtime(
+                    542,
+                    "System.IndexOutOfRangeException: array index out of bounds in JIT-compiled method",
+                )),
+                JitFaultKind::RuntimeError => {
+                    if let Some(ctx_ref) = ctx
+                        && let Some(err) = ctx_ref.take_error()
+                    {
+                        return Err(err);
+                    }
+                    Err(ForgeError::runtime(
+                        787,
+                        "JIT runtime helper fault (missing JitRuntimeContext or invalid helper call)",
+                    ))
+                }
+            };
+        }
+
+        match (self.meta.entry_return_type, raw_ret) {
             (None, None) => Ok(None),
             (Some(IrType::I32), Some(bits)) => {
                 let low = u32::try_from(bits.cast_unsigned() & 0xFFFF_FFFF).unwrap_or(0);
@@ -663,15 +1018,20 @@ impl JitExecutionEngine {
             ctx_slot,
             helper_table,
             invoke_lock: Mutex::new(()),
-            function_offsets: artifact.function_offsets,
-            function_names: module.functions.iter().map(|f| f.name.clone()).collect(),
-            method_tokens: module.method_tokens.clone(),
-            static_fields: module.static_fields.clone(),
-            entry_index: module.entry_index,
-            entry_params: entry.params.clone(),
-            entry_return_type: entry.return_type,
-            stack_maps: artifact.stack_maps,
-            unwind_verified,
+            pending_jit_allocations: AtomicU64::new(0),
+            pending_write_barrier_hits: AtomicU64::new(0),
+            pending_exceptions_unwound: AtomicU64::new(0),
+            meta: Box::new(CompiledModuleMeta {
+                function_offsets: artifact.function_offsets,
+                function_names: module.functions.iter().map(|f| f.name.clone()).collect(),
+                method_tokens: module.method_tokens.clone(),
+                static_fields: module.static_fields.clone(),
+                entry_index: module.entry_index,
+                entry_params: entry.params.clone(),
+                entry_return_type: entry.return_type,
+                stack_maps: artifact.stack_maps,
+                unwind_verified,
+            }),
         })
     }
 

@@ -558,13 +558,16 @@ impl ForgeClrRuntime {
         compiled: &CompiledModule,
         jit_args: &[JitValue],
     ) -> Result<Option<JitValue>> {
-        if compiled.static_fields().is_empty() {
-            return compiled.invoke(jit_args);
-        }
-
         let types = TypeTable::from_metadata(metadata)?;
         let mut statics = StaticStorage::from_type_table(&types);
-        let mut heap = GcHeap::new(self.config.gc_policy());
+        let has_ref_arg = jit_args
+            .iter()
+            .any(|v| matches!(v, JitValue::GcRef(Some(_))));
+        let mut heap = if has_ref_arg {
+            core::mem::replace(&mut self.heap, GcHeap::new(self.config.gc_policy()))
+        } else {
+            GcHeap::new(self.config.gc_policy())
+        };
 
         // Run any required `.cctor` initializers on Tier 0 before entering native JIT code.
         let mut required_owners = Vec::new();
@@ -606,7 +609,8 @@ impl ForgeClrRuntime {
             statics = s;
         }
 
-        let mut ctx = JitRuntimeContext::new(&mut heap, &mut statics, &field_descs, &[]);
+        let mut ctx = JitRuntimeContext::new(&mut heap, &mut statics, &field_descs, &[])
+            .with_type_table(&types);
         let res = compiled.invoke_with_context(jit_args, &mut ctx);
         self.heap = heap;
         self.statics = statics;
@@ -623,6 +627,8 @@ fn convert_to_jit_args(args: &[Value]) -> Option<Vec<JitValue>> {
         match *arg {
             Value::I32(v) => out.push(JitValue::I32(v)),
             Value::I64(v) => out.push(JitValue::I64(v)),
+            Value::ObjectRef(r) => out.push(JitValue::GcRef(Some(r))),
+            Value::Null => out.push(JitValue::GcRef(None)),
             _ => return None,
         }
     }

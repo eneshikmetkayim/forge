@@ -50,7 +50,9 @@ pub use ir::{
     BasicBlock, CondBranchKind, IrFunction, IrInst, IrModule, StaticFieldRef, Terminator,
 };
 pub use lower::{
-    CalleeDescriptor, LoweringOutcome, StaticFieldDescriptor, lower_assembly_method_group,
-    lower_cil_instructions, lower_cil_method,
+    CalleeDescriptor, CtorDescriptor, InstanceFieldDescriptor, LoweringOutcome,
+    StaticFieldDescriptor, lower_assembly_method_group, lower_cil_instructions, lower_cil_method,
 };
-pub use types::{BlockId, IrType, JitEligibility, SafepointId, SafepointMetadata, ValueId};
+pub use types::{
+    BlockId, IrType, JitEligibility, JitFaultKind, SafepointId, SafepointMetadata, ValueId,
+};

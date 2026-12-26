@@ -5,7 +5,8 @@ use core::mem::offset_of;
 
 use forge_foundation::{ForgeError, Result};
 use forge_ir::{
-    CondBranchKind, IrFunction, IrInst, IrModule, IrType, SafepointId, Terminator, ValueId,
+    BasicBlock, CondBranchKind, IrFunction, IrInst, IrModule, IrType, JitFaultKind, SafepointId,
+    Terminator, ValueId,
 };
 use forge_windows::{UnwindFunctionEntry, UnwindRegionSpec};
 
@@ -14,11 +15,11 @@ use crate::unwind::{UnwindInfoBuilder, UnwindOp};
 use crate::x64::{Assembler, Cond, Label, Reg};
 
 /// Runtime trap code stored into the module's trap slot on divide-by-zero (`#DE` prevented).
-pub(crate) const TRAP_DIVIDE_BY_ZERO: u32 = 1;
+pub(crate) const TRAP_DIVIDE_BY_ZERO: u32 = JitFaultKind::DivideByZero.as_u32();
 /// Runtime trap code stored into the module's trap slot on signed `MIN / -1` overflow.
-pub(crate) const TRAP_ARITHMETIC_OVERFLOW: u32 = 2;
+pub(crate) const TRAP_ARITHMETIC_OVERFLOW: u32 = JitFaultKind::ArithmeticOverflow.as_u32();
 /// Runtime trap code stored into the module's trap slot when a JIT runtime helper fails.
-pub(crate) const TRAP_HELPER_ERROR: u32 = 3;
+pub(crate) const TRAP_HELPER_ERROR: u32 = JitFaultKind::RuntimeError.as_u32();
 
 /// Runtime address bindings passed into the x64 compiler for traps, `JitRuntimeContext`,
 /// and the pinned [`JitHelperTable`].
@@ -159,6 +160,13 @@ impl FrameLayout {
         let local_count = func.locals.len();
         let value_count = func.value_types.len();
 
+        let gc_param_count = func.params.iter().filter(|t| t.is_gc_ref()).count();
+        let gc_local_count = func.locals.iter().filter(|t| t.is_gc_ref()).count();
+        let gc_value_count = func.value_types.iter().filter(|t| t.is_gc_ref()).count();
+        let total_gc_slots = gc_param_count
+            .saturating_add(gc_local_count)
+            .saturating_add(gc_value_count);
+
         let mut max_call_args: usize = 0;
         let mut has_call = false;
         let mut has_helper_call = false;
@@ -171,18 +179,38 @@ impl FrameLayout {
                         if args.len() > max_call_args {
                             max_call_args = args.len();
                         }
+                        if total_gc_slots > 0 {
+                            has_helper_call = true;
+                            max_safepoint_roots = max_safepoint_roots.max(total_gc_slots);
+                        }
                     }
                     IrInst::LoadStaticI32 { .. }
                     | IrInst::StoreStaticI32 { .. }
                     | IrInst::LoadStaticI64 { .. }
-                    | IrInst::StoreStaticI64 { .. } => {
+                    | IrInst::StoreStaticI64 { .. }
+                    | IrInst::LoadArrayLen { .. }
+                    | IrInst::LoadArrayElemI32 { .. }
+                    | IrInst::StoreArrayElemI32 { .. }
+                    | IrInst::LoadFieldI32 { .. }
+                    | IrInst::StoreFieldI32 { .. }
+                    | IrInst::LoadFieldRef { .. }
+                    | IrInst::StoreFieldRef { .. } => {
                         has_helper_call = true;
+                    }
+                    IrInst::AllocArrayI32 { .. } => {
+                        has_helper_call = true;
+                        max_safepoint_roots = max_safepoint_roots.max(total_gc_slots);
+                    }
+                    IrInst::AllocInstance { .. } => {
+                        has_helper_call = true;
+                        // `helper_alloc_instance` takes 5 args (`RCX`, `EDX`, `R8D`, `R9`, `[RSP+32]`).
+                        max_call_args = max_call_args.max(5);
+                        max_safepoint_roots = max_safepoint_roots.max(total_gc_slots);
                     }
                     IrInst::SafepointPoll { live_gc_slots, .. } => {
                         has_helper_call = true;
-                        if live_gc_slots.len() > max_safepoint_roots {
-                            max_safepoint_roots = live_gc_slots.len();
-                        }
+                        max_safepoint_roots =
+                            max_safepoint_roots.max(live_gc_slots.len().max(total_gc_slots));
                     }
                     _ => {}
                 }
@@ -365,13 +393,22 @@ fn emit_function(
         asm.xor_rr32(Reg::R13, Reg::R13);
     }
 
-    // --- Zero-initialize all local variable slots (ECMA-335 initlocals semantics) ---
-    if !func.locals.is_empty() {
+    // --- Zero-initialize all local variable slots (ECMA-335 initlocals semantics) and
+    // all GC-tracked SSA value slots so precise GC scans never see uninitialized bits ---
+    let has_gc_values = func.value_types.iter().any(|ty| ty.is_gc_ref());
+    if !func.locals.is_empty() || has_gc_values {
         asm.xor_rr32(Reg::Rax, Reg::Rax);
         for idx in 0..func.locals.len() {
             let idx_u16 = u16::try_from(idx)
                 .map_err(|_| ForgeError::runtime(776, "local index exceeds u16::MAX"))?;
             asm.mov_mr64(Reg::Rbp, layout.local_disp(idx_u16)?, Reg::Rax);
+        }
+        for (v_idx, ty) in func.value_types.iter().enumerate() {
+            if ty.is_gc_ref() {
+                let v_u32 = u32::try_from(v_idx)
+                    .map_err(|_| ForgeError::runtime(776, "value index exceeds u32::MAX"))?;
+                asm.mov_mr64(Reg::Rbp, layout.value_disp(ValueId(v_u32))?, Reg::Rax);
+            }
         }
     }
 
@@ -386,17 +423,25 @@ fn emit_function(
     let mut needs_helper_fault_stub = false;
     let mut safepoint_entries = Vec::new();
 
-    let helper_load_static_off = i32::try_from(offset_of!(JitHelperTable, load_static_i64))
-        .map_err(|_| ForgeError::runtime(777, "JitHelperTable offset overflow"))?;
-    let helper_store_static_off = i32::try_from(offset_of!(JitHelperTable, store_static_i64))
-        .map_err(|_| ForgeError::runtime(777, "JitHelperTable offset overflow"))?;
-    let helper_safepoint_off = i32::try_from(offset_of!(JitHelperTable, safepoint_poll))
-        .map_err(|_| ForgeError::runtime(777, "JitHelperTable offset overflow"))?;
+    let helper_load_static_off = helper_offset(offset_of!(JitHelperTable, load_static_i64))?;
+    let helper_store_static_off = helper_offset(offset_of!(JitHelperTable, store_static_i64))?;
+    let helper_safepoint_off = helper_offset(offset_of!(JitHelperTable, safepoint_poll))?;
+    let helper_push_roots_off = helper_offset(offset_of!(JitHelperTable, push_roots))?;
+    let helper_pop_roots_off = helper_offset(offset_of!(JitHelperTable, pop_roots))?;
+    let helper_alloc_array_off = helper_offset(offset_of!(JitHelperTable, alloc_array_i32))?;
+    let helper_array_len_off = helper_offset(offset_of!(JitHelperTable, array_len))?;
+    let helper_array_load_off = helper_offset(offset_of!(JitHelperTable, array_load_i32))?;
+    let helper_array_store_off = helper_offset(offset_of!(JitHelperTable, array_store_i32))?;
+    let helper_alloc_instance_off = helper_offset(offset_of!(JitHelperTable, alloc_instance))?;
+    let helper_load_field_i32_off = helper_offset(offset_of!(JitHelperTable, load_field_i32))?;
+    let helper_store_field_i32_off = helper_offset(offset_of!(JitHelperTable, store_field_i32))?;
+    let helper_load_field_ref_off = helper_offset(offset_of!(JitHelperTable, load_field_ref))?;
+    let helper_store_field_ref_off = helper_offset(offset_of!(JitHelperTable, store_field_ref))?;
 
     for (b_idx, block) in func.blocks.iter().enumerate() {
         asm.bind_label(block_labels[b_idx])?;
 
-        for inst in &block.instructions {
+        for (inst_idx, inst) in block.instructions.iter().enumerate() {
             match inst {
                 IrInst::ConstI32 { dst, value } => {
                     asm.mov_ri32(Reg::Rax, *value);
@@ -404,6 +449,10 @@ fn emit_function(
                 }
                 IrInst::ConstI64 { dst, value } => {
                     asm.mov_ri64(Reg::Rax, *value);
+                    asm.mov_mr64(Reg::Rbp, layout.value_disp(*dst)?, Reg::Rax);
+                }
+                IrInst::ConstNull { dst } => {
+                    asm.xor_rr32(Reg::Rax, Reg::Rax);
                     asm.mov_mr64(Reg::Rbp, layout.value_disp(*dst)?, Reg::Rax);
                 }
                 IrInst::LoadArg { dst, index, ty } => {
@@ -678,6 +727,32 @@ fn emit_function(
                     args,
                     return_type,
                 } => {
+                    // Push live caller GC roots onto the shadow root stack when calling into
+                    // another JIT function that may allocate or trigger GC.
+                    let caller_roots = collect_live_gc_disps(func, &layout, block, inst_idx, None)?;
+                    let pushed_roots = if !caller_roots.is_empty()
+                        && bindings.ctx_slot != 0
+                        && bindings.helper_table != 0
+                    {
+                        let count = emit_copy_roots_to_buf(asm, &layout, &caller_roots)?;
+                        let skip_push = asm.create_label();
+                        asm.test_rr64(Reg::R12, Reg::R12);
+                        asm.jcc(Cond::E, skip_push);
+                        asm.test_rr64(Reg::R13, Reg::R13);
+                        asm.jcc(Cond::E, skip_push);
+                        asm.mov_rr64(Reg::Rcx, Reg::R12);
+                        asm.lea_rm64(Reg::Rdx, Reg::Rbp, layout.roots_buf_base_disp()?);
+                        asm.mov_ri32(Reg::R8, count.cast_signed());
+                        asm.mov_rm64(Reg::Rax, Reg::R13, helper_push_roots_off);
+                        asm.call_reg(Reg::Rax);
+                        asm.test_rr32(Reg::Rax, Reg::Rax);
+                        asm.jcc(Cond::Ne, epilogue_label);
+                        asm.bind_label(skip_push)?;
+                        count
+                    } else {
+                        0
+                    };
+
                     // Place stack arguments (arg 4+) at [RSP + 32 + 8*(i-4)].
                     for (i, &arg_val) in args.iter().enumerate().skip(4) {
                         let arg_ty = func.value_types[arg_val.0 as usize];
@@ -700,6 +775,27 @@ fn emit_function(
                     })?;
                     asm.call(callee_label);
 
+                    // Save callee return value before popping caller roots (which uses RAX).
+                    if let (Some(dst_val), Some(ret_ty)) = (dst, return_type) {
+                        if !ret_ty.is_64_bit() {
+                            asm.mov_rr32(Reg::Rax, Reg::Rax);
+                        }
+                        asm.mov_mr64(Reg::Rbp, layout.value_disp(*dst_val)?, Reg::Rax);
+                    }
+
+                    if pushed_roots > 0 {
+                        let skip_pop = asm.create_label();
+                        asm.test_rr64(Reg::R12, Reg::R12);
+                        asm.jcc(Cond::E, skip_pop);
+                        asm.test_rr64(Reg::R13, Reg::R13);
+                        asm.jcc(Cond::E, skip_pop);
+                        asm.mov_rr64(Reg::Rcx, Reg::R12);
+                        asm.mov_ri32(Reg::Rdx, pushed_roots.cast_signed());
+                        asm.mov_rm64(Reg::Rax, Reg::R13, helper_pop_roots_off);
+                        asm.call_reg(Reg::Rax);
+                        asm.bind_label(skip_pop)?;
+                    }
+
                     // Propagate any runtime trap raised inside callee immediately to epilogue.
                     if trap_slot_addr != 0 {
                         asm.mov_ri64(Reg::R11, (trap_slot_addr as u64).cast_signed());
@@ -707,25 +803,13 @@ fn emit_function(
                         asm.test_rr32(Reg::R10, Reg::R10);
                         asm.jcc(Cond::Ne, epilogue_label);
                     }
-
-                    if let (Some(dst_val), Some(ret_ty)) = (dst, return_type) {
-                        if !ret_ty.is_64_bit() {
-                            // Zero-extend EAX -> RAX for clean 64-bit slot storage.
-                            asm.mov_rr32(Reg::Rax, Reg::Rax);
-                        }
-                        asm.mov_mr64(Reg::Rbp, layout.value_disp(*dst_val)?, Reg::Rax);
-                    }
                 }
                 IrInst::LoadStaticI32 { dst, field_slot }
                 | IrInst::LoadStaticI64 { dst, field_slot } => {
                     needs_helper_fault_stub = true;
                     let is_i64 = matches!(inst, IrInst::LoadStaticI64 { .. });
 
-                    // Guard: runtime context and helper table must be bound.
-                    asm.test_rr64(Reg::R12, Reg::R12);
-                    asm.jcc(Cond::E, trap_helper_fault_label);
-                    asm.test_rr64(Reg::R13, Reg::R13);
-                    asm.jcc(Cond::E, trap_helper_fault_label);
+                    emit_guard_runtime_context(asm, trap_helper_fault_label);
 
                     // Win64 ABI: RCX = ctx, EDX = field_slot (32-byte shadow space reserved).
                     asm.mov_rr64(Reg::Rcx, Reg::R12);
@@ -733,13 +817,7 @@ fn emit_function(
                     asm.mov_rm64(Reg::Rax, Reg::R13, helper_load_static_off);
                     asm.call_reg(Reg::Rax);
 
-                    // Propagate any helper error recorded in trap_slot immediately.
-                    if trap_slot_addr != 0 {
-                        asm.mov_ri64(Reg::R11, (trap_slot_addr as u64).cast_signed());
-                        asm.mov_rm32(Reg::R10, Reg::R11, 0);
-                        asm.test_rr32(Reg::R10, Reg::R10);
-                        asm.jcc(Cond::Ne, epilogue_label);
-                    }
+                    emit_check_trap_slot(asm, trap_slot_addr, epilogue_label);
 
                     if !is_i64 {
                         // Zero-extend EAX -> RAX for clean 64-bit slot storage.
@@ -752,10 +830,7 @@ fn emit_function(
                     needs_helper_fault_stub = true;
                     let is_i64 = matches!(inst, IrInst::StoreStaticI64 { .. });
 
-                    asm.test_rr64(Reg::R12, Reg::R12);
-                    asm.jcc(Cond::E, trap_helper_fault_label);
-                    asm.test_rr64(Reg::R13, Reg::R13);
-                    asm.jcc(Cond::E, trap_helper_fault_label);
+                    emit_guard_runtime_context(asm, trap_helper_fault_label);
 
                     // Win64 ABI: RCX = ctx, EDX = field_slot, R8 = sign-extended i64 value.
                     asm.mov_rr64(Reg::Rcx, Reg::R12);
@@ -770,7 +845,183 @@ fn emit_function(
                     asm.call_reg(Reg::Rax);
 
                     asm.test_rr32(Reg::Rax, Reg::Rax);
-                    asm.jcc(Cond::Ne, trap_helper_fault_label);
+                    asm.jcc(Cond::Ne, epilogue_label);
+                }
+                IrInst::AllocArrayI32 { dst, length } => {
+                    needs_helper_fault_stub = true;
+                    emit_guard_runtime_context(asm, trap_helper_fault_label);
+
+                    let live_roots = collect_live_gc_disps(func, &layout, block, inst_idx, None)?;
+                    let root_count = emit_copy_roots_to_buf(asm, &layout, &live_roots)?;
+
+                    // Win64 ABI: RCX = ctx, EDX = length, R8 = roots_ptr, R9D = roots_len.
+                    asm.mov_rr64(Reg::Rcx, Reg::R12);
+                    asm.mov_rm32(Reg::Rdx, Reg::Rbp, layout.value_disp(*length)?);
+                    if root_count > 0 {
+                        asm.lea_rm64(Reg::R8, Reg::Rbp, layout.roots_buf_base_disp()?);
+                        asm.mov_ri32(Reg::R9, root_count.cast_signed());
+                    } else {
+                        asm.xor_rr32(Reg::R8, Reg::R8);
+                        asm.xor_rr32(Reg::R9, Reg::R9);
+                    }
+                    asm.mov_rm64(Reg::Rax, Reg::R13, helper_alloc_array_off);
+                    asm.call_reg(Reg::Rax);
+
+                    emit_check_trap_slot(asm, trap_slot_addr, epilogue_label);
+                    asm.mov_mr64(Reg::Rbp, layout.value_disp(*dst)?, Reg::Rax);
+                }
+                IrInst::LoadArrayLen { dst, array } => {
+                    needs_helper_fault_stub = true;
+                    emit_guard_runtime_context(asm, trap_helper_fault_label);
+
+                    // Win64 ABI: RCX = ctx, RDX = array_handle.
+                    asm.mov_rr64(Reg::Rcx, Reg::R12);
+                    asm.mov_rm64(Reg::Rdx, Reg::Rbp, layout.value_disp(*array)?);
+                    asm.mov_rm64(Reg::Rax, Reg::R13, helper_array_len_off);
+                    asm.call_reg(Reg::Rax);
+
+                    emit_check_trap_slot(asm, trap_slot_addr, epilogue_label);
+                    asm.mov_rr32(Reg::Rax, Reg::Rax);
+                    asm.mov_mr64(Reg::Rbp, layout.value_disp(*dst)?, Reg::Rax);
+                }
+                IrInst::LoadArrayElemI32 { dst, array, index } => {
+                    needs_helper_fault_stub = true;
+                    emit_guard_runtime_context(asm, trap_helper_fault_label);
+
+                    // Win64 ABI: RCX = ctx, RDX = array_handle, R8D = index.
+                    asm.mov_rr64(Reg::Rcx, Reg::R12);
+                    asm.mov_rm64(Reg::Rdx, Reg::Rbp, layout.value_disp(*array)?);
+                    asm.mov_rm32(Reg::R8, Reg::Rbp, layout.value_disp(*index)?);
+                    asm.mov_rm64(Reg::Rax, Reg::R13, helper_array_load_off);
+                    asm.call_reg(Reg::Rax);
+
+                    emit_check_trap_slot(asm, trap_slot_addr, epilogue_label);
+                    asm.mov_rr32(Reg::Rax, Reg::Rax);
+                    asm.mov_mr64(Reg::Rbp, layout.value_disp(*dst)?, Reg::Rax);
+                }
+                IrInst::StoreArrayElemI32 {
+                    array,
+                    index,
+                    value,
+                } => {
+                    needs_helper_fault_stub = true;
+                    emit_guard_runtime_context(asm, trap_helper_fault_label);
+
+                    // Win64 ABI: RCX = ctx, RDX = array_handle, R8D = index, R9D = value.
+                    asm.mov_rr64(Reg::Rcx, Reg::R12);
+                    asm.mov_rm64(Reg::Rdx, Reg::Rbp, layout.value_disp(*array)?);
+                    asm.mov_rm32(Reg::R8, Reg::Rbp, layout.value_disp(*index)?);
+                    asm.mov_rm32(Reg::R9, Reg::Rbp, layout.value_disp(*value)?);
+                    asm.mov_rm64(Reg::Rax, Reg::R13, helper_array_store_off);
+                    asm.call_reg(Reg::Rax);
+
+                    asm.test_rr32(Reg::Rax, Reg::Rax);
+                    asm.jcc(Cond::Ne, epilogue_label);
+                }
+                IrInst::AllocInstance {
+                    dst,
+                    type_id,
+                    field_count,
+                } => {
+                    needs_helper_fault_stub = true;
+                    emit_guard_runtime_context(asm, trap_helper_fault_label);
+
+                    let live_roots = collect_live_gc_disps(func, &layout, block, inst_idx, None)?;
+                    let root_count = emit_copy_roots_to_buf(asm, &layout, &live_roots)?;
+
+                    // Win64 ABI: RCX = ctx, EDX = type_id, R8D = field_count,
+                    // R9 = roots_ptr, [RSP+32] = roots_len.
+                    asm.mov_rr64(Reg::Rcx, Reg::R12);
+                    asm.mov_ri32(Reg::Rdx, type_id.cast_signed());
+                    asm.mov_ri32(Reg::R8, field_count.cast_signed());
+                    if root_count > 0 {
+                        asm.lea_rm64(Reg::R9, Reg::Rbp, layout.roots_buf_base_disp()?);
+                        asm.mov_ri32(Reg::Rax, root_count.cast_signed());
+                    } else {
+                        asm.xor_rr32(Reg::R9, Reg::R9);
+                        asm.xor_rr32(Reg::Rax, Reg::Rax);
+                    }
+                    asm.mov_mr64(Reg::Rsp, 32, Reg::Rax);
+                    asm.mov_rm64(Reg::Rax, Reg::R13, helper_alloc_instance_off);
+                    asm.call_reg(Reg::Rax);
+
+                    emit_check_trap_slot(asm, trap_slot_addr, epilogue_label);
+                    asm.mov_mr64(Reg::Rbp, layout.value_disp(*dst)?, Reg::Rax);
+                }
+                IrInst::LoadFieldI32 {
+                    dst,
+                    object,
+                    field_slot,
+                } => {
+                    needs_helper_fault_stub = true;
+                    emit_guard_runtime_context(asm, trap_helper_fault_label);
+
+                    // Win64 ABI: RCX = ctx, RDX = object_handle, R8D = field_slot.
+                    asm.mov_rr64(Reg::Rcx, Reg::R12);
+                    asm.mov_rm64(Reg::Rdx, Reg::Rbp, layout.value_disp(*object)?);
+                    asm.mov_ri32(Reg::R8, field_slot.cast_signed());
+                    asm.mov_rm64(Reg::Rax, Reg::R13, helper_load_field_i32_off);
+                    asm.call_reg(Reg::Rax);
+
+                    emit_check_trap_slot(asm, trap_slot_addr, epilogue_label);
+                    asm.mov_rr32(Reg::Rax, Reg::Rax);
+                    asm.mov_mr64(Reg::Rbp, layout.value_disp(*dst)?, Reg::Rax);
+                }
+                IrInst::StoreFieldI32 {
+                    object,
+                    field_slot,
+                    value,
+                } => {
+                    needs_helper_fault_stub = true;
+                    emit_guard_runtime_context(asm, trap_helper_fault_label);
+
+                    // Win64 ABI: RCX = ctx, RDX = object_handle, R8D = field_slot, R9D = value.
+                    asm.mov_rr64(Reg::Rcx, Reg::R12);
+                    asm.mov_rm64(Reg::Rdx, Reg::Rbp, layout.value_disp(*object)?);
+                    asm.mov_ri32(Reg::R8, field_slot.cast_signed());
+                    asm.mov_rm32(Reg::R9, Reg::Rbp, layout.value_disp(*value)?);
+                    asm.mov_rm64(Reg::Rax, Reg::R13, helper_store_field_i32_off);
+                    asm.call_reg(Reg::Rax);
+
+                    asm.test_rr32(Reg::Rax, Reg::Rax);
+                    asm.jcc(Cond::Ne, epilogue_label);
+                }
+                IrInst::LoadFieldRef {
+                    dst,
+                    object,
+                    field_slot,
+                } => {
+                    needs_helper_fault_stub = true;
+                    emit_guard_runtime_context(asm, trap_helper_fault_label);
+
+                    // Win64 ABI: RCX = ctx, RDX = object_handle, R8D = field_slot.
+                    asm.mov_rr64(Reg::Rcx, Reg::R12);
+                    asm.mov_rm64(Reg::Rdx, Reg::Rbp, layout.value_disp(*object)?);
+                    asm.mov_ri32(Reg::R8, field_slot.cast_signed());
+                    asm.mov_rm64(Reg::Rax, Reg::R13, helper_load_field_ref_off);
+                    asm.call_reg(Reg::Rax);
+
+                    emit_check_trap_slot(asm, trap_slot_addr, epilogue_label);
+                    asm.mov_mr64(Reg::Rbp, layout.value_disp(*dst)?, Reg::Rax);
+                }
+                IrInst::StoreFieldRef {
+                    object,
+                    field_slot,
+                    value,
+                } => {
+                    needs_helper_fault_stub = true;
+                    emit_guard_runtime_context(asm, trap_helper_fault_label);
+
+                    // Win64 ABI: RCX = ctx, RDX = object_handle, R8D = field_slot, R9 = value_handle.
+                    asm.mov_rr64(Reg::Rcx, Reg::R12);
+                    asm.mov_rm64(Reg::Rdx, Reg::Rbp, layout.value_disp(*object)?);
+                    asm.mov_ri32(Reg::R8, field_slot.cast_signed());
+                    asm.mov_rm64(Reg::R9, Reg::Rbp, layout.value_disp(*value)?);
+                    asm.mov_rm64(Reg::Rax, Reg::R13, helper_store_field_ref_off);
+                    asm.call_reg(Reg::Rax);
+
+                    asm.test_rr32(Reg::Rax, Reg::Rax);
+                    asm.jcc(Cond::Ne, epilogue_label);
                 }
                 IrInst::Safepoint { id, live_gc_slots } => {
                     let mut rbp_offsets = Vec::with_capacity(live_gc_slots.len());
@@ -795,6 +1046,14 @@ fn emit_function(
                         rbp_offsets,
                     });
 
+                    let all_live_roots = collect_live_gc_disps(
+                        func,
+                        &layout,
+                        block,
+                        inst_idx,
+                        Some(live_gc_slots.as_slice()),
+                    )?;
+
                     // Skip active poll when executing standalone without a JitRuntimeContext.
                     let skip_poll = asm.create_label();
                     asm.test_rr64(Reg::R12, Reg::R12);
@@ -802,20 +1061,12 @@ fn emit_function(
                     asm.test_rr64(Reg::R13, Reg::R13);
                     asm.jcc(Cond::E, skip_poll);
 
-                    if live_gc_slots.is_empty() {
+                    if all_live_roots.is_empty() {
                         asm.mov_rr64(Reg::Rcx, Reg::R12);
                         asm.xor_rr32(Reg::Rdx, Reg::Rdx);
                         asm.xor_rr32(Reg::R8, Reg::R8);
                     } else {
-                        // Copy all live GC reference handles from their RBP-relative local slots
-                        // into the contiguous stack root spill buffer before calling the helper.
-                        for (idx, &slot) in live_gc_slots.iter().enumerate() {
-                            asm.mov_rm64(Reg::Rax, Reg::Rbp, layout.local_disp(slot)?);
-                            asm.mov_mr64(Reg::Rbp, layout.roots_buf_elem_disp(idx)?, Reg::Rax);
-                        }
-                        let root_count = u32::try_from(live_gc_slots.len()).map_err(|_| {
-                            ForgeError::runtime(778, "safepoint live_gc_slots exceeds u32::MAX")
-                        })?;
+                        let root_count = emit_copy_roots_to_buf(asm, &layout, &all_live_roots)?;
                         asm.mov_rr64(Reg::Rcx, Reg::R12);
                         asm.lea_rm64(Reg::Rdx, Reg::Rbp, layout.roots_buf_base_disp()?);
                         asm.mov_ri32(Reg::R8, root_count.cast_signed());
@@ -824,7 +1075,7 @@ fn emit_function(
                     asm.mov_rm64(Reg::Rax, Reg::R13, helper_safepoint_off);
                     asm.call_reg(Reg::Rax);
                     asm.test_rr32(Reg::Rax, Reg::Rax);
-                    asm.jcc(Cond::Ne, trap_helper_fault_label);
+                    asm.jcc(Cond::Ne, epilogue_label);
                     asm.bind_label(skip_poll)?;
                 }
             }
@@ -939,6 +1190,290 @@ fn emit_function(
     }
 
     Ok((unwind_info, safepoint_entries))
+}
+
+fn helper_offset(offset: usize) -> Result<i32> {
+    i32::try_from(offset).map_err(|_| ForgeError::runtime(777, "JitHelperTable offset overflow"))
+}
+
+fn emit_guard_runtime_context(asm: &mut Assembler, trap_label: Label) {
+    asm.test_rr64(Reg::R12, Reg::R12);
+    asm.jcc(Cond::E, trap_label);
+    asm.test_rr64(Reg::R13, Reg::R13);
+    asm.jcc(Cond::E, trap_label);
+}
+
+fn emit_check_trap_slot(asm: &mut Assembler, trap_slot_addr: usize, epilogue_label: Label) {
+    if trap_slot_addr != 0 {
+        asm.mov_ri64(Reg::R11, (trap_slot_addr as u64).cast_signed());
+        asm.mov_rm32(Reg::R10, Reg::R11, 0);
+        asm.test_rr32(Reg::R10, Reg::R10);
+        asm.jcc(Cond::Ne, epilogue_label);
+    }
+}
+
+fn emit_copy_roots_to_buf(
+    asm: &mut Assembler,
+    layout: &FrameLayout,
+    root_disps: &[i32],
+) -> Result<u32> {
+    for (idx, &disp) in root_disps.iter().enumerate() {
+        asm.mov_rm64(Reg::Rax, Reg::Rbp, disp);
+        asm.mov_mr64(Reg::Rbp, layout.roots_buf_elem_disp(idx)?, Reg::Rax);
+    }
+    u32::try_from(root_disps.len())
+        .map_err(|_| ForgeError::runtime(778, "safepoint live GC roots exceed u32::MAX"))
+}
+
+/// Collects all precise `RBP`-relative byte displacements of live `GC_REF` slots at
+/// `(block, inst_idx)`:
+/// 1. All `GC_REF` parameters.
+/// 2. All `GC_REF` locals (or the explicit `explicit_local_slots` slice for `Safepoint*`).
+/// 3. All `GC_REF` SSA temporaries defined before `inst_idx` that are still referenced at
+///    or after `inst_idx` in `block` (or in any other block for hand-crafted IR).
+fn collect_live_gc_disps(
+    func: &IrFunction,
+    layout: &FrameLayout,
+    block: &BasicBlock,
+    inst_idx: usize,
+    explicit_local_slots: Option<&[u16]>,
+) -> Result<Vec<i32>> {
+    let mut disps = Vec::new();
+    let push_unique = |out: &mut Vec<i32>, disp: i32| {
+        if !out.contains(&disp) {
+            out.push(disp);
+        }
+    };
+
+    for (idx, ty) in func.params.iter().enumerate() {
+        if ty.is_gc_ref() {
+            let p = u16::try_from(idx)
+                .map_err(|_| ForgeError::runtime(775, "parameter index exceeds u16::MAX"))?;
+            push_unique(&mut disps, FrameLayout::param_disp(p)?);
+        }
+    }
+
+    if let Some(slots) = explicit_local_slots {
+        for &slot in slots {
+            push_unique(&mut disps, layout.local_disp(slot)?);
+        }
+    } else {
+        for (idx, ty) in func.locals.iter().enumerate() {
+            if ty.is_gc_ref() {
+                let l = u16::try_from(idx)
+                    .map_err(|_| ForgeError::runtime(776, "local index exceeds u16::MAX"))?;
+                push_unique(&mut disps, layout.local_disp(l)?);
+            }
+        }
+    }
+
+    // Collect every GC-ref SSA value referenced from `inst_idx` onward in this block or
+    // in any other block, excluding the destination produced by `block.instructions[inst_idx]`.
+    let current_dst = inst_dst(&block.instructions[inst_idx]);
+    let mut live_values = Vec::new();
+    for inst in &block.instructions[inst_idx..] {
+        visit_inst_uses(inst, |v| {
+            if Some(v) != current_dst
+                && func
+                    .value_types
+                    .get(v.0 as usize)
+                    .is_some_and(|t| t.is_gc_ref())
+                && !live_values.contains(&v)
+            {
+                live_values.push(v);
+            }
+        });
+    }
+    visit_terminator_uses(&block.terminator, |v| {
+        if Some(v) != current_dst
+            && func
+                .value_types
+                .get(v.0 as usize)
+                .is_some_and(|t| t.is_gc_ref())
+            && !live_values.contains(&v)
+        {
+            live_values.push(v);
+        }
+    });
+    for other in &func.blocks {
+        if other.id == block.id {
+            continue;
+        }
+        for inst in &other.instructions {
+            visit_inst_uses(inst, |v| {
+                if Some(v) != current_dst
+                    && func
+                        .value_types
+                        .get(v.0 as usize)
+                        .is_some_and(|t| t.is_gc_ref())
+                    && !live_values.contains(&v)
+                {
+                    live_values.push(v);
+                }
+            });
+        }
+        visit_terminator_uses(&other.terminator, |v| {
+            if Some(v) != current_dst
+                && func
+                    .value_types
+                    .get(v.0 as usize)
+                    .is_some_and(|t| t.is_gc_ref())
+                && !live_values.contains(&v)
+            {
+                live_values.push(v);
+            }
+        });
+    }
+
+    for v in live_values {
+        push_unique(&mut disps, layout.value_disp(v)?);
+    }
+
+    Ok(disps)
+}
+
+const fn inst_dst(inst: &IrInst) -> Option<ValueId> {
+    match *inst {
+        IrInst::ConstI32 { dst, .. }
+        | IrInst::ConstI64 { dst, .. }
+        | IrInst::ConstNull { dst }
+        | IrInst::LoadArg { dst, .. }
+        | IrInst::LoadLocal { dst, .. }
+        | IrInst::Add { dst, .. }
+        | IrInst::Sub { dst, .. }
+        | IrInst::Mul { dst, .. }
+        | IrInst::Div { dst, .. }
+        | IrInst::DivUn { dst, .. }
+        | IrInst::Rem { dst, .. }
+        | IrInst::RemUn { dst, .. }
+        | IrInst::Neg { dst, .. }
+        | IrInst::And { dst, .. }
+        | IrInst::Or { dst, .. }
+        | IrInst::Xor { dst, .. }
+        | IrInst::Not { dst, .. }
+        | IrInst::Shl { dst, .. }
+        | IrInst::Shr { dst, .. }
+        | IrInst::ShrUn { dst, .. }
+        | IrInst::Ceq { dst, .. }
+        | IrInst::Cgt { dst, .. }
+        | IrInst::CgtUn { dst, .. }
+        | IrInst::Clt { dst, .. }
+        | IrInst::CltUn { dst, .. }
+        | IrInst::ConvI1 { dst, .. }
+        | IrInst::ConvI2 { dst, .. }
+        | IrInst::ConvI4 { dst, .. }
+        | IrInst::ConvI8 { dst, .. }
+        | IrInst::ConvU1 { dst, .. }
+        | IrInst::ConvU2 { dst, .. }
+        | IrInst::ConvU4 { dst, .. }
+        | IrInst::ConvU8 { dst, .. }
+        | IrInst::LoadStaticI32 { dst, .. }
+        | IrInst::LoadStaticI64 { dst, .. }
+        | IrInst::AllocArrayI32 { dst, .. }
+        | IrInst::LoadArrayLen { dst, .. }
+        | IrInst::LoadArrayElemI32 { dst, .. }
+        | IrInst::AllocInstance { dst, .. }
+        | IrInst::LoadFieldI32 { dst, .. }
+        | IrInst::LoadFieldRef { dst, .. } => Some(dst),
+        IrInst::Call { dst, .. } => dst,
+        IrInst::StoreArg { .. }
+        | IrInst::StoreLocal { .. }
+        | IrInst::StoreStaticI32 { .. }
+        | IrInst::StoreStaticI64 { .. }
+        | IrInst::StoreArrayElemI32 { .. }
+        | IrInst::StoreFieldI32 { .. }
+        | IrInst::StoreFieldRef { .. }
+        | IrInst::Safepoint { .. }
+        | IrInst::SafepointPoll { .. } => None,
+    }
+}
+
+fn visit_inst_uses(inst: &IrInst, mut f: impl FnMut(ValueId)) {
+    match inst {
+        IrInst::StoreArg { value, .. }
+        | IrInst::StoreLocal { value, .. }
+        | IrInst::StoreStaticI32 { value, .. }
+        | IrInst::StoreStaticI64 { value, .. } => f(*value),
+        IrInst::Add { lhs, rhs, .. }
+        | IrInst::Sub { lhs, rhs, .. }
+        | IrInst::Mul { lhs, rhs, .. }
+        | IrInst::Div { lhs, rhs, .. }
+        | IrInst::DivUn { lhs, rhs, .. }
+        | IrInst::Rem { lhs, rhs, .. }
+        | IrInst::RemUn { lhs, rhs, .. }
+        | IrInst::And { lhs, rhs, .. }
+        | IrInst::Or { lhs, rhs, .. }
+        | IrInst::Xor { lhs, rhs, .. }
+        | IrInst::Shl { lhs, rhs, .. }
+        | IrInst::Shr { lhs, rhs, .. }
+        | IrInst::ShrUn { lhs, rhs, .. }
+        | IrInst::Ceq { lhs, rhs, .. }
+        | IrInst::Cgt { lhs, rhs, .. }
+        | IrInst::CgtUn { lhs, rhs, .. }
+        | IrInst::Clt { lhs, rhs, .. }
+        | IrInst::CltUn { lhs, rhs, .. } => {
+            f(*lhs);
+            f(*rhs);
+        }
+        IrInst::Neg { src, .. }
+        | IrInst::Not { src, .. }
+        | IrInst::ConvI1 { src, .. }
+        | IrInst::ConvI2 { src, .. }
+        | IrInst::ConvI4 { src, .. }
+        | IrInst::ConvI8 { src, .. }
+        | IrInst::ConvU1 { src, .. }
+        | IrInst::ConvU2 { src, .. }
+        | IrInst::ConvU4 { src, .. }
+        | IrInst::ConvU8 { src, .. } => f(*src),
+        IrInst::Call { args, .. } => {
+            for &a in args {
+                f(a);
+            }
+        }
+        IrInst::AllocArrayI32 { length, .. } => f(*length),
+        IrInst::LoadArrayLen { array, .. } => f(*array),
+        IrInst::LoadArrayElemI32 { array, index, .. } => {
+            f(*array);
+            f(*index);
+        }
+        IrInst::StoreArrayElemI32 {
+            array,
+            index,
+            value,
+        } => {
+            f(*array);
+            f(*index);
+            f(*value);
+        }
+        IrInst::LoadFieldI32 { object, .. } | IrInst::LoadFieldRef { object, .. } => f(*object),
+        IrInst::StoreFieldI32 { object, value, .. }
+        | IrInst::StoreFieldRef { object, value, .. } => {
+            f(*object);
+            f(*value);
+        }
+        IrInst::ConstI32 { .. }
+        | IrInst::ConstI64 { .. }
+        | IrInst::ConstNull { .. }
+        | IrInst::LoadArg { .. }
+        | IrInst::LoadLocal { .. }
+        | IrInst::LoadStaticI32 { .. }
+        | IrInst::LoadStaticI64 { .. }
+        | IrInst::AllocInstance { .. }
+        | IrInst::Safepoint { .. }
+        | IrInst::SafepointPoll { .. } => {}
+    }
+}
+
+fn visit_terminator_uses(term: &Terminator, mut f: impl FnMut(ValueId)) {
+    match *term {
+        Terminator::BrFalse { cond, .. } | Terminator::BrTrue { cond, .. } => f(cond),
+        Terminator::CondBr { lhs, rhs, .. } => {
+            f(lhs);
+            f(rhs);
+        }
+        Terminator::Ret(Some((val, _))) => f(val),
+        Terminator::Br { .. } | Terminator::Ret(None) => {}
+    }
 }
 
 fn emit_load_slot(asm: &mut Assembler, dst: Reg, rbp_disp: i32, ty: IrType) {

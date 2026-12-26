@@ -814,3 +814,346 @@ fn jit_diff_07_static_field_mutation_across_tier0_and_tier1_3way_debug_and_relea
 
     Ok(())
 }
+
+const JIT_DIFF_08_ARRAY_PROGRAM_CS: &str = r#"using System;
+
+namespace JitDiff08IntArray
+{
+    public static class Program
+    {
+        public static int AllocateFillAndSum(int n)
+        {
+            int[] arr = new int[n];
+            for (int i = 0; i < arr.Length; i++)
+            {
+                arr[i] = ((i * 7) ^ (n * 3)) + 5;
+            }
+            // Second pass mutates and sums elements using arr.Length.
+            int sum = 0;
+            for (int i = 0; i < arr.Length; i++)
+            {
+                arr[i] = arr[i] + i;
+                sum += arr[i];
+            }
+            return sum + arr.Length;
+        }
+
+        public static int Main()
+        {
+            int grandTotal = 0;
+            for (int round = 1; round <= 12; round++)
+            {
+                grandTotal += AllocateFillAndSum((round % 7) + 4);
+            }
+            Console.WriteLine("ArrayGrandTotal=" + grandTotal.ToString());
+            return (grandTotal & 0x3F) + 1;
+        }
+    }
+}
+"#;
+
+const JIT_DIFF_09_OBJECTS_WRITE_BARRIER_PROGRAM_CS: &str = r#"using System;
+
+namespace JitDiff09ObjectsWriteBarrier
+{
+    public class Node
+    {
+        public int Value;
+        public Node Next;
+
+        public Node(int value, Node next)
+        {
+            Value = value;
+            Next = next;
+        }
+    }
+
+    public static class Program
+    {
+        public static void CreateCyclicGarbage()
+        {
+            Node a = new Node(11, null);
+            Node b = new Node(22, a);
+            a.Next = b;
+        }
+
+        public static int BuildAndWalkChain(int count, int seed)
+        {
+            Node head = null;
+            for (int i = 1; i <= count; i++)
+            {
+                Node n = new Node((i * seed) + 3, head);
+                head = n;
+            }
+
+            // Explicit reference-field mutation exercising write barrier outside .ctor too.
+            Node cap = new Node(seed * 10, null);
+            cap.Next = head;
+            head = cap;
+
+            int sum = 0;
+            Node cur = head;
+            while (cur != null)
+            {
+                sum += cur.Value;
+                cur = cur.Next;
+            }
+            return sum;
+        }
+
+        public static int Main()
+        {
+            int total = 0;
+            for (int round = 1; round <= 10; round++)
+            {
+                CreateCyclicGarbage();
+                total += BuildAndWalkChain(6, round + 2);
+            }
+            Console.WriteLine("ChainTotal=" + total.ToString());
+            return (total & 0x3F) + 1;
+        }
+    }
+}
+"#;
+
+const JIT_DIFF_10_EH_UNWINDING_PROGRAM_CS: &str = r#"using System;
+
+namespace JitDiff10EhUnwinding
+{
+    public static class Program
+    {
+        public static int HotDivide(int a, int b)
+        {
+            return a / b;
+        }
+
+        public static int HotIndexRead(int length, int index)
+        {
+            int[] data = new int[length];
+            for (int i = 0; i < data.Length; i++)
+            {
+                data[i] = (i + 1) * 11;
+            }
+            return data[index];
+        }
+
+        public static int Main()
+        {
+            int warmSum = 0;
+            for (int i = 1; i <= 5; i++)
+            {
+                warmSum += HotDivide(100, i);
+                warmSum += HotIndexRead(5, i - 1);
+            }
+
+            int score = 0;
+            try
+            {
+                int bad = HotDivide(100, 0);
+                Console.WriteLine("UnexpectedDiv=" + bad.ToString());
+            }
+            catch (DivideByZeroException)
+            {
+                Console.WriteLine("Caught:DivideByZero");
+                score += 10;
+            }
+            finally
+            {
+                Console.WriteLine("Finally:Div");
+                score += 1;
+            }
+
+            try
+            {
+                int bad = HotIndexRead(4, 17);
+                Console.WriteLine("UnexpectedIdx=" + bad.ToString());
+            }
+            catch (IndexOutOfRangeException)
+            {
+                Console.WriteLine("Caught:IndexOutOfRange");
+                score += 20;
+            }
+            finally
+            {
+                Console.WriteLine("Finally:Idx");
+                score += 2;
+            }
+
+            // Confirm Tier 1 JIT methods continue working cleanly after exception unwinds.
+            int afterOk = HotDivide(84, 2) + HotIndexRead(4, 2);
+            Console.WriteLine("Warm=" + warmSum.ToString() + ":After=" + afterOk.ToString() + ":Score=" + score.ToString());
+            return score;
+        }
+    }
+}
+"#;
+
+#[test]
+fn jit_diff_08_jit_int_array_alloc_mutation_summation_3way_debug_and_release()
+-> Result<(), Box<dyn Error>> {
+    let runner = DifferentialRunner::new().with_cli_verification(false);
+
+    for config in BuildConfiguration::all() {
+        let compiled = runner.compile_csharp_source(
+            "JitDiff08IntArray",
+            JIT_DIFF_08_ARRAY_PROGRAM_CS,
+            config,
+        )?;
+        let assembly = ManagedAssembly::from_file(compiled.dll_path())?;
+
+        // 1. Microsoft .NET 10 LTS oracle
+        let dotnet = runner.run_dotnet(compiled.dll_path())?;
+        assert_eq!(dotnet.stderr, "", "unexpected dotnet stderr ({config})");
+
+        // 2. ForgeCLR Tier 0 Reference Interpreter
+        let mut interp = ForgeClrRuntime::with_config(ExecutionConfig::default())
+            .with_execution_mode(ExecutionMode::InterpreterOnly);
+        let interp_res = interp.execute_entry_point(&assembly)?;
+
+        // 3. ForgeCLR Tiered Custom Windows x64 JIT (threshold = 3)
+        let mut tiered = ForgeClrRuntime::with_config(ExecutionConfig::default())
+            .with_execution_mode(ExecutionMode::TieredJit(TieredConfig::new(3)));
+        let tiered_res = tiered.execute_entry_point(&assembly)?;
+
+        assert_eq!(dotnet.exit_code, interp_res.exit_code, "config={config}");
+        assert_eq!(dotnet.exit_code, tiered_res.exit_code, "config={config}");
+        assert_eq!(dotnet.stdout, interp_res.stdout, "config={config}");
+        assert_eq!(dotnet.stdout, tiered_res.stdout, "config={config}");
+
+        let stats = tiered.tiered_stats();
+        assert!(
+            stats.jit_allocations > 0,
+            "expected jit_allocations > 0 ({config}), got {stats:?}"
+        );
+        assert!(
+            stats.tier1_jit_calls > 0,
+            "expected tier1_jit_calls > 0 ({config}), got {stats:?}"
+        );
+        assert!(tiered.last_execution_used_jit());
+        assert!(
+            tiered.last_unwind_entry_verified(),
+            "expected unwind_entry_verified == true ({config})"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn jit_diff_09_jit_object_alloc_write_barrier_gc_survival_3way_debug_and_release()
+-> Result<(), Box<dyn Error>> {
+    let runner = DifferentialRunner::new().with_cli_verification(false);
+
+    for config in BuildConfiguration::all() {
+        let compiled = runner.compile_csharp_source(
+            "JitDiff09ObjectsWriteBarrier",
+            JIT_DIFF_09_OBJECTS_WRITE_BARRIER_PROGRAM_CS,
+            config,
+        )?;
+        let assembly = ManagedAssembly::from_file(compiled.dll_path())?;
+
+        // 1. Microsoft .NET 10 LTS oracle
+        let dotnet = runner.run_dotnet(compiled.dll_path())?;
+        assert_eq!(dotnet.stderr, "", "unexpected dotnet stderr ({config})");
+
+        // 2. ForgeCLR Tier 0 Reference Interpreter (with tight GC threshold to exercise GC)
+        let mut interp = ForgeClrRuntime::with_config(
+            ExecutionConfig::default().with_gc_collection_threshold(Some(12)),
+        )
+        .with_execution_mode(ExecutionMode::InterpreterOnly);
+        let interp_res = interp.execute_entry_point(&assembly)?;
+
+        // 3. ForgeCLR Tiered Custom Windows x64 JIT (threshold = 3, tight GC threshold = 12)
+        let mut tiered = ForgeClrRuntime::with_config(
+            ExecutionConfig::default().with_gc_collection_threshold(Some(12)),
+        )
+        .with_execution_mode(ExecutionMode::TieredJit(TieredConfig::new(3)));
+        let tiered_res = tiered.execute_entry_point(&assembly)?;
+
+        assert_eq!(dotnet.exit_code, interp_res.exit_code, "config={config}");
+        assert_eq!(dotnet.exit_code, tiered_res.exit_code, "config={config}");
+        assert_eq!(dotnet.stdout, interp_res.stdout, "config={config}");
+        assert_eq!(dotnet.stdout, tiered_res.stdout, "config={config}");
+
+        let stats = tiered.tiered_stats();
+        assert!(
+            stats.jit_allocations > 0,
+            "expected jit_allocations > 0 ({config}), got {stats:?}"
+        );
+        assert!(
+            stats.write_barrier_hits > 0,
+            "expected write_barrier_hits > 0 ({config}), got {stats:?}"
+        );
+        assert!(
+            stats.safepoint_gc_cycles >= 1,
+            "expected >= 1 live GC cycle during JIT object allocations ({config}), got {stats:?}"
+        );
+        assert!(
+            stats.tier1_jit_calls > 0,
+            "expected tier1_jit_calls > 0 ({config}), got {stats:?}"
+        );
+        assert!(tiered.last_execution_used_jit());
+        assert!(
+            tiered.last_unwind_entry_verified(),
+            "expected unwind_entry_verified == true ({config})"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn jit_diff_10_jit_to_managed_try_catch_finally_unwinding_3way_debug_and_release()
+-> Result<(), Box<dyn Error>> {
+    let runner = DifferentialRunner::new().with_cli_verification(false);
+
+    for config in BuildConfiguration::all() {
+        let compiled = runner.compile_csharp_source(
+            "JitDiff10EhUnwinding",
+            JIT_DIFF_10_EH_UNWINDING_PROGRAM_CS,
+            config,
+        )?;
+        let assembly = ManagedAssembly::from_file(compiled.dll_path())?;
+
+        // 1. Microsoft .NET 10 LTS oracle
+        let dotnet = runner.run_dotnet(compiled.dll_path())?;
+        assert_eq!(dotnet.stderr, "", "unexpected dotnet stderr ({config})");
+
+        // 2. ForgeCLR Tier 0 Reference Interpreter
+        let mut interp = ForgeClrRuntime::with_config(ExecutionConfig::default())
+            .with_execution_mode(ExecutionMode::InterpreterOnly);
+        let interp_res = interp.execute_entry_point(&assembly)?;
+
+        // 3. ForgeCLR Tiered Custom Windows x64 JIT (threshold = 3)
+        let mut tiered = ForgeClrRuntime::with_config(ExecutionConfig::default())
+            .with_execution_mode(ExecutionMode::TieredJit(TieredConfig::new(3)));
+        let tiered_res = tiered.execute_entry_point(&assembly)?;
+
+        assert_eq!(dotnet.exit_code, interp_res.exit_code, "config={config}");
+        assert_eq!(dotnet.exit_code, tiered_res.exit_code, "config={config}");
+        assert_eq!(dotnet.stdout, interp_res.stdout, "config={config}");
+        assert_eq!(dotnet.stdout, tiered_res.stdout, "config={config}");
+        assert_eq!(tiered_res.exit_code, 33);
+
+        let stats = tiered.tiered_stats();
+        assert!(
+            stats.jit_exceptions_unwound >= 2,
+            "expected jit_exceptions_unwound >= 2 ({config}), got {stats:?}"
+        );
+        assert!(
+            stats.jit_allocations > 0,
+            "expected jit_allocations > 0 ({config}), got {stats:?}"
+        );
+        assert!(
+            stats.tier1_jit_calls > 0,
+            "expected tier1_jit_calls > 0 ({config}), got {stats:?}"
+        );
+        assert!(tiered.last_execution_used_jit());
+        assert!(
+            tiered.last_unwind_entry_verified(),
+            "expected unwind_entry_verified == true ({config})"
+        );
+    }
+
+    Ok(())
+}
