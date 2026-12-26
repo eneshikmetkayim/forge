@@ -7,7 +7,7 @@
 //! - `forge compat [--json]` — honest, evidence-backed compatibility reporting across `L1`-`L4`.
 //! - `forge inspect <path-to-dll> [--disasm] [--json]` — ECMA-335 PE/CLI metadata and `CIL`
 //!   inspection reusing [`forge_inspect`], [`forge_pe`], [`forge_metadata`], and [`forge_cil`].
-//! - `forge run <path-to-dll> [--max-steps <n>] [--max-depth <n>] [--json]` — independent
+//! - `forge run <path-to-dll> [--interpreter|--jit|--tiered] [--hot-threshold <n>] [--max-steps <n>] [--max-depth <n>] [--json]` — independent
 //!   managed `.NET 10` execution on [`forge_clr`] / [`forge_run`].
 //! - `forge new` — offline-buildable managed C# and Rust-native project scaffolding.
 //!
@@ -56,7 +56,9 @@ pub use inspect::{
     InspectReport, MetadataRootSummary, MethodDefSummary, MethodDisasmSummary, inspect_structured,
     inspect_structured_bytes, inspect_text,
 };
-pub use run::{GcStatsReport, RunReport, run_buffered, run_streaming};
+pub use run::{
+    GcStatsReport, RunReport, TieredStatsReport, execution_mode_label, run_buffered, run_streaming,
+};
 pub use templates::{
     ScaffoldReport, TemplateDescriptor, TemplateKind, TemplateListReport, format_scaffold_text,
     format_template_list_text, list_templates, sanitize_csharp_name, sanitize_rust_package_name,
@@ -125,7 +127,7 @@ pub fn execute_command(command: Command) -> Result<CommandOutput> {
         }
         Command::Run(opts) => {
             if opts.json {
-                let report = run_buffered(&opts.path, opts.config)?;
+                let report = run_buffered(&opts.path, opts.config, opts.execution_mode)?;
                 let exit_code = report.exit_code;
                 let text = to_pretty_json(&report)?;
                 Ok(CommandOutput {
@@ -133,7 +135,7 @@ pub fn execute_command(command: Command) -> Result<CommandOutput> {
                     stdout: text,
                 })
             } else {
-                let outcome = run_streaming(&opts.path, opts.config)?;
+                let outcome = run_streaming(&opts.path, opts.config, opts.execution_mode)?;
                 Ok(CommandOutput {
                     exit_code: outcome.exit_code,
                     stdout: String::new(),

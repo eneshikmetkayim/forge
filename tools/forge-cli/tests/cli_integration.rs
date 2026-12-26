@@ -137,13 +137,37 @@ fn cli_doctor_and_compat_emit_honest_json_and_text() -> Result<(), Box<dyn Error
     assert_eq!(compat.tiers[0].level, CompatibilityLevel::L1Cli);
     assert_eq!(compat.tiers[0].status, "Core Subset Verified");
     assert_eq!(compat.tiers[1].level, CompatibilityLevel::L2ModernDotNet);
-    assert_eq!(compat.tiers[1].status, "Early CoreLib Subset Verified");
+    assert_eq!(compat.tiers[1].status, "CoreLib & P/Invoke Subset Verified");
+    assert!(
+        compat.tiers[1]
+            .verified_capabilities
+            .iter()
+            .any(|cap| cap.contains("Dictionary<K,V>"))
+    );
+    assert!(
+        compat.tiers[1]
+            .verified_capabilities
+            .iter()
+            .any(|cap| cap.contains("System.IO.Path"))
+    );
+    assert!(
+        compat.tiers[1]
+            .verified_capabilities
+            .iter()
+            .any(|cap| cap.contains("[DllImport]"))
+    );
     assert_eq!(compat.tiers[2].level, CompatibilityLevel::L3Framework);
     assert_eq!(compat.tiers[2].verified_percent, Some(0));
     assert!(compat.tiers[2].status.contains("0%"));
     assert_eq!(compat.tiers[3].level, CompatibilityLevel::L4Advanced);
     assert_eq!(compat.tiers[3].verified_percent, Some(0));
     assert!(compat.tiers[3].status.contains("0%"));
+    assert!(
+        compat.tiers[3]
+            .verified_capabilities
+            .iter()
+            .any(|cap| cap.contains("RtlAddFunctionTable"))
+    );
     assert!(
         compat
             .unsupported_areas
@@ -262,6 +286,8 @@ fn cli_managed_console_new_build_inspect_and_run_end_to_end() -> Result<(), Box<
     let run_json_out = run_forge(&["run", &dll_str, "--json"])?;
     assert_success("forge run --json", &run_json_out);
     let run_report: RunReport = serde_json::from_slice(&run_json_out.stdout)?;
+    assert_eq!(run_report.execution_mode, "interpreter");
+    assert_eq!(run_report.hot_call_threshold, None);
     assert_eq!(run_report.exit_code, 0);
     assert!(run_report.instructions_executed > 0);
     assert!(run_report.gc_stats.total_allocations > 0);
@@ -360,5 +386,118 @@ fn cli_native_desktop_compiles_offline() -> Result<(), Box<dyn Error>> {
     assert!(!main_rs.contains("WinUI"));
 
     verify_offline_cargo_check(&desktop_dir, &repo_root, &target_dir)?;
+    Ok(())
+}
+
+#[test]
+fn cli_run_tiered_jit_promotes_hot_methods_and_emits_stats_json() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new("tiered_jit_run")?;
+    let project_dir = tmp.path().join("tiered-demo");
+    fs::create_dir_all(&project_dir)?;
+
+    let csproj = r#"<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <Nullable>disable</Nullable>
+    <AssemblyName>TieredDemo</AssemblyName>
+  </PropertyGroup>
+</Project>
+"#;
+    let program_cs = r#"using System;
+
+public static class Program
+{
+    public static int ComputeStep(int x, int y)
+    {
+        int a = (x * 17) ^ (y * 31);
+        return (a >> 2) + (x & 0xFF);
+    }
+
+    public static int Main()
+    {
+        int acc = 0;
+        for (int i = 1; i <= 20; i++)
+        {
+            acc ^= ComputeStep(i * 3, i + 7);
+        }
+        Console.WriteLine("TieredAcc=" + acc.ToString());
+        return 0;
+    }
+}
+"#;
+    let csproj_path = project_dir.join("TieredDemo.csproj");
+    fs::write(&csproj_path, csproj)?;
+    fs::write(project_dir.join("Program.cs"), program_cs)?;
+
+    let build_out = Command::new("dotnet")
+        .args(["build"])
+        .arg(&csproj_path)
+        .args([
+            "-c",
+            "Release",
+            "--nologo",
+            "-p:RestoreIgnoreFailedSources=true",
+        ])
+        .output()?;
+    assert_success("dotnet build TieredDemo", &build_out);
+
+    let dll_path = project_dir
+        .join("bin")
+        .join("Release")
+        .join("net10.0")
+        .join("TieredDemo.dll");
+    let dll_str = dll_path.to_string_lossy().into_owned();
+
+    // 1. Interpreter baseline
+    let interp_out = run_forge(&["run", &dll_str, "--interpreter", "--json"])?;
+    assert_success("forge run --interpreter --json", &interp_out);
+    let interp_report: RunReport = serde_json::from_slice(&interp_out.stdout)?;
+    assert_eq!(interp_report.execution_mode, "interpreter");
+    assert_eq!(interp_report.exit_code, 0);
+    assert!(interp_report.stdout.contains("TieredAcc="));
+    assert_eq!(interp_report.tiered_stats.promoted_methods, 0);
+    assert_eq!(interp_report.tiered_stats.tier1_jit_calls, 0);
+
+    // 2. Tiered JIT with --hot-threshold 2
+    let tiered_out = run_forge(&[
+        "run",
+        &dll_str,
+        "--tiered",
+        "--hot-threshold",
+        "2",
+        "--json",
+    ])?;
+    assert_success("forge run --tiered --hot-threshold 2 --json", &tiered_out);
+    let tiered_report: RunReport = serde_json::from_slice(&tiered_out.stdout)?;
+    assert_eq!(tiered_report.execution_mode, "tiered");
+    assert_eq!(tiered_report.hot_call_threshold, Some(2));
+    assert_eq!(tiered_report.exit_code, interp_report.exit_code);
+    assert_eq!(tiered_report.stdout, interp_report.stdout);
+    assert!(
+        tiered_report.tiered_stats.promoted_methods >= 1,
+        "expected >= 1 promoted method, got {:?}",
+        tiered_report.tiered_stats
+    );
+    assert!(
+        tiered_report.tiered_stats.tier1_jit_calls > 0,
+        "expected > 0 Tier 1 JIT calls, got {:?}",
+        tiered_report.tiered_stats
+    );
+    assert!(
+        tiered_report.tiered_stats.jit_cache_hits > 0,
+        "expected > 0 JIT cache hits, got {:?}",
+        tiered_report.tiered_stats
+    );
+
+    // 3. Eager --jit mode (falls back cleanly for Main with Console.WriteLine)
+    let jit_out = run_forge(&["run", &dll_str, "--jit", "--json"])?;
+    assert_success("forge run --jit --json", &jit_out);
+    let jit_report: RunReport = serde_json::from_slice(&jit_out.stdout)?;
+    assert_eq!(jit_report.execution_mode, "jit");
+    assert_eq!(jit_report.exit_code, interp_report.exit_code);
+    assert_eq!(jit_report.stdout, interp_report.stdout);
+
     Ok(())
 }
