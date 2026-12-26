@@ -1,0 +1,18 @@
+[package]
+name = "forge-config"
+description = "Layered, strongly-typed, secret-safe configuration engine for FORGE Rust-native applications."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+forge-foundation = { path = "../forge-foundation" }
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true
