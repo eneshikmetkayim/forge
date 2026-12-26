@@ -70,6 +70,8 @@ impl FfiStringStore {
 ///
 /// Must be destroyed exactly once via [`forge_interop_store_destroy`]. Returns null if an
 /// unexpected panic is trapped.
+// SAFETY: Exported C ABI symbol name `forge_interop_store_create` is unique across the
+// workspace and matches the documented FORGE C ABI contract.
 #[unsafe(no_mangle)]
 pub extern "C" fn forge_interop_store_create() -> *mut FfiStringStore {
     catch_unwind(|| Box::into_raw(Box::new(FfiStringStore::new()))).unwrap_or(ptr::null_mut())

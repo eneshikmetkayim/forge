@@ -19,6 +19,8 @@ use crate::{
     ERR_INTEROP_PANIC_TRAPPED, ERR_INTEROP_PINVOKE_UNSUPPORTED,
 };
 
+// SAFETY: Function signatures match the documented Windows x64 `kernel32.dll` Win32 ABI
+// prototypes (`LoadLibraryW`, `GetProcAddress`, `FreeLibrary`, `GetLastError`).
 #[cfg(windows)]
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -556,6 +558,8 @@ unsafe fn invoke_win64_raw(
     }
 }
 
+// SAFETY: Non-Windows fallback never dereferences `proc_addr` and always returns an
+// `UnsupportedSignature` error.
 #[cfg(not(all(windows, target_arch = "x86_64")))]
 unsafe fn invoke_win64_raw(
     _proc_addr: *const c_void,

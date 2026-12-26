@@ -36,6 +36,7 @@ members = [
     "runtime/forge-clr",
     "tools/forge-cli",
     "tools/forge-inspect",
+    "tools/forge-pack",
     "tools/forge-run",
     "benchmarks/forge-bench",
     "examples/native-window",

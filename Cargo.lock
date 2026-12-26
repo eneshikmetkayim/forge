@@ -454,6 +454,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-pack"
+version = "0.1.0"
+dependencies = [
+ "forge-foundation",
+ "forge-security",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "forge-pe"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,23 @@
+[package]
+name = "forge-pack"
+description = "Deterministic Windows 11 portable bundle packager, SHA-256 verifier, AppxManifest.xml generator/validator, and workspace unsafe security auditor for FORGE."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "forge-pack"
+path = "src/main.rs"
+
+[dependencies]
+forge-foundation = { path = "../../crates/forge-foundation" }
+forge-security = { path = "../../crates/forge-security" }
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true
