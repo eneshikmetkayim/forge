@@ -1,0 +1,19 @@
+[package]
+name = "forge-ui-d2d"
+description = "Direct2D and DirectWrite desktop UI runtime bridge connecting forge-ui-core and forge-ui-fluent to forge-windows."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+forge-foundation = { path = "../../crates/forge-foundation" }
+forge-ui-core = { path = "../forge-ui-core" }
+forge-ui-fluent = { path = "../forge-ui-fluent" }
+forge-windows = { path = "../../platforms/forge-windows" }
+
+[lints]
+workspace = true

@@ -1,12 +1,15 @@
-//! Native Win32 window lifecycle, DWM titlebar/corner attributes, and message loop.
+//! Native Win32 window lifecycle, DWM titlebar/corner attributes, input events, and
+//! message loop.
 
-use core::cell::Cell;
+use core::cell::{Cell, RefCell};
 use core::pin::Pin;
+use std::collections::VecDeque;
+
 use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::HWND;
 
 use crate::error::{PLATFORM_CODE_WINDOW, platform_message};
-use crate::probe::{DpiInfo, query_window_dpi};
+use crate::probe::{DpiInfo, SystemTheme, query_system_theme, query_window_dpi};
 
 /// Initial visibility of a native Win32 window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -59,6 +62,60 @@ impl WindowSize {
     }
 }
 
+/// Keyboard key translated from `WM_KEYDOWN` virtual-key codes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Win32Key {
+    /// `VK_TAB` key.
+    Tab,
+    /// `VK_RETURN` key.
+    Enter,
+    /// `VK_SPACE` key.
+    Space,
+    /// `VK_ESCAPE` key.
+    Escape,
+    /// Unmapped Win32 virtual-key code.
+    Other(u16),
+}
+
+/// Safe, typed Win32 window, pointer, keyboard, and theme events queued by `wndproc`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Win32Event {
+    /// Client-area pointer move (`WM_MOUSEMOVE`) in physical pixels.
+    PointerMove {
+        /// Horizontal coordinate in physical client pixels.
+        x_px: i32,
+        /// Vertical coordinate in physical client pixels.
+        y_px: i32,
+    },
+    /// Primary mouse button press (`WM_LBUTTONDOWN`) in physical pixels.
+    PointerDown {
+        /// Horizontal coordinate in physical client pixels.
+        x_px: i32,
+        /// Vertical coordinate in physical client pixels.
+        y_px: i32,
+    },
+    /// Primary mouse button release (`WM_LBUTTONUP`) in physical pixels.
+    PointerUp {
+        /// Horizontal coordinate in physical client pixels.
+        x_px: i32,
+        /// Vertical coordinate in physical client pixels.
+        y_px: i32,
+    },
+    /// Pointer exited the client area (`WM_MOUSELEAVE`).
+    PointerLeave,
+    /// Key pressed (`WM_KEYDOWN`).
+    KeyDown(Win32Key),
+    /// Window client area resized (`WM_SIZE`).
+    Resized(WindowSize),
+    /// Window DPI updated (`WM_DPICHANGED`).
+    DpiChanged(u32),
+    /// Windows system Light/Dark preference changed (`WM_SETTINGCHANGE`).
+    ThemeChanged(SystemTheme),
+    /// Window client area requires repaint (`WM_PAINT`).
+    RedrawRequested,
+}
+
 /// Configuration used to construct a [`Win32Window`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowConfig {
@@ -94,14 +151,47 @@ impl Default for WindowConfig {
 /// Pinned inside [`Win32Window`] so its address stays fixed for the entire lifetime of
 /// the underlying `HWND`. `Win32Window::drop` destroys the `HWND` and zeroes
 /// `GWLP_USERDATA` before this state is deallocated.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct WindowState {
     close_requested: Cell<bool>,
     destroyed: Cell<bool>,
     in_message_loop: Cell<bool>,
     needs_paint: Cell<bool>,
+    tracking_mouse_leave: Cell<bool>,
     pending_resize: Cell<Option<WindowSize>>,
     latest_dpi: Cell<u32>,
+    last_theme: Cell<SystemTheme>,
+    events: RefCell<VecDeque<Win32Event>>,
+}
+
+impl Default for WindowState {
+    fn default() -> Self {
+        Self {
+            close_requested: Cell::new(false),
+            destroyed: Cell::new(false),
+            in_message_loop: Cell::new(false),
+            needs_paint: Cell::new(false),
+            tracking_mouse_leave: Cell::new(false),
+            pending_resize: Cell::new(None),
+            latest_dpi: Cell::new(0),
+            last_theme: Cell::new(query_system_theme()),
+            events: RefCell::new(VecDeque::new()),
+        }
+    }
+}
+
+impl WindowState {
+    fn push_event(&self, event: Win32Event) {
+        if let Ok(mut queue) = self.events.try_borrow_mut() {
+            queue.push_back(event);
+        }
+    }
+
+    fn drain_events(&self) -> Vec<Win32Event> {
+        self.events
+            .try_borrow_mut()
+            .map_or_default(|mut queue| queue.drain(..).collect())
+    }
 }
 
 /// RAII wrapper around a native Win32 top-level window (`HWND`).
@@ -165,9 +255,24 @@ impl Win32Window {
         &mut self,
         appearance: TitlebarAppearance,
     ) -> forge_foundation::Result<()> {
-        ffi::apply_dark_titlebar(self.hwnd, matches!(appearance, TitlebarAppearance::Dark))?;
+        self.apply_titlebar_appearance(appearance)?;
         self.dark_titlebar_applied = true;
         Ok(())
+    }
+
+    /// Applies the DWM immersive dark-mode titlebar attribute on a live window handle
+    /// without requiring mutable ownership (for use inside event-loop callbacks).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`](forge_foundation::ForgeError) in
+    /// [`ErrorDomain::Platform`](forge_foundation::ErrorDomain::Platform) if
+    /// `DwmSetWindowAttribute` fails.
+    pub fn apply_titlebar_appearance(
+        &self,
+        appearance: TitlebarAppearance,
+    ) -> forge_foundation::Result<()> {
+        ffi::apply_dark_titlebar(self.hwnd, matches!(appearance, TitlebarAppearance::Dark))
     }
 
     /// Updates the Windows 11 DWM corner preference (`DWMWA_WINDOW_CORNER_PREFERENCE`).
@@ -266,6 +371,11 @@ impl Win32Window {
         if dpi == 0 { None } else { Some(dpi) }
     }
 
+    /// Drains all queued [`Win32Event`]s captured since the last call.
+    pub fn drain_events(&self) -> Vec<Win32Event> {
+        self.state.drain_events()
+    }
+
     /// Drains all currently queued Win32 messages for this thread without blocking.
     ///
     /// Returns the number of dispatched messages.
@@ -299,6 +409,30 @@ impl Win32Window {
         self.state.in_message_loop.set(false);
         loop_result
     }
+
+    /// Runs a blocking Win32 message loop forwarding batched [`Win32Event`]s (pointer,
+    /// keyboard, resize, DPI, live theme changes, and repaint requests) to `on_events`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any [`ForgeError`](forge_foundation::ForgeError) returned by `on_events`
+    /// or `GetMessageW`.
+    pub fn run_event_loop<F>(&self, mut on_events: F) -> forge_foundation::Result<()>
+    where
+        F: FnMut(&Self, &[Win32Event]) -> forge_foundation::Result<()>,
+    {
+        let mut initial = self.drain_events();
+        if initial.is_empty() {
+            initial.push(Win32Event::RedrawRequested);
+        }
+        let _ = self.take_needs_paint();
+        on_events(self, &initial)?;
+
+        self.state.in_message_loop.set(true);
+        let loop_result = ffi::run_event_message_loop(self, &mut on_events);
+        self.state.in_message_loop.set(false);
+        loop_result
+    }
 }
 
 impl Drop for Win32Window {
@@ -325,27 +459,82 @@ mod ffi {
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE,
+        VK_RETURN, VK_SPACE, VK_TAB,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
         CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW,
         DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetClientRect, GetMessageW,
         GetWindowLongPtrW, IDC_ARROW, LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage,
         RegisterClassExW, SW_HIDE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
         SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WINDOW_EX_STYLE,
-        WINDOW_STYLE, WM_CLOSE, WM_DPICHANGED, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_QUIT,
-        WM_SIZE, WNDCLASSEXW, WS_CAPTION, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED,
+        WINDOW_STYLE, WM_CLOSE, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        WM_MOUSEMOVE, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_QUIT, WM_SETTINGCHANGE, WM_SIZE,
+        WNDCLASSEXW, WS_CAPTION, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED,
         WS_OVERLAPPEDWINDOW, WS_SYSMENU,
     };
     use windows_core::{BOOL, HSTRING, PCWSTR, w};
 
     use super::{
-        CornerStyle, TitlebarAppearance, Win32Window, WindowConfig, WindowSize, WindowState,
-        WindowVisibility,
+        CornerStyle, TitlebarAppearance, Win32Event, Win32Key, Win32Window, WindowConfig,
+        WindowSize, WindowState, WindowVisibility,
     };
     use crate::error::{PLATFORM_CODE_WINDOW, from_windows_error, platform_message};
-    use crate::probe::{DpiInfo, STANDARD_DPI, query_system_dpi};
+    use crate::probe::{DpiInfo, STANDARD_DPI, query_system_dpi, query_system_theme};
 
     const WINDOW_CLASS_NAME: PCWSTR = w!("ForgeWin32WindowClass");
+    const WM_MOUSELEAVE: u32 = 0x02A3;
     static REGISTERED_CLASS_ATOM: OnceLock<u16> = OnceLock::new();
+
+    fn unpack_signed_point(lparam: LPARAM) -> (i32, i32) {
+        let raw = lparam.0.cast_unsigned();
+        let low = u16::try_from(raw & 0xFFFF).unwrap_or(0);
+        let high = u16::try_from((raw >> 16) & 0xFFFF).unwrap_or(0);
+        let x = i32::from(i16::from_ne_bytes(low.to_ne_bytes()));
+        let y = i32::from(i16::from_ne_bytes(high.to_ne_bytes()));
+        (x, y)
+    }
+
+    fn decode_virtual_key(wparam: WPARAM) -> Win32Key {
+        let vk = u16::try_from(wparam.0 & 0xFFFF).unwrap_or(0);
+        if vk == VK_TAB.0 {
+            Win32Key::Tab
+        } else if vk == VK_RETURN.0 {
+            Win32Key::Enter
+        } else if vk == VK_SPACE.0 {
+            Win32Key::Space
+        } else if vk == VK_ESCAPE.0 {
+            Win32Key::Escape
+        } else {
+            Win32Key::Other(vk)
+        }
+    }
+
+    fn is_immersive_color_set(lparam: LPARAM) -> bool {
+        let ptr = lparam.0 as *const u16;
+        if ptr.is_null() {
+            return false;
+        }
+        // SAFETY: During `WM_SETTINGCHANGE`, a non-null `lparam` points to a null-terminated
+        // UTF-16 setting name string (such as `"ImmersiveColorSet"`).
+        let text = unsafe { PCWSTR::from_raw(ptr).to_string() };
+        matches!(text, Ok(name) if name == "ImmersiveColorSet")
+    }
+
+    fn arm_mouse_leave_tracking(hwnd: HWND) {
+        let cb_size = u32::try_from(size_of::<TRACKMOUSEEVENT>()).unwrap_or(0);
+        let mut tme = TRACKMOUSEEVENT {
+            cbSize: cb_size,
+            dwFlags: TME_LEAVE,
+            hwndTrack: hwnd,
+            dwHoverTime: 0,
+        };
+        // SAFETY: `tme` is a valid stack-allocated `TRACKMOUSEEVENT` referencing our live `hwnd`.
+        unsafe {
+            let _ = TrackMouseEvent(&raw mut tme);
+        }
+    }
 
     fn ensure_window_class_registered() -> forge_foundation::Result<u16> {
         if let Some(&atom) = REGISTERED_CLASS_ATOM.get() {
@@ -384,7 +573,6 @@ mod ffi {
         let atom = unsafe { RegisterClassExW(&raw const wc) };
         if atom == 0 {
             let last_err = windows_core::Error::from_thread();
-            // Another thread may have won the race and registered the same class name.
             if let Some(&existing) = REGISTERED_CLASS_ATOM.get() {
                 return Ok(existing);
             }
@@ -691,6 +879,48 @@ mod ffi {
         Ok(())
     }
 
+    pub(super) fn run_event_message_loop<F>(
+        window: &Win32Window,
+        on_events: &mut F,
+    ) -> forge_foundation::Result<()>
+    where
+        F: FnMut(&Win32Window, &[Win32Event]) -> forge_foundation::Result<()>,
+    {
+        let mut msg = MSG::default();
+        while !window.should_close() {
+            // SAFETY: `msg` is a valid stack-allocated `MSG` struct.
+            let result = unsafe { GetMessageW(&raw mut msg, None, 0, 0) };
+            if result.0 == -1 {
+                return Err(from_windows_error(
+                    PLATFORM_CODE_WINDOW,
+                    "GetMessageW",
+                    windows_core::Error::from_thread(),
+                ));
+            }
+            if result.0 == 0 {
+                window.state.close_requested.set(true);
+                break;
+            }
+
+            // SAFETY: `msg` was populated by `GetMessageW` on this UI thread.
+            unsafe {
+                let _ = TranslateMessage(&raw const msg);
+                let _ = DispatchMessageW(&raw const msg);
+            }
+
+            let _ = pump_pending_messages(&window.state);
+            let mut batch = window.drain_events();
+            let needs_paint = window.take_needs_paint();
+            if needs_paint && !batch.contains(&Win32Event::RedrawRequested) {
+                batch.push(Win32Event::RedrawRequested);
+            }
+            if !window.should_close() && !batch.is_empty() {
+                on_events(window, &batch)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn destroy_window(hwnd: HWND, state: &Pin<Box<WindowState>>) {
         if !state.destroyed.get() && !hwnd.is_invalid() {
             // SAFETY: Clearing `GWLP_USERDATA` before destroying ensures `window_proc`
@@ -736,7 +966,67 @@ mod ffi {
         }
     }
 
+    fn handle_input_message(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> Option<LRESULT> {
+        match msg {
+            WM_MOUSEMOVE => {
+                if let Some(state) = state_from_hwnd(hwnd) {
+                    if !state.tracking_mouse_leave.get() {
+                        arm_mouse_leave_tracking(hwnd);
+                        state.tracking_mouse_leave.set(true);
+                    }
+                    let (x_px, y_px) = unpack_signed_point(lparam);
+                    state.push_event(Win32Event::PointerMove { x_px, y_px });
+                }
+                Some(LRESULT(0))
+            }
+            WM_MOUSELEAVE => {
+                if let Some(state) = state_from_hwnd(hwnd) {
+                    state.tracking_mouse_leave.set(false);
+                    state.push_event(Win32Event::PointerLeave);
+                }
+                Some(LRESULT(0))
+            }
+            WM_LBUTTONDOWN => {
+                // SAFETY: Captures mouse release even if pointer drags outside the window.
+                unsafe {
+                    let _ = SetCapture(hwnd);
+                }
+                if let Some(state) = state_from_hwnd(hwnd) {
+                    let (x_px, y_px) = unpack_signed_point(lparam);
+                    state.push_event(Win32Event::PointerDown { x_px, y_px });
+                }
+                Some(LRESULT(0))
+            }
+            WM_LBUTTONUP => {
+                // SAFETY: Releases capture previously acquired in `WM_LBUTTONDOWN`.
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+                if let Some(state) = state_from_hwnd(hwnd) {
+                    let (x_px, y_px) = unpack_signed_point(lparam);
+                    state.push_event(Win32Event::PointerUp { x_px, y_px });
+                }
+                Some(LRESULT(0))
+            }
+            WM_KEYDOWN => {
+                if let Some(state) = state_from_hwnd(hwnd) {
+                    state.push_event(Win32Event::KeyDown(decode_virtual_key(wparam)));
+                }
+                Some(LRESULT(0))
+            }
+            _ => None,
+        }
+    }
+
     fn handle_window_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        if let Some(result) = handle_input_message(hwnd, msg, wparam, lparam) {
+            return result;
+        }
         match msg {
             WM_NCCREATE => {
                 let create_struct = lparam.0 as *const CREATESTRUCTW;
@@ -754,15 +1044,27 @@ mod ffi {
                 // SAFETY: Forward `WM_NCCREATE` to `DefWindowProcW` to complete creation.
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
+            WM_SETTINGCHANGE => {
+                if let Some(state) = state_from_hwnd(hwnd) {
+                    let current_theme = query_system_theme();
+                    if is_immersive_color_set(lparam) || current_theme != state.last_theme.get() {
+                        state.last_theme.set(current_theme);
+                        state.needs_paint.set(true);
+                        state.push_event(Win32Event::ThemeChanged(current_theme));
+                    }
+                }
+                // SAFETY: Allow `DefWindowProcW` to process standard setting changes.
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
             WM_SIZE => {
                 if let Some(state) = state_from_hwnd(hwnd) {
                     let raw = lparam.0.cast_unsigned();
                     let width = u32::try_from(raw & 0xFFFF).unwrap_or(0);
                     let height = u32::try_from((raw >> 16) & 0xFFFF).unwrap_or(0);
-                    state
-                        .pending_resize
-                        .set(Some(WindowSize::new(width, height)));
+                    let size = WindowSize::new(width, height);
+                    state.pending_resize.set(Some(size));
                     state.needs_paint.set(true);
+                    state.push_event(Win32Event::Resized(size));
                 }
                 LRESULT(0)
             }
@@ -771,6 +1073,7 @@ mod ffi {
                     let new_dpi = u32::try_from(wparam.0 & 0xFFFF).unwrap_or(STANDARD_DPI);
                     state.latest_dpi.set(new_dpi);
                     state.needs_paint.set(true);
+                    state.push_event(Win32Event::DpiChanged(new_dpi));
                 }
                 let suggested_rect = lparam.0 as *const RECT;
                 if !suggested_rect.is_null() {
@@ -802,6 +1105,7 @@ mod ffi {
                 }
                 if let Some(state) = state_from_hwnd(hwnd) {
                     state.needs_paint.set(true);
+                    state.push_event(Win32Event::RedrawRequested);
                 }
                 LRESULT(0)
             }
@@ -867,6 +1171,12 @@ mod tests {
 
         let pending = window.take_pending_resize();
         assert_eq!(pending, Some(WindowSize::new(800, 500)));
+
+        let events = window.drain_events();
+        assert!(
+            events.contains(&Win32Event::Resized(WindowSize::new(800, 500))),
+            "expected Resized event in queue: {events:?}"
+        );
 
         window.request_close();
         assert!(window.should_close());

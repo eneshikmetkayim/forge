@@ -1,0 +1,17 @@
+[package]
+name = "forge-ui-fluent"
+description = "Fluent 2 design tokens, typography ramp, and declarative desktop UI components for FORGE."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+forge-ui-core = { path = "../forge-ui-core" }
+serde.workspace = true
+
+[lints]
+workspace = true

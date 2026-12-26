@@ -30,7 +30,8 @@ pub mod probe;
 pub mod window;
 
 pub use direct2d::{
-    ColorRgba, Direct2DContext, FrameContent, FramePalette, FrameStats, HwndRenderer,
+    ColorRgba, Direct2DContext, DrawPrimitive, FrameContent, FramePalette, FrameStats,
+    HwndRenderer, TextAlignment, TextMetrics, TextStyleKind,
 };
 pub use error::{
     PLATFORM_CODE_DIRECT2D, PLATFORM_CODE_OS_PROBE, PLATFORM_CODE_WINDOW, from_hresult,
@@ -41,5 +42,6 @@ pub use probe::{
     query_system_dpi, query_system_theme, query_window_dpi, query_windows_version,
 };
 pub use window::{
-    CornerStyle, TitlebarAppearance, Win32Window, WindowConfig, WindowSize, WindowVisibility,
+    CornerStyle, TitlebarAppearance, Win32Event, Win32Key, Win32Window, WindowConfig, WindowSize,
+    WindowVisibility,
 };

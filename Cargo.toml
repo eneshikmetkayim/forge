@@ -4,6 +4,9 @@ members = [
     "crates/forge-foundation",
     "platforms/forge-win32",
     "platforms/forge-windows",
+    "desktop/forge-ui-core",
+    "desktop/forge-ui-fluent",
+    "desktop/forge-ui-d2d",
     "runtime/forge-pe",
     "runtime/forge-metadata",
     "runtime/forge-cil",
@@ -14,6 +17,7 @@ members = [
     "tools/forge-inspect",
     "tools/forge-run",
     "examples/native-window",
+    "examples/fluent-gallery",
     "tests/differential",
 ]
 
