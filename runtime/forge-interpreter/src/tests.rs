@@ -444,7 +444,7 @@ fn executes_arithmetic_bitwise_conversions_and_comparisons() -> Result<()> {
         &metadata,
         ExecutionConfig::default(),
         BufferedHostIo::new(),
-    );
+    )?;
 
     // ((10 + 3) * (10 - 3)) / 2 + (10 % 3) = (13 * 7) / 2 + 1 = 91 / 2 + 1 = 46
     let res1 = interp.execute_method(m_arith, vec![Value::I32(10), Value::I32(3)])?;
@@ -535,7 +535,7 @@ fn executes_locals_loops_branches_and_recursive_static_calls() -> Result<()> {
         &metadata,
         ExecutionConfig::default(),
         BufferedHostIo::new(),
-    );
+    )?;
 
     let sum_res = interp.execute_method(m_sum, vec![Value::I32(10)])?;
     assert_eq!(sum_res.return_value, Some(Value::I32(55)));
@@ -588,7 +588,7 @@ fn executes_console_and_string_concat_intrinsics() -> Result<()> {
         &metadata,
         ExecutionConfig::default(),
         BufferedHostIo::new(),
-    );
+    )?;
 
     let res = interp.execute_method(m_main, vec![])?;
     assert_eq!(res.return_value, None);
@@ -710,7 +710,7 @@ fn reports_structured_runtime_errors_for_all_fault_conditions() -> Result<()> {
     let config = ExecutionConfig::new()
         .with_max_steps(50)
         .with_max_call_depth(8);
-    let mut interp = Interpreter::new(&pe, &metadata, config, BufferedHostIo::new());
+    let mut interp = Interpreter::new(&pe, &metadata, config, BufferedHostIo::new())?;
 
     let cases: &[(MetadataToken, &str)] = &[
         (m_div0, "DivideByZeroException"),
@@ -720,7 +720,7 @@ fn reports_structured_runtime_errors_for_all_fault_conditions() -> Result<()> {
         (m_bad_branch, "branch target"),
         (m_loop, "maximum instruction step limit"),
         (m_rec, "maximum call depth"),
-        (m_callvirt, "unsupported CIL instruction"),
+        (m_callvirt, "System.Environment::Exit"),
         (m_ext, "System.Environment::Exit"),
     ];
 
@@ -811,7 +811,7 @@ fn executes_stack_ops_starg_shifts_and_all_branch_variants() -> Result<()> {
         &metadata,
         ExecutionConfig::default(),
         BufferedHostIo::new(),
-    );
+    )?;
 
     // x = 9 => starg sets x = 10 => (10 << 2) >> 1 = 20 => passes beq/blt/bge => returns 99.
     assert_eq!(
@@ -897,7 +897,7 @@ fn executes_unsigned_conditional_branches_and_unsigned_console_intrinsics() -> R
         &metadata,
         ExecutionConfig::default(),
         BufferedHostIo::new(),
-    );
+    )?;
 
     // -1i32 as u32 (4294967295) > 1u32 -> returns 2
     assert_eq!(

@@ -1,15 +1,32 @@
-//! Explicit managed call frame and bounded `ECMA-335` evaluation stack.
+//! Explicit managed call frame and bounded `ECMA-335` evaluation stack with precise
+//! GC root enumeration.
 
 use forge_foundation::{ForgeError, Result};
+use forge_gc::{GcRef, TypeId};
 use forge_metadata::MetadataToken;
 
 use crate::heap::Value;
 
+/// Action executed by the interpreter when a [`CallFrame`] returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameCompletion {
+    /// Standard return: push return value (if non-void) onto caller's stack.
+    Normal,
+    /// Mark `type_id`'s static constructor (`.cctor`) as initialized on return.
+    MarkCctorInitialized(TypeId),
+    /// Intercept the returned `System.String` (from virtual `ToString()`) and print it to
+    /// host stdout (`System.Console::Write` / `WriteLine(object)`).
+    PrintString {
+        /// Whether to append a platform newline after printing.
+        newline: bool,
+    },
+}
+
 /// Active activation record for a single managed method invocation.
 ///
 /// Each `CallFrame` maintains its own argument vector, zero-initialized local variable
-/// slots, bounded evaluation stack enforcing the method header's `.maxstack`, and
-/// instruction program counter.
+/// slots, bounded evaluation stack enforcing the method header's `.maxstack`, instruction
+/// program counter, and completion action.
 #[derive(Debug, Clone)]
 pub struct CallFrame {
     method_token: MetadataToken,
@@ -19,6 +36,7 @@ pub struct CallFrame {
     stack: Vec<Value>,
     max_stack: usize,
     pc: usize,
+    completion: FrameCompletion,
 }
 
 impl CallFrame {
@@ -38,7 +56,20 @@ impl CallFrame {
             stack: Vec::with_capacity(max_stack.min(64)),
             max_stack,
             pc: 0,
+            completion: FrameCompletion::Normal,
         }
+    }
+
+    /// Sets the [`FrameCompletion`] action executed when this frame returns.
+    #[must_use]
+    pub const fn with_completion(mut self, completion: FrameCompletion) -> Self {
+        self.completion = completion;
+        self
+    }
+
+    /// Returns the [`FrameCompletion`] action configured for this frame.
+    pub const fn completion(&self) -> FrameCompletion {
+        self.completion
     }
 
     /// Returns the `MethodDef` token executed by this frame.
@@ -69,6 +100,16 @@ impl CallFrame {
     /// Returns the configured maximum evaluation stack depth (`.maxstack`).
     pub const fn max_stack(&self) -> usize {
         self.max_stack
+    }
+
+    /// Appends every live [`GcRef`] residing in this frame's arguments, locals, and
+    /// evaluation stack to `out` for precise garbage collection root scanning.
+    pub fn collect_roots(&self, out: &mut Vec<GcRef>) {
+        for val in self.args.iter().chain(&self.locals).chain(&self.stack) {
+            if let Value::ObjectRef(r) = val {
+                out.push(*r);
+            }
+        }
     }
 
     /// Pushes `value` onto the evaluation stack, enforcing `.maxstack`.

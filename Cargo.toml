@@ -7,6 +7,8 @@ members = [
     "runtime/forge-pe",
     "runtime/forge-metadata",
     "runtime/forge-cil",
+    "runtime/forge-gc",
+    "runtime/forge-cts",
     "runtime/forge-interpreter",
     "runtime/forge-clr",
     "tools/forge-inspect",
