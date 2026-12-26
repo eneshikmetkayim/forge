@@ -1,0 +1,23 @@
+[package]
+name = "forge-telemetry"
+description = "OpenTelemetry-backed tracing, metrics, and in-memory diagnostics facade for FORGE Rust-native applications."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+forge-foundation = { path = "../forge-foundation" }
+opentelemetry.workspace = true
+opentelemetry_sdk.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+forge-config = { path = "../forge-config" }
+serde_json.workspace = true
+
+[lints]
+workspace = true

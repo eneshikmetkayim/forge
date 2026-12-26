@@ -1,0 +1,814 @@
+//! OpenTelemetry-backed tracing and metrics diagnostics facade for FORGE.
+//!
+//! `forge-telemetry` sits in Layer 1 (`crates/`) of the FORGE dependency graph
+//! and depends only on [`forge_foundation`], [`opentelemetry`],
+//! [`opentelemetry_sdk`], and [`serde`]. It provides:
+//!
+//! - [`TelemetryConfig`]: serde-deserializable telemetry configuration that binds
+//!   directly from `forge-config` sections.
+//! - [`TelemetryProvider`]: thread-safe, cloneable manager for OpenTelemetry
+//!   [`SdkTracerProvider`] and [`SdkMeterProvider`] instances with clean idempotent
+//!   [`TelemetryProvider::shutdown`] and deterministic
+//!   [`TelemetryProvider::in_memory`] support for tests without an external OTLP
+//!   collector.
+//! - Structured operation instrumentation helpers ([`TelemetryProvider::start_span`]
+//!   and [`TelemetryProvider::record_http_request`]) alongside snapshot inspection
+//!   ([`TelemetryProvider::exported_spans`], [`TelemetryProvider::exported_metrics`],
+//!   and [`TelemetryProvider::http_request_count`]).
+//!
+//! # Examples
+//!
+//! ```
+//! use forge_telemetry::{KeyValue, TelemetryConfig, TelemetryProvider};
+//!
+//! let config = TelemetryConfig::new("forge-demo")
+//!     .with_service_version("0.1.0")
+//!     .with_environment("test");
+//! let telemetry = TelemetryProvider::in_memory(config)?;
+//!
+//! {
+//!     let mut span = telemetry.start_span(
+//!         "GET /health",
+//!         [KeyValue::new("http.request.method", "GET")],
+//!     );
+//!     span.set_status_ok();
+//! }
+//!
+//! telemetry.record_http_request("GET", "/health", 200, 1.25);
+//!
+//! assert_eq!(telemetry.http_request_count(), 1);
+//! let spans = telemetry.exported_spans()?;
+//! assert_eq!(spans.len(), 1);
+//! assert_eq!(spans[0].name, "GET /health");
+//!
+//! telemetry.shutdown()?;
+//! # Ok::<(), forge_foundation::ForgeError>(())
+//! ```
+
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+
+use core::fmt;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use forge_foundation::{ErrorCode, ErrorDomain, ForgeError, Result};
+pub use opentelemetry::KeyValue;
+use opentelemetry::metrics::{Counter, Histogram, MeterProvider as _};
+use opentelemetry::trace::{Span as _, SpanKind, Status, Tracer as _, TracerProvider as _};
+use opentelemetry_sdk::Resource;
+use opentelemetry_sdk::metrics::data::ResourceMetrics;
+use opentelemetry_sdk::metrics::{InMemoryMetricExporter, PeriodicReader, SdkMeterProvider};
+use opentelemetry_sdk::trace::{
+    InMemorySpanExporter, SdkTracer, SdkTracerProvider, Span, SpanData,
+};
+use serde::{Deserialize, Serialize};
+
+/// Error code for invalid telemetry configuration.
+pub const ERR_TELEMETRY_CONFIG: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 500);
+/// Error code for failures exporting or flushing telemetry snapshots.
+pub const ERR_TELEMETRY_EXPORT: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 501);
+/// Error code for failures shutting down telemetry providers.
+pub const ERR_TELEMETRY_SHUTDOWN: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 502);
+
+const INSTRUMENTATION_SCOPE: &str = "forge-telemetry";
+
+const fn default_true() -> bool {
+    true
+}
+
+fn default_service_name() -> String {
+    "forge-service".to_owned()
+}
+
+fn default_service_version() -> String {
+    env!("CARGO_PKG_VERSION").to_owned()
+}
+
+fn default_environment() -> String {
+    "development".to_owned()
+}
+
+/// Declarative telemetry configuration for FORGE applications.
+///
+/// All fields have sensible defaults and support serde deserialization directly
+/// from `forge-config` sections.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TelemetryConfig {
+    /// Logical service name reported as OpenTelemetry `service.name`.
+    #[serde(default = "default_service_name")]
+    pub service_name: String,
+    /// Service semantic version reported as OpenTelemetry `service.version`.
+    #[serde(default = "default_service_version")]
+    pub service_version: String,
+    /// Deployment environment reported as `deployment.environment.name`.
+    #[serde(default = "default_environment")]
+    pub environment: String,
+    /// Whether OpenTelemetry tracing spans are recorded.
+    #[serde(default = "default_true")]
+    pub enable_tracing: bool,
+    /// Whether OpenTelemetry metrics are recorded.
+    #[serde(default = "default_true")]
+    pub enable_metrics: bool,
+}
+
+impl Default for TelemetryConfig {
+    fn default() -> Self {
+        Self {
+            service_name: default_service_name(),
+            service_version: default_service_version(),
+            environment: default_environment(),
+            enable_tracing: true,
+            enable_metrics: true,
+        }
+    }
+}
+
+impl TelemetryConfig {
+    /// Creates a [`TelemetryConfig`] with the given service name and default settings.
+    pub fn new(service_name: impl Into<String>) -> Self {
+        Self {
+            service_name: service_name.into(),
+            ..Self::default()
+        }
+    }
+
+    /// Sets the reported service version.
+    #[must_use]
+    pub fn with_service_version(mut self, service_version: impl Into<String>) -> Self {
+        self.service_version = service_version.into();
+        self
+    }
+
+    /// Sets the reported deployment environment name.
+    #[must_use]
+    pub fn with_environment(mut self, environment: impl Into<String>) -> Self {
+        self.environment = environment.into();
+        self
+    }
+
+    /// Enables or disables span recording.
+    #[must_use]
+    pub const fn with_tracing(mut self, enabled: bool) -> Self {
+        self.enable_tracing = enabled;
+        self
+    }
+
+    /// Enables or disables metric recording.
+    #[must_use]
+    pub const fn with_metrics(mut self, enabled: bool) -> Self {
+        self.enable_metrics = enabled;
+        self
+    }
+
+    /// Validates that required configuration fields are non-empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ERR_TELEMETRY_CONFIG`] if `service_name` is blank.
+    pub fn validate(&self) -> Result<()> {
+        if self.service_name.trim().is_empty() {
+            return Err(ForgeError::new(
+                ERR_TELEMETRY_CONFIG,
+                "telemetry service_name must not be empty",
+            )
+            .with_context("telemetry:service_name"));
+        }
+        Ok(())
+    }
+
+    fn build_resource(&self) -> Resource {
+        Resource::builder_empty()
+            .with_service_name(self.service_name.clone())
+            .with_attributes([
+                KeyValue::new("service.version", self.service_version.clone()),
+                KeyValue::new("deployment.environment.name", self.environment.clone()),
+            ])
+            .build()
+    }
+}
+
+/// Owned, serde-friendly snapshot of a finished OpenTelemetry span.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportedSpan {
+    /// Span operation name.
+    pub name: String,
+    /// Hex-encoded 128-bit OpenTelemetry trace identifier.
+    pub trace_id: String,
+    /// Hex-encoded 64-bit OpenTelemetry span identifier.
+    pub span_id: String,
+    /// Stringified key-value attributes recorded on the span.
+    pub attributes: BTreeMap<String, String>,
+    /// Error status description if the span ended in an error state.
+    pub status_error: Option<String>,
+    /// Names of events attached to the span in emission order.
+    pub events: Vec<String>,
+}
+
+impl ExportedSpan {
+    fn from_span_data(span: &SpanData) -> Self {
+        let attributes = span
+            .attributes
+            .iter()
+            .map(|kv| (kv.key.as_str().to_owned(), kv.value.as_str().into_owned()))
+            .collect();
+        let status_error = match &span.status {
+            Status::Error { description } => Some(description.as_ref().to_owned()),
+            Status::Unset | Status::Ok => None,
+        };
+        let events = span
+            .events
+            .iter()
+            .map(|event| event.name.as_ref().to_owned())
+            .collect();
+
+        Self {
+            name: span.name.as_ref().to_owned(),
+            trace_id: span.span_context.trace_id().to_string(),
+            span_id: span.span_context.span_id().to_string(),
+            attributes,
+            status_error,
+            events,
+        }
+    }
+}
+
+/// RAII guard for an active OpenTelemetry span created via
+/// [`TelemetryProvider::start_span`].
+///
+/// The underlying span is automatically ended when this guard is dropped unless
+/// [`Self::end`] was already called.
+pub struct SpanGuard {
+    span: Option<Span>,
+}
+
+impl SpanGuard {
+    const fn noop() -> Self {
+        Self { span: None }
+    }
+
+    const fn active(span: Span) -> Self {
+        Self { span: Some(span) }
+    }
+
+    /// Returns `true` if this guard wraps a live recording OpenTelemetry span.
+    pub const fn is_active(&self) -> bool {
+        self.span.is_some()
+    }
+
+    /// Attaches an attribute to the active span, if tracing is enabled.
+    pub fn set_attribute(&mut self, kv: KeyValue) {
+        if let Some(span) = self.span.as_mut() {
+            span.set_attribute(kv);
+        }
+    }
+
+    /// Appends a timestamped event to the active span, if tracing is enabled.
+    pub fn add_event(&mut self, name: impl Into<String>, attributes: Vec<KeyValue>) {
+        if let Some(span) = self.span.as_mut() {
+            span.add_event(name.into(), attributes);
+        }
+    }
+
+    /// Marks the span status as `Ok`.
+    pub fn set_status_ok(&mut self) {
+        if let Some(span) = self.span.as_mut() {
+            span.set_status(Status::Ok);
+        }
+    }
+
+    /// Marks the span status as `Error` with a diagnostic description.
+    pub fn set_status_error(&mut self, description: impl Into<String>) {
+        if let Some(span) = self.span.as_mut() {
+            span.set_status(Status::error(description.into()));
+        }
+    }
+
+    /// Explicitly finishes and exports the underlying span.
+    pub fn end(mut self) {
+        if let Some(mut span) = self.span.take() {
+            span.end();
+        }
+    }
+}
+
+impl Drop for SpanGuard {
+    fn drop(&mut self) {
+        if let Some(mut span) = self.span.take() {
+            span.end();
+        }
+    }
+}
+
+impl fmt::Debug for SpanGuard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SpanGuard")
+            .field("active", &self.span.is_some())
+            .finish()
+    }
+}
+
+struct InMemoryBackends {
+    span_exporter: InMemorySpanExporter,
+    metric_exporter: InMemoryMetricExporter,
+    // `InMemorySpanExporter` clears its buffer when `SdkTracerProvider::shutdown`
+    // runs; capturing a snapshot right before shutdown preserves inspectability.
+    shutdown_span_snapshot: Mutex<Option<Vec<ExportedSpan>>>,
+}
+
+struct TelemetryInner {
+    config: TelemetryConfig,
+    tracer_provider: SdkTracerProvider,
+    meter_provider: SdkMeterProvider,
+    tracer: SdkTracer,
+    http_request_counter: Counter<u64>,
+    http_request_duration_ms: Histogram<f64>,
+    http_request_count: AtomicU64,
+    in_memory: Option<InMemoryBackends>,
+    is_shutdown: AtomicBool,
+}
+
+/// Thread-safe, cloneable OpenTelemetry provider managing tracing and metrics
+/// pipelines for a FORGE application.
+#[derive(Clone)]
+pub struct TelemetryProvider {
+    inner: Arc<TelemetryInner>,
+}
+
+impl TelemetryProvider {
+    /// Creates a [`TelemetryProvider`] configured with OpenTelemetry SDK tracer
+    /// and meter providers using `config`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ERR_TELEMETRY_CONFIG`] if `config` fails validation.
+    pub fn new(config: TelemetryConfig) -> Result<Self> {
+        config.validate()?;
+        let resource = config.build_resource();
+
+        let tracer_provider = SdkTracerProvider::builder()
+            .with_resource(resource.clone())
+            .build();
+        let meter_provider = SdkMeterProvider::builder().with_resource(resource).build();
+
+        Ok(Self::from_parts(
+            config,
+            tracer_provider,
+            meter_provider,
+            None,
+        ))
+    }
+
+    /// Creates a [`TelemetryProvider`] backed by OpenTelemetry
+    /// [`InMemorySpanExporter`] and [`InMemoryMetricExporter`] instances for
+    /// deterministic unit and integration testing without an external OTLP
+    /// collector.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ERR_TELEMETRY_CONFIG`] if `config` fails validation.
+    pub fn in_memory(config: TelemetryConfig) -> Result<Self> {
+        config.validate()?;
+        let resource = config.build_resource();
+
+        let span_exporter = InMemorySpanExporter::default();
+        let metric_exporter = InMemoryMetricExporter::default();
+
+        let tracer_provider = SdkTracerProvider::builder()
+            .with_resource(resource.clone())
+            .with_simple_exporter(span_exporter.clone())
+            .build();
+
+        let reader = PeriodicReader::builder(metric_exporter.clone()).build();
+        let meter_provider = SdkMeterProvider::builder()
+            .with_resource(resource)
+            .with_reader(reader)
+            .build();
+
+        let backends = InMemoryBackends {
+            span_exporter,
+            metric_exporter,
+            shutdown_span_snapshot: Mutex::new(None),
+        };
+
+        Ok(Self::from_parts(
+            config,
+            tracer_provider,
+            meter_provider,
+            Some(backends),
+        ))
+    }
+
+    fn from_parts(
+        config: TelemetryConfig,
+        tracer_provider: SdkTracerProvider,
+        meter_provider: SdkMeterProvider,
+        in_memory: Option<InMemoryBackends>,
+    ) -> Self {
+        let tracer = tracer_provider.tracer(INSTRUMENTATION_SCOPE);
+        let meter = meter_provider.meter(INSTRUMENTATION_SCOPE);
+
+        let http_request_counter = meter
+            .u64_counter("http.server.request.count")
+            .with_description("Total number of handled HTTP server requests")
+            .build();
+        let http_request_duration_ms = meter
+            .f64_histogram("http.server.request.duration")
+            .with_unit("ms")
+            .with_description("Duration of handled HTTP server requests in milliseconds")
+            .build();
+
+        Self {
+            inner: Arc::new(TelemetryInner {
+                config,
+                tracer_provider,
+                meter_provider,
+                tracer,
+                http_request_counter,
+                http_request_duration_ms,
+                http_request_count: AtomicU64::new(0),
+                in_memory,
+                is_shutdown: AtomicBool::new(false),
+            }),
+        }
+    }
+
+    /// Returns the [`TelemetryConfig`] used to construct this provider.
+    pub fn config(&self) -> &TelemetryConfig {
+        &self.inner.config
+    }
+
+    /// Returns the underlying OpenTelemetry [`SdkTracerProvider`].
+    pub fn tracer_provider(&self) -> &SdkTracerProvider {
+        &self.inner.tracer_provider
+    }
+
+    /// Returns the underlying OpenTelemetry [`SdkMeterProvider`].
+    pub fn meter_provider(&self) -> &SdkMeterProvider {
+        &self.inner.meter_provider
+    }
+
+    /// Returns `true` if [`Self::shutdown`] has already been called.
+    pub fn is_shutdown(&self) -> bool {
+        self.inner.is_shutdown.load(Ordering::Acquire)
+    }
+
+    /// Starts a new OpenTelemetry span with `name` and initial `attributes`.
+    ///
+    /// Returns a no-op [`SpanGuard`] when tracing is disabled in
+    /// [`TelemetryConfig`] or after [`Self::shutdown`] has been invoked.
+    pub fn start_span(
+        &self,
+        name: impl Into<String>,
+        attributes: impl IntoIterator<Item = KeyValue>,
+    ) -> SpanGuard {
+        if !self.inner.config.enable_tracing || self.is_shutdown() {
+            return SpanGuard::noop();
+        }
+
+        let attrs: Vec<KeyValue> = attributes.into_iter().collect();
+        let span = self
+            .inner
+            .tracer
+            .span_builder(name.into())
+            .with_kind(SpanKind::Server)
+            .with_attributes(attrs)
+            .start(&self.inner.tracer);
+        SpanGuard::active(span)
+    }
+
+    /// Records HTTP server request count and latency duration metrics.
+    ///
+    /// When metrics are disabled in [`TelemetryConfig`] or after
+    /// [`Self::shutdown`], this call is a no-op.
+    pub fn record_http_request(
+        &self,
+        method: &str,
+        route: &str,
+        status_code: u16,
+        duration_ms: f64,
+    ) {
+        if !self.inner.config.enable_metrics || self.is_shutdown() {
+            return;
+        }
+
+        let attributes = [
+            KeyValue::new("http.request.method", method.to_owned()),
+            KeyValue::new("http.route", route.to_owned()),
+            KeyValue::new("http.response.status_code", i64::from(status_code)),
+        ];
+
+        self.inner.http_request_counter.add(1, &attributes);
+        self.inner
+            .http_request_duration_ms
+            .record(duration_ms.max(0.0), &attributes);
+        self.inner.http_request_count.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Returns the total number of HTTP requests recorded via
+    /// [`Self::record_http_request`].
+    pub fn http_request_count(&self) -> u64 {
+        self.inner.http_request_count.load(Ordering::Acquire)
+    }
+
+    /// Flushes pending trace spans and metrics to configured exporters.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ERR_TELEMETRY_EXPORT`] if flushing either SDK provider fails.
+    pub fn force_flush(&self) -> Result<()> {
+        if self.is_shutdown() {
+            return Ok(());
+        }
+
+        self.inner.tracer_provider.force_flush().map_err(|err| {
+            ForgeError::new(
+                ERR_TELEMETRY_EXPORT,
+                format!("failed to flush OpenTelemetry tracer provider: {err}"),
+            )
+            .with_context(&self.inner.config.service_name)
+        })?;
+
+        self.inner.meter_provider.force_flush().map_err(|err| {
+            ForgeError::new(
+                ERR_TELEMETRY_EXPORT,
+                format!("failed to flush OpenTelemetry meter provider: {err}"),
+            )
+            .with_context(&self.inner.config.service_name)
+        })?;
+
+        Ok(())
+    }
+
+    /// Returns a snapshot of all spans captured by the in-memory exporter.
+    ///
+    /// Returns an empty vector if this provider was not created with
+    /// [`Self::in_memory`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ERR_TELEMETRY_EXPORT`] if flushing or reading captured spans fails.
+    pub fn exported_spans(&self) -> Result<Vec<ExportedSpan>> {
+        let Some(backends) = &self.inner.in_memory else {
+            return Ok(Vec::new());
+        };
+
+        if let Some(snapshot) = backends
+            .shutdown_span_snapshot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            return Ok(snapshot.clone());
+        }
+
+        self.inner.tracer_provider.force_flush().map_err(|err| {
+            ForgeError::new(
+                ERR_TELEMETRY_EXPORT,
+                format!("failed to flush OpenTelemetry spans: {err}"),
+            )
+        })?;
+
+        let spans = backends.span_exporter.get_finished_spans().map_err(|err| {
+            ForgeError::new(
+                ERR_TELEMETRY_EXPORT,
+                format!("failed to read in-memory exported spans: {err}"),
+            )
+        })?;
+
+        Ok(spans.iter().map(ExportedSpan::from_span_data).collect())
+    }
+
+    /// Returns a snapshot of all [`ResourceMetrics`] captured by the in-memory
+    /// metric exporter.
+    ///
+    /// Returns an empty vector if this provider was not created with
+    /// [`Self::in_memory`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ERR_TELEMETRY_EXPORT`] if flushing or reading captured metrics fails.
+    pub fn exported_metrics(&self) -> Result<Vec<ResourceMetrics>> {
+        let Some(backends) = &self.inner.in_memory else {
+            return Ok(Vec::new());
+        };
+
+        if !self.is_shutdown() {
+            self.inner.meter_provider.force_flush().map_err(|err| {
+                ForgeError::new(
+                    ERR_TELEMETRY_EXPORT,
+                    format!("failed to flush OpenTelemetry metrics: {err}"),
+                )
+            })?;
+        }
+
+        backends
+            .metric_exporter
+            .get_finished_metrics()
+            .map_err(|err| {
+                ForgeError::new(
+                    ERR_TELEMETRY_EXPORT,
+                    format!("failed to read in-memory exported metrics: {err}"),
+                )
+            })
+    }
+
+    /// Flushes and shuts down both the OpenTelemetry tracer and meter providers.
+    ///
+    /// Calling `shutdown` more than once is idempotent and returns `Ok(())`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ERR_TELEMETRY_SHUTDOWN`] if either underlying SDK provider fails
+    /// to shut down cleanly.
+    pub fn shutdown(&self) -> Result<()> {
+        if self.inner.is_shutdown.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
+
+        // Preserve in-memory spans before `SdkTracerProvider::shutdown` resets
+        // `InMemorySpanExporter`.
+        if let Some(backends) = &self.inner.in_memory {
+            let _ = self.inner.tracer_provider.force_flush();
+            if let Ok(finished) = backends.span_exporter.get_finished_spans() {
+                let snapshot: Vec<ExportedSpan> =
+                    finished.iter().map(ExportedSpan::from_span_data).collect();
+                *backends
+                    .shutdown_span_snapshot
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = Some(snapshot);
+            }
+        }
+
+        let tracer_res = self.inner.tracer_provider.shutdown();
+        let meter_res = self.inner.meter_provider.shutdown();
+
+        if let Err(err) = tracer_res {
+            return Err(ForgeError::new(
+                ERR_TELEMETRY_SHUTDOWN,
+                format!("failed to shut down OpenTelemetry tracer provider: {err}"),
+            )
+            .with_context(&self.inner.config.service_name));
+        }
+
+        if let Err(err) = meter_res {
+            return Err(ForgeError::new(
+                ERR_TELEMETRY_SHUTDOWN,
+                format!("failed to shut down OpenTelemetry meter provider: {err}"),
+            )
+            .with_context(&self.inner.config.service_name));
+        }
+
+        Ok(())
+    }
+}
+
+impl fmt::Debug for TelemetryProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TelemetryProvider")
+            .field("config", &self.inner.config)
+            .field("in_memory", &self.inner.in_memory.is_some())
+            .field("http_request_count", &self.http_request_count())
+            .field("is_shutdown", &self.is_shutdown())
+            .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use forge_config::ConfigBuilder;
+
+    use super::*;
+
+    #[test]
+    fn telemetry_config_binds_from_forge_config() -> Result<()> {
+        let cfg = ConfigBuilder::new()
+            .add_json_str(
+                r#"{
+                    "telemetry": {
+                        "service_name": "forge-orders",
+                        "service_version": "1.2.3",
+                        "environment": "staging",
+                        "enable_tracing": true,
+                        "enable_metrics": false
+                    }
+                }"#,
+            )
+            .build()?;
+
+        let telemetry_cfg: TelemetryConfig = cfg.bind_section("telemetry")?;
+        assert_eq!(telemetry_cfg.service_name, "forge-orders");
+        assert_eq!(telemetry_cfg.service_version, "1.2.3");
+        assert_eq!(telemetry_cfg.environment, "staging");
+        assert!(telemetry_cfg.enable_tracing);
+        assert!(!telemetry_cfg.enable_metrics);
+        Ok(())
+    }
+
+    #[test]
+    fn blank_service_name_returns_structured_config_error() {
+        let cfg = TelemetryConfig::new("   ");
+        let err = TelemetryProvider::in_memory(cfg).err();
+        assert!(err.is_some());
+        if let Some(err) = err {
+            assert_eq!(err.domain(), ErrorDomain::Foundation);
+            assert_eq!(err.code(), ERR_TELEMETRY_CONFIG);
+        }
+    }
+
+    #[test]
+    fn in_memory_provider_captures_spans_metrics_and_shuts_down_idempotently() -> Result<()> {
+        let provider = TelemetryProvider::in_memory(
+            TelemetryConfig::new("forge-api")
+                .with_service_version("2.0.0")
+                .with_environment("ci"),
+        )?;
+
+        {
+            let mut span = provider.start_span(
+                "GET /api/items/:id",
+                [
+                    KeyValue::new("http.request.method", "GET"),
+                    KeyValue::new("http.route", "/api/items/:id"),
+                ],
+            );
+            assert!(span.is_active());
+            span.set_attribute(KeyValue::new("http.response.status_code", 200_i64));
+            span.add_event("handler.complete", vec![KeyValue::new("item.id", "42")]);
+            span.set_status_ok();
+        }
+
+        {
+            let mut err_span = provider.start_span("GET /boom", []);
+            err_span.set_status_error("internal error");
+            err_span.end();
+        }
+
+        provider.record_http_request("GET", "/api/items/:id", 200, 4.5);
+        provider.record_http_request("GET", "/boom", 500, 1.2);
+
+        assert_eq!(provider.http_request_count(), 2);
+
+        let spans = provider.exported_spans()?;
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].name, "GET /api/items/:id");
+        assert_eq!(
+            spans[0]
+                .attributes
+                .get("http.request.method")
+                .map(String::as_str),
+            Some("GET")
+        );
+        assert_eq!(
+            spans[0]
+                .attributes
+                .get("http.response.status_code")
+                .map(String::as_str),
+            Some("200")
+        );
+        assert_eq!(spans[0].events, vec!["handler.complete".to_owned()]);
+        assert_eq!(spans[0].status_error, None);
+
+        assert_eq!(spans[1].name, "GET /boom");
+        assert_eq!(spans[1].status_error.as_deref(), Some("internal error"));
+
+        let metrics = provider.exported_metrics()?;
+        assert!(!metrics.is_empty());
+
+        provider.shutdown()?;
+        assert!(provider.is_shutdown());
+        // Shutdown is idempotent and preserves previously captured spans.
+        provider.shutdown()?;
+        assert_eq!(provider.exported_spans()?.len(), 2);
+
+        // Post-shutdown recording is safely ignored.
+        let noop_span = provider.start_span("after-shutdown", []);
+        assert!(!noop_span.is_active());
+        provider.record_http_request("GET", "/ignored", 200, 0.5);
+        assert_eq!(provider.http_request_count(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn disabled_tracing_and_metrics_act_as_noops() -> Result<()> {
+        let provider = TelemetryProvider::in_memory(
+            TelemetryConfig::new("disabled-demo")
+                .with_tracing(false)
+                .with_metrics(false),
+        )?;
+
+        let span = provider.start_span("ignored-span", []);
+        assert!(!span.is_active());
+        drop(span);
+
+        provider.record_http_request("POST", "/noop", 201, 2.0);
+
+        assert_eq!(provider.http_request_count(), 0);
+        assert_eq!(provider.exported_spans()?.len(), 0);
+
+        provider.shutdown()?;
+        Ok(())
+    }
+}

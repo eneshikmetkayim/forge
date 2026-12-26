@@ -1,0 +1,81 @@
+//! High-level Rust-native web application framework for FORGE.
+//!
+//! `forge-web` sits in Layer 4 (`frameworks/`) and composes [`forge_http`],
+//! [`forge_di`], [`forge_config`], [`forge_logging`], [`forge_telemetry`], and
+//! [`forge_hosting`] into an ergonomic web application builder:
+//!
+//! - [`Router`]: HTTP method + path routing (`GET`, `POST`, `PUT`, `DELETE`)
+//!   with static segments, named path parameters (for example `/api/items/:id`),
+//!   and structured RFC 7807 `404 Not Found` / `405 Method Not Allowed` JSON
+//!   responses.
+//! - [`RequestContext`]: per-request execution context backed by a fresh
+//!   [`forge_di::ServiceScope`], exposing `ctx.services()`, `ctx.request_id()`,
+//!   `ctx.param(...)`, `ctx.config()`, and `ctx.json::<T>()`.
+//! - Built-in health endpoint support via [`HealthCheck`], [`HealthStatus`],
+//!   [`HealthCheckResult`], [`HealthReport`], and
+//!   [`WebAppBuilder::add_health_endpoint`].
+//! - [`WebAppBuilder`], [`WebApp`], and [`RunningWebApp`] integrating layered
+//!   configuration, structured logging, OpenTelemetry tracing/metrics,
+//!   ephemeral-port binding (`127.0.0.1:0`), and graceful shutdown via
+//!   [`forge_hosting::ShutdownToken`].
+//!
+//! # Examples
+//!
+//! ```
+//! use std::net::SocketAddr;
+//! use forge_http::{HttpRequest, HttpResponse, StatusCode};
+//! use forge_web::{RequestContext, WebAppBuilder};
+//! use serde_json::json;
+//!
+//! let runtime = tokio::runtime::Builder::new_current_thread()
+//!     .enable_all()
+//!     .build()
+//!     .map_err(|err| forge_foundation::ForgeError::foundation(799, err.to_string()))?;
+//!
+//! runtime.block_on(async {
+//!     let app = WebAppBuilder::new()
+//!         .with_in_memory_telemetry()
+//!         .get("/api/ping", |_ctx: RequestContext| async {
+//!             HttpResponse::json(StatusCode::OK, &json!({ "pong": true }))
+//!         })
+//!         .build()?;
+//!
+//!     let running = app.bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
+//!     let resp = forge_http::client::send_http1_request(
+//!         running.addr(),
+//!         HttpRequest::get("/api/ping")?,
+//!     )
+//!     .await?;
+//!     assert_eq!(resp.status(), StatusCode::OK);
+//!     running.shutdown().await?;
+//!     Ok::<(), forge_foundation::ForgeError>(())
+//! })?;
+//! # Ok::<(), forge_foundation::ForgeError>(())
+//! ```
+
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+
+pub mod app;
+pub mod context;
+pub mod health;
+pub mod router;
+
+use forge_foundation::{ErrorCode, ErrorDomain};
+
+pub use app::{RunningWebApp, WebApp, WebAppBuilder};
+pub use context::RequestContext;
+pub use forge_http::{
+    HttpRequest, HttpResponse, Method, ProblemDetails, REQUEST_ID_HEADER, StatusCode,
+};
+pub use health::{HealthCheck, HealthCheckFuture, HealthCheckResult, HealthReport, HealthStatus};
+pub use router::{BoxHandler, Router, WebFuture};
+
+/// Error code for an invalid route pattern (for example missing leading `/`).
+pub const ERR_WEB_INVALID_ROUTE: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 700);
+/// Error code for duplicate `(method, pattern)` route registration.
+pub const ERR_WEB_DUPLICATE_ROUTE: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 701);
+/// Error code for a missing required route path parameter.
+pub const ERR_WEB_MISSING_PARAM: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 702);
+/// Error code for web server startup or lifecycle failures.
+pub const ERR_WEB_SERVER_START: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 703);
