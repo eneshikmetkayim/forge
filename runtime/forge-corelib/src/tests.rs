@@ -49,9 +49,10 @@ impl CoreLibHost for TestHost {
                 .get(usize::from(idx))
                 .copied()
                 .ok_or_else(|| ForgeError::runtime(513, "slot out of bounds")),
-            ByRefTarget::Field(_, _) => {
-                Err(ForgeError::runtime(515, "field byref handled by context"))
-            }
+            ByRefTarget::Field(_, _) | ByRefTarget::ArrayElem(_, _) => Err(ForgeError::runtime(
+                515,
+                "field/elem byref handled by context",
+            )),
         }
     }
 
@@ -65,9 +66,10 @@ impl CoreLibHost for TestHost {
                 *slot = value;
                 Ok(())
             }
-            ByRefTarget::Field(_, _) => {
-                Err(ForgeError::runtime(515, "field byref handled by context"))
-            }
+            ByRefTarget::Field(_, _) | ByRefTarget::ArrayElem(_, _) => Err(ForgeError::runtime(
+                515,
+                "field/elem byref handled by context",
+            )),
         }
     }
 

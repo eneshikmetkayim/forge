@@ -408,3 +408,48 @@ fn phase6b_exception_hierarchy_and_catch_matching() -> Result<()> {
     assert!(matches!(res, ThrowResolution::Handled(plan) if plan.catch_handler_offset == 10));
     Ok(())
 }
+
+#[test]
+fn phase11b_json_http_and_reflection_exceptions_catch_properly() -> Result<()> {
+    let types = TypeTable::builtin_only();
+    let mut heap = GcHeap::new(GcPolicy::default());
+
+    for kind in [
+        BuiltInExceptionKind::JsonException,
+        BuiltInExceptionKind::HttpRequestException,
+        BuiltInExceptionKind::TargetInvocationException,
+    ] {
+        assert!(is_exception_type(&types, kind.type_id()));
+        assert_eq!(
+            BuiltInExceptionKind::from_type_id(kind.type_id()),
+            Some(kind)
+        );
+        let ex = allocate_exception(&mut heap, &types, kind.type_id(), Some("boom"))?;
+        assert_eq!(exception_message(&heap, &types, ex)?, "boom");
+
+        let clauses = [ResolvedClause {
+            kind: ResolvedClauseKind::Catch(kind.type_id()),
+            try_offset: 0,
+            try_length: 10,
+            handler_offset: 10,
+            handler_length: 5,
+        }];
+        let frames = [EhFrameView {
+            frame_index: 0,
+            fault_offset: 2,
+            clauses: &clauses,
+        }];
+        let res = ExceptionDispatcher::plan_throw(&frames, kind.type_id(), ex, &types);
+        assert!(matches!(res, ThrowResolution::Handled(plan) if plan.catch_handler_offset == 10));
+    }
+
+    assert_eq!(
+        BuiltInExceptionKind::from_namespace_and_name("System.Text.Json", "JsonException"),
+        Some(BuiltInExceptionKind::JsonException)
+    );
+    assert_eq!(
+        BuiltInExceptionKind::from_namespace_and_name("System.Net.Http", "HttpRequestException"),
+        Some(BuiltInExceptionKind::HttpRequestException)
+    );
+    Ok(())
+}

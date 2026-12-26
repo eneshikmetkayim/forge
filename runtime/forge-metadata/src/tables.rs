@@ -9,10 +9,17 @@ use forge_pe::{MetadataRoot, PeImage};
 use crate::heaps::{BlobHeap, GuidHeap, StringsHeap, UserStringsHeap};
 use crate::method_body::MethodBody;
 use crate::token::{
-    MetadataToken, TableId, USER_STRING_TABLE_ID, decode_member_forwarded,
+    MetadataToken, TableId, USER_STRING_TABLE_ID, decode_has_semantics, decode_member_forwarded,
     decode_member_ref_parent, decode_method_def_or_ref, decode_resolution_scope,
     decode_type_def_or_ref, decode_type_or_method_def,
 };
+
+/// `ECMA-335` II.23.1.12 `MethodSemanticsAttributes::Setter` (`0x0001`).
+pub const METHOD_SEMANTICS_SETTER: u16 = 0x0001;
+/// `ECMA-335` II.23.1.12 `MethodSemanticsAttributes::Getter` (`0x0002`).
+pub const METHOD_SEMANTICS_GETTER: u16 = 0x0002;
+/// `ECMA-335` II.23.1.12 `MethodSemanticsAttributes::Other` (`0x0004`).
+pub const METHOD_SEMANTICS_OTHER: u16 = 0x0004;
 
 /// `ECMA-335` II.23.1.10 `MethodAttributes::PInvokeImpl` flag (`0x2000`) marking a
 /// `MethodDef` forwarded to an external native symbol via the `ImplMap` table.
@@ -480,6 +487,90 @@ pub struct StandAloneSigRow<'a> {
     pub signature: &'a [u8],
 }
 
+/// Decoded row from the `PropertyMap` table (`0x15`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PropertyMapRow {
+    /// 1-based row index.
+    pub row_index: u32,
+    /// Owning `TypeDef` metadata token (`0x02xxxxxx`).
+    pub parent: MetadataToken,
+    /// Starting 1-based index into the `Property` table (`0x17`).
+    pub property_list: u32,
+    /// Half-open 1-based range of `Property` rows owned by `parent`.
+    pub properties: Range<u32>,
+}
+
+/// Decoded row from the `Property` table (`0x17`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PropertyRow<'a> {
+    /// 1-based row index.
+    pub row_index: u32,
+    /// `PropertyAttributes` bitmask (`ECMA-335` II.23.1.14).
+    pub flags: u16,
+    /// Property name from `#Strings`.
+    pub name: &'a str,
+    /// Index of the property signature in `#Blob`.
+    pub signature_blob_index: u32,
+    /// Raw property signature bytes from `#Blob`.
+    pub signature: &'a [u8],
+}
+
+impl PropertyRow<'_> {
+    /// Returns the [`MetadataToken`] for this `Property` row (`0x17xxxxxx`).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `self.row_index` exceeds 24 bits.
+    pub fn token(&self) -> Result<MetadataToken> {
+        MetadataToken::for_table(TableId::Property, self.row_index)
+    }
+}
+
+/// Decoded row from the `MethodSemantics` table (`0x18`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MethodSemanticsRow {
+    /// 1-based row index.
+    pub row_index: u32,
+    /// `MethodSemanticsAttributes` bitmask (`ECMA-335` II.23.1.12).
+    pub semantics: u16,
+    /// Associated `MethodDef` metadata token (`0x06xxxxxx`).
+    pub method: MetadataToken,
+    /// Associated `Event` (`0x14xxxxxx`) or `Property` (`0x17xxxxxx`) metadata token.
+    pub association: MetadataToken,
+}
+
+impl MethodSemanticsRow {
+    /// Returns `true` if `MethodSemanticsAttributes::Getter` (`0x0002`) is set.
+    pub const fn is_getter(&self) -> bool {
+        (self.semantics & METHOD_SEMANTICS_GETTER) != 0
+    }
+
+    /// Returns `true` if `MethodSemanticsAttributes::Setter` (`0x0001`) is set.
+    pub const fn is_setter(&self) -> bool {
+        (self.semantics & METHOD_SEMANTICS_SETTER) != 0
+    }
+}
+
+/// Resolved property descriptor for a `TypeDef`, combining `PropertyMap`, `Property`, and
+/// `MethodSemantics` (with `get_<Name>` / `set_<Name>` fallback).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedProperty<'a> {
+    /// 1-based row index in the `Property` (`0x17`) table.
+    pub row_index: u32,
+    /// `Property` metadata token (`0x17xxxxxx`).
+    pub token: MetadataToken,
+    /// Property name from `#Strings`.
+    pub name: &'a str,
+    /// `PropertyAttributes` bitmask.
+    pub flags: u16,
+    /// Raw property signature bytes from `#Blob`.
+    pub signature: &'a [u8],
+    /// Associated getter `MethodDef` token, if present.
+    pub getter: Option<MetadataToken>,
+    /// Associated setter `MethodDef` token, if present.
+    pub setter: Option<MetadataToken>,
+}
+
 /// Decoded row from the `TypeSpec` table (`0x1B`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypeSpecRow<'a> {
@@ -608,6 +699,17 @@ pub struct PInvokeMap<'a> {
     pub calling_convention: PInvokeCallConv,
     /// Raw `PInvokeAttributes` (`ImplMap.MappingFlags`) bitmask.
     pub flags: u16,
+}
+
+/// Decoded row from the `FieldRVA` table (`0x1D`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FieldRvaRow {
+    /// 1-based row index.
+    pub row_index: u32,
+    /// Relative Virtual Address (`RVA`) of the field's initial data in the PE image.
+    pub rva: u32,
+    /// Target `Field` metadata token (`0x04xxxxxx`).
+    pub field: MetadataToken,
 }
 
 /// Decoded row from the `GenericParam` table (`0x2A`).
@@ -1180,6 +1282,200 @@ impl<'a> Metadata<'a> {
         Ok(rows)
     }
 
+    /// Reads a 1-based row from the `PropertyMap` (`0x15`) table, including its resolved
+    /// 1-based `properties` range into the `Property` (`0x17`) table.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `row_index` is out of range or `PropertyList` bounds are
+    /// inconsistent.
+    pub fn property_map(&self, row_index: u32) -> Result<PropertyMapRow> {
+        let (parent, property_list) = self.raw_property_map_fields(row_index)?;
+        let map_count = self.row_count(TableId::PropertyMap);
+        let prop_end = if row_index < map_count {
+            self.raw_property_map_fields(row_index + 1)?.1
+        } else {
+            self.row_count(TableId::Property) + 1
+        };
+        let properties = validate_list_range(
+            property_list,
+            prop_end,
+            self.row_count(TableId::Property),
+            "PropertyMap.PropertyList",
+            row_index,
+        )?;
+        Ok(PropertyMapRow {
+            row_index,
+            parent,
+            property_list,
+            properties,
+        })
+    }
+
+    /// Reads all rows in the `PropertyMap` (`0x15`) table.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if any row is malformed.
+    pub fn property_maps(&self) -> Result<Vec<PropertyMapRow>> {
+        let count = self.row_count(TableId::PropertyMap);
+        let mut rows = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
+        for idx in 1..=count {
+            rows.push(self.property_map(idx)?);
+        }
+        Ok(rows)
+    }
+
+    /// Reads a 1-based row from the `Property` (`0x17`) table.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `row_index` is out of range or references invalid heap
+    /// offsets.
+    pub fn property(&self, row_index: u32) -> Result<PropertyRow<'a>> {
+        let mut cur = self.row_cursor(TableId::Property, row_index)?;
+        let flags = cur.read_u16()?;
+        let name_idx = cur.read_index(self.header.strings_index_size())?;
+        let signature_blob_index = cur.read_index(self.header.blob_index_size())?;
+        Ok(PropertyRow {
+            row_index,
+            flags,
+            name: self.strings.get(name_idx)?,
+            signature_blob_index,
+            signature: self.blobs.get(signature_blob_index)?,
+        })
+    }
+
+    /// Reads all rows in the `Property` (`0x17`) table.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if any row is malformed.
+    pub fn properties(&self) -> Result<Vec<PropertyRow<'a>>> {
+        let count = self.row_count(TableId::Property);
+        let mut rows = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
+        for idx in 1..=count {
+            rows.push(self.property(idx)?);
+        }
+        Ok(rows)
+    }
+
+    /// Reads a 1-based row from the `MethodSemantics` (`0x18`) table.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `row_index` is out of range or malformed.
+    pub fn method_semantics(&self, row_index: u32) -> Result<MethodSemanticsRow> {
+        let mut cur = self.row_cursor(TableId::MethodSemantics, row_index)?;
+        let semantics = cur.read_u16()?;
+        let method_idx = cur.read_index(self.header.table_index_size(TableId::MethodDef))?;
+        let method = if method_idx == 0 {
+            MetadataToken::NULL
+        } else {
+            MetadataToken::for_table(TableId::MethodDef, method_idx)?
+        };
+        let assoc_size = self
+            .header
+            .coded_index_size(&[TableId::Event, TableId::Property], 1);
+        let association = decode_has_semantics(cur.read_index(assoc_size)?)?;
+        Ok(MethodSemanticsRow {
+            row_index,
+            semantics,
+            method,
+            association,
+        })
+    }
+
+    /// Reads all rows in the `MethodSemantics` (`0x18`) table.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if any row is malformed.
+    pub fn method_semantics_rows(&self) -> Result<Vec<MethodSemanticsRow>> {
+        let count = self.row_count(TableId::MethodSemantics);
+        let mut rows = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
+        for idx in 1..=count {
+            rows.push(self.method_semantics(idx)?);
+        }
+        Ok(rows)
+    }
+
+    /// Resolves all declared properties for the `TypeDef` at 1-based `type_def_row`,
+    /// associating each property's getter and setter `MethodDef` tokens via `MethodSemantics`
+    /// (`0x18`) with a `get_<Name>` / `set_<Name>` fallback on the declaring type's methods.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `type_def_row` or any referenced `PropertyMap`,
+    /// `Property`, `MethodSemantics`, or `MethodDef` row is malformed.
+    pub fn type_properties(&self, type_def_row: u32) -> Result<Vec<ResolvedProperty<'a>>> {
+        let td = self.type_def(type_def_row)?;
+        let type_token = MetadataToken::for_table(TableId::TypeDef, type_def_row)?;
+
+        let mut matching_range = None;
+        let map_count = self.row_count(TableId::PropertyMap);
+        for idx in 1..=map_count {
+            let map_row = self.property_map(idx)?;
+            if map_row.parent == type_token {
+                matching_range = Some(map_row.properties);
+                break;
+            }
+        }
+        let Some(prop_range) = matching_range else {
+            return Ok(Vec::new());
+        };
+
+        let semantics_rows = self.method_semantics_rows()?;
+        let mut type_methods = Vec::new();
+        for m_idx in td.methods {
+            type_methods.push(self.method_def(m_idx)?);
+        }
+
+        let mut resolved = Vec::new();
+        for prop_idx in prop_range {
+            let prop = self.property(prop_idx)?;
+            let prop_token = prop.token()?;
+            let mut getter = None;
+            let mut setter = None;
+
+            for sem in &semantics_rows {
+                if sem.association == prop_token && !sem.method.is_null() {
+                    if sem.is_getter() {
+                        getter = Some(sem.method);
+                    }
+                    if sem.is_setter() {
+                        setter = Some(sem.method);
+                    }
+                }
+            }
+
+            if getter.is_none() {
+                let expected = format!("get_{}", prop.name);
+                if let Some(m) = type_methods.iter().find(|m| m.name == expected) {
+                    getter = Some(m.token()?);
+                }
+            }
+            if setter.is_none() {
+                let expected = format!("set_{}", prop.name);
+                if let Some(m) = type_methods.iter().find(|m| m.name == expected) {
+                    setter = Some(m.token()?);
+                }
+            }
+
+            resolved.push(ResolvedProperty {
+                row_index: prop.row_index,
+                token: prop_token,
+                name: prop.name,
+                flags: prop.flags,
+                signature: prop.signature,
+                getter,
+                setter,
+            });
+        }
+
+        Ok(resolved)
+    }
+
     /// Reads a 1-based row from the `TypeSpec` (`0x1B`) table.
     ///
     /// # Errors
@@ -1314,6 +1610,44 @@ impl<'a> Metadata<'a> {
                     calling_convention: row.calling_convention(),
                     flags: row.mapping_flags,
                 }));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Reads a 1-based row from the `FieldRVA` (`0x1D`) table.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `row_index` is out of range or malformed.
+    pub fn field_rva(&self, row_index: u32) -> Result<FieldRvaRow> {
+        let mut cur = self.row_cursor(TableId::FieldRva, row_index)?;
+        let rva = cur.read_u32()?;
+        let field_idx = cur.read_index(self.header.table_index_size(TableId::Field))?;
+        let field = if field_idx == 0 {
+            MetadataToken::NULL
+        } else {
+            MetadataToken::for_table(TableId::Field, field_idx)?
+        };
+        Ok(FieldRvaRow {
+            row_index,
+            rva,
+            field,
+        })
+    }
+
+    /// Finds the initial-data `RVA` associated with `field_token` in the `FieldRVA` (`0x1D`)
+    /// table, if present.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if a `FieldRVA` row is malformed.
+    pub fn find_field_rva(&self, field_token: MetadataToken) -> Result<Option<u32>> {
+        let count = self.row_count(TableId::FieldRva);
+        for idx in 1..=count {
+            let row = self.field_rva(idx)?;
+            if row.field == field_token {
+                return Ok(Some(row.rva));
             }
         }
         Ok(None)
@@ -1498,6 +1832,18 @@ impl<'a> Metadata<'a> {
         let sig_idx = cur.read_index(self.header.blob_index_size())?;
         let param_list = cur.read_index(self.header.table_index_size(TableId::Param))?;
         Ok((rva, impl_flags, flags, name_idx, sig_idx, param_list))
+    }
+
+    fn raw_property_map_fields(&self, row_index: u32) -> Result<(MetadataToken, u32)> {
+        let mut cur = self.row_cursor(TableId::PropertyMap, row_index)?;
+        let parent_idx = cur.read_index(self.header.table_index_size(TableId::TypeDef))?;
+        let parent = if parent_idx == 0 {
+            MetadataToken::NULL
+        } else {
+            MetadataToken::for_table(TableId::TypeDef, parent_idx)?
+        };
+        let property_list = cur.read_index(self.header.table_index_size(TableId::Property))?;
+        Ok((parent, property_list))
     }
 
     fn row_cursor(&self, table: TableId, row_index: u32) -> Result<RowCursor<'a>> {
@@ -2389,6 +2735,145 @@ namespace MetaPInvokeProbe
         assert!(found_muldiv, "MulDiv PInvokeMap not found");
         assert!(found_widelen, "WideLen PInvokeMap not found");
         assert!(found_lstrlena, "lstrlenA PInvokeMap not found");
+        Ok(())
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn parses_property_map_property_and_method_semantics_rows() -> Result<()> {
+        // #Strings: "\0Person\0Name\0Age\0get_Name\0set_Name\0get_Age\0"
+        let strings: &[u8] = b"\0Person\0Name\0Age\0get_Name\0set_Name\0get_Age\0";
+        let off_person = 1u16;
+        let off_name = 8u16;
+        let off_age = 13u16;
+        let off_name_reader = 17u16;
+        let off_name_writer = 26u16;
+        let off_age_reader = 35u16;
+
+        // #Blob:
+        //   0: 0x00
+        //   1: PropertySig (len=3): PROPERTY|HASTHIS(0x28), param_count=0, type=String(0x0E)
+        //   5: MethodSig (len=3): HASTHIS(0x20), param_count=0, ret=String(0x0E)
+        let blobs: &[u8] = &[0x00, 0x03, 0x28, 0x00, 0x0E, 0x03, 0x20, 0x00, 0x0E];
+        let off_prop_sig = 1u16;
+        let off_method_sig = 5u16;
+
+        let valid: u64 =
+            (1u64 << 0x02) | (1u64 << 0x06) | (1u64 << 0x15) | (1u64 << 0x17) | (1u64 << 0x18);
+
+        let mut tables = Vec::new();
+        tables.extend_from_slice(&0u32.to_le_bytes());
+        tables.push(2);
+        tables.push(0);
+        tables.push(0);
+        tables.push(1);
+        tables.extend_from_slice(&valid.to_le_bytes());
+        tables.extend_from_slice(&0u64.to_le_bytes());
+        tables.extend_from_slice(&1u32.to_le_bytes()); // TypeDef (1)
+        tables.extend_from_slice(&3u32.to_le_bytes()); // MethodDef (3)
+        tables.extend_from_slice(&1u32.to_le_bytes()); // PropertyMap (1)
+        tables.extend_from_slice(&2u32.to_le_bytes()); // Property (2)
+        tables.extend_from_slice(&2u32.to_le_bytes()); // MethodSemantics (2: only Name has explicit semantics; Age tests fallback!)
+
+        // TypeDef row 1: Person
+        tables.extend_from_slice(&0x0010_0001u32.to_le_bytes());
+        tables.extend_from_slice(&off_person.to_le_bytes());
+        tables.extend_from_slice(&0u16.to_le_bytes());
+        tables.extend_from_slice(&0u16.to_le_bytes());
+        tables.extend_from_slice(&1u16.to_le_bytes());
+        tables.extend_from_slice(&1u16.to_le_bytes());
+
+        // MethodDef rows 1..=3: get_Name, set_Name, get_Age
+        for off_m in [off_name_reader, off_name_writer, off_age_reader] {
+            tables.extend_from_slice(&0x2050u32.to_le_bytes());
+            tables.extend_from_slice(&0u16.to_le_bytes());
+            tables.extend_from_slice(&0x0886u16.to_le_bytes());
+            tables.extend_from_slice(&off_m.to_le_bytes());
+            tables.extend_from_slice(&off_method_sig.to_le_bytes());
+            tables.extend_from_slice(&1u16.to_le_bytes());
+        }
+
+        // PropertyMap row 1: parent=TypeDef#1, property_list=1
+        tables.extend_from_slice(&1u16.to_le_bytes());
+        tables.extend_from_slice(&1u16.to_le_bytes());
+
+        // Property row 1: Name, row 2: Age
+        for off_p in [off_name, off_age] {
+            tables.extend_from_slice(&0u16.to_le_bytes());
+            tables.extend_from_slice(&off_p.to_le_bytes());
+            tables.extend_from_slice(&off_prop_sig.to_le_bytes());
+        }
+
+        // MethodSemantics row 1: Getter -> MethodDef#1, Association=Property#1 ((1 << 1) | 1 = 3)
+        tables.extend_from_slice(&METHOD_SEMANTICS_GETTER.to_le_bytes());
+        tables.extend_from_slice(&1u16.to_le_bytes());
+        tables.extend_from_slice(&3u16.to_le_bytes());
+
+        // MethodSemantics row 2: Setter -> MethodDef#2, Association=Property#1 ((1 << 1) | 1 = 3)
+        tables.extend_from_slice(&METHOD_SEMANTICS_SETTER.to_le_bytes());
+        tables.extend_from_slice(&2u16.to_le_bytes());
+        tables.extend_from_slice(&3u16.to_le_bytes());
+
+        let mut root = Vec::new();
+        root.extend_from_slice(&METADATA_ROOT_SIGNATURE.to_le_bytes());
+        root.extend_from_slice(&1u16.to_le_bytes());
+        root.extend_from_slice(&1u16.to_le_bytes());
+        root.extend_from_slice(&0u32.to_le_bytes());
+        root.extend_from_slice(&12u32.to_le_bytes());
+        root.extend_from_slice(b"v4.0.30319\0\0");
+        root.extend_from_slice(&0u16.to_le_bytes());
+        root.extend_from_slice(&3u16.to_le_bytes());
+
+        let header_end = 32 + 12 + 20 + 16;
+        let off_tables = header_end;
+        let off_strings = off_tables + tables.len();
+        let off_blobs = off_strings + strings.len();
+        let write_stream_hdr = |buf: &mut Vec<u8>, off: usize, len: usize, name: &[u8]| {
+            buf.extend_from_slice(&(u32::try_from(off).unwrap_or(0)).to_le_bytes());
+            buf.extend_from_slice(&(u32::try_from(len).unwrap_or(0)).to_le_bytes());
+            buf.extend_from_slice(name);
+        };
+        write_stream_hdr(&mut root, off_tables, tables.len(), b"#~\0\0");
+        write_stream_hdr(&mut root, off_strings, strings.len(), b"#Strings\0\0\0\0");
+        write_stream_hdr(&mut root, off_blobs, blobs.len(), b"#Blob\0\0\0");
+        root.extend_from_slice(&tables);
+        root.extend_from_slice(strings);
+        root.extend_from_slice(blobs);
+
+        let parsed_root = MetadataRoot::parse(&root)?;
+        let md = Metadata::parse(parsed_root)?;
+
+        let maps = md.property_maps()?;
+        assert_eq!(maps.len(), 1);
+        assert_eq!(
+            maps[0].parent,
+            MetadataToken::for_table(TableId::TypeDef, 1)?
+        );
+        assert_eq!(maps[0].properties, 1..3);
+
+        let props = md.properties()?;
+        assert_eq!(props.len(), 2);
+        assert_eq!(props[0].name, "Name");
+        assert_eq!(props[1].name, "Age");
+
+        let resolved = md.type_properties(1)?;
+        assert_eq!(resolved.len(), 2);
+        assert_eq!(resolved[0].name, "Name");
+        assert_eq!(
+            resolved[0].getter,
+            Some(MetadataToken::for_table(TableId::MethodDef, 1)?)
+        );
+        assert_eq!(
+            resolved[0].setter,
+            Some(MetadataToken::for_table(TableId::MethodDef, 2)?)
+        );
+        // Age had no MethodSemantics row, so fallback resolves get_Age (MethodDef#3).
+        assert_eq!(resolved[1].name, "Age");
+        assert_eq!(
+            resolved[1].getter,
+            Some(MetadataToken::for_table(TableId::MethodDef, 3)?)
+        );
+        assert_eq!(resolved[1].setter, None);
         Ok(())
     }
 }

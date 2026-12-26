@@ -101,6 +101,32 @@ impl TypeId {
     pub const ASYNC_TASK_METHOD_BUILDER_OF_T: Self = Self(46);
     /// Built-in runtime type identifier for `System.Runtime.CompilerServices.IAsyncStateMachine`.
     pub const IASYNC_STATE_MACHINE: Self = Self(47);
+    /// Built-in runtime type identifier for `System.Type`.
+    pub const TYPE: Self = Self(48);
+    /// Built-in runtime type identifier for `System.RuntimeTypeHandle`.
+    pub const RUNTIME_TYPE_HANDLE: Self = Self(49);
+    /// Built-in runtime type identifier for `System.Reflection.MemberInfo`.
+    pub const MEMBER_INFO: Self = Self(50);
+    /// Built-in runtime type identifier for `System.Reflection.MethodBase`.
+    pub const METHOD_BASE: Self = Self(51);
+    /// Built-in runtime type identifier for `System.Reflection.MethodInfo`.
+    pub const METHOD_INFO: Self = Self(52);
+    /// Built-in runtime type identifier for `System.Reflection.FieldInfo`.
+    pub const FIELD_INFO: Self = Self(53);
+    /// Built-in runtime type identifier for `System.Reflection.PropertyInfo`.
+    pub const PROPERTY_INFO: Self = Self(54);
+    /// Built-in runtime type identifier for `System.Text.Json.JsonException`.
+    pub const JSON_EXCEPTION: Self = Self(55);
+    /// Built-in runtime type identifier for `System.Net.Http.HttpClient`.
+    pub const HTTP_CLIENT: Self = Self(56);
+    /// Built-in runtime type identifier for `System.Net.Http.HttpResponseMessage`.
+    pub const HTTP_RESPONSE_MESSAGE: Self = Self(57);
+    /// Built-in runtime type identifier for `System.Net.Http.HttpContent`.
+    pub const HTTP_CONTENT: Self = Self(58);
+    /// Built-in runtime type identifier for `System.Net.Http.HttpRequestException`.
+    pub const HTTP_REQUEST_EXCEPTION: Self = Self(59);
+    /// Built-in runtime type identifier for `System.Reflection.TargetInvocationException`.
+    pub const TARGET_INVOCATION_EXCEPTION: Self = Self(60);
     /// First runtime type identifier allocated for user-defined assembly `TypeDef` rows.
     pub const FIRST_USER_TYPE_ID: u32 = 64;
 
@@ -368,6 +394,50 @@ pub enum HeapObject {
         /// Captured managed exception object when `state == TaskState::Faulted`.
         exception: Option<GcRef>,
     },
+    /// Managed `System.Type` runtime reflection object.
+    RuntimeType {
+        /// Reflected runtime [`TypeId`].
+        type_id: TypeId,
+        /// Fully qualified `.NET` type name (`Namespace.Name` or `Name`).
+        full_name: String,
+    },
+    /// Managed `System.Reflection.MethodInfo` reflection object.
+    MethodInfo {
+        /// Runtime [`TypeId`] of the declaring type.
+        declaring_type: TypeId,
+        /// Raw 32-bit `MethodDef` metadata token.
+        method_token: u32,
+        /// Method name.
+        name: String,
+    },
+    /// Managed `System.Reflection.FieldInfo` reflection object.
+    FieldInfo {
+        /// Runtime [`TypeId`] of the declaring type.
+        declaring_type: TypeId,
+        /// Deterministic field slot index.
+        field_slot: usize,
+        /// Field name.
+        name: String,
+    },
+    /// Managed `System.Reflection.PropertyInfo` reflection object.
+    PropertyInfo {
+        /// Runtime [`TypeId`] of the declaring type.
+        declaring_type: TypeId,
+        /// Property name.
+        name: String,
+    },
+    /// Managed `System.Net.Http.HttpClient` instance.
+    HttpClient {
+        /// Optional configured base URI string.
+        base_address: Option<String>,
+    },
+    /// Managed `System.Net.Http.HttpResponseMessage` instance.
+    HttpResponseMessage {
+        /// HTTP status code (e.g., `200`, `404`).
+        status_code: i32,
+        /// Decoded response body payload.
+        body: String,
+    },
 }
 
 impl HeapObject {
@@ -383,6 +453,12 @@ impl HeapObject {
             | Self::Task { type_id, .. } => *type_id,
             Self::Array { .. } => TypeId::ARRAY,
             Self::StringBuilder { .. } => TypeId::STRING_BUILDER,
+            Self::RuntimeType { .. } => TypeId::TYPE,
+            Self::MethodInfo { .. } => TypeId::METHOD_INFO,
+            Self::FieldInfo { .. } => TypeId::FIELD_INFO,
+            Self::PropertyInfo { .. } => TypeId::PROPERTY_INFO,
+            Self::HttpClient { .. } => TypeId::HTTP_CLIENT,
+            Self::HttpResponseMessage { .. } => TypeId::HTTP_RESPONSE_MESSAGE,
         }
     }
 }

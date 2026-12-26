@@ -9,7 +9,7 @@ use forge_metadata::{ElementType, MetadataToken};
 use crate::heap::Value;
 
 /// Action executed by the interpreter when a [`CallFrame`] returns.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FrameCompletion {
     /// Standard return: push return value (if non-void) onto caller's stack.
     Normal,
@@ -21,6 +21,10 @@ pub enum FrameCompletion {
         /// Whether to append a platform newline after printing.
         newline: bool,
     },
+    /// Marshal the return value of a reflected invocation (`MethodBase.Invoke` or
+    /// `PropertyInfo.GetValue`) into `System.Object` (boxing primitives or pushing `null`
+    /// for `void`).
+    BoxReflectionReturn(ElementType),
 }
 
 /// Active activation record for a single managed method invocation.
@@ -96,14 +100,14 @@ impl CallFrame {
 
     /// Sets the [`FrameCompletion`] action executed when this frame returns.
     #[must_use]
-    pub const fn with_completion(mut self, completion: FrameCompletion) -> Self {
+    pub fn with_completion(mut self, completion: FrameCompletion) -> Self {
         self.completion = completion;
         self
     }
 
     /// Returns the [`FrameCompletion`] action configured for this frame.
-    pub const fn completion(&self) -> FrameCompletion {
-        self.completion
+    pub const fn completion(&self) -> &FrameCompletion {
+        &self.completion
     }
 
     /// Returns the `MethodDef` token executed by this frame.
@@ -206,7 +210,9 @@ impl CallFrame {
     pub fn collect_roots(&self, out: &mut Vec<GcRef>) {
         for val in self.args.iter().chain(&self.locals).chain(&self.stack) {
             match *val {
-                Value::ObjectRef(r) | Value::FieldRef(r, _) => out.push(r),
+                Value::ObjectRef(r) | Value::FieldRef(r, _) | Value::ArrayElemRef(r, _) => {
+                    out.push(r);
+                }
                 _ => {}
             }
         }

@@ -195,6 +195,8 @@ pub enum Instruction {
     NewArr(MetadataToken),
     /// `0x8E`: Push length of zero-based 1D array (`ldlen`).
     LdLen,
+    /// `0x8F`: Load address of array element (`ldelema <typeTok>`).
+    LdElemA(MetadataToken),
     /// `0x90`: Load `int8` array element (`ldelem.i1`).
     LdElemI1,
     /// `0x91`: Load `uint8` / `bool` array element (`ldelem.u1`).
@@ -245,6 +247,8 @@ pub enum Instruction {
     Box(MetadataToken),
     /// `0xA5`: Unbox value type or cast reference type (`unbox.any <typeTok>`).
     UnboxAny(MetadataToken),
+    /// `0xD0`: Load runtime representation of metadata token (`ldtoken <token>`).
+    LdToken(MetadataToken),
     /// `0xFE 0x06`: Load static or instance method function pointer (`ldftn <method>`).
     LdFtn(MetadataToken),
     /// `0xFE 0x07`: Load virtual method function pointer for receiver (`ldvirtftn <method>`).
@@ -371,6 +375,7 @@ impl fmt::Display for Instruction {
             Self::StObj(tok) => write!(f, "stobj {tok}"),
             Self::NewArr(tok) => write!(f, "newarr {tok}"),
             Self::LdLen => f.write_str("ldlen"),
+            Self::LdElemA(tok) => write!(f, "ldelema {tok}"),
             Self::LdElemI1 => f.write_str("ldelem.i1"),
             Self::LdElemU1 => f.write_str("ldelem.u1"),
             Self::LdElemI2 => f.write_str("ldelem.i2"),
@@ -394,6 +399,7 @@ impl fmt::Display for Instruction {
             Self::EndFinally => f.write_str("endfinally"),
             Self::Box(tok) => write!(f, "box {tok}"),
             Self::UnboxAny(tok) => write!(f, "unbox.any {tok}"),
+            Self::LdToken(tok) => write!(f, "ldtoken {tok}"),
             Self::LdFtn(tok) => write!(f, "ldftn {tok}"),
             Self::LdVirtFtn(tok) => write!(f, "ldvirtftn {tok}"),
             Self::InitObj(tok) => write!(f, "initobj {tok}"),
@@ -773,6 +779,10 @@ impl CilDecoder {
             0x81 => (Instruction::StObj(read_token(code, offset, 1, opcode)?), 5),
             0x8D => (Instruction::NewArr(read_token(code, offset, 1, opcode)?), 5),
             0x8E => (Instruction::LdLen, 1),
+            0x8F => (
+                Instruction::LdElemA(read_token(code, offset, 1, opcode)?),
+                5,
+            ),
             0x90 => (Instruction::LdElemI1, 1),
             0x91 => (Instruction::LdElemU1, 1),
             0x92 => (Instruction::LdElemI2, 1),
@@ -796,6 +806,10 @@ impl CilDecoder {
             0x8C => (Instruction::Box(read_token(code, offset, 1, opcode)?), 5),
             0xA5 => (
                 Instruction::UnboxAny(read_token(code, offset, 1, opcode)?),
+                5,
+            ),
+            0xD0 => (
+                Instruction::LdToken(read_token(code, offset, 1, opcode)?),
                 5,
             ),
             0xDC => (Instruction::EndFinally, 1),
@@ -1056,13 +1070,45 @@ mod tests {
     }
 
     #[test]
+    fn decodes_ldtoken_instruction_and_rejects_truncated_operand() -> Result<()> {
+        let local_type = MetadataToken::from_raw(0x0200_0003);
+        let external_type = MetadataToken::from_raw(0x0100_0007);
+        let mut code = Vec::new();
+        code.push(0xD0);
+        code.extend_from_slice(&local_type.raw().to_le_bytes());
+        code.push(0xD0);
+        code.extend_from_slice(&external_type.raw().to_le_bytes());
+        code.push(0x2A);
+
+        let decoded = CilDecoder::decode_all(&code)?;
+        assert_eq!(decoded.len(), 3);
+        assert_eq!(decoded[0].instruction, Instruction::LdToken(local_type));
+        assert_eq!(decoded[0].offset, 0);
+        assert_eq!(decoded[0].length, 5);
+        assert_eq!(decoded[0].instruction.to_string(), "ldtoken 0x02000003");
+        assert_eq!(decoded[1].instruction, Instruction::LdToken(external_type));
+        assert_eq!(decoded[1].offset, 5);
+        assert_eq!(decoded[1].length, 5);
+        assert_eq!(decoded[2].instruction, Instruction::Ret);
+
+        // Truncated ldtoken immediate returns structured CIL error.
+        let trunc = CilDecoder::decode_all(&[0xD0, 0x01, 0x02]).err();
+        assert!(trunc.is_some());
+        if let Some(err) = trunc {
+            assert_eq!(err.domain(), ErrorDomain::Cil);
+            assert!(err.message().contains("0xD0"));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn reports_structured_cil_errors_for_unknown_and_truncated_opcodes() {
-        // Unknown single-byte opcode 0xD0 (ldtoken)
-        let err = CilDecoder::decode_all(&[0x00, 0xD0]).err();
+        // Unknown single-byte opcode 0xC2 (refanyval)
+        let err = CilDecoder::decode_all(&[0x00, 0xC2]).err();
         assert!(err.is_some());
         if let Some(err) = err {
             assert_eq!(err.domain(), ErrorDomain::Cil);
-            assert!(err.message().contains("0xD0"));
+            assert!(err.message().contains("0xC2"));
             assert!(err.message().contains("0x0001"));
         }
 

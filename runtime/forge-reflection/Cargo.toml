@@ -1,0 +1,22 @@
+[package]
+name = "forge-reflection"
+description = "Clean-room ECMA-335 runtime reflection model and metadata inspection registry for ForgeCLR."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+forge-cts = { path = "../forge-cts" }
+forge-foundation = { path = "../../crates/forge-foundation" }
+forge-gc = { path = "../forge-gc" }
+forge-metadata = { path = "../forge-metadata" }
+
+[dev-dependencies]
+forge-pe = { path = "../forge-pe" }
+
+[lints]
+workspace = true

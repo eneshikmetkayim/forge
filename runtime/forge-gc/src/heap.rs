@@ -550,6 +550,232 @@ impl GcHeap {
         }
     }
 
+    /// Allocates a managed `System.Type` runtime reflection object.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_runtime_type(
+        &mut self,
+        type_id: TypeId,
+        full_name: impl Into<String>,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::RuntimeType {
+            type_id,
+            full_name: full_name.into(),
+        })
+    }
+
+    /// Reads `(type_id, full_name)` from the `System.Type` object referenced by `r`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or not a [`HeapObject::RuntimeType`].
+    pub fn runtime_type_info(&self, r: GcRef) -> Result<(TypeId, &str)> {
+        match self.get(r)? {
+            HeapObject::RuntimeType { type_id, full_name } => Ok((*type_id, full_name.as_str())),
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a System.Type"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Allocates a managed `System.Reflection.MethodInfo` object.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_method_info(
+        &mut self,
+        declaring_type: TypeId,
+        method_token: u32,
+        name: impl Into<String>,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::MethodInfo {
+            declaring_type,
+            method_token,
+            name: name.into(),
+        })
+    }
+
+    /// Reads `(declaring_type, method_token, name)` from the `MethodInfo` referenced by `r`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or not a [`HeapObject::MethodInfo`].
+    pub fn method_info(&self, r: GcRef) -> Result<(TypeId, u32, &str)> {
+        match self.get(r)? {
+            HeapObject::MethodInfo {
+                declaring_type,
+                method_token,
+                name,
+            } => Ok((*declaring_type, *method_token, name.as_str())),
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a System.Reflection.MethodInfo"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Allocates a managed `System.Reflection.FieldInfo` object.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_field_info(
+        &mut self,
+        declaring_type: TypeId,
+        field_slot: usize,
+        name: impl Into<String>,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::FieldInfo {
+            declaring_type,
+            field_slot,
+            name: name.into(),
+        })
+    }
+
+    /// Reads `(declaring_type, field_slot, name)` from the `FieldInfo` referenced by `r`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or not a [`HeapObject::FieldInfo`].
+    pub fn field_info(&self, r: GcRef) -> Result<(TypeId, usize, &str)> {
+        match self.get(r)? {
+            HeapObject::FieldInfo {
+                declaring_type,
+                field_slot,
+                name,
+            } => Ok((*declaring_type, *field_slot, name.as_str())),
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a System.Reflection.FieldInfo"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Allocates a managed `System.Reflection.PropertyInfo` object.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_property_info(
+        &mut self,
+        declaring_type: TypeId,
+        name: impl Into<String>,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::PropertyInfo {
+            declaring_type,
+            name: name.into(),
+        })
+    }
+
+    /// Reads `(declaring_type, name)` from the `PropertyInfo` referenced by `r`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or not a [`HeapObject::PropertyInfo`].
+    pub fn property_info(&self, r: GcRef) -> Result<(TypeId, &str)> {
+        match self.get(r)? {
+            HeapObject::PropertyInfo {
+                declaring_type,
+                name,
+            } => Ok((*declaring_type, name.as_str())),
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a System.Reflection.PropertyInfo"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Allocates a managed `System.Net.Http.HttpClient` instance.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_http_client(&mut self, base_address: Option<String>) -> Result<GcRef> {
+        self.alloc(HeapObject::HttpClient { base_address })
+    }
+
+    /// Reads the optional `base_address` from the `HttpClient` referenced by `r`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or not a [`HeapObject::HttpClient`].
+    pub fn http_client_base_address(&self, r: GcRef) -> Result<Option<&str>> {
+        match self.get(r)? {
+            HeapObject::HttpClient { base_address } => Ok(base_address.as_deref()),
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a System.Net.Http.HttpClient"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Updates the `base_address` of the `HttpClient` referenced by `r`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or not a [`HeapObject::HttpClient`].
+    pub fn set_http_client_base_address(
+        &mut self,
+        r: GcRef,
+        base_address: Option<String>,
+    ) -> Result<()> {
+        match self.get_mut(r)? {
+            HeapObject::HttpClient { base_address: slot } => {
+                *slot = base_address;
+                Ok(())
+            }
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a System.Net.Http.HttpClient"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Allocates a managed `System.Net.Http.HttpResponseMessage` instance.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_http_response_message(
+        &mut self,
+        status_code: i32,
+        body: impl Into<String>,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::HttpResponseMessage {
+            status_code,
+            body: body.into(),
+        })
+    }
+
+    /// Reads `(status_code, body)` from the `HttpResponseMessage` referenced by `r`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or not a
+    /// [`HeapObject::HttpResponseMessage`].
+    pub fn http_response_message(&self, r: GcRef) -> Result<(i32, &str)> {
+        match self.get(r)? {
+            HeapObject::HttpResponseMessage { status_code, body } => {
+                Ok((*status_code, body.as_str()))
+            }
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a System.Net.Http.HttpResponseMessage"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
     /// Reads `(type_id, value)` from a boxed value-type object referenced by `r`.
     ///
     /// # Errors
@@ -931,7 +1157,14 @@ impl GcHeap {
 
     fn push_child_references(obj: &HeapObject, out: &mut Vec<GcRef>) {
         match obj {
-            HeapObject::String(_) | HeapObject::StringBuilder { .. } => {}
+            HeapObject::String(_)
+            | HeapObject::StringBuilder { .. }
+            | HeapObject::RuntimeType { .. }
+            | HeapObject::MethodInfo { .. }
+            | HeapObject::FieldInfo { .. }
+            | HeapObject::PropertyInfo { .. }
+            | HeapObject::HttpClient { .. }
+            | HeapObject::HttpResponseMessage { .. } => {}
             HeapObject::Instance { fields, .. } => {
                 for val in fields {
                     if let ManagedValue::Object(child) = val {
@@ -1427,6 +1660,58 @@ mod tests {
         assert_eq!(state, TaskState::Faulted);
         assert_eq!(res, ManagedValue::Null);
         assert_eq!(ex, Some(ex_obj));
+        Ok(())
+    }
+
+    #[test]
+    fn allocates_traces_and_sweeps_reflection_and_http_objects() -> Result<()> {
+        let mut heap = GcHeap::new(
+            GcPolicy::new()
+                .with_max_heap_objects(1_024)
+                .with_collection_threshold(None),
+        );
+
+        let rt = heap.alloc_runtime_type(TypeId::INT32, "System.Int32")?;
+        let mi = heap.alloc_method_info(TypeId::OBJECT, 0x0600_0001, "Compute")?;
+        let fi = heap.alloc_field_info(TypeId::OBJECT, 2, "_count")?;
+        let pi = heap.alloc_property_info(TypeId::OBJECT, "Name")?;
+        let client = heap.alloc_http_client(Some(String::from("http://127.0.0.1:8080")))?;
+        let resp = heap.alloc_http_response_message(200, "{\"ok\":true}")?;
+
+        assert_eq!(heap.object_type_id(rt)?, TypeId::TYPE);
+        assert_eq!(heap.object_type_id(mi)?, TypeId::METHOD_INFO);
+        assert_eq!(heap.object_type_id(fi)?, TypeId::FIELD_INFO);
+        assert_eq!(heap.object_type_id(pi)?, TypeId::PROPERTY_INFO);
+        assert_eq!(heap.object_type_id(client)?, TypeId::HTTP_CLIENT);
+        assert_eq!(heap.object_type_id(resp)?, TypeId::HTTP_RESPONSE_MESSAGE);
+
+        assert_eq!(heap.runtime_type_info(rt)?, (TypeId::INT32, "System.Int32"));
+        assert_eq!(
+            heap.method_info(mi)?,
+            (TypeId::OBJECT, 0x0600_0001, "Compute")
+        );
+        assert_eq!(heap.field_info(fi)?, (TypeId::OBJECT, 2, "_count"));
+        assert_eq!(heap.property_info(pi)?, (TypeId::OBJECT, "Name"));
+        assert_eq!(
+            heap.http_client_base_address(client)?,
+            Some("http://127.0.0.1:8080")
+        );
+        assert_eq!(heap.http_response_message(resp)?, (200, "{\"ok\":true}"));
+
+        for obj in [rt, mi, fi, pi, client, resp] {
+            assert_eq!(heap.trace_references(obj)?, Vec::<GcRef>::new());
+        }
+
+        // Root only rt, mi, resp; fi, pi, client should be swept deterministically.
+        let report = heap.collect(&[rt, mi, resp])?;
+        assert_eq!(report.marked_objects, 3);
+        assert_eq!(report.reclaimed_objects, 3);
+        assert!(heap.is_live(rt));
+        assert!(heap.is_live(mi));
+        assert!(heap.is_live(resp));
+        assert!(!heap.is_live(fi));
+        assert!(!heap.is_live(pi));
+        assert!(!heap.is_live(client));
         Ok(())
     }
 }
