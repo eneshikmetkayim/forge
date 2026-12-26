@@ -10,8 +10,8 @@ use forge_threading::{ManagedThreadId, MonitorTable};
 
 use crate::{
     ByRefTarget, CoreLibContext, CoreLibHost, CoreLibOutcome, CoreValue, PLATFORM_NEWLINE,
-    dispatch_instance_method, dispatch_list_method, dispatch_list_newobj, dispatch_newobj,
-    dispatch_static_method,
+    dispatch_dictionary_method, dispatch_dictionary_newobj, dispatch_instance_method,
+    dispatch_list_method, dispatch_list_newobj, dispatch_newobj, dispatch_static_method,
 };
 
 struct TestHost {
@@ -426,5 +426,536 @@ fn monitor_math_and_environment_intrinsics() -> Result<()> {
         other => return Err(ForgeError::runtime(599, format!("unexpected {other:?}"))),
     };
     assert_eq!(ctx.heap.get_string(nl_ref)?, PLATFORM_NEWLINE);
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn dictionary_operations_structural_keys_try_get_value_and_exceptions() -> Result<()> {
+    let mut heap = GcHeap::new(GcPolicy::default());
+    let types = TypeTable::builtin_only();
+    let mut monitors = MonitorTable::new();
+    let mut host = TestHost::new(2);
+
+    let mut ctx = CoreLibContext {
+        heap: &mut heap,
+        types: &types,
+        monitors: &mut monitors,
+        thread_id: ManagedThreadId::MAIN,
+        host: &mut host,
+    };
+
+    let dict_ref = match dispatch_dictionary_newobj(
+        &mut ctx,
+        TypeId::DICTIONARY,
+        &sig(true, vec![ElementType::I4], ElementType::Void),
+        &[CoreValue::I32(4)],
+    )? {
+        CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(r))) => r,
+        other => return Err(ForgeError::runtime(599, format!("unexpected {other:?}"))),
+    };
+
+    let k1 = ctx.heap.alloc_string("alpha")?;
+    let k1_dup = ctx.heap.alloc_string("alpha")?;
+    let k2 = ctx.heap.alloc_string("beta")?;
+    let k_missing = ctx.heap.alloc_string("missing")?;
+
+    let add_sig = sig(
+        true,
+        vec![ElementType::Var(0), ElementType::Var(1)],
+        ElementType::Void,
+    );
+    assert_eq!(
+        dispatch_dictionary_method(
+            &mut ctx,
+            "Add",
+            &ElementType::String,
+            &ElementType::I4,
+            &add_sig,
+            CoreValue::ObjectRef(dict_ref),
+            &[CoreValue::ObjectRef(k1), CoreValue::I32(10)],
+        )?,
+        CoreLibOutcome::Returned(None)
+    );
+
+    // Duplicate key with distinct string instance throws ArgumentException (structural key eq!)
+    let dup = dispatch_dictionary_method(
+        &mut ctx,
+        "Add",
+        &ElementType::String,
+        &ElementType::I4,
+        &add_sig,
+        CoreValue::ObjectRef(dict_ref),
+        &[CoreValue::ObjectRef(k1_dup), CoreValue::I32(99)],
+    )?;
+    assert!(matches!(
+        dup,
+        CoreLibOutcome::Thrown {
+            kind: BuiltInExceptionKind::ArgumentException,
+            ..
+        }
+    ));
+
+    // set_Item updates existing key and inserts new key
+    let set_sig = sig(
+        true,
+        vec![ElementType::Var(0), ElementType::Var(1)],
+        ElementType::Void,
+    );
+    assert_eq!(
+        dispatch_dictionary_method(
+            &mut ctx,
+            "set_Item",
+            &ElementType::String,
+            &ElementType::I4,
+            &set_sig,
+            CoreValue::ObjectRef(dict_ref),
+            &[CoreValue::ObjectRef(k1_dup), CoreValue::I32(42)],
+        )?,
+        CoreLibOutcome::Returned(None)
+    );
+    assert_eq!(
+        dispatch_dictionary_method(
+            &mut ctx,
+            "set_Item",
+            &ElementType::String,
+            &ElementType::I4,
+            &set_sig,
+            CoreValue::ObjectRef(dict_ref),
+            &[CoreValue::ObjectRef(k2), CoreValue::I32(7)],
+        )?,
+        CoreLibOutcome::Returned(None)
+    );
+
+    // get_Item returns 42 for "alpha" and throws KeyNotFoundException for "missing"
+    let get_sig = sig(true, vec![ElementType::Var(0)], ElementType::Var(1));
+    assert_eq!(
+        dispatch_dictionary_method(
+            &mut ctx,
+            "get_Item",
+            &ElementType::String,
+            &ElementType::I4,
+            &get_sig,
+            CoreValue::ObjectRef(dict_ref),
+            &[CoreValue::ObjectRef(k1_dup)],
+        )?,
+        CoreLibOutcome::Returned(Some(CoreValue::I32(42)))
+    );
+    assert_eq!(
+        dispatch_dictionary_method(
+            &mut ctx,
+            "get_Item",
+            &ElementType::String,
+            &ElementType::I4,
+            &get_sig,
+            CoreValue::ObjectRef(dict_ref),
+            &[CoreValue::ObjectRef(k_missing)],
+        )?,
+        CoreLibOutcome::throw(BuiltInExceptionKind::KeyNotFoundException)
+    );
+
+    // TryGetValue hits existing key and populates out local; misses and resets out local to 0
+    let try_sig = sig(
+        true,
+        vec![
+            ElementType::Var(0),
+            ElementType::ByRef(Box::new(ElementType::Var(1))),
+        ],
+        ElementType::Boolean,
+    );
+    assert_eq!(
+        dispatch_dictionary_method(
+            &mut ctx,
+            "TryGetValue",
+            &ElementType::String,
+            &ElementType::I4,
+            &try_sig,
+            CoreValue::ObjectRef(dict_ref),
+            &[
+                CoreValue::ObjectRef(k2),
+                CoreValue::ByRef(ByRefTarget::Local(0))
+            ],
+        )?,
+        CoreLibOutcome::Returned(Some(CoreValue::I32(1)))
+    );
+    assert_eq!(
+        ctx.host.load_byref(ByRefTarget::Local(0))?,
+        CoreValue::I32(7)
+    );
+    assert_eq!(
+        dispatch_dictionary_method(
+            &mut ctx,
+            "TryGetValue",
+            &ElementType::String,
+            &ElementType::I4,
+            &try_sig,
+            CoreValue::ObjectRef(dict_ref),
+            &[
+                CoreValue::ObjectRef(k_missing),
+                CoreValue::ByRef(ByRefTarget::Local(0))
+            ],
+        )?,
+        CoreLibOutcome::Returned(Some(CoreValue::I32(0)))
+    );
+    assert_eq!(
+        ctx.host.load_byref(ByRefTarget::Local(0))?,
+        CoreValue::I32(0)
+    );
+
+    // Remove and Count and Clear
+    assert_eq!(
+        dispatch_dictionary_method(
+            &mut ctx,
+            "Remove",
+            &ElementType::String,
+            &ElementType::I4,
+            &sig(true, vec![ElementType::Var(0)], ElementType::Boolean),
+            CoreValue::ObjectRef(dict_ref),
+            &[CoreValue::ObjectRef(k1)],
+        )?,
+        CoreLibOutcome::Returned(Some(CoreValue::I32(1)))
+    );
+    assert_eq!(
+        dispatch_dictionary_method(
+            &mut ctx,
+            "get_Count",
+            &ElementType::String,
+            &ElementType::I4,
+            &sig(true, vec![], ElementType::I4),
+            CoreValue::ObjectRef(dict_ref),
+            &[],
+        )?,
+        CoreLibOutcome::Returned(Some(CoreValue::I32(1)))
+    );
+    assert_eq!(
+        dispatch_dictionary_method(
+            &mut ctx,
+            "Clear",
+            &ElementType::String,
+            &ElementType::I4,
+            &sig(true, vec![], ElementType::Void),
+            CoreValue::ObjectRef(dict_ref),
+            &[],
+        )?,
+        CoreLibOutcome::Returned(None)
+    );
+    assert_eq!(
+        dispatch_dictionary_method(
+            &mut ctx,
+            "get_Count",
+            &ElementType::String,
+            &ElementType::I4,
+            &sig(true, vec![], ElementType::I4),
+            CoreValue::ObjectRef(dict_ref),
+            &[],
+        )?,
+        CoreLibOutcome::Returned(Some(CoreValue::I32(0)))
+    );
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn system_io_path_file_and_directory_in_raii_temp_dir() -> Result<()> {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let unique_name = format!(
+        "forge_corelib_io_{}_{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    );
+    let guard_path = std::env::temp_dir().join(&unique_name);
+    let _guard = TempDirGuard(guard_path);
+
+    let mut heap = GcHeap::new(GcPolicy::default());
+    let types = TypeTable::builtin_only();
+    let mut monitors = MonitorTable::new();
+    let mut host = TestHost::new(2);
+
+    let mut ctx = CoreLibContext {
+        heap: &mut heap,
+        types: &types,
+        monitors: &mut monitors,
+        thread_id: ManagedThreadId::MAIN,
+        host: &mut host,
+    };
+
+    // Path.GetTempPath()
+    let temp_ref = match dispatch_static_method(
+        &mut ctx,
+        "System.IO",
+        "Path",
+        "GetTempPath",
+        &sig(false, vec![], ElementType::String),
+        &[],
+    )? {
+        CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(r))) => r,
+        other => return Err(ForgeError::runtime(599, format!("unexpected {other:?}"))),
+    };
+    let unique_ref = ctx.heap.alloc_string(&unique_name)?;
+    let dir_ref = match dispatch_static_method(
+        &mut ctx,
+        "System.IO",
+        "Path",
+        "Combine",
+        &sig(
+            false,
+            vec![ElementType::String, ElementType::String],
+            ElementType::String,
+        ),
+        &[
+            CoreValue::ObjectRef(temp_ref),
+            CoreValue::ObjectRef(unique_ref),
+        ],
+    )? {
+        CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(r))) => r,
+        other => return Err(ForgeError::runtime(599, format!("unexpected {other:?}"))),
+    };
+
+    // Directory.CreateDirectory + Exists
+    let created = dispatch_static_method(
+        &mut ctx,
+        "System.IO",
+        "Directory",
+        "CreateDirectory",
+        &sig(
+            false,
+            vec![ElementType::String],
+            ElementType::Class(MetadataToken::NULL),
+        ),
+        &[CoreValue::ObjectRef(dir_ref)],
+    )?;
+    assert!(matches!(
+        created,
+        CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(_)))
+    ));
+    assert_eq!(
+        dispatch_static_method(
+            &mut ctx,
+            "System.IO",
+            "Directory",
+            "Exists",
+            &sig(false, vec![ElementType::String], ElementType::Boolean),
+            &[CoreValue::ObjectRef(dir_ref)],
+        )?,
+        CoreLibOutcome::Returned(Some(CoreValue::I32(1)))
+    );
+
+    // Path.Combine(dir, "sub", "note.txt") + Path helpers
+    let sub_ref = ctx.heap.alloc_string("sub")?;
+    let name_ref = ctx.heap.alloc_string("note.txt")?;
+    let sub_dir_ref = match dispatch_static_method(
+        &mut ctx,
+        "System.IO",
+        "Path",
+        "Combine",
+        &sig(
+            false,
+            vec![ElementType::String, ElementType::String],
+            ElementType::String,
+        ),
+        &[CoreValue::ObjectRef(dir_ref), CoreValue::ObjectRef(sub_ref)],
+    )? {
+        CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(r))) => r,
+        other => return Err(ForgeError::runtime(599, format!("unexpected {other:?}"))),
+    };
+    let _ = dispatch_static_method(
+        &mut ctx,
+        "System.IO",
+        "Directory",
+        "CreateDirectory",
+        &sig(
+            false,
+            vec![ElementType::String],
+            ElementType::Class(MetadataToken::NULL),
+        ),
+        &[CoreValue::ObjectRef(sub_dir_ref)],
+    )?;
+    let file_ref = match dispatch_static_method(
+        &mut ctx,
+        "System.IO",
+        "Path",
+        "Combine",
+        &sig(
+            false,
+            vec![
+                ElementType::String,
+                ElementType::String,
+                ElementType::String,
+            ],
+            ElementType::String,
+        ),
+        &[
+            CoreValue::ObjectRef(dir_ref),
+            CoreValue::ObjectRef(sub_ref),
+            CoreValue::ObjectRef(name_ref),
+        ],
+    )? {
+        CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(r))) => r,
+        other => return Err(ForgeError::runtime(599, format!("unexpected {other:?}"))),
+    };
+
+    let fn_ref = match dispatch_static_method(
+        &mut ctx,
+        "System.IO",
+        "Path",
+        "GetFileName",
+        &sig(false, vec![ElementType::String], ElementType::String),
+        &[CoreValue::ObjectRef(file_ref)],
+    )? {
+        CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(r))) => r,
+        other => return Err(ForgeError::runtime(599, format!("unexpected {other:?}"))),
+    };
+    assert_eq!(ctx.heap.get_string(fn_ref)?, "note.txt");
+
+    let stem_ref = match dispatch_static_method(
+        &mut ctx,
+        "System.IO",
+        "Path",
+        "GetFileNameWithoutExtension",
+        &sig(false, vec![ElementType::String], ElementType::String),
+        &[CoreValue::ObjectRef(file_ref)],
+    )? {
+        CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(r))) => r,
+        other => return Err(ForgeError::runtime(599, format!("unexpected {other:?}"))),
+    };
+    assert_eq!(ctx.heap.get_string(stem_ref)?, "note");
+
+    let ext_ref = match dispatch_static_method(
+        &mut ctx,
+        "System.IO",
+        "Path",
+        "GetExtension",
+        &sig(false, vec![ElementType::String], ElementType::String),
+        &[CoreValue::ObjectRef(file_ref)],
+    )? {
+        CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(r))) => r,
+        other => return Err(ForgeError::runtime(599, format!("unexpected {other:?}"))),
+    };
+    assert_eq!(ctx.heap.get_string(ext_ref)?, ".txt");
+
+    // File.WriteAllText / AppendAllText / ReadAllText / Exists / Delete
+    let p1 = ctx.heap.alloc_string("Hello, ")?;
+    let p2 = ctx.heap.alloc_string("FORGE I/O!")?;
+    assert_eq!(
+        dispatch_static_method(
+            &mut ctx,
+            "System.IO",
+            "File",
+            "WriteAllText",
+            &sig(
+                false,
+                vec![ElementType::String, ElementType::String],
+                ElementType::Void,
+            ),
+            &[CoreValue::ObjectRef(file_ref), CoreValue::ObjectRef(p1)],
+        )?,
+        CoreLibOutcome::Returned(None)
+    );
+    assert_eq!(
+        dispatch_static_method(
+            &mut ctx,
+            "System.IO",
+            "File",
+            "AppendAllText",
+            &sig(
+                false,
+                vec![ElementType::String, ElementType::String],
+                ElementType::Void,
+            ),
+            &[CoreValue::ObjectRef(file_ref), CoreValue::ObjectRef(p2)],
+        )?,
+        CoreLibOutcome::Returned(None)
+    );
+    assert_eq!(
+        dispatch_static_method(
+            &mut ctx,
+            "System.IO",
+            "File",
+            "Exists",
+            &sig(false, vec![ElementType::String], ElementType::Boolean),
+            &[CoreValue::ObjectRef(file_ref)],
+        )?,
+        CoreLibOutcome::Returned(Some(CoreValue::I32(1)))
+    );
+
+    let read_ref = match dispatch_static_method(
+        &mut ctx,
+        "System.IO",
+        "File",
+        "ReadAllText",
+        &sig(false, vec![ElementType::String], ElementType::String),
+        &[CoreValue::ObjectRef(file_ref)],
+    )? {
+        CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(r))) => r,
+        other => return Err(ForgeError::runtime(599, format!("unexpected {other:?}"))),
+    };
+    assert_eq!(ctx.heap.get_string(read_ref)?, "Hello, FORGE I/O!");
+
+    assert_eq!(
+        dispatch_static_method(
+            &mut ctx,
+            "System.IO",
+            "File",
+            "Delete",
+            &sig(false, vec![ElementType::String], ElementType::Void),
+            &[CoreValue::ObjectRef(file_ref)],
+        )?,
+        CoreLibOutcome::Returned(None)
+    );
+
+    // Reading deleted file throws FileNotFoundException
+    let missing_read = dispatch_static_method(
+        &mut ctx,
+        "System.IO",
+        "File",
+        "ReadAllText",
+        &sig(false, vec![ElementType::String], ElementType::String),
+        &[CoreValue::ObjectRef(file_ref)],
+    )?;
+    assert!(matches!(
+        missing_read,
+        CoreLibOutcome::Thrown {
+            kind: BuiltInExceptionKind::FileNotFoundException,
+            ..
+        }
+    ));
+
+    // Directory.Delete(dir, true) removes temp dir cleanly
+    assert_eq!(
+        dispatch_static_method(
+            &mut ctx,
+            "System.IO",
+            "Directory",
+            "Delete",
+            &sig(
+                false,
+                vec![ElementType::String, ElementType::Boolean],
+                ElementType::Void,
+            ),
+            &[CoreValue::ObjectRef(dir_ref), CoreValue::I32(1)],
+        )?,
+        CoreLibOutcome::Returned(None)
+    );
+    assert_eq!(
+        dispatch_static_method(
+            &mut ctx,
+            "System.IO",
+            "Directory",
+            "Exists",
+            &sig(false, vec![ElementType::String], ElementType::Boolean),
+            &[CoreValue::ObjectRef(dir_ref)],
+        )?,
+        CoreLibOutcome::Returned(Some(CoreValue::I32(0)))
+    );
     Ok(())
 }

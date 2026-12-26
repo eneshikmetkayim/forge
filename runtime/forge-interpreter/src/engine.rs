@@ -8,8 +8,9 @@ use std::collections::{BTreeMap, HashMap};
 use forge_cil::{CilDecoder, DecodedInstruction, Instruction};
 use forge_corelib::{
     ByRefTarget, CoreLibContext, CoreLibHost, CoreLibOutcome, CoreValue,
-    default_object_to_string as corelib_default_to_string, dispatch_instance_method,
-    dispatch_list_method, dispatch_list_newobj, dispatch_newobj, dispatch_static_method,
+    default_object_to_string as corelib_default_to_string, dispatch_dictionary_method,
+    dispatch_dictionary_newobj, dispatch_instance_method, dispatch_list_method,
+    dispatch_list_newobj, dispatch_newobj, dispatch_static_method,
 };
 use forge_cts::{
     FieldDescriptor, ObjectIntrinsic, StaticStorage, TypeTable, VTableTarget,
@@ -24,13 +25,17 @@ use forge_gc::{
     ArrayElementKind, GcCycleReport, GcHeap, GcRef, GcStats, HeapObject, ManagedValue,
     MethodHandle, TypeId,
 };
+use forge_interop::{
+    PInvokeArg, PInvokeCharSet as InteropCharSet, PInvokeDispatcher, PInvokeError,
+    PInvokeReturnKind, PInvokeValue,
+};
 use forge_jit::{
     JitCodeCache, JitRuntimeContext, JitValue, MethodCacheKey, TierDecision, TieredConfig,
     assembly_fingerprint,
 };
 use forge_metadata::{
-    ElementType, ExceptionClause, LocalVarSig, Metadata, MetadataToken, MethodSig, MethodSpecSig,
-    TableId,
+    ElementType, ExceptionClause, LocalVarSig, Metadata, MetadataToken, MethodDefRow, MethodSig,
+    MethodSpecSig, PInvokeCharSet as MetadataPInvokeCharSet, TableId,
 };
 use forge_pe::PeImage;
 use forge_threading::{ManagedThreadId, MonitorTable};
@@ -1108,6 +1113,18 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                             }
                         }
 
+                        if self.types.get(owner_type_id)?.generic_def == Some(TypeId::DICTIONARY)
+                            && member_ref.name == ".ctor"
+                        {
+                            let core_args = pop_core_args(call_stack, sig.params.len())?;
+                            let outcome = self.run_corelib(call_stack, |ctx| {
+                                dispatch_dictionary_newobj(ctx, owner_type_id, &sig, &core_args)
+                            })?;
+                            if self.apply_corelib_outcome(call_stack, outcome)? {
+                                return Ok(());
+                            }
+                        }
+
                         if self.types.is_subtype_of(owner_type_id, TypeId::DELEGATE)
                             && member_ref.name == ".ctor"
                         {
@@ -2021,6 +2038,13 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         method_args: Vec<ElementType>,
         offset: usize,
     ) -> Result<()> {
+        // Intercept `[DllImport]` native P/Invoke methods (`MethodAttributes::PInvokeImpl`)
+        // before attempting to parse a CIL body (`rva == 0`).
+        let md_row = self.metadata.method_def(token.row_index())?;
+        if md_row.is_pinvoke() {
+            return self.invoke_pinvoke_method(call_stack, caller_pc, token, &md_row, offset);
+        }
+
         let (has_this, param_count, is_cctor) = {
             let callee = self.ensure_compiled(token)?;
             (
@@ -2179,6 +2203,174 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         let new_frame = self.prepare_frame_with_generics(token, args, type_args, method_args)?;
         call_stack.push(new_frame);
         Ok(())
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn invoke_pinvoke_method(
+        &mut self,
+        call_stack: &mut Vec<CallFrame>,
+        caller_pc: usize,
+        token: MetadataToken,
+        md_row: &MethodDefRow<'_>,
+        offset: usize,
+    ) -> Result<()> {
+        if let Some(owner_type) = self.types.method_owner(token)
+            && self.trigger_cctor_if_needed(call_stack, caller_pc, owner_type, Some(token))?
+        {
+            return Ok(());
+        }
+
+        let sig = MethodSig::parse(md_row.signature)?;
+        if sig.has_this || sig.generic_param_count > 0 {
+            return Err(ForgeError::interop(
+                21,
+                format!(
+                    "P/Invoke method `{}` ({token}) must be a non-generic static method",
+                    md_row.name
+                ),
+            )
+            .with_context(format!("offset=0x{offset:04X}")));
+        }
+
+        let pinvoke_map = self.metadata.find_pinvoke_map(token)?.ok_or_else(|| {
+            ForgeError::runtime(
+                533,
+                format!(
+                    "PInvokeImpl method `{}` ({token}) is missing an ImplMap metadata row",
+                    md_row.name
+                ),
+            )
+            .with_context(format!("offset=0x{offset:04X}"))
+        })?;
+
+        let param_count = sig.params.len();
+        let mut raw_args = Vec::with_capacity(param_count);
+        {
+            let caller = current_frame_mut(call_stack)?;
+            for _ in 0..param_count {
+                raw_args.push(caller.pop()?);
+            }
+        }
+        raw_args.reverse();
+
+        let interop_charset = match pinvoke_map.char_set {
+            MetadataPInvokeCharSet::NotSpec => InteropCharSet::NotSpec,
+            MetadataPInvokeCharSet::Ansi => InteropCharSet::Ansi,
+            MetadataPInvokeCharSet::Unicode => InteropCharSet::Unicode,
+            MetadataPInvokeCharSet::Auto => InteropCharSet::Auto,
+        };
+
+        let mut marshaled_args = Vec::with_capacity(param_count);
+        for (idx, (val, param_ty)) in raw_args.iter().copied().zip(sig.params.iter()).enumerate() {
+            let arg = match (val, param_ty) {
+                (
+                    Value::I32(v),
+                    ElementType::I4
+                    | ElementType::U4
+                    | ElementType::I2
+                    | ElementType::U2
+                    | ElementType::I1
+                    | ElementType::U1
+                    | ElementType::Char
+                    | ElementType::Boolean,
+                ) => PInvokeArg::I32(v),
+                (
+                    Value::I64(v),
+                    ElementType::I8 | ElementType::U8 | ElementType::IntPtr | ElementType::UIntPtr,
+                ) => PInvokeArg::I64(v),
+                (Value::I32(v), ElementType::IntPtr | ElementType::UIntPtr) => {
+                    PInvokeArg::I64(i64::from(v))
+                }
+                (Value::Null, ElementType::String) => PInvokeArg::NullPtr,
+                (Value::ObjectRef(str_ref), ElementType::String) => {
+                    let text = self.heap.get_string(str_ref)?.to_owned();
+                    if interop_charset.uses_wide_strings() {
+                        PInvokeArg::Utf16Z(text)
+                    } else {
+                        PInvokeArg::Utf8Z(text)
+                    }
+                }
+                (other, ty) => {
+                    return Err(ForgeError::interop(
+                        21,
+                        format!(
+                            "unsupported P/Invoke argument #{idx} for `{}!{}`: value {other} for type {ty:?}",
+                            pinvoke_map.module_name, pinvoke_map.entry_point
+                        ),
+                    )
+                    .with_context(format!("token={token}, offset=0x{offset:04X}")));
+                }
+            };
+            marshaled_args.push(arg);
+        }
+
+        let return_kind = match sig.return_type {
+            ElementType::Void => PInvokeReturnKind::Void,
+            ElementType::I4
+            | ElementType::U4
+            | ElementType::I2
+            | ElementType::U2
+            | ElementType::I1
+            | ElementType::U1
+            | ElementType::Char
+            | ElementType::Boolean => PInvokeReturnKind::I32,
+            ElementType::I8 | ElementType::U8 | ElementType::IntPtr | ElementType::UIntPtr => {
+                PInvokeReturnKind::I64
+            }
+            ref other => {
+                return Err(ForgeError::interop(
+                    21,
+                    format!(
+                        "unsupported P/Invoke return type {other:?} for `{}!{}`",
+                        pinvoke_map.module_name, pinvoke_map.entry_point
+                    ),
+                )
+                .with_context(format!("token={token}, offset=0x{offset:04X}")));
+            }
+        };
+
+        match PInvokeDispatcher::invoke(
+            pinvoke_map.module_name,
+            pinvoke_map.entry_point,
+            interop_charset,
+            pinvoke_map.exact_spelling,
+            &marshaled_args,
+            return_kind,
+        ) {
+            Ok(PInvokeValue::Void) => Ok(()),
+            Ok(PInvokeValue::I32(v)) => {
+                let pushed = if sig.return_type == ElementType::Boolean {
+                    Value::I32(i32::from(v != 0))
+                } else {
+                    Value::I32(v)
+                };
+                current_frame_mut(call_stack)?.push(pushed)?;
+                Ok(())
+            }
+            Ok(PInvokeValue::I64(v)) => {
+                current_frame_mut(call_stack)?.push(Value::I64(v))?;
+                Ok(())
+            }
+            Err(PInvokeError::DllNotFound { module, .. }) => self.throw_builtin_with_message(
+                call_stack,
+                BuiltInExceptionKind::DllNotFoundException,
+                Some(&format!(
+                    "Unable to load DLL '{module}' or one of its dependencies."
+                )),
+            ),
+            Err(PInvokeError::EntryPointNotFound {
+                module,
+                entry_point,
+                ..
+            }) => self.throw_builtin_with_message(
+                call_stack,
+                BuiltInExceptionKind::EntryPointNotFoundException,
+                Some(&format!(
+                    "Unable to find an entry point named '{entry_point}' in DLL '{module}'."
+                )),
+            ),
+            Err(other) => Err(other.into_forge_error()),
+        }
     }
 
     #[allow(clippy::too_many_lines)]
@@ -2626,6 +2818,41 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                     pop_core_receiver_and_args(call_stack, sig.params.len())?;
                 let outcome = self.run_corelib(call_stack, |ctx| {
                     dispatch_list_method(ctx, member_ref.name, &elem_ty, &sig, receiver, &core_args)
+                })?;
+                if self.apply_corelib_outcome(call_stack, outcome)? {
+                    return Ok(());
+                }
+            }
+
+            if self.types.get(owner_type_id)?.generic_def == Some(TypeId::DICTIONARY) {
+                let (key_ty, val_ty) = {
+                    let gargs = &self.types.get(owner_type_id)?.generic_type_args;
+                    let key = gargs.first().cloned().ok_or_else(|| {
+                        ForgeError::runtime(
+                            546,
+                            "Dictionary<K, V> instantiation missing generic key type argument",
+                        )
+                    })?;
+                    let val = gargs.get(1).cloned().ok_or_else(|| {
+                        ForgeError::runtime(
+                            546,
+                            "Dictionary<K, V> instantiation missing generic value type argument",
+                        )
+                    })?;
+                    (key, val)
+                };
+                let (receiver, core_args) =
+                    pop_core_receiver_and_args(call_stack, sig.params.len())?;
+                let outcome = self.run_corelib(call_stack, |ctx| {
+                    dispatch_dictionary_method(
+                        ctx,
+                        member_ref.name,
+                        &key_ty,
+                        &val_ty,
+                        &sig,
+                        receiver,
+                        &core_args,
+                    )
                 })?;
                 if self.apply_corelib_outcome(call_stack, outcome)? {
                     return Ok(());

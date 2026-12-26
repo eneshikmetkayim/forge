@@ -16,6 +16,7 @@ forge-cts = { path = "../forge-cts" }
 forge-eh = { path = "../forge-eh" }
 forge-foundation = { path = "../../crates/forge-foundation" }
 forge-gc = { path = "../forge-gc" }
+forge-interop = { path = "../../crates/forge-interop" }
 forge-jit = { path = "../forge-jit" }
 forge-metadata = { path = "../forge-metadata" }
 forge-pe = { path = "../forge-pe" }

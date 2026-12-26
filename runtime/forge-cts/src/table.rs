@@ -1214,6 +1214,54 @@ impl TypeTable {
                 "SynchronizationLockException",
                 0x0000_0001,
                 Some(TypeId::SYSTEM_EXCEPTION),
+                exception_fields.clone(),
+            ),
+            make_builtin(
+                TypeId::KEY_NOT_FOUND_EXCEPTION,
+                "System.Collections.Generic",
+                "KeyNotFoundException",
+                0x0000_0001,
+                Some(TypeId::SYSTEM_EXCEPTION),
+                exception_fields.clone(),
+            ),
+            make_builtin(
+                TypeId::IO_EXCEPTION,
+                "System.IO",
+                "IOException",
+                0x0000_0001,
+                Some(TypeId::SYSTEM_EXCEPTION),
+                exception_fields.clone(),
+            ),
+            make_builtin(
+                TypeId::FILE_NOT_FOUND_EXCEPTION,
+                "System.IO",
+                "FileNotFoundException",
+                0x0000_0001,
+                Some(TypeId::IO_EXCEPTION),
+                exception_fields.clone(),
+            ),
+            make_builtin(
+                TypeId::DIRECTORY_NOT_FOUND_EXCEPTION,
+                "System.IO",
+                "DirectoryNotFoundException",
+                0x0000_0001,
+                Some(TypeId::IO_EXCEPTION),
+                exception_fields.clone(),
+            ),
+            make_builtin(
+                TypeId::DLL_NOT_FOUND_EXCEPTION,
+                "System",
+                "DllNotFoundException",
+                0x0000_0001,
+                Some(TypeId::SYSTEM_EXCEPTION),
+                exception_fields.clone(),
+            ),
+            make_builtin(
+                TypeId::ENTRY_POINT_NOT_FOUND_EXCEPTION,
+                "System",
+                "EntryPointNotFoundException",
+                0x0000_0001,
+                Some(TypeId::SYSTEM_EXCEPTION),
                 exception_fields,
             ),
             make_builtin(
@@ -1228,6 +1276,14 @@ impl TypeTable {
                 TypeId::LIST,
                 "System.Collections.Generic",
                 "List`1",
+                0x0000_0001,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::DICTIONARY,
+                "System.Collections.Generic",
+                "Dictionary`2",
                 0x0000_0001,
                 Some(TypeId::OBJECT),
                 FieldLayout::new(),
@@ -1381,8 +1437,17 @@ fn builtin_type_id_by_name(namespace: &str, name: &str) -> Option<TypeId> {
         ("System.Threading", "SynchronizationLockException") => {
             Some(TypeId::SYNCHRONIZATION_LOCK_EXCEPTION)
         }
+        ("System.Collections.Generic", "KeyNotFoundException") => {
+            Some(TypeId::KEY_NOT_FOUND_EXCEPTION)
+        }
+        ("System.IO", "IOException") => Some(TypeId::IO_EXCEPTION),
+        ("System.IO", "FileNotFoundException") => Some(TypeId::FILE_NOT_FOUND_EXCEPTION),
+        ("System.IO", "DirectoryNotFoundException") => Some(TypeId::DIRECTORY_NOT_FOUND_EXCEPTION),
+        ("System", "DllNotFoundException") => Some(TypeId::DLL_NOT_FOUND_EXCEPTION),
+        ("System", "EntryPointNotFoundException") => Some(TypeId::ENTRY_POINT_NOT_FOUND_EXCEPTION),
         ("System.Text", "StringBuilder") => Some(TypeId::STRING_BUILDER),
         ("System.Collections.Generic", "List`1") => Some(TypeId::LIST),
+        ("System.Collections.Generic", "Dictionary`2") => Some(TypeId::DICTIONARY),
         ("System", "Delegate") => Some(TypeId::DELEGATE),
         ("System", "MulticastDelegate") => Some(TypeId::MULTICAST_DELEGATE),
         ("System", "ValueType") => Some(TypeId::VALUE_TYPE),

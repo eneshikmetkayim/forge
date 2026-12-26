@@ -42,7 +42,9 @@
 #![deny(missing_docs)]
 
 mod console;
+mod dictionary;
 mod environment;
+mod io;
 mod list;
 mod math;
 mod monitor;
@@ -402,6 +404,39 @@ pub fn dispatch_list_method(
     list::dispatch_instance(ctx, method_name, elem_type, sig, receiver, args)
 }
 
+/// Dispatches a `newobj` targeting a closed
+/// `System.Collections.Generic.Dictionary<TKey, TValue>` instantiation.
+///
+/// # Errors
+///
+/// Returns a [`ForgeError`] if argument types mismatch or heap allocation fails.
+pub fn dispatch_dictionary_newobj(
+    ctx: &mut CoreLibContext<'_>,
+    dict_type_id: TypeId,
+    sig: &MethodSig,
+    args: &[CoreValue],
+) -> Result<CoreLibOutcome> {
+    dictionary::dispatch_ctor(ctx, dict_type_id, sig, args)
+}
+
+/// Dispatches an instance method call targeting a closed
+/// `System.Collections.Generic.Dictionary<TKey, TValue>`.
+///
+/// # Errors
+///
+/// Returns a [`ForgeError`] if argument types mismatch or heap inspection fails.
+pub fn dispatch_dictionary_method(
+    ctx: &mut CoreLibContext<'_>,
+    method_name: &str,
+    key_type: &ElementType,
+    val_type: &ElementType,
+    sig: &MethodSig,
+    receiver: CoreValue,
+    args: &[CoreValue],
+) -> Result<CoreLibOutcome> {
+    dictionary::dispatch_instance(ctx, method_name, key_type, val_type, sig, receiver, args)
+}
+
 /// Dispatches an instance method call on a `CoreLib` non-generic `TypeRef` (`System.String`,
 /// `System.Text.StringBuilder`).
 ///
@@ -491,6 +526,9 @@ pub fn dispatch_static_method(
         ("System", "Environment") => environment::dispatch_static(ctx, method_name, sig, args),
         ("System", "Console") => console::dispatch_static(ctx, method_name, sig, args),
         ("System", "Object") => object::dispatch_static(ctx, method_name, sig, args),
+        ("System.IO", "Path") => io::dispatch_path_static(ctx, method_name, sig, args),
+        ("System.IO", "File") => io::dispatch_file_static(ctx, method_name, sig, args),
+        ("System.IO", "Directory") => io::dispatch_directory_static(ctx, method_name, sig, args),
         _ => Ok(CoreLibOutcome::NotHandled),
     }
 }
