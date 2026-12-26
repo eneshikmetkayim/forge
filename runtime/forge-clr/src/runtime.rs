@@ -7,10 +7,23 @@ use forge_gc::{ArrayElementKind, GcCycleReport, GcHeap, GcRef, GcStats};
 use forge_interpreter::{
     BufferedHostIo, ExecutionConfig, HostIo, Interpreter, PLATFORM_NEWLINE, StandardHostIo, Value,
 };
+use forge_jit::{JitCompileOutcome, JitExecutionEngine, JitStats, JitValue};
 use forge_metadata::{ElementType, Metadata, MetadataToken, MethodSig, TableId};
 use forge_pe::PeImage;
 
 use crate::assembly::ManagedAssembly;
+
+/// Execution backend selection for [`ForgeClrRuntime`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum ExecutionMode {
+    /// Always execute managed methods on the reference `forge-interpreter` (default).
+    #[default]
+    InterpreterOnly,
+    /// Attempt Phase 7A custom Windows x64 JIT compilation (`forge-jit`) and seamlessly
+    /// fall back to `forge-interpreter` whenever a method uses constructs outside the JIT
+    /// subset.
+    JitWithInterpreterFallback,
+}
 
 /// Outcome of executing a managed assembly's entry point via
 /// [`ForgeClrRuntime::execute_entry_point`].
@@ -60,10 +73,15 @@ impl HostIo for TeeHostIo<'_> {
 /// Microsoft's `CoreCLR`.
 pub struct ForgeClrRuntime {
     config: ExecutionConfig,
+    execution_mode: ExecutionMode,
     host_io: Box<dyn HostIo>,
     heap: GcHeap,
     statics: StaticStorage,
+    jit: JitExecutionEngine,
     last_instructions_executed: u64,
+    last_execution_used_jit: bool,
+    last_unwind_entry_verified: bool,
+    last_jit_fallback_reason: Option<String>,
 }
 
 impl Default for ForgeClrRuntime {
@@ -96,11 +114,56 @@ impl ForgeClrRuntime {
     pub fn with_host_io(config: ExecutionConfig, host_io: impl HostIo + 'static) -> Self {
         Self {
             config,
+            execution_mode: ExecutionMode::InterpreterOnly,
             host_io: Box::new(host_io),
             heap: GcHeap::new(config.gc_policy()),
             statics: StaticStorage::default(),
+            jit: JitExecutionEngine::new(),
             last_instructions_executed: 0,
+            last_execution_used_jit: false,
+            last_unwind_entry_verified: false,
+            last_jit_fallback_reason: None,
         }
+    }
+
+    /// Configures the [`ExecutionMode`] (builder style).
+    #[must_use]
+    pub const fn with_execution_mode(mut self, mode: ExecutionMode) -> Self {
+        self.execution_mode = mode;
+        self
+    }
+
+    /// Returns the active [`ExecutionMode`].
+    pub const fn execution_mode(&self) -> ExecutionMode {
+        self.execution_mode
+    }
+
+    /// Updates the active [`ExecutionMode`].
+    pub const fn set_execution_mode(&mut self, mode: ExecutionMode) {
+        self.execution_mode = mode;
+    }
+
+    /// Returns cumulative native x64 JIT compilation and execution statistics.
+    pub const fn jit_stats(&self) -> JitStats {
+        self.jit.stats()
+    }
+
+    /// Returns `true` if the most recent invocation executed via native x64 JIT code.
+    pub const fn last_execution_used_jit(&self) -> bool {
+        self.last_execution_used_jit
+    }
+
+    /// Returns `true` if the most recent JIT-compiled execution had its Windows x64 SEH
+    /// unwind entry verified via `RtlLookupFunctionEntry`.
+    pub const fn last_unwind_entry_verified(&self) -> bool {
+        self.last_unwind_entry_verified
+    }
+
+    /// Returns the diagnostic fallback reason if the most recent
+    /// [`ExecutionMode::JitWithInterpreterFallback`] invocation fell back to
+    /// `forge-interpreter`.
+    pub fn last_jit_fallback_reason(&self) -> Option<&str> {
+        self.last_jit_fallback_reason.as_deref()
     }
 
     /// Returns the active [`ExecutionConfig`].
@@ -184,6 +247,36 @@ impl ForgeClrRuntime {
     ) -> Result<Option<Value>> {
         let pe = PeImage::parse(assembly.bytes())?;
         let metadata = Metadata::from_pe(&pe)?;
+
+        self.last_execution_used_jit = false;
+        self.last_unwind_entry_verified = false;
+        self.last_jit_fallback_reason = None;
+
+        if self.execution_mode == ExecutionMode::JitWithInterpreterFallback {
+            if let Some(jit_args) = convert_to_jit_args(args) {
+                match self.jit.try_compile_method(&pe, &metadata, token)? {
+                    JitCompileOutcome::Compiled(compiled) => {
+                        let unwind_ok = compiled.unwind_entry_verified();
+                        let result = compiled.invoke(&jit_args)?;
+                        self.jit.record_invocation();
+                        self.last_execution_used_jit = true;
+                        self.last_unwind_entry_verified = unwind_ok;
+                        self.last_instructions_executed = 0;
+                        return Ok(result.map(value_from_jit));
+                    }
+                    JitCompileOutcome::Fallback(elig) => {
+                        self.last_jit_fallback_reason =
+                            elig.unsupported_reason().map(ToOwned::to_owned);
+                    }
+                }
+            } else {
+                self.jit.record_fallback();
+                self.last_jit_fallback_reason = Some(String::from(
+                    "arguments contain non-primitive or >6 values outside Phase 7A JIT subset",
+                ));
+            }
+        }
+
         let fresh_heap = GcHeap::new(self.config.gc_policy());
         let mut interp =
             Interpreter::with_heap(&pe, &metadata, self.config, fresh_heap, &mut *self.host_io)?;
@@ -209,6 +302,7 @@ impl ForgeClrRuntime {
     /// Returns a structured [`ForgeError`] in [`forge_foundation::ErrorDomain::Runtime`] if
     /// the assembly has no managed entry point, the entry point has an unsupported
     /// signature, or managed execution encounters a runtime fault.
+    #[allow(clippy::too_many_lines)]
     pub fn execute_entry_point(&mut self, assembly: &ManagedAssembly) -> Result<ExecutionResult> {
         let entry_token = assembly.entry_point_token();
         if entry_token.is_null() {
@@ -276,6 +370,57 @@ impl ForgeClrRuntime {
             }
         };
 
+        self.last_execution_used_jit = false;
+        self.last_unwind_entry_verified = false;
+        self.last_jit_fallback_reason = None;
+
+        if self.execution_mode == ExecutionMode::JitWithInterpreterFallback {
+            if sig.params.is_empty() {
+                match self.jit.try_compile_method(&pe, &metadata, entry_token)? {
+                    JitCompileOutcome::Compiled(compiled) => {
+                        let unwind_ok = compiled.unwind_entry_verified();
+                        let jit_ret = compiled.invoke(&[])?;
+                        self.jit.record_invocation();
+                        self.last_execution_used_jit = true;
+                        self.last_unwind_entry_verified = unwind_ok;
+                        self.last_instructions_executed = 0;
+
+                        let exit_code = if expects_i32_exit {
+                            match jit_ret {
+                                Some(JitValue::I32(code)) => code,
+                                other => {
+                                    return Err(ForgeError::runtime(
+                                        558,
+                                        format!(
+                                            "JIT entry point `{}` declared int32 return type but returned {other:?}",
+                                            entry_row.name
+                                        ),
+                                    ));
+                                }
+                            }
+                        } else {
+                            0
+                        };
+
+                        return Ok(ExecutionResult {
+                            exit_code,
+                            stdout: String::new(),
+                            instructions_executed: 0,
+                        });
+                    }
+                    JitCompileOutcome::Fallback(elig) => {
+                        self.last_jit_fallback_reason =
+                            elig.unsupported_reason().map(ToOwned::to_owned);
+                    }
+                }
+            } else {
+                self.jit.record_fallback();
+                self.last_jit_fallback_reason = Some(String::from(
+                    "entry point takes managed string[] args outside Phase 7A JIT subset",
+                ));
+            }
+        }
+
         let tee = TeeHostIo::new(&mut *self.host_io);
         let mut interp = Interpreter::with_heap(&pe, &metadata, self.config, heap, tee)?;
         let outcome = interp.execute_method(entry_token, args)?;
@@ -307,5 +452,27 @@ impl ForgeClrRuntime {
             stdout: tee.captured,
             instructions_executed: outcome.instructions_executed,
         })
+    }
+}
+
+fn convert_to_jit_args(args: &[Value]) -> Option<Vec<JitValue>> {
+    if args.len() > 6 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(args.len());
+    for arg in args {
+        match *arg {
+            Value::I32(v) => out.push(JitValue::I32(v)),
+            Value::I64(v) => out.push(JitValue::I64(v)),
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+const fn value_from_jit(val: JitValue) -> Value {
+    match val {
+        JitValue::I32(v) => Value::I32(v),
+        JitValue::I64(v) => Value::I64(v),
     }
 }
