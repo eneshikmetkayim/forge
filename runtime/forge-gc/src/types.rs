@@ -69,6 +69,20 @@ impl TypeId {
     pub const STRING_BUILDER: Self = Self(30);
     /// Built-in runtime type identifier for open generic `System.Collections.Generic.List<T>`.
     pub const LIST: Self = Self(31);
+    /// Built-in runtime type identifier for open generic `System.Collections.Generic.Dictionary<TKey, TValue>`.
+    pub const DICTIONARY: Self = Self(32);
+    /// Built-in runtime type identifier for `System.Collections.Generic.KeyNotFoundException`.
+    pub const KEY_NOT_FOUND_EXCEPTION: Self = Self(33);
+    /// Built-in runtime type identifier for `System.IO.IOException`.
+    pub const IO_EXCEPTION: Self = Self(34);
+    /// Built-in runtime type identifier for `System.IO.FileNotFoundException`.
+    pub const FILE_NOT_FOUND_EXCEPTION: Self = Self(35);
+    /// Built-in runtime type identifier for `System.IO.DirectoryNotFoundException`.
+    pub const DIRECTORY_NOT_FOUND_EXCEPTION: Self = Self(36);
+    /// Built-in runtime type identifier for `System.DllNotFoundException`.
+    pub const DLL_NOT_FOUND_EXCEPTION: Self = Self(37);
+    /// Built-in runtime type identifier for `System.EntryPointNotFoundException`.
+    pub const ENTRY_POINT_NOT_FOUND_EXCEPTION: Self = Self(38);
     /// First runtime type identifier allocated for user-defined assembly `TypeDef` rows.
     pub const FIRST_USER_TYPE_ID: u32 = 64;
 
@@ -305,6 +319,14 @@ pub enum HeapObject {
         /// Growable element storage traced during GC mark traversal.
         items: Vec<ManagedValue>,
     },
+    /// Managed `System.Collections.Generic.Dictionary<TKey, TValue>` instance whose keys
+    /// AND values are both precisely traced by [`crate::GcHeap`].
+    Dictionary {
+        /// Concrete closed generic [`TypeId`] of this `Dictionary<TKey, TValue>` instantiation.
+        type_id: TypeId,
+        /// Key-value entries traced during GC mark traversal (both keys and values).
+        entries: Vec<(ManagedValue, ManagedValue)>,
+    },
 }
 
 impl HeapObject {
@@ -315,7 +337,8 @@ impl HeapObject {
             Self::Instance { type_id, .. }
             | Self::Boxed { type_id, .. }
             | Self::Delegate { type_id, .. }
-            | Self::List { type_id, .. } => *type_id,
+            | Self::List { type_id, .. }
+            | Self::Dictionary { type_id, .. } => *type_id,
             Self::Array { .. } => TypeId::ARRAY,
             Self::StringBuilder { .. } => TypeId::STRING_BUILDER,
         }

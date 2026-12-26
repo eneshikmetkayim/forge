@@ -38,6 +38,7 @@
 pub mod abi;
 pub mod boundary;
 pub mod handles;
+pub mod pinvoke;
 pub mod types;
 
 use forge_foundation::{ErrorCode, ErrorDomain};
@@ -55,6 +56,10 @@ pub use boundary::{
     forge_interop_store_take_owned_utf8, forge_interop_utf16_buffer_free,
 };
 pub use handles::HandleTable;
+pub use pinvoke::{
+    NativeLibrary, PInvokeArg, PInvokeCharSet, PInvokeDispatcher, PInvokeError, PInvokeReturnKind,
+    PInvokeValue,
+};
 pub use types::{
     ForgeByteSlice, ForgeFfiResult, ForgeOwnedBuffer, ForgeOwnedUtf16Buffer, ForgeStatusCode,
     OpaqueHandle,
@@ -78,3 +83,9 @@ pub const ERR_INTEROP_RUNTIME_ERROR: ErrorCode = ErrorCode::new(ErrorDomain::Int
 pub const ERR_INTEROP_PANIC_TRAPPED: ErrorCode = ErrorCode::new(ErrorDomain::Interop, 17);
 /// Error code when an interop handle table or buffer exceeds configured capacity limits.
 pub const ERR_INTEROP_CAPACITY_EXCEEDED: ErrorCode = ErrorCode::new(ErrorDomain::Interop, 18);
+/// Error code when a P/Invoke native DLL cannot be loaded (`DllNotFoundException`).
+pub const ERR_INTEROP_DLL_NOT_FOUND: ErrorCode = ErrorCode::new(ErrorDomain::Interop, 19);
+/// Error code when a P/Invoke native entry point cannot be resolved (`EntryPointNotFoundException`).
+pub const ERR_INTEROP_ENTRY_POINT_NOT_FOUND: ErrorCode = ErrorCode::new(ErrorDomain::Interop, 20);
+/// Error code when a P/Invoke signature or calling convention is unsupported.
+pub const ERR_INTEROP_PINVOKE_UNSUPPORTED: ErrorCode = ErrorCode::new(ErrorDomain::Interop, 21);

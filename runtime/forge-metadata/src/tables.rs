@@ -9,10 +9,23 @@ use forge_pe::{MetadataRoot, PeImage};
 use crate::heaps::{BlobHeap, GuidHeap, StringsHeap, UserStringsHeap};
 use crate::method_body::MethodBody;
 use crate::token::{
-    MetadataToken, TableId, USER_STRING_TABLE_ID, decode_member_ref_parent,
-    decode_method_def_or_ref, decode_resolution_scope, decode_type_def_or_ref,
-    decode_type_or_method_def,
+    MetadataToken, TableId, USER_STRING_TABLE_ID, decode_member_forwarded,
+    decode_member_ref_parent, decode_method_def_or_ref, decode_resolution_scope,
+    decode_type_def_or_ref, decode_type_or_method_def,
 };
+
+/// `ECMA-335` II.23.1.10 `MethodAttributes::PInvokeImpl` flag (`0x2000`) marking a
+/// `MethodDef` forwarded to an external native symbol via the `ImplMap` table.
+pub const METHOD_ATTR_PINVOKE_IMPL: u16 = 0x2000;
+
+/// `ECMA-335` II.23.1.8 `PInvokeAttributes::NoMangle` (`ExactSpelling`) flag (`0x0001`).
+const PINVOKE_ATTR_NO_MANGLE: u16 = 0x0001;
+/// `ECMA-335` II.23.1.8 `PInvokeAttributes::CharSetMask` (`0x0006`).
+const PINVOKE_ATTR_CHAR_SET_MASK: u16 = 0x0006;
+/// `ECMA-335` II.23.1.8 `PInvokeAttributes::SupportsLastError` (`0x0040`).
+const PINVOKE_ATTR_SUPPORTS_LAST_ERROR: u16 = 0x0040;
+/// `ECMA-335` II.23.1.8 `PInvokeAttributes::CallConvMask` (`0x0700`).
+const PINVOKE_ATTR_CALL_CONV_MASK: u16 = 0x0700;
 
 /// Total table slots in the 64-bit `valid` bitmask.
 const MAX_TABLES: usize = 64;
@@ -410,6 +423,11 @@ impl MethodDefRow<'_> {
     pub fn token(&self) -> Result<MetadataToken> {
         MetadataToken::for_table(TableId::MethodDef, self.row_index)
     }
+
+    /// Returns `true` if `MethodAttributes::PInvokeImpl` (`0x2000`) is set on this method.
+    pub const fn is_pinvoke(&self) -> bool {
+        (self.flags & METHOD_ATTR_PINVOKE_IMPL) != 0
+    }
 }
 
 /// Decoded row from the `Param` table (`0x08`).
@@ -471,6 +489,125 @@ pub struct TypeSpecRow<'a> {
     pub signature_blob_index: u32,
     /// Raw `TypeSpec` signature bytes from `#Blob`.
     pub signature: &'a [u8],
+}
+
+/// Decoded `ECMA-335` II.23.1.8 `PInvokeAttributes` character-set encoding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PInvokeCharSet {
+    /// `CharSetNotSpec` (`0x0000`): default platform/ANSI character set.
+    NotSpec,
+    /// `CharSetAnsi` (`0x0002`): ANSI / UTF-8 single-byte string marshaling.
+    Ansi,
+    /// `CharSetUnicode` (`0x0004`): UTF-16LE wide-string marshaling (`LPWSTR`).
+    Unicode,
+    /// `CharSetAuto` (`0x0006`): platform-selected character set (`Unicode` on Windows).
+    Auto,
+}
+
+impl PInvokeCharSet {
+    /// Decodes the `CharSet` field from an `ImplMap.MappingFlags` bitmask.
+    pub const fn from_mapping_flags(flags: u16) -> Self {
+        match flags & PINVOKE_ATTR_CHAR_SET_MASK {
+            0x0002 => Self::Ansi,
+            0x0004 => Self::Unicode,
+            0x0006 => Self::Auto,
+            _ => Self::NotSpec,
+        }
+    }
+}
+
+/// Decoded `ECMA-335` II.23.1.8 `PInvokeAttributes` native calling convention.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PInvokeCallConv {
+    /// `CallConvPlatformapi` / `Winapi` (`0x0100`).
+    Winapi,
+    /// `CallConvCdecl` (`0x0200`).
+    Cdecl,
+    /// `CallConvStdcall` (`0x0300`).
+    Stdcall,
+    /// `CallConvThiscall` (`0x0400`).
+    Thiscall,
+    /// `CallConvFastcall` (`0x0500`).
+    Fastcall,
+    /// Unspecified or reserved calling convention bits.
+    Other(u16),
+}
+
+impl PInvokeCallConv {
+    /// Decodes the `CallConv` field from an `ImplMap.MappingFlags` bitmask.
+    pub const fn from_mapping_flags(flags: u16) -> Self {
+        match flags & PINVOKE_ATTR_CALL_CONV_MASK {
+            0x0100 => Self::Winapi,
+            0x0200 => Self::Cdecl,
+            0x0300 => Self::Stdcall,
+            0x0400 => Self::Thiscall,
+            0x0500 => Self::Fastcall,
+            other => Self::Other(other),
+        }
+    }
+}
+
+/// Decoded row from the `ModuleRef` table (`0x1A`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModuleRefRow<'a> {
+    /// 1-based row index.
+    pub row_index: u32,
+    /// External native or managed module name from `#Strings` (e.g., `"kernel32.dll"`).
+    pub name: &'a str,
+}
+
+/// Decoded row from the `ImplMap` table (`0x1C`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImplMapRow<'a> {
+    /// 1-based row index.
+    pub row_index: u32,
+    /// `PInvokeAttributes` bitmask (`ECMA-335` II.23.1.8).
+    pub mapping_flags: u16,
+    /// Forwarded `MethodDef` or `Field` (`MemberForwarded` coded token).
+    pub member_forwarded: MetadataToken,
+    /// Exported symbol name in the target module from `#Strings`.
+    pub import_name: &'a str,
+    /// Target `ModuleRef` metadata token (`0x1Axxxxxx`).
+    pub import_scope: MetadataToken,
+}
+
+impl ImplMapRow<'_> {
+    /// Returns the decoded [`PInvokeCharSet`] from [`Self::mapping_flags`].
+    pub const fn char_set(&self) -> PInvokeCharSet {
+        PInvokeCharSet::from_mapping_flags(self.mapping_flags)
+    }
+
+    /// Returns `true` if `NoMangle` / `ExactSpelling` (`0x0001`) is set.
+    pub const fn exact_spelling(&self) -> bool {
+        (self.mapping_flags & PINVOKE_ATTR_NO_MANGLE) != 0
+    }
+
+    /// Returns the decoded [`PInvokeCallConv`] from [`Self::mapping_flags`].
+    pub const fn calling_convention(&self) -> PInvokeCallConv {
+        PInvokeCallConv::from_mapping_flags(self.mapping_flags)
+    }
+
+    /// Returns `true` if `SupportsLastError` (`SetLastError = true`, `0x0040`) is set.
+    pub const fn supports_last_error(&self) -> bool {
+        (self.mapping_flags & PINVOKE_ATTR_SUPPORTS_LAST_ERROR) != 0
+    }
+}
+
+/// Resolved P/Invoke descriptor joining an `ImplMap` row with its target `ModuleRef`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PInvokeMap<'a> {
+    /// Target native library name from `ModuleRef.Name` (e.g., `"kernel32.dll"`).
+    pub module_name: &'a str,
+    /// Native entry-point symbol name from `ImplMap.ImportName`.
+    pub entry_point: &'a str,
+    /// Decoded character set marshaling rule.
+    pub char_set: PInvokeCharSet,
+    /// Whether `ExactSpelling` (`NoMangle`) disables `A`/`W` suffix probing.
+    pub exact_spelling: bool,
+    /// Decoded native calling convention.
+    pub calling_convention: PInvokeCallConv,
+    /// Raw `PInvokeAttributes` (`ImplMap.MappingFlags`) bitmask.
+    pub flags: u16,
 }
 
 /// Decoded row from the `GenericParam` table (`0x2A`).
@@ -1070,6 +1207,116 @@ impl<'a> Metadata<'a> {
             rows.push(self.type_spec(idx)?);
         }
         Ok(rows)
+    }
+
+    /// Reads a 1-based row from the `ModuleRef` (`0x1A`) table.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `row_index` is out of range or references an invalid
+    /// `#Strings` heap offset.
+    pub fn module_ref(&self, row_index: u32) -> Result<ModuleRefRow<'a>> {
+        let mut cur = self.row_cursor(TableId::ModuleRef, row_index)?;
+        let name_idx = cur.read_index(self.header.strings_index_size())?;
+        Ok(ModuleRefRow {
+            row_index,
+            name: self.strings.get(name_idx)?,
+        })
+    }
+
+    /// Reads all rows in the `ModuleRef` (`0x1A`) table.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if any row is malformed.
+    pub fn module_refs(&self) -> Result<Vec<ModuleRefRow<'a>>> {
+        let count = self.row_count(TableId::ModuleRef);
+        let mut rows = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
+        for idx in 1..=count {
+            rows.push(self.module_ref(idx)?);
+        }
+        Ok(rows)
+    }
+
+    /// Reads a 1-based row from the `ImplMap` (`0x1C`) table.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `row_index` is out of range or any column/heap reference
+    /// is malformed.
+    pub fn impl_map(&self, row_index: u32) -> Result<ImplMapRow<'a>> {
+        let mut cur = self.row_cursor(TableId::ImplMap, row_index)?;
+        let mapping_flags = cur.read_u16()?;
+        let member_forwarded_size = self
+            .header
+            .coded_index_size(&[TableId::Field, TableId::MethodDef], 1);
+        let member_forwarded = decode_member_forwarded(cur.read_index(member_forwarded_size)?)?;
+        let import_name_idx = cur.read_index(self.header.strings_index_size())?;
+        let scope_idx = cur.read_index(self.header.table_index_size(TableId::ModuleRef))?;
+        let import_scope = if scope_idx == 0 {
+            MetadataToken::NULL
+        } else {
+            MetadataToken::for_table(TableId::ModuleRef, scope_idx)?
+        };
+        Ok(ImplMapRow {
+            row_index,
+            mapping_flags,
+            member_forwarded,
+            import_name: self.strings.get(import_name_idx)?,
+            import_scope,
+        })
+    }
+
+    /// Reads all rows in the `ImplMap` (`0x1C`) table.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if any row is malformed.
+    pub fn impl_maps(&self) -> Result<Vec<ImplMapRow<'a>>> {
+        let count = self.row_count(TableId::ImplMap);
+        let mut rows = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
+        for idx in 1..=count {
+            rows.push(self.impl_map(idx)?);
+        }
+        Ok(rows)
+    }
+
+    /// Resolves the [`PInvokeMap`] entry for `method_token` (`MethodDef` `0x06xxxxxx`), if
+    /// an `ImplMap` (`0x1C`) row forwards that method to an external `ModuleRef` (`0x1A`).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if an `ImplMap` row or its referenced `ModuleRef` row is
+    /// malformed.
+    pub fn find_pinvoke_map(&self, method_token: MetadataToken) -> Result<Option<PInvokeMap<'a>>> {
+        let count = self.row_count(TableId::ImplMap);
+        for idx in 1..=count {
+            let row = self.impl_map(idx)?;
+            if row.member_forwarded == method_token {
+                if row.import_scope.is_null()
+                    || row.import_scope.table() != Some(TableId::ModuleRef)
+                {
+                    return Err(ForgeError::metadata(
+                        245,
+                        "ImplMap row has missing or invalid ModuleRef import scope",
+                    )
+                    .with_context(format!(
+                        "impl_map_row={idx}, method={method_token}, scope={}",
+                        row.import_scope
+                    )));
+                }
+                let module = self.module_ref(row.import_scope.row_index())?;
+                return Ok(Some(PInvokeMap {
+                    module_name: module.name,
+                    entry_point: row.import_name,
+                    char_set: row.char_set(),
+                    exact_spelling: row.exact_spelling(),
+                    calling_convention: row.calling_convention(),
+                    flags: row.mapping_flags,
+                }));
+            }
+        }
+        Ok(None)
     }
 
     /// Reads a 1-based row from the `GenericParam` (`0x2A`) table.
@@ -1883,6 +2130,265 @@ mod tests {
             impls[1].interface,
             MetadataToken::for_table(TableId::TypeRef, 1)?
         );
+        Ok(())
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn parses_synthetic_module_ref_and_impl_map_rows() -> Result<()> {
+        // #Strings: "\0kernel32.dll\0lstrlenW\0MulDiv\0"
+        let strings: &[u8] = b"\0kernel32.dll\0lstrlenW\0MulDiv\0";
+        let off_kernel32 = 1u16;
+        let off_lstrlenw = 14u16;
+        let off_muldiv = 23u16;
+
+        // #Blob: [0x00, 0x03, 0x00, 0x00, 0x08] => static int32 ()
+        let blobs: &[u8] = &[0x00, 0x03, 0x00, 0x00, 0x08];
+
+        let valid: u64 = (1u64 << 0x06) | (1u64 << 0x1A) | (1u64 << 0x1C);
+        let mut tables = Vec::new();
+        tables.extend_from_slice(&0u32.to_le_bytes());
+        tables.push(2);
+        tables.push(0);
+        tables.push(0);
+        tables.push(1);
+        tables.extend_from_slice(&valid.to_le_bytes());
+        tables.extend_from_slice(&0u64.to_le_bytes());
+        tables.extend_from_slice(&2u32.to_le_bytes()); // MethodDef (2 rows)
+        tables.extend_from_slice(&1u32.to_le_bytes()); // ModuleRef (1 row)
+        tables.extend_from_slice(&2u32.to_le_bytes()); // ImplMap (2 rows)
+
+        // MethodDef row 1: lstrlenW (RVA=0, flags=0x2096 -> PInvokeImpl)
+        tables.extend_from_slice(&0u32.to_le_bytes());
+        tables.extend_from_slice(&0u16.to_le_bytes());
+        tables.extend_from_slice(&(METHOD_ATTR_PINVOKE_IMPL | 0x0096).to_le_bytes());
+        tables.extend_from_slice(&off_lstrlenw.to_le_bytes());
+        tables.extend_from_slice(&1u16.to_le_bytes());
+        tables.extend_from_slice(&1u16.to_le_bytes());
+
+        // MethodDef row 2: MulDiv (RVA=0, flags=0x2096 -> PInvokeImpl)
+        tables.extend_from_slice(&0u32.to_le_bytes());
+        tables.extend_from_slice(&0u16.to_le_bytes());
+        tables.extend_from_slice(&(METHOD_ATTR_PINVOKE_IMPL | 0x0096).to_le_bytes());
+        tables.extend_from_slice(&off_muldiv.to_le_bytes());
+        tables.extend_from_slice(&1u16.to_le_bytes());
+        tables.extend_from_slice(&1u16.to_le_bytes());
+
+        // ModuleRef row 1: "kernel32.dll"
+        tables.extend_from_slice(&off_kernel32.to_le_bytes());
+
+        // ImplMap row 1: lstrlenW -> flags: ExactSpelling(0x0001) | Unicode(0x0004) | Winapi(0x0100) = 0x0105
+        // MemberForwarded: MethodDef#1 => (1 << 1) | 1 = 3
+        tables.extend_from_slice(&0x0105u16.to_le_bytes());
+        tables.extend_from_slice(&3u16.to_le_bytes());
+        tables.extend_from_slice(&off_lstrlenw.to_le_bytes());
+        tables.extend_from_slice(&1u16.to_le_bytes());
+
+        // ImplMap row 2: MulDiv -> flags: Ansi(0x0002) | Cdecl(0x0200) | SupportsLastError(0x0040) = 0x0242
+        // MemberForwarded: MethodDef#2 => (2 << 1) | 1 = 5
+        tables.extend_from_slice(&0x0242u16.to_le_bytes());
+        tables.extend_from_slice(&5u16.to_le_bytes());
+        tables.extend_from_slice(&off_muldiv.to_le_bytes());
+        tables.extend_from_slice(&1u16.to_le_bytes());
+
+        let mut root = Vec::new();
+        root.extend_from_slice(&METADATA_ROOT_SIGNATURE.to_le_bytes());
+        root.extend_from_slice(&1u16.to_le_bytes());
+        root.extend_from_slice(&1u16.to_le_bytes());
+        root.extend_from_slice(&0u32.to_le_bytes());
+        root.extend_from_slice(&12u32.to_le_bytes());
+        root.extend_from_slice(b"v4.0.30319\0\0");
+        root.extend_from_slice(&0u16.to_le_bytes());
+        root.extend_from_slice(&3u16.to_le_bytes());
+
+        let header_end = 32 + 12 + 20 + 16;
+        let off_tables = header_end;
+        let off_strings = off_tables + tables.len();
+        let off_blobs = off_strings + strings.len();
+        let write_stream_hdr = |buf: &mut Vec<u8>, off: usize, len: usize, name: &[u8]| {
+            buf.extend_from_slice(&(u32::try_from(off).unwrap_or(0)).to_le_bytes());
+            buf.extend_from_slice(&(u32::try_from(len).unwrap_or(0)).to_le_bytes());
+            buf.extend_from_slice(name);
+        };
+        write_stream_hdr(&mut root, off_tables, tables.len(), b"#~\0\0");
+        write_stream_hdr(&mut root, off_strings, strings.len(), b"#Strings\0\0\0\0");
+        write_stream_hdr(&mut root, off_blobs, blobs.len(), b"#Blob\0\0\0");
+        root.extend_from_slice(&tables);
+        root.extend_from_slice(strings);
+        root.extend_from_slice(blobs);
+
+        let parsed_root = MetadataRoot::parse(&root)?;
+        let md = Metadata::parse(parsed_root)?;
+
+        let mod_refs = md.module_refs()?;
+        assert_eq!(mod_refs.len(), 1);
+        assert_eq!(mod_refs[0].name, "kernel32.dll");
+
+        let impl_maps = md.impl_maps()?;
+        assert_eq!(impl_maps.len(), 2);
+        assert!(impl_maps[1].supports_last_error());
+
+        let m1 = md.method_def(1)?;
+        assert!(m1.is_pinvoke());
+        let map1 = md.find_pinvoke_map(m1.token()?)?;
+        assert_eq!(
+            map1,
+            Some(PInvokeMap {
+                module_name: "kernel32.dll",
+                entry_point: "lstrlenW",
+                char_set: PInvokeCharSet::Unicode,
+                exact_spelling: true,
+                calling_convention: PInvokeCallConv::Winapi,
+                flags: 0x0105,
+            })
+        );
+
+        let m2 = md.method_def(2)?;
+        assert!(m2.is_pinvoke());
+        let map2 = md.find_pinvoke_map(m2.token()?)?;
+        assert_eq!(
+            map2,
+            Some(PInvokeMap {
+                module_name: "kernel32.dll",
+                entry_point: "MulDiv",
+                char_set: PInvokeCharSet::Ansi,
+                exact_spelling: false,
+                calling_convention: PInvokeCallConv::Cdecl,
+                flags: 0x0242,
+            })
+        );
+
+        // Non-forwarded token returns None.
+        let missing = MetadataToken::for_table(TableId::MethodDef, 99)?;
+        assert_eq!(md.find_pinvoke_map(missing)?, None);
+        Ok(())
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn decodes_real_dotnet10_pinvoke_module_ref_and_impl_map() -> Result<()> {
+        use std::path::PathBuf;
+        use std::process::Command;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let unique = format!(
+            "forge_meta_pinvoke_{}_{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        );
+        let dir = std::env::temp_dir().join(unique);
+        let _guard = TempDirGuard(dir.clone());
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| ForgeError::tooling(1, "failed to create temp dir").with_source(e))?;
+
+        let csproj = r"<Project Sdk='Microsoft.NET.Sdk'>
+  <PropertyGroup>
+    <OutputType>Library</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+  </PropertyGroup>
+</Project>
+";
+        let source = r#"using System.Runtime.InteropServices;
+
+namespace MetaPInvokeProbe
+{
+    public static class NativeMethods
+    {
+        [DllImport("kernel32.dll", ExactSpelling = true)]
+        public static extern int MulDiv(int a, int b, int c);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, EntryPoint = "lstrlenW", ExactSpelling = true)]
+        public static extern int WideLen(string s);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Ansi)]
+        public static extern int lstrlenA(string s);
+    }
+}
+"#;
+        std::fs::write(dir.join("MetaPInvokeProbe.csproj"), csproj)
+            .map_err(|e| ForgeError::tooling(1, "failed to write csproj").with_source(e))?;
+        std::fs::write(dir.join("NativeMethods.cs"), source)
+            .map_err(|e| ForgeError::tooling(1, "failed to write C# source").with_source(e))?;
+
+        let out_dir = dir.join("out");
+        let build = Command::new("dotnet")
+            .arg("build")
+            .arg(dir.join("MetaPInvokeProbe.csproj"))
+            .arg("-c")
+            .arg("Release")
+            .arg("-o")
+            .arg(&out_dir)
+            .arg("--nologo")
+            .output()
+            .map_err(|e| ForgeError::tooling(2, "failed to execute dotnet build").with_source(e))?;
+        assert!(
+            build.status.success(),
+            "dotnet build failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&build.stdout),
+            String::from_utf8_lossy(&build.stderr)
+        );
+
+        let dll_bytes = std::fs::read(out_dir.join("MetaPInvokeProbe.dll"))
+            .map_err(|e| ForgeError::tooling(3, "failed to read compiled dll").with_source(e))?;
+        let pe = PeImage::parse(&dll_bytes)?;
+        let md = Metadata::from_pe(&pe)?;
+
+        let mod_refs = md.module_refs()?;
+        assert!(
+            mod_refs
+                .iter()
+                .any(|m| m.name.eq_ignore_ascii_case("kernel32.dll")),
+            "expected kernel32.dll ModuleRef, found {mod_refs:?}"
+        );
+
+        let mut found_muldiv = false;
+        let mut found_widelen = false;
+        let mut found_lstrlena = false;
+
+        for m in md.method_defs()? {
+            if !m.is_pinvoke() {
+                continue;
+            }
+            let map = md.find_pinvoke_map(m.token()?)?;
+            assert!(map.is_some(), "PInvoke method {} missing ImplMap", m.name);
+            if let Some(map) = map {
+                assert!(map.module_name.eq_ignore_ascii_case("kernel32.dll"));
+                match m.name {
+                    "MulDiv" => {
+                        assert_eq!(map.entry_point, "MulDiv");
+                        assert!(map.exact_spelling);
+                        found_muldiv = true;
+                    }
+                    "WideLen" => {
+                        assert_eq!(map.entry_point, "lstrlenW");
+                        assert_eq!(map.char_set, PInvokeCharSet::Unicode);
+                        assert!(map.exact_spelling);
+                        found_widelen = true;
+                    }
+                    "lstrlenA" => {
+                        assert_eq!(map.entry_point, "lstrlenA");
+                        assert_eq!(map.char_set, PInvokeCharSet::Ansi);
+                        assert!(!map.exact_spelling);
+                        found_lstrlena = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        assert!(found_muldiv, "MulDiv PInvokeMap not found");
+        assert!(found_widelen, "WideLen PInvokeMap not found");
+        assert!(found_lstrlena, "lstrlenA PInvokeMap not found");
         Ok(())
     }
 }

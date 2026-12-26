@@ -385,6 +385,73 @@ impl GcHeap {
         }
     }
 
+    /// Allocates a managed `System.Collections.Generic.Dictionary<TKey, TValue>` with
+    /// initial `capacity`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] in [`forge_foundation::ErrorDomain::Runtime`] if the heap
+    /// has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_dictionary(&mut self, type_id: TypeId, capacity: usize) -> Result<GcRef> {
+        self.alloc(HeapObject::Dictionary {
+            type_id,
+            entries: Vec::with_capacity(capacity.min(65_536)),
+        })
+    }
+
+    /// Returns `(type_id, count)` for the `Dictionary<TKey, TValue>` referenced by `r`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or is not a [`HeapObject::Dictionary`].
+    pub fn dictionary_info(&self, r: GcRef) -> Result<(TypeId, usize)> {
+        match self.get(r)? {
+            HeapObject::Dictionary { type_id, entries } => Ok((*type_id, entries.len())),
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a System.Collections.Generic.Dictionary<K, V>"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Returns shared access to `(key, value)` entries for the `Dictionary<TKey, TValue>`
+    /// referenced by `r`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or is not a [`HeapObject::Dictionary`].
+    pub fn dictionary_entries(&self, r: GcRef) -> Result<&[(ManagedValue, ManagedValue)]> {
+        match self.get(r)? {
+            HeapObject::Dictionary { entries, .. } => Ok(entries.as_slice()),
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a System.Collections.Generic.Dictionary<K, V>"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Returns mutable access to `(key, value)` entries for the `Dictionary<TKey, TValue>`
+    /// referenced by `r`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or is not a [`HeapObject::Dictionary`].
+    pub fn dictionary_entries_mut(
+        &mut self,
+        r: GcRef,
+    ) -> Result<&mut Vec<(ManagedValue, ManagedValue)>> {
+        match self.get_mut(r)? {
+            HeapObject::Dictionary { entries, .. } => Ok(entries),
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a System.Collections.Generic.Dictionary<K, V>"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
     /// Reads `(type_id, value)` from a boxed value-type object referenced by `r`.
     ///
     /// # Errors
@@ -798,6 +865,16 @@ impl GcHeap {
                     }
                 }
             }
+            HeapObject::Dictionary { entries, .. } => {
+                for (key, val) in entries {
+                    if let ManagedValue::Object(child) = key {
+                        out.push(*child);
+                    }
+                    if let ManagedValue::Object(child) = val {
+                        out.push(*child);
+                    }
+                }
+            }
         }
     }
 }
@@ -1097,6 +1174,90 @@ mod tests {
         assert!(heap.is_live(kept_a));
         assert!(!heap.is_live(kept_b));
         assert!(!heap.is_live(sb));
+        Ok(())
+    }
+
+    #[test]
+    fn traces_both_dictionary_keys_and_values_while_reclaiming_unreachable_cycles() -> Result<()> {
+        let mut heap = GcHeap::new(
+            GcPolicy::new()
+                .with_max_heap_objects(4_096)
+                .with_collection_threshold(None),
+        );
+        let dict_ty = TypeId::from_raw(TypeId::FIRST_USER_TYPE_ID);
+        let obj_ty = TypeId::from_raw(TypeId::FIRST_USER_TYPE_ID + 1);
+        let dict = heap.alloc_dictionary(dict_ty, 8)?;
+
+        // Populate Dictionary<string, MyObject> with live string keys and object values
+        // (each object value also owns an inner label string).
+        let mut expected_pairs = Vec::new();
+        for idx in 0..8i32 {
+            let key_str = heap.alloc_string(format!("key-{idx}"))?;
+            let val_label = heap.alloc_string(format!("payload-{idx}"))?;
+            let val_obj = heap.alloc_instance(
+                obj_ty,
+                vec![
+                    ManagedValue::I32(idx * 100),
+                    ManagedValue::Object(val_label),
+                ],
+            )?;
+            heap.dictionary_entries_mut(dict)?
+                .push((ManagedValue::Object(key_str), ManagedValue::Object(val_obj)));
+            expected_pairs.push((key_str, val_obj, val_label, idx));
+        }
+
+        // Verify trace_references reports BOTH keys and values (16 direct children).
+        let direct_refs = heap.trace_references(dict)?;
+        assert_eq!(direct_refs.len(), 16);
+        for &(key_ref, val_ref, _, _) in &expected_pairs {
+            assert!(direct_refs.contains(&key_ref));
+            assert!(direct_refs.contains(&val_ref));
+        }
+
+        // Allocate 200 unreachable cyclic garbage pairs (A <-> B) alongside the dictionary.
+        let mut garbage_refs = Vec::new();
+        for g in 0..200i32 {
+            let a = heap.alloc_instance(obj_ty, vec![ManagedValue::I32(g), ManagedValue::Null])?;
+            let b =
+                heap.alloc_instance(obj_ty, vec![ManagedValue::I32(-g), ManagedValue::Object(a)])?;
+            heap.set_field(a, 1, ManagedValue::Object(b))?;
+            garbage_refs.push((a, b));
+        }
+
+        // Collect with ONLY the dictionary GcRef rooted!
+        // Expected live objects: 1 dict + 8 key strings + 8 val objects + 8 inner strings = 25.
+        let report = heap.collect(&[dict])?;
+        assert_eq!(report.roots_scanned, 1);
+        assert_eq!(report.marked_objects, 25);
+        assert_eq!(report.reclaimed_objects, 400);
+        assert_eq!(report.live_after, 25);
+
+        // Prove ALL keys AND values (and transitive inner strings) survived 100% intact!
+        for &(key_ref, val_ref, label_ref, idx) in &expected_pairs {
+            assert!(heap.is_live(key_ref));
+            assert!(heap.is_live(val_ref));
+            assert!(heap.is_live(label_ref));
+            assert_eq!(heap.get_string(key_ref)?, format!("key-{idx}"));
+            assert_eq!(heap.get_field(val_ref, 0)?, ManagedValue::I32(idx * 100));
+            assert_eq!(heap.get_field(val_ref, 1)?, ManagedValue::Object(label_ref));
+            assert_eq!(heap.get_string(label_ref)?, format!("payload-{idx}"));
+        }
+
+        // Prove ALL unreachable cycles were swept and invalidated.
+        for &(a, b) in &garbage_refs {
+            assert!(!heap.is_live(a));
+            assert!(!heap.is_live(b));
+        }
+
+        // Remove entry 0 from the dictionary and collect again -> its key, value, and label sweep!
+        let (removed_key, removed_val, removed_label, _) = expected_pairs[0];
+        let _ = heap.dictionary_entries_mut(dict)?.remove(0);
+        let report2 = heap.collect(&[dict])?;
+        assert_eq!(report2.reclaimed_objects, 3);
+        assert_eq!(report2.live_after, 22);
+        assert!(!heap.is_live(removed_key));
+        assert!(!heap.is_live(removed_val));
+        assert!(!heap.is_live(removed_label));
         Ok(())
     }
 }

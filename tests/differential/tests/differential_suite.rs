@@ -2565,3 +2565,445 @@ fn diff_20_monitor_lock_reentrancy_exception_release_and_math_debug_and_release(
     }
     Ok(())
 }
+
+const PHASE6B_DICTIONARY_AND_GC_CS: &str = r#"using System;
+using System.Collections.Generic;
+
+namespace DiffDictionaryAndGc
+{
+    public class EntryNode
+    {
+        public string Label;
+        public int Score;
+        public EntryNode Peer;
+
+        public EntryNode(string label, int score)
+        {
+            Label = label;
+            Score = score;
+        }
+    }
+
+    public static class Program
+    {
+        public static int Main()
+        {
+            Dictionary<string, int> scores = new Dictionary<string, int>(4);
+            scores.Add("alpha", 10);
+            scores.Add("beta", 20);
+            scores["gamma"] = 30;
+            scores["beta"] = 25;
+
+            int dupCaught = 0;
+            try
+            {
+                scores.Add("al" + "pha", 99);
+            }
+            catch (ArgumentException)
+            {
+                dupCaught = 1;
+                Console.WriteLine("caught-dict-dup");
+            }
+
+            bool hasAlpha = scores.ContainsKey("al" + "pha");
+            bool hasDelta = scores.ContainsKey("delta");
+
+            int foundVal = -1;
+            bool tryHit = scores.TryGetValue("be" + "ta", out foundVal);
+            int missVal = 777;
+            bool tryMiss = scores.TryGetValue("missing", out missVal);
+
+            int knfCaught = 0;
+            try
+            {
+                int bad = scores["nope"];
+                Console.WriteLine(bad);
+            }
+            catch (KeyNotFoundException)
+            {
+                knfCaught = 1;
+                Console.WriteLine("caught-dict-knf");
+            }
+
+            bool rem1 = scores.Remove("gamma");
+            bool rem2 = scores.Remove("gamma");
+
+            Console.Write("scores=");
+            Console.Write(scores.Count);
+            Console.Write(",");
+            Console.Write(scores["alpha"]);
+            Console.Write(",");
+            Console.Write(foundVal);
+            Console.Write(",");
+            Console.Write(missVal);
+            Console.Write(",");
+            Console.Write(hasAlpha);
+            Console.Write(",");
+            Console.Write(hasDelta);
+            Console.Write(",");
+            Console.Write(tryHit);
+            Console.Write(",");
+            Console.Write(tryMiss);
+            Console.Write(",");
+            Console.Write(rem1);
+            Console.Write(",");
+            Console.WriteLine(rem2);
+
+            // Dictionary<string, string> + Dictionary<string, EntryNode> under GC stress
+            Dictionary<string, string> meta = new Dictionary<string, string>();
+            Dictionary<string, EntryNode> nodes = new Dictionary<string, EntryNode>();
+            for (int i = 0; i < 10; i++)
+            {
+                string k = "key-" + i.ToString();
+                string v = "val-" + (i * 10).ToString();
+                meta.Add(k, v);
+                nodes.Add(k, new EntryNode("node-" + i.ToString(), i * 5));
+            }
+
+            // Allocate heavy cyclic garbage (A <-> B) to trigger multiple mark-sweep GC cycles.
+            for (int g = 0; g < 600; g++)
+            {
+                EntryNode a = new EntryNode("garb-a", g);
+                EntryNode b = new EntryNode("garb-b", -g);
+                a.Peer = b;
+                b.Peer = a;
+                if (a.Score < 0)
+                {
+                    Console.WriteLine(a.Label);
+                }
+            }
+
+            string meta7 = null;
+            bool metaHit = meta.TryGetValue("key-" + "7", out meta7);
+            int nodeScoreSum = 0;
+            for (int i = 0; i < 10; i++)
+            {
+                EntryNode n = nodes["key-" + i.ToString()];
+                nodeScoreSum = nodeScoreSum + n.Score;
+            }
+            string node4Label = nodes["key-4"].Label;
+
+            Console.Write("gc=");
+            Console.Write(meta.Count);
+            Console.Write(",");
+            Console.Write(metaHit);
+            Console.Write(",");
+            Console.Write(meta7);
+            Console.Write(",");
+            Console.Write(node4Label);
+            Console.Write(",");
+            Console.WriteLine(nodeScoreSum);
+
+            scores.Clear();
+            Console.Write("cleared=");
+            Console.WriteLine(scores.Count);
+
+            return (dupCaught == 1
+                && knfCaught == 1
+                && hasAlpha
+                && !hasDelta
+                && tryHit
+                && !tryMiss
+                && foundVal == 25
+                && missVal == 0
+                && rem1
+                && !rem2
+                && metaHit
+                && meta7 == "val-70"
+                && node4Label == "node-4"
+                && nodeScoreSum == 225
+                && scores.Count == 0)
+                ? 0
+                : 21;
+        }
+    }
+}
+"#;
+
+const PHASE6B_SYSTEM_IO_CS: &str = r#"using System;
+using System.IO;
+
+namespace DiffSystemIo
+{
+    public static class Program
+    {
+        public static int Main()
+        {
+            // Pure System.IO.Path manipulations
+            string p2 = Path.Combine("alpha", "beta");
+            string p3 = Path.Combine("alpha", "beta", "archive.tar.gz");
+            string sample = "C:\\work\\sub\\archive.tar.gz";
+            string fn = Path.GetFileName(sample);
+            string stem = Path.GetFileNameWithoutExtension(sample);
+            string ext = Path.GetExtension(sample);
+            string noExt = Path.GetExtension("C:\\work\\sub\\readme");
+            string dirName = Path.GetDirectoryName(sample);
+            string rootDir = Path.GetDirectoryName("C:\\root.txt");
+
+            Console.WriteLine(p2);
+            Console.WriteLine(p3);
+            Console.Write("path=");
+            Console.Write(fn);
+            Console.Write("|");
+            Console.Write(stem);
+            Console.Write("|");
+            Console.Write(ext);
+            Console.Write("|");
+            Console.Write(noExt.Length);
+            Console.Write("|");
+            Console.Write(dirName);
+            Console.Write("|");
+            Console.WriteLine(rootDir);
+
+            // Unique OS temp directory lifecycle cleaned up strictly in `finally`
+            string tempRoot = Path.GetTempPath();
+            bool tempExists = Directory.Exists(tempRoot);
+            string workDir = Path.Combine(tempRoot, "forge_phase6b_diff_io_test");
+            string filePath = Path.Combine(workDir, "sample.txt");
+            string missingPath = Path.Combine(workDir, "never_created.txt");
+
+            bool existsBefore = false;
+            bool existsAfterWrite = false;
+            string readBack = "";
+            bool existsAfterDelete = true;
+            int fnfCaught = 0;
+            int ioBaseCaught = 0;
+
+            try
+            {
+                if (Directory.Exists(workDir))
+                {
+                    Directory.Delete(workDir, true);
+                }
+                Directory.CreateDirectory(workDir);
+                existsBefore = File.Exists(filePath);
+                File.WriteAllText(filePath, "FORGE-IO:");
+                File.AppendAllText(filePath, "Phase6B-OK");
+                existsAfterWrite = File.Exists(filePath);
+                readBack = File.ReadAllText(filePath);
+                File.Delete(filePath);
+                existsAfterDelete = File.Exists(filePath);
+
+                try
+                {
+                    string nope = File.ReadAllText(missingPath);
+                    Console.WriteLine(nope);
+                }
+                catch (FileNotFoundException)
+                {
+                    fnfCaught = 1;
+                    Console.WriteLine("caught-fnf");
+                }
+
+                try
+                {
+                    string nope2 = File.ReadAllText(missingPath);
+                    Console.WriteLine(nope2);
+                }
+                catch (IOException)
+                {
+                    ioBaseCaught = 1;
+                    Console.WriteLine("caught-io-base");
+                }
+            }
+            finally
+            {
+                if (Directory.Exists(workDir))
+                {
+                    Directory.Delete(workDir, true);
+                }
+            }
+
+            bool dirExistsAfterCleanup = Directory.Exists(workDir);
+            Console.Write("io=");
+            Console.Write(tempExists);
+            Console.Write(",");
+            Console.Write(existsBefore);
+            Console.Write(",");
+            Console.Write(existsAfterWrite);
+            Console.Write(",");
+            Console.Write(readBack);
+            Console.Write(",");
+            Console.Write(existsAfterDelete);
+            Console.Write(",");
+            Console.Write(dirExistsAfterCleanup);
+            Console.Write(",");
+            Console.Write(fnfCaught);
+            Console.Write(",");
+            Console.WriteLine(ioBaseCaught);
+
+            return (tempExists
+                && !existsBefore
+                && existsAfterWrite
+                && readBack == "FORGE-IO:Phase6B-OK"
+                && !existsAfterDelete
+                && !dirExistsAfterCleanup
+                && fnfCaught == 1
+                && ioBaseCaught == 1)
+                ? 0
+                : 22;
+        }
+    }
+}
+"#;
+
+const PHASE6B_PINVOKE_KERNEL32_CS: &str = r#"using System;
+using System.Runtime.InteropServices;
+
+namespace DiffPInvokeKernel32
+{
+    public static class NativeMethods
+    {
+        [DllImport("kernel32.dll", ExactSpelling = true)]
+        public static extern int MulDiv(int nNumber, int nNumerator, int nDenominator);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        public static extern int lstrlenW(string lpString);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, EntryPoint = "lstrlen")]
+        public static extern int StrLenUnicodeAuto(string lpString);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Ansi, ExactSpelling = true)]
+        public static extern int lstrlenA(string lpString);
+
+        [DllImport("kernel32.dll", ExactSpelling = true)]
+        public static extern uint GetCurrentProcessId();
+
+        [DllImport("forge_missing_pinvoke_library_phase6b.dll", ExactSpelling = true)]
+        public static extern int MissingDllCall();
+
+        [DllImport("kernel32.dll", EntryPoint = "ForgeMissingKernel32Symbol_Phase6B", ExactSpelling = true)]
+        public static extern int MissingEntryPointCall();
+    }
+
+    public static class Program
+    {
+        public static int Main()
+        {
+            int mul1 = NativeMethods.MulDiv(10, 20, 4);
+            int mul2 = NativeMethods.MulDiv(-7, 6, 2);
+            int wlen = NativeMethods.lstrlenW("FORGE P/Invoke 2026");
+            int wlenAuto = NativeMethods.StrLenUnicodeAuto("Unicode-Probe");
+            int alen = NativeMethods.lstrlenA("FORGE");
+            uint pid = NativeMethods.GetCurrentProcessId();
+            bool pidPositive = pid > 0u;
+
+            Console.Write("pinvoke=");
+            Console.Write(mul1);
+            Console.Write(",");
+            Console.Write(mul2);
+            Console.Write(",");
+            Console.Write(wlen);
+            Console.Write(",");
+            Console.Write(wlenAuto);
+            Console.Write(",");
+            Console.Write(alen);
+            Console.Write(",");
+            Console.WriteLine(pidPositive);
+
+            int dllNotFound = 0;
+            try
+            {
+                int r = NativeMethods.MissingDllCall();
+                Console.WriteLine(r);
+            }
+            catch (DllNotFoundException)
+            {
+                dllNotFound = 1;
+                Console.WriteLine("caught-dll-not-found");
+            }
+
+            int entryNotFound = 0;
+            try
+            {
+                int r = NativeMethods.MissingEntryPointCall();
+                Console.WriteLine(r);
+            }
+            catch (EntryPointNotFoundException)
+            {
+                entryNotFound = 1;
+                Console.WriteLine("caught-entry-point-not-found");
+            }
+
+            return (mul1 == 50
+                && mul2 == -21
+                && wlen == 19
+                && wlenAuto == 13
+                && alen == 5
+                && pidPositive
+                && dllNotFound == 1
+                && entryNotFound == 1)
+                ? 0
+                : 23;
+        }
+    }
+}
+"#;
+
+#[test]
+fn diff_21_dictionary_generic_operations_and_gc_survival_debug_and_release()
+-> Result<(), Box<dyn Error>> {
+    let gc_config = ExecutionConfig::new()
+        .with_max_steps(2_000_000)
+        .with_max_heap_objects(4_096)
+        .with_gc_collection_threshold(Some(64));
+    let runner = DifferentialRunner::new().with_config(gc_config);
+    for config in BuildConfiguration::all() {
+        let outcome = runner.compare_csharp_source(
+            "DiffDictionaryAndGc",
+            PHASE6B_DICTIONARY_AND_GC_CS,
+            config,
+        )?;
+        assert_differential_parity(&outcome)?;
+        assert_eq!(outcome.dotnet_exit_code, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn diff_22_system_io_path_file_and_directory_debug_and_release() -> Result<(), Box<dyn Error>> {
+    struct TempDirCleanup(std::path::PathBuf);
+    impl Drop for TempDirCleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let work_dir = std::env::temp_dir().join("forge_phase6b_diff_io_test");
+    let _guard = TempDirCleanup(work_dir.clone());
+
+    let runner = DifferentialRunner::new();
+    for config in BuildConfiguration::all() {
+        let outcome = runner.compare_csharp_source("DiffSystemIo", PHASE6B_SYSTEM_IO_CS, config)?;
+        assert_differential_parity(&outcome)?;
+        assert_eq!(outcome.dotnet_exit_code, 0);
+        assert!(
+            !work_dir.exists(),
+            "C# finally block should have removed temp directory {}",
+            work_dir.display()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn diff_23_real_windows_kernel32_pinvoke_debug_and_release() -> Result<(), Box<dyn Error>> {
+    let runner = DifferentialRunner::new();
+    for config in BuildConfiguration::all() {
+        let outcome = runner.compare_csharp_source(
+            "DiffPInvokeKernel32",
+            PHASE6B_PINVOKE_KERNEL32_CS,
+            config,
+        )?;
+        assert_differential_parity(&outcome)?;
+        assert_eq!(outcome.dotnet_exit_code, 0);
+        assert!(outcome.forge_stdout.contains("pinvoke=50,-21,19,13,5,True"));
+        assert!(outcome.forge_stdout.contains("caught-dll-not-found"));
+        assert!(
+            outcome
+                .forge_stdout
+                .contains("caught-entry-point-not-found")
+        );
+    }
+    Ok(())
+}

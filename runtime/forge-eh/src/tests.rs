@@ -352,3 +352,59 @@ fn nested_exception_inside_finally_preservation_rule() -> Result<()> {
     ));
     Ok(())
 }
+
+#[test]
+fn phase6b_exception_hierarchy_and_catch_matching() -> Result<()> {
+    let types = TypeTable::builtin_only();
+    let mut heap = GcHeap::new(GcPolicy::default());
+
+    let new_kinds = [
+        BuiltInExceptionKind::KeyNotFoundException,
+        BuiltInExceptionKind::IoException,
+        BuiltInExceptionKind::FileNotFoundException,
+        BuiltInExceptionKind::DirectoryNotFoundException,
+        BuiltInExceptionKind::DllNotFoundException,
+        BuiltInExceptionKind::EntryPointNotFoundException,
+    ];
+    for kind in new_kinds {
+        assert!(is_exception_type(&types, kind.type_id()));
+        assert!(types.is_subtype_of(kind.type_id(), TypeId::SYSTEM_EXCEPTION));
+        assert_eq!(
+            BuiltInExceptionKind::from_type_id(kind.type_id()),
+            Some(kind)
+        );
+        let ex = allocate_exception(&mut heap, &types, kind.type_id(), None)?;
+        assert_eq!(
+            exception_message(&heap, &types, ex)?,
+            kind.default_message()
+        );
+    }
+
+    // FileNotFoundException & DirectoryNotFoundException derive from IOException.
+    assert!(types.is_subtype_of(TypeId::FILE_NOT_FOUND_EXCEPTION, TypeId::IO_EXCEPTION));
+    assert!(types.is_subtype_of(TypeId::DIRECTORY_NOT_FOUND_EXCEPTION, TypeId::IO_EXCEPTION));
+    assert!(!types.is_subtype_of(TypeId::DLL_NOT_FOUND_EXCEPTION, TypeId::IO_EXCEPTION));
+
+    let fnf = allocate_exception(
+        &mut heap,
+        &types,
+        TypeId::FILE_NOT_FOUND_EXCEPTION,
+        Some("missing.txt"),
+    )?;
+    let clauses = [ResolvedClause {
+        kind: ResolvedClauseKind::Catch(TypeId::IO_EXCEPTION),
+        try_offset: 0,
+        try_length: 10,
+        handler_offset: 10,
+        handler_length: 5,
+    }];
+    let frames = [EhFrameView {
+        frame_index: 0,
+        fault_offset: 3,
+        clauses: &clauses,
+    }];
+    let res =
+        ExceptionDispatcher::plan_throw(&frames, TypeId::FILE_NOT_FOUND_EXCEPTION, fnf, &types);
+    assert!(matches!(res, ThrowResolution::Handled(plan) if plan.catch_handler_offset == 10));
+    Ok(())
+}

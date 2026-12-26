@@ -29,6 +29,18 @@ pub enum BuiltInExceptionKind {
     ArgumentOutOfRangeException,
     /// `System.Threading.SynchronizationLockException`.
     SynchronizationLockException,
+    /// `System.Collections.Generic.KeyNotFoundException`.
+    KeyNotFoundException,
+    /// `System.IO.IOException`.
+    IoException,
+    /// `System.IO.FileNotFoundException`.
+    FileNotFoundException,
+    /// `System.IO.DirectoryNotFoundException`.
+    DirectoryNotFoundException,
+    /// `System.DllNotFoundException`.
+    DllNotFoundException,
+    /// `System.EntryPointNotFoundException`.
+    EntryPointNotFoundException,
 }
 
 impl BuiltInExceptionKind {
@@ -46,6 +58,12 @@ impl BuiltInExceptionKind {
             Self::ArgumentNullException => TypeId::ARGUMENT_NULL_EXCEPTION,
             Self::ArgumentOutOfRangeException => TypeId::ARGUMENT_OUT_OF_RANGE_EXCEPTION,
             Self::SynchronizationLockException => TypeId::SYNCHRONIZATION_LOCK_EXCEPTION,
+            Self::KeyNotFoundException => TypeId::KEY_NOT_FOUND_EXCEPTION,
+            Self::IoException => TypeId::IO_EXCEPTION,
+            Self::FileNotFoundException => TypeId::FILE_NOT_FOUND_EXCEPTION,
+            Self::DirectoryNotFoundException => TypeId::DIRECTORY_NOT_FOUND_EXCEPTION,
+            Self::DllNotFoundException => TypeId::DLL_NOT_FOUND_EXCEPTION,
+            Self::EntryPointNotFoundException => TypeId::ENTRY_POINT_NOT_FOUND_EXCEPTION,
         }
     }
 
@@ -63,6 +81,12 @@ impl BuiltInExceptionKind {
             Self::ArgumentNullException => "System.ArgumentNullException",
             Self::ArgumentOutOfRangeException => "System.ArgumentOutOfRangeException",
             Self::SynchronizationLockException => "System.Threading.SynchronizationLockException",
+            Self::KeyNotFoundException => "System.Collections.Generic.KeyNotFoundException",
+            Self::IoException => "System.IO.IOException",
+            Self::FileNotFoundException => "System.IO.FileNotFoundException",
+            Self::DirectoryNotFoundException => "System.IO.DirectoryNotFoundException",
+            Self::DllNotFoundException => "System.DllNotFoundException",
+            Self::EntryPointNotFoundException => "System.EntryPointNotFoundException",
         }
     }
 
@@ -84,6 +108,14 @@ impl BuiltInExceptionKind {
             Self::SynchronizationLockException => {
                 "Object synchronization method was called from an unsynchronized block of code."
             }
+            Self::KeyNotFoundException => "The given key was not present in the dictionary.",
+            Self::IoException => "I/O error occurred.",
+            Self::FileNotFoundException => "Unable to find the specified file.",
+            Self::DirectoryNotFoundException => {
+                "Attempted to access a path that is not on the disk."
+            }
+            Self::DllNotFoundException => "Dll was not found.",
+            Self::EntryPointNotFoundException => "Entry point was not found.",
         }
     }
 
@@ -103,6 +135,14 @@ impl BuiltInExceptionKind {
             ("System.Threading", "SynchronizationLockException") => {
                 Some(Self::SynchronizationLockException)
             }
+            ("System.Collections.Generic", "KeyNotFoundException") => {
+                Some(Self::KeyNotFoundException)
+            }
+            ("System.IO", "IOException") => Some(Self::IoException),
+            ("System.IO", "FileNotFoundException") => Some(Self::FileNotFoundException),
+            ("System.IO", "DirectoryNotFoundException") => Some(Self::DirectoryNotFoundException),
+            ("System", "DllNotFoundException") => Some(Self::DllNotFoundException),
+            ("System", "EntryPointNotFoundException") => Some(Self::EntryPointNotFoundException),
             _ => None,
         }
     }
@@ -121,6 +161,12 @@ impl BuiltInExceptionKind {
             TypeId::ARGUMENT_NULL_EXCEPTION => Some(Self::ArgumentNullException),
             TypeId::ARGUMENT_OUT_OF_RANGE_EXCEPTION => Some(Self::ArgumentOutOfRangeException),
             TypeId::SYNCHRONIZATION_LOCK_EXCEPTION => Some(Self::SynchronizationLockException),
+            TypeId::KEY_NOT_FOUND_EXCEPTION => Some(Self::KeyNotFoundException),
+            TypeId::IO_EXCEPTION => Some(Self::IoException),
+            TypeId::FILE_NOT_FOUND_EXCEPTION => Some(Self::FileNotFoundException),
+            TypeId::DIRECTORY_NOT_FOUND_EXCEPTION => Some(Self::DirectoryNotFoundException),
+            TypeId::DLL_NOT_FOUND_EXCEPTION => Some(Self::DllNotFoundException),
+            TypeId::ENTRY_POINT_NOT_FOUND_EXCEPTION => Some(Self::EntryPointNotFoundException),
             _ => None,
         }
     }

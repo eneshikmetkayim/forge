@@ -250,6 +250,7 @@ dependencies = [
  "forge-eh",
  "forge-foundation",
  "forge-gc",
+ "forge-interop",
  "forge-jit",
  "forge-metadata",
  "forge-pe",
