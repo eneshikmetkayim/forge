@@ -1,16 +1,28 @@
 //! Core `ECMA-335` Partition I & III stack-based `CIL` interpreter engine integrated with
-//! `forge-gc` (non-moving precise mark-sweep GC) and `forge-cts` (CTS types, field layout,
-//! `VTable` dispatch, and static storage with `.cctor`).
+//! `forge-gc` (non-moving precise mark-sweep GC), `forge-cts` (CTS types, field layout,
+//! `VTable` dispatch, closed generics, and static storage with `.cctor`), and `forge-eh`
+//! (two-pass managed exception handling).
 
 use std::collections::{BTreeMap, HashMap};
 
 use forge_cil::{CilDecoder, DecodedInstruction, Instruction};
-use forge_cts::{ObjectIntrinsic, StaticStorage, TypeTable, VTableTarget};
+use forge_cts::{
+    FieldDescriptor, ObjectIntrinsic, StaticStorage, TypeTable, VTableTarget,
+    substitute_element_type,
+};
+use forge_eh::{
+    ActiveCatch, BuiltInExceptionKind, EhFrameView, ExceptionDispatcher, ThrowResolution,
+    UnwindPlan, allocate_exception, exception_message, resolve_clauses, set_exception_message,
+};
 use forge_foundation::{ForgeError, Result};
 use forge_gc::{
-    ArrayElementKind, GcCycleReport, GcHeap, GcRef, GcStats, HeapObject, ManagedValue, TypeId,
+    ArrayElementKind, GcCycleReport, GcHeap, GcRef, GcStats, HeapObject, ManagedValue,
+    MethodHandle, TypeId,
 };
-use forge_metadata::{ElementType, LocalVarSig, Metadata, MetadataToken, MethodSig, TableId};
+use forge_metadata::{
+    ElementType, ExceptionClause, LocalVarSig, Metadata, MetadataToken, MethodSig, MethodSpecSig,
+    TableId,
+};
 use forge_pe::PeImage;
 
 use crate::config::ExecutionConfig;
@@ -43,12 +55,21 @@ struct CompiledMethod {
     name: String,
     signature: MethodSig,
     max_stack: usize,
-    local_defaults: Vec<Value>,
+    local_types: Vec<ElementType>,
     instructions: Vec<CompiledInstruction>,
+    offset_to_index: BTreeMap<usize, usize>,
+    exception_clauses: Vec<ExceptionClause>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ResolvedMethodTarget {
+    method_token: MetadataToken,
+    type_args: Vec<ElementType>,
+    method_args: Vec<ElementType>,
 }
 
 /// Clean-room `ECMA-335` stack-based `CIL` reference interpreter operating over a parsed
-/// [`PeImage`], [`Metadata`], [`TypeTable`], [`StaticStorage`], and [`GcHeap`].
+/// [`PeImage`], [`Metadata`], [`TypeTable`], [`StaticStorage`], [`GcHeap`], and `forge-eh`.
 #[derive(Debug)]
 pub struct Interpreter<'a, H: HostIo> {
     pe: &'a PeImage<'a>,
@@ -60,6 +81,10 @@ pub struct Interpreter<'a, H: HostIo> {
     host_io: H,
     interned_strings: HashMap<MetadataToken, GcRef>,
     method_cache: HashMap<MetadataToken, CompiledMethod>,
+    unwind_stack: Vec<UnwindPlan>,
+    method_targets: Vec<ResolvedMethodTarget>,
+    method_target_cache: HashMap<ResolvedMethodTarget, MethodHandle>,
+    pending_constrained: Option<MetadataToken>,
 }
 
 impl<'a, H: HostIo> Interpreter<'a, H> {
@@ -110,6 +135,10 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
             host_io,
             interned_strings: HashMap::new(),
             method_cache: HashMap::new(),
+            unwind_stack: Vec::new(),
+            method_targets: Vec::new(),
+            method_target_cache: HashMap::new(),
+            pending_constrained: None,
         })
     }
 
@@ -256,8 +285,10 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
             }
             instructions_executed += 1;
 
-            // Advance PC optimistically; branch/cctor-rewind/call/ret update it explicitly.
+            // Record exact instruction byte offset for two-pass EH fault sites, then
+            // advance PC optimistically; branch/cctor-rewind/call/throw/leave/ret update it.
             if let Some(frame) = call_stack.last_mut() {
+                frame.set_last_inst_offset(compiled_inst.decoded.offset);
                 frame.set_pc(frame_pc + 1);
             }
 
@@ -284,6 +315,9 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         let mut roots = Vec::new();
         for frame in call_stack {
             frame.collect_roots(&mut roots);
+        }
+        for plan in &self.unwind_stack {
+            roots.push(plan.exception_ref);
         }
         self.statics.collect_roots(&mut roots);
         roots.extend(self.interned_strings.values().copied());
@@ -367,6 +401,10 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                 let val = frame.load_arg(idx)?;
                 frame.push(val)?;
             }
+            Instruction::LdArgA(idx) => {
+                let frame = current_frame_mut(call_stack)?;
+                frame.push(Value::ArgRef(idx))?;
+            }
             Instruction::StArg(idx) => {
                 let frame = current_frame_mut(call_stack)?;
                 let val = frame.pop()?;
@@ -376,6 +414,10 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                 let frame = current_frame_mut(call_stack)?;
                 let val = frame.load_local(idx)?;
                 frame.push(val)?;
+            }
+            Instruction::LdLocA(idx) => {
+                let frame = current_frame_mut(call_stack)?;
+                frame.push(Value::LocalRef(idx))?;
             }
             Instruction::StLoc(idx) => {
                 let frame = current_frame_mut(call_stack)?;
@@ -395,11 +437,25 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
             | Instruction::Shl
             | Instruction::Shr
             | Instruction::ShrUn => {
-                let frame = current_frame_mut(call_stack)?;
-                let rhs = frame.pop()?;
-                let lhs = frame.pop()?;
-                let result = eval_binary_arithmetic(inst, lhs, rhs, offset)?;
-                frame.push(result)?;
+                let (lhs, rhs) = {
+                    let frame = current_frame_mut(call_stack)?;
+                    let rhs = frame.pop()?;
+                    let lhs = frame.pop()?;
+                    (lhs, rhs)
+                };
+                match eval_binary_arithmetic(inst, lhs, rhs, offset) {
+                    Ok(result) => current_frame_mut(call_stack)?.push(result)?,
+                    Err(ArithError::DivideByZero) => {
+                        self.throw_builtin(
+                            call_stack,
+                            BuiltInExceptionKind::DivideByZeroException,
+                        )?;
+                    }
+                    Err(ArithError::Overflow) => {
+                        self.throw_builtin(call_stack, BuiltInExceptionKind::OverflowException)?;
+                    }
+                    Err(ArithError::Fatal(err)) => return Err(err),
+                }
             }
             Instruction::Neg => {
                 let frame = current_frame_mut(call_stack)?;
@@ -502,7 +558,7 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                 self.execute_call(call_stack, caller_pc, token, offset)?;
             }
             Instruction::CallVirt(token) => {
-                self.execute_callvirt(call_stack, token, offset)?;
+                self.execute_callvirt(call_stack, caller_pc, token, offset)?;
             }
             Instruction::NewObj(token) => {
                 self.execute_newobj(call_stack, caller_pc, token, offset)?;
@@ -529,15 +585,17 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                 self.execute_newarr(call_stack, token, offset)?;
             }
             Instruction::LdLen => {
-                let frame = current_frame_mut(call_stack)?;
-                let arr_val = frame.pop()?;
-                let arr_ref = arr_val.expect_non_null_ref("ldlen")?;
+                let arr_val = current_frame_mut(call_stack)?.pop()?;
+                let Some(arr_ref) = self.expect_non_null_or_throw(call_stack, arr_val, "ldlen")?
+                else {
+                    return Ok(StepOutcome::Continue);
+                };
                 let (_, len) = self.heap.array_info(arr_ref)?;
                 let len_i32 = i32::try_from(len).map_err(|_| {
                     ForgeError::runtime(541, "array length exceeds int32 range")
                         .with_context(format!("offset=0x{offset:04X}"))
                 })?;
-                frame.push(Value::I32(len_i32))?;
+                current_frame_mut(call_stack)?.push(Value::I32(len_i32))?;
             }
             Instruction::LdElemI1
             | Instruction::LdElemU1
@@ -557,6 +615,42 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
             | Instruction::StElemI8
             | Instruction::StElemRef => {
                 self.execute_stelem(call_stack, inst, offset)?;
+            }
+            Instruction::LdElem(token) => {
+                self.execute_ldelem_typed(call_stack, token, offset)?;
+            }
+            Instruction::StElem(token) => {
+                self.execute_stelem_typed(call_stack, token, offset)?;
+            }
+            Instruction::Throw => {
+                self.execute_throw(call_stack)?;
+            }
+            Instruction::Rethrow => {
+                self.execute_rethrow(call_stack, offset)?;
+            }
+            Instruction::Leave(_) => {
+                self.execute_leave(call_stack, compiled_inst, offset)?;
+            }
+            Instruction::EndFinally => {
+                self.execute_endfinally(call_stack, offset)?;
+            }
+            Instruction::Box(token) => {
+                self.execute_box(call_stack, token, offset)?;
+            }
+            Instruction::UnboxAny(token) => {
+                self.execute_unbox_any(call_stack, token, offset)?;
+            }
+            Instruction::LdFtn(token) => {
+                self.execute_ldftn(call_stack, token, offset)?;
+            }
+            Instruction::LdVirtFtn(token) => {
+                self.execute_ldvirtftn(call_stack, token, offset)?;
+            }
+            Instruction::InitObj(token) => {
+                self.execute_initobj(call_stack, token, offset)?;
+            }
+            Instruction::Constrained(token) => {
+                self.pending_constrained = Some(token);
             }
             Instruction::Ret => {
                 return self.execute_ret(call_stack);
@@ -584,105 +678,110 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                     .with_context(format!("offset=0x{offset:04X}"))
                 })?;
 
-                if self.trigger_cctor_if_needed(call_stack, caller_pc, type_id, None)? {
-                    return Ok(());
+                // Delegate constructor (`newobj MyDelegate::.ctor(object, native int)`).
+                if self.types.is_subtype_of(type_id, TypeId::DELEGATE) {
+                    return self.execute_delegate_newobj(call_stack, type_id, offset);
                 }
 
-                // Precise GC safepoint before popping constructor arguments from caller stack.
-                self.maybe_collect_garbage(call_stack, &[])?;
-
-                if call_stack.len() >= self.config.max_call_depth {
-                    return Err(ForgeError::runtime(
-                        514,
-                        format!(
-                            "maximum call depth ({}) exceeded invoking constructor {token}",
-                            self.config.max_call_depth
-                        ),
-                    )
-                    .with_context(format!("offset=0x{offset:04X}, target={token}")));
-                }
-
-                let param_count = {
-                    let callee = self.ensure_compiled(token)?;
-                    if !callee.signature.has_this {
-                        return Err(ForgeError::runtime(
-                            532,
-                            format!(
-                                "newobj target {} must be an instance constructor",
-                                callee.name
-                            ),
-                        )
-                        .with_context(format!("token={token}, offset=0x{offset:04X}")));
-                    }
-                    if callee.signature.generic_param_count > 0 {
-                        return Err(ForgeError::runtime(
-                            533,
-                            format!(
-                                "generic constructors are not yet supported: {}",
-                                callee.name
-                            ),
-                        )
-                        .with_context(format!("token={token}, offset=0x{offset:04X}")));
-                    }
-                    callee.signature.params.len()
-                };
-
-                let mut popped_args = Vec::with_capacity(param_count);
-                {
-                    let caller = current_frame_mut(call_stack)?;
-                    for _ in 0..param_count {
-                        popped_args.push(caller.pop()?);
-                    }
-                }
-                popped_args.reverse();
-
-                let default_fields = self.types.default_instance_fields(type_id)?;
-                let obj_ref = self.heap.alloc_instance(type_id, default_fields)?;
-
-                // Push the allocated reference onto the caller's stack now; `.ctor` returns void,
-                // leaving `Value::ObjectRef(obj_ref)` on top of the caller's stack upon `ret`.
-                current_frame_mut(call_stack)?.push(Value::ObjectRef(obj_ref))?;
-
-                let mut ctor_args = Vec::with_capacity(param_count + 1);
-                ctor_args.push(Value::ObjectRef(obj_ref));
-                ctor_args.extend(popped_args);
-
-                let ctor_frame = self.prepare_frame(token, ctor_args)?;
-                call_stack.push(ctor_frame);
-                Ok(())
+                self.instantiate_and_call_ctor(
+                    call_stack,
+                    caller_pc,
+                    type_id,
+                    token,
+                    Vec::new(),
+                    offset,
+                )
             }
             Some(TableId::MemberRef) => {
                 let member_ref = self.metadata.member_ref(token.row_index())?;
                 let sig = MethodSig::parse(member_ref.signature)?;
-                if member_ref.class.table() == Some(TableId::TypeRef) {
-                    let tr = self.metadata.type_ref(member_ref.class.row_index())?;
-                    if tr.type_namespace == "System"
-                        && tr.type_name == "Object"
-                        && member_ref.name == ".ctor"
-                        && sig.params.is_empty()
-                    {
-                        self.maybe_collect_garbage(call_stack, &[])?;
-                        let obj_ref = self.heap.alloc_instance(TypeId::OBJECT, Vec::new())?;
-                        current_frame_mut(call_stack)?.push(Value::ObjectRef(obj_ref))?;
-                        return Ok(());
+                match member_ref.class.table() {
+                    Some(TableId::TypeRef) => {
+                        let tr = self.metadata.type_ref(member_ref.class.row_index())?;
+                        if tr.type_namespace == "System"
+                            && tr.type_name == "Object"
+                            && member_ref.name == ".ctor"
+                            && sig.params.is_empty()
+                        {
+                            self.maybe_collect_garbage(call_stack, &[])?;
+                            let obj_ref = self.heap.alloc_instance(TypeId::OBJECT, Vec::new())?;
+                            current_frame_mut(call_stack)?.push(Value::ObjectRef(obj_ref))?;
+                            return Ok(());
+                        }
+                        if member_ref.name == ".ctor"
+                            && let Some(ex_kind) = BuiltInExceptionKind::from_namespace_and_name(
+                                tr.type_namespace,
+                                tr.type_name,
+                            )
+                        {
+                            return self.execute_builtin_exception_newobj(
+                                call_stack,
+                                ex_kind,
+                                &sig.params,
+                                offset,
+                            );
+                        }
+                        Err(ForgeError::runtime(
+                            531,
+                            format!(
+                                "unsupported external newobj target: {}.{}::{} (params={:?})",
+                                tr.type_namespace, tr.type_name, member_ref.name, sig.params
+                            ),
+                        )
+                        .with_context(format!("token={token}, offset=0x{offset:04X}")))
                     }
-                    return Err(ForgeError::runtime(
+                    Some(TableId::TypeSpec | TableId::TypeDef) => {
+                        let (cur_type_args, cur_method_args) = {
+                            let frame = current_frame_mut(call_stack)?;
+                            (frame.type_args().to_vec(), frame.method_args().to_vec())
+                        };
+                        let owner_type_id = self.types.resolve_type_token_in_context(
+                            member_ref.class,
+                            self.metadata,
+                            &cur_type_args,
+                            &cur_method_args,
+                        )?;
+                        self.statics.ensure_type(self.types.get(owner_type_id)?);
+
+                        if self.types.is_subtype_of(owner_type_id, TypeId::DELEGATE)
+                            && member_ref.name == ".ctor"
+                        {
+                            return self.execute_delegate_newobj(call_stack, owner_type_id, offset);
+                        }
+
+                        let ctor_token = self
+                            .types
+                            .find_method_on_type(owner_type_id, member_ref.name, &sig)
+                            .ok_or_else(|| {
+                                ForgeError::runtime(
+                                    531,
+                                    format!(
+                                        "cannot resolve generic constructor `{}` on {owner_type_id}",
+                                        member_ref.name
+                                    ),
+                                )
+                                .with_context(format!("token={token}, offset=0x{offset:04X}"))
+                            })?;
+                        let callee_type_args =
+                            self.types.get(owner_type_id)?.generic_type_args.clone();
+                        self.instantiate_and_call_ctor(
+                            call_stack,
+                            caller_pc,
+                            owner_type_id,
+                            ctor_token,
+                            callee_type_args,
+                            offset,
+                        )
+                    }
+                    _ => Err(ForgeError::runtime(
                         531,
                         format!(
-                            "unsupported external newobj target: {}.{}::{} (params={:?})",
-                            tr.type_namespace, tr.type_name, member_ref.name, sig.params
+                            "unsupported newobj MemberRef parent table for `{}` (parent token {})",
+                            member_ref.name, member_ref.class
                         ),
                     )
-                    .with_context(format!("token={token}, offset=0x{offset:04X}")));
+                    .with_context(format!("token={token}, offset=0x{offset:04X}"))),
                 }
-                Err(ForgeError::runtime(
-                    531,
-                    format!(
-                        "unsupported newobj MemberRef parent table for `{}` (parent token {})",
-                        member_ref.name, member_ref.class
-                    ),
-                )
-                .with_context(format!("token={token}, offset=0x{offset:04X}")))
             }
             _ => Err(ForgeError::runtime(
                 530,
@@ -692,13 +791,268 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         }
     }
 
-    fn execute_ldfld(
-        &self,
+    fn execute_delegate_newobj(
+        &mut self,
         call_stack: &mut [CallFrame],
+        delegate_type_id: TypeId,
+        offset: usize,
+    ) -> Result<()> {
+        let (target_val, method_val) = {
+            let caller = current_frame_mut(call_stack)?;
+            let method_val = caller.pop()?;
+            let target_val = caller.pop()?;
+            (target_val, method_val)
+        };
+        let method_handle = match method_val {
+            Value::MethodPtr(h) => h,
+            other => {
+                return Err(ForgeError::runtime(
+                    509,
+                    format!(
+                        "delegate .ctor requires method pointer from ldftn/ldvirtftn, found {other}"
+                    ),
+                )
+                .with_context(format!("offset=0x{offset:04X}")));
+            }
+        };
+        let target = match target_val {
+            Value::Null => None,
+            Value::ObjectRef(r) => Some(r),
+            other => {
+                return Err(ForgeError::runtime(
+                    509,
+                    format!(
+                        "delegate .ctor target must be object reference or null, found {other}"
+                    ),
+                )
+                .with_context(format!("offset=0x{offset:04X}")));
+            }
+        };
+        let extra_roots: Vec<GcRef> = target.into_iter().collect();
+        self.maybe_collect_garbage(call_stack, &extra_roots)?;
+        let del_ref = self
+            .heap
+            .alloc_delegate(delegate_type_id, target, method_handle)?;
+        current_frame_mut(call_stack)?.push(Value::ObjectRef(del_ref))
+    }
+
+    fn execute_builtin_exception_newobj(
+        &mut self,
+        call_stack: &mut [CallFrame],
+        kind: BuiltInExceptionKind,
+        params: &[ElementType],
+        offset: usize,
+    ) -> Result<()> {
+        match params {
+            [] => {
+                self.maybe_collect_garbage(call_stack, &[])?;
+                let ex_ref = allocate_exception(&mut self.heap, &self.types, kind.type_id(), None)?;
+                current_frame_mut(call_stack)?.push(Value::ObjectRef(ex_ref))
+            }
+            [ElementType::String] => {
+                let msg_val = current_frame_mut(call_stack)?.pop()?;
+                let msg_ref = match msg_val {
+                    Value::Null => None,
+                    Value::ObjectRef(r) => Some(r),
+                    other => {
+                        return Err(ForgeError::runtime(
+                            509,
+                            format!(
+                                "exception .ctor(string) expected string or null, found {other}"
+                            ),
+                        )
+                        .with_context(format!("offset=0x{offset:04X}")));
+                    }
+                };
+                let extra_roots: Vec<GcRef> = msg_ref.into_iter().collect();
+                self.maybe_collect_garbage(call_stack, &extra_roots)?;
+                let ex_ref = allocate_exception(&mut self.heap, &self.types, kind.type_id(), None)?;
+                set_exception_message(&mut self.heap, ex_ref, msg_ref)?;
+                current_frame_mut(call_stack)?.push(Value::ObjectRef(ex_ref))
+            }
+            other => Err(ForgeError::runtime(
+                531,
+                format!(
+                    "unsupported built-in exception constructor {}::.ctor({other:?})",
+                    kind.full_name()
+                ),
+            )
+            .with_context(format!("offset=0x{offset:04X}"))),
+        }
+    }
+
+    fn instantiate_and_call_ctor(
+        &mut self,
+        call_stack: &mut Vec<CallFrame>,
+        caller_pc: usize,
+        type_id: TypeId,
+        ctor_token: MetadataToken,
+        type_args: Vec<ElementType>,
+        offset: usize,
+    ) -> Result<()> {
+        if self.trigger_cctor_if_needed(call_stack, caller_pc, type_id, None)? {
+            return Ok(());
+        }
+
+        self.maybe_collect_garbage(call_stack, &[])?;
+
+        if call_stack.len() >= self.config.max_call_depth {
+            return Err(ForgeError::runtime(
+                514,
+                format!(
+                    "maximum call depth ({}) exceeded invoking constructor {ctor_token}",
+                    self.config.max_call_depth
+                ),
+            )
+            .with_context(format!("offset=0x{offset:04X}, target={ctor_token}")));
+        }
+
+        let param_count = {
+            let callee = self.ensure_compiled(ctor_token)?;
+            if !callee.signature.has_this {
+                return Err(ForgeError::runtime(
+                    532,
+                    format!(
+                        "newobj target {} must be an instance constructor",
+                        callee.name
+                    ),
+                )
+                .with_context(format!("token={ctor_token}, offset=0x{offset:04X}")));
+            }
+            callee.signature.params.len()
+        };
+
+        let mut popped_args = Vec::with_capacity(param_count);
+        {
+            let caller = current_frame_mut(call_stack)?;
+            for _ in 0..param_count {
+                popped_args.push(caller.pop()?);
+            }
+        }
+        popped_args.reverse();
+
+        let default_fields = self.types.default_instance_fields(type_id)?;
+        let obj_ref = self.heap.alloc_instance(type_id, default_fields)?;
+
+        current_frame_mut(call_stack)?.push(Value::ObjectRef(obj_ref))?;
+
+        let mut ctor_args = Vec::with_capacity(param_count + 1);
+        ctor_args.push(Value::ObjectRef(obj_ref));
+        ctor_args.extend(popped_args);
+
+        let ctor_frame =
+            self.prepare_frame_with_generics(ctor_token, ctor_args, type_args, Vec::new())?;
+        call_stack.push(ctor_frame);
+        Ok(())
+    }
+
+    fn resolve_field_descriptor(
+        &mut self,
+        call_stack: &[CallFrame],
+        token: MetadataToken,
+        receiver_type: Option<TypeId>,
+        is_static: bool,
+        offset: usize,
+    ) -> Result<FieldDescriptor> {
+        match token.table() {
+            Some(TableId::Field) => {
+                let base = self.types.field_by_token(token)?.clone();
+                if !is_static
+                    && let Some(rt) = receiver_type
+                    && let Ok(rt_desc) = self.types.get(rt)
+                    && let Some(sub) = rt_desc.instance_fields.find_by_token(token)
+                {
+                    return Ok(sub.clone());
+                }
+                if is_static && let Some(frame) = call_stack.last() {
+                    let type_args = frame.type_args();
+                    if !type_args.is_empty()
+                        && let Some(owner_tok) = self.types.get(base.owner_type_id)?.token
+                    {
+                        let closed_id = self.types.instantiate_generic_type(
+                            owner_tok,
+                            type_args.to_vec(),
+                            self.metadata,
+                        )?;
+                        self.statics.ensure_type(self.types.get(closed_id)?);
+                        if let Some(sub) = self
+                            .types
+                            .get(closed_id)?
+                            .static_fields
+                            .iter()
+                            .find(|f| f.token == token)
+                        {
+                            return Ok(sub.clone());
+                        }
+                    }
+                }
+                Ok(base)
+            }
+            Some(TableId::MemberRef) => {
+                let member_ref = self.metadata.member_ref(token.row_index())?;
+                let (type_args, method_args) = call_stack.last().map_or_else(
+                    || (Vec::new(), Vec::new()),
+                    |f| (f.type_args().to_vec(), f.method_args().to_vec()),
+                );
+                let owner_id = self.types.resolve_type_token_in_context(
+                    member_ref.class,
+                    self.metadata,
+                    &type_args,
+                    &method_args,
+                )?;
+                let desc = self.types.get(owner_id)?.clone();
+                self.statics.ensure_type(&desc);
+                if is_static {
+                    desc.static_fields
+                        .iter()
+                        .find(|f| f.name == member_ref.name)
+                        .cloned()
+                        .ok_or_else(|| {
+                            ForgeError::runtime(
+                                547,
+                                format!(
+                                    "unresolved static field `{}` on `{}`",
+                                    member_ref.name, desc.full_name
+                                ),
+                            )
+                            .with_context(format!("token={token}, offset=0x{offset:04X}"))
+                        })
+                } else {
+                    desc.instance_fields
+                        .find_by_name(member_ref.name)
+                        .cloned()
+                        .ok_or_else(|| {
+                            ForgeError::runtime(
+                                547,
+                                format!(
+                                    "unresolved instance field `{}` on `{}`",
+                                    member_ref.name, desc.full_name
+                                ),
+                            )
+                            .with_context(format!("token={token}, offset=0x{offset:04X}"))
+                        })
+                }
+            }
+            _ => Err(
+                ForgeError::runtime(547, format!("unsupported field metadata token {token}"))
+                    .with_context(format!("offset=0x{offset:04X}")),
+            ),
+        }
+    }
+
+    fn execute_ldfld(
+        &mut self,
+        call_stack: &mut Vec<CallFrame>,
         token: MetadataToken,
         offset: usize,
     ) -> Result<()> {
-        let field = self.types.field_by_token(token)?;
+        let obj_val = current_frame_mut(call_stack)?.pop()?;
+        let Some(obj_ref) = self.expect_non_null_or_throw(call_stack, obj_val, "ldfld")? else {
+            return Ok(());
+        };
+        let runtime_type = self.heap.object_type_id(obj_ref)?;
+        let field =
+            self.resolve_field_descriptor(call_stack, token, Some(runtime_type), false, offset)?;
         if field.is_static {
             return Err(ForgeError::runtime(
                 544,
@@ -706,11 +1060,7 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
             )
             .with_context(format!("token={token}, offset=0x{offset:04X}")));
         }
-        let frame = current_frame_mut(call_stack)?;
-        let obj_val = frame.pop()?;
-        let obj_ref = obj_val.expect_non_null_ref("ldfld")?;
-        let runtime_type = self.heap.object_type_id(obj_ref)?;
-        if !self.types.is_subtype_of(runtime_type, field.owner_type_id) {
+        if !self.is_field_owner_compatible(runtime_type, field.owner_type_id) {
             return Err(ForgeError::runtime(
                 545,
                 format!(
@@ -721,16 +1071,27 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
             .with_context(format!("token={token}, offset=0x{offset:04X}")));
         }
         let mv = self.heap.get_field(obj_ref, field.slot_index)?;
-        frame.push(Value::from_managed(mv))
+        current_frame_mut(call_stack)?.push(Value::from_managed(mv))
     }
 
     fn execute_stfld(
         &mut self,
-        call_stack: &mut [CallFrame],
+        call_stack: &mut Vec<CallFrame>,
         token: MetadataToken,
         offset: usize,
     ) -> Result<()> {
-        let field = self.types.field_by_token(token)?.clone();
+        let (obj_val, val) = {
+            let frame = current_frame_mut(call_stack)?;
+            let val = frame.pop()?;
+            let obj_val = frame.pop()?;
+            (obj_val, val)
+        };
+        let Some(obj_ref) = self.expect_non_null_or_throw(call_stack, obj_val, "stfld")? else {
+            return Ok(());
+        };
+        let runtime_type = self.heap.object_type_id(obj_ref)?;
+        let field =
+            self.resolve_field_descriptor(call_stack, token, Some(runtime_type), false, offset)?;
         if field.is_static {
             return Err(ForgeError::runtime(
                 544,
@@ -738,12 +1099,7 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
             )
             .with_context(format!("token={token}, offset=0x{offset:04X}")));
         }
-        let frame = current_frame_mut(call_stack)?;
-        let val = frame.pop()?;
-        let obj_val = frame.pop()?;
-        let obj_ref = obj_val.expect_non_null_ref("stfld")?;
-        let runtime_type = self.heap.object_type_id(obj_ref)?;
-        if !self.types.is_subtype_of(runtime_type, field.owner_type_id) {
+        if !self.is_field_owner_compatible(runtime_type, field.owner_type_id) {
             return Err(ForgeError::runtime(
                 545,
                 format!(
@@ -757,6 +1113,19 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         self.heap.set_field(obj_ref, field.slot_index, mv)
     }
 
+    fn is_field_owner_compatible(&self, runtime_type: TypeId, owner_type: TypeId) -> bool {
+        if self.types.is_subtype_of(runtime_type, owner_type) {
+            return true;
+        }
+        if let Ok(rt_desc) = self.types.get(runtime_type)
+            && let Some(def_id) = rt_desc.generic_def
+            && self.types.is_subtype_of(def_id, owner_type)
+        {
+            return true;
+        }
+        false
+    }
+
     fn execute_ldsfld(
         &mut self,
         call_stack: &mut Vec<CallFrame>,
@@ -764,7 +1133,7 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         token: MetadataToken,
         offset: usize,
     ) -> Result<()> {
-        let field = self.types.field_by_token(token)?.clone();
+        let field = self.resolve_field_descriptor(call_stack, token, None, true, offset)?;
         if !field.is_static {
             return Err(ForgeError::runtime(
                 544,
@@ -786,7 +1155,7 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         token: MetadataToken,
         offset: usize,
     ) -> Result<()> {
-        let field = self.types.field_by_token(token)?.clone();
+        let field = self.resolve_field_descriptor(call_stack, token, None, true, offset)?;
         if !field.is_static {
             return Err(ForgeError::runtime(
                 544,
@@ -803,39 +1172,37 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
     }
 
     fn execute_type_check(
-        &self,
-        call_stack: &mut [CallFrame],
+        &mut self,
+        call_stack: &mut Vec<CallFrame>,
         token: MetadataToken,
         throw_on_failure: bool,
         offset: usize,
     ) -> Result<()> {
-        let frame = current_frame_mut(call_stack)?;
-        let val = frame.pop()?;
+        let (val, type_args, method_args) = {
+            let frame = current_frame_mut(call_stack)?;
+            let val = frame.pop()?;
+            (
+                val,
+                frame.type_args().to_vec(),
+                frame.method_args().to_vec(),
+            )
+        };
         match val {
-            Value::Null => frame.push(Value::Null),
+            Value::Null => current_frame_mut(call_stack)?.push(Value::Null),
             Value::ObjectRef(obj_ref) => {
                 let runtime_type = self.heap.object_type_id(obj_ref)?;
-                let target_type = self.types.resolve_type_token(token, self.metadata)?;
+                let target_type = self.types.resolve_type_token_in_context(
+                    token,
+                    self.metadata,
+                    &type_args,
+                    &method_args,
+                )?;
                 if self.types.is_subtype_of(runtime_type, target_type) {
-                    frame.push(Value::ObjectRef(obj_ref))
+                    current_frame_mut(call_stack)?.push(Value::ObjectRef(obj_ref))
                 } else if throw_on_failure {
-                    let from_name = self
-                        .types
-                        .get(runtime_type)
-                        .map_or("unknown", |d| d.full_name.as_str());
-                    let to_name = self
-                        .types
-                        .get(target_type)
-                        .map_or("unknown", |d| d.full_name.as_str());
-                    Err(ForgeError::runtime(
-                        545,
-                        format!(
-                            "System.InvalidCastException: cannot cast `{from_name}` to `{to_name}`"
-                        ),
-                    )
-                    .with_context(format!("token={token}, offset=0x{offset:04X}")))
+                    self.throw_builtin(call_stack, BuiltInExceptionKind::InvalidCastException)
                 } else {
-                    frame.push(Value::Null)
+                    current_frame_mut(call_stack)?.push(Value::Null)
                 }
             }
             other => Err(ForgeError::runtime(
@@ -848,13 +1215,21 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
 
     fn execute_newarr(
         &mut self,
-        call_stack: &mut [CallFrame],
+        call_stack: &mut Vec<CallFrame>,
         token: MetadataToken,
         offset: usize,
     ) -> Result<()> {
         self.maybe_collect_garbage(call_stack, &[])?;
 
-        let len_val = current_frame_mut(call_stack)?.pop()?;
+        let (len_val, type_args, method_args) = {
+            let frame = current_frame_mut(call_stack)?;
+            let len_val = frame.pop()?;
+            (
+                len_val,
+                frame.type_args().to_vec(),
+                frame.method_args().to_vec(),
+            )
+        };
         let len_i64 = match len_val {
             Value::I32(n) => i64::from(n),
             Value::I64(n) => n,
@@ -867,19 +1242,11 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
             }
         };
         if len_i64 < 0 {
-            return Err(ForgeError::runtime(
-                541,
-                format!("System.OverflowException: negative array length ({len_i64})"),
-            )
-            .with_context(format!("offset=0x{offset:04X}, token={token}")));
+            return self.throw_builtin(call_stack, BuiltInExceptionKind::OverflowException);
         }
-        let len = usize::try_from(len_i64).map_err(|_| {
-            ForgeError::runtime(
-                541,
-                format!("System.OverflowException: array length {len_i64} exceeds usize"),
-            )
-            .with_context(format!("offset=0x{offset:04X}"))
-        })?;
+        let Ok(len) = usize::try_from(len_i64) else {
+            return self.throw_builtin(call_stack, BuiltInExceptionKind::OverflowException);
+        };
         if len > MAX_ARRAY_LENGTH {
             return Err(ForgeError::runtime(
                 541,
@@ -888,61 +1255,68 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
             .with_context(format!("offset=0x{offset:04X}")));
         }
 
-        let elem_kind = self.resolve_array_element_kind(token, offset)?;
+        let elem_ty = self.types.resolve_type_token_to_element_type(
+            token,
+            self.metadata,
+            &type_args,
+            &method_args,
+        )?;
+        let elem_kind = self.element_type_to_array_kind(&elem_ty)?;
         let arr_ref = self.heap.alloc_array(elem_kind, len)?;
         current_frame_mut(call_stack)?.push(Value::ObjectRef(arr_ref))
     }
 
-    fn resolve_array_element_kind(
-        &self,
-        token: MetadataToken,
-        offset: usize,
-    ) -> Result<ArrayElementKind> {
-        match token.table() {
-            Some(TableId::TypeDef) => {
-                let desc = self.types.resolve_type_def(token)?;
-                Ok(ArrayElementKind::Object(desc.id))
+    fn element_type_to_array_kind(&mut self, elem_ty: &ElementType) -> Result<ArrayElementKind> {
+        match elem_ty {
+            ElementType::Boolean => Ok(ArrayElementKind::Bool),
+            ElementType::Char
+            | ElementType::I1
+            | ElementType::U1
+            | ElementType::I2
+            | ElementType::U2
+            | ElementType::I4
+            | ElementType::U4 => Ok(ArrayElementKind::I32),
+            ElementType::I8 | ElementType::U8 | ElementType::IntPtr | ElementType::UIntPtr => {
+                Ok(ArrayElementKind::I64)
             }
-            Some(TableId::TypeRef) => {
-                let tr = self.metadata.type_ref(token.row_index())?;
-                match (tr.type_namespace, tr.type_name) {
-                    ("System", "Boolean") => Ok(ArrayElementKind::Bool),
-                    (
-                        "System",
-                        "SByte" | "Byte" | "Int16" | "UInt16" | "Char" | "Int32" | "UInt32",
-                    ) => Ok(ArrayElementKind::I32),
-                    ("System", "Int64" | "UInt64" | "IntPtr" | "UIntPtr") => {
-                        Ok(ArrayElementKind::I64)
-                    }
-                    ("System", "String") => Ok(ArrayElementKind::String),
-                    ("System", "Object") => Ok(ArrayElementKind::Object(TypeId::OBJECT)),
-                    _ => {
-                        let resolved = self.types.resolve_type_token(token, self.metadata)?;
-                        Ok(ArrayElementKind::Object(resolved))
-                    }
-                }
+            ElementType::String => Ok(ArrayElementKind::String),
+            ElementType::Object => Ok(ArrayElementKind::Object(TypeId::OBJECT)),
+            ElementType::SzArray(_) => Ok(ArrayElementKind::Object(TypeId::ARRAY)),
+            ElementType::Class(_) | ElementType::ValueType(_) | ElementType::GenericInst { .. } => {
+                let id = self
+                    .types
+                    .resolve_element_type_to_type_id(elem_ty, self.metadata)?;
+                Ok(ArrayElementKind::Object(id))
             }
-            Some(TableId::TypeSpec) => Ok(ArrayElementKind::Object(TypeId::ARRAY)),
-            _ => Err(ForgeError::runtime(
+            other => Err(ForgeError::runtime(
                 546,
-                format!("unsupported newarr element type token {token}"),
-            )
-            .with_context(format!("offset=0x{offset:04X}"))),
+                format!("unsupported newarr element type {other:?}"),
+            )),
         }
     }
 
     fn execute_ldelem(
-        &self,
-        call_stack: &mut [CallFrame],
+        &mut self,
+        call_stack: &mut Vec<CallFrame>,
         inst: Instruction,
         offset: usize,
     ) -> Result<()> {
-        let frame = current_frame_mut(call_stack)?;
-        let idx_val = frame.pop()?;
-        let arr_val = frame.pop()?;
-        let arr_ref = arr_val.expect_non_null_ref(&inst.to_string())?;
-        let idx = extract_array_index(idx_val, offset)?;
-        let (elem_kind, mv) = self.heap.get_array_element(arr_ref, idx)?;
+        let (arr_val, idx_val) = {
+            let frame = current_frame_mut(call_stack)?;
+            let idx_val = frame.pop()?;
+            let arr_val = frame.pop()?;
+            (arr_val, idx_val)
+        };
+        let Some(arr_ref) =
+            self.expect_non_null_or_throw(call_stack, arr_val, &inst.to_string())?
+        else {
+            return Ok(());
+        };
+        let (elem_kind, len) = self.heap.array_info(arr_ref)?;
+        let Some(idx) = self.extract_array_index_or_throw(call_stack, idx_val, len, offset)? else {
+            return Ok(());
+        };
+        let (_, mv) = self.heap.get_array_element(arr_ref, idx)?;
 
         let value = match (inst, mv) {
             (Instruction::LdElemI1, ManagedValue::I32(v)) => {
@@ -973,23 +1347,32 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                 .with_context(format!("offset=0x{offset:04X}")));
             }
         };
-        frame.push(value)
+        current_frame_mut(call_stack)?.push(value)
     }
 
     #[allow(clippy::too_many_lines)]
     fn execute_stelem(
         &mut self,
-        call_stack: &mut [CallFrame],
+        call_stack: &mut Vec<CallFrame>,
         inst: Instruction,
         offset: usize,
     ) -> Result<()> {
-        let frame = current_frame_mut(call_stack)?;
-        let val = frame.pop()?;
-        let idx_val = frame.pop()?;
-        let arr_val = frame.pop()?;
-        let arr_ref = arr_val.expect_non_null_ref(&inst.to_string())?;
-        let idx = extract_array_index(idx_val, offset)?;
-        let (elem_kind, _) = self.heap.array_info(arr_ref)?;
+        let (arr_val, idx_val, val) = {
+            let frame = current_frame_mut(call_stack)?;
+            let val = frame.pop()?;
+            let idx_val = frame.pop()?;
+            let arr_val = frame.pop()?;
+            (arr_val, idx_val, val)
+        };
+        let Some(arr_ref) =
+            self.expect_non_null_or_throw(call_stack, arr_val, &inst.to_string())?
+        else {
+            return Ok(());
+        };
+        let (elem_kind, len) = self.heap.array_info(arr_ref)?;
+        let Some(idx) = self.extract_array_index_or_throw(call_stack, idx_val, len, offset)? else {
+            return Ok(());
+        };
 
         let managed = match inst {
             Instruction::StElemI1 => {
@@ -1111,6 +1494,77 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         self.heap.set_array_element(arr_ref, idx, managed)
     }
 
+    fn execute_ldelem_typed(
+        &mut self,
+        call_stack: &mut Vec<CallFrame>,
+        token: MetadataToken,
+        offset: usize,
+    ) -> Result<()> {
+        let (arr_val, idx_val, type_args, method_args) = {
+            let frame = current_frame_mut(call_stack)?;
+            let idx_val = frame.pop()?;
+            let arr_val = frame.pop()?;
+            (
+                arr_val,
+                idx_val,
+                frame.type_args().to_vec(),
+                frame.method_args().to_vec(),
+            )
+        };
+        let Some(arr_ref) = self.expect_non_null_or_throw(call_stack, arr_val, "ldelem")? else {
+            return Ok(());
+        };
+        let (_, len) = self.heap.array_info(arr_ref)?;
+        let Some(idx) = self.extract_array_index_or_throw(call_stack, idx_val, len, offset)? else {
+            return Ok(());
+        };
+        let _elem_ty = self.types.resolve_type_token_to_element_type(
+            token,
+            self.metadata,
+            &type_args,
+            &method_args,
+        )?;
+        let (_, mv) = self.heap.get_array_element(arr_ref, idx)?;
+        current_frame_mut(call_stack)?.push(Value::from_managed(mv))
+    }
+
+    fn execute_stelem_typed(
+        &mut self,
+        call_stack: &mut Vec<CallFrame>,
+        token: MetadataToken,
+        offset: usize,
+    ) -> Result<()> {
+        let (arr_val, idx_val, val, type_args, method_args) = {
+            let frame = current_frame_mut(call_stack)?;
+            let val = frame.pop()?;
+            let idx_val = frame.pop()?;
+            let arr_val = frame.pop()?;
+            (
+                arr_val,
+                idx_val,
+                val,
+                frame.type_args().to_vec(),
+                frame.method_args().to_vec(),
+            )
+        };
+        let Some(arr_ref) = self.expect_non_null_or_throw(call_stack, arr_val, "stelem")? else {
+            return Ok(());
+        };
+        let (_, len) = self.heap.array_info(arr_ref)?;
+        let Some(idx) = self.extract_array_index_or_throw(call_stack, idx_val, len, offset)? else {
+            return Ok(());
+        };
+        let elem_ty = self.types.resolve_type_token_to_element_type(
+            token,
+            self.metadata,
+            &type_args,
+            &method_args,
+        )?;
+        let mv = val.into_managed(&elem_ty)?;
+        self.heap.set_array_element(arr_ref, idx, mv)
+    }
+
+    #[allow(clippy::too_many_lines)]
     fn execute_call(
         &mut self,
         call_stack: &mut Vec<CallFrame>,
@@ -1120,59 +1574,31 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
     ) -> Result<()> {
         match token.table() {
             Some(TableId::MethodDef) => {
-                let (has_this, param_count) = {
-                    let callee = self.ensure_compiled(token)?;
-                    if callee.signature.generic_param_count > 0 {
-                        return Err(ForgeError::runtime(
-                            533,
-                            format!(
-                                "generic method calls are not yet supported: {}",
-                                callee.name
-                            ),
-                        )
-                        .with_context(format!("token={token}, offset=0x{offset:04X}")));
-                    }
-                    (callee.signature.has_this, callee.signature.params.len())
-                };
-
-                if !has_this
-                    && let Some(owner_type) = self.types.method_owner(token)
-                    && self.trigger_cctor_if_needed(
-                        call_stack,
-                        caller_pc,
-                        owner_type,
-                        Some(token),
-                    )?
+                // Delegate `Invoke` via non-virtual `call` (rare, e.g. sealed delegate call).
+                if let Some(owner_type) = self.types.method_owner(token)
+                    && self.types.is_subtype_of(owner_type, TypeId::DELEGATE)
+                    && let Some(desc) = self.types.method_descriptor(token)
+                    && desc.name == "Invoke"
                 {
-                    return Ok(());
+                    let param_count = desc.signature.params.len();
+                    return self.invoke_delegate(call_stack, caller_pc, param_count, offset);
                 }
-
-                if call_stack.len() >= self.config.max_call_depth {
-                    return Err(ForgeError::runtime(
-                        514,
-                        format!(
-                            "maximum call depth ({}) exceeded calling {token}",
-                            self.config.max_call_depth
-                        ),
-                    )
-                    .with_context(format!("offset=0x{offset:04X}, target={token}")));
-                }
-
-                let total_args = param_count + usize::from(has_this);
-                let mut args = Vec::with_capacity(total_args);
-                {
-                    let caller = current_frame_mut(call_stack)?;
-                    for _ in 0..total_args {
-                        args.push(caller.pop()?);
-                    }
-                }
-                args.reverse();
-
-                let new_frame = self.prepare_frame(token, args)?;
-                call_stack.push(new_frame);
-                Ok(())
+                self.invoke_method_def(call_stack, caller_pc, token, Vec::new(), Vec::new(), offset)
             }
-            Some(TableId::MemberRef) => self.invoke_member_ref(call_stack, token, false, offset),
+            Some(TableId::MethodSpec) => {
+                let target = self.resolve_method_spec(call_stack, token, offset)?;
+                self.invoke_method_def(
+                    call_stack,
+                    caller_pc,
+                    target.method_token,
+                    target.type_args,
+                    target.method_args,
+                    offset,
+                )
+            }
+            Some(TableId::MemberRef) => {
+                self.invoke_member_ref(call_stack, caller_pc, token, false, offset)
+            }
             _ => Err(ForgeError::runtime(
                 530,
                 format!("unsupported call target metadata token {token}"),
@@ -1181,30 +1607,81 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         }
     }
 
+    fn invoke_method_def(
+        &mut self,
+        call_stack: &mut Vec<CallFrame>,
+        caller_pc: usize,
+        token: MetadataToken,
+        type_args: Vec<ElementType>,
+        method_args: Vec<ElementType>,
+        offset: usize,
+    ) -> Result<()> {
+        let (has_this, param_count) = {
+            let callee = self.ensure_compiled(token)?;
+            (callee.signature.has_this, callee.signature.params.len())
+        };
+
+        if !has_this
+            && let Some(owner_type) = self.types.method_owner(token)
+            && self.trigger_cctor_if_needed(call_stack, caller_pc, owner_type, Some(token))?
+        {
+            return Ok(());
+        }
+
+        if call_stack.len() >= self.config.max_call_depth {
+            return Err(ForgeError::runtime(
+                514,
+                format!(
+                    "maximum call depth ({}) exceeded calling {token}",
+                    self.config.max_call_depth
+                ),
+            )
+            .with_context(format!("offset=0x{offset:04X}, target={token}")));
+        }
+
+        let total_args = param_count + usize::from(has_this);
+        let mut args = Vec::with_capacity(total_args);
+        {
+            let caller = current_frame_mut(call_stack)?;
+            for _ in 0..total_args {
+                args.push(caller.pop()?);
+            }
+        }
+        args.reverse();
+
+        let new_frame = self.prepare_frame_with_generics(token, args, type_args, method_args)?;
+        call_stack.push(new_frame);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_lines)]
     fn execute_callvirt(
         &mut self,
         call_stack: &mut Vec<CallFrame>,
+        caller_pc: usize,
         token: MetadataToken,
         offset: usize,
     ) -> Result<()> {
+        let constrained_token = self.pending_constrained.take();
+
         match token.table() {
             Some(TableId::MethodDef) => {
+                // Delegate `Invoke` via `callvirt` (`op(x, y)`).
+                if let Some(owner_type) = self.types.method_owner(token)
+                    && self.types.is_subtype_of(owner_type, TypeId::DELEGATE)
+                    && let Some(desc) = self.types.method_descriptor(token)
+                    && desc.name == "Invoke"
+                {
+                    let param_count = desc.signature.params.len();
+                    return self.invoke_delegate(call_stack, caller_pc, param_count, offset);
+                }
+
                 let param_count = {
                     let declared = self.ensure_compiled(token)?;
                     if !declared.signature.has_this {
                         return Err(ForgeError::runtime(
                             532,
                             format!("callvirt cannot target static method {}", declared.name),
-                        )
-                        .with_context(format!("token={token}, offset=0x{offset:04X}")));
-                    }
-                    if declared.signature.generic_param_count > 0 {
-                        return Err(ForgeError::runtime(
-                            533,
-                            format!(
-                                "generic virtual calls are not yet supported: {}",
-                                declared.name
-                            ),
                         )
                         .with_context(format!("token={token}, offset=0x{offset:04X}")));
                     }
@@ -1221,9 +1698,18 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                 }
                 args.reverse();
 
-                let receiver_ref = args[0].expect_non_null_ref("callvirt")?;
+                if let Some(ctok) = constrained_token {
+                    args[0] = self.materialize_constrained_receiver(call_stack, args[0], ctok)?;
+                }
+
+                let Some(receiver_ref) =
+                    self.expect_non_null_or_throw(call_stack, args[0], "callvirt")?
+                else {
+                    return Ok(());
+                };
                 let runtime_type = self.heap.object_type_id(receiver_ref)?;
                 let target = self.types.resolve_virtual_call(runtime_type, token)?;
+                let runtime_type_args = self.types.get(runtime_type)?.generic_type_args.clone();
 
                 match target {
                     VTableTarget::MethodDef(resolved_token) => {
@@ -1239,7 +1725,12 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                                 "offset=0x{offset:04X}, target={resolved_token}"
                             )));
                         }
-                        let new_frame = self.prepare_frame(resolved_token, args)?;
+                        let new_frame = self.prepare_frame_with_generics(
+                            resolved_token,
+                            args,
+                            runtime_type_args,
+                            Vec::new(),
+                        )?;
                         call_stack.push(new_frame);
                         Ok(())
                     }
@@ -1251,12 +1742,186 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                     ),
                 }
             }
-            Some(TableId::MemberRef) => self.invoke_member_ref(call_stack, token, true, offset),
+            Some(TableId::MethodSpec) => {
+                let target = self.resolve_method_spec(call_stack, token, offset)?;
+                let param_count = self
+                    .ensure_compiled(target.method_token)?
+                    .signature
+                    .params
+                    .len();
+                let mut args = Vec::with_capacity(param_count + 1);
+                {
+                    let caller = current_frame_mut(call_stack)?;
+                    for _ in 0..=param_count {
+                        args.push(caller.pop()?);
+                    }
+                }
+                args.reverse();
+                if let Some(ctok) = constrained_token {
+                    args[0] = self.materialize_constrained_receiver(call_stack, args[0], ctok)?;
+                }
+                let Some(receiver_ref) =
+                    self.expect_non_null_or_throw(call_stack, args[0], "callvirt")?
+                else {
+                    return Ok(());
+                };
+                let runtime_type = self.heap.object_type_id(receiver_ref)?;
+                let resolved_tok = match self
+                    .types
+                    .resolve_virtual_call(runtime_type, target.method_token)?
+                {
+                    VTableTarget::MethodDef(tok) => tok,
+                    VTableTarget::Intrinsic(intr) => {
+                        return self.execute_object_intrinsic(
+                            call_stack,
+                            intr,
+                            receiver_ref,
+                            &args[1..],
+                        );
+                    }
+                };
+                let new_frame = self.prepare_frame_with_generics(
+                    resolved_tok,
+                    args,
+                    target.type_args,
+                    target.method_args,
+                )?;
+                call_stack.push(new_frame);
+                Ok(())
+            }
+            Some(TableId::MemberRef) => {
+                if let Some(ctok) = constrained_token {
+                    self.pending_constrained = Some(ctok);
+                }
+                self.invoke_member_ref(call_stack, caller_pc, token, true, offset)
+            }
             _ => Err(ForgeError::runtime(
                 530,
                 format!("unsupported callvirt target metadata token {token}"),
             )
             .with_context(format!("offset=0x{offset:04X}, token={token}"))),
+        }
+    }
+
+    fn invoke_delegate(
+        &mut self,
+        call_stack: &mut Vec<CallFrame>,
+        caller_pc: usize,
+        param_count: usize,
+        offset: usize,
+    ) -> Result<()> {
+        let mut popped = Vec::with_capacity(param_count);
+        let receiver_val = {
+            let caller = current_frame_mut(call_stack)?;
+            for _ in 0..param_count {
+                popped.push(caller.pop()?);
+            }
+            caller.pop()?
+        };
+        popped.reverse();
+
+        let Some(del_ref) =
+            self.expect_non_null_or_throw(call_stack, receiver_val, "delegate Invoke")?
+        else {
+            return Ok(());
+        };
+        let (_, bound_target, method_handle) = self.heap.get_delegate(del_ref)?;
+        let target = self
+            .method_targets
+            .get(usize::try_from(method_handle.raw()).unwrap_or(usize::MAX))
+            .cloned()
+            .ok_or_else(|| {
+                ForgeError::runtime(
+                    531,
+                    format!("unresolved delegate target handle {method_handle}"),
+                )
+                .with_context(format!("offset=0x{offset:04X}"))
+            })?;
+
+        let callee_has_this = self
+            .ensure_compiled(target.method_token)?
+            .signature
+            .has_this;
+        if !callee_has_this
+            && let Some(owner_type) = self.types.method_owner(target.method_token)
+            && self.trigger_cctor_if_needed(
+                call_stack,
+                caller_pc,
+                owner_type,
+                Some(target.method_token),
+            )?
+        {
+            // Push popped args + delegate back onto caller stack so instruction re-executes cleanly after `.cctor`.
+            let caller = current_frame_mut(call_stack)?;
+            caller.push(receiver_val)?;
+            for arg in popped {
+                caller.push(arg)?;
+            }
+            return Ok(());
+        }
+
+        if call_stack.len() >= self.config.max_call_depth {
+            return Err(ForgeError::runtime(
+                514,
+                format!(
+                    "maximum call depth ({}) exceeded invoking delegate target {}",
+                    self.config.max_call_depth, target.method_token
+                ),
+            )
+            .with_context(format!("offset=0x{offset:04X}")));
+        }
+
+        let mut final_args = Vec::with_capacity(popped.len() + usize::from(callee_has_this));
+        if callee_has_this {
+            match bound_target {
+                Some(t) => final_args.push(Value::ObjectRef(t)),
+                None => final_args.push(Value::Null),
+            }
+        }
+        final_args.extend(popped);
+
+        let frame = self.prepare_frame_with_generics(
+            target.method_token,
+            final_args,
+            target.type_args,
+            target.method_args,
+        )?;
+        call_stack.push(frame);
+        Ok(())
+    }
+
+    fn materialize_constrained_receiver(
+        &mut self,
+        call_stack: &mut [CallFrame],
+        addr_val: Value,
+        constrained_tok: MetadataToken,
+    ) -> Result<Value> {
+        let (raw_val, type_args, method_args) = {
+            let frame = current_frame_mut(call_stack)?;
+            let val = match addr_val {
+                Value::LocalRef(idx) => frame.load_local(idx)?,
+                Value::ArgRef(idx) => frame.load_arg(idx)?,
+                other => other,
+            };
+            (
+                val,
+                frame.type_args().to_vec(),
+                frame.method_args().to_vec(),
+            )
+        };
+        let elem = self.types.resolve_type_token_to_element_type(
+            constrained_tok,
+            self.metadata,
+            &type_args,
+            &method_args,
+        )?;
+        if let Some(box_ty) = primitive_box_type_id(&elem) {
+            let mv = raw_val.into_managed(&elem)?;
+            self.maybe_collect_garbage(call_stack, &[])?;
+            let boxed = self.heap.alloc_boxed(box_ty, mv)?;
+            Ok(Value::ObjectRef(boxed))
+        } else {
+            Ok(raw_val)
         }
     }
 
@@ -1283,6 +1948,11 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                             self.heap.get_string(other_ref),
                         ) {
                             s1 == s2
+                        } else if let (Ok((t1, v1)), Ok((t2, v2))) = (
+                            self.heap.get_boxed(receiver),
+                            self.heap.get_boxed(other_ref),
+                        ) {
+                            t1 == t2 && v1 == v2
                         } else {
                             false
                         }
@@ -1305,7 +1975,10 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
     ) -> Result<GcRef> {
         let display_name = match self.heap.get(receiver)? {
             HeapObject::String(_) => return Ok(receiver),
-            HeapObject::Instance { type_id, .. } => self.types.get(*type_id)?.full_name.clone(),
+            HeapObject::Instance { type_id, .. } | HeapObject::Delegate { type_id, .. } => {
+                self.types.get(*type_id)?.full_name.clone()
+            }
+            HeapObject::Boxed { type_id, value } => format_boxed_value(*type_id, *value),
             HeapObject::Array { element_kind, .. } => match element_kind {
                 ArrayElementKind::Bool => String::from("System.Boolean[]"),
                 ArrayElementKind::I32 => String::from("System.Int32[]"),
@@ -1328,44 +2001,43 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         let mut frame = call_stack.pop().ok_or_else(|| {
             ForgeError::runtime(515, "interpreter internal error: empty call stack on ret")
         })?;
-        let compiled = self.compiled_method(frame.method_token())?;
-        let is_void = compiled.signature.return_type == ElementType::Void;
+        let return_type = frame.return_type().clone();
+        let method_name = frame.method_name().to_owned();
+        let method_token = frame.method_token();
+        let is_void = return_type == ElementType::Void;
 
         let return_value = if is_void {
             if frame.stack_depth() != 0 {
                 return Err(ForgeError::runtime(
                     516,
                     format!(
-                        "void method {} returned with {} leftover stack value(s)",
-                        compiled.name,
+                        "void method {method_name} returned with {} leftover stack value(s)",
                         frame.stack_depth()
                     ),
                 )
-                .with_context(format!("token={}", compiled.token)));
+                .with_context(format!("token={method_token}")));
             }
             None
         } else {
             let value = frame.pop()?;
-            if !value.is_compatible_with(&compiled.signature.return_type) {
+            if !value.is_compatible_with(&return_type) {
                 return Err(ForgeError::runtime(
                     519,
                     format!(
-                        "method {} return value {value} does not match signature {:?}",
-                        compiled.name, compiled.signature.return_type
+                        "method {method_name} return value {value} does not match signature {return_type:?}"
                     ),
                 )
-                .with_context(format!("token={}", compiled.token)));
+                .with_context(format!("token={method_token}")));
             }
             if frame.stack_depth() != 0 {
                 return Err(ForgeError::runtime(
                     516,
                     format!(
-                        "method {} returned with {} extra stack value(s)",
-                        compiled.name,
+                        "method {method_name} returned with {} extra stack value(s)",
                         frame.stack_depth()
                     ),
                 )
-                .with_context(format!("token={}", compiled.token)));
+                .with_context(format!("token={method_token}")));
             }
             Some(value)
         };
@@ -1412,12 +2084,121 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
     fn invoke_member_ref(
         &mut self,
         call_stack: &mut Vec<CallFrame>,
+        caller_pc: usize,
         token: MetadataToken,
         is_virtual: bool,
         offset: usize,
     ) -> Result<()> {
+        let constrained_token = self.pending_constrained.take();
         let member_ref = self.metadata.member_ref(token.row_index())?;
         let sig = MethodSig::parse(member_ref.signature)?;
+
+        // Intra-assembly generic or TypeDef MemberRef (`Box<int>::GetValue`, `Func<int, int>::Invoke`, etc.).
+        if matches!(
+            member_ref.class.table(),
+            Some(TableId::TypeSpec | TableId::TypeDef)
+        ) {
+            let (cur_type_args, cur_method_args) = {
+                let frame = current_frame_mut(call_stack)?;
+                (frame.type_args().to_vec(), frame.method_args().to_vec())
+            };
+            let owner_type_id = self.types.resolve_type_token_in_context(
+                member_ref.class,
+                self.metadata,
+                &cur_type_args,
+                &cur_method_args,
+            )?;
+            self.statics.ensure_type(self.types.get(owner_type_id)?);
+
+            if self.types.is_subtype_of(owner_type_id, TypeId::DELEGATE)
+                && member_ref.name == "Invoke"
+            {
+                return self.invoke_delegate(call_stack, caller_pc, sig.params.len(), offset);
+            }
+
+            let target_method_tok = self
+                .types
+                .find_method_on_type(owner_type_id, member_ref.name, &sig)
+                .ok_or_else(|| {
+                    ForgeError::runtime(
+                        531,
+                        format!(
+                            "cannot resolve MemberRef `{}` on type {owner_type_id}",
+                            member_ref.name
+                        ),
+                    )
+                    .with_context(format!("token={token}, offset=0x{offset:04X}"))
+                })?;
+            let callee_type_args = self.types.get(owner_type_id)?.generic_type_args.clone();
+
+            if !is_virtual || !sig.has_this {
+                return self.invoke_method_def(
+                    call_stack,
+                    caller_pc,
+                    target_method_tok,
+                    callee_type_args,
+                    Vec::new(),
+                    offset,
+                );
+            }
+
+            let total_args = sig.params.len() + 1;
+            let mut args = Vec::with_capacity(total_args);
+            {
+                let caller = current_frame_mut(call_stack)?;
+                for _ in 0..total_args {
+                    args.push(caller.pop()?);
+                }
+            }
+            args.reverse();
+            if let Some(ctok) = constrained_token {
+                args[0] = self.materialize_constrained_receiver(call_stack, args[0], ctok)?;
+            }
+            let Some(receiver_ref) =
+                self.expect_non_null_or_throw(call_stack, args[0], "callvirt")?
+            else {
+                return Ok(());
+            };
+            let runtime_type = self.heap.object_type_id(receiver_ref)?;
+            let runtime_type_args = self.types.get(runtime_type)?.generic_type_args.clone();
+            let final_type_args = if runtime_type_args.is_empty() {
+                callee_type_args
+            } else {
+                runtime_type_args
+            };
+            match self
+                .types
+                .resolve_virtual_call(runtime_type, target_method_tok)?
+            {
+                VTableTarget::MethodDef(resolved_tok) => {
+                    if call_stack.len() >= self.config.max_call_depth {
+                        return Err(ForgeError::runtime(
+                            514,
+                            format!(
+                                "maximum call depth ({}) exceeded calling {resolved_tok}",
+                                self.config.max_call_depth
+                            ),
+                        ));
+                    }
+                    let frame = self.prepare_frame_with_generics(
+                        resolved_tok,
+                        args,
+                        final_type_args,
+                        Vec::new(),
+                    )?;
+                    call_stack.push(frame);
+                    return Ok(());
+                }
+                VTableTarget::Intrinsic(intr) => {
+                    return self.execute_object_intrinsic(
+                        call_stack,
+                        intr,
+                        receiver_ref,
+                        &args[1..],
+                    );
+                }
+            }
+        }
 
         if member_ref.class.table() != Some(TableId::TypeRef) {
             return Err(ForgeError::runtime(
@@ -1437,8 +2218,88 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
             format!("{}.{}", type_ref.type_namespace, type_ref.type_name)
         };
 
-        // Instance MemberRef intrinsics (`System.Object`, `System.String`).
+        // Instance MemberRef intrinsics (`System.Object`, `System.String`, `System.Exception`).
         if sig.has_this && sig.generic_param_count == 0 {
+            // Built-in exception constructors (`base()` / `base(string)` inside derived exception `.ctor`).
+            if member_ref.name == ".ctor"
+                && BuiltInExceptionKind::from_namespace_and_name(
+                    type_ref.type_namespace,
+                    type_ref.type_name,
+                )
+                .is_some()
+            {
+                match sig.params.as_slice() {
+                    [] => {
+                        let _this = current_frame_mut(call_stack)?.pop()?;
+                        return Ok(());
+                    }
+                    [ElementType::String] => {
+                        let (this_val, msg_val) = {
+                            let caller = current_frame_mut(call_stack)?;
+                            let msg = caller.pop()?;
+                            let this = caller.pop()?;
+                            (this, msg)
+                        };
+                        let Some(this_ref) = self.expect_non_null_or_throw(
+                            call_stack,
+                            this_val,
+                            "System.Exception::.ctor(string)",
+                        )?
+                        else {
+                            return Ok(());
+                        };
+                        let msg_ref = match msg_val {
+                            Value::Null => None,
+                            Value::ObjectRef(r) => Some(r),
+                            other => {
+                                return Err(ForgeError::runtime(
+                                    509,
+                                    format!(
+                                        "System.Exception::.ctor(string) expected string or null, found {other}"
+                                    ),
+                                ));
+                            }
+                        };
+                        set_exception_message(&mut self.heap, this_ref, msg_ref)?;
+                        return Ok(());
+                    }
+                    _ => {}
+                }
+            }
+
+            // `System.Exception::get_Message()`
+            if member_ref.name == "get_Message"
+                && sig.params.is_empty()
+                && sig.return_type == ElementType::String
+                && BuiltInExceptionKind::from_namespace_and_name(
+                    type_ref.type_namespace,
+                    type_ref.type_name,
+                )
+                .is_some()
+            {
+                let this_val = current_frame_mut(call_stack)?.pop()?;
+                let Some(this_ref) = self.expect_non_null_or_throw(
+                    call_stack,
+                    this_val,
+                    "System.Exception::get_Message",
+                )?
+                else {
+                    return Ok(());
+                };
+                if let Ok(ManagedValue::Object(existing_msg)) = self
+                    .heap
+                    .get_field(this_ref, forge_cts::EXCEPTION_MESSAGE_FIELD_SLOT)
+                {
+                    current_frame_mut(call_stack)?.push(Value::ObjectRef(existing_msg))?;
+                    return Ok(());
+                }
+                let text = exception_message(&self.heap, &self.types, this_ref)?;
+                self.maybe_collect_garbage(call_stack, &[this_ref])?;
+                let msg_ref = self.heap.alloc_string(text)?;
+                current_frame_mut(call_stack)?.push(Value::ObjectRef(msg_ref))?;
+                return Ok(());
+            }
+
             match (
                 type_ref.type_namespace,
                 type_ref.type_name,
@@ -1451,8 +2312,19 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                     return Ok(());
                 }
                 ("System", "Object", "ToString", [], ElementType::String) => {
-                    let this_val = current_frame_mut(call_stack)?.pop()?;
-                    let this_ref = this_val.expect_non_null_ref("System.Object::ToString")?;
+                    let mut this_val = current_frame_mut(call_stack)?.pop()?;
+                    if let Some(ctok) = constrained_token {
+                        this_val =
+                            self.materialize_constrained_receiver(call_stack, this_val, ctok)?;
+                    }
+                    let Some(this_ref) = self.expect_non_null_or_throw(
+                        call_stack,
+                        this_val,
+                        "System.Object::ToString",
+                    )?
+                    else {
+                        return Ok(());
+                    };
                     if is_virtual {
                         let runtime_type = self.heap.object_type_id(this_ref)?;
                         match self
@@ -1469,9 +2341,13 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                                         ),
                                     ));
                                 }
-                                let frame = self.prepare_frame(
+                                let rt_type_args =
+                                    self.types.get(runtime_type)?.generic_type_args.clone();
+                                let frame = self.prepare_frame_with_generics(
                                     override_tok,
                                     vec![Value::ObjectRef(this_ref)],
+                                    rt_type_args,
+                                    Vec::new(),
                                 )?;
                                 call_stack.push(frame);
                                 return Ok(());
@@ -1494,13 +2370,24 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                     );
                 }
                 ("System", "Object", "Equals", [ElementType::Object], ElementType::Boolean) => {
-                    let (this_val, other_val) = {
+                    let (mut this_val, other_val) = {
                         let caller = current_frame_mut(call_stack)?;
                         let other = caller.pop()?;
                         let this = caller.pop()?;
                         (this, other)
                     };
-                    let this_ref = this_val.expect_non_null_ref("System.Object::Equals")?;
+                    if let Some(ctok) = constrained_token {
+                        this_val =
+                            self.materialize_constrained_receiver(call_stack, this_val, ctok)?;
+                    }
+                    let Some(this_ref) = self.expect_non_null_or_throw(
+                        call_stack,
+                        this_val,
+                        "System.Object::Equals",
+                    )?
+                    else {
+                        return Ok(());
+                    };
                     if is_virtual {
                         let runtime_type = self.heap.object_type_id(this_ref)?;
                         if let VTableTarget::MethodDef(override_tok) = self
@@ -1530,8 +2417,19 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                     );
                 }
                 ("System", "Object", "GetHashCode", [], ElementType::I4) => {
-                    let this_val = current_frame_mut(call_stack)?.pop()?;
-                    let this_ref = this_val.expect_non_null_ref("System.Object::GetHashCode")?;
+                    let mut this_val = current_frame_mut(call_stack)?.pop()?;
+                    if let Some(ctok) = constrained_token {
+                        this_val =
+                            self.materialize_constrained_receiver(call_stack, this_val, ctok)?;
+                    }
+                    let Some(this_ref) = self.expect_non_null_or_throw(
+                        call_stack,
+                        this_val,
+                        "System.Object::GetHashCode",
+                    )?
+                    else {
+                        return Ok(());
+                    };
                     if is_virtual {
                         let runtime_type = self.heap.object_type_id(this_ref)?;
                         if let VTableTarget::MethodDef(override_tok) = self
@@ -1561,7 +2459,14 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                 }
                 ("System", "String", "get_Length", [], ElementType::I4) => {
                     let this_val = current_frame_mut(call_stack)?.pop()?;
-                    let this_ref = this_val.expect_non_null_ref("System.String::get_Length")?;
+                    let Some(this_ref) = self.expect_non_null_or_throw(
+                        call_stack,
+                        this_val,
+                        "System.String::get_Length",
+                    )?
+                    else {
+                        return Ok(());
+                    };
                     let utf16_len = self.heap.get_string(this_ref)?.encode_utf16().count();
                     let len_i32 = i32::try_from(utf16_len)
                         .map_err(|_| ForgeError::runtime(541, "string length exceeds int32"))?;
@@ -1575,7 +2480,14 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                         let this = caller.pop()?;
                         (this, other)
                     };
-                    let this_ref = this_val.expect_non_null_ref("System.String::Equals")?;
+                    let Some(this_ref) = self.expect_non_null_or_throw(
+                        call_stack,
+                        this_val,
+                        "System.String::Equals",
+                    )?
+                    else {
+                        return Ok(());
+                    };
                     let lhs = self.heap.get_string(this_ref)?;
                     let eq = match other_val {
                         Value::Null => false,
@@ -1836,6 +2748,59 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                     "System",
                     "String",
                     "Concat",
+                    [ElementType::Object, ElementType::Object],
+                    ElementType::String,
+                ) => {
+                    self.maybe_collect_garbage(call_stack, &[])?;
+                    let (lhs_val, rhs_val) = {
+                        let caller = current_frame_mut(call_stack)?;
+                        let rhs = caller.pop()?;
+                        let lhs = caller.pop()?;
+                        (lhs, rhs)
+                    };
+                    let lhs = self.format_object_value_to_string(call_stack, lhs_val)?;
+                    let rhs = self.format_object_value_to_string(call_stack, rhs_val)?;
+                    let mut combined = String::with_capacity(lhs.len() + rhs.len());
+                    combined.push_str(&lhs);
+                    combined.push_str(&rhs);
+                    let id = self.heap.alloc_string(combined)?;
+                    current_frame_mut(call_stack)?.push(Value::ObjectRef(id))?;
+                    return Ok(());
+                }
+                (
+                    "System",
+                    "String",
+                    "Concat",
+                    [
+                        ElementType::Object,
+                        ElementType::Object,
+                        ElementType::Object,
+                    ],
+                    ElementType::String,
+                ) => {
+                    self.maybe_collect_garbage(call_stack, &[])?;
+                    let (s1_val, s2_val, s3_val) = {
+                        let caller = current_frame_mut(call_stack)?;
+                        let s3 = caller.pop()?;
+                        let s2 = caller.pop()?;
+                        let s1 = caller.pop()?;
+                        (s1, s2, s3)
+                    };
+                    let s1 = self.format_object_value_to_string(call_stack, s1_val)?;
+                    let s2 = self.format_object_value_to_string(call_stack, s2_val)?;
+                    let s3 = self.format_object_value_to_string(call_stack, s3_val)?;
+                    let mut combined = String::with_capacity(s1.len() + s2.len() + s3.len());
+                    combined.push_str(&s1);
+                    combined.push_str(&s2);
+                    combined.push_str(&s3);
+                    let id = self.heap.alloc_string(combined)?;
+                    current_frame_mut(call_stack)?.push(Value::ObjectRef(id))?;
+                    return Ok(());
+                }
+                (
+                    "System",
+                    "String",
+                    "Concat",
                     [ElementType::SzArray(inner)],
                     ElementType::String,
                 ) if **inner == ElementType::String => {
@@ -1952,12 +2917,630 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         Ok(gc_ref)
     }
 
+    fn format_object_value_to_string(
+        &mut self,
+        call_stack: &[CallFrame],
+        value: Value,
+    ) -> Result<String> {
+        match value {
+            Value::Null => Ok(String::new()),
+            Value::ObjectRef(id) => {
+                let str_ref = self.default_object_to_string(call_stack, id)?;
+                Ok(self.heap.get_string(str_ref)?.to_owned())
+            }
+            Value::I32(v) => Ok(v.to_string()),
+            Value::I64(v) => Ok(v.to_string()),
+            other => Err(ForgeError::runtime(
+                509,
+                format!("cannot format value {other} as string"),
+            )),
+        }
+    }
+
+    fn expect_non_null_or_throw(
+        &mut self,
+        call_stack: &mut Vec<CallFrame>,
+        value: Value,
+        context: &str,
+    ) -> Result<Option<GcRef>> {
+        match value {
+            Value::ObjectRef(r) => Ok(Some(r)),
+            Value::Null => {
+                self.throw_builtin(call_stack, BuiltInExceptionKind::NullReferenceException)?;
+                Ok(None)
+            }
+            other => Err(ForgeError::runtime(
+                509,
+                format!("expected managed object reference in {context}, found {other}"),
+            )),
+        }
+    }
+
+    fn extract_array_index_or_throw(
+        &mut self,
+        call_stack: &mut Vec<CallFrame>,
+        idx_val: Value,
+        array_len: usize,
+        offset: usize,
+    ) -> Result<Option<usize>> {
+        let raw = match idx_val {
+            Value::I32(i) => i64::from(i),
+            Value::I64(i) => i,
+            other => {
+                return Err(ForgeError::runtime(
+                    509,
+                    format!("array index must be an integer, found {other}"),
+                )
+                .with_context(format!("offset=0x{offset:04X}")));
+            }
+        };
+        if raw < 0 {
+            self.throw_builtin(call_stack, BuiltInExceptionKind::IndexOutOfRangeException)?;
+            return Ok(None);
+        }
+        let Ok(idx) = usize::try_from(raw) else {
+            self.throw_builtin(call_stack, BuiltInExceptionKind::IndexOutOfRangeException)?;
+            return Ok(None);
+        };
+        if idx >= array_len {
+            self.throw_builtin(call_stack, BuiltInExceptionKind::IndexOutOfRangeException)?;
+            return Ok(None);
+        }
+        Ok(Some(idx))
+    }
+
+    fn instruction_index_for_offset(
+        &self,
+        method_token: MetadataToken,
+        byte_offset: u32,
+    ) -> Result<usize> {
+        let compiled = self.compiled_method(method_token)?;
+        let off = usize::try_from(byte_offset).map_err(|_| {
+            ForgeError::runtime(
+                563,
+                format!("EH byte offset 0x{byte_offset:04X} exceeds usize"),
+            )
+        })?;
+        compiled.offset_to_index.get(&off).copied().ok_or_else(|| {
+            ForgeError::runtime(
+                563,
+                format!(
+                    "EH target byte offset 0x{byte_offset:04X} is not an instruction boundary in {}",
+                    compiled.name
+                ),
+            )
+            .with_context(format!("token={method_token}"))
+        })
+    }
+
+    fn throw_builtin(
+        &mut self,
+        call_stack: &mut Vec<CallFrame>,
+        kind: BuiltInExceptionKind,
+    ) -> Result<()> {
+        self.maybe_collect_garbage(call_stack, &[])?;
+        let ex_ref = allocate_exception(
+            &mut self.heap,
+            &self.types,
+            kind.type_id(),
+            Some(kind.default_message()),
+        )?;
+        self.dispatch_managed_exception(call_stack, ex_ref)
+    }
+
+    fn dispatch_managed_exception(
+        &mut self,
+        call_stack: &mut Vec<CallFrame>,
+        ex_ref: GcRef,
+    ) -> Result<()> {
+        let thrown_type = self.heap.object_type_id(ex_ref)?;
+        let views: Vec<EhFrameView<'_>> = call_stack
+            .iter()
+            .enumerate()
+            .map(|(idx, frame)| EhFrameView {
+                frame_index: idx,
+                fault_offset: u32::try_from(frame.last_inst_offset()).unwrap_or(u32::MAX),
+                clauses: frame.resolved_clauses(),
+            })
+            .collect();
+
+        match ExceptionDispatcher::plan_throw(&views, thrown_type, ex_ref, &self.types) {
+            ThrowResolution::Unhandled {
+                exception_ref,
+                exception_type,
+            } => {
+                let type_name = self
+                    .types
+                    .get(exception_type)
+                    .map_or("System.Exception", |d| d.full_name.as_str());
+                let msg = exception_message(&self.heap, &self.types, exception_ref)?;
+                Err(ForgeError::runtime(560, format!("{type_name}: {msg}")))
+            }
+            ThrowResolution::Handled(plan) => {
+                while let Some(outer) = self.unwind_stack.last() {
+                    if ExceptionDispatcher::should_preserve_outer_unwind(outer, &plan) {
+                        break;
+                    }
+                    let _ = self.unwind_stack.pop();
+                }
+                self.unwind_stack.push(plan);
+                self.resume_unwind(call_stack)
+            }
+        }
+    }
+
+    fn resume_unwind(&mut self, call_stack: &mut Vec<CallFrame>) -> Result<()> {
+        let Some(mut plan) = self.unwind_stack.pop() else {
+            return Err(ForgeError::runtime(
+                561,
+                "endfinally executed with no active exception unwind plan",
+            ));
+        };
+
+        if let Some(next_handler) = plan.pending_handlers.pop_front() {
+            while call_stack.len() > next_handler.frame_index + 1 {
+                let _ = call_stack.pop();
+            }
+            let target_token = call_stack
+                .get(next_handler.frame_index)
+                .ok_or_else(|| ForgeError::runtime(515, "unwind target frame missing"))?
+                .method_token();
+            let handler_pc =
+                self.instruction_index_for_offset(target_token, next_handler.handler_offset)?;
+            if let Some(frame) = call_stack.get_mut(next_handler.frame_index) {
+                frame.clear_stack();
+                frame.clear_leave_stack();
+                frame.set_pc(handler_pc);
+            }
+            plan.active_handler = Some(next_handler);
+            self.unwind_stack.push(plan);
+            return Ok(());
+        }
+
+        // All intervening `Finally`/`Fault` handlers have completed; enter the matched `Catch`!
+        while call_stack.len() > plan.catch_frame_index + 1 {
+            let _ = call_stack.pop();
+        }
+        let catch_token = call_stack
+            .get(plan.catch_frame_index)
+            .ok_or_else(|| ForgeError::runtime(515, "catch target frame missing"))?
+            .method_token();
+        let catch_pc = self.instruction_index_for_offset(catch_token, plan.catch_handler_offset)?;
+        if let Some(frame) = call_stack.get_mut(plan.catch_frame_index) {
+            frame.clear_stack();
+            frame.clear_leave_stack();
+            frame.prune_catches_outside(plan.catch_handler_offset);
+            frame.push_active_catch(ActiveCatch {
+                exception_ref: plan.exception_ref,
+                handler_offset: plan.catch_handler_offset,
+                handler_length: plan.catch_handler_length,
+            });
+            frame.push(Value::ObjectRef(plan.exception_ref))?;
+            frame.set_pc(catch_pc);
+        }
+        Ok(())
+    }
+
+    fn execute_throw(&mut self, call_stack: &mut Vec<CallFrame>) -> Result<()> {
+        let ex_val = current_frame_mut(call_stack)?.pop()?;
+        match ex_val {
+            Value::Null => {
+                self.throw_builtin(call_stack, BuiltInExceptionKind::NullReferenceException)
+            }
+            Value::ObjectRef(ex_ref) => self.dispatch_managed_exception(call_stack, ex_ref),
+            other => Err(ForgeError::runtime(
+                509,
+                format!("throw requires managed exception object reference, found {other}"),
+            )),
+        }
+    }
+
+    fn execute_rethrow(&mut self, call_stack: &mut Vec<CallFrame>, offset: usize) -> Result<()> {
+        let offset_u32 = u32::try_from(offset).unwrap_or(u32::MAX);
+        let ex_ref = current_frame_mut(call_stack)?
+            .innermost_catch_at(offset_u32)
+            .ok_or_else(|| {
+                ForgeError::runtime(562, "rethrow executed outside of an active catch handler")
+                    .with_context(format!("offset=0x{offset:04X}"))
+            })?;
+        self.dispatch_managed_exception(call_stack, ex_ref)
+    }
+
+    fn execute_leave(
+        &mut self,
+        call_stack: &mut [CallFrame],
+        compiled_inst: CompiledInstruction,
+        offset: usize,
+    ) -> Result<()> {
+        let target_index = require_branch_target(compiled_inst)?;
+        let target_offset = compiled_inst
+            .decoded
+            .branch_target()?
+            .ok_or_else(|| ForgeError::runtime(520, "missing branch target for leave"))?;
+        let leave_u32 = u32::try_from(offset).unwrap_or(u32::MAX);
+        let target_u32 = u32::try_from(target_offset).unwrap_or(u32::MAX);
+
+        let (method_token, mut plan) = {
+            let frame = current_frame_mut(call_stack)?;
+            frame.clear_stack();
+            let plan =
+                ExceptionDispatcher::plan_leave(frame.resolved_clauses(), leave_u32, target_u32);
+            (frame.method_token(), plan)
+        };
+
+        if let Some(first_finally) = plan.pending_finally_offsets.pop_front() {
+            let fin_pc = self.instruction_index_for_offset(method_token, first_finally)?;
+            let frame = current_frame_mut(call_stack)?;
+            frame.leave_stack_mut().push(plan);
+            frame.set_pc(fin_pc);
+        } else {
+            let frame = current_frame_mut(call_stack)?;
+            frame.prune_catches_outside(target_u32);
+            frame.set_pc(target_index);
+        }
+        Ok(())
+    }
+
+    fn execute_endfinally(&mut self, call_stack: &mut Vec<CallFrame>, offset: usize) -> Result<()> {
+        let (method_token, next_action) = {
+            let frame = current_frame_mut(call_stack)?;
+            let tok = frame.method_token();
+            let action = if let Some(top_leave) = frame.leave_stack_mut().last_mut() {
+                if let Some(next_fin) = top_leave.pending_finally_offsets.pop_front() {
+                    Some((next_fin, false))
+                } else {
+                    let done = frame.leave_stack_mut().pop();
+                    done.map(|plan| (plan.target_offset, true))
+                }
+            } else {
+                None
+            };
+            (tok, action)
+        };
+
+        if let Some((target_byte_offset, is_final_target)) = next_action {
+            let target_pc = self.instruction_index_for_offset(method_token, target_byte_offset)?;
+            let frame = current_frame_mut(call_stack)?;
+            frame.clear_stack();
+            if is_final_target {
+                frame.prune_catches_outside(target_byte_offset);
+            }
+            frame.set_pc(target_pc);
+            return Ok(());
+        }
+
+        if !self.unwind_stack.is_empty() {
+            return self.resume_unwind(call_stack);
+        }
+
+        Err(ForgeError::runtime(
+            561,
+            "endfinally executed with no active leave or exception unwind",
+        )
+        .with_context(format!("offset=0x{offset:04X}")))
+    }
+
+    fn execute_box(
+        &mut self,
+        call_stack: &mut [CallFrame],
+        token: MetadataToken,
+        offset: usize,
+    ) -> Result<()> {
+        let (val, type_args, method_args) = {
+            let frame = current_frame_mut(call_stack)?;
+            let val = frame.pop()?;
+            (
+                val,
+                frame.type_args().to_vec(),
+                frame.method_args().to_vec(),
+            )
+        };
+        let elem_ty = self.types.resolve_type_token_to_element_type(
+            token,
+            self.metadata,
+            &type_args,
+            &method_args,
+        )?;
+        if let Some(boxed_type_id) = primitive_box_type_id(&elem_ty) {
+            let mv = val.into_managed(&elem_ty)?;
+            self.maybe_collect_garbage(call_stack, &[])?;
+            let boxed_ref = self.heap.alloc_boxed(boxed_type_id, mv)?;
+            current_frame_mut(call_stack)?.push(Value::ObjectRef(boxed_ref))
+        } else {
+            // ECMA-335 III.4.1: `box` on a reference type leaves the reference unchanged.
+            match val {
+                Value::Null | Value::ObjectRef(_) => current_frame_mut(call_stack)?.push(val),
+                other => Err(ForgeError::runtime(
+                    509,
+                    format!("box on reference type {elem_ty:?} expected object ref, found {other}"),
+                )
+                .with_context(format!("token={token}, offset=0x{offset:04X}"))),
+            }
+        }
+    }
+
+    fn execute_unbox_any(
+        &mut self,
+        call_stack: &mut Vec<CallFrame>,
+        token: MetadataToken,
+        offset: usize,
+    ) -> Result<()> {
+        let (val, type_args, method_args) = {
+            let frame = current_frame_mut(call_stack)?;
+            let val = frame.pop()?;
+            (
+                val,
+                frame.type_args().to_vec(),
+                frame.method_args().to_vec(),
+            )
+        };
+        let elem_ty = self.types.resolve_type_token_to_element_type(
+            token,
+            self.metadata,
+            &type_args,
+            &method_args,
+        )?;
+        if let Some(expected_type_id) = primitive_box_type_id(&elem_ty) {
+            match val {
+                Value::Null => {
+                    self.throw_builtin(call_stack, BuiltInExceptionKind::NullReferenceException)
+                }
+                Value::ObjectRef(obj_ref) => match self.heap.get(obj_ref)? {
+                    HeapObject::Boxed { type_id, value } if *type_id == expected_type_id => {
+                        let stack_val = Value::from_managed(*value);
+                        current_frame_mut(call_stack)?.push(stack_val)
+                    }
+                    _ => self.throw_builtin(call_stack, BuiltInExceptionKind::InvalidCastException),
+                },
+                other => Err(ForgeError::runtime(
+                    509,
+                    format!("unbox.any requires boxed object reference, found {other}"),
+                )
+                .with_context(format!("token={token}, offset=0x{offset:04X}"))),
+            }
+        } else {
+            // ECMA-335 III.4.33: `unbox.any` on a reference type behaves like `castclass`.
+            match val {
+                Value::Null => current_frame_mut(call_stack)?.push(Value::Null),
+                Value::ObjectRef(obj_ref) => {
+                    let runtime_type = self.heap.object_type_id(obj_ref)?;
+                    let target_type = self
+                        .types
+                        .resolve_element_type_to_type_id(&elem_ty, self.metadata)?;
+                    if self.types.is_subtype_of(runtime_type, target_type) {
+                        current_frame_mut(call_stack)?.push(Value::ObjectRef(obj_ref))
+                    } else {
+                        self.throw_builtin(call_stack, BuiltInExceptionKind::InvalidCastException)
+                    }
+                }
+                other => Err(ForgeError::runtime(
+                    509,
+                    format!("unbox.any on reference type expected object ref, found {other}"),
+                )
+                .with_context(format!("token={token}, offset=0x{offset:04X}"))),
+            }
+        }
+    }
+
+    fn execute_ldftn(
+        &mut self,
+        call_stack: &mut [CallFrame],
+        token: MetadataToken,
+        offset: usize,
+    ) -> Result<()> {
+        let target = self.resolve_function_token(call_stack, token, offset)?;
+        let handle = self.intern_method_target(target)?;
+        current_frame_mut(call_stack)?.push(Value::MethodPtr(handle))
+    }
+
+    fn execute_ldvirtftn(
+        &mut self,
+        call_stack: &mut Vec<CallFrame>,
+        token: MetadataToken,
+        offset: usize,
+    ) -> Result<()> {
+        let obj_val = current_frame_mut(call_stack)?.pop()?;
+        let Some(obj_ref) = self.expect_non_null_or_throw(call_stack, obj_val, "ldvirtftn")? else {
+            return Ok(());
+        };
+        let declared = self.resolve_function_token(call_stack, token, offset)?;
+        let runtime_type = self.heap.object_type_id(obj_ref)?;
+        let resolved_tok = match self
+            .types
+            .resolve_virtual_call(runtime_type, declared.method_token)?
+        {
+            VTableTarget::MethodDef(tok) => tok,
+            VTableTarget::Intrinsic(intr) => {
+                return Err(ForgeError::runtime(
+                    531,
+                    format!(
+                        "ldvirtftn targeting built-in Object intrinsic `{}` is not yet supported",
+                        intr.method_name()
+                    ),
+                )
+                .with_context(format!("token={token}, offset=0x{offset:04X}")));
+            }
+        };
+        let runtime_type_args = self.types.get(runtime_type)?.generic_type_args.clone();
+        let type_args = if runtime_type_args.is_empty() {
+            declared.type_args
+        } else {
+            runtime_type_args
+        };
+        let handle = self.intern_method_target(ResolvedMethodTarget {
+            method_token: resolved_tok,
+            type_args,
+            method_args: declared.method_args,
+        })?;
+        current_frame_mut(call_stack)?.push(Value::MethodPtr(handle))
+    }
+
+    fn execute_initobj(
+        &mut self,
+        call_stack: &mut [CallFrame],
+        token: MetadataToken,
+        offset: usize,
+    ) -> Result<()> {
+        let (addr, type_args, method_args) = {
+            let frame = current_frame_mut(call_stack)?;
+            let addr = frame.pop()?;
+            (
+                addr,
+                frame.type_args().to_vec(),
+                frame.method_args().to_vec(),
+            )
+        };
+        let elem_ty = self.types.resolve_type_token_to_element_type(
+            token,
+            self.metadata,
+            &type_args,
+            &method_args,
+        )?;
+        let default_val = Value::default_for_element_type(&elem_ty)?;
+        let frame = current_frame_mut(call_stack)?;
+        match addr {
+            Value::LocalRef(idx) => frame.store_local(idx, default_val),
+            Value::ArgRef(idx) => frame.store_arg(idx, default_val),
+            other => Err(ForgeError::runtime(
+                509,
+                format!("initobj expected local/arg managed address, found {other}"),
+            )
+            .with_context(format!("token={token}, offset=0x{offset:04X}"))),
+        }
+    }
+
+    fn resolve_function_token(
+        &mut self,
+        call_stack: &[CallFrame],
+        token: MetadataToken,
+        offset: usize,
+    ) -> Result<ResolvedMethodTarget> {
+        match token.table() {
+            Some(TableId::MethodDef) => Ok(ResolvedMethodTarget {
+                method_token: token,
+                type_args: Vec::new(),
+                method_args: Vec::new(),
+            }),
+            Some(TableId::MethodSpec) => self.resolve_method_spec(call_stack, token, offset),
+            Some(TableId::MemberRef) => {
+                let member_ref = self.metadata.member_ref(token.row_index())?;
+                let sig = MethodSig::parse(member_ref.signature)?;
+                let (cur_type_args, cur_method_args) = call_stack.last().map_or_else(
+                    || (Vec::new(), Vec::new()),
+                    |f| (f.type_args().to_vec(), f.method_args().to_vec()),
+                );
+                let owner_id = self.types.resolve_type_token_in_context(
+                    member_ref.class,
+                    self.metadata,
+                    &cur_type_args,
+                    &cur_method_args,
+                )?;
+                let method_token = self
+                    .types
+                    .find_method_on_type(owner_id, member_ref.name, &sig)
+                    .ok_or_else(|| {
+                        ForgeError::runtime(
+                            531,
+                            format!(
+                                "cannot resolve function pointer target `{}` on {owner_id}",
+                                member_ref.name
+                            ),
+                        )
+                        .with_context(format!("token={token}, offset=0x{offset:04X}"))
+                    })?;
+                let type_args = self.types.get(owner_id)?.generic_type_args.clone();
+                Ok(ResolvedMethodTarget {
+                    method_token,
+                    type_args,
+                    method_args: Vec::new(),
+                })
+            }
+            _ => Err(ForgeError::runtime(
+                530,
+                format!("unsupported ldftn/ldvirtftn metadata token {token}"),
+            )
+            .with_context(format!("offset=0x{offset:04X}"))),
+        }
+    }
+
+    fn resolve_method_spec(
+        &mut self,
+        call_stack: &[CallFrame],
+        token: MetadataToken,
+        offset: usize,
+    ) -> Result<ResolvedMethodTarget> {
+        let row = self.metadata.method_spec(token.row_index())?;
+        let ms_sig = MethodSpecSig::parse(row.instantiation)?;
+        let (cur_type_args, cur_method_args) = call_stack.last().map_or_else(
+            || (Vec::new(), Vec::new()),
+            |f| (f.type_args().to_vec(), f.method_args().to_vec()),
+        );
+        let mut callee_method_args = Vec::with_capacity(ms_sig.type_args.len());
+        for arg in &ms_sig.type_args {
+            callee_method_args.push(substitute_element_type(
+                arg,
+                &cur_type_args,
+                &cur_method_args,
+            )?);
+        }
+
+        match row.method.table() {
+            Some(TableId::MethodDef) => Ok(ResolvedMethodTarget {
+                method_token: row.method,
+                type_args: Vec::new(),
+                method_args: callee_method_args,
+            }),
+            Some(TableId::MemberRef) => {
+                let mut base = self.resolve_function_token(call_stack, row.method, offset)?;
+                base.method_args = callee_method_args;
+                Ok(base)
+            }
+            _ => Err(ForgeError::runtime(
+                530,
+                format!(
+                    "unsupported MethodSpec underlying method token {}",
+                    row.method
+                ),
+            )
+            .with_context(format!("token={token}, offset=0x{offset:04X}"))),
+        }
+    }
+
+    fn intern_method_target(&mut self, target: ResolvedMethodTarget) -> Result<MethodHandle> {
+        if let Some(&existing) = self.method_target_cache.get(&target) {
+            return Ok(existing);
+        }
+        let idx = u32::try_from(self.method_targets.len()).map_err(|_| {
+            ForgeError::runtime(531, "delegate method handle table exceeded u32 capacity")
+        })?;
+        let handle = MethodHandle::from_raw(idx);
+        self.method_targets.push(target.clone());
+        self.method_target_cache.insert(target, handle);
+        Ok(handle)
+    }
+
     fn prepare_frame(&mut self, token: MetadataToken, args: Vec<Value>) -> Result<CallFrame> {
-        let compiled = self.ensure_compiled(token)?;
-        if compiled.signature.generic_param_count > 0 {
+        self.prepare_frame_with_generics(token, args, Vec::new(), Vec::new())
+    }
+
+    fn prepare_frame_with_generics(
+        &mut self,
+        token: MetadataToken,
+        args: Vec<Value>,
+        type_args: Vec<ElementType>,
+        method_args: Vec<ElementType>,
+    ) -> Result<CallFrame> {
+        let compiled = self.ensure_compiled(token)?.clone();
+        let expected_generic_count =
+            usize::try_from(compiled.signature.generic_param_count).unwrap_or(usize::MAX);
+        if expected_generic_count != method_args.len() {
             return Err(ForgeError::runtime(
                 533,
-                format!("cannot invoke generic method {}", compiled.name),
+                format!(
+                    "generic arity mismatch invoking {}: expected {expected_generic_count} method type args, got {}",
+                    compiled.name,
+                    method_args.len()
+                ),
             )
             .with_context(format!("token={token}")));
         }
@@ -1994,12 +3577,13 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
             &args[..]
         };
 
-        for (idx, (arg, expected_ty)) in param_slice
+        for (idx, (arg, raw_ty)) in param_slice
             .iter()
             .zip(&compiled.signature.params)
             .enumerate()
         {
-            if !arg.is_compatible_with(expected_ty) {
+            let expected_ty = substitute_element_type(raw_ty, &type_args, &method_args)?;
+            if !arg.is_compatible_with(&expected_ty) {
                 return Err(ForgeError::runtime(
                     535,
                     format!(
@@ -2011,13 +3595,31 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
             }
         }
 
+        let return_type =
+            substitute_element_type(&compiled.signature.return_type, &type_args, &method_args)?;
+
+        let mut local_defaults = Vec::with_capacity(compiled.local_types.len());
+        for raw_local_ty in &compiled.local_types {
+            let sub_ty = substitute_element_type(raw_local_ty, &type_args, &method_args)?;
+            local_defaults.push(Value::default_for_element_type(&sub_ty)?);
+        }
+
+        let resolved_clauses = resolve_clauses(
+            &compiled.exception_clauses,
+            &mut self.types,
+            self.metadata,
+            &type_args,
+            &method_args,
+        )?;
+
         Ok(CallFrame::new(
             compiled.token,
-            compiled.name.clone(),
+            compiled.name,
             args,
-            compiled.local_defaults.clone(),
+            local_defaults,
             compiled.max_stack,
-        ))
+        )
+        .with_context(type_args, method_args, return_type, resolved_clauses))
     }
 
     fn compiled_method(&self, token: MetadataToken) -> Result<&CompiledMethod> {
@@ -2103,7 +3705,7 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
             });
         }
 
-        let local_defaults = if body.local_var_sig_token.is_null() {
+        let local_types = if body.local_var_sig_token.is_null() {
             Vec::new()
         } else {
             if body.local_var_sig_token.table() != Some(TableId::StandAloneSig) {
@@ -2119,12 +3721,7 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
             let stand_alone = self
                 .metadata
                 .stand_alone_sig(body.local_var_sig_token.row_index())?;
-            let local_sig = LocalVarSig::parse(stand_alone.signature)?;
-            let mut defaults = Vec::with_capacity(local_sig.locals.len());
-            for local_ty in &local_sig.locals {
-                defaults.push(Value::default_for_element_type(local_ty)?);
-            }
-            defaults
+            LocalVarSig::parse(stand_alone.signature)?.locals
         };
 
         Ok(CompiledMethod {
@@ -2132,8 +3729,10 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
             name: row.name.to_owned(),
             signature,
             max_stack: usize::from(body.max_stack),
-            local_defaults,
+            local_types,
             instructions,
+            offset_to_index,
+            exception_clauses: body.exception_clauses,
         })
     }
 }
@@ -2141,6 +3740,50 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
 enum StepOutcome {
     Continue,
     Returned(Option<Value>),
+}
+
+enum ArithError {
+    DivideByZero,
+    Overflow,
+    Fatal(ForgeError),
+}
+
+const fn primitive_box_type_id(elem: &ElementType) -> Option<TypeId> {
+    match elem {
+        ElementType::Boolean => Some(TypeId::BOOLEAN),
+        ElementType::Char => Some(TypeId::CHAR),
+        ElementType::I1 => Some(TypeId::SBYTE),
+        ElementType::U1 => Some(TypeId::BYTE),
+        ElementType::I2 => Some(TypeId::INT16),
+        ElementType::U2 => Some(TypeId::UINT16),
+        ElementType::I4 => Some(TypeId::INT32),
+        ElementType::U4 => Some(TypeId::UINT32),
+        ElementType::I8 => Some(TypeId::INT64),
+        ElementType::U8 => Some(TypeId::UINT64),
+        ElementType::IntPtr => Some(TypeId::INT_PTR),
+        ElementType::UIntPtr => Some(TypeId::UINT_PTR),
+        _ => None,
+    }
+}
+
+fn format_boxed_value(type_id: TypeId, value: ManagedValue) -> String {
+    match (type_id, value) {
+        (TypeId::CHAR, ManagedValue::I32(v)) => {
+            char::from_u32(v.cast_unsigned()).map_or_else(|| v.to_string(), |c| c.to_string())
+        }
+        (TypeId::UINT32, ManagedValue::I32(v)) => v.cast_unsigned().to_string(),
+        (TypeId::UINT64 | TypeId::UINT_PTR, ManagedValue::I64(v)) => v.cast_unsigned().to_string(),
+        (_, ManagedValue::I32(v)) => v.to_string(),
+        (_, ManagedValue::I64(v)) => v.to_string(),
+        (_, ManagedValue::Bool(b)) => {
+            if b {
+                String::from("True")
+            } else {
+                String::from("False")
+            }
+        }
+        (_, other) => other.to_string(),
+    }
 }
 
 fn current_frame_mut(call_stack: &mut [CallFrame]) -> Result<&mut CallFrame> {
@@ -2161,34 +3804,6 @@ fn require_branch_target(compiled_inst: CompiledInstruction) -> Result<usize> {
     })
 }
 
-fn extract_array_index(idx_val: Value, offset: usize) -> Result<usize> {
-    let raw = match idx_val {
-        Value::I32(i) => i64::from(i),
-        Value::I64(i) => i,
-        other => {
-            return Err(ForgeError::runtime(
-                509,
-                format!("array index must be an integer, found {other}"),
-            )
-            .with_context(format!("offset=0x{offset:04X}")));
-        }
-    };
-    if raw < 0 {
-        return Err(ForgeError::runtime(
-            542,
-            format!("System.IndexOutOfRangeException: negative array index ({raw})"),
-        )
-        .with_context(format!("offset=0x{offset:04X}")));
-    }
-    usize::try_from(raw).map_err(|_| {
-        ForgeError::runtime(
-            542,
-            format!("System.IndexOutOfRangeException: array index {raw} exceeds usize"),
-        )
-        .with_context(format!("offset=0x{offset:04X}"))
-    })
-}
-
 const fn truncate_i64_to_i32(value: i64) -> i32 {
     let bytes = value.to_le_bytes();
     i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
@@ -2200,103 +3815,119 @@ fn eval_binary_arithmetic(
     lhs: Value,
     rhs: Value,
     offset: usize,
-) -> Result<Value> {
+) -> core::result::Result<Value, ArithError> {
     match inst {
         Instruction::Add => match (lhs, rhs) {
             (Value::I32(a), Value::I32(b)) => Ok(Value::I32(a.wrapping_add(b))),
             (Value::I64(a), Value::I64(b)) => Ok(Value::I64(a.wrapping_add(b))),
-            _ => Err(operand_type_error(inst, lhs, rhs, offset)),
+            _ => Err(ArithError::Fatal(operand_type_error(
+                inst, lhs, rhs, offset,
+            ))),
         },
         Instruction::Sub => match (lhs, rhs) {
             (Value::I32(a), Value::I32(b)) => Ok(Value::I32(a.wrapping_sub(b))),
             (Value::I64(a), Value::I64(b)) => Ok(Value::I64(a.wrapping_sub(b))),
-            _ => Err(operand_type_error(inst, lhs, rhs, offset)),
+            _ => Err(ArithError::Fatal(operand_type_error(
+                inst, lhs, rhs, offset,
+            ))),
         },
         Instruction::Mul => match (lhs, rhs) {
             (Value::I32(a), Value::I32(b)) => Ok(Value::I32(a.wrapping_mul(b))),
             (Value::I64(a), Value::I64(b)) => Ok(Value::I64(a.wrapping_mul(b))),
-            _ => Err(operand_type_error(inst, lhs, rhs, offset)),
+            _ => Err(ArithError::Fatal(operand_type_error(
+                inst, lhs, rhs, offset,
+            ))),
         },
         Instruction::Div => match (lhs, rhs) {
             (Value::I32(_), Value::I32(0)) | (Value::I64(_), Value::I64(0)) => {
-                Err(divide_by_zero_error(inst, offset))
+                Err(ArithError::DivideByZero)
             }
             (Value::I32(i32::MIN), Value::I32(-1)) | (Value::I64(i64::MIN), Value::I64(-1)) => {
-                Err(arithmetic_overflow_error(inst, offset))
+                Err(ArithError::Overflow)
             }
-            (Value::I32(a), Value::I32(b)) => a
-                .checked_div(b)
-                .map(Value::I32)
-                .ok_or_else(|| arithmetic_overflow_error(inst, offset)),
-            (Value::I64(a), Value::I64(b)) => a
-                .checked_div(b)
-                .map(Value::I64)
-                .ok_or_else(|| arithmetic_overflow_error(inst, offset)),
-            _ => Err(operand_type_error(inst, lhs, rhs, offset)),
+            (Value::I32(a), Value::I32(b)) => {
+                a.checked_div(b).map(Value::I32).ok_or(ArithError::Overflow)
+            }
+            (Value::I64(a), Value::I64(b)) => {
+                a.checked_div(b).map(Value::I64).ok_or(ArithError::Overflow)
+            }
+            _ => Err(ArithError::Fatal(operand_type_error(
+                inst, lhs, rhs, offset,
+            ))),
         },
         Instruction::DivUn => match (lhs, rhs) {
             (Value::I32(_), Value::I32(0)) | (Value::I64(_), Value::I64(0)) => {
-                Err(divide_by_zero_error(inst, offset))
+                Err(ArithError::DivideByZero)
             }
             (Value::I32(a), Value::I32(b)) => a
                 .cast_unsigned()
                 .checked_div(b.cast_unsigned())
                 .map(|q| Value::I32(q.cast_signed()))
-                .ok_or_else(|| divide_by_zero_error(inst, offset)),
+                .ok_or(ArithError::DivideByZero),
             (Value::I64(a), Value::I64(b)) => a
                 .cast_unsigned()
                 .checked_div(b.cast_unsigned())
                 .map(|q| Value::I64(q.cast_signed()))
-                .ok_or_else(|| divide_by_zero_error(inst, offset)),
-            _ => Err(operand_type_error(inst, lhs, rhs, offset)),
+                .ok_or(ArithError::DivideByZero),
+            _ => Err(ArithError::Fatal(operand_type_error(
+                inst, lhs, rhs, offset,
+            ))),
         },
         Instruction::Rem => match (lhs, rhs) {
             (Value::I32(_), Value::I32(0)) | (Value::I64(_), Value::I64(0)) => {
-                Err(divide_by_zero_error(inst, offset))
+                Err(ArithError::DivideByZero)
             }
             (Value::I32(i32::MIN), Value::I32(-1)) | (Value::I64(i64::MIN), Value::I64(-1)) => {
-                Err(arithmetic_overflow_error(inst, offset))
+                Err(ArithError::Overflow)
             }
-            (Value::I32(a), Value::I32(b)) => a
-                .checked_rem(b)
-                .map(Value::I32)
-                .ok_or_else(|| arithmetic_overflow_error(inst, offset)),
-            (Value::I64(a), Value::I64(b)) => a
-                .checked_rem(b)
-                .map(Value::I64)
-                .ok_or_else(|| arithmetic_overflow_error(inst, offset)),
-            _ => Err(operand_type_error(inst, lhs, rhs, offset)),
+            (Value::I32(a), Value::I32(b)) => {
+                a.checked_rem(b).map(Value::I32).ok_or(ArithError::Overflow)
+            }
+            (Value::I64(a), Value::I64(b)) => {
+                a.checked_rem(b).map(Value::I64).ok_or(ArithError::Overflow)
+            }
+            _ => Err(ArithError::Fatal(operand_type_error(
+                inst, lhs, rhs, offset,
+            ))),
         },
         Instruction::RemUn => match (lhs, rhs) {
             (Value::I32(_), Value::I32(0)) | (Value::I64(_), Value::I64(0)) => {
-                Err(divide_by_zero_error(inst, offset))
+                Err(ArithError::DivideByZero)
             }
             (Value::I32(a), Value::I32(b)) => a
                 .cast_unsigned()
                 .checked_rem(b.cast_unsigned())
                 .map(|r| Value::I32(r.cast_signed()))
-                .ok_or_else(|| divide_by_zero_error(inst, offset)),
+                .ok_or(ArithError::DivideByZero),
             (Value::I64(a), Value::I64(b)) => a
                 .cast_unsigned()
                 .checked_rem(b.cast_unsigned())
                 .map(|r| Value::I64(r.cast_signed()))
-                .ok_or_else(|| divide_by_zero_error(inst, offset)),
-            _ => Err(operand_type_error(inst, lhs, rhs, offset)),
+                .ok_or(ArithError::DivideByZero),
+            _ => Err(ArithError::Fatal(operand_type_error(
+                inst, lhs, rhs, offset,
+            ))),
         },
         Instruction::And => match (lhs, rhs) {
             (Value::I32(a), Value::I32(b)) => Ok(Value::I32(a & b)),
             (Value::I64(a), Value::I64(b)) => Ok(Value::I64(a & b)),
-            _ => Err(operand_type_error(inst, lhs, rhs, offset)),
+            _ => Err(ArithError::Fatal(operand_type_error(
+                inst, lhs, rhs, offset,
+            ))),
         },
         Instruction::Or => match (lhs, rhs) {
             (Value::I32(a), Value::I32(b)) => Ok(Value::I32(a | b)),
             (Value::I64(a), Value::I64(b)) => Ok(Value::I64(a | b)),
-            _ => Err(operand_type_error(inst, lhs, rhs, offset)),
+            _ => Err(ArithError::Fatal(operand_type_error(
+                inst, lhs, rhs, offset,
+            ))),
         },
         Instruction::Xor => match (lhs, rhs) {
             (Value::I32(a), Value::I32(b)) => Ok(Value::I32(a ^ b)),
             (Value::I64(a), Value::I64(b)) => Ok(Value::I64(a ^ b)),
-            _ => Err(operand_type_error(inst, lhs, rhs, offset)),
+            _ => Err(ArithError::Fatal(operand_type_error(
+                inst, lhs, rhs, offset,
+            ))),
         },
         Instruction::Shl => match (lhs, rhs) {
             (Value::I32(a), Value::I32(s)) => Ok(Value::I32(a.wrapping_shl(s.cast_unsigned()))),
@@ -2304,7 +3935,9 @@ fn eval_binary_arithmetic(
             (Value::I64(a), Value::I64(s)) => Ok(Value::I64(
                 a.wrapping_shl(truncate_i64_to_i32(s).cast_unsigned()),
             )),
-            _ => Err(operand_type_error(inst, lhs, rhs, offset)),
+            _ => Err(ArithError::Fatal(operand_type_error(
+                inst, lhs, rhs, offset,
+            ))),
         },
         Instruction::Shr => match (lhs, rhs) {
             (Value::I32(a), Value::I32(s)) => Ok(Value::I32(a.wrapping_shr(s.cast_unsigned()))),
@@ -2312,7 +3945,9 @@ fn eval_binary_arithmetic(
             (Value::I64(a), Value::I64(s)) => Ok(Value::I64(
                 a.wrapping_shr(truncate_i64_to_i32(s).cast_unsigned()),
             )),
-            _ => Err(operand_type_error(inst, lhs, rhs, offset)),
+            _ => Err(ArithError::Fatal(operand_type_error(
+                inst, lhs, rhs, offset,
+            ))),
         },
         Instruction::ShrUn => match (lhs, rhs) {
             (Value::I32(a), Value::I32(s)) => Ok(Value::I32(
@@ -2330,9 +3965,13 @@ fn eval_binary_arithmetic(
                     .wrapping_shr(truncate_i64_to_i32(s).cast_unsigned())
                     .cast_signed(),
             )),
-            _ => Err(operand_type_error(inst, lhs, rhs, offset)),
+            _ => Err(ArithError::Fatal(operand_type_error(
+                inst, lhs, rhs, offset,
+            ))),
         },
-        _ => Err(operand_type_error(inst, lhs, rhs, offset)),
+        _ => Err(ArithError::Fatal(operand_type_error(
+            inst, lhs, rhs, offset,
+        ))),
     }
 }
 
@@ -2468,22 +4107,6 @@ fn eval_conversion(inst: Instruction, value: Value, offset: usize) -> Result<Val
         )
         .with_context(format!("offset=0x{offset:04X}"))),
     }
-}
-
-fn divide_by_zero_error(inst: Instruction, offset: usize) -> ForgeError {
-    ForgeError::runtime(
-        522,
-        format!("System.DivideByZeroException: attempted to divide by zero in `{inst}`"),
-    )
-    .with_context(format!("offset=0x{offset:04X}"))
-}
-
-fn arithmetic_overflow_error(inst: Instruction, offset: usize) -> ForgeError {
-    ForgeError::runtime(
-        523,
-        format!("System.OverflowException: arithmetic overflow in `{inst}` (MIN / -1)"),
-    )
-    .with_context(format!("offset=0x{offset:04X}"))
 }
 
 fn operand_type_error(inst: Instruction, lhs: Value, rhs: Value, offset: usize) -> ForgeError {

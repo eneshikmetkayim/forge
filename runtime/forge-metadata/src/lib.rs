@@ -41,10 +41,11 @@ mod tables;
 mod token;
 
 pub use heaps::{BlobHeap, GuidHeap, StringsHeap, UserStringsHeap};
-pub use method_body::MethodBody;
-pub use signature::{ElementType, FieldSig, LocalVarSig, MethodSig};
+pub use method_body::{ExceptionClause, ExceptionClauseKind, MethodBody};
+pub use signature::{ElementType, FieldSig, LocalVarSig, MethodSig, MethodSpecSig, TypeSpecSig};
 pub use tables::{
-    AssemblyRefRow, AssemblyRow, AssemblyVersion, FieldRow, MemberRefRow, Metadata, MethodDefRow,
-    ModuleRow, ParamRow, StandAloneSigRow, TablesHeader, TypeDefRow, TypeRefRow,
+    AssemblyRefRow, AssemblyRow, AssemblyVersion, FieldRow, GenericParamRow, MemberRefRow,
+    Metadata, MethodDefRow, MethodSpecRow, ModuleRow, ParamRow, StandAloneSigRow, TablesHeader,
+    TypeDefRow, TypeRefRow, TypeSpecRow,
 };
 pub use token::{MetadataToken, TableId, USER_STRING_TABLE_ID, read_compressed_uint};

@@ -1,9 +1,10 @@
 //! Explicit managed call frame and bounded `ECMA-335` evaluation stack with precise
-//! GC root enumeration.
+//! GC root enumeration, generic type/method specialization context, and EH state.
 
+use forge_eh::{ActiveCatch, LeavePlan, ResolvedClause};
 use forge_foundation::{ForgeError, Result};
 use forge_gc::{GcRef, TypeId};
-use forge_metadata::MetadataToken;
+use forge_metadata::{ElementType, MetadataToken};
 
 use crate::heap::Value;
 
@@ -26,7 +27,9 @@ pub enum FrameCompletion {
 ///
 /// Each `CallFrame` maintains its own argument vector, zero-initialized local variable
 /// slots, bounded evaluation stack enforcing the method header's `.maxstack`, instruction
-/// program counter, and completion action.
+/// program counter, last executed instruction byte offset (for two-pass EH fault sites),
+/// concrete generic type/method arguments, resolved EH clauses, pending `leave` finally
+/// continuations, active `catch` contexts, and completion action.
 #[derive(Debug, Clone)]
 pub struct CallFrame {
     method_token: MetadataToken,
@@ -36,7 +39,14 @@ pub struct CallFrame {
     stack: Vec<Value>,
     max_stack: usize,
     pc: usize,
+    last_inst_offset: usize,
     completion: FrameCompletion,
+    type_args: Vec<ElementType>,
+    method_args: Vec<ElementType>,
+    return_type: ElementType,
+    resolved_clauses: Vec<ResolvedClause>,
+    leave_stack: Vec<LeavePlan>,
+    active_catches: Vec<ActiveCatch>,
 }
 
 impl CallFrame {
@@ -56,8 +66,32 @@ impl CallFrame {
             stack: Vec::with_capacity(max_stack.min(64)),
             max_stack,
             pc: 0,
+            last_inst_offset: 0,
             completion: FrameCompletion::Normal,
+            type_args: Vec::new(),
+            method_args: Vec::new(),
+            return_type: ElementType::Void,
+            resolved_clauses: Vec::new(),
+            leave_stack: Vec::new(),
+            active_catches: Vec::new(),
         }
+    }
+
+    /// Attaches generic specialization arguments, substituted return type, and resolved EH
+    /// clauses to this frame.
+    #[must_use]
+    pub fn with_context(
+        mut self,
+        type_args: Vec<ElementType>,
+        method_args: Vec<ElementType>,
+        return_type: ElementType,
+        resolved_clauses: Vec<ResolvedClause>,
+    ) -> Self {
+        self.type_args = type_args;
+        self.method_args = method_args;
+        self.return_type = return_type;
+        self.resolved_clauses = resolved_clauses;
+        self
     }
 
     /// Sets the [`FrameCompletion`] action executed when this frame returns.
@@ -92,6 +126,71 @@ impl CallFrame {
         self.pc = next_pc;
     }
 
+    /// Returns the byte offset of the most recently dispatched instruction in this frame.
+    pub const fn last_inst_offset(&self) -> usize {
+        self.last_inst_offset
+    }
+
+    /// Updates the byte offset of the most recently dispatched instruction in this frame.
+    pub const fn set_last_inst_offset(&mut self, offset: usize) {
+        self.last_inst_offset = offset;
+    }
+
+    /// Returns the concrete generic type arguments for this frame's declaring type.
+    pub fn type_args(&self) -> &[ElementType] {
+        &self.type_args
+    }
+
+    /// Returns the concrete generic method arguments for this invocation.
+    pub fn method_args(&self) -> &[ElementType] {
+        &self.method_args
+    }
+
+    /// Returns the substituted concrete return type of this frame.
+    pub const fn return_type(&self) -> &ElementType {
+        &self.return_type
+    }
+
+    /// Returns the resolved `ECMA-335` exception-handling clauses for this frame.
+    pub fn resolved_clauses(&self) -> &[ResolvedClause] {
+        &self.resolved_clauses
+    }
+
+    /// Returns mutable access to the stack of pending `leave` finally continuations.
+    pub const fn leave_stack_mut(&mut self) -> &mut Vec<LeavePlan> {
+        &mut self.leave_stack
+    }
+
+    /// Clears all pending normal-exit `leave` continuations (called when an exception unwinds
+    /// into or through this frame).
+    pub fn clear_leave_stack(&mut self) {
+        self.leave_stack.clear();
+    }
+
+    /// Pushes an active `catch` context onto this frame (used by `rethrow` and GC root tracing).
+    pub fn push_active_catch(&mut self, catch: ActiveCatch) {
+        self.active_catches.push(catch);
+    }
+
+    /// Removes active `catch` contexts whose handler range no longer covers `target_offset`.
+    pub fn prune_catches_outside(&mut self, target_offset: u32) {
+        self.active_catches.retain(|c| c.covers(target_offset));
+    }
+
+    /// Returns the innermost active caught exception [`GcRef`] covering `byte_offset`, if any.
+    pub fn innermost_catch_at(&self, byte_offset: u32) -> Option<GcRef> {
+        self.active_catches
+            .iter()
+            .rev()
+            .find(|c| c.covers(byte_offset))
+            .map(|c| c.exception_ref)
+    }
+
+    /// Clears all values on this frame's evaluation stack (used on `leave` and EH dispatch).
+    pub fn clear_stack(&mut self) {
+        self.stack.clear();
+    }
+
     /// Returns the current number of values on the evaluation stack.
     pub const fn stack_depth(&self) -> usize {
         self.stack.len()
@@ -102,13 +201,16 @@ impl CallFrame {
         self.max_stack
     }
 
-    /// Appends every live [`GcRef`] residing in this frame's arguments, locals, and
-    /// evaluation stack to `out` for precise garbage collection root scanning.
+    /// Appends every live [`GcRef`] residing in this frame's arguments, locals, evaluation
+    /// stack, and active `catch` handlers to `out` for precise garbage collection root scanning.
     pub fn collect_roots(&self, out: &mut Vec<GcRef>) {
         for val in self.args.iter().chain(&self.locals).chain(&self.stack) {
             if let Value::ObjectRef(r) = val {
                 out.push(*r);
             }
+        }
+        for catch in &self.active_catches {
+            out.push(catch.exception_ref);
         }
     }
 

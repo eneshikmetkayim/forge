@@ -1,0 +1,19 @@
+[package]
+name = "forge-eh"
+description = "Clean-room ECMA-335 Partition I.12.4.2 two-pass managed exception handling state machine for ForgeCLR."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+forge-cts = { path = "../forge-cts" }
+forge-foundation = { path = "../../crates/forge-foundation" }
+forge-gc = { path = "../forge-gc" }
+forge-metadata = { path = "../forge-metadata" }
+
+[lints]
+workspace = true

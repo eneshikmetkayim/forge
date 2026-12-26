@@ -13,8 +13,52 @@ impl TypeId {
     pub const STRING: Self = Self(2);
     /// Built-in runtime type identifier for `System.Array`.
     pub const ARRAY: Self = Self(3);
+    /// Built-in runtime type identifier for `System.Exception`.
+    pub const EXCEPTION: Self = Self(4);
+    /// Built-in runtime type identifier for `System.SystemException`.
+    pub const SYSTEM_EXCEPTION: Self = Self(5);
+    /// Built-in runtime type identifier for `System.NullReferenceException`.
+    pub const NULL_REFERENCE_EXCEPTION: Self = Self(6);
+    /// Built-in runtime type identifier for `System.DivideByZeroException`.
+    pub const DIVIDE_BY_ZERO_EXCEPTION: Self = Self(7);
+    /// Built-in runtime type identifier for `System.IndexOutOfRangeException`.
+    pub const INDEX_OUT_OF_RANGE_EXCEPTION: Self = Self(8);
+    /// Built-in runtime type identifier for `System.InvalidCastException`.
+    pub const INVALID_CAST_EXCEPTION: Self = Self(9);
+    /// Built-in runtime type identifier for `System.OverflowException`.
+    pub const OVERFLOW_EXCEPTION: Self = Self(10);
+    /// Built-in runtime type identifier for `System.Delegate`.
+    pub const DELEGATE: Self = Self(11);
+    /// Built-in runtime type identifier for `System.MulticastDelegate`.
+    pub const MULTICAST_DELEGATE: Self = Self(12);
+    /// Built-in runtime type identifier for `System.ValueType`.
+    pub const VALUE_TYPE: Self = Self(13);
+    /// Built-in runtime type identifier for `System.Boolean`.
+    pub const BOOLEAN: Self = Self(14);
+    /// Built-in runtime type identifier for `System.Char`.
+    pub const CHAR: Self = Self(15);
+    /// Built-in runtime type identifier for `System.SByte`.
+    pub const SBYTE: Self = Self(16);
+    /// Built-in runtime type identifier for `System.Byte`.
+    pub const BYTE: Self = Self(17);
+    /// Built-in runtime type identifier for `System.Int16`.
+    pub const INT16: Self = Self(18);
+    /// Built-in runtime type identifier for `System.UInt16`.
+    pub const UINT16: Self = Self(19);
+    /// Built-in runtime type identifier for `System.Int32`.
+    pub const INT32: Self = Self(20);
+    /// Built-in runtime type identifier for `System.UInt32`.
+    pub const UINT32: Self = Self(21);
+    /// Built-in runtime type identifier for `System.Int64`.
+    pub const INT64: Self = Self(22);
+    /// Built-in runtime type identifier for `System.UInt64`.
+    pub const UINT64: Self = Self(23);
+    /// Built-in runtime type identifier for `System.IntPtr`.
+    pub const INT_PTR: Self = Self(24);
+    /// Built-in runtime type identifier for `System.UIntPtr`.
+    pub const UINT_PTR: Self = Self(25);
     /// First runtime type identifier allocated for user-defined assembly `TypeDef` rows.
-    pub const FIRST_USER_TYPE_ID: u32 = 16;
+    pub const FIRST_USER_TYPE_ID: u32 = 32;
 
     /// Constructs a [`TypeId`] from a raw non-zero numeric identifier.
     pub const fn from_raw(raw: u32) -> Self {
@@ -30,6 +74,30 @@ impl TypeId {
 impl fmt::Display for TypeId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "type#{}", self.0)
+    }
+}
+
+/// Opaque runtime handle referencing a managed method target (used by delegates and
+/// `ldftn`/`ldvirtftn` function pointers).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MethodHandle(u32);
+
+impl MethodHandle {
+    /// Constructs a [`MethodHandle`] from a raw 32-bit method identifier (typically a
+    /// `MethodDef` metadata token).
+    pub const fn from_raw(raw: u32) -> Self {
+        Self(raw)
+    }
+
+    /// Returns the raw 32-bit method identifier.
+    pub const fn raw(self) -> u32 {
+        self.0
+    }
+}
+
+impl fmt::Display for MethodHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "method#0x{:08X}", self.0)
     }
 }
 
@@ -175,6 +243,22 @@ pub enum HeapObject {
         /// Element storage slots.
         elements: Vec<ManagedValue>,
     },
+    /// Managed boxed value-type instance (`box <T>`).
+    Boxed {
+        /// Runtime [`TypeId`] of the boxed value type (for example [`TypeId::INT32`]).
+        type_id: TypeId,
+        /// Boxed value payload.
+        value: ManagedValue,
+    },
+    /// Managed delegate instance (`System.Delegate` / `System.MulticastDelegate` subclass).
+    Delegate {
+        /// Runtime [`TypeId`] of the concrete delegate class.
+        type_id: TypeId,
+        /// Bound receiver object (`None` for static methods, `Some(r)` for instance methods).
+        target: Option<GcRef>,
+        /// Managed target method handle loaded via `ldftn` or `ldvirtftn`.
+        method: MethodHandle,
+    },
 }
 
 impl HeapObject {
@@ -182,7 +266,9 @@ impl HeapObject {
     pub const fn runtime_type_id(&self) -> TypeId {
         match self {
             Self::String(_) => TypeId::STRING,
-            Self::Instance { type_id, .. } => *type_id,
+            Self::Instance { type_id, .. }
+            | Self::Boxed { type_id, .. }
+            | Self::Delegate { type_id, .. } => *type_id,
             Self::Array { .. } => TypeId::ARRAY,
         }
     }

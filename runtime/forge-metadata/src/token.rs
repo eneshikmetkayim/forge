@@ -378,6 +378,36 @@ pub(crate) fn decode_member_ref_parent(encoded: u32) -> Result<MetadataToken> {
     MetadataToken::for_table(table, row)
 }
 
+/// Decodes a `TypeOrMethodDef` coded index (`1` tag bit).
+pub(crate) fn decode_type_or_method_def(encoded: u32) -> Result<MetadataToken> {
+    if encoded == 0 {
+        return Ok(MetadataToken::NULL);
+    }
+    let tag = encoded & 0x01;
+    let row = encoded >> 1;
+    let table = match tag {
+        0 => TableId::TypeDef,
+        1 => TableId::MethodDef,
+        _ => unreachable!(),
+    };
+    MetadataToken::for_table(table, row)
+}
+
+/// Decodes a `MethodDefOrRef` coded index (`1` tag bit).
+pub(crate) fn decode_method_def_or_ref(encoded: u32) -> Result<MetadataToken> {
+    if encoded == 0 {
+        return Ok(MetadataToken::NULL);
+    }
+    let tag = encoded & 0x01;
+    let row = encoded >> 1;
+    let table = match tag {
+        0 => TableId::MethodDef,
+        1 => TableId::MemberRef,
+        _ => unreachable!(),
+    };
+    MetadataToken::for_table(table, row)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

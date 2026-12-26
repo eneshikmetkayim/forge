@@ -3,7 +3,7 @@
 
 use forge_foundation::{ForgeError, Result};
 
-use crate::types::{ArrayElementKind, GcRef, HeapObject, ManagedValue, TypeId};
+use crate::types::{ArrayElementKind, GcRef, HeapObject, ManagedValue, MethodHandle, TypeId};
 
 /// Default maximum number of live objects allowed in [`GcHeap`].
 pub const DEFAULT_MAX_HEAP_OBJECTS: usize = 65_536;
@@ -228,6 +228,72 @@ impl GcHeap {
             element_kind,
             elements,
         })
+    }
+
+    /// Allocates a managed boxed value-type instance (`box <T>`).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] in [`forge_foundation::ErrorDomain::Runtime`] if the heap
+    /// has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_boxed(&mut self, type_id: TypeId, value: ManagedValue) -> Result<GcRef> {
+        self.alloc(HeapObject::Boxed { type_id, value })
+    }
+
+    /// Allocates a managed delegate instance binding an optional receiver `target` to `method`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] in [`forge_foundation::ErrorDomain::Runtime`] if the heap
+    /// has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_delegate(
+        &mut self,
+        type_id: TypeId,
+        target: Option<GcRef>,
+        method: MethodHandle,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::Delegate {
+            type_id,
+            target,
+            method,
+        })
+    }
+
+    /// Reads `(type_id, value)` from a boxed value-type object referenced by `r`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or does not refer to a
+    /// [`HeapObject::Boxed`].
+    pub fn get_boxed(&self, r: GcRef) -> Result<(TypeId, ManagedValue)> {
+        match self.get(r)? {
+            HeapObject::Boxed { type_id, value } => Ok((*type_id, *value)),
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a boxed value type"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Reads `(type_id, target, method)` from a delegate object referenced by `r`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or does not refer to a
+    /// [`HeapObject::Delegate`].
+    pub fn get_delegate(&self, r: GcRef) -> Result<(TypeId, Option<GcRef>, MethodHandle)> {
+        match self.get(r)? {
+            HeapObject::Delegate {
+                type_id,
+                target,
+                method,
+            } => Ok((*type_id, *target, *method)),
+            other => Err(
+                ForgeError::runtime(506, format!("managed object {r} is not a delegate"))
+                    .with_context(format!("actual_type={}", other.runtime_type_id())),
+            ),
+        }
     }
 
     /// Returns a shared reference to the live [`HeapObject`] referenced by `r`.
@@ -589,6 +655,16 @@ impl GcHeap {
                     }
                 }
             }
+            HeapObject::Boxed { value, .. } => {
+                if let ManagedValue::Object(child) = value {
+                    out.push(*child);
+                }
+            }
+            HeapObject::Delegate { target, .. } => {
+                if let Some(child) = target {
+                    out.push(*child);
+                }
+            }
         }
     }
 }
@@ -822,6 +898,33 @@ mod tests {
         // Re-allocation succeeds after sweep.
         let c = heap.alloc_string("three")?;
         assert_eq!(heap.get_string(c)?, "three");
+        Ok(())
+    }
+
+    #[test]
+    fn traces_and_reclaims_boxed_values_and_delegates() -> Result<()> {
+        let mut heap = GcHeap::new(GcPolicy::default());
+        let boxed_i32 = heap.alloc_boxed(TypeId::INT32, ManagedValue::I32(42))?;
+        let target = heap.alloc_instance(
+            TypeId::from_raw(TypeId::FIRST_USER_TYPE_ID),
+            vec![ManagedValue::I32(7)],
+        )?;
+        let delegate_ty = TypeId::from_raw(TypeId::FIRST_USER_TYPE_ID + 1);
+        let method = MethodHandle::from_raw(0x0600_0005);
+        let del = heap.alloc_delegate(delegate_ty, Some(target), method)?;
+        let unrooted_boxed = heap.alloc_boxed(TypeId::BOOLEAN, ManagedValue::Bool(true))?;
+
+        // Rooting only the delegate keeps its bound target alive while sweeping unrooted boxed values.
+        let report = heap.collect(&[del, boxed_i32])?;
+        assert_eq!(report.marked_objects, 3);
+        assert_eq!(report.reclaimed_objects, 1);
+        assert_eq!(
+            heap.get_boxed(boxed_i32)?,
+            (TypeId::INT32, ManagedValue::I32(42))
+        );
+        assert_eq!(heap.get_delegate(del)?, (delegate_ty, Some(target), method));
+        assert_eq!(heap.get_field(target, 0)?, ManagedValue::I32(7));
+        assert!(!heap.is_live(unrooted_boxed));
         Ok(())
     }
 }
