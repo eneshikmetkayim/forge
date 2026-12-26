@@ -1,6 +1,6 @@
 [package]
 name = "forge-native-web"
-description = "Phase 8B runnable Rust-native HTTP web application demonstrating forge-config, forge-logging, forge-telemetry, forge-di, forge-hosting, forge-http, and forge-web."
+description = "Runnable Rust-native HTTP web application demonstrating forge-config, forge-logging, forge-telemetry, forge-di, forge-hosting, forge-http, forge-web, forge-auth, and forge-openapi."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,12 +14,15 @@ name = "forge-native-web"
 path = "src/main.rs"
 
 [dependencies]
+forge-auth = { path = "../../frameworks/forge-auth" }
 forge-config = { path = "../../crates/forge-config" }
 forge-di = { path = "../../frameworks/forge-di" }
 forge-foundation = { path = "../../crates/forge-foundation" }
 forge-hosting = { path = "../../frameworks/forge-hosting" }
 forge-http = { path = "../../frameworks/forge-http" }
 forge-logging = { path = "../../crates/forge-logging" }
+forge-openapi = { path = "../../frameworks/forge-openapi" }
+forge-security = { path = "../../crates/forge-security" }
 forge-telemetry = { path = "../../crates/forge-telemetry" }
 forge-web = { path = "../../frameworks/forge-web" }
 serde.workspace = true

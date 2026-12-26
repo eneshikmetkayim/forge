@@ -20,6 +20,8 @@ members = [
     "frameworks/forge-cache",
     "frameworks/forge-resilience",
     "frameworks/forge-data",
+    "frameworks/forge-auth",
+    "frameworks/forge-openapi",
     "runtime/forge-pe",
     "runtime/forge-metadata",
     "runtime/forge-cil",
