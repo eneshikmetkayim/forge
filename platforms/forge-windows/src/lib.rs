@@ -44,13 +44,13 @@ pub mod theme;
 pub mod window;
 
 pub use accessibility::{
-    UiaControlKind, UiaSnapshot, uia_clients_are_listening, uia_control_type_id,
+    UiaControlKind, UiaFragmentRecord, UiaSnapshot, uia_clients_are_listening, uia_control_type_id,
 };
 pub use clipboard::SystemClipboard;
 pub use forge_win32::{
-    ColorRgba, CornerStyle, DpiInfo, DrawPrimitive, FramePalette, FrameStats, STANDARD_DPI,
-    SystemTheme, TextAlignment, TextMetrics, TextStyleKind, Win32Event, Win32Key, Win32Modifiers,
-    WindowSize, WindowVisibility, WindowsVersion,
+    BackdropMaterial, BackdropStatus, ColorRgba, CornerStyle, DpiInfo, DrawPrimitive, FramePalette,
+    FrameStats, STANDARD_DPI, SystemTheme, TextAlignment, TextMetrics, TextStyleKind, Win32Event,
+    Win32Key, Win32Modifiers, WindowSize, WindowVisibility, WindowsVersion,
 };
 pub use jit_mem::{
     ExecutableCodeBuffer, JIT_PAGE_SIZE, UnwindFunctionEntry, UnwindRegionSpec,

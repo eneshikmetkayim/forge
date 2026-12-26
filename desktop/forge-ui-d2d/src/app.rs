@@ -6,12 +6,13 @@ use core::fmt;
 use forge_foundation::Result;
 use forge_ui_accessibility::AccessibilitySession;
 use forge_ui_core::{
-    Clipboard, InputState, KeyEvent, MockClipboard, Point, PointerEvent, ScrollState, Size, UiEvent,
+    AnimationTimeline, Clipboard, Easing, InputState, KeyEvent, MockClipboard, Point, PointerEvent,
+    ScrollState, Size, UiEvent,
 };
 use forge_ui_fluent::{BuiltScene, FluentTheme, ThemeMode, Widget, build_scene};
 use forge_windows::{
-    CornerStyle, Direct2DSurface, DpiInfo, FrameStats, PlatformProbe, SurfaceBuilder, Win32Event,
-    WindowSize, WindowVisibility, WindowsEnvironment,
+    BackdropMaterial, BackdropStatus, CornerStyle, Direct2DSurface, DpiInfo, FrameStats,
+    PlatformProbe, SurfaceBuilder, Win32Event, WindowSize, WindowVisibility, WindowsEnvironment,
 };
 
 use crate::bridge::{
@@ -19,7 +20,8 @@ use crate::bridge::{
     physical_px_to_dip, system_theme_to_mode, translate_key, wheel_delta_to_dip,
 };
 
-/// Read-only environmental, accessibility, and rendering context supplied to [`FluentApp::view`].
+/// Read-only environmental, backdrop, animation, accessibility, and rendering context
+/// supplied to [`FluentApp::view`].
 #[derive(Debug, Clone, Copy)]
 pub struct ViewContext<'a> {
     /// Captured Windows 11 platform environment snapshot.
@@ -34,6 +36,25 @@ pub struct ViewContext<'a> {
     pub frames_rendered: u64,
     /// Number of nodes in the most recent synchronized accessibility tree.
     pub accessibility_node_count: usize,
+    /// Active Windows 11 DWM system backdrop status (`Mica`, `Acrylic`, or solid fallback).
+    pub backdrop: BackdropStatus,
+    /// Deterministic animation timeline driving active scalar tweens.
+    pub animations: &'a AnimationTimeline,
+}
+
+#[derive(Debug, Clone)]
+enum AnimationCommand {
+    AnimateTo {
+        key: String,
+        default_from: f32,
+        to: f32,
+        duration_ms: f32,
+        easing: Easing,
+    },
+    SetImmediate {
+        key: String,
+        value: f32,
+    },
 }
 
 /// Mutable action context supplied to [`FluentApp`] callbacks.
@@ -41,6 +62,8 @@ pub struct ViewContext<'a> {
 pub struct AppContext {
     requested_theme: Option<ThemeMode>,
     toggle_theme_requested: bool,
+    requested_backdrop: Option<BackdropMaterial>,
+    animation_commands: Vec<AnimationCommand>,
     close_requested: bool,
 }
 
@@ -56,6 +79,40 @@ impl AppContext {
     pub const fn toggle_theme(&mut self) {
         self.toggle_theme_requested = true;
         self.requested_theme = None;
+    }
+
+    /// Requests updating the Windows 11 DWM system backdrop (`Mica`, `MicaAlt`, `Acrylic`,
+    /// or `None`).
+    pub const fn set_backdrop(&mut self, material: BackdropMaterial) {
+        self.requested_backdrop = Some(material);
+    }
+
+    /// Starts or smoothly retargets a keyed animation track on the window's
+    /// [`AnimationTimeline`].
+    pub fn animate_to(
+        &mut self,
+        key: impl Into<String>,
+        default_from: f32,
+        to: f32,
+        duration_ms: f32,
+        easing: Easing,
+    ) {
+        self.animation_commands.push(AnimationCommand::AnimateTo {
+            key: key.into(),
+            default_from,
+            to,
+            duration_ms,
+            easing,
+        });
+    }
+
+    /// Immediately sets a settled value for a keyed animation track without animating.
+    pub fn set_animation_immediate(&mut self, key: impl Into<String>, value: f32) {
+        self.animation_commands
+            .push(AnimationCommand::SetImmediate {
+                key: key.into(),
+                value,
+            });
     }
 
     /// Requests closing the native window cleanly.
@@ -102,6 +159,30 @@ pub trait FluentApp {
         false
     }
 
+    /// Handles pointer row selection inside a virtualized `ListView` registered under
+    /// `list_key`. Returns `true` when state changed.
+    fn on_list_select(&mut self, _list_key: &str, _index: usize, _ctx: &mut AppContext) -> bool {
+        false
+    }
+
+    /// Handles pointer row hover inside a virtualized `ListView` registered under
+    /// `list_key`. Returns `true` when hover state changed.
+    fn on_list_hover(&mut self, _list_key: &str, _index: Option<usize>) -> bool {
+        false
+    }
+
+    /// Handles directional keyboard navigation (`Up`, `Down`, `Home`, `End`) directed at a
+    /// focused non-text interactive control such as a `ListView`. Returns `true` when state changed.
+    fn on_navigation_key(&mut self, _key: &str, _event: KeyEvent, _ctx: &mut AppContext) -> bool {
+        false
+    }
+
+    /// Handles a deterministic animation tick step (`dt_ms` milliseconds). Returns `true`
+    /// when application state changed.
+    fn on_tick(&mut self, _dt_ms: f32, _ctx: &mut AppContext) -> bool {
+        false
+    }
+
     /// Optional notification invoked whenever the active [`ThemeMode`] changes.
     fn on_theme_changed(&mut self, _mode: ThemeMode) {}
 }
@@ -119,6 +200,8 @@ pub struct FluentWindowConfig {
     pub visibility: WindowVisibility,
     /// Optional Light/Dark override (defaults to detected Windows 11 system theme).
     pub initial_theme: Option<ThemeMode>,
+    /// Requested Windows 11 DWM system backdrop material (`None`, `Mica`, `MicaAlt`, `Acrylic`).
+    pub backdrop: BackdropMaterial,
     /// Whether the window can be resized interactively.
     pub resizable: bool,
     /// Use an in-memory [`MockClipboard`] instead of the real Windows clipboard (recommended
@@ -135,6 +218,7 @@ impl FluentWindowConfig {
             height: 680,
             visibility: WindowVisibility::Visible,
             initial_theme: None,
+            backdrop: BackdropMaterial::None,
             resizable: true,
             use_mock_clipboard: false,
         }
@@ -159,6 +243,13 @@ impl FluentWindowConfig {
     #[must_use]
     pub const fn initial_theme(mut self, mode: ThemeMode) -> Self {
         self.initial_theme = Some(mode);
+        self
+    }
+
+    /// Requests a Windows 11 DWM system backdrop (`None`, `Mica`, `MicaAlt`, or `Acrylic`).
+    #[must_use]
+    pub const fn backdrop(mut self, material: BackdropMaterial) -> Self {
+        self.backdrop = material;
         self
     }
 
@@ -190,6 +281,7 @@ pub struct FluentWindow<A: FluentApp> {
     app: A,
     theme: FluentTheme,
     input_state: InputState,
+    animations: AnimationTimeline,
     accessibility: AccessibilitySession,
     clipboard: Box<dyn Clipboard>,
     last_scene: Option<BuiltScene>,
@@ -203,6 +295,7 @@ impl<A: FluentApp + fmt::Debug> fmt::Debug for FluentWindow<A> {
             .field("app", &self.app)
             .field("theme", &self.theme)
             .field("input_state", &self.input_state)
+            .field("animations", &self.animations)
             .field("accessibility", &self.accessibility)
             .field("last_frame", &self.last_frame)
             .finish_non_exhaustive()
@@ -232,6 +325,7 @@ impl<A: FluentApp> FluentWindow<A> {
             .visibility(config.visibility)
             .titlebar_theme(mode_to_system_theme(mode))
             .corners(CornerStyle::Rounded)
+            .backdrop(config.backdrop)
             .resizable(config.resizable)
             .build()?;
         let measurer = DirectWriteTextMeasurer::from_inner(surface.measurer());
@@ -247,6 +341,7 @@ impl<A: FluentApp> FluentWindow<A> {
             app,
             theme,
             input_state: InputState::new(),
+            animations: AnimationTimeline::new(),
             accessibility: AccessibilitySession::new(window_title),
             clipboard,
             last_scene: None,
@@ -319,6 +414,43 @@ impl<A: FluentApp> FluentWindow<A> {
         self.surface.rounded_corners_applied()
     }
 
+    /// Returns the active Windows 11 DWM system backdrop status.
+    pub fn backdrop_status(&self) -> BackdropStatus {
+        self.surface.backdrop_status()
+    }
+
+    /// Requests a Windows 11 DWM system backdrop (`Mica`, `MicaAlt`, `Acrylic`, or `None`),
+    /// degrading gracefully to solid Fluent fill when unsupported.
+    pub fn set_backdrop(&mut self, material: BackdropMaterial) -> BackdropStatus {
+        self.surface.set_backdrop(material)
+    }
+
+    /// Returns a shared reference to the window's deterministic [`AnimationTimeline`].
+    pub const fn animations(&self) -> &AnimationTimeline {
+        &self.animations
+    }
+
+    /// Returns a mutable reference to the window's deterministic [`AnimationTimeline`].
+    pub const fn animations_mut(&mut self) -> &mut AnimationTimeline {
+        &mut self.animations
+    }
+
+    /// Deterministically advances all active animations on the window's
+    /// [`AnimationTimeline`] by `dt_ms` milliseconds, notifies [`FluentApp::on_tick`],
+    /// re-renders a `Direct2D` frame, and returns the count of still-active animations.
+    ///
+    /// # Errors
+    ///
+    /// Returns a platform [`ForgeError`](forge_foundation::ForgeError) if rendering fails.
+    pub fn advance_animations(&mut self, dt_ms: f32) -> Result<usize> {
+        let remaining = self.animations.advance(dt_ms);
+        let mut action_ctx = AppContext::default();
+        let _ = self.app.on_tick(dt_ms, &mut action_ctx);
+        self.apply_action_context(&action_ctx)?;
+        let _ = self.render_frame()?;
+        Ok(remaining.max(self.animations.active_count()))
+    }
+
     /// Queries the live window DPI.
     ///
     /// # Errors
@@ -365,6 +497,8 @@ impl<A: FluentApp> FluentWindow<A> {
             viewport,
             frames_rendered: self.surface.frames_rendered(),
             accessibility_node_count: self.accessibility.node_count(),
+            backdrop: self.surface.backdrop_status(),
+            animations: &self.animations,
         };
         let root_widget = self.app.view(&view_ctx);
         let scene = build_scene(
@@ -431,18 +565,24 @@ impl<A: FluentApp> FluentWindow<A> {
         if self.last_scene.is_none() {
             let _ = self.render_frame()?;
         }
+        let mut hover_list = None;
         let events = self.last_scene.as_ref().map_or_default(|scene| {
+            if let Some(lv) = scene.list_view_at(point) {
+                hover_list = Some((lv.key.clone(), lv.hit_test_point(point)));
+            }
             self.input_state
                 .handle_pointer(PointerEvent::Move(point), &scene.interactive_nodes)
         });
-        if !events.is_empty() {
+        let list_hover_changed =
+            hover_list.is_some_and(|(key, row)| self.app.on_list_hover(&key, row));
+        if !events.is_empty() || list_hover_changed {
             let _ = self.render_frame()?;
         }
         Ok(events)
     }
 
     /// Deterministically simulates a complete pointer click (`Move` -> `Down` -> `Up`) at
-    /// `point` (in DIPs), dispatching any activated widget action to [`FluentApp::on_action`]
+    /// `point` (in DIPs), dispatching any activated widget action or `ListView` row selection
     /// and re-rendering the updated `Direct2D` frame.
     ///
     /// # Errors
@@ -456,6 +596,7 @@ impl<A: FluentApp> FluentWindow<A> {
 
         let mut all_events = Vec::new();
         let mut activated_keys = Vec::new();
+        let mut list_selection = None;
         if let Some(scene) = &self.last_scene {
             for pointer_ev in [
                 PointerEvent::Move(point),
@@ -468,11 +609,20 @@ impl<A: FluentApp> FluentWindow<A> {
                 collect_activated_keys(&emitted, scene, &mut activated_keys);
                 all_events.extend(emitted);
             }
+            if let Some(lv) = scene.list_view_at(point)
+                && activated_keys.iter().any(|k| k == &lv.key)
+                && let Some(row) = lv.hit_test_point(point)
+            {
+                list_selection = Some((lv.key.clone(), row));
+            }
         }
 
         let mut action_ctx = AppContext::default();
         for action in &activated_keys {
             self.app.on_action(action, &mut action_ctx);
+        }
+        if let Some((list_key, row)) = list_selection {
+            let _ = self.app.on_list_select(&list_key, row, &mut action_ctx);
         }
         self.apply_action_context(&action_ctx)?;
         let _ = self.render_frame()?;
@@ -524,9 +674,16 @@ impl<A: FluentApp> FluentWindow<A> {
 
         let mut activated_keys = Vec::new();
         let mut text_keys = Vec::new();
+        let mut nav_keys = Vec::new();
         let emitted = if let Some(scene) = &self.last_scene {
             let events = self.input_state.handle_key(key, &scene.interactive_nodes);
-            collect_key_dispatches(&events, scene, &mut activated_keys, &mut text_keys);
+            collect_key_dispatches(
+                &events,
+                scene,
+                &mut activated_keys,
+                &mut text_keys,
+                &mut nav_keys,
+            );
             events
         } else {
             Vec::new()
@@ -546,6 +703,11 @@ impl<A: FluentApp> FluentWindow<A> {
                 self.clipboard.as_mut(),
                 &mut action_ctx,
             );
+        }
+        for (widget_key, nav_event) in &nav_keys {
+            let _ = self
+                .app
+                .on_navigation_key(widget_key, *nav_event, &mut action_ctx);
         }
         self.apply_action_context(&action_ctx)?;
         let _ = self.render_frame()?;
@@ -590,6 +752,7 @@ impl<A: FluentApp> FluentWindow<A> {
             app: &mut self.app,
             theme: &mut self.theme,
             input_state: &mut self.input_state,
+            animations: &mut self.animations,
             accessibility: &mut self.accessibility,
             clipboard: self.clipboard.as_mut(),
             last_scene: &mut self.last_scene,
@@ -624,6 +787,12 @@ impl<A: FluentApp> FluentWindow<A> {
     }
 
     fn apply_action_context(&mut self, action_ctx: &AppContext) -> Result<()> {
+        for cmd in &action_ctx.animation_commands {
+            apply_animation_command(&mut self.animations, cmd);
+        }
+        if let Some(material) = action_ctx.requested_backdrop {
+            let _ = self.set_backdrop(material);
+        }
         if let Some(requested_mode) = action_ctx.requested_theme {
             self.set_theme(requested_mode)?;
         } else if action_ctx.toggle_theme_requested {
@@ -636,10 +805,28 @@ impl<A: FluentApp> FluentWindow<A> {
     }
 }
 
+fn apply_animation_command(timeline: &mut AnimationTimeline, cmd: &AnimationCommand) {
+    match cmd {
+        AnimationCommand::AnimateTo {
+            key,
+            default_from,
+            to,
+            duration_ms,
+            easing,
+        } => {
+            timeline.animate_to(key.clone(), *default_from, *to, *duration_ms, *easing);
+        }
+        AnimationCommand::SetImmediate { key, value } => {
+            timeline.set_immediate(key.clone(), *value);
+        }
+    }
+}
+
 struct LoopState<'a, A: FluentApp> {
     app: &'a mut A,
     theme: &'a mut FluentTheme,
     input_state: &'a mut InputState,
+    animations: &'a mut AnimationTimeline,
     accessibility: &'a mut AccessibilitySession,
     clipboard: &'a mut dyn Clipboard,
     last_scene: &'a mut Option<BuiltScene>,
@@ -650,7 +837,10 @@ struct LoopState<'a, A: FluentApp> {
 struct EventDispatchBatch {
     activated_keys: Vec<String>,
     text_keys: Vec<(String, KeyEvent)>,
+    nav_keys: Vec<(String, KeyEvent)>,
     scrolls: Vec<(String, f32, ScrollState)>,
+    list_selects: Vec<(String, usize)>,
+    list_hovers: Vec<(String, Option<usize>)>,
     escape_pressed: bool,
 }
 
@@ -658,8 +848,91 @@ impl EventDispatchBatch {
     fn has_work(&self) -> bool {
         !self.activated_keys.is_empty()
             || !self.text_keys.is_empty()
+            || !self.nav_keys.is_empty()
             || !self.scrolls.is_empty()
+            || !self.list_selects.is_empty()
+            || !self.list_hovers.is_empty()
             || self.escape_pressed
+    }
+}
+
+fn process_pointer_win32_event<A: FluentApp>(
+    event: Win32Event,
+    dpi: DpiInfo,
+    state: &mut LoopState<'_, A>,
+    batch: &mut EventDispatchBatch,
+    needs_render: &mut bool,
+) -> bool {
+    let Some(scene) = state.last_scene.as_ref() else {
+        return matches!(
+            event,
+            Win32Event::PointerMove { .. }
+                | Win32Event::PointerDown { .. }
+                | Win32Event::PointerUp { .. }
+                | Win32Event::PointerLeave
+                | Win32Event::PointerWheel { .. }
+        );
+    };
+    match event {
+        Win32Event::PointerMove { x_px, y_px } => {
+            let pt = physical_px_to_dip(x_px, y_px, dpi);
+            if let Some(lv) = scene.list_view_at(pt) {
+                batch
+                    .list_hovers
+                    .push((lv.key.clone(), lv.hit_test_point(pt)));
+            }
+            let ui_events = state
+                .input_state
+                .handle_pointer(PointerEvent::Move(pt), &scene.interactive_nodes);
+            if !ui_events.is_empty() {
+                *needs_render = true;
+            }
+            true
+        }
+        Win32Event::PointerDown { x_px, y_px } => {
+            let pt = physical_px_to_dip(x_px, y_px, dpi);
+            let _ = state
+                .input_state
+                .handle_pointer(PointerEvent::Down(pt), &scene.interactive_nodes);
+            *needs_render = true;
+            true
+        }
+        Win32Event::PointerUp { x_px, y_px } => {
+            let pt = physical_px_to_dip(x_px, y_px, dpi);
+            let ui_events = state
+                .input_state
+                .handle_pointer(PointerEvent::Up(pt), &scene.interactive_nodes);
+            let start_len = batch.activated_keys.len();
+            collect_activated_keys(&ui_events, scene, &mut batch.activated_keys);
+            if let Some(lv) = scene.list_view_at(pt)
+                && batch.activated_keys[start_len..]
+                    .iter()
+                    .any(|k| k == &lv.key)
+                && let Some(row) = lv.hit_test_point(pt)
+            {
+                batch.list_selects.push((lv.key.clone(), row));
+            }
+            *needs_render = true;
+            true
+        }
+        Win32Event::PointerLeave => {
+            let ui_events = state
+                .input_state
+                .handle_pointer(PointerEvent::Leave, &scene.interactive_nodes);
+            if !ui_events.is_empty() {
+                *needs_render = true;
+            }
+            true
+        }
+        Win32Event::PointerWheel { x_px, y_px, delta } => {
+            let pt = physical_px_to_dip(x_px, y_px, dpi);
+            let delta_y = wheel_delta_to_dip(delta);
+            if let Some(view) = scene.scroll_target_at(pt) {
+                batch.scrolls.push((view.key.clone(), delta_y, view.state));
+            }
+            true
+        }
+        _ => false,
     }
 }
 
@@ -671,56 +944,10 @@ fn process_win32_event<A: FluentApp>(
     batch: &mut EventDispatchBatch,
     needs_render: &mut bool,
 ) {
+    if process_pointer_win32_event(event, dpi, state, batch, needs_render) {
+        return;
+    }
     match event {
-        Win32Event::PointerMove { x_px, y_px } => {
-            if let Some(scene) = state.last_scene.as_ref() {
-                let pt = physical_px_to_dip(x_px, y_px, dpi);
-                let ui_events = state
-                    .input_state
-                    .handle_pointer(PointerEvent::Move(pt), &scene.interactive_nodes);
-                if !ui_events.is_empty() {
-                    *needs_render = true;
-                }
-            }
-        }
-        Win32Event::PointerDown { x_px, y_px } => {
-            if let Some(scene) = state.last_scene.as_ref() {
-                let pt = physical_px_to_dip(x_px, y_px, dpi);
-                let _ = state
-                    .input_state
-                    .handle_pointer(PointerEvent::Down(pt), &scene.interactive_nodes);
-                *needs_render = true;
-            }
-        }
-        Win32Event::PointerUp { x_px, y_px } => {
-            if let Some(scene) = state.last_scene.as_ref() {
-                let pt = physical_px_to_dip(x_px, y_px, dpi);
-                let ui_events = state
-                    .input_state
-                    .handle_pointer(PointerEvent::Up(pt), &scene.interactive_nodes);
-                collect_activated_keys(&ui_events, scene, &mut batch.activated_keys);
-                *needs_render = true;
-            }
-        }
-        Win32Event::PointerLeave => {
-            if let Some(scene) = state.last_scene.as_ref() {
-                let ui_events = state
-                    .input_state
-                    .handle_pointer(PointerEvent::Leave, &scene.interactive_nodes);
-                if !ui_events.is_empty() {
-                    *needs_render = true;
-                }
-            }
-        }
-        Win32Event::PointerWheel { x_px, y_px, delta } => {
-            if let Some(scene) = state.last_scene.as_ref() {
-                let pt = physical_px_to_dip(x_px, y_px, dpi);
-                let delta_y = wheel_delta_to_dip(delta);
-                if let Some(view) = scene.scroll_target_at(pt) {
-                    batch.scrolls.push((view.key.clone(), delta_y, view.state));
-                }
-            }
-        }
         Win32Event::KeyDown { key, modifiers } => {
             if let (Some(key_ev), Some(scene)) =
                 (translate_key(key, modifiers), state.last_scene.as_ref())
@@ -736,6 +963,7 @@ fn process_win32_event<A: FluentApp>(
                     scene,
                     &mut batch.activated_keys,
                     &mut batch.text_keys,
+                    &mut batch.nav_keys,
                 );
                 *needs_render = true;
             }
@@ -750,6 +978,7 @@ fn process_win32_event<A: FluentApp>(
                     scene,
                     &mut batch.activated_keys,
                     &mut batch.text_keys,
+                    &mut batch.nav_keys,
                 );
                 if !ui_events.is_empty() {
                     *needs_render = true;
@@ -766,6 +995,7 @@ fn process_win32_event<A: FluentApp>(
         Win32Event::Resized(_) | Win32Event::DpiChanged(_) | Win32Event::RedrawRequested => {
             *needs_render = true;
         }
+        _ => {}
     }
 }
 
@@ -784,6 +1014,7 @@ fn collect_key_dispatches(
     scene: &BuiltScene,
     activated: &mut Vec<String>,
     text_keys: &mut Vec<(String, KeyEvent)>,
+    nav_keys: &mut Vec<(String, KeyEvent)>,
 ) {
     for ev in events {
         match *ev {
@@ -795,6 +1026,11 @@ fn collect_key_dispatches(
             UiEvent::TextKey { node, key } => {
                 if let Some(input_key) = scene.key_for_node(node) {
                     text_keys.push((input_key.to_owned(), key));
+                }
+            }
+            UiEvent::NavigationKey { node, key } => {
+                if let Some(widget_key) = scene.key_for_node(node) {
+                    nav_keys.push((widget_key.to_owned(), key));
                 }
             }
             _ => {}
@@ -816,10 +1052,28 @@ fn apply_loop_batch<A: FluentApp>(
         state.app.on_action(action, &mut action_ctx);
         *needs_render = true;
     }
+    for (list_key, row) in &batch.list_selects {
+        if state.app.on_list_select(list_key, *row, &mut action_ctx) {
+            *needs_render = true;
+        }
+    }
+    for (list_key, hovered) in &batch.list_hovers {
+        if state.app.on_list_hover(list_key, *hovered) {
+            *needs_render = true;
+        }
+    }
     for (input_key, key_ev) in &batch.text_keys {
         if state
             .app
             .on_text_input(input_key, *key_ev, state.clipboard, &mut action_ctx)
+        {
+            *needs_render = true;
+        }
+    }
+    for (widget_key, key_ev) in &batch.nav_keys {
+        if state
+            .app
+            .on_navigation_key(widget_key, *key_ev, &mut action_ctx)
         {
             *needs_render = true;
         }
@@ -833,6 +1087,14 @@ fn apply_loop_batch<A: FluentApp>(
         }
     }
 
+    for cmd in &action_ctx.animation_commands {
+        apply_animation_command(state.animations, cmd);
+        *needs_render = true;
+    }
+    if let Some(material) = action_ctx.requested_backdrop {
+        let _ = ctx.set_backdrop(material);
+        *needs_render = true;
+    }
     if let Some(requested_mode) = action_ctx.requested_theme {
         *state.theme = FluentTheme::for_mode(requested_mode);
         let _ = ctx.set_titlebar_theme(mode_to_system_theme(requested_mode));
@@ -843,6 +1105,10 @@ fn apply_loop_batch<A: FluentApp>(
         *state.theme = FluentTheme::for_mode(toggled);
         let _ = ctx.set_titlebar_theme(mode_to_system_theme(toggled));
         state.app.on_theme_changed(toggled);
+        *needs_render = true;
+    }
+    if state.animations.has_active() {
+        let _ = state.animations.advance(16.0);
         *needs_render = true;
     }
     if action_ctx.close_requested {
@@ -866,6 +1132,8 @@ fn render_loop_frame<A: FluentApp>(
         viewport,
         frames_rendered: frame_count,
         accessibility_node_count: state.accessibility.node_count(),
+        backdrop: ctx.backdrop_status(),
+        animations: state.animations,
     };
     let root = state.app.view(&view_ctx);
     let scene = build_scene(&root, viewport, state.theme, state.input_state, measurer);
@@ -1096,6 +1364,116 @@ mod tests {
         let final_frame = window.render_frame()?;
         assert_eq!(final_frame.pixel_width, 860);
         assert_eq!(final_frame.pixel_height, 540);
+        Ok(())
+    }
+
+    #[derive(Debug)]
+    struct Phase9cTestApp {
+        list: forge_ui_fluent::ListViewState,
+    }
+
+    impl Default for Phase9cTestApp {
+        fn default() -> Self {
+            Self {
+                list: forge_ui_fluent::ListViewState::new(25_000, 32.0, 256.0),
+            }
+        }
+    }
+
+    impl FluentApp for Phase9cTestApp {
+        fn view(&self, ctx: &ViewContext<'_>) -> Widget {
+            let anim_val = ctx.animations.value_or("progress", 0.0);
+            Widget::column(vec![
+                Widget::progress_bar(anim_val),
+                Widget::list_view_from_state(&self.list, |idx| {
+                    forge_ui_fluent::VirtualItem::new(format!("Item #{}", idx + 1))
+                })
+                .key("items"),
+            ])
+            .padding(Edges::all(16.0))
+        }
+
+        fn on_action(&mut self, _action: &str, _ctx: &mut AppContext) {}
+
+        fn on_list_select(&mut self, list_key: &str, index: usize, _ctx: &mut AppContext) -> bool {
+            if list_key == "items" {
+                self.list.select(Some(index))
+            } else {
+                false
+            }
+        }
+
+        fn on_navigation_key(&mut self, key: &str, event: KeyEvent, _ctx: &mut AppContext) -> bool {
+            if key == "items" {
+                self.list.handle_key(event)
+            } else {
+                false
+            }
+        }
+
+        fn on_scroll(
+            &mut self,
+            scroll_key: &str,
+            delta_y: f32,
+            _metrics: ScrollState,
+            _ctx: &mut AppContext,
+        ) -> bool {
+            if scroll_key == "items" {
+                let before = self.list.scroll_offset_y;
+                (self.list.scroll_by(delta_y) - before).abs() > f32::EPSILON
+            } else {
+                false
+            }
+        }
+    }
+
+    #[test]
+    fn fluent_window_mica_animation_and_virtual_listview() -> Result<()> {
+        let mut window = FluentWindow::new(
+            FluentWindowConfig::new("FORGE Phase 9C Integration Test")
+                .size(720, 420)
+                .visibility(WindowVisibility::Hidden)
+                .initial_theme(ThemeMode::Dark)
+                .backdrop(BackdropMaterial::Mica)
+                .mock_clipboard(true),
+            Phase9cTestApp::default(),
+        )?;
+
+        let backdrop = window.backdrop_status();
+        assert_eq!(backdrop.requested, BackdropMaterial::Mica);
+        assert_ne!(backdrop.applied, backdrop.fallback_solid);
+
+        window
+            .animations_mut()
+            .animate_to("progress", 0.0, 1.0, 200.0, Easing::FluentDecelerate);
+        let _ = window.advance_animations(0.0)?;
+        assert!(window.animations().value_or("progress", -1.0).abs() < 0.001);
+        let _ = window.advance_animations(100.0)?;
+        let mid = window.animations().value_or("progress", -1.0);
+        assert!(mid > 0.5 && mid < 1.0);
+        let active = window.advance_animations(200.0)?;
+        assert_eq!(active, 0);
+        assert!((window.animations().value_or("progress", 0.0) - 1.0).abs() < 0.001);
+
+        // Scroll deep into the 25,000-row ListView, click a row, press Down, verify UIA integrity.
+        window.app_mut().list.set_scroll_offset(12_500.0 * 32.0);
+        let _ = window.render_frame()?;
+        let list_rect = window
+            .last_scene()
+            .and_then(|scene| scene.rect_by_key("items"));
+        assert!(list_rect.is_some());
+        if let Some(rect) = list_rect {
+            let click_pt = Point::new(rect.x + 40.0, rect.y + 48.0);
+            let _ = window.simulate_pointer_click(click_pt)?;
+        }
+        assert_eq!(window.app().list.selected_index, Some(12_501));
+        let _ = window.simulate_key(KeyEvent::Down(forge_ui_core::Modifiers::NONE))?;
+        assert_eq!(window.app().list.selected_index, Some(12_502));
+        window.accessibility().verify_tree_integrity()?;
+        let items = window
+            .accessibility()
+            .fragments_by_role(AccessibleRole::ListItem);
+        assert!(items.len() <= 16);
         Ok(())
     }
 }

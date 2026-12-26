@@ -1227,6 +1227,7 @@ mod tests {
             visibility: WindowVisibility::Hidden,
             titlebar: TitlebarAppearance::Dark,
             corners: CornerStyle::Rounded,
+            backdrop: crate::window::BackdropMaterial::None,
             resizable: true,
         })?;
         let mut renderer = ctx.create_hwnd_renderer(&window)?;
@@ -1294,6 +1295,7 @@ mod tests {
             visibility: WindowVisibility::Hidden,
             titlebar: TitlebarAppearance::Dark,
             corners: CornerStyle::Rounded,
+            backdrop: crate::window::BackdropMaterial::None,
             resizable: true,
         })?;
 

@@ -385,6 +385,7 @@ dependencies = [
 name = "forge-ui-accessibility"
 version = "0.1.0"
 dependencies = [
+ "forge-foundation",
  "forge-ui-core",
  "forge-windows",
  "serde",
@@ -394,6 +395,7 @@ dependencies = [
 name = "forge-ui-core"
 version = "0.1.0"
 dependencies = [
+ "forge-foundation",
  "serde",
 ]
 

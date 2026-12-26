@@ -30,6 +30,31 @@ pub enum UiaControlKind {
     ScrollArea,
     /// `UIA_WindowControlTypeId` / modal dialog surface.
     Dialog,
+    /// `UIA_ListControlTypeId` (`50008`) for list and virtualized list containers.
+    List,
+    /// `UIA_ListItemControlTypeId` (`50007`) for individual materialized list items.
+    ListItem,
+}
+
+/// Safe metadata snapshot of a single materialized UIA child fragment in the tree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiaFragmentRecord {
+    /// Stable node identifier.
+    pub node_id: u32,
+    /// Parent node identifier (`None` for the top-level window root).
+    pub parent_id: Option<u32>,
+    /// Native UIA control kind.
+    pub kind: UiaControlKind,
+    /// Accessible name of this fragment.
+    pub name: String,
+    /// Optional selection state (`Some(true)` for selected `ListItem` rows).
+    pub selected: Option<bool>,
+    /// Optional 1-based position within a logical collection (`PositionInSet`).
+    pub position_in_set: Option<usize>,
+    /// Optional total logical collection size (`SizeOfSet`).
+    pub size_of_set: Option<usize>,
+    /// Number of direct materialized child fragments owned by this node.
+    pub child_count: usize,
 }
 
 /// Thread-safe accessibility snapshot published to the Win32 `WM_GETOBJECT` UIA provider.
@@ -43,8 +68,16 @@ pub struct UiaSnapshot {
     pub focused_kind: Option<UiaControlKind>,
     /// Current textual value of the focused element, if any.
     pub focused_value: Option<String>,
+    /// Optional 1-based `PositionInSet` of the focused element (e.g. virtualized `ListItem`).
+    pub focused_position_in_set: Option<usize>,
+    /// Optional `SizeOfSet` of the focused element's logical collection.
+    pub focused_size_of_set: Option<usize>,
     /// Total number of nodes in the synchronized accessibility tree.
     pub node_count: usize,
+    /// Number of materialized child fragments beneath the top-level window root.
+    pub child_fragment_count: usize,
+    /// Materialized fragment hierarchy records with parent links and set-position metadata.
+    pub fragments: Vec<UiaFragmentRecord>,
     /// Whether the root window is enabled.
     pub enabled: bool,
 }
@@ -57,9 +90,21 @@ impl UiaSnapshot {
             focused_name: None,
             focused_kind: None,
             focused_value: None,
+            focused_position_in_set: None,
+            focused_size_of_set: None,
             node_count: 1,
+            child_fragment_count: 0,
+            fragments: Vec::new(),
             enabled: true,
         }
+    }
+
+    /// Returns the number of materialized fragments matching `kind`.
+    pub fn count_by_kind(&self, kind: UiaControlKind) -> usize {
+        self.fragments
+            .iter()
+            .filter(|fragment| fragment.kind == kind)
+            .count()
     }
 }
 
@@ -100,10 +145,11 @@ mod ffi {
         UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_ControlTypePropertyId,
         UIA_EditControlTypeId, UIA_FrameworkIdPropertyId, UIA_GroupControlTypeId,
         UIA_HelpTextPropertyId, UIA_IsEnabledPropertyId, UIA_IsKeyboardFocusablePropertyId,
-        UIA_LocalizedControlTypePropertyId, UIA_NamePropertyId, UIA_PATTERN_ID, UIA_PROPERTY_ID,
-        UIA_PaneControlTypeId, UIA_ProgressBarControlTypeId, UIA_TextControlTypeId,
-        UIA_WindowControlTypeId, UiaClientsAreListening, UiaHostProviderFromHwnd,
-        UiaReturnRawElementProvider, UiaRootObjectId,
+        UIA_ListControlTypeId, UIA_ListItemControlTypeId, UIA_LocalizedControlTypePropertyId,
+        UIA_NamePropertyId, UIA_PATTERN_ID, UIA_PROPERTY_ID, UIA_PaneControlTypeId,
+        UIA_PositionInSetPropertyId, UIA_ProgressBarControlTypeId, UIA_SizeOfSetPropertyId,
+        UIA_TextControlTypeId, UIA_WindowControlTypeId, UiaClientsAreListening,
+        UiaHostProviderFromHwnd, UiaReturnRawElementProvider, UiaRootObjectId,
     };
     use windows_core::{BSTR, IUnknown, implement};
 
@@ -119,6 +165,8 @@ mod ffi {
             UiaControlKind::CheckBox => UIA_CheckBoxControlTypeId.0,
             UiaControlKind::ProgressBar => UIA_ProgressBarControlTypeId.0,
             UiaControlKind::ScrollArea => UIA_PaneControlTypeId.0,
+            UiaControlKind::List => UIA_ListControlTypeId.0,
+            UiaControlKind::ListItem => UIA_ListItemControlTypeId.0,
         }
     }
 
@@ -208,11 +256,38 @@ mod ffi {
                 UIA_LocalizedControlTypePropertyId => variant_bstr("window"),
                 UIA_HelpTextPropertyId => {
                     let summary = snap.focused_name.map_or_else(
-                        || format!("{} accessible nodes", snap.node_count),
-                        |focus| format!("Focused: {focus} ({} nodes)", snap.node_count),
+                        || {
+                            format!(
+                                "{} accessible nodes ({} child fragments)",
+                                snap.node_count, snap.child_fragment_count
+                            )
+                        },
+                        |focus| {
+                            if let (Some(pos), Some(size)) =
+                                (snap.focused_position_in_set, snap.focused_size_of_set)
+                            {
+                                format!(
+                                    "Focused: {focus} ({pos} of {size}, {} child fragments)",
+                                    snap.child_fragment_count
+                                )
+                            } else {
+                                format!(
+                                    "Focused: {focus} ({} nodes, {} child fragments)",
+                                    snap.node_count, snap.child_fragment_count
+                                )
+                            }
+                        },
                     );
                     variant_bstr(&summary)
                 }
+                UIA_PositionInSetPropertyId => snap
+                    .focused_position_in_set
+                    .and_then(|pos| i32::try_from(pos).ok())
+                    .map_or_else(VARIANT::default, variant_i32),
+                UIA_SizeOfSetPropertyId => snap
+                    .focused_size_of_set
+                    .and_then(|size| i32::try_from(size).ok())
+                    .map_or_else(VARIANT::default, variant_i32),
                 _ => VARIANT::default(),
             };
             Ok(variant)
@@ -259,6 +334,8 @@ mod tests {
         assert_eq!(uia_control_type_id(UiaControlKind::Button), 50000);
         assert_eq!(uia_control_type_id(UiaControlKind::CheckBox), 50002);
         assert_eq!(uia_control_type_id(UiaControlKind::Edit), 50004);
+        assert_eq!(uia_control_type_id(UiaControlKind::ListItem), 50007);
+        assert_eq!(uia_control_type_id(UiaControlKind::List), 50008);
         assert_eq!(uia_control_type_id(UiaControlKind::ProgressBar), 50012);
         assert_eq!(uia_control_type_id(UiaControlKind::Text), 50020);
         assert_eq!(uia_control_type_id(UiaControlKind::Group), 50026);

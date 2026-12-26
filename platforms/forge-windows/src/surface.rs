@@ -3,9 +3,9 @@
 
 use forge_foundation::Result;
 use forge_win32::{
-    CornerStyle, Direct2DContext, DpiInfo, DrawPrimitive, FrameStats, HwndRenderer, SystemTheme,
-    TextMetrics, TextStyleKind, TitlebarAppearance, UiaSnapshot, Win32Event, Win32Window,
-    WindowConfig, WindowSize, WindowVisibility,
+    BackdropMaterial, BackdropStatus, CornerStyle, Direct2DContext, DpiInfo, DrawPrimitive,
+    FrameStats, HwndRenderer, SystemTheme, TextMetrics, TextStyleKind, TitlebarAppearance,
+    UiaSnapshot, Win32Event, Win32Window, WindowConfig, WindowSize, WindowVisibility,
 };
 
 use crate::probe::{PlatformProbe, WindowsEnvironment};
@@ -56,6 +56,7 @@ pub struct SurfaceBuilder {
     visibility: WindowVisibility,
     titlebar_theme: Option<SystemTheme>,
     corners: CornerStyle,
+    backdrop: BackdropMaterial,
     resizable: bool,
 }
 
@@ -68,6 +69,7 @@ impl SurfaceBuilder {
             visibility: WindowVisibility::Visible,
             titlebar_theme: None,
             corners: CornerStyle::Rounded,
+            backdrop: BackdropMaterial::None,
             resizable: true,
         }
     }
@@ -100,6 +102,13 @@ impl SurfaceBuilder {
         self
     }
 
+    /// Requests a Windows 11 DWM system backdrop (`None`, `Mica`, `MicaAlt`, or `Acrylic`).
+    #[must_use]
+    pub const fn backdrop(mut self, material: BackdropMaterial) -> Self {
+        self.backdrop = material;
+        self
+    }
+
     /// Controls whether the native window allows interactive resizing.
     #[must_use]
     pub const fn resizable(mut self, resizable: bool) -> Self {
@@ -129,6 +138,7 @@ impl SurfaceBuilder {
             visibility: self.visibility,
             titlebar,
             corners: self.corners,
+            backdrop: self.backdrop,
             resizable: self.resizable,
         };
 
@@ -171,6 +181,19 @@ impl Direct2DSurface {
     /// Returns whether DWM accepted the Windows 11 rounded-corners attribute.
     pub const fn rounded_corners_applied(&self) -> bool {
         self.window.rounded_corners_applied()
+    }
+
+    /// Returns the most recent Windows 11 DWM system backdrop status.
+    pub fn backdrop_status(&self) -> BackdropStatus {
+        self.window.backdrop_status()
+    }
+
+    /// Applies a Windows 11 DWM system backdrop (`DWMWA_SYSTEMBACKDROP_TYPE`), degrading
+    /// gracefully to solid Fluent fill (`fallback_solid: true`) if unsupported.
+    pub fn set_backdrop(&mut self, material: BackdropMaterial) -> BackdropStatus {
+        let status = self.window.set_backdrop(material);
+        self.window.request_redraw();
+        status
     }
 
     /// Updates the DWM immersive dark-mode titlebar attribute (`Light` or `Dark`).
@@ -434,6 +457,17 @@ impl SurfaceLoopContext<'_> {
             SystemTheme::Dark => TitlebarAppearance::Dark,
         };
         self.window.apply_titlebar_appearance(appearance)
+    }
+
+    /// Returns the current Windows 11 DWM system backdrop status.
+    pub fn backdrop_status(&self) -> BackdropStatus {
+        self.window.backdrop_status()
+    }
+
+    /// Updates the native Windows 11 DWM system backdrop live, falling back gracefully
+    /// to solid Fluent fill when unsupported.
+    pub fn set_backdrop(&self, material: BackdropMaterial) -> BackdropStatus {
+        self.window.apply_backdrop(material)
     }
 
     /// Requests the message loop to exit cleanly.
