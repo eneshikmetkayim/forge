@@ -1,0 +1,22 @@
+[package]
+name = "forge-resilience"
+description = "Deterministic retry policies, circuit breaker, async timeouts, composable resilience pipeline, and Tower middleware for FORGE."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+forge-foundation = { path = "../../crates/forge-foundation" }
+serde.workspace = true
+tokio.workspace = true
+tower.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

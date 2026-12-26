@@ -1,0 +1,17 @@
+[package]
+name = "forge-interop"
+description = "Explicit C ABI types, generational handle table, UTF-8/UTF-16 buffer marshaling, and zero-panic FFI boundaries for FORGE."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+forge-foundation = { path = "../forge-foundation" }
+serde.workspace = true
+
+[lints]
+workspace = true

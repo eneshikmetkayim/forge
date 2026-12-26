@@ -1,0 +1,62 @@
+//! Deterministic resilience policies and Tower middleware for **FORGE**.
+//!
+//! `forge-resilience` sits in Layer 4 (`frameworks/`) of the FORGE dependency graph. It is
+//! strictly `#![forbid(unsafe_code)]` and provides composable fault-tolerance primitives
+//! designed for deterministic testing with zero real-time sleeps:
+//!
+//! - **Retry Policy** ([`RetryPolicy`], [`BackoffStrategy`], [`BackoffSleeper`],
+//!   [`TokioSleeper`], [`RecordingSleeper`]) with fixed or capped exponential backoff and
+//!   custom retry predicates.
+//! - **Circuit Breaker** ([`CircuitBreaker`], [`CircuitBreakerConfig`], [`CircuitState`])
+//!   implementing the `Closed -> Open -> HalfOpen -> Closed` (and `HalfOpen -> Open`)
+//!   state machine driven by a deterministic [`Clock`] ([`SystemClock`] / [`ManualClock`]).
+//! - **Timeout Policy** ([`TimeoutPolicy`]) wrapping async futures with `tokio::time::timeout`.
+//! - **Composable Pipeline & Tower Layer** ([`ResiliencePipeline`], [`ResilienceLayer`],
+//!   [`ResilienceService`]) ready to wrap `forge-http` and `forge-web` services.
+//!
+//! # Examples
+//!
+//! ```
+//! use core::time::Duration;
+//! use forge_resilience::{BackoffStrategy, RetryPolicy};
+//!
+//! let policy = RetryPolicy::new(
+//!     4,
+//!     BackoffStrategy::Exponential,
+//!     Duration::from_millis(50),
+//!     Duration::from_millis(150),
+//! )?;
+//! assert_eq!(policy.delay_for_retry(0), Duration::from_millis(50));
+//! assert_eq!(policy.delay_for_retry(1), Duration::from_millis(100));
+//! assert_eq!(policy.delay_for_retry(2), Duration::from_millis(150));
+//! # Ok::<(), forge_foundation::ForgeError>(())
+//! ```
+
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+
+pub mod circuit_breaker;
+pub mod clock;
+pub mod pipeline;
+pub mod retry;
+pub mod timeout;
+
+use forge_foundation::{ErrorCode, ErrorDomain};
+
+pub use circuit_breaker::{
+    CircuitBreaker, CircuitBreakerConfig, CircuitBreakerSnapshot, CircuitState,
+};
+pub use clock::{Clock, ManualClock, MonotonicTime, SystemClock};
+pub use pipeline::{BoxResilienceFuture, ResilienceLayer, ResiliencePipeline, ResilienceService};
+pub use retry::{
+    BackoffSleeper, BackoffStrategy, BoxSleepFuture, RecordingSleeper, RetryPolicy, TokioSleeper,
+    always_retry,
+};
+pub use timeout::TimeoutPolicy;
+
+/// Error code for invalid resilience policy configurations.
+pub const ERR_RESILIENCE_INVALID_CONFIG: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 900);
+/// Error code returned when a [`CircuitBreaker`] rejects a call while in [`CircuitState::Open`].
+pub const ERR_RESILIENCE_CIRCUIT_OPEN: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 901);
+/// Error code returned when a [`TimeoutPolicy`] expires before the operation completes.
+pub const ERR_RESILIENCE_TIMEOUT: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 902);
