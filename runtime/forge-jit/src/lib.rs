@@ -67,6 +67,7 @@ pub use compiler::{CompiledCodeArtifact, GcStackMap, GcStackMapEntry, compile_mo
 pub use engine::{
     CompiledModule, JitCompileOutcome, JitExecutionEngine, JitRuntimeContext, JitStats, JitValue,
 };
+pub use forge_ir::JitFaultKind;
 pub use tiered::{
     DEFAULT_HOT_CALL_THRESHOLD, JitCodeCache, MethodCacheKey, MethodTierState, TierDecision,
     TieredConfig, TieredStats, assembly_fingerprint,

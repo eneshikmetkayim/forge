@@ -2,7 +2,7 @@
 //! stack-discipline verification, GC safepoint insertion, and clean fallback reporting.
 
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::BuildHasher;
 
 use forge_cil::{CilDecoder, DecodedInstruction, Instruction};
@@ -22,6 +22,12 @@ use crate::types::{BlockId, IrType, JitEligibility, SafepointId, SafepointMetada
 const FIELD_ATTR_STATIC: u16 = 0x0010;
 /// `ECMA-335` II.23.1.5 `FieldAttributes::Literal`.
 const FIELD_ATTR_LITERAL: u16 = 0x0040;
+/// `ECMA-335` II.23.1.15 `TypeAttributes::Interface`.
+const TYPE_ATTR_INTERFACE: u32 = 0x0000_0020;
+/// Built-in runtime `TypeId` of `System.Object` (matches `forge_gc::TypeId::OBJECT`).
+const TYPE_ID_OBJECT: u32 = 1;
+/// First user-defined runtime `TypeId` (matches `forge_gc::TypeId::FIRST_USER_TYPE_ID`).
+const FIRST_USER_TYPE_ID: u32 = 64;
 
 /// Result of attempting to lower a `CIL` method or call-graph into `forge-ir`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,6 +78,37 @@ pub struct StaticFieldDescriptor {
     pub ty: IrType,
 }
 
+/// Constructor descriptor supplied during lowering when resolving `newobj`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CtorDescriptor {
+    /// Runtime `TypeId` raw numeric identifier assigned by `forge-cts`.
+    pub type_id: u32,
+    /// Number of instance field slots on the constructed class.
+    pub field_count: u32,
+    /// Optional intra-module constructor callee index (`None` for trivial `System.Object::.ctor`).
+    pub callee_index: Option<usize>,
+    /// Explicit constructor parameter types (excluding the implicit `this` receiver).
+    pub params: Vec<IrType>,
+}
+
+/// Instance field descriptor supplied during lowering when resolving `ldfld`/`stfld`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InstanceFieldDescriptor {
+    /// Zero-based instance field slot index matching `forge-cts::FieldLayout`.
+    pub field_slot: u32,
+    /// Lowered IR field type (`IrType::I32` or `IrType::GC_REF`).
+    pub ty: IrType,
+}
+
+struct LoweringTables<'a> {
+    callees: &'a HashMap<MetadataToken, CalleeDescriptor>,
+    static_fields: &'a HashMap<MetadataToken, StaticFieldDescriptor>,
+    ctors: &'a HashMap<MetadataToken, CtorDescriptor>,
+    instance_fields: &'a HashMap<MetadataToken, InstanceFieldDescriptor>,
+    noop_object_ctors: &'a HashSet<MetadataToken>,
+    int32_array_tokens: &'a HashSet<MetadataToken>,
+}
+
 /// Lowers a single decoded `CIL` method into a validated [`IrFunction`].
 ///
 /// Any unsupported signature type, local type, exception handling section, or `CIL`
@@ -89,23 +126,38 @@ pub fn lower_cil_method(
     body: &MethodBody<'_>,
     instructions: &[DecodedInstruction],
 ) -> Result<LoweringOutcome<IrFunction>> {
-    lower_cil_method_with_callees(
+    let empty_callees = HashMap::new();
+    let empty_statics = HashMap::new();
+    let empty_ctors = HashMap::new();
+    let empty_fields = HashMap::new();
+    let empty_noops = HashSet::new();
+    let empty_arr_toks = HashSet::new();
+    let tables = LoweringTables {
+        callees: &empty_callees,
+        static_fields: &empty_statics,
+        ctors: &empty_ctors,
+        instance_fields: &empty_fields,
+        noop_object_ctors: &empty_noops,
+        int32_array_tokens: &empty_arr_toks,
+    };
+    lower_cil_method_with_tables(
         metadata,
         method_def,
         body,
         instructions,
-        &HashMap::new(),
-        &HashMap::new(),
+        &tables,
         None,
+        false,
     )
 }
 
 /// Lowers a root static `MethodDef` and all transitively called intra-assembly static
-/// `MethodDef`s into a validated [`IrModule`].
+/// `MethodDef`s (plus JIT-eligible instance `.ctor` constructors) into a validated
+/// [`IrModule`].
 ///
-/// If the root method or any transitive callee uses features outside Phase 7A (e.g.,
-/// instance methods, generics, static constructors, strings, heap objects, arrays, EH
-/// clauses, or external `MemberRef` calls like `System.Console`), returns
+/// If the root method or any transitive callee uses features outside the active JIT subset
+/// (e.g., non-`.ctor` instance methods, generics, static constructors, strings, EH clauses,
+/// or external `MemberRef` calls like `System.Console`), returns
 /// `Ok(LoweringOutcome::Unsupported(...))` so callers can seamlessly fall back to
 /// `forge-interpreter`.
 ///
@@ -125,13 +177,17 @@ pub fn lower_assembly_method_group(
         )));
     }
 
-    // Build a quick lookup of declaring type names for qualified IR diagnostics.
-    let method_owners = scan_method_owners(metadata)?;
+    let layout = AssemblyLayoutMap::from_metadata(metadata)?;
 
     let mut token_to_index: HashMap<MetadataToken, usize> = HashMap::new();
     let mut ordered_tokens: Vec<MetadataToken> = Vec::new();
+    let mut allowed_ctors: HashSet<MetadataToken> = HashSet::new();
     let mut static_field_map: HashMap<MetadataToken, StaticFieldDescriptor> = HashMap::new();
     let mut static_fields: Vec<StaticFieldRef> = Vec::new();
+    let mut ctor_map: HashMap<MetadataToken, CtorDescriptor> = HashMap::new();
+    let mut instance_field_map: HashMap<MetadataToken, InstanceFieldDescriptor> = HashMap::new();
+    let mut noop_object_ctors: HashSet<MetadataToken> = HashSet::new();
+    let mut int32_array_tokens: HashSet<MetadataToken> = HashSet::new();
     let mut queue: VecDeque<MetadataToken> = VecDeque::new();
     let mut decoded_cache: HashMap<
         MetadataToken,
@@ -140,6 +196,7 @@ pub fn lower_assembly_method_group(
             MethodBody<'_>,
             Vec<DecodedInstruction>,
             CalleeDescriptor,
+            bool,
         ),
     > = HashMap::new();
 
@@ -151,6 +208,7 @@ pub fn lower_assembly_method_group(
         let row_idx = token.row_index();
         let method_def = metadata.method_def(row_idx)?;
         let callee_index = token_to_index[&token];
+        let is_ctor = allowed_ctors.contains(&token);
 
         if method_def.name == ".cctor" {
             return Ok(unsupported(
@@ -166,7 +224,7 @@ pub fn lower_assembly_method_group(
         }
 
         let sig = MethodSig::parse(method_def.signature)?;
-        let (params, return_type) = match check_method_signature(&method_def, &sig) {
+        let (params, return_type) = match check_method_signature(&method_def, &sig, is_ctor) {
             Ok(pair) => pair,
             Err(reason) => return Ok(unsupported(reason)),
         };
@@ -182,22 +240,119 @@ pub fn lower_assembly_method_group(
 
         let instructions = CilDecoder::decode_all(body.code)?;
 
-        // Scan for intra-assembly calls and static field accesses before lowering bodies so
-        // recursive methods and static field slots have dense deterministic indices.
+        // Scan for intra-assembly calls, static/instance fields, arrays, and constructors.
         for inst in &instructions {
             match inst.instruction {
                 Instruction::Call(callee_tok) => {
+                    if is_system_object_ctor(metadata, callee_tok)? {
+                        noop_object_ctors.insert(callee_tok);
+                        continue;
+                    }
                     if callee_tok.table() != Some(TableId::MethodDef) {
                         return Ok(unsupported(format!(
                             "method `{}` calls external or generic target {callee_tok}",
                             method_def.name
                         )));
                     }
+                    let callee_row = metadata.method_def(callee_tok.row_index())?;
+                    if callee_row.name == ".ctor" {
+                        allowed_ctors.insert(callee_tok);
+                    }
                     if let Entry::Vacant(vacant) = token_to_index.entry(callee_tok) {
                         let next_idx = ordered_tokens.len();
                         vacant.insert(next_idx);
                         ordered_tokens.push(callee_tok);
                         queue.push_back(callee_tok);
+                    }
+                }
+                Instruction::NewArr(elem_tok) => {
+                    if !is_system_int32_token(metadata, elem_tok)? {
+                        return Ok(unsupported(format!(
+                            "method `{}` allocates non-Int32 array {elem_tok}",
+                            method_def.name
+                        )));
+                    }
+                    int32_array_tokens.insert(elem_tok);
+                }
+                Instruction::NewObj(ctor_tok) => {
+                    if let Entry::Vacant(vacant) = ctor_map.entry(ctor_tok) {
+                        if is_system_object_ctor(metadata, ctor_tok)? {
+                            vacant.insert(CtorDescriptor {
+                                type_id: TYPE_ID_OBJECT,
+                                field_count: 0,
+                                callee_index: None,
+                                params: Vec::new(),
+                            });
+                            continue;
+                        }
+                        if ctor_tok.table() != Some(TableId::MethodDef) {
+                            return Ok(unsupported(format!(
+                                "method `{}` constructs external or generic type via {ctor_tok}",
+                                method_def.name
+                            )));
+                        }
+                        let ctor_row = metadata.method_def(ctor_tok.row_index())?;
+                        if ctor_row.name != ".ctor" || ctor_row.rva == 0 {
+                            return Ok(unsupported(format!(
+                                "method `{}` newobj targets non-managed constructor `{}`",
+                                method_def.name, ctor_row.name
+                            )));
+                        }
+                        let Some(class_layout) = layout.class_for_method(ctor_tok.row_index())
+                        else {
+                            return Ok(unsupported(format!(
+                                "method `{}` constructs ineligible class via {ctor_tok}",
+                                method_def.name
+                            )));
+                        };
+                        let ctor_sig = MethodSig::parse(ctor_row.signature)?;
+                        if !ctor_sig.has_this
+                            || ctor_sig.generic_param_count > 0
+                            || ctor_sig.return_type != ElementType::Void
+                        {
+                            return Ok(unsupported(format!(
+                                "method `{}` constructor {ctor_tok} has unsupported signature",
+                                method_def.name
+                            )));
+                        }
+                        let mut ctor_params = Vec::with_capacity(ctor_sig.params.len());
+                        for p in &ctor_sig.params {
+                            let Some(ty) = IrType::from_element_type(p) else {
+                                return Ok(unsupported(format!(
+                                    "method `{}` constructor {ctor_tok} has unsupported param type {p:?}",
+                                    method_def.name
+                                )));
+                            };
+                            ctor_params.push(ty);
+                        }
+                        allowed_ctors.insert(ctor_tok);
+                        let ctor_idx = match token_to_index.entry(ctor_tok) {
+                            Entry::Occupied(occ) => *occ.get(),
+                            Entry::Vacant(v) => {
+                                let next_idx = ordered_tokens.len();
+                                v.insert(next_idx);
+                                ordered_tokens.push(ctor_tok);
+                                queue.push_back(ctor_tok);
+                                next_idx
+                            }
+                        };
+                        vacant.insert(CtorDescriptor {
+                            type_id: class_layout.type_id,
+                            field_count: class_layout.field_count,
+                            callee_index: Some(ctor_idx),
+                            params: ctor_params,
+                        });
+                    }
+                }
+                Instruction::LdFld(field_tok) | Instruction::StFld(field_tok) => {
+                    if let Entry::Vacant(vacant) = instance_field_map.entry(field_tok) {
+                        let Some(&desc) = layout.instance_fields.get(&field_tok) else {
+                            return Ok(unsupported(format!(
+                                "method `{}` accesses unsupported instance field {field_tok}",
+                                method_def.name
+                            )));
+                        };
+                        vacant.insert(desc);
                     }
                 }
                 Instruction::LdSFld(field_tok) | Instruction::StSFld(field_tok) => {
@@ -251,34 +406,45 @@ pub fn lower_assembly_method_group(
                     params,
                     return_type,
                 },
+                is_ctor,
             ),
         );
     }
 
     let callee_map: HashMap<MetadataToken, CalleeDescriptor> = decoded_cache
         .iter()
-        .map(|(&tok, (_, _, _, desc))| (tok, desc.clone()))
+        .map(|(&tok, (_, _, _, desc, _))| (tok, desc.clone()))
         .collect();
+
+    let tables = LoweringTables {
+        callees: &callee_map,
+        static_fields: &static_field_map,
+        ctors: &ctor_map,
+        instance_fields: &instance_field_map,
+        noop_object_ctors: &noop_object_ctors,
+        int32_array_tokens: &int32_array_tokens,
+    };
 
     let mut functions = Vec::with_capacity(ordered_tokens.len());
     for &token in &ordered_tokens {
-        let Some((method_def, body, instructions, _)) = decoded_cache.get(&token) else {
+        let Some((method_def, body, instructions, _, is_ctor)) = decoded_cache.get(&token) else {
             return Err(ForgeError::runtime(
                 715,
                 format!("internal lowering error: missing decoded cache for {token}"),
             ));
         };
-        let qualified_name = method_owners
+        let qualified_name = layout
+            .method_owners
             .get(&method_def.row_index)
             .map(|type_name| format!("{type_name}::{}", method_def.name));
-        match lower_cil_method_with_callees(
+        match lower_cil_method_with_tables(
             metadata,
             method_def,
             body,
             instructions,
-            &callee_map,
-            &static_field_map,
+            &tables,
             qualified_name.as_deref(),
+            *is_ctor,
         )? {
             LoweringOutcome::Lowered(ir_fn) => functions.push(ir_fn),
             LoweringOutcome::Unsupported(elig) => return Ok(LoweringOutcome::Unsupported(elig)),
@@ -295,21 +461,223 @@ pub fn lower_assembly_method_group(
     Ok(LoweringOutcome::Lowered(module))
 }
 
-fn scan_method_owners(metadata: &Metadata<'_>) -> Result<HashMap<u32, String>> {
-    let mut method_owners = HashMap::new();
+#[derive(Debug, Clone, Copy)]
+struct ClassLayoutInfo {
+    type_id: u32,
+    field_count: u32,
+}
 
-    for td in metadata.type_defs()? {
-        let full_name = if td.type_namespace.is_empty() {
-            td.type_name.to_owned()
-        } else {
-            format!("{}.{}", td.type_namespace, td.type_name)
-        };
-        for m_idx in td.methods {
-            method_owners.insert(m_idx, full_name.clone());
+struct AssemblyLayoutMap {
+    method_owners: HashMap<u32, String>,
+    method_class_layout: HashMap<u32, ClassLayoutInfo>,
+    instance_fields: HashMap<MetadataToken, InstanceFieldDescriptor>,
+}
+
+impl AssemblyLayoutMap {
+    #[allow(clippy::too_many_lines)]
+    fn from_metadata(metadata: &Metadata<'_>) -> Result<Self> {
+        let mut method_owners = HashMap::new();
+        let mut method_owner_td: HashMap<u32, MetadataToken> = HashMap::new();
+        let mut by_token: HashMap<MetadataToken, usize> = HashMap::new();
+        let mut ordered_defs = Vec::new();
+        let mut next_type_id = FIRST_USER_TYPE_ID;
+
+        for td in metadata.type_defs()? {
+            let full_name = if td.type_namespace.is_empty() {
+                td.type_name.to_owned()
+            } else {
+                format!("{}.{}", td.type_namespace, td.type_name)
+            };
+            let td_tok = MetadataToken::for_table(TableId::TypeDef, td.row_index)?;
+            for m_idx in td.methods.clone() {
+                method_owners.insert(m_idx, full_name.clone());
+                method_owner_td.insert(m_idx, td_tok);
+            }
+            if td.row_index == 1 && td.type_name == "<Module>" {
+                continue;
+            }
+            let type_id = next_type_id;
+            next_type_id = next_type_id.checked_add(1).ok_or_else(|| {
+                ForgeError::runtime(717, "assembly TypeDef count exceeds u32::MAX")
+            })?;
+            let idx = ordered_defs.len();
+            by_token.insert(td_tok, idx);
+            ordered_defs.push((type_id, td_tok, td));
         }
+
+        // Topological sort (base before derived) matching `forge-cts::TypeTable::from_metadata`.
+        let mut state = vec![0u8; ordered_defs.len()];
+        let mut topo_order = Vec::with_capacity(ordered_defs.len());
+        for start in 0..ordered_defs.len() {
+            if state[start] != 0 {
+                continue;
+            }
+            let mut stack = vec![(start, false)];
+            while let Some((idx, post)) = stack.pop() {
+                if post {
+                    state[idx] = 2;
+                    topo_order.push(idx);
+                    continue;
+                }
+                if state[idx] == 2 {
+                    continue;
+                }
+                if state[idx] == 1 {
+                    return Err(ForgeError::metadata(
+                        290,
+                        format!(
+                            "circular inheritance detected for TypeDef `{}`",
+                            ordered_defs[idx].2.type_name
+                        ),
+                    ));
+                }
+                state[idx] = 1;
+                stack.push((idx, true));
+                let extends = ordered_defs[idx].2.extends;
+                if extends.table() == Some(TableId::TypeDef)
+                    && !extends.is_null()
+                    && let Some(&base_idx) = by_token.get(&extends)
+                    && state[base_idx] == 0
+                {
+                    stack.push((base_idx, false));
+                }
+            }
+        }
+
+        let mut eligible_classes: HashMap<MetadataToken, ClassLayoutInfo> = HashMap::new();
+        let mut instance_fields: HashMap<MetadataToken, InstanceFieldDescriptor> = HashMap::new();
+
+        for &idx in &topo_order {
+            let (type_id, td_tok, ref td) = ordered_defs[idx];
+            if (td.flags & TYPE_ATTR_INTERFACE) != 0 || td.type_name.contains('`') {
+                continue;
+            }
+            let base_field_count = if td.extends.is_null() {
+                continue;
+            } else if td.extends.table() == Some(TableId::TypeRef) {
+                let tr = metadata.type_ref(td.extends.row_index())?;
+                if tr.type_namespace == "System" && tr.type_name == "Object" {
+                    0u32
+                } else {
+                    continue;
+                }
+            } else if td.extends.table() == Some(TableId::TypeDef) {
+                let Some(base_info) = eligible_classes.get(&td.extends) else {
+                    continue;
+                };
+                base_info.field_count
+            } else {
+                continue;
+            };
+
+            let mut slot = base_field_count;
+            let mut class_fields = Vec::new();
+            for field_row_idx in td.fields.clone() {
+                let field_row = metadata.field(field_row_idx)?;
+                if (field_row.flags & FIELD_ATTR_LITERAL) != 0
+                    || (field_row.flags & FIELD_ATTR_STATIC) != 0
+                {
+                    continue;
+                }
+                let field_tok = MetadataToken::for_table(TableId::Field, field_row_idx)?;
+                let field_sig = FieldSig::parse(field_row.signature)?;
+                let ir_ty = match &field_sig.field_type {
+                    ElementType::Char
+                    | ElementType::I1
+                    | ElementType::U1
+                    | ElementType::I2
+                    | ElementType::U2
+                    | ElementType::I4
+                    | ElementType::U4 => Some(IrType::I32),
+                    ElementType::Object | ElementType::Class(_) => Some(IrType::GC_REF),
+                    ElementType::SzArray(inner) if **inner == ElementType::I4 => {
+                        Some(IrType::GC_REF)
+                    }
+                    _ => None,
+                };
+                if let Some(ty) = ir_ty {
+                    class_fields.push((
+                        field_tok,
+                        InstanceFieldDescriptor {
+                            field_slot: slot,
+                            ty,
+                        },
+                    ));
+                }
+                slot = slot.checked_add(1).ok_or_else(|| {
+                    ForgeError::runtime(718, "instance field count exceeds u32::MAX")
+                })?;
+            }
+
+            eligible_classes.insert(
+                td_tok,
+                ClassLayoutInfo {
+                    type_id,
+                    field_count: slot,
+                },
+            );
+            for (ftok, fdesc) in class_fields {
+                instance_fields.insert(ftok, fdesc);
+            }
+        }
+
+        let mut method_class_layout = HashMap::new();
+        for (m_idx, td_tok) in method_owner_td {
+            if let Some(&info) = eligible_classes.get(&td_tok) {
+                method_class_layout.insert(m_idx, info);
+            }
+        }
+
+        Ok(Self {
+            method_owners,
+            method_class_layout,
+            instance_fields,
+        })
     }
 
-    Ok(method_owners)
+    fn class_for_method(&self, method_row_index: u32) -> Option<ClassLayoutInfo> {
+        self.method_class_layout.get(&method_row_index).copied()
+    }
+}
+
+fn is_system_int32_token(metadata: &Metadata<'_>, token: MetadataToken) -> Result<bool> {
+    match token.table() {
+        Some(TableId::TypeRef) => {
+            let tr = metadata.type_ref(token.row_index())?;
+            Ok(tr.type_namespace == "System" && tr.type_name == "Int32")
+        }
+        Some(TableId::TypeDef) => {
+            let td = metadata.type_def(token.row_index())?;
+            Ok(td.type_namespace == "System" && td.type_name == "Int32")
+        }
+        _ => Ok(false),
+    }
+}
+
+fn is_system_object_ctor(metadata: &Metadata<'_>, token: MetadataToken) -> Result<bool> {
+    if token.table() != Some(TableId::MemberRef) {
+        return Ok(false);
+    }
+    let mr = metadata.member_ref(token.row_index())?;
+    if mr.name != ".ctor" {
+        return Ok(false);
+    }
+    let is_object = match mr.class.table() {
+        Some(TableId::TypeRef) => {
+            let tr = metadata.type_ref(mr.class.row_index())?;
+            tr.type_namespace == "System" && tr.type_name == "Object"
+        }
+        Some(TableId::TypeDef) => {
+            let td = metadata.type_def(mr.class.row_index())?;
+            td.type_namespace == "System" && td.type_name == "Object"
+        }
+        _ => false,
+    };
+    if !is_object {
+        return Ok(false);
+    }
+    let sig = MethodSig::parse(mr.signature)?;
+    Ok(sig.has_this && sig.params.is_empty() && sig.return_type == ElementType::Void)
 }
 
 fn unsupported<T>(reason: impl Into<String>) -> LoweringOutcome<T> {
@@ -321,16 +689,17 @@ fn unsupported<T>(reason: impl Into<String>) -> LoweringOutcome<T> {
 fn check_method_signature(
     method_def: &MethodDefRow<'_>,
     sig: &MethodSig,
+    allow_ctor: bool,
 ) -> core::result::Result<(Vec<IrType>, Option<IrType>), String> {
-    if sig.has_this {
+    if sig.has_this && !(allow_ctor && method_def.name == ".ctor") {
         return Err(format!(
-            "instance method `{}` requires object receiver (deferred to Phase 7B)",
+            "instance method `{}` requires virtual/instance dispatch on Tier 0",
             method_def.name
         ));
     }
     if sig.generic_param_count > 0 {
         return Err(format!(
-            "generic method `{}` is outside Phase 7A JIT subset",
+            "generic method `{}` is outside JIT subset",
             method_def.name
         ));
     }
@@ -348,7 +717,10 @@ fn check_method_signature(
         },
     };
 
-    let mut params = Vec::with_capacity(sig.params.len());
+    let mut params = Vec::with_capacity(sig.params.len() + usize::from(sig.has_this));
+    if sig.has_this {
+        params.push(IrType::GC_REF);
+    }
     for (idx, param_elem) in sig.params.iter().enumerate() {
         match IrType::from_element_type(param_elem) {
             Some(ty) => params.push(ty),
@@ -420,27 +792,40 @@ pub fn lower_cil_instructions<S: BuildHasher>(
             format!("method `{fn_name}` has an empty CIL instruction stream"),
         ));
     }
-    let empty_statics: HashMap<MetadataToken, StaticFieldDescriptor> = HashMap::new();
+    let callees_owned: HashMap<MetadataToken, CalleeDescriptor> =
+        callees.iter().map(|(&k, v)| (k, v.clone())).collect();
+    let empty_statics = HashMap::new();
+    let empty_ctors = HashMap::new();
+    let empty_fields = HashMap::new();
+    let empty_noops = HashSet::new();
+    let empty_arr_toks = HashSet::new();
+    let tables = LoweringTables {
+        callees: &callees_owned,
+        static_fields: &empty_statics,
+        ctors: &empty_ctors,
+        instance_fields: &empty_fields,
+        noop_object_ctors: &empty_noops,
+        int32_array_tokens: &empty_arr_toks,
+    };
     lower_verified_body(
         fn_name.to_owned(),
         params,
         return_type,
         declared_locals,
         instructions,
-        callees,
-        &empty_statics,
+        &tables,
     )
 }
 
 #[allow(clippy::too_many_lines)]
-fn lower_cil_method_with_callees(
+fn lower_cil_method_with_tables(
     metadata: &Metadata<'_>,
     method_def: &MethodDefRow<'_>,
     body: &MethodBody<'_>,
     instructions: &[DecodedInstruction],
-    callees: &HashMap<MetadataToken, CalleeDescriptor>,
-    static_fields: &HashMap<MetadataToken, StaticFieldDescriptor>,
+    tables: &LoweringTables<'_>,
     qualified_name: Option<&str>,
+    allow_ctor: bool,
 ) -> Result<LoweringOutcome<IrFunction>> {
     let fn_name = qualified_name.unwrap_or(method_def.name).to_owned();
 
@@ -457,7 +842,7 @@ fn lower_cil_method_with_callees(
     }
 
     let sig = MethodSig::parse(method_def.signature)?;
-    let (params, return_type) = match check_method_signature(method_def, &sig) {
+    let (params, return_type) = match check_method_signature(method_def, &sig, allow_ctor) {
         Ok(pair) => pair,
         Err(reason) => return Ok(unsupported(reason)),
     };
@@ -473,27 +858,23 @@ fn lower_cil_method_with_callees(
         return_type,
         declared_locals,
         instructions,
-        callees,
-        static_fields,
+        tables,
     )
 }
 
 #[allow(clippy::too_many_lines)]
-fn lower_verified_body<S: BuildHasher, S2: BuildHasher>(
+fn lower_verified_body(
     fn_name: String,
     params: Vec<IrType>,
     return_type: Option<IrType>,
     declared_locals: Vec<IrType>,
     instructions: &[DecodedInstruction],
-    callees: &HashMap<MetadataToken, CalleeDescriptor, S>,
-    static_fields: &HashMap<MetadataToken, StaticFieldDescriptor, S2>,
+    tables: &LoweringTables<'_>,
 ) -> Result<LoweringOutcome<IrFunction>> {
     // Pass 0: quick opcode eligibility scan so unsupported opcodes cleanly fall back
     // before CFG/stack construction.
     for decoded in instructions {
-        if let Some(reason) =
-            check_instruction_supported(decoded.instruction, callees, static_fields)
-        {
+        if let Some(reason) = check_instruction_supported(decoded.instruction, tables) {
             return Ok(unsupported(format!(
                 "method `{fn_name}` at IL_{:04X}: {reason}",
                 decoded.offset
@@ -565,8 +946,7 @@ fn lower_verified_body<S: BuildHasher, S2: BuildHasher>(
                 &params,
                 &declared_locals,
                 return_type,
-                callees,
-                static_fields,
+                tables,
             )? {
                 TypeStepFlow::Continue => {}
                 TypeStepFlow::Branch(target_offset) => {
@@ -757,6 +1137,11 @@ fn lower_verified_body<S: BuildHasher, S2: BuildHasher>(
                     ir_insts.push(IrInst::ConstI64 { dst, value: v });
                     sym_stack.push((dst, IrType::I64));
                 }
+                Instruction::LdNull => {
+                    let dst = alloc_value(&mut value_types, IrType::GC_REF)?;
+                    ir_insts.push(IrInst::ConstNull { dst });
+                    sym_stack.push((dst, IrType::GC_REF));
+                }
                 Instruction::LdArg(arg_idx) => {
                     let ty = *params.get(usize::from(arg_idx)).ok_or_else(|| {
                         ForgeError::cil(728, format!("ldarg {arg_idx} out of bounds"))
@@ -943,7 +1328,7 @@ fn lower_verified_body<S: BuildHasher, S2: BuildHasher>(
                     sym_stack.push((dst, IrType::I64));
                 }
                 Instruction::LdSFld(field_tok) => {
-                    let desc = static_fields.get(&field_tok).ok_or_else(|| {
+                    let desc = tables.static_fields.get(&field_tok).ok_or_else(|| {
                         ForgeError::runtime(
                             730,
                             format!("missing static field descriptor for token {field_tok}"),
@@ -968,7 +1353,7 @@ fn lower_verified_body<S: BuildHasher, S2: BuildHasher>(
                     sym_stack.push((dst, desc.ty));
                 }
                 Instruction::StSFld(field_tok) => {
-                    let desc = static_fields.get(&field_tok).ok_or_else(|| {
+                    let desc = tables.static_fields.get(&field_tok).ok_or_else(|| {
                         ForgeError::runtime(
                             730,
                             format!("missing static field descriptor for token {field_tok}"),
@@ -991,8 +1376,189 @@ fn lower_verified_body<S: BuildHasher, S2: BuildHasher>(
                         }
                     }
                 }
+                Instruction::NewArr(_) => {
+                    let (mut len_val, len_ty) = pop_val(&fn_name, decoded.offset, &mut sym_stack)?;
+                    if len_ty != IrType::I32 {
+                        let conv_dst = alloc_value(&mut value_types, IrType::I32)?;
+                        ir_insts.push(IrInst::ConvI4 {
+                            dst: conv_dst,
+                            src: len_val,
+                            src_ty: len_ty,
+                        });
+                        len_val = conv_dst;
+                    }
+                    emit_safepoint(
+                        &mut ir_insts,
+                        &mut safepoints,
+                        block_id,
+                        decoded.offset,
+                        &gc_local_slots,
+                    )?;
+                    let dst = alloc_value(&mut value_types, IrType::GC_REF)?;
+                    ir_insts.push(IrInst::AllocArrayI32 {
+                        dst,
+                        length: len_val,
+                    });
+                    sym_stack.push((dst, IrType::GC_REF));
+                }
+                Instruction::LdLen => {
+                    let (arr_val, _) = pop_val(&fn_name, decoded.offset, &mut sym_stack)?;
+                    let dst = alloc_value(&mut value_types, IrType::I32)?;
+                    ir_insts.push(IrInst::LoadArrayLen {
+                        dst,
+                        array: arr_val,
+                    });
+                    sym_stack.push((dst, IrType::I32));
+                }
+                Instruction::LdElemI4 => {
+                    let (mut idx_val, idx_ty) = pop_val(&fn_name, decoded.offset, &mut sym_stack)?;
+                    let (arr_val, _) = pop_val(&fn_name, decoded.offset, &mut sym_stack)?;
+                    if idx_ty != IrType::I32 {
+                        let conv_dst = alloc_value(&mut value_types, IrType::I32)?;
+                        ir_insts.push(IrInst::ConvI4 {
+                            dst: conv_dst,
+                            src: idx_val,
+                            src_ty: idx_ty,
+                        });
+                        idx_val = conv_dst;
+                    }
+                    let dst = alloc_value(&mut value_types, IrType::I32)?;
+                    ir_insts.push(IrInst::LoadArrayElemI32 {
+                        dst,
+                        array: arr_val,
+                        index: idx_val,
+                    });
+                    sym_stack.push((dst, IrType::I32));
+                }
+                Instruction::StElemI4 => {
+                    let (val, _) = pop_val(&fn_name, decoded.offset, &mut sym_stack)?;
+                    let (mut idx_val, idx_ty) = pop_val(&fn_name, decoded.offset, &mut sym_stack)?;
+                    let (arr_val, _) = pop_val(&fn_name, decoded.offset, &mut sym_stack)?;
+                    if idx_ty != IrType::I32 {
+                        let conv_dst = alloc_value(&mut value_types, IrType::I32)?;
+                        ir_insts.push(IrInst::ConvI4 {
+                            dst: conv_dst,
+                            src: idx_val,
+                            src_ty: idx_ty,
+                        });
+                        idx_val = conv_dst;
+                    }
+                    ir_insts.push(IrInst::StoreArrayElemI32 {
+                        array: arr_val,
+                        index: idx_val,
+                        value: val,
+                    });
+                }
+                Instruction::NewObj(ctor_tok) => {
+                    let desc = tables.ctors.get(&ctor_tok).ok_or_else(|| {
+                        ForgeError::runtime(
+                            730,
+                            format!("missing constructor descriptor for token {ctor_tok}"),
+                        )
+                    })?;
+                    let mut ctor_args = Vec::with_capacity(desc.params.len() + 1);
+                    for _ in 0..desc.params.len() {
+                        let (v, _) = pop_val(&fn_name, decoded.offset, &mut sym_stack)?;
+                        ctor_args.push(v);
+                    }
+                    ctor_args.reverse();
+
+                    emit_safepoint(
+                        &mut ir_insts,
+                        &mut safepoints,
+                        block_id,
+                        decoded.offset,
+                        &gc_local_slots,
+                    )?;
+                    let obj_val = alloc_value(&mut value_types, IrType::GC_REF)?;
+                    ir_insts.push(IrInst::AllocInstance {
+                        dst: obj_val,
+                        type_id: desc.type_id,
+                        field_count: desc.field_count,
+                    });
+
+                    if let Some(callee_index) = desc.callee_index {
+                        let mut full_args = Vec::with_capacity(ctor_args.len() + 1);
+                        full_args.push(obj_val);
+                        full_args.extend(ctor_args);
+                        emit_safepoint(
+                            &mut ir_insts,
+                            &mut safepoints,
+                            block_id,
+                            decoded.offset,
+                            &gc_local_slots,
+                        )?;
+                        ir_insts.push(IrInst::Call {
+                            dst: None,
+                            callee_index,
+                            args: full_args,
+                            return_type: None,
+                        });
+                    }
+                    sym_stack.push((obj_val, IrType::GC_REF));
+                }
+                Instruction::LdFld(field_tok) => {
+                    let desc = tables.instance_fields.get(&field_tok).ok_or_else(|| {
+                        ForgeError::runtime(
+                            730,
+                            format!("missing instance field descriptor for token {field_tok}"),
+                        )
+                    })?;
+                    let (obj_val, _) = pop_val(&fn_name, decoded.offset, &mut sym_stack)?;
+                    let dst = alloc_value(&mut value_types, desc.ty)?;
+                    match desc.ty {
+                        IrType::I32 => ir_insts.push(IrInst::LoadFieldI32 {
+                            dst,
+                            object: obj_val,
+                            field_slot: desc.field_slot,
+                        }),
+                        IrType::Ptr { is_gc_ref: true } => ir_insts.push(IrInst::LoadFieldRef {
+                            dst,
+                            object: obj_val,
+                            field_slot: desc.field_slot,
+                        }),
+                        other => {
+                            return Ok(unsupported(format!(
+                                "instance field {field_tok} load of type {other} is outside JIT subset"
+                            )));
+                        }
+                    }
+                    sym_stack.push((dst, desc.ty));
+                }
+                Instruction::StFld(field_tok) => {
+                    let desc = tables.instance_fields.get(&field_tok).ok_or_else(|| {
+                        ForgeError::runtime(
+                            730,
+                            format!("missing instance field descriptor for token {field_tok}"),
+                        )
+                    })?;
+                    let (val, _) = pop_val(&fn_name, decoded.offset, &mut sym_stack)?;
+                    let (obj_val, _) = pop_val(&fn_name, decoded.offset, &mut sym_stack)?;
+                    match desc.ty {
+                        IrType::I32 => ir_insts.push(IrInst::StoreFieldI32 {
+                            object: obj_val,
+                            field_slot: desc.field_slot,
+                            value: val,
+                        }),
+                        IrType::Ptr { is_gc_ref: true } => ir_insts.push(IrInst::StoreFieldRef {
+                            object: obj_val,
+                            field_slot: desc.field_slot,
+                            value: val,
+                        }),
+                        other => {
+                            return Ok(unsupported(format!(
+                                "instance field {field_tok} store of type {other} is outside JIT subset"
+                            )));
+                        }
+                    }
+                }
                 Instruction::Call(callee_tok) => {
-                    let desc = callees.get(&callee_tok).ok_or_else(|| {
+                    if tables.noop_object_ctors.contains(&callee_tok) {
+                        // `System.Object::.ctor()` is an empty no-op taking `this`.
+                        let _ = pop_val(&fn_name, decoded.offset, &mut sym_stack)?;
+                        continue;
+                    }
+                    let desc = tables.callees.get(&callee_tok).ok_or_else(|| {
                         ForgeError::runtime(
                             730,
                             format!("missing callee descriptor for token {callee_tok}"),
@@ -1222,21 +1788,21 @@ fn lower_verified_body<S: BuildHasher, S2: BuildHasher>(
     Ok(LoweringOutcome::Lowered(ir_fn))
 }
 
-fn check_instruction_supported<S: BuildHasher, S2: BuildHasher>(
-    inst: Instruction,
-    callees: &HashMap<MetadataToken, CalleeDescriptor, S>,
-    static_fields: &HashMap<MetadataToken, StaticFieldDescriptor, S2>,
-) -> Option<String> {
+fn check_instruction_supported(inst: Instruction, tables: &LoweringTables<'_>) -> Option<String> {
     match inst {
         Instruction::Nop
         | Instruction::Dup
         | Instruction::Pop
         | Instruction::LdcI4(_)
         | Instruction::LdcI8(_)
+        | Instruction::LdNull
         | Instruction::LdArg(_)
         | Instruction::StArg(_)
         | Instruction::LdLoc(_)
         | Instruction::StLoc(_)
+        | Instruction::LdLen
+        | Instruction::LdElemI4
+        | Instruction::StElemI4
         | Instruction::Add
         | Instruction::Sub
         | Instruction::Mul
@@ -1282,14 +1848,35 @@ fn check_instruction_supported<S: BuildHasher, S2: BuildHasher>(
         | Instruction::BneUn(_)
         | Instruction::Ret => None,
         Instruction::Call(tok) => {
-            if callees.contains_key(&tok) {
+            if tables.callees.contains_key(&tok) || tables.noop_object_ctors.contains(&tok) {
                 None
             } else {
                 Some(format!("unsupported call target {tok}"))
             }
         }
+        Instruction::NewArr(tok) => {
+            if tables.int32_array_tokens.contains(&tok) {
+                None
+            } else {
+                Some(format!("unsupported newarr target {tok}"))
+            }
+        }
+        Instruction::NewObj(tok) => {
+            if tables.ctors.contains_key(&tok) {
+                None
+            } else {
+                Some(format!("unsupported newobj target {tok}"))
+            }
+        }
+        Instruction::LdFld(tok) | Instruction::StFld(tok) => {
+            if tables.instance_fields.contains_key(&tok) {
+                None
+            } else {
+                Some(format!("unsupported instance field target {tok}"))
+            }
+        }
         Instruction::LdSFld(tok) | Instruction::StSFld(tok) => {
-            if static_fields.contains_key(&tok) {
+            if tables.static_fields.contains_key(&tok) {
                 None
             } else {
                 Some(format!("unsupported static field target {tok}"))
@@ -1306,16 +1893,15 @@ enum TypeStepFlow {
     Return,
 }
 
-#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
-fn simulate_type_step<S: BuildHasher, S2: BuildHasher>(
+#[allow(clippy::too_many_lines)]
+fn simulate_type_step(
     fn_name: &str,
     decoded: DecodedInstruction,
     stack: &mut Vec<IrType>,
     params: &[IrType],
     locals: &[IrType],
     return_type: Option<IrType>,
-    callees: &HashMap<MetadataToken, CalleeDescriptor, S>,
-    static_fields: &HashMap<MetadataToken, StaticFieldDescriptor, S2>,
+    tables: &LoweringTables<'_>,
 ) -> Result<TypeStepFlow> {
     let off = decoded.offset;
     match decoded.instruction {
@@ -1339,6 +1925,10 @@ fn simulate_type_step<S: BuildHasher, S2: BuildHasher>(
         }
         Instruction::LdcI8(_) => {
             stack.push(IrType::I64);
+            Ok(TypeStepFlow::Continue)
+        }
+        Instruction::LdNull => {
+            stack.push(IrType::GC_REF);
             Ok(TypeStepFlow::Continue)
         }
         Instruction::LdArg(idx) => {
@@ -1425,22 +2015,107 @@ fn simulate_type_step<S: BuildHasher, S2: BuildHasher>(
             Ok(TypeStepFlow::Continue)
         }
         Instruction::LdSFld(tok) => {
-            let desc = static_fields.get(&tok).ok_or_else(|| {
+            let desc = tables.static_fields.get(&tok).ok_or_else(|| {
                 ForgeError::runtime(730, format!("missing static field descriptor for {tok}"))
             })?;
             stack.push(desc.ty);
             Ok(TypeStepFlow::Continue)
         }
         Instruction::StSFld(tok) => {
-            let desc = static_fields.get(&tok).ok_or_else(|| {
+            let desc = tables.static_fields.get(&tok).ok_or_else(|| {
                 ForgeError::runtime(730, format!("missing static field descriptor for {tok}"))
             })?;
             let actual = pop_ty(fn_name, off, stack, "stsfld")?;
             check_ty_eq(fn_name, off, desc.ty, actual, "stsfld")?;
             Ok(TypeStepFlow::Continue)
         }
+        Instruction::NewArr(_) => {
+            let len_ty = pop_ty(fn_name, off, stack, "newarr")?;
+            if !matches!(len_ty, IrType::I32 | IrType::I64) {
+                return Err(ForgeError::cil(
+                    739,
+                    format!(
+                        "method `{fn_name}` newarr length at IL_{off:04X} expected i32/i64, got {len_ty}"
+                    ),
+                ));
+            }
+            stack.push(IrType::GC_REF);
+            Ok(TypeStepFlow::Continue)
+        }
+        Instruction::LdLen => {
+            let arr_ty = pop_ty(fn_name, off, stack, "ldlen")?;
+            check_ty_eq(fn_name, off, IrType::GC_REF, arr_ty, "ldlen")?;
+            stack.push(IrType::I32);
+            Ok(TypeStepFlow::Continue)
+        }
+        Instruction::LdElemI4 => {
+            let idx_ty = pop_ty(fn_name, off, stack, "ldelem.i4 index")?;
+            if !matches!(idx_ty, IrType::I32 | IrType::I64) {
+                return Err(ForgeError::cil(
+                    739,
+                    format!(
+                        "method `{fn_name}` ldelem.i4 index at IL_{off:04X} expected i32/i64, got {idx_ty}"
+                    ),
+                ));
+            }
+            let arr_ty = pop_ty(fn_name, off, stack, "ldelem.i4 array")?;
+            check_ty_eq(fn_name, off, IrType::GC_REF, arr_ty, "ldelem.i4 array")?;
+            stack.push(IrType::I32);
+            Ok(TypeStepFlow::Continue)
+        }
+        Instruction::StElemI4 => {
+            let val_ty = pop_ty(fn_name, off, stack, "stelem.i4 value")?;
+            check_ty_eq(fn_name, off, IrType::I32, val_ty, "stelem.i4 value")?;
+            let idx_ty = pop_ty(fn_name, off, stack, "stelem.i4 index")?;
+            if !matches!(idx_ty, IrType::I32 | IrType::I64) {
+                return Err(ForgeError::cil(
+                    739,
+                    format!(
+                        "method `{fn_name}` stelem.i4 index at IL_{off:04X} expected i32/i64, got {idx_ty}"
+                    ),
+                ));
+            }
+            let arr_ty = pop_ty(fn_name, off, stack, "stelem.i4 array")?;
+            check_ty_eq(fn_name, off, IrType::GC_REF, arr_ty, "stelem.i4 array")?;
+            Ok(TypeStepFlow::Continue)
+        }
+        Instruction::NewObj(tok) => {
+            let desc = tables.ctors.get(&tok).ok_or_else(|| {
+                ForgeError::runtime(730, format!("missing ctor descriptor for {tok}"))
+            })?;
+            for &expected in desc.params.iter().rev() {
+                let actual = pop_ty(fn_name, off, stack, "newobj")?;
+                check_ty_eq(fn_name, off, expected, actual, "newobj")?;
+            }
+            stack.push(IrType::GC_REF);
+            Ok(TypeStepFlow::Continue)
+        }
+        Instruction::LdFld(tok) => {
+            let desc = tables.instance_fields.get(&tok).ok_or_else(|| {
+                ForgeError::runtime(730, format!("missing instance field descriptor for {tok}"))
+            })?;
+            let obj_ty = pop_ty(fn_name, off, stack, "ldfld")?;
+            check_ty_eq(fn_name, off, IrType::GC_REF, obj_ty, "ldfld")?;
+            stack.push(desc.ty);
+            Ok(TypeStepFlow::Continue)
+        }
+        Instruction::StFld(tok) => {
+            let desc = tables.instance_fields.get(&tok).ok_or_else(|| {
+                ForgeError::runtime(730, format!("missing instance field descriptor for {tok}"))
+            })?;
+            let val_ty = pop_ty(fn_name, off, stack, "stfld value")?;
+            check_ty_eq(fn_name, off, desc.ty, val_ty, "stfld value")?;
+            let obj_ty = pop_ty(fn_name, off, stack, "stfld object")?;
+            check_ty_eq(fn_name, off, IrType::GC_REF, obj_ty, "stfld object")?;
+            Ok(TypeStepFlow::Continue)
+        }
         Instruction::Call(tok) => {
-            let desc = callees.get(&tok).ok_or_else(|| {
+            if tables.noop_object_ctors.contains(&tok) {
+                let this_ty = pop_ty(fn_name, off, stack, "object .ctor")?;
+                check_ty_eq(fn_name, off, IrType::GC_REF, this_ty, "object .ctor")?;
+                return Ok(TypeStepFlow::Continue);
+            }
+            let desc = tables.callees.get(&tok).ok_or_else(|| {
                 ForgeError::runtime(730, format!("missing callee descriptor for {tok}"))
             })?;
             for &expected in desc.params.iter().rev() {

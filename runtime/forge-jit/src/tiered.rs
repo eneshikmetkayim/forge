@@ -66,6 +66,15 @@ pub struct TieredStats {
     pub safepoint_gc_cycles: u64,
     /// Total unreachable managed objects reclaimed during native JIT safepoint GC cycles.
     pub safepoint_reclaimed_objects: u64,
+    /// Total managed heap allocations (arrays and class instances) performed directly by
+    /// native Tier 1 JIT code.
+    pub jit_allocations: u64,
+    /// Total generational write-barrier hooks executed on reference-field stores in native
+    /// Tier 1 JIT code.
+    pub write_barrier_hits: u64,
+    /// Total managed CLR exceptions cleanly unwound from native Tier 1 JIT frames into
+    /// `forge-eh`.
+    pub jit_exceptions_unwound: u64,
 }
 
 /// Deterministic identity key uniquely identifying a managed `MethodDef` within a specific
@@ -313,8 +322,9 @@ impl JitCodeCache {
     }
 
     /// Records a completed (or attempted) Tier 1 native invocation for a cached method,
-    /// updating `tier1_jit_calls`, `jit_cache_hits`, `safepoint_gc_cycles`, and
-    /// `safepoint_reclaimed_objects`.
+    /// updating `tier1_jit_calls`, `jit_cache_hits`, `safepoint_gc_cycles`,
+    /// `safepoint_reclaimed_objects`, `jit_allocations`, `write_barrier_hits`, and
+    /// `jit_exceptions_unwound`.
     pub fn record_tier1_invocation(
         &mut self,
         key: MethodCacheKey,
@@ -322,12 +332,19 @@ impl JitCodeCache {
         safepoint_reclaimed_objects: u64,
     ) -> bool {
         let mut unwind_verified = false;
+        let mut allocs = 0u64;
+        let mut barriers = 0u64;
+        let mut exceptions = 0u64;
         if let Some(MethodTierState::Tier1Compiled {
             module,
             invoked_once,
         }) = self.entries.get_mut(&key)
         {
             unwind_verified = module.unwind_entry_verified();
+            let (a, b, e) = module.take_pending_metrics();
+            allocs = a;
+            barriers = b;
+            exceptions = e;
             if *invoked_once {
                 self.stats.jit_cache_hits += 1;
             } else {
@@ -337,6 +354,9 @@ impl JitCodeCache {
         self.stats.tier1_jit_calls += 1;
         self.stats.safepoint_gc_cycles += safepoint_gc_cycles;
         self.stats.safepoint_reclaimed_objects += safepoint_reclaimed_objects;
+        self.stats.jit_allocations += allocs;
+        self.stats.write_barrier_hits += barriers;
+        self.stats.jit_exceptions_unwound += exceptions;
         self.engine.record_invocation();
         self.last_unwind_entry_verified = unwind_verified;
         unwind_verified

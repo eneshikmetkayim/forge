@@ -490,3 +490,178 @@ fn reports_unsupported_for_ldstr_and_errors_on_stack_underflow() -> Result<()> {
     assert!(err.is_err());
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn validates_phase7c_array_object_field_ir_and_fault_kinds() -> Result<()> {
+    use forge_metadata::{ElementType, MetadataToken, TableId};
+
+    // ElementType mapping supports int[], Object, Class as GC_REF while excluding String/string[].
+    assert_eq!(
+        IrType::from_element_type(&ElementType::SzArray(Box::new(ElementType::I4))),
+        Some(IrType::GC_REF)
+    );
+    assert_eq!(
+        IrType::from_element_type(&ElementType::Object),
+        Some(IrType::GC_REF)
+    );
+    let class_tok = MetadataToken::for_table(TableId::TypeDef, 2)?;
+    assert_eq!(
+        IrType::from_element_type(&ElementType::Class(class_tok)),
+        Some(IrType::GC_REF)
+    );
+    assert_eq!(IrType::from_element_type(&ElementType::String), None);
+    assert_eq!(
+        IrType::from_element_type(&ElementType::SzArray(Box::new(ElementType::String))),
+        None
+    );
+
+    // JitFaultKind round-trips cleanly and maps to canonical runtime codes.
+    for fault in [
+        crate::JitFaultKind::None,
+        crate::JitFaultKind::DivideByZero,
+        crate::JitFaultKind::ArithmeticOverflow,
+        crate::JitFaultKind::NullReference,
+        crate::JitFaultKind::IndexOutOfRange,
+        crate::JitFaultKind::NegativeArrayLength,
+        crate::JitFaultKind::RuntimeError,
+    ] {
+        assert_eq!(crate::JitFaultKind::from_u32(fault.as_u32()), fault);
+    }
+    assert_eq!(
+        crate::JitFaultKind::DivideByZero.runtime_error_code(),
+        Some(522)
+    );
+    assert_eq!(
+        crate::JitFaultKind::NullReference.runtime_error_code(),
+        Some(540)
+    );
+    assert_eq!(
+        crate::JitFaultKind::IndexOutOfRange.runtime_error_code(),
+        Some(542)
+    );
+    assert_eq!(
+        crate::JitFaultKind::NegativeArrayLength.runtime_error_code(),
+        Some(523)
+    );
+
+    // Valid IR using array allocation/len/load/store + instance alloc/fields + write barrier.
+    let func = IrFunction {
+        name: String::from("AllocAndMutate"),
+        params: vec![IrType::I32],
+        return_type: Some(IrType::I32),
+        locals: vec![IrType::GC_REF, IrType::GC_REF],
+        value_types: vec![
+            IrType::I32,    // v0: len
+            IrType::GC_REF, // v1: int[]
+            IrType::I32,    // v2: idx 0
+            IrType::I32,    // v3: val 77
+            IrType::I32,    // v4: arr.Length
+            IrType::I32,    // v5: arr[0]
+            IrType::GC_REF, // v6: obj1
+            IrType::GC_REF, // v7: obj2
+            IrType::GC_REF, // v8: null
+            IrType::GC_REF, // v9: loaded ref
+            IrType::I32,    // v10: loaded field i32
+            IrType::I32,    // v11: sum
+        ],
+        blocks: vec![BasicBlock {
+            id: BlockId(0),
+            il_start_offset: 0,
+            instructions: vec![
+                IrInst::LoadArg {
+                    dst: ValueId(0),
+                    index: 0,
+                    ty: IrType::I32,
+                },
+                IrInst::AllocArrayI32 {
+                    dst: ValueId(1),
+                    length: ValueId(0),
+                },
+                IrInst::StoreLocal {
+                    index: 0,
+                    value: ValueId(1),
+                    ty: IrType::GC_REF,
+                },
+                IrInst::ConstI32 {
+                    dst: ValueId(2),
+                    value: 0,
+                },
+                IrInst::ConstI32 {
+                    dst: ValueId(3),
+                    value: 77,
+                },
+                IrInst::StoreArrayElemI32 {
+                    array: ValueId(1),
+                    index: ValueId(2),
+                    value: ValueId(3),
+                },
+                IrInst::LoadArrayLen {
+                    dst: ValueId(4),
+                    array: ValueId(1),
+                },
+                IrInst::LoadArrayElemI32 {
+                    dst: ValueId(5),
+                    array: ValueId(1),
+                    index: ValueId(2),
+                },
+                IrInst::AllocInstance {
+                    dst: ValueId(6),
+                    type_id: 64,
+                    field_count: 2,
+                },
+                IrInst::AllocInstance {
+                    dst: ValueId(7),
+                    type_id: 64,
+                    field_count: 2,
+                },
+                IrInst::ConstNull { dst: ValueId(8) },
+                IrInst::StoreFieldI32 {
+                    object: ValueId(7),
+                    field_slot: 0,
+                    value: ValueId(5),
+                },
+                IrInst::StoreFieldRef {
+                    object: ValueId(7),
+                    field_slot: 1,
+                    value: ValueId(8),
+                },
+                IrInst::StoreFieldRef {
+                    object: ValueId(6),
+                    field_slot: 1,
+                    value: ValueId(7),
+                },
+                IrInst::StoreLocal {
+                    index: 1,
+                    value: ValueId(6),
+                    ty: IrType::GC_REF,
+                },
+                IrInst::LoadFieldRef {
+                    dst: ValueId(9),
+                    object: ValueId(6),
+                    field_slot: 1,
+                },
+                IrInst::LoadFieldI32 {
+                    dst: ValueId(10),
+                    object: ValueId(9),
+                    field_slot: 0,
+                },
+                IrInst::Add {
+                    dst: ValueId(11),
+                    lhs: ValueId(4),
+                    rhs: ValueId(10),
+                    ty: IrType::I32,
+                },
+            ],
+            terminator: Terminator::Ret(Some((ValueId(11), IrType::I32))),
+        }],
+        safepoints: Vec::new(),
+    };
+    func.validate()?;
+
+    // Validator MUST reject non-GC_REF destination on AllocArrayI32 / AllocInstance.
+    let mut bad = func;
+    bad.value_types[1] = IrType::I64;
+    assert!(bad.validate().is_err());
+    Ok(())
+}

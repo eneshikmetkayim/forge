@@ -47,10 +47,10 @@ impl IrType {
         }
     }
 
-    /// Maps a Phase 7A-supported `ECMA-335` [`ElementType`] into an [`IrType`], returning
-    /// `None` for types outside the Phase 7A JIT subset (e.g., `String`, `Class`, `SzArray`,
-    /// floating-point, `ValueType`, `ByRef`, or `Void`).
-    pub const fn from_element_type(elem: &ElementType) -> Option<Self> {
+    /// Maps a JIT-supported `ECMA-335` [`ElementType`] into an [`IrType`], returning
+    /// `None` for types outside the active JIT subset (e.g., `String`, `string[]`,
+    /// floating-point, `ValueType`, `ByRef`, `GenericInst`, or `Void`).
+    pub fn from_element_type(elem: &ElementType) -> Option<Self> {
         match elem {
             ElementType::Boolean
             | ElementType::Char
@@ -63,6 +63,8 @@ impl IrType {
             ElementType::I8 | ElementType::U8 | ElementType::IntPtr | ElementType::UIntPtr => {
                 Some(Self::I64)
             }
+            ElementType::Object | ElementType::Class(_) => Some(Self::GC_REF),
+            ElementType::SzArray(inner) if **inner == ElementType::I4 => Some(Self::GC_REF),
             _ => None,
         }
     }
@@ -151,6 +153,93 @@ impl JitEligibility {
         match self {
             Self::Eligible => None,
             Self::Unsupported { reason } => Some(reason.as_str()),
+        }
+    }
+}
+
+/// Explicit managed fault status recorded by native Windows x64 JIT guard stubs and
+/// `extern "win64"` runtime helpers so JIT frames unwind cleanly into the managed
+/// `forge-eh` two-pass exception dispatcher without hardware `#DE` traps or Rust panics.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[repr(u32)]
+pub enum JitFaultKind {
+    /// No runtime fault occurred during native execution.
+    #[default]
+    None = 0,
+    /// Guarded integer divide-by-zero (`System.DivideByZeroException`).
+    DivideByZero = 1,
+    /// Guarded signed division `MIN / -1` overflow (`System.OverflowException`).
+    ArithmeticOverflow = 2,
+    /// Null managed object or array dereference (`System.NullReferenceException`).
+    NullReference = 3,
+    /// Array element index `< 0` or `>= Length` (`System.IndexOutOfRangeException`).
+    IndexOutOfRange = 4,
+    /// Negative array length passed to `newarr` (`System.OverflowException`).
+    NegativeArrayLength = 5,
+    /// Unrecoverable runtime helper error (e.g., OOM, missing context, invalid handle).
+    RuntimeError = 6,
+}
+
+impl JitFaultKind {
+    /// Converts this fault kind to its stable `u32` trap-slot encoding.
+    pub const fn as_u32(self) -> u32 {
+        self as u32
+    }
+
+    /// Decodes a `u32` trap-slot status code back into a [`JitFaultKind`].
+    pub const fn from_u32(code: u32) -> Self {
+        match code {
+            0 => Self::None,
+            1 => Self::DivideByZero,
+            2 => Self::ArithmeticOverflow,
+            3 => Self::NullReference,
+            4 => Self::IndexOutOfRange,
+            5 => Self::NegativeArrayLength,
+            _ => Self::RuntimeError,
+        }
+    }
+
+    /// Returns `true` if a fault occurred (`self != Self::None`).
+    pub const fn is_fault(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    /// Returns `true` if this fault maps directly to a catchable managed CLR exception.
+    pub const fn is_managed_exception(self) -> bool {
+        matches!(
+            self,
+            Self::DivideByZero
+                | Self::ArithmeticOverflow
+                | Self::NullReference
+                | Self::IndexOutOfRange
+                | Self::NegativeArrayLength
+        )
+    }
+
+    /// Returns the canonical `ForgeError` runtime error code corresponding to this fault,
+    /// or `None` for [`Self::None`].
+    pub const fn runtime_error_code(self) -> Option<u32> {
+        match self {
+            Self::None => None,
+            Self::DivideByZero => Some(522),
+            Self::ArithmeticOverflow | Self::NegativeArrayLength => Some(523),
+            Self::NullReference => Some(540),
+            Self::IndexOutOfRange => Some(542),
+            Self::RuntimeError => Some(787),
+        }
+    }
+}
+
+impl fmt::Display for JitFaultKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::None => f.write_str("None"),
+            Self::DivideByZero => f.write_str("DivideByZero"),
+            Self::ArithmeticOverflow => f.write_str("ArithmeticOverflow"),
+            Self::NullReference => f.write_str("NullReference"),
+            Self::IndexOutOfRange => f.write_str("IndexOutOfRange"),
+            Self::NegativeArrayLength => f.write_str("NegativeArrayLength"),
+            Self::RuntimeError => f.write_str("RuntimeError"),
         }
     }
 }

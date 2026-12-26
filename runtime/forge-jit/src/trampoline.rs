@@ -17,10 +17,9 @@ use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use forge_foundation::{ForgeError, Result};
 use forge_gc::{GcRef, ManagedValue};
-use forge_ir::IrType;
+use forge_ir::{IrType, JitFaultKind};
 use forge_metadata::ElementType;
 
-use crate::compiler::TRAP_HELPER_ERROR;
 use crate::engine::JitRuntimeContext;
 
 /// Opaque FFI marker type passed to `extern "win64"` JIT runtime helpers.
@@ -42,6 +41,35 @@ pub struct JitHelperTable {
     /// Polls the managed GC safepoint with a contiguous slice of raw 64-bit [`GcRef`] handles
     /// spilled from the active JIT frame; returns `0` on success or non-zero on fault.
     pub safepoint_poll: extern "win64" fn(*mut OpaqueJitContext, *const u64, u32) -> i32,
+    /// Pushes live caller JIT frame GC roots onto the runtime shadow root stack before an
+    /// intra-module native call; returns `0` on success or non-zero on fault.
+    pub push_roots: extern "win64" fn(*mut OpaqueJitContext, *const u64, u32) -> i32,
+    /// Pops `count` caller JIT frame GC roots from the runtime shadow root stack after an
+    /// intra-module native call; returns `0` on success or non-zero on fault.
+    pub pop_roots: extern "win64" fn(*mut OpaqueJitContext, u32) -> i32,
+    /// Allocates a 1D `int[]` array in `GcHeap` with live JIT frame root protection and
+    /// returns its packed 64-bit [`GcRef`] handle (`0` on fault).
+    pub alloc_array_i32: extern "win64" fn(*mut OpaqueJitContext, i32, *const u64, u32) -> u64,
+    /// Reads the length of a 1D managed array; sets [`JitFaultKind::NullReference`] on null.
+    pub array_len: extern "win64" fn(*mut OpaqueJitContext, u64) -> i64,
+    /// Reads `int` element at `index` from a 1D `int[]` array with null & bounds checks.
+    pub array_load_i32: extern "win64" fn(*mut OpaqueJitContext, u64, i32) -> i64,
+    /// Writes `value` into `index` of a 1D `int[]` array with null & bounds checks; returns
+    /// `0` on success or non-zero on fault.
+    pub array_store_i32: extern "win64" fn(*mut OpaqueJitContext, u64, i32, i32) -> i32,
+    /// Allocates a `HeapObject::Instance` in `GcHeap` with live JIT frame root protection
+    /// and returns its packed 64-bit [`GcRef`] handle (`0` on fault).
+    pub alloc_instance: extern "win64" fn(*mut OpaqueJitContext, u32, u32, *const u64, u32) -> u64,
+    /// Loads a 32-bit integer instance field with null check.
+    pub load_field_i32: extern "win64" fn(*mut OpaqueJitContext, u64, u32) -> i64,
+    /// Stores a 32-bit integer instance field with null check; returns `0` on success.
+    pub store_field_i32: extern "win64" fn(*mut OpaqueJitContext, u64, u32, i32) -> i32,
+    /// Loads a managed reference instance field as a packed 64-bit [`GcRef`] handle (`0` for
+    /// null) with container null check.
+    pub load_field_ref: extern "win64" fn(*mut OpaqueJitContext, u64, u32) -> u64,
+    /// Stores a managed reference instance field with container null check and generational
+    /// write-barrier hook; returns `0` on success or non-zero on fault.
+    pub store_field_ref: extern "win64" fn(*mut OpaqueJitContext, u64, u32, u64) -> i32,
 }
 
 impl JitHelperTable {
@@ -52,6 +80,17 @@ impl JitHelperTable {
             load_static_i64: helper_load_static_i64,
             store_static_i64: helper_store_static_i64,
             safepoint_poll: helper_safepoint_poll,
+            push_roots: helper_push_roots,
+            pop_roots: helper_pop_roots,
+            alloc_array_i32: helper_alloc_array_i32,
+            array_len: helper_array_len,
+            array_load_i32: helper_array_load_i32,
+            array_store_i32: helper_array_store_i32,
+            alloc_instance: helper_alloc_instance,
+            load_field_i32: helper_load_field_i32,
+            store_field_i32: helper_store_field_i32,
+            load_field_ref: helper_load_field_ref,
+            store_field_ref: helper_store_field_ref,
         }
     }
 }
@@ -80,10 +119,75 @@ impl Drop for CtxSlotGuard<'_> {
     }
 }
 
+/// Records a runtime helper failure into `active.ctx` and writes the exact [`JitFaultKind`]
+/// code into `active.trap_slot` without unwinding across FFI.
+fn record_helper_fault(active: &mut ActiveHelperContext<'_, '_>, err: ForgeError) {
+    let fault = if active.ctx.fault().is_fault() {
+        active.ctx.fault()
+    } else {
+        JitFaultKind::RuntimeError
+    };
+    active.ctx.set_fault(fault);
+    active.ctx.record_error(err);
+    active.trap_slot.store(fault.as_u32(), Ordering::Release);
+}
+
+/// Decodes `roots_len` packed 64-bit [`GcRef`] handles from the caller JIT frame's stack
+/// root buffer without panicking across FFI.
+fn decode_raw_roots(
+    active: &mut ActiveHelperContext<'_, '_>,
+    roots_ptr: *const u64,
+    roots_len: u32,
+) -> Option<Vec<GcRef>> {
+    let raw_roots: &[u64] = if roots_len == 0 {
+        &[]
+    } else if roots_ptr.is_null() {
+        record_helper_fault(
+            active,
+            ForgeError::runtime(
+                788,
+                "JIT GC root helper passed null roots_ptr with non-zero roots_len",
+            ),
+        );
+        return None;
+    } else {
+        let Ok(len) = usize::try_from(roots_len) else {
+            record_helper_fault(
+                active,
+                ForgeError::runtime(788, "JIT GC root helper roots_len exceeds usize"),
+            );
+            return None;
+        };
+        // SAFETY: Compiled JIT code allocates a contiguous `[u64; len]` stack slot buffer
+        // aligned to 8 bytes in the caller's live stack frame and passes its base address
+        // and exact element count for the synchronous duration of this Win64 helper call.
+        unsafe { core::slice::from_raw_parts(roots_ptr, len) }
+    };
+
+    let mut frame_roots = Vec::with_capacity(raw_roots.len());
+    for &raw in raw_roots {
+        if raw == 0 {
+            continue;
+        }
+        let Some(gc_ref) = GcRef::from_raw_u64(raw) else {
+            record_helper_fault(
+                active,
+                ForgeError::runtime(
+                    789,
+                    format!("JIT GC root slot contained invalid GcRef bit pattern 0x{raw:016X}"),
+                ),
+            );
+            return None;
+        };
+        frame_roots.push(gc_ref);
+    }
+    Some(frame_roots)
+}
+
 /// Audited `extern "win64"` helper loading static field `field_slot` from `StaticStorage`.
 ///
 /// Never panics across FFI; on fault records a structured [`ForgeError`] in
-/// [`JitRuntimeContext`] and writes [`TRAP_HELPER_ERROR`] into the module's trap slot.
+/// [`JitRuntimeContext`] and writes the fault code into the module's trap slot.
 extern "win64" fn helper_load_static_i64(ctx: *mut OpaqueJitContext, field_slot: u32) -> i64 {
     if ctx.is_null() {
         return 0;
@@ -96,8 +200,7 @@ extern "win64" fn helper_load_static_i64(ctx: *mut OpaqueJitContext, field_slot:
     match active.ctx.load_static_i64(field_slot) {
         Ok(v) => v,
         Err(err) => {
-            active.ctx.record_error(err);
-            active.trap_slot.store(TRAP_HELPER_ERROR, Ordering::Release);
+            record_helper_fault(active, err);
             0
         }
     }
@@ -119,8 +222,7 @@ extern "win64" fn helper_store_static_i64(
     match active.ctx.store_static_i64(field_slot, value) {
         Ok(()) => 0,
         Err(err) => {
-            active.ctx.record_error(err);
-            active.trap_slot.store(TRAP_HELPER_ERROR, Ordering::Release);
+            record_helper_fault(active, err);
             1
         }
     }
@@ -128,9 +230,8 @@ extern "win64" fn helper_store_static_i64(
 
 /// Audited `extern "win64"` helper executing a live GC safepoint poll from a native x64 JIT
 /// frame. Reads `roots_len` raw 64-bit [`GcRef`] handles from `roots_ptr`, merges them with
-/// interpreter/static roots, and triggers `GcHeap::collect` when requested or thresholded.
-///
-/// Returns `0` on success or `1` on fault (never panics across FFI).
+/// interpreter/static/caller-JIT roots, and triggers `GcHeap::collect` when requested or
+/// thresholded. Returns `0` on success or `1` on fault (never panics across FFI).
 extern "win64" fn helper_safepoint_poll(
     ctx: *mut OpaqueJitContext,
     roots_ptr: *const u64,
@@ -142,52 +243,254 @@ extern "win64" fn helper_safepoint_poll(
     // SAFETY: `ctx` points to the active stack-pinned `ActiveHelperContext` exclusively
     // borrowed for this synchronous Win64 helper call under `CompiledModule::invoke_lock`.
     let active = unsafe { &mut *ctx.cast::<ActiveHelperContext<'_, '_>>() };
-
-    let raw_roots: &[u64] = if roots_len == 0 {
-        &[]
-    } else if roots_ptr.is_null() {
-        active.ctx.record_error(ForgeError::runtime(
-            788,
-            "JIT safepoint poll passed null roots_ptr with non-zero roots_len",
-        ));
-        active.trap_slot.store(TRAP_HELPER_ERROR, Ordering::Release);
+    let Some(frame_roots) = decode_raw_roots(active, roots_ptr, roots_len) else {
         return 1;
-    } else {
-        let Ok(len) = usize::try_from(roots_len) else {
-            active.ctx.record_error(ForgeError::runtime(
-                788,
-                "JIT safepoint poll roots_len exceeds usize",
-            ));
-            active.trap_slot.store(TRAP_HELPER_ERROR, Ordering::Release);
-            return 1;
-        };
-        // SAFETY: Compiled JIT code allocates a contiguous `[u64; len]` stack slot buffer
-        // aligned to 8 bytes in the caller's live stack frame and passes its base address
-        // in `RDX` and exact element count in `R8D` for the synchronous duration of this call.
-        unsafe { core::slice::from_raw_parts(roots_ptr, len) }
     };
-
-    let mut frame_roots = Vec::with_capacity(raw_roots.len());
-    for &raw in raw_roots {
-        if raw == 0 {
-            continue;
-        }
-        let Some(gc_ref) = GcRef::from_raw_u64(raw) else {
-            active.ctx.record_error(ForgeError::runtime(
-                789,
-                format!("JIT safepoint root slot contained invalid GcRef bit pattern 0x{raw:016X}"),
-            ));
-            active.trap_slot.store(TRAP_HELPER_ERROR, Ordering::Release);
-            return 1;
-        };
-        frame_roots.push(gc_ref);
-    }
-
     match active.ctx.poll_safepoint(&frame_roots) {
         Ok(()) => 0,
         Err(err) => {
-            active.ctx.record_error(err);
-            active.trap_slot.store(TRAP_HELPER_ERROR, Ordering::Release);
+            record_helper_fault(active, err);
+            1
+        }
+    }
+}
+
+/// Audited `extern "win64"` helper pushing caller JIT frame GC roots onto the shadow root
+/// stack before an intra-module native call.
+extern "win64" fn helper_push_roots(
+    ctx: *mut OpaqueJitContext,
+    roots_ptr: *const u64,
+    roots_len: u32,
+) -> i32 {
+    if ctx.is_null() {
+        return 1;
+    }
+    // SAFETY: `ctx` points to the active stack-pinned `ActiveHelperContext` exclusively
+    // borrowed for this synchronous Win64 helper call under `CompiledModule::invoke_lock`.
+    let active = unsafe { &mut *ctx.cast::<ActiveHelperContext<'_, '_>>() };
+    let Some(frame_roots) = decode_raw_roots(active, roots_ptr, roots_len) else {
+        return 1;
+    };
+    active.ctx.push_frame_roots(&frame_roots);
+    0
+}
+
+/// Audited `extern "win64"` helper popping `count` caller JIT frame GC roots from the shadow
+/// root stack after an intra-module native call returns.
+extern "win64" fn helper_pop_roots(ctx: *mut OpaqueJitContext, count: u32) -> i32 {
+    if ctx.is_null() {
+        return 1;
+    }
+    // SAFETY: `ctx` points to the active stack-pinned `ActiveHelperContext` exclusively
+    // borrowed for this synchronous Win64 helper call under `CompiledModule::invoke_lock`.
+    let active = unsafe { &mut *ctx.cast::<ActiveHelperContext<'_, '_>>() };
+    active.ctx.pop_frame_roots(count as usize);
+    0
+}
+
+/// Audited `extern "win64"` helper allocating a 1D `int[]` array in `GcHeap` with live JIT
+/// frame root protection and negative-length validation (`NegativeArrayLength`).
+extern "win64" fn helper_alloc_array_i32(
+    ctx: *mut OpaqueJitContext,
+    length: i32,
+    roots_ptr: *const u64,
+    roots_len: u32,
+) -> u64 {
+    if ctx.is_null() {
+        return 0;
+    }
+    // SAFETY: `ctx` points to the active stack-pinned `ActiveHelperContext` exclusively
+    // borrowed for this synchronous Win64 helper call under `CompiledModule::invoke_lock`.
+    let active = unsafe { &mut *ctx.cast::<ActiveHelperContext<'_, '_>>() };
+    let Some(frame_roots) = decode_raw_roots(active, roots_ptr, roots_len) else {
+        return 0;
+    };
+    match active.ctx.alloc_array_i32(length, &frame_roots) {
+        Ok(handle) => handle,
+        Err(err) => {
+            record_helper_fault(active, err);
+            0
+        }
+    }
+}
+
+/// Audited `extern "win64"` helper reading a 1D managed array's length with null check.
+extern "win64" fn helper_array_len(ctx: *mut OpaqueJitContext, array_handle: u64) -> i64 {
+    if ctx.is_null() {
+        return -1;
+    }
+    // SAFETY: `ctx` points to the active stack-pinned `ActiveHelperContext` exclusively
+    // borrowed for this synchronous Win64 helper call under `CompiledModule::invoke_lock`.
+    let active = unsafe { &mut *ctx.cast::<ActiveHelperContext<'_, '_>>() };
+    match active.ctx.array_len(array_handle) {
+        Ok(len) => len,
+        Err(err) => {
+            record_helper_fault(active, err);
+            -1
+        }
+    }
+}
+
+/// Audited `extern "win64"` helper reading `int` element `index` from a 1D `int[]` array
+/// with null and bounds checks (`NullReference` / `IndexOutOfRange`).
+extern "win64" fn helper_array_load_i32(
+    ctx: *mut OpaqueJitContext,
+    array_handle: u64,
+    index: i32,
+) -> i64 {
+    if ctx.is_null() {
+        return 0;
+    }
+    // SAFETY: `ctx` points to the active stack-pinned `ActiveHelperContext` exclusively
+    // borrowed for this synchronous Win64 helper call under `CompiledModule::invoke_lock`.
+    let active = unsafe { &mut *ctx.cast::<ActiveHelperContext<'_, '_>>() };
+    match active.ctx.array_load_i32(array_handle, index) {
+        Ok(val) => val,
+        Err(err) => {
+            record_helper_fault(active, err);
+            0
+        }
+    }
+}
+
+/// Audited `extern "win64"` helper writing `value` into element `index` of a 1D `int[]`
+/// array with null and bounds checks (`NullReference` / `IndexOutOfRange`).
+extern "win64" fn helper_array_store_i32(
+    ctx: *mut OpaqueJitContext,
+    array_handle: u64,
+    index: i32,
+    value: i32,
+) -> i32 {
+    if ctx.is_null() {
+        return 1;
+    }
+    // SAFETY: `ctx` points to the active stack-pinned `ActiveHelperContext` exclusively
+    // borrowed for this synchronous Win64 helper call under `CompiledModule::invoke_lock`.
+    let active = unsafe { &mut *ctx.cast::<ActiveHelperContext<'_, '_>>() };
+    match active.ctx.array_store_i32(array_handle, index, value) {
+        Ok(()) => 0,
+        Err(err) => {
+            record_helper_fault(active, err);
+            1
+        }
+    }
+}
+
+/// Audited `extern "win64"` helper allocating a `HeapObject::Instance` in `GcHeap` with
+/// live JIT frame root protection.
+extern "win64" fn helper_alloc_instance(
+    ctx: *mut OpaqueJitContext,
+    type_id: u32,
+    field_count: u32,
+    roots_ptr: *const u64,
+    roots_len: u32,
+) -> u64 {
+    if ctx.is_null() {
+        return 0;
+    }
+    // SAFETY: `ctx` points to the active stack-pinned `ActiveHelperContext` exclusively
+    // borrowed for this synchronous Win64 helper call under `CompiledModule::invoke_lock`.
+    let active = unsafe { &mut *ctx.cast::<ActiveHelperContext<'_, '_>>() };
+    let Some(frame_roots) = decode_raw_roots(active, roots_ptr, roots_len) else {
+        return 0;
+    };
+    match active
+        .ctx
+        .alloc_instance(type_id, field_count, &frame_roots)
+    {
+        Ok(handle) => handle,
+        Err(err) => {
+            record_helper_fault(active, err);
+            0
+        }
+    }
+}
+
+/// Audited `extern "win64"` helper reading a 32-bit integer instance field with null check.
+extern "win64" fn helper_load_field_i32(
+    ctx: *mut OpaqueJitContext,
+    object_handle: u64,
+    field_slot: u32,
+) -> i64 {
+    if ctx.is_null() {
+        return 0;
+    }
+    // SAFETY: `ctx` points to the active stack-pinned `ActiveHelperContext` exclusively
+    // borrowed for this synchronous Win64 helper call under `CompiledModule::invoke_lock`.
+    let active = unsafe { &mut *ctx.cast::<ActiveHelperContext<'_, '_>>() };
+    match active.ctx.load_field_i32(object_handle, field_slot) {
+        Ok(val) => val,
+        Err(err) => {
+            record_helper_fault(active, err);
+            0
+        }
+    }
+}
+
+/// Audited `extern "win64"` helper writing a 32-bit integer instance field with null check.
+extern "win64" fn helper_store_field_i32(
+    ctx: *mut OpaqueJitContext,
+    object_handle: u64,
+    field_slot: u32,
+    value: i32,
+) -> i32 {
+    if ctx.is_null() {
+        return 1;
+    }
+    // SAFETY: `ctx` points to the active stack-pinned `ActiveHelperContext` exclusively
+    // borrowed for this synchronous Win64 helper call under `CompiledModule::invoke_lock`.
+    let active = unsafe { &mut *ctx.cast::<ActiveHelperContext<'_, '_>>() };
+    match active.ctx.store_field_i32(object_handle, field_slot, value) {
+        Ok(()) => 0,
+        Err(err) => {
+            record_helper_fault(active, err);
+            1
+        }
+    }
+}
+
+/// Audited `extern "win64"` helper reading a managed reference instance field with null check.
+extern "win64" fn helper_load_field_ref(
+    ctx: *mut OpaqueJitContext,
+    object_handle: u64,
+    field_slot: u32,
+) -> u64 {
+    if ctx.is_null() {
+        return 0;
+    }
+    // SAFETY: `ctx` points to the active stack-pinned `ActiveHelperContext` exclusively
+    // borrowed for this synchronous Win64 helper call under `CompiledModule::invoke_lock`.
+    let active = unsafe { &mut *ctx.cast::<ActiveHelperContext<'_, '_>>() };
+    match active.ctx.load_field_ref(object_handle, field_slot) {
+        Ok(handle) => handle,
+        Err(err) => {
+            record_helper_fault(active, err);
+            0
+        }
+    }
+}
+
+/// Audited `extern "win64"` helper writing a managed reference instance field with container
+/// null check and generational write-barrier hook.
+extern "win64" fn helper_store_field_ref(
+    ctx: *mut OpaqueJitContext,
+    object_handle: u64,
+    field_slot: u32,
+    value_handle: u64,
+) -> i32 {
+    if ctx.is_null() {
+        return 1;
+    }
+    // SAFETY: `ctx` points to the active stack-pinned `ActiveHelperContext` exclusively
+    // borrowed for this synchronous Win64 helper call under `CompiledModule::invoke_lock`.
+    let active = unsafe { &mut *ctx.cast::<ActiveHelperContext<'_, '_>>() };
+    match active
+        .ctx
+        .store_field_ref(object_handle, field_slot, value_handle)
+    {
+        Ok(()) => 0,
+        Err(err) => {
+            record_helper_fault(active, err);
             1
         }
     }
