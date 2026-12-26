@@ -3,12 +3,45 @@
 version = 4
 
 [[package]]
+name = "forge-cil"
+version = "0.1.0"
+dependencies = [
+ "forge-foundation",
+ "forge-metadata",
+]
+
+[[package]]
 name = "forge-foundation"
 version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "forge-inspect"
+version = "0.1.0"
+dependencies = [
+ "forge-cil",
+ "forge-foundation",
+ "forge-metadata",
+ "forge-pe",
+]
+
+[[package]]
+name = "forge-metadata"
+version = "0.1.0"
+dependencies = [
+ "forge-foundation",
+ "forge-pe",
+]
+
+[[package]]
+name = "forge-pe"
+version = "0.1.0"
+dependencies = [
+ "forge-foundation",
 ]
 
 [[package]]

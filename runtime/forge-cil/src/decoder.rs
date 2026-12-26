@@ -1,0 +1,690 @@
+//! `ECMA-335` Partition III `CIL` bytecode decoding.
+
+use core::fmt;
+
+use forge_foundation::{ForgeError, Result};
+use forge_metadata::MetadataToken;
+
+/// Decoded `CIL` instruction from the verified core `ForgeCLR` subset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Instruction {
+    // --- Stack & constants ---
+    /// `0x00`: Do nothing (`nop`).
+    Nop,
+    /// `0x25`: Duplicate top stack value (`dup`).
+    Dup,
+    /// `0x26`: Discard top stack value (`pop`).
+    Pop,
+    /// `0x14`: Push null reference (`ldnull`).
+    LdNull,
+    /// `0x15..=0x20`: Push 32-bit signed integer constant (`ldc.i4.*`, `ldc.i4.s`, `ldc.i4`).
+    LdcI4(i32),
+    /// `0x21`: Push 64-bit signed integer constant (`ldc.i8`).
+    LdcI8(i64),
+    /// `0x72`: Push string literal referenced by `#US` token (`ldstr`).
+    LdStr(MetadataToken),
+
+    // --- Arguments & locals ---
+    /// `0x02..=0x05`, `0x0E`, `0xFE 0x09`: Load argument onto stack (`ldarg.*`).
+    LdArg(u16),
+    /// `0x10`, `0xFE 0x0B`: Store top stack value into argument (`starg.*`).
+    StArg(u16),
+    /// `0x06..=0x09`, `0x11`, `0xFE 0x0C`: Load local variable onto stack (`ldloc.*`).
+    LdLoc(u16),
+    /// `0x0A..=0x0D`, `0x13`, `0xFE 0x0E`: Store top stack value into local variable (`stloc.*`).
+    StLoc(u16),
+
+    // --- Arithmetic & bitwise ---
+    /// `0x58`: Add two values (`add`).
+    Add,
+    /// `0x59`: Subtract two values (`sub`).
+    Sub,
+    /// `0x5A`: Multiply two values (`mul`).
+    Mul,
+    /// `0x5B`: Signed divide (`div`).
+    Div,
+    /// `0x5C`: Unsigned divide (`div.un`).
+    DivUn,
+    /// `0x5D`: Signed remainder (`rem`).
+    Rem,
+    /// `0x5E`: Unsigned remainder (`rem.un`).
+    RemUn,
+    /// `0x65`: Arithmetic negation (`neg`).
+    Neg,
+    /// `0x5F`: Bitwise AND (`and`).
+    And,
+    /// `0x60`: Bitwise OR (`or`).
+    Or,
+    /// `0x61`: Bitwise XOR (`xor`).
+    Xor,
+    /// `0x66`: Bitwise NOT (`not`).
+    Not,
+    /// `0x62`: Shift left (`shl`).
+    Shl,
+    /// `0x63`: Arithmetic shift right (`shr`).
+    Shr,
+    /// `0x64`: Logical/unsigned shift right (`shr.un`).
+    ShrUn,
+
+    // --- Comparisons (`0xFE` prefix) ---
+    /// `0xFE 0x01`: Push `1` if equal, else `0` (`ceq`).
+    Ceq,
+    /// `0xFE 0x02`: Push `1` if signed greater-than, else `0` (`cgt`).
+    Cgt,
+    /// `0xFE 0x03`: Push `1` if unsigned/unordered greater-than, else `0` (`cgt.un`).
+    CgtUn,
+    /// `0xFE 0x04`: Push `1` if signed less-than, else `0` (`clt`).
+    Clt,
+    /// `0xFE 0x05`: Push `1` if unsigned/unordered less-than, else `0` (`clt.un`).
+    CltUn,
+
+    // --- Conversions ---
+    /// `0x69`: Convert to `int32` (`conv.i4`).
+    ConvI4,
+    /// `0x6A`: Convert to `int64` (`conv.i8`).
+    ConvI8,
+    /// `0x6D`: Convert to `uint32` (`conv.u4`).
+    ConvU4,
+    /// `0x6E`: Convert to `uint64` (`conv.u8`).
+    ConvU8,
+
+    // --- Control flow (signed byte delta relative to next instruction offset) ---
+    /// `0x2B` / `0x38`: Unconditional branch (`br.s` / `br`).
+    Br(i32),
+    /// `0x2C` / `0x39`: Branch if false/null/zero (`brfalse.s` / `brfalse`).
+    BrFalse(i32),
+    /// `0x2D` / `0x3A`: Branch if true/non-null/non-zero (`brtrue.s` / `brtrue`).
+    BrTrue(i32),
+    /// `0x2E` / `0x3B`: Branch if equal (`beq.s` / `beq`).
+    Beq(i32),
+    /// `0x2F` / `0x3C`: Branch if signed greater-or-equal (`bge.s` / `bge`).
+    Bge(i32),
+    /// `0x30` / `0x3D`: Branch if signed greater-than (`bgt.s` / `bgt`).
+    Bgt(i32),
+    /// `0x31` / `0x3E`: Branch if signed less-or-equal (`ble.s` / `ble`).
+    Ble(i32),
+    /// `0x32` / `0x3F`: Branch if signed less-than (`blt.s` / `blt`).
+    Blt(i32),
+    /// `0x33` / `0x40`: Branch if not-equal / unordered (`bne.un.s` / `bne.un`).
+    BneUn(i32),
+
+    // --- Calls, fields, objects, return ---
+    /// `0x28`: Direct method call (`call`).
+    Call(MetadataToken),
+    /// `0x6F`: Virtual/late-bound method call (`callvirt`).
+    CallVirt(MetadataToken),
+    /// `0x73`: Allocate object and invoke constructor (`newobj`).
+    NewObj(MetadataToken),
+    /// `0x7B`: Load instance field (`ldfld`).
+    LdFld(MetadataToken),
+    /// `0x7D`: Store instance field (`stfld`).
+    StFld(MetadataToken),
+    /// `0x7E`: Load static field (`ldsfld`).
+    LdSFld(MetadataToken),
+    /// `0x80`: Store static field (`stsfld`).
+    StSFld(MetadataToken),
+    /// `0x2A`: Return from current method (`ret`).
+    Ret,
+}
+
+impl Instruction {
+    /// Returns the signed branch delta if this instruction is a branch, or `None` otherwise.
+    pub const fn branch_delta(self) -> Option<i32> {
+        match self {
+            Self::Br(d)
+            | Self::BrFalse(d)
+            | Self::BrTrue(d)
+            | Self::Beq(d)
+            | Self::Bge(d)
+            | Self::Bgt(d)
+            | Self::Ble(d)
+            | Self::Blt(d)
+            | Self::BneUn(d) => Some(d),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for Instruction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Nop => f.write_str("nop"),
+            Self::Dup => f.write_str("dup"),
+            Self::Pop => f.write_str("pop"),
+            Self::LdNull => f.write_str("ldnull"),
+            Self::LdcI4(v) => write!(f, "ldc.i4 {v}"),
+            Self::LdcI8(v) => write!(f, "ldc.i8 {v}"),
+            Self::LdStr(tok) => write!(f, "ldstr {tok}"),
+            Self::LdArg(idx) => write!(f, "ldarg {idx}"),
+            Self::StArg(idx) => write!(f, "starg {idx}"),
+            Self::LdLoc(idx) => write!(f, "ldloc {idx}"),
+            Self::StLoc(idx) => write!(f, "stloc {idx}"),
+            Self::Add => f.write_str("add"),
+            Self::Sub => f.write_str("sub"),
+            Self::Mul => f.write_str("mul"),
+            Self::Div => f.write_str("div"),
+            Self::DivUn => f.write_str("div.un"),
+            Self::Rem => f.write_str("rem"),
+            Self::RemUn => f.write_str("rem.un"),
+            Self::Neg => f.write_str("neg"),
+            Self::And => f.write_str("and"),
+            Self::Or => f.write_str("or"),
+            Self::Xor => f.write_str("xor"),
+            Self::Not => f.write_str("not"),
+            Self::Shl => f.write_str("shl"),
+            Self::Shr => f.write_str("shr"),
+            Self::ShrUn => f.write_str("shr.un"),
+            Self::Ceq => f.write_str("ceq"),
+            Self::Cgt => f.write_str("cgt"),
+            Self::CgtUn => f.write_str("cgt.un"),
+            Self::Clt => f.write_str("clt"),
+            Self::CltUn => f.write_str("clt.un"),
+            Self::ConvI4 => f.write_str("conv.i4"),
+            Self::ConvI8 => f.write_str("conv.i8"),
+            Self::ConvU4 => f.write_str("conv.u4"),
+            Self::ConvU8 => f.write_str("conv.u8"),
+            Self::Br(d) => write!(f, "br {d:+}"),
+            Self::BrFalse(d) => write!(f, "brfalse {d:+}"),
+            Self::BrTrue(d) => write!(f, "brtrue {d:+}"),
+            Self::Beq(d) => write!(f, "beq {d:+}"),
+            Self::Bge(d) => write!(f, "bge {d:+}"),
+            Self::Bgt(d) => write!(f, "bgt {d:+}"),
+            Self::Ble(d) => write!(f, "ble {d:+}"),
+            Self::Blt(d) => write!(f, "blt {d:+}"),
+            Self::BneUn(d) => write!(f, "bne.un {d:+}"),
+            Self::Call(tok) => write!(f, "call {tok}"),
+            Self::CallVirt(tok) => write!(f, "callvirt {tok}"),
+            Self::NewObj(tok) => write!(f, "newobj {tok}"),
+            Self::LdFld(tok) => write!(f, "ldfld {tok}"),
+            Self::StFld(tok) => write!(f, "stfld {tok}"),
+            Self::LdSFld(tok) => write!(f, "ldsfld {tok}"),
+            Self::StSFld(tok) => write!(f, "stsfld {tok}"),
+            Self::Ret => f.write_str("ret"),
+        }
+    }
+}
+
+/// A decoded `CIL` instruction annotated with its byte offset and encoded byte length.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DecodedInstruction {
+    /// Byte offset of this instruction within the `CIL` method body.
+    pub offset: usize,
+    /// Encoded length in bytes (opcode plus immediate operand).
+    pub length: usize,
+    /// Decoded instruction variant.
+    pub instruction: Instruction,
+}
+
+impl DecodedInstruction {
+    /// Computes the resolved target byte offset for branch instructions using checked
+    /// signed arithmetic (`offset + length + delta`), or returns `Ok(None)` for non-branch
+    /// instructions.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] in [`forge_foundation::ErrorDomain::Cil`] if the branch
+    /// target underflows below zero or overflows `usize`.
+    pub fn branch_target(&self) -> Result<Option<usize>> {
+        let Some(delta) = self.instruction.branch_delta() else {
+            return Ok(None);
+        };
+        let next_offset = self.offset.checked_add(self.length).ok_or_else(|| {
+            ForgeError::cil(310, "branch next-instruction offset overflow")
+                .with_context(format!("offset=0x{:04X}, len={}", self.offset, self.length))
+        })?;
+        let base = i64::try_from(next_offset).map_err(|_| {
+            ForgeError::cil(311, "branch base offset exceeds i64 range")
+                .with_context(format!("next_offset=0x{next_offset:04X}"))
+        })?;
+        let target_i64 = base.checked_add(i64::from(delta)).ok_or_else(|| {
+            ForgeError::cil(312, "branch target signed arithmetic overflow")
+                .with_context(format!("base=0x{base:04X}, delta={delta}"))
+        })?;
+        let target = usize::try_from(target_i64).map_err(|_| {
+            ForgeError::cil(
+                313,
+                "branch target resolves to negative or out-of-range offset",
+            )
+            .with_context(format!(
+                "instruction_offset=0x{:04X}, delta={delta}, target={target_i64}",
+                self.offset
+            ))
+        })?;
+        Ok(Some(target))
+    }
+}
+
+impl fmt::Display for DecodedInstruction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "IL_{:04X}: {}", self.offset, self.instruction)
+    }
+}
+
+/// Stateless `ECMA-335` Partition III `CIL` instruction decoder.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CilDecoder;
+
+impl CilDecoder {
+    /// Decodes every `CIL` instruction in `code` from offset `0` through `code.len()`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] in [`forge_foundation::ErrorDomain::Cil`] if any opcode is
+    /// unknown/unsupported or any immediate operand is truncated.
+    pub fn decode_all(code: &[u8]) -> Result<Vec<DecodedInstruction>> {
+        let mut instructions = Vec::new();
+        let mut offset = 0usize;
+        while offset < code.len() {
+            let decoded = Self::decode_one(code, offset)?;
+            offset = offset.checked_add(decoded.length).ok_or_else(|| {
+                ForgeError::cil(300, "CIL instruction offset overflow")
+                    .with_context(format!("offset=0x{offset:04X}, len={}", decoded.length))
+            })?;
+            instructions.push(decoded);
+        }
+        Ok(instructions)
+    }
+
+    /// Decodes a single `CIL` instruction starting at `offset` within `code`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] in [`forge_foundation::ErrorDomain::Cil`] naming the byte
+    /// offset and opcode byte(s) if `offset` is out of bounds, an immediate is truncated, or
+    /// the opcode is unknown/unsupported.
+    #[allow(clippy::too_many_lines)]
+    pub fn decode_one(code: &[u8], offset: usize) -> Result<DecodedInstruction> {
+        let opcode = *code.get(offset).ok_or_else(|| {
+            ForgeError::cil(301, "unexpected end of CIL stream while reading opcode")
+                .with_context(format!("offset=0x{offset:04X}, len={}", code.len()))
+        })?;
+
+        let (instruction, length) = match opcode {
+            // Stack & constants
+            0x00 => (Instruction::Nop, 1),
+            0x14 => (Instruction::LdNull, 1),
+            0x15 => (Instruction::LdcI4(-1), 1),
+            0x16 => (Instruction::LdcI4(0), 1),
+            0x17 => (Instruction::LdcI4(1), 1),
+            0x18 => (Instruction::LdcI4(2), 1),
+            0x19 => (Instruction::LdcI4(3), 1),
+            0x1A => (Instruction::LdcI4(4), 1),
+            0x1B => (Instruction::LdcI4(5), 1),
+            0x1C => (Instruction::LdcI4(6), 1),
+            0x1D => (Instruction::LdcI4(7), 1),
+            0x1E => (Instruction::LdcI4(8), 1),
+            0x1F => (
+                Instruction::LdcI4(i32::from(read_i8(code, offset, 1, opcode)?)),
+                2,
+            ),
+            0x20 => (Instruction::LdcI4(read_i32(code, offset, 1, opcode)?), 5),
+            0x21 => (Instruction::LdcI8(read_i64(code, offset, 1, opcode)?), 9),
+            0x25 => (Instruction::Dup, 1),
+            0x26 => (Instruction::Pop, 1),
+            0x72 => (Instruction::LdStr(read_token(code, offset, 1, opcode)?), 5),
+
+            // Arguments & locals
+            0x02 => (Instruction::LdArg(0), 1),
+            0x03 => (Instruction::LdArg(1), 1),
+            0x04 => (Instruction::LdArg(2), 1),
+            0x05 => (Instruction::LdArg(3), 1),
+            0x06 => (Instruction::LdLoc(0), 1),
+            0x07 => (Instruction::LdLoc(1), 1),
+            0x08 => (Instruction::LdLoc(2), 1),
+            0x09 => (Instruction::LdLoc(3), 1),
+            0x0A => (Instruction::StLoc(0), 1),
+            0x0B => (Instruction::StLoc(1), 1),
+            0x0C => (Instruction::StLoc(2), 1),
+            0x0D => (Instruction::StLoc(3), 1),
+            0x0E => (
+                Instruction::LdArg(u16::from(read_u8(code, offset, 1, opcode)?)),
+                2,
+            ),
+            0x10 => (
+                Instruction::StArg(u16::from(read_u8(code, offset, 1, opcode)?)),
+                2,
+            ),
+            0x11 => (
+                Instruction::LdLoc(u16::from(read_u8(code, offset, 1, opcode)?)),
+                2,
+            ),
+            0x13 => (
+                Instruction::StLoc(u16::from(read_u8(code, offset, 1, opcode)?)),
+                2,
+            ),
+
+            // Control flow: short branches (1-byte signed delta)
+            0x2A => (Instruction::Ret, 1),
+            0x2B => (
+                Instruction::Br(i32::from(read_i8(code, offset, 1, opcode)?)),
+                2,
+            ),
+            0x2C => (
+                Instruction::BrFalse(i32::from(read_i8(code, offset, 1, opcode)?)),
+                2,
+            ),
+            0x2D => (
+                Instruction::BrTrue(i32::from(read_i8(code, offset, 1, opcode)?)),
+                2,
+            ),
+            0x2E => (
+                Instruction::Beq(i32::from(read_i8(code, offset, 1, opcode)?)),
+                2,
+            ),
+            0x2F => (
+                Instruction::Bge(i32::from(read_i8(code, offset, 1, opcode)?)),
+                2,
+            ),
+            0x30 => (
+                Instruction::Bgt(i32::from(read_i8(code, offset, 1, opcode)?)),
+                2,
+            ),
+            0x31 => (
+                Instruction::Ble(i32::from(read_i8(code, offset, 1, opcode)?)),
+                2,
+            ),
+            0x32 => (
+                Instruction::Blt(i32::from(read_i8(code, offset, 1, opcode)?)),
+                2,
+            ),
+            0x33 => (
+                Instruction::BneUn(i32::from(read_i8(code, offset, 1, opcode)?)),
+                2,
+            ),
+
+            // Control flow: long branches (4-byte signed delta)
+            0x38 => (Instruction::Br(read_i32(code, offset, 1, opcode)?), 5),
+            0x39 => (Instruction::BrFalse(read_i32(code, offset, 1, opcode)?), 5),
+            0x3A => (Instruction::BrTrue(read_i32(code, offset, 1, opcode)?), 5),
+            0x3B => (Instruction::Beq(read_i32(code, offset, 1, opcode)?), 5),
+            0x3C => (Instruction::Bge(read_i32(code, offset, 1, opcode)?), 5),
+            0x3D => (Instruction::Bgt(read_i32(code, offset, 1, opcode)?), 5),
+            0x3E => (Instruction::Ble(read_i32(code, offset, 1, opcode)?), 5),
+            0x3F => (Instruction::Blt(read_i32(code, offset, 1, opcode)?), 5),
+            0x40 => (Instruction::BneUn(read_i32(code, offset, 1, opcode)?), 5),
+
+            // Arithmetic & bitwise
+            0x58 => (Instruction::Add, 1),
+            0x59 => (Instruction::Sub, 1),
+            0x5A => (Instruction::Mul, 1),
+            0x5B => (Instruction::Div, 1),
+            0x5C => (Instruction::DivUn, 1),
+            0x5D => (Instruction::Rem, 1),
+            0x5E => (Instruction::RemUn, 1),
+            0x5F => (Instruction::And, 1),
+            0x60 => (Instruction::Or, 1),
+            0x61 => (Instruction::Xor, 1),
+            0x62 => (Instruction::Shl, 1),
+            0x63 => (Instruction::Shr, 1),
+            0x64 => (Instruction::ShrUn, 1),
+            0x65 => (Instruction::Neg, 1),
+            0x66 => (Instruction::Not, 1),
+
+            // Conversions
+            0x69 => (Instruction::ConvI4, 1),
+            0x6A => (Instruction::ConvI8, 1),
+            0x6D => (Instruction::ConvU4, 1),
+            0x6E => (Instruction::ConvU8, 1),
+
+            // Calls & fields/objects
+            0x28 => (Instruction::Call(read_token(code, offset, 1, opcode)?), 5),
+            0x6F => (
+                Instruction::CallVirt(read_token(code, offset, 1, opcode)?),
+                5,
+            ),
+            0x73 => (Instruction::NewObj(read_token(code, offset, 1, opcode)?), 5),
+            0x7B => (Instruction::LdFld(read_token(code, offset, 1, opcode)?), 5),
+            0x7D => (Instruction::StFld(read_token(code, offset, 1, opcode)?), 5),
+            0x7E => (Instruction::LdSFld(read_token(code, offset, 1, opcode)?), 5),
+            0x80 => (Instruction::StSFld(read_token(code, offset, 1, opcode)?), 5),
+
+            // Two-byte 0xFE prefixed opcodes
+            0xFE => decode_fe_prefixed(code, offset)?,
+
+            other => {
+                return Err(ForgeError::cil(
+                    302,
+                    format!(
+                        "unsupported or unknown CIL opcode 0x{other:02X} at offset 0x{offset:04X}"
+                    ),
+                )
+                .with_context(format!("offset=0x{offset:04X}, opcode=0x{other:02X}")));
+            }
+        };
+
+        Ok(DecodedInstruction {
+            offset,
+            length,
+            instruction,
+        })
+    }
+}
+
+fn decode_fe_prefixed(code: &[u8], offset: usize) -> Result<(Instruction, usize)> {
+    let second_pos = offset.checked_add(1).ok_or_else(|| {
+        ForgeError::cil(303, "CIL 0xFE prefix offset overflow")
+            .with_context(format!("offset=0x{offset:04X}"))
+    })?;
+    let second = *code.get(second_pos).ok_or_else(|| {
+        ForgeError::cil(
+            304,
+            format!("truncated 0xFE prefixed CIL opcode at offset 0x{offset:04X}"),
+        )
+        .with_context(format!("offset=0x{offset:04X}, prefix=0xFE"))
+    })?;
+
+    match second {
+        0x01 => Ok((Instruction::Ceq, 2)),
+        0x02 => Ok((Instruction::Cgt, 2)),
+        0x03 => Ok((Instruction::CgtUn, 2)),
+        0x04 => Ok((Instruction::Clt, 2)),
+        0x05 => Ok((Instruction::CltUn, 2)),
+        0x09 => Ok((Instruction::LdArg(read_u16_fe(code, offset, second)?), 4)),
+        0x0B => Ok((Instruction::StArg(read_u16_fe(code, offset, second)?), 4)),
+        0x0C => Ok((Instruction::LdLoc(read_u16_fe(code, offset, second)?), 4)),
+        0x0E => Ok((Instruction::StLoc(read_u16_fe(code, offset, second)?), 4)),
+        other => Err(ForgeError::cil(
+            305,
+            format!(
+                "unsupported or unknown 2-byte CIL opcode 0xFE 0x{other:02X} at offset 0x{offset:04X}"
+            ),
+        )
+        .with_context(format!(
+            "offset=0x{offset:04X}, opcode=0xFE 0x{other:02X}"
+        ))),
+    }
+}
+
+fn read_operand_slice<'a>(
+    code: &'a [u8],
+    inst_offset: usize,
+    rel_offset: usize,
+    len: usize,
+    opcode_desc: &str,
+) -> Result<&'a [u8]> {
+    let start = inst_offset.checked_add(rel_offset).ok_or_else(|| {
+        ForgeError::cil(306, "CIL immediate operand offset overflow")
+            .with_context(format!("offset=0x{inst_offset:04X}, opcode={opcode_desc}"))
+    })?;
+    let end = start.checked_add(len).ok_or_else(|| {
+        ForgeError::cil(306, "CIL immediate operand end offset overflow")
+            .with_context(format!("offset=0x{inst_offset:04X}, opcode={opcode_desc}"))
+    })?;
+    code.get(start..end).ok_or_else(|| {
+        ForgeError::cil(
+            307,
+            format!(
+                "truncated {len}-byte immediate for opcode {opcode_desc} at offset 0x{inst_offset:04X}"
+            ),
+        )
+        .with_context(format!(
+            "offset=0x{inst_offset:04X}, opcode={opcode_desc}, need={len}, remaining={}",
+            code.len().saturating_sub(start)
+        ))
+    })
+}
+
+fn read_u8(code: &[u8], inst_offset: usize, rel: usize, opcode: u8) -> Result<u8> {
+    let bytes = read_operand_slice(code, inst_offset, rel, 1, &format!("0x{opcode:02X}"))?;
+    Ok(bytes[0])
+}
+
+fn read_i8(code: &[u8], inst_offset: usize, rel: usize, opcode: u8) -> Result<i8> {
+    let byte = read_u8(code, inst_offset, rel, opcode)?;
+    Ok(i8::from_le_bytes([byte]))
+}
+
+fn read_u16_fe(code: &[u8], inst_offset: usize, second: u8) -> Result<u16> {
+    let bytes = read_operand_slice(code, inst_offset, 2, 2, &format!("0xFE 0x{second:02X}"))?;
+    Ok(u16::from_le_bytes([bytes[0], bytes[1]]))
+}
+
+fn read_i32(code: &[u8], inst_offset: usize, rel: usize, opcode: u8) -> Result<i32> {
+    let bytes = read_operand_slice(code, inst_offset, rel, 4, &format!("0x{opcode:02X}"))?;
+    Ok(i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+fn read_i64(code: &[u8], inst_offset: usize, rel: usize, opcode: u8) -> Result<i64> {
+    let bytes = read_operand_slice(code, inst_offset, rel, 8, &format!("0x{opcode:02X}"))?;
+    Ok(i64::from_le_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ]))
+}
+
+fn read_token(code: &[u8], inst_offset: usize, rel: usize, opcode: u8) -> Result<MetadataToken> {
+    let bytes = read_operand_slice(code, inst_offset, rel, 4, &format!("0x{opcode:02X}"))?;
+    Ok(MetadataToken::from_raw(u32::from_le_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3],
+    ])))
+}
+
+#[cfg(test)]
+mod tests {
+    use forge_foundation::ErrorDomain;
+
+    use super::*;
+
+    #[test]
+    fn decodes_core_stack_arithmetic_branch_and_call_instructions() -> Result<()> {
+        let mut code = vec![
+            0x00, // nop
+            0x02, // ldarg.0
+            0x03, // ldarg.1
+            0x58, // add
+            0x0A, // stloc.0
+            0x06, // ldloc.0
+            0x1F, 10, // ldc.i4.s 10
+        ];
+        code.extend_from_slice(&[0xFE, 0x04]); // clt
+        code.extend_from_slice(&[0x2C, 0x05]); // brfalse.s +5
+        code.push(0x72);
+        code.extend_from_slice(&0x7000_0001u32.to_le_bytes()); // ldstr 0x70000001
+        code.push(0x28);
+        code.extend_from_slice(&0x0A00_0001u32.to_le_bytes()); // call 0x0A000001
+        code.push(0x2A); // ret
+
+        let decoded = CilDecoder::decode_all(&code)?;
+        assert_eq!(decoded.len(), 12);
+        assert_eq!(decoded[0].instruction, Instruction::Nop);
+        assert_eq!(decoded[1].instruction, Instruction::LdArg(0));
+        assert_eq!(decoded[2].instruction, Instruction::LdArg(1));
+        assert_eq!(decoded[3].instruction, Instruction::Add);
+        assert_eq!(decoded[4].instruction, Instruction::StLoc(0));
+        assert_eq!(decoded[5].instruction, Instruction::LdLoc(0));
+        assert_eq!(decoded[6].instruction, Instruction::LdcI4(10));
+        assert_eq!(decoded[7].instruction, Instruction::Clt);
+        assert_eq!(decoded[8].instruction, Instruction::BrFalse(5));
+        assert_eq!(decoded[8].branch_target()?, Some(decoded[8].offset + 2 + 5));
+        assert_eq!(
+            decoded[9].instruction,
+            Instruction::LdStr(MetadataToken::from_raw(0x7000_0001))
+        );
+        assert_eq!(
+            decoded[10].instruction,
+            Instruction::Call(MetadataToken::from_raw(0x0A00_0001))
+        );
+        assert_eq!(decoded[11].instruction, Instruction::Ret);
+        Ok(())
+    }
+
+    #[test]
+    fn decodes_fe_wide_arg_local_and_all_comparison_opcodes() -> Result<()> {
+        let code = [
+            0xFE, 0x01, // ceq
+            0xFE, 0x02, // cgt
+            0xFE, 0x03, // cgt.un
+            0xFE, 0x04, // clt
+            0xFE, 0x05, // clt.un
+            0xFE, 0x09, 0x05, 0x01, // ldarg 261
+            0xFE, 0x0B, 0x06, 0x00, // starg 6
+            0xFE, 0x0C, 0x07, 0x00, // ldloc 7
+            0xFE, 0x0E, 0x08, 0x00, // stloc 8
+            0x21, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, // ldc.i8
+            0x2A, // ret
+        ];
+        let decoded = CilDecoder::decode_all(&code)?;
+        assert_eq!(decoded[0].instruction, Instruction::Ceq);
+        assert_eq!(decoded[1].instruction, Instruction::Cgt);
+        assert_eq!(decoded[2].instruction, Instruction::CgtUn);
+        assert_eq!(decoded[3].instruction, Instruction::Clt);
+        assert_eq!(decoded[4].instruction, Instruction::CltUn);
+        assert_eq!(decoded[5].instruction, Instruction::LdArg(261));
+        assert_eq!(decoded[6].instruction, Instruction::StArg(6));
+        assert_eq!(decoded[7].instruction, Instruction::LdLoc(7));
+        assert_eq!(decoded[8].instruction, Instruction::StLoc(8));
+        assert_eq!(
+            decoded[9].instruction,
+            Instruction::LdcI8(0x0807_0605_0403_0201)
+        );
+        assert_eq!(decoded[10].instruction, Instruction::Ret);
+        Ok(())
+    }
+
+    #[test]
+    fn reports_structured_cil_errors_for_unknown_and_truncated_opcodes() {
+        // Unknown single-byte opcode 0xD0 (ldtoken)
+        let err = CilDecoder::decode_all(&[0x00, 0xD0]).err();
+        assert!(err.is_some());
+        if let Some(err) = err {
+            assert_eq!(err.domain(), ErrorDomain::Cil);
+            assert!(err.message().contains("0xD0"));
+            assert!(err.message().contains("0x0001"));
+        }
+
+        // Unknown 0xFE two-byte opcode
+        let err_fe = CilDecoder::decode_all(&[0xFE, 0x1F]).err();
+        assert!(err_fe.is_some());
+        if let Some(err) = err_fe {
+            assert_eq!(err.domain(), ErrorDomain::Cil);
+            assert!(err.message().contains("0xFE 0x1F"));
+        }
+
+        // Truncated 0xFE prefix
+        assert!(CilDecoder::decode_all(&[0xFE]).is_err());
+        // Truncated ldc.i4 immediate
+        assert!(CilDecoder::decode_all(&[0x20, 0x01, 0x02]).is_err());
+        // Truncated call token
+        assert!(CilDecoder::decode_all(&[0x28, 0x01]).is_err());
+        // Truncated br.s delta
+        assert!(CilDecoder::decode_all(&[0x2B]).is_err());
+        // Negative resolved branch target
+        let neg_branch = DecodedInstruction {
+            offset: 0,
+            length: 2,
+            instruction: Instruction::Br(-10),
+        };
+        assert!(neg_branch.branch_target().is_err());
+    }
+
+    #[test]
+    fn sweeping_all_single_and_fe_opcodes_never_panics() {
+        for op in 0u8..=u8::MAX {
+            let _ = CilDecoder::decode_all(&[op]);
+            let _ = CilDecoder::decode_all(&[op, 0, 0, 0, 0, 0, 0, 0, 0]);
+        }
+        for op2 in 0u8..=u8::MAX {
+            let _ = CilDecoder::decode_all(&[0xFE, op2]);
+            let _ = CilDecoder::decode_all(&[0xFE, op2, 0, 0]);
+        }
+    }
+}
