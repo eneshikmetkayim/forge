@@ -1,0 +1,27 @@
+[package]
+name = "forge-native-service"
+description = "Phase 8A runnable Rust-native application service demonstrating forge-config, forge-logging, forge-di, and forge-hosting."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "forge-native-service"
+path = "src/main.rs"
+
+[dependencies]
+forge-config = { path = "../../crates/forge-config" }
+forge-di = { path = "../../frameworks/forge-di" }
+forge-foundation = { path = "../../crates/forge-foundation" }
+forge-hosting = { path = "../../frameworks/forge-hosting" }
+forge-logging = { path = "../../crates/forge-logging" }
+serde.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

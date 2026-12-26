@@ -2,12 +2,16 @@
 resolver = "2"
 members = [
     "crates/forge-foundation",
+    "crates/forge-config",
+    "crates/forge-logging",
     "platforms/forge-win32",
     "platforms/forge-windows",
     "desktop/forge-ui-core",
     "desktop/forge-ui-fluent",
     "desktop/forge-ui-accessibility",
     "desktop/forge-ui-d2d",
+    "frameworks/forge-di",
+    "frameworks/forge-hosting",
     "runtime/forge-pe",
     "runtime/forge-metadata",
     "runtime/forge-cil",
@@ -19,6 +23,7 @@ members = [
     "tools/forge-run",
     "examples/native-window",
     "examples/fluent-gallery",
+    "examples/native-service",
     "tests/differential",
 ]
 
@@ -33,7 +38,11 @@ publish = false
 
 [workspace.dependencies]
 serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
 thiserror = "2.0"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["fmt", "json", "env-filter"] }
 windows = "0.101"
 windows-core = "0.101"
 
