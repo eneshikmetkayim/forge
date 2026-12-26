@@ -1,0 +1,20 @@
+[package]
+name = "forge-foundation"
+description = "Shared error taxonomy and platform/runtime architectural contracts for FORGE."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json = "1.0"
+
+[lints]
+workspace = true

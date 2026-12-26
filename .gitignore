@@ -1,0 +1,54 @@
+# Rust / Cargo
+/target/
+**/target/
+**/*.rs.bk
+*.pdb
+*.dSYM/
+
+# Windows & MSVC
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+*.lnk
+*.obj
+*.ilk
+*.exp
+*.lib
+*.exe
+*.dll
+
+# Visual Studio & Editors
+.vs/
+*.user
+*.suo
+*.sln.docstates
+*.swp
+*.swo
+*~
+.idea/
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+
+# .NET reference test fixtures & build artifacts
+**/bin/
+**/obj/
+**/TestResults/
+*.nupkg
+*.snupkg
+*.binlog
+project.lock.json
+project.fragment.lock.json
+
+# Logs, temporary files, and coverage
+*.log
+*.tmp
+*.temp
+*.profraw
+*.profdata
+lcov.info
+coverage/
+
+# macOS
+.DS_Store
