@@ -25,6 +25,7 @@ members = [
     "runtime/forge-corelib",
     "runtime/forge-interpreter",
     "runtime/forge-clr",
+    "tools/forge-cli",
     "tools/forge-inspect",
     "tools/forge-run",
     "examples/native-window",

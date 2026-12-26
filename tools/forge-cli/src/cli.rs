@@ -1,0 +1,609 @@
+//! Pure-Rust command-line argument parser and help text renderer for `forge`.
+
+use std::path::PathBuf;
+
+use forge_clr::ExecutionConfig;
+use forge_foundation::{ForgeError, Result, WorkspaceInfo};
+
+/// Help topic requested by `--help` or `forge help [topic]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HelpTopic {
+    /// Top-level `forge` usage summary.
+    General,
+    /// `forge doctor` help.
+    Doctor,
+    /// `forge compat` help.
+    Compat,
+    /// `forge inspect` help.
+    Inspect,
+    /// `forge run` help.
+    Run,
+    /// `forge new` help.
+    New,
+}
+
+/// Options for `forge doctor`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DoctorOptions {
+    /// Emit deterministic JSON output instead of a human-readable status table.
+    pub json: bool,
+}
+
+/// Options for `forge compat`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CompatOptions {
+    /// Emit deterministic JSON output instead of a human-readable report.
+    pub json: bool,
+}
+
+/// Options for `forge inspect`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InspectCliOptions {
+    /// Path to the managed `.dll` or `.exe` assembly.
+    pub path: PathBuf,
+    /// When `true`, decode and include `CIL` instructions for each method with a non-zero `RVA`.
+    pub disasm: bool,
+    /// Emit structured JSON output instead of human-readable text.
+    pub json: bool,
+}
+
+/// Options for `forge run`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunCliOptions {
+    /// Path to the managed `.dll` assembly to execute on `ForgeCLR`.
+    pub path: PathBuf,
+    /// Execution guardrails applied to the `ForgeCLR` interpreter.
+    pub config: ExecutionConfig,
+    /// Emit structured JSON output including stdout, exit code, instruction count, and GC stats.
+    pub json: bool,
+}
+
+/// Sub-action for `forge new`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NewAction {
+    /// List available project templates (`forge new --list [--json]`).
+    List {
+        /// Emit deterministic JSON output.
+        json: bool,
+    },
+    /// Scaffold a new project from a named template.
+    Create(NewCreateOptions),
+}
+
+/// Options for scaffolding a project with `forge new <template> <output-dir>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewCreateOptions {
+    /// Template identifier (`managed-console`, `native-service`, `native-web`, `native-desktop`).
+    pub template: String,
+    /// Target directory where the project files will be generated.
+    pub output_dir: PathBuf,
+    /// Optional explicit project/package name override.
+    pub name: Option<String>,
+    /// Optional path to the local FORGE workspace root for native path dependencies.
+    pub forge_root: Option<PathBuf>,
+    /// Allow writing into an existing non-empty directory.
+    pub force: bool,
+    /// Emit deterministic JSON output.
+    pub json: bool,
+}
+
+/// Parsed top-level `forge` CLI command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    /// Display help text for the requested topic.
+    Help(HelpTopic),
+    /// Display `forge` version information.
+    Version,
+    /// Probe and report host development environment readiness.
+    Doctor(DoctorOptions),
+    /// Report honest, evidence-backed FORGE compatibility coverage.
+    Compat(CompatOptions),
+    /// Inspect an ECMA-335 PE/CLI managed assembly.
+    Inspect(InspectCliOptions),
+    /// Execute a managed `.NET 10` assembly independently on `ForgeCLR`.
+    Run(RunCliOptions),
+    /// List or scaffold developer project templates.
+    New(NewAction),
+}
+
+const TOP_USAGE: &str =
+    "usage: forge <doctor|compat|inspect|run|new|help> [options] | forge --version";
+
+/// Parses command-line arguments (excluding `argv[0]`) into a typed [`Command`].
+///
+/// # Errors
+///
+/// Returns a structured [`ForgeError`] in [`forge_foundation::ErrorDomain::Tooling`] if an
+/// unknown subcommand, unrecognized option, or missing/invalid argument is supplied.
+pub fn parse_args<I, S>(args: I) -> Result<Command>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let items: Vec<String> = args.into_iter().map(|s| s.as_ref().to_owned()).collect();
+    let Some((first, rest)) = items.split_first() else {
+        return Ok(Command::Help(HelpTopic::General));
+    };
+
+    match first.as_str() {
+        "-h" | "--help" => Ok(Command::Help(HelpTopic::General)),
+        "-V" | "--version" | "version" => Ok(Command::Version),
+        "help" => parse_help_args(rest),
+        "doctor" => parse_doctor_args(rest),
+        "compat" => parse_compat_args(rest),
+        "inspect" => parse_inspect_args(rest),
+        "run" => parse_run_args(rest),
+        "new" => parse_new_args(rest),
+        other => Err(
+            ForgeError::tooling(700, format!("unrecognized command or option: {other}"))
+                .with_context(TOP_USAGE),
+        ),
+    }
+}
+
+fn parse_help_args(args: &[String]) -> Result<Command> {
+    match args {
+        [] => Ok(Command::Help(HelpTopic::General)),
+        [topic] => match topic.as_str() {
+            "doctor" => Ok(Command::Help(HelpTopic::Doctor)),
+            "compat" => Ok(Command::Help(HelpTopic::Compat)),
+            "inspect" => Ok(Command::Help(HelpTopic::Inspect)),
+            "run" => Ok(Command::Help(HelpTopic::Run)),
+            "new" => Ok(Command::Help(HelpTopic::New)),
+            other => Err(
+                ForgeError::tooling(701, format!("unknown help topic: {other}"))
+                    .with_context("valid topics: doctor, compat, inspect, run, new"),
+            ),
+        },
+        _ => Err(
+            ForgeError::tooling(702, "too many arguments to `forge help`")
+                .with_context("usage: forge help [doctor|compat|inspect|run|new]"),
+        ),
+    }
+}
+
+fn parse_doctor_args(args: &[String]) -> Result<Command> {
+    let mut json = false;
+    for arg in args {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(Command::Help(HelpTopic::Doctor)),
+            "--json" => json = true,
+            other => {
+                return Err(ForgeError::tooling(
+                    710,
+                    format!("unrecognized option for `forge doctor`: {other}"),
+                )
+                .with_context("usage: forge doctor [--json]"));
+            }
+        }
+    }
+    Ok(Command::Doctor(DoctorOptions { json }))
+}
+
+fn parse_compat_args(args: &[String]) -> Result<Command> {
+    let mut json = false;
+    for arg in args {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(Command::Help(HelpTopic::Compat)),
+            "--json" => json = true,
+            other => {
+                return Err(ForgeError::tooling(
+                    711,
+                    format!("unrecognized option for `forge compat`: {other}"),
+                )
+                .with_context("usage: forge compat [--json]"));
+            }
+        }
+    }
+    Ok(Command::Compat(CompatOptions { json }))
+}
+
+fn parse_inspect_args(args: &[String]) -> Result<Command> {
+    const USAGE: &str = "usage: forge inspect <path-to-dll> [--disasm] [--json]";
+    let mut path: Option<PathBuf> = None;
+    let mut disasm = false;
+    let mut json = false;
+
+    for arg in args {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(Command::Help(HelpTopic::Inspect)),
+            "--disasm" => disasm = true,
+            "--json" => json = true,
+            flag if flag.starts_with('-') => {
+                return Err(ForgeError::tooling(
+                    712,
+                    format!("unrecognized option for `forge inspect`: {flag}"),
+                )
+                .with_context(USAGE));
+            }
+            positional => {
+                if path.is_some() {
+                    return Err(ForgeError::tooling(
+                        713,
+                        format!("unexpected extra positional argument: {positional}"),
+                    )
+                    .with_context(USAGE));
+                }
+                path = Some(PathBuf::from(positional));
+            }
+        }
+    }
+
+    let path = path.ok_or_else(|| {
+        ForgeError::tooling(714, "missing assembly path argument for `forge inspect`")
+            .with_context(USAGE)
+    })?;
+
+    Ok(Command::Inspect(InspectCliOptions { path, disasm, json }))
+}
+
+fn parse_run_args(args: &[String]) -> Result<Command> {
+    const USAGE: &str =
+        "usage: forge run <path-to-dll> [--max-steps <n>] [--max-depth <n>] [--json]";
+    let mut path: Option<PathBuf> = None;
+    let mut config = ExecutionConfig::default();
+    let mut json = false;
+    let mut idx = 0;
+
+    while let Some(arg) = args.get(idx) {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(Command::Help(HelpTopic::Run)),
+            "--json" => json = true,
+            "--max-steps" => {
+                idx += 1;
+                let raw = args.get(idx).ok_or_else(|| {
+                    ForgeError::tooling(715, "--max-steps requires an integer value")
+                        .with_context(USAGE)
+                })?;
+                config.max_steps = parse_u64_flag("--max-steps", raw, USAGE)?;
+            }
+            "--max-depth" => {
+                idx += 1;
+                let raw = args.get(idx).ok_or_else(|| {
+                    ForgeError::tooling(716, "--max-depth requires an integer value")
+                        .with_context(USAGE)
+                })?;
+                config.max_call_depth = parse_usize_flag("--max-depth", raw, USAGE)?;
+            }
+            other if other.starts_with("--max-steps=") => {
+                let raw = other.trim_start_matches("--max-steps=");
+                config.max_steps = parse_u64_flag("--max-steps", raw, USAGE)?;
+            }
+            other if other.starts_with("--max-depth=") => {
+                let raw = other.trim_start_matches("--max-depth=");
+                config.max_call_depth = parse_usize_flag("--max-depth", raw, USAGE)?;
+            }
+            flag if flag.starts_with('-') => {
+                return Err(ForgeError::tooling(
+                    717,
+                    format!("unrecognized option for `forge run`: {flag}"),
+                )
+                .with_context(USAGE));
+            }
+            positional => {
+                if path.is_some() {
+                    return Err(ForgeError::tooling(
+                        718,
+                        format!("unexpected extra positional argument: {positional}"),
+                    )
+                    .with_context(USAGE));
+                }
+                path = Some(PathBuf::from(positional));
+            }
+        }
+        idx += 1;
+    }
+
+    let path = path.ok_or_else(|| {
+        ForgeError::tooling(719, "missing assembly path argument for `forge run`")
+            .with_context(USAGE)
+    })?;
+
+    Ok(Command::Run(RunCliOptions { path, config, json }))
+}
+
+fn parse_new_args(args: &[String]) -> Result<Command> {
+    const USAGE: &str = "usage: forge new --list [--json] | forge new <template> <output-dir> [--name <name>] [--forge-root <path>] [--force] [--json]";
+    let mut list = false;
+    let mut force = false;
+    let mut json = false;
+    let mut name: Option<String> = None;
+    let mut forge_root: Option<PathBuf> = None;
+    let mut positionals: Vec<String> = Vec::new();
+    let mut idx = 0;
+
+    while let Some(arg) = args.get(idx) {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(Command::Help(HelpTopic::New)),
+            "--list" => list = true,
+            "--force" => force = true,
+            "--json" => json = true,
+            "--name" => {
+                idx += 1;
+                let value = args.get(idx).ok_or_else(|| {
+                    ForgeError::tooling(720, "--name requires a project name argument")
+                        .with_context(USAGE)
+                })?;
+                name = Some(value.clone());
+            }
+            "--forge-root" => {
+                idx += 1;
+                let value = args.get(idx).ok_or_else(|| {
+                    ForgeError::tooling(721, "--forge-root requires a directory path argument")
+                        .with_context(USAGE)
+                })?;
+                forge_root = Some(PathBuf::from(value));
+            }
+            other if other.starts_with("--name=") => {
+                name = Some(other.trim_start_matches("--name=").to_owned());
+            }
+            other if other.starts_with("--forge-root=") => {
+                forge_root = Some(PathBuf::from(other.trim_start_matches("--forge-root=")));
+            }
+            flag if flag.starts_with('-') => {
+                return Err(ForgeError::tooling(
+                    722,
+                    format!("unrecognized option for `forge new`: {flag}"),
+                )
+                .with_context(USAGE));
+            }
+            positional => positionals.push(positional.to_owned()),
+        }
+        idx += 1;
+    }
+
+    if list {
+        if !positionals.is_empty() || name.is_some() || forge_root.is_some() || force {
+            return Err(ForgeError::tooling(
+                723,
+                "`--list` cannot be combined with template scaffolding arguments",
+            )
+            .with_context("usage: forge new --list [--json]"));
+        }
+        return Ok(Command::New(NewAction::List { json }));
+    }
+
+    let mut pos_iter = positionals.into_iter();
+    let template = pos_iter.next().ok_or_else(|| {
+        ForgeError::tooling(724, "missing `<template>` argument for `forge new`")
+            .with_context(USAGE)
+    })?;
+    let output_dir = pos_iter.next().map(PathBuf::from).ok_or_else(|| {
+        ForgeError::tooling(725, "missing `<output-dir>` argument for `forge new`")
+            .with_context(USAGE)
+    })?;
+    if let Some(extra) = pos_iter.next() {
+        return Err(ForgeError::tooling(
+            726,
+            format!("unexpected extra positional argument: {extra}"),
+        )
+        .with_context(USAGE));
+    }
+
+    Ok(Command::New(NewAction::Create(NewCreateOptions {
+        template,
+        output_dir,
+        name,
+        forge_root,
+        force,
+        json,
+    })))
+}
+
+fn parse_u64_flag(flag: &str, raw: &str, usage: &str) -> Result<u64> {
+    raw.parse::<u64>().map_err(|err| {
+        ForgeError::tooling(727, format!("invalid {flag} value: {raw}"))
+            .with_context(usage)
+            .with_source(err)
+    })
+}
+
+fn parse_usize_flag(flag: &str, raw: &str, usage: &str) -> Result<usize> {
+    raw.parse::<usize>().map_err(|err| {
+        ForgeError::tooling(728, format!("invalid {flag} value: {raw}"))
+            .with_context(usage)
+            .with_source(err)
+    })
+}
+
+/// Renders formatted version information for `forge --version`.
+pub fn render_version() -> String {
+    let info = WorkspaceInfo::current();
+    format!(
+        "forge {} ({}, target={}, ref={})\n",
+        info.workspace_version(),
+        info.codename(),
+        info.primary_target(),
+        info.reference_runtime()
+    )
+}
+
+/// Renders help text for the requested [`HelpTopic`].
+pub fn render_help(topic: HelpTopic) -> String {
+    match topic {
+        HelpTopic::General => format!(
+            "FORGE Unified CLI & Developer SDK ({version})\n\
+             \n\
+             Usage:\n\
+               forge <command> [options]\n\
+               forge --version\n\
+               forge --help\n\
+             \n\
+             Commands:\n\
+               doctor   Probe Rust, Cargo, .NET 10 SDK, and FORGE execution plane readiness\n\
+               compat   Display honest, evidence-backed .NET 10 LTS compatibility coverage\n\
+               inspect  Inspect ECMA-335 PE/CLI metadata and optional CIL disassembly\n\
+               run      Execute a managed .NET 10 assembly independently on ForgeCLR\n\
+               new      List or scaffold managed and Rust-native FORGE project templates\n\
+               help     Show detailed help for a subcommand\n\
+             \n\
+             Run `forge help <command>` for subcommand options.\n",
+            version = WorkspaceInfo::current().workspace_version()
+        ),
+        HelpTopic::Doctor => String::from(
+            "Usage:\n\
+               forge doctor [--json]\n\
+             \n\
+             Probes host OS/architecture, rustc/cargo toolchains, installed .NET SDKs\n\
+             (checking for .NET 10 LTS), and FORGE execution plane readiness.\n",
+        ),
+        HelpTopic::Compat => String::from(
+            "Usage:\n\
+               forge compat [--json]\n\
+             \n\
+             Reports FORGE's honest, evidence-backed compatibility coverage across\n\
+             L1-L4 tiers and explicitly lists unsupported runtime areas.\n",
+        ),
+        HelpTopic::Inspect => String::from(
+            "Usage:\n\
+               forge inspect <path-to-dll> [--disasm] [--json]\n\
+             \n\
+             Options:\n\
+               --disasm  Decode and include CIL instructions for each method body\n\
+               --json    Emit deterministic machine-readable JSON output\n",
+        ),
+        HelpTopic::Run => String::from(
+            "Usage:\n\
+               forge run <path-to-dll> [--max-steps <n>] [--max-depth <n>] [--json]\n\
+             \n\
+             Options:\n\
+               --max-steps <n>  Maximum CIL instruction execution budget\n\
+               --max-depth <n>  Maximum managed call stack depth\n\
+               --json           Capture stdout and emit structured execution & GC stats JSON\n",
+        ),
+        HelpTopic::New => String::from(
+            "Usage:\n\
+               forge new --list [--json]\n\
+               forge new <template> <output-dir> [--name <name>] [--forge-root <path>] [--force] [--json]\n\
+             \n\
+             Templates:\n\
+               managed-console  Minimal .NET 10.0 C# console app executable on ForgeCLR\n\
+               native-service   Rust-native service (forge-config, forge-logging, forge-di, forge-hosting)\n\
+               native-web       Rust-native HTTP web service (forge-web, forge-http, forge-telemetry)\n\
+               native-desktop   Windows 11 Direct2D/DirectWrite Fluent 2 desktop app (ADR-004)\n\
+             \n\
+             Options:\n\
+               --list               List available templates and descriptions\n\
+               --name <name>        Override the generated project/package name\n\
+               --forge-root <path>  Local FORGE workspace root for native path dependencies\n\
+               --force              Allow scaffolding into an existing non-empty directory\n\
+               --json               Emit deterministic machine-readable JSON output\n",
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_top_level_and_subcommands() -> Result<()> {
+        assert_eq!(
+            parse_args::<[&str; 0], &str>([])?,
+            Command::Help(HelpTopic::General)
+        );
+        assert_eq!(parse_args(["--help"])?, Command::Help(HelpTopic::General));
+        assert_eq!(parse_args(["--version"])?, Command::Version);
+        assert_eq!(
+            parse_args(["help", "doctor"])?,
+            Command::Help(HelpTopic::Doctor)
+        );
+        assert_eq!(
+            parse_args(["doctor", "--json"])?,
+            Command::Doctor(DoctorOptions { json: true })
+        );
+        assert_eq!(
+            parse_args(["compat"])?,
+            Command::Compat(CompatOptions { json: false })
+        );
+        assert_eq!(
+            parse_args(["inspect", "--disasm", "sample.dll", "--json"])?,
+            Command::Inspect(InspectCliOptions {
+                path: PathBuf::from("sample.dll"),
+                disasm: true,
+                json: true,
+            })
+        );
+
+        let run_cmd = parse_args([
+            "run",
+            "app.dll",
+            "--max-steps",
+            "12345",
+            "--max-depth=64",
+            "--json",
+        ])?;
+        assert_eq!(
+            run_cmd,
+            Command::Run(RunCliOptions {
+                path: PathBuf::from("app.dll"),
+                config: ExecutionConfig::default()
+                    .with_max_steps(12_345)
+                    .with_max_call_depth(64),
+                json: true,
+            })
+        );
+
+        assert_eq!(
+            parse_args(["new", "--list", "--json"])?,
+            Command::New(NewAction::List { json: true })
+        );
+        assert_eq!(
+            parse_args([
+                "new",
+                "native-web",
+                "out/web",
+                "--name",
+                "demo-web",
+                "--forge-root=C:/forge",
+                "--force",
+                "--json"
+            ])?,
+            Command::New(NewAction::Create(NewCreateOptions {
+                template: String::from("native-web"),
+                output_dir: PathBuf::from("out/web"),
+                name: Some(String::from("demo-web")),
+                forge_root: Some(PathBuf::from("C:/forge")),
+                force: true,
+                json: true,
+            }))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_invalid_cli_invocations() {
+        assert!(parse_args(["unknown-cmd"]).is_err());
+        assert!(parse_args(["doctor", "--bogus"]).is_err());
+        assert!(parse_args(["compat", "--bogus"]).is_err());
+        assert!(parse_args(["inspect"]).is_err());
+        assert!(parse_args(["inspect", "a.dll", "b.dll"]).is_err());
+        assert!(parse_args(["run"]).is_err());
+        assert!(parse_args(["run", "app.dll", "--max-steps", "abc"]).is_err());
+        assert!(parse_args(["run", "app.dll", "--max-depth"]).is_err());
+        assert!(parse_args(["new"]).is_err());
+        assert!(parse_args(["new", "managed-console"]).is_err());
+        assert!(parse_args(["new", "--list", "managed-console"]).is_err());
+        assert!(parse_args(["help", "unknown"]).is_err());
+    }
+
+    #[test]
+    fn help_and_version_output_is_informative() {
+        let ver = render_version();
+        assert!(ver.contains("forge "));
+        assert!(ver.contains("FORGE"));
+        assert!(ver.contains(".NET 10 LTS"));
+
+        for topic in [
+            HelpTopic::General,
+            HelpTopic::Doctor,
+            HelpTopic::Compat,
+            HelpTopic::Inspect,
+            HelpTopic::Run,
+            HelpTopic::New,
+        ] {
+            let text = render_help(topic);
+            assert!(text.contains("Usage:"));
+        }
+    }
+}

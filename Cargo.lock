@@ -66,6 +66,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-cli"
+version = "0.1.0"
+dependencies = [
+ "forge-cil",
+ "forge-clr",
+ "forge-foundation",
+ "forge-inspect",
+ "forge-metadata",
+ "forge-pe",
+ "forge-run",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "forge-clr"
 version = "0.1.0"
 dependencies = [

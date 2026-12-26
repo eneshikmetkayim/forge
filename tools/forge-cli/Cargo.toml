@@ -1,0 +1,28 @@
+[package]
+name = "forge-cli"
+description = "Unified FORGE CLI and developer SDK for environment diagnostics, compatibility reporting, assembly inspection, independent ForgeCLR execution, and project scaffolding."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "forge"
+path = "src/main.rs"
+
+[dependencies]
+forge-cil = { path = "../../runtime/forge-cil" }
+forge-clr = { path = "../../runtime/forge-clr" }
+forge-foundation = { path = "../../crates/forge-foundation" }
+forge-inspect = { path = "../forge-inspect" }
+forge-metadata = { path = "../../runtime/forge-metadata" }
+forge-pe = { path = "../../runtime/forge-pe" }
+forge-run = { path = "../forge-run" }
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

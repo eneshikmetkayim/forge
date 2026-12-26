@@ -1,0 +1,1148 @@
+//! Implementation of `forge new` project template listing and scaffolding.
+
+use core::fmt::Write as _;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use forge_foundation::{ExecutionPlane, ForgeError, Result};
+use serde::{Deserialize, Serialize};
+
+use crate::cli::NewCreateOptions;
+
+/// Built-in FORGE project template identifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TemplateKind {
+    /// Minimal `.NET 10.0` C# console application runnable on `ForgeCLR`.
+    ManagedConsole,
+    /// Idiomatic Rust-native hosted service (`forge-config`, `forge-logging`, `forge-di`, `forge-hosting`).
+    NativeService,
+    /// Idiomatic Rust-native HTTP web service (`forge-web`, `forge-http`, `forge-telemetry`, `forge-di`, `forge-hosting`).
+    NativeWeb,
+    /// Idiomatic Windows 11 Direct2D/DirectWrite Fluent 2 desktop application (`forge-ui-core`, `forge-ui-fluent`, `forge-ui-d2d`).
+    NativeDesktop,
+}
+
+impl TemplateKind {
+    /// Returns all supported built-in templates in canonical display order.
+    pub const fn all() -> [Self; 4] {
+        [
+            Self::ManagedConsole,
+            Self::NativeService,
+            Self::NativeWeb,
+            Self::NativeDesktop,
+        ]
+    }
+
+    /// Parses a template identifier string.
+    ///
+    /// # Errors
+    ///
+    /// Returns a structured [`ForgeError`] if `value` does not match a known template.
+    pub fn parse(value: &str) -> Result<Self> {
+        match value {
+            "managed-console" => Ok(Self::ManagedConsole),
+            "native-service" => Ok(Self::NativeService),
+            "native-web" => Ok(Self::NativeWeb),
+            "native-desktop" => Ok(Self::NativeDesktop),
+            other => Err(ForgeError::tooling(
+                740,
+                format!("unknown template: {other}"),
+            )
+            .with_context(
+                "available templates: managed-console, native-service, native-web, native-desktop",
+            )),
+        }
+    }
+
+    /// Returns the canonical kebab-case template name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ManagedConsole => "managed-console",
+            Self::NativeService => "native-service",
+            Self::NativeWeb => "native-web",
+            Self::NativeDesktop => "native-desktop",
+        }
+    }
+
+    /// Returns the primary [`ExecutionPlane`] targeted by this template.
+    pub const fn execution_plane(self) -> ExecutionPlane {
+        match self {
+            Self::ManagedConsole => ExecutionPlane::ForgeClr,
+            Self::NativeService | Self::NativeWeb | Self::NativeDesktop => {
+                ExecutionPlane::RustNative
+            }
+        }
+    }
+
+    /// Returns a concise human-readable description of the template.
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::ManagedConsole => {
+                "Minimal .NET 10.0 C# console project (classes, interfaces, List<T>, try/finally) runnable on ForgeCLR"
+            }
+            Self::NativeService => {
+                "Rust-native service using forge-config, forge-logging, forge-di, and forge-hosting"
+            }
+            Self::NativeWeb => {
+                "Rust-native HTTP web service using forge-web, forge-http, forge-telemetry, forge-di, and forge-hosting"
+            }
+            Self::NativeDesktop => {
+                "Windows 11 Direct2D/DirectWrite Fluent 2 desktop app using forge-ui-core, forge-ui-fluent, and forge-ui-d2d"
+            }
+        }
+    }
+
+    /// Returns `true` when the template generates a Rust crate depending on local FORGE crates.
+    pub const fn requires_forge_root(self) -> bool {
+        !matches!(self, Self::ManagedConsole)
+    }
+}
+
+/// Serializable metadata describing one available project template.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TemplateDescriptor {
+    /// Canonical template identifier.
+    pub id: String,
+    /// Target execution plane (`forge_clr` or `rust_native`).
+    pub execution_plane: ExecutionPlane,
+    /// Primary programming language (`"csharp"` or `"rust"`).
+    pub language: String,
+    /// Short description of the scaffolded project.
+    pub description: String,
+}
+
+/// Structured output of `forge new --list --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TemplateListReport {
+    /// Available project templates.
+    pub templates: Vec<TemplateDescriptor>,
+}
+
+/// Structured output of `forge new <template> <output-dir> --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScaffoldReport {
+    /// Template identifier that was scaffolded.
+    pub template: String,
+    /// Target execution plane.
+    pub execution_plane: ExecutionPlane,
+    /// Normalized project/package name used in generated manifests and source files.
+    pub project_name: String,
+    /// Target directory where files were created.
+    pub output_dir: String,
+    /// Resolved FORGE workspace root used for local Rust path dependencies, if applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forge_root: Option<String>,
+    /// Relative paths of files generated inside `output_dir`.
+    pub created_files: Vec<String>,
+}
+
+/// Returns the structured list of all built-in templates.
+pub fn list_templates() -> TemplateListReport {
+    let templates = TemplateKind::all()
+        .into_iter()
+        .map(|kind| TemplateDescriptor {
+            id: kind.as_str().to_owned(),
+            execution_plane: kind.execution_plane(),
+            language: match kind {
+                TemplateKind::ManagedConsole => String::from("csharp"),
+                TemplateKind::NativeService
+                | TemplateKind::NativeWeb
+                | TemplateKind::NativeDesktop => String::from("rust"),
+            },
+            description: kind.description().to_owned(),
+        })
+        .collect();
+    TemplateListReport { templates }
+}
+
+/// Formats a [`TemplateListReport`] for human-readable terminal output.
+pub fn format_template_list_text(report: &TemplateListReport) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "=== FORGE Project Templates ===");
+    for item in &report.templates {
+        let _ = writeln!(
+            out,
+            "  {:<18} [{} / {}] {}",
+            item.id,
+            item.language,
+            item.execution_plane.as_str(),
+            item.description
+        );
+    }
+    out
+}
+
+/// Formats a [`ScaffoldReport`] for human-readable terminal output.
+pub fn format_scaffold_text(report: &ScaffoldReport) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Created `{}` project `{}` in {}",
+        report.template, report.project_name, report.output_dir
+    );
+    if let Some(root) = &report.forge_root {
+        let _ = writeln!(out, "FORGE workspace root: {root}");
+    }
+    let _ = writeln!(out, "Files:");
+    for file in &report.created_files {
+        let _ = writeln!(out, "  - {file}");
+    }
+    out
+}
+
+/// Scaffolds a project from the template specified in `options`.
+///
+/// Refuses to overwrite a non-empty existing directory unless `options.force` is `true`.
+///
+/// # Errors
+///
+/// Returns a structured [`ForgeError`] in [`forge_foundation::ErrorDomain::Tooling`] if the
+/// template is unknown, the project name is invalid, the target directory is non-empty
+/// without `--force`, the FORGE workspace root cannot be resolved for a native template,
+/// or filesystem I/O fails.
+pub fn scaffold_project(options: &NewCreateOptions) -> Result<ScaffoldReport> {
+    let kind = TemplateKind::parse(&options.template)?;
+    let raw_name = derive_raw_name(options.name.as_deref(), &options.output_dir)?;
+
+    validate_target_dir(&options.output_dir, options.force)?;
+
+    let (project_name, resolved_root, files) = match kind {
+        TemplateKind::ManagedConsole => {
+            let cs_name = sanitize_csharp_name(&raw_name)?;
+            let generated = generate_managed_console(&cs_name);
+            (cs_name, None, generated)
+        }
+        TemplateKind::NativeService => {
+            let pkg_name = sanitize_rust_package_name(&raw_name)?;
+            let root = resolve_forge_root(options.forge_root.as_deref())?;
+            let root_str = normalize_toml_path(&root);
+            let generated = generate_native_service(&pkg_name, &root_str);
+            (pkg_name, Some(root_str), generated)
+        }
+        TemplateKind::NativeWeb => {
+            let pkg_name = sanitize_rust_package_name(&raw_name)?;
+            let root = resolve_forge_root(options.forge_root.as_deref())?;
+            let root_str = normalize_toml_path(&root);
+            let generated = generate_native_web(&pkg_name, &root_str);
+            (pkg_name, Some(root_str), generated)
+        }
+        TemplateKind::NativeDesktop => {
+            let pkg_name = sanitize_rust_package_name(&raw_name)?;
+            let root = resolve_forge_root(options.forge_root.as_deref())?;
+            let root_str = normalize_toml_path(&root);
+            let generated = generate_native_desktop(&pkg_name, &root_str);
+            (pkg_name, Some(root_str), generated)
+        }
+    };
+
+    fs::create_dir_all(&options.output_dir).map_err(|err| {
+        ForgeError::tooling(741, "failed to create target project directory")
+            .with_context(options.output_dir.display().to_string())
+            .with_source(err)
+    })?;
+
+    let mut created_files = Vec::with_capacity(files.len());
+    for (rel_path, content) in files {
+        let full_path = options.output_dir.join(&rel_path);
+        if let Some(parent) = full_path.parent() {
+            fs::create_dir_all(parent).map_err(|err| {
+                ForgeError::tooling(742, "failed to create parent directory for template file")
+                    .with_context(parent.display().to_string())
+                    .with_source(err)
+            })?;
+        }
+        fs::write(&full_path, content).map_err(|err| {
+            ForgeError::tooling(743, "failed to write generated template file")
+                .with_context(full_path.display().to_string())
+                .with_source(err)
+        })?;
+        created_files.push(rel_path);
+    }
+
+    Ok(ScaffoldReport {
+        template: kind.as_str().to_owned(),
+        execution_plane: kind.execution_plane(),
+        project_name,
+        output_dir: options.output_dir.display().to_string(),
+        forge_root: resolved_root,
+        created_files,
+    })
+}
+
+fn validate_target_dir(dir: &Path, force: bool) -> Result<()> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    if !dir.is_dir() {
+        return Err(ForgeError::tooling(
+            744,
+            "target output path already exists and is not a directory",
+        )
+        .with_context(dir.display().to_string()));
+    }
+    let mut entries = fs::read_dir(dir).map_err(|err| {
+        ForgeError::tooling(745, "failed to inspect existing target directory")
+            .with_context(dir.display().to_string())
+            .with_source(err)
+    })?;
+    let has_entries = entries.next().transpose().map_err(|err| {
+        ForgeError::tooling(746, "failed to read target directory entries")
+            .with_context(dir.display().to_string())
+            .with_source(err)
+    })?;
+
+    if has_entries.is_some() && !force {
+        return Err(ForgeError::tooling(
+            747,
+            "target directory is not empty; pass --force to overwrite",
+        )
+        .with_context(dir.display().to_string()));
+    }
+    Ok(())
+}
+
+fn derive_raw_name(explicit_name: Option<&str>, output_dir: &Path) -> Result<String> {
+    if let Some(name) = explicit_name {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(ForgeError::tooling(
+                748,
+                "project name supplied via --name must not be empty",
+            ));
+        }
+        return Ok(trimmed.to_owned());
+    }
+
+    let derived = output_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "." && *s != "..");
+
+    derived.map(ToOwned::to_owned).ok_or_else(|| {
+        ForgeError::tooling(
+            749,
+            "could not infer project name from output directory; pass --name <name>",
+        )
+        .with_context(output_dir.display().to_string())
+    })
+}
+
+/// Sanitizes an arbitrary user string into a valid C# identifier / assembly name.
+///
+/// # Errors
+///
+/// Returns a [`ForgeError`] if `raw` contains no ASCII alphanumeric or underscore characters.
+pub fn sanitize_csharp_name(raw: &str) -> Result<String> {
+    let mut out = String::new();
+    let mut capitalize_next = true;
+
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            if capitalize_next {
+                out.push(ch.to_ascii_uppercase());
+                capitalize_next = false;
+            } else {
+                out.push(ch);
+            }
+        } else if ch == '_' {
+            out.push('_');
+            capitalize_next = true;
+        } else {
+            capitalize_next = true;
+        }
+    }
+
+    if out.is_empty() {
+        return Err(ForgeError::tooling(
+            750,
+            format!("project name `{raw}` does not contain valid identifier characters"),
+        ));
+    }
+
+    if out.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        out.insert(0, '_');
+    }
+
+    Ok(out)
+}
+
+/// Sanitizes an arbitrary user string into a valid Cargo package name (`[a-z][a-z0-9_-]*`).
+///
+/// # Errors
+///
+/// Returns a [`ForgeError`] if `raw` contains no ASCII alphanumeric characters.
+pub fn sanitize_rust_package_name(raw: &str) -> Result<String> {
+    let mut out = String::new();
+    let mut last_sep = false;
+
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            last_sep = false;
+        } else if (ch == '-' || ch == '_' || ch == ' ') && !out.is_empty() && !last_sep {
+            out.push('-');
+            last_sep = true;
+        }
+    }
+
+    while out.ends_with('-') {
+        out.pop();
+    }
+
+    if out.is_empty() {
+        return Err(ForgeError::tooling(
+            751,
+            format!("package name `{raw}` does not contain valid Cargo identifier characters"),
+        ));
+    }
+
+    if out.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        out.insert_str(0, "app-");
+    }
+
+    Ok(out)
+}
+
+fn resolve_forge_root(explicit: Option<&Path>) -> Result<PathBuf> {
+    if let Some(root) = explicit {
+        let canonical = fs::canonicalize(root).map_err(|err| {
+            ForgeError::tooling(752, "failed to resolve --forge-root path")
+                .with_context(root.display().to_string())
+                .with_source(err)
+        })?;
+        if !looks_like_forge_workspace(&canonical) {
+            return Err(ForgeError::tooling(
+                753,
+                "specified --forge-root does not contain expected FORGE workspace crates",
+            )
+            .with_context(canonical.display().to_string()));
+        }
+        return Ok(canonical);
+    }
+
+    if let Ok(cwd) = std::env::current_dir()
+        && let Some(found) = find_forge_root_upwards(&cwd)
+    {
+        return Ok(found);
+    }
+
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(found) = find_forge_root_upwards(&exe)
+    {
+        return Ok(found);
+    }
+
+    Err(ForgeError::tooling(
+        754,
+        "could not locate FORGE workspace root automatically; pass --forge-root <path>",
+    ))
+}
+
+fn find_forge_root_upwards(start: &Path) -> Option<PathBuf> {
+    let mut current = Some(start);
+    while let Some(dir) = current {
+        if looks_like_forge_workspace(dir) {
+            return fs::canonicalize(dir)
+                .ok()
+                .or_else(|| Some(dir.to_path_buf()));
+        }
+        current = dir.parent();
+    }
+    None
+}
+
+fn looks_like_forge_workspace(dir: &Path) -> bool {
+    dir.join("Cargo.toml").is_file()
+        && dir
+            .join("crates")
+            .join("forge-foundation")
+            .join("Cargo.toml")
+            .is_file()
+}
+
+fn normalize_toml_path(path: &Path) -> String {
+    let raw = path.display().to_string();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    stripped.replace('\\', "/")
+}
+
+const WORKSPACE_LINTS_TOML: &str = r#"[lints.rust]
+missing_docs = "deny"
+unsafe_code = "deny"
+rust_2018_idioms = { level = "warn", priority = -1 }
+unreachable_pub = "warn"
+unused_qualifications = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+dbg_macro = "deny"
+todo = "warn"
+unimplemented = "warn"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+"#;
+
+fn generate_managed_console(project_name: &str) -> Vec<(String, String)> {
+    let csproj = format!(
+        r#"<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <Nullable>disable</Nullable>
+    <AssemblyName>{project_name}</AssemblyName>
+    <Version>1.0.0.0</Version>
+    <AssemblyVersion>1.0.0.0</AssemblyVersion>
+  </PropertyGroup>
+</Project>
+"#
+    );
+
+    let program_cs = format!(
+        r#"using System;
+using System.Collections.Generic;
+
+namespace {project_name}
+{{
+    public interface IWorkItem
+    {{
+        string Describe();
+        int Score();
+    }}
+
+    public class WorkItem : IWorkItem
+    {{
+        public string Label;
+        public int Points;
+
+        public WorkItem(string label, int points)
+        {{
+            Label = label;
+            Points = points;
+        }}
+
+        public string Describe()
+        {{
+            int pts = Points;
+            return Label + ":" + pts.ToString();
+        }}
+
+        public int Score()
+        {{
+            return Points;
+        }}
+    }}
+
+    public static class Program
+    {{
+        public static int Summarize(IWorkItem item)
+        {{
+            Console.WriteLine(item.Describe());
+            return item.Score();
+        }}
+
+        public static int Main(string[] args)
+        {{
+            Console.WriteLine("Hello from {project_name} on ForgeCLR!");
+
+            List<WorkItem> items = new List<WorkItem>();
+            items.Add(new WorkItem("pe-loader", 10));
+            items.Add(new WorkItem("cil-interp", 20));
+            items.Add(new WorkItem("mark-sweep-gc", 12));
+
+            int total = 0;
+            bool cleanedUp = false;
+            try
+            {{
+                for (int i = 0; i < items.Count; i++)
+                {{
+                    total = total + Summarize(items[i]);
+                }}
+            }}
+            finally
+            {{
+                cleanedUp = true;
+                Console.WriteLine("Finally: cleanup complete");
+            }}
+
+            Console.Write("TotalScore=");
+            Console.WriteLine(total);
+
+            if (total == 42 && cleanedUp && items.Count == 3)
+            {{
+                Console.WriteLine("Status: OK");
+                return 0;
+            }}
+
+            Console.WriteLine("Status: MISMATCH");
+            return 1;
+        }}
+    }}
+}}
+"#
+    );
+
+    vec![
+        (format!("{project_name}.csproj"), csproj),
+        (String::from("Program.cs"), program_cs),
+    ]
+}
+
+const NATIVE_SERVICE_MAIN_TEMPLATE: &str = r##"//! Rust-native FORGE service scaffolded via `forge new native-service`.
+
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use forge_config::REDACTED_VALUE;
+use forge_di::ServiceProvider;
+use forge_foundation::Result;
+use forge_hosting::{BackgroundService, BoxFuture, HostBuilder, ServiceContext, ctrl_c_trigger};
+use forge_logging::{LogConfig, LogFormat, LogLevel};
+use serde::Deserialize;
+
+const DEFAULT_CONFIG_JSON: &str = r#"{
+    "service": {
+        "name": "__PKG_NAME__",
+        "environment": "development",
+        "tick_interval_ms": 500
+    },
+    "auth": {
+        "api_key": "local_dev_placeholder_secret"
+    }
+}"#;
+
+#[derive(Debug, Clone, Deserialize)]
+struct ServiceSettings {
+    name: String,
+    environment: String,
+    tick_interval_ms: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct AppSettings {
+    service: ServiceSettings,
+}
+
+struct HeartbeatCounter {
+    ticks: AtomicU64,
+}
+
+impl HeartbeatCounter {
+    const fn new() -> Self {
+        Self {
+            ticks: AtomicU64::new(0),
+        }
+    }
+
+    fn increment(&self) -> u64 {
+        self.ticks.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    fn total(&self) -> u64 {
+        self.ticks.load(Ordering::SeqCst)
+    }
+}
+
+struct HeartbeatWorker {
+    interval: Duration,
+    counter: Arc<HeartbeatCounter>,
+}
+
+impl BackgroundService for HeartbeatWorker {
+    fn name(&self) -> &'static str {
+        "heartbeat-worker"
+    }
+
+    fn run(&self, ctx: ServiceContext) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            let mut ticker = tokio::time::interval(self.interval);
+            loop {
+                tokio::select! {
+                    () = ctx.shutdown_token().cancelled() => {
+                        tracing::info!(ticks = self.counter.total(), "heartbeat worker stopped");
+                        return Ok(());
+                    }
+                    _ = ticker.tick() => {
+                        let tick = self.counter.increment();
+                        tracing::info!(tick, "heartbeat tick processed");
+                    }
+                }
+            }
+        })
+    }
+}
+
+fn resolve_settings(sp: &ServiceProvider) -> Result<Arc<AppSettings>> {
+    sp.resolve::<AppSettings>()
+}
+
+async fn run_service() -> Result<()> {
+    let mut host = HostBuilder::new()
+        .configure(|cfg| {
+            cfg.add_json_str(DEFAULT_CONFIG_JSON)
+                .add_env_prefix("FORGE_")
+        })
+        .configure_logging(
+            LogConfig::new()
+                .with_level(LogLevel::Info)
+                .with_format(LogFormat::Compact),
+        )
+        .try_configure_services(|services, cfg| {
+            let settings: AppSettings = cfg.bind()?;
+            services.add_singleton_instance(Arc::new(settings));
+            services.add_singleton_instance(Arc::new(HeartbeatCounter::new()));
+            Ok(())
+        })
+        .add_hosted_service(|sp| {
+            let settings = resolve_settings(sp)?;
+            let counter = sp.resolve::<HeartbeatCounter>()?;
+            Ok(HeartbeatWorker {
+                interval: Duration::from_millis(settings.service.tick_interval_ms),
+                counter,
+            })
+        })
+        .with_shutdown_timeout(Duration::from_secs(3))
+        .build()?;
+
+    let settings = resolve_settings(host.services())?;
+    let redacted_key = host
+        .config()
+        .redacted_summary()
+        .get("auth:api_key")
+        .cloned()
+        .unwrap_or_else(|| String::from(REDACTED_VALUE));
+
+    tracing::info!(
+        service = %settings.service.name,
+        environment = %settings.service.environment,
+        api_key = %redacted_key,
+        "starting native service (press Ctrl+C to stop)"
+    );
+
+    let report = host.run_until_shutdown(ctrl_c_trigger()).await?;
+    tracing::info!(
+        services = ?report.started_services(),
+        clean = report.completed_cleanly(),
+        "native service exited"
+    );
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    match run_service().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("__PKG_NAME__ error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+"##;
+
+fn generate_native_service(pkg_name: &str, forge_root: &str) -> Vec<(String, String)> {
+    let cargo_toml = format!(
+        r#"[workspace]
+
+[package]
+name = "{pkg_name}"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.0"
+publish = false
+
+[dependencies]
+forge-config = {{ path = "{forge_root}/crates/forge-config" }}
+forge-di = {{ path = "{forge_root}/frameworks/forge-di" }}
+forge-foundation = {{ path = "{forge_root}/crates/forge-foundation" }}
+forge-hosting = {{ path = "{forge_root}/frameworks/forge-hosting" }}
+forge-logging = {{ path = "{forge_root}/crates/forge-logging" }}
+serde = {{ version = "1.0", features = ["derive"] }}
+tokio = {{ version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }}
+tracing = "0.1"
+
+{WORKSPACE_LINTS_TOML}"#
+    );
+
+    let main_rs = NATIVE_SERVICE_MAIN_TEMPLATE.replace("__PKG_NAME__", pkg_name);
+
+    vec![
+        (String::from("Cargo.toml"), cargo_toml),
+        (String::from("src/main.rs"), main_rs),
+    ]
+}
+
+const NATIVE_WEB_MAIN_TEMPLATE: &str = r#"//! Rust-native FORGE HTTP web service scaffolded via `forge new native-web`.
+
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+
+use std::net::SocketAddr;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use forge_di::ServiceProvider;
+use forge_foundation::Result;
+use forge_hosting::ctrl_c_trigger;
+use forge_http::{HttpResponse, StatusCode};
+use forge_logging::{LogConfig, LogFormat, LogLevel};
+use forge_telemetry::TelemetryConfig;
+use forge_web::{
+    HealthCheck, HealthCheckFuture, HealthCheckResult, RequestContext, WebAppBuilder,
+};
+use serde::Serialize;
+
+struct AppState {
+    service_name: String,
+    requests: AtomicU64,
+}
+
+impl AppState {
+    fn new(service_name: impl Into<String>) -> Self {
+        Self {
+            service_name: service_name.into(),
+            requests: AtomicU64::new(0),
+        }
+    }
+
+    fn next_request(&self) -> u64 {
+        self.requests.fetch_add(1, Ordering::SeqCst) + 1
+    }
+}
+
+struct ServiceHealthCheck;
+
+impl HealthCheck for ServiceHealthCheck {
+    fn name(&self) -> &'static str {
+        "service"
+    }
+
+    fn check(&self) -> HealthCheckFuture<'_> {
+        Box::pin(async { HealthCheckResult::healthy("service").with_detail("ready") })
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct InfoPayload {
+    service: String,
+    request_number: u64,
+    request_id: String,
+}
+
+async fn handle_info(ctx: RequestContext) -> Result<HttpResponse> {
+    let state = ctx.services().resolve::<AppState>()?;
+    let payload = InfoPayload {
+        service: state.service_name.clone(),
+        request_number: state.next_request(),
+        request_id: ctx.request_id().to_owned(),
+    };
+    HttpResponse::json(StatusCode::OK, &payload)
+}
+
+fn resolve_telemetry_name(sp: &ServiceProvider) -> Result<String> {
+    let cfg = sp.resolve::<TelemetryConfig>()?;
+    Ok(cfg.service_name.clone())
+}
+
+async fn run_server() -> Result<()> {
+    let telemetry_cfg = TelemetryConfig::new("__PKG_NAME__")
+        .with_service_version("0.1.0")
+        .with_environment("development");
+    telemetry_cfg.validate()?;
+
+    let app = WebAppBuilder::new()
+        .configure_logging(
+            LogConfig::new()
+                .with_level(LogLevel::Info)
+                .with_format(LogFormat::Compact),
+        )
+        .try_configure_services(move |services, _cfg| {
+            services.add_singleton_instance(Arc::new(AppState::new("__PKG_NAME__")));
+            services.add_singleton_instance(Arc::new(telemetry_cfg.clone()));
+            Ok(())
+        })
+        .add_health_check(ServiceHealthCheck)
+        .add_health_endpoint("/health")
+        .get("/api/info", handle_info)
+        .build()?;
+
+    let service_name = resolve_telemetry_name(app.services())?;
+    let bind_addr = SocketAddr::from(([127, 0, 0, 1], 0));
+    let running = app.bind(bind_addr).await?;
+
+    tracing::info!(
+        service = %service_name,
+        addr = %running.addr(),
+        "listening on ephemeral loopback address (GET /health, GET /api/info); press Ctrl+C to stop"
+    );
+
+    ctrl_c_trigger().await;
+    running.shutdown().await
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    match run_server().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("__PKG_NAME__ error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+"#;
+
+fn generate_native_web(pkg_name: &str, forge_root: &str) -> Vec<(String, String)> {
+    let cargo_toml = format!(
+        r#"[workspace]
+
+[package]
+name = "{pkg_name}"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.0"
+publish = false
+
+[dependencies]
+forge-di = {{ path = "{forge_root}/frameworks/forge-di" }}
+forge-foundation = {{ path = "{forge_root}/crates/forge-foundation" }}
+forge-hosting = {{ path = "{forge_root}/frameworks/forge-hosting" }}
+forge-http = {{ path = "{forge_root}/frameworks/forge-http" }}
+forge-logging = {{ path = "{forge_root}/crates/forge-logging" }}
+forge-telemetry = {{ path = "{forge_root}/crates/forge-telemetry" }}
+forge-web = {{ path = "{forge_root}/frameworks/forge-web" }}
+serde = {{ version = "1.0", features = ["derive"] }}
+serde_json = "1.0"
+tokio = {{ version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }}
+tracing = "0.1"
+
+{WORKSPACE_LINTS_TOML}"#
+    );
+
+    let main_rs = NATIVE_WEB_MAIN_TEMPLATE.replace("__PKG_NAME__", pkg_name);
+
+    vec![
+        (String::from("Cargo.toml"), cargo_toml),
+        (String::from("src/main.rs"), main_rs),
+    ]
+}
+
+fn generate_native_desktop(pkg_name: &str, forge_root: &str) -> Vec<(String, String)> {
+    let cargo_toml = format!(
+        r#"[workspace]
+
+[package]
+name = "{pkg_name}"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.0"
+publish = false
+
+[dependencies]
+forge-foundation = {{ path = "{forge_root}/crates/forge-foundation" }}
+forge-ui-core = {{ path = "{forge_root}/desktop/forge-ui-core" }}
+forge-ui-d2d = {{ path = "{forge_root}/desktop/forge-ui-d2d" }}
+forge-ui-fluent = {{ path = "{forge_root}/desktop/forge-ui-fluent" }}
+
+{WORKSPACE_LINTS_TOML}"#
+    );
+
+    let main_rs = format!(
+        r#"//! Windows 11 Direct2D/DirectWrite Fluent 2 desktop application (ADR-004)
+//! scaffolded via `forge new native-desktop`.
+
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+
+use std::process::ExitCode;
+
+use forge_foundation::Result;
+use forge_ui_core::{{CrossAlign, Edges, Length}};
+use forge_ui_d2d::{{AppContext, FluentApp, FluentWindow, FluentWindowConfig, ViewContext}};
+use forge_ui_fluent::{{BadgeTone, ButtonVariant, FluentSpacing, TextStyle, TextTone, Widget}};
+
+const ACTION_INCREMENT: &str = "increment";
+const ACTION_TOGGLE_THEME: &str = "toggle_theme";
+
+#[derive(Debug, Default)]
+struct DesktopApp {{
+    counter: u32,
+}}
+
+impl FluentApp for DesktopApp {{
+    fn view(&self, ctx: &ViewContext<'_>) -> Widget {{
+        let header = Widget::row(vec![
+            Widget::column(vec![
+                Widget::text("{pkg_name}", TextStyle::Title),
+                Widget::text(
+                    "FORGE Direct2D / DirectWrite Fluent 2 Desktop Application (ADR-004)",
+                    TextStyle::Body,
+                )
+                .tone(TextTone::Secondary),
+            ])
+            .gap(FluentSpacing::XS)
+            .width(Length::Auto),
+            Widget::spacer(),
+            Widget::badge(
+                format!("Theme: {{}}", ctx.theme.mode.as_str()),
+                BadgeTone::Accent,
+            ),
+        ])
+        .cross_align(CrossAlign::Center);
+
+        let card = Widget::card(vec![
+            Widget::text("Interactive Counter", TextStyle::Subtitle),
+            Widget::text(
+                format!("Button clicks: {{}}", self.counter),
+                TextStyle::BodyStrong,
+            ),
+            Widget::row(vec![
+                Widget::button("Increment (+1)", ButtonVariant::Accent).key(ACTION_INCREMENT),
+                Widget::button("Toggle Light / Dark", ButtonVariant::Standard)
+                    .key(ACTION_TOGGLE_THEME),
+            ])
+            .gap(FluentSpacing::SM),
+        ])
+        .gap(FluentSpacing::MD);
+
+        Widget::column(vec![header, Widget::divider(), card])
+            .padding(Edges::all(FluentSpacing::XL))
+            .gap(FluentSpacing::LG)
+    }}
+
+    fn on_action(&mut self, action: &str, ctx: &mut AppContext) {{
+        match action {{
+            ACTION_INCREMENT => {{
+                self.counter = self.counter.saturating_add(1);
+            }}
+            ACTION_TOGGLE_THEME => {{
+                ctx.toggle_theme();
+            }}
+            _ => {{}}
+        }}
+    }}
+}}
+
+fn run_app() -> Result<()> {{
+    let config = FluentWindowConfig::new("{pkg_name} — FORGE Fluent 2").size(820, 520);
+    let mut window = FluentWindow::new(config, DesktopApp::default())?;
+    window.run()
+}}
+
+fn main() -> ExitCode {{
+    match run_app() {{
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {{
+            eprintln!("{pkg_name} error: {{err}}");
+            ExitCode::FAILURE
+        }}
+    }}
+}}
+"#
+    );
+
+    vec![
+        (String::from("Cargo.toml"), cargo_toml),
+        (String::from("src/main.rs"), main_rs),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::*;
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn unique_temp_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "forge_cli_unit_{tag}_{}_{nanos}_{id}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn sanitizes_csharp_and_rust_names() -> Result<()> {
+        assert_eq!(sanitize_csharp_name("my-hello_app")?, "MyHello_App");
+        assert_eq!(sanitize_csharp_name("123app")?, "_123app");
+        assert!(sanitize_csharp_name("---").is_err());
+
+        assert_eq!(
+            sanitize_rust_package_name("My Service App")?,
+            "my-service-app"
+        );
+        assert_eq!(sanitize_rust_package_name("123-demo")?, "app-123-demo");
+        assert!(sanitize_rust_package_name("!!!").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_non_empty_directory_without_force_and_allows_with_force() -> Result<()> {
+        let dir = unique_temp_dir("overwrite");
+        fs::create_dir_all(&dir).map_err(|err| {
+            ForgeError::tooling(759, "failed to create test dir").with_source(err)
+        })?;
+        fs::write(dir.join("existing.txt"), "keep")
+            .map_err(|err| ForgeError::tooling(759, "failed to write sentinel").with_source(err))?;
+
+        let opts = NewCreateOptions {
+            template: String::from("managed-console"),
+            output_dir: dir.clone(),
+            name: Some(String::from("DemoApp")),
+            forge_root: None,
+            force: false,
+            json: false,
+        };
+        let err = scaffold_project(&opts).err();
+        assert!(err.is_some());
+        if let Some(err) = err {
+            assert!(err.message().contains("--force"));
+        }
+
+        let force_opts = NewCreateOptions {
+            force: true,
+            ..opts
+        };
+        let report = scaffold_project(&force_opts)?;
+        assert_eq!(report.project_name, "DemoApp");
+        assert!(dir.join("DemoApp.csproj").is_file());
+        assert!(dir.join("Program.cs").is_file());
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn lists_all_four_templates_and_round_trips_json()
+    -> core::result::Result<(), Box<dyn std::error::Error>> {
+        let list = list_templates();
+        assert_eq!(list.templates.len(), 4);
+        assert!(list.templates.iter().any(|t| t.id == "managed-console"));
+        assert!(list.templates.iter().any(|t| t.id == "native-service"));
+        assert!(list.templates.iter().any(|t| t.id == "native-web"));
+        assert!(list.templates.iter().any(|t| t.id == "native-desktop"));
+
+        let json = serde_json::to_string_pretty(&list)?;
+        let decoded: TemplateListReport = serde_json::from_str(&json)?;
+        assert_eq!(decoded, list);
+        Ok(())
+    }
+}
