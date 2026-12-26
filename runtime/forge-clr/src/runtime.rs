@@ -1,10 +1,11 @@
-//! High-level `ForgeCLR` runtime facade (`VS-004` direct method invocation & `VS-005`
-//! managed console entry-point execution).
+//! High-level `ForgeCLR` runtime facade (`VS-004` direct method invocation, `VS-005`
+//! managed console entry-point execution, and `Phase 5A` objects/GC observation).
 
+use forge_cts::StaticStorage;
 use forge_foundation::{ForgeError, Result};
+use forge_gc::{ArrayElementKind, GcCycleReport, GcHeap, GcRef, GcStats};
 use forge_interpreter::{
-    BufferedHostIo, ExecutionConfig, HostIo, Interpreter, ManagedHeap, PLATFORM_NEWLINE,
-    StandardHostIo, Value,
+    BufferedHostIo, ExecutionConfig, HostIo, Interpreter, PLATFORM_NEWLINE, StandardHostIo, Value,
 };
 use forge_metadata::{ElementType, Metadata, MetadataToken, MethodSig, TableId};
 use forge_pe::PeImage;
@@ -54,12 +55,14 @@ impl HostIo for TeeHostIo<'_> {
 
 /// Independent pure-Rust `ForgeCLR` execution runtime.
 ///
-/// Combines [`forge_pe`], [`forge_metadata`], [`forge_cil`], and [`forge_interpreter`]
-/// to execute managed `.NET 10` assemblies without hosting Microsoft's `CoreCLR`.
+/// Combines [`forge_pe`], [`forge_metadata`], [`forge_cil`], [`forge_gc`], [`forge_cts`],
+/// and [`forge_interpreter`] to execute managed `.NET 10` assemblies without hosting
+/// Microsoft's `CoreCLR`.
 pub struct ForgeClrRuntime {
     config: ExecutionConfig,
     host_io: Box<dyn HostIo>,
-    heap: ManagedHeap,
+    heap: GcHeap,
+    statics: StaticStorage,
     last_instructions_executed: u64,
 }
 
@@ -94,7 +97,8 @@ impl ForgeClrRuntime {
         Self {
             config,
             host_io: Box::new(host_io),
-            heap: ManagedHeap::new(config.max_heap_objects),
+            heap: GcHeap::new(config.gc_policy()),
+            statics: StaticStorage::default(),
             last_instructions_executed: 0,
         }
     }
@@ -107,12 +111,42 @@ impl ForgeClrRuntime {
     /// Replaces the active [`ExecutionConfig`].
     pub const fn set_config(&mut self, config: ExecutionConfig) {
         self.config = config;
+        self.heap.set_policy(config.gc_policy());
     }
 
-    /// Returns a shared reference to the runtime's [`ManagedHeap`] from the most recent
-    /// invocation, allowing callers to inspect returned managed string references.
-    pub const fn heap(&self) -> &ManagedHeap {
+    /// Returns a shared reference to the runtime's [`GcHeap`] from the most recent
+    /// invocation, allowing callers to inspect returned managed objects and strings.
+    pub const fn heap(&self) -> &GcHeap {
         &self.heap
+    }
+
+    /// Returns cumulative garbage collector statistics ([`GcStats`]) for the runtime's
+    /// managed heap.
+    pub const fn gc_stats(&self) -> GcStats {
+        self.heap.stats()
+    }
+
+    /// Triggers a deterministic non-moving mark-sweep collection cycle over the runtime's
+    /// managed heap using active static fields as the root set.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if any rooted reference is stale or invalid.
+    pub fn collect_garbage(&mut self) -> Result<GcCycleReport> {
+        self.collect_garbage_with_roots(&[])
+    }
+
+    /// Triggers a deterministic non-moving mark-sweep collection cycle using active static
+    /// fields plus `extra_roots` as the precise root set.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if any rooted reference is stale or invalid.
+    pub fn collect_garbage_with_roots(&mut self, extra_roots: &[GcRef]) -> Result<GcCycleReport> {
+        let mut roots = Vec::new();
+        self.statics.collect_roots(&mut roots);
+        roots.extend_from_slice(extra_roots);
+        self.heap.collect(&roots)
     }
 
     /// Returns the number of `CIL` instructions executed during the most recent call.
@@ -150,12 +184,13 @@ impl ForgeClrRuntime {
     ) -> Result<Option<Value>> {
         let pe = PeImage::parse(assembly.bytes())?;
         let metadata = Metadata::from_pe(&pe)?;
-        let fresh_heap = ManagedHeap::new(self.config.max_heap_objects);
+        let fresh_heap = GcHeap::new(self.config.gc_policy());
         let mut interp =
-            Interpreter::with_heap(&pe, &metadata, self.config, fresh_heap, &mut *self.host_io);
+            Interpreter::with_heap(&pe, &metadata, self.config, fresh_heap, &mut *self.host_io)?;
         let outcome = interp.execute_method(token, args.to_vec())?;
-        let (heap, _) = interp.into_parts();
+        let (heap, statics, _) = interp.into_parts();
         self.heap = heap;
+        self.statics = statics;
         self.last_instructions_executed = outcome.instructions_executed;
         Ok(outcome.return_value)
     }
@@ -166,8 +201,8 @@ impl ForgeClrRuntime {
     /// Supports standard C# entry-point signatures:
     /// - `static void Main()` (returns exit code `0`)
     /// - `static int Main()` (returns the managed `int32` exit code)
-    /// - `static void Main(string[] args)` (passes an empty managed `string[]` placeholder)
-    /// - `static int Main(string[] args)` (passes an empty managed `string[]` placeholder)
+    /// - `static void Main(string[] args)` (passes an empty managed `string[]` array)
+    /// - `static int Main(string[] args)` (passes an empty managed `string[]` array)
     ///
     /// # Errors
     ///
@@ -207,11 +242,11 @@ impl ForgeClrRuntime {
             .with_context(format!("token={entry_token}")));
         }
 
-        let mut heap = ManagedHeap::new(self.config.max_heap_objects);
+        let mut heap = GcHeap::new(self.config.gc_policy());
         let args = match sig.params.as_slice() {
             [] => Vec::new(),
             [ElementType::SzArray(inner)] if **inner == ElementType::String => {
-                let args_array_id = heap.alloc_string_array(Vec::new())?;
+                let args_array_id = heap.alloc_array(ArrayElementKind::String, 0)?;
                 vec![Value::ObjectRef(args_array_id)]
             }
             other => {
@@ -242,9 +277,9 @@ impl ForgeClrRuntime {
         };
 
         let tee = TeeHostIo::new(&mut *self.host_io);
-        let mut interp = Interpreter::with_heap(&pe, &metadata, self.config, heap, tee);
+        let mut interp = Interpreter::with_heap(&pe, &metadata, self.config, heap, tee)?;
         let outcome = interp.execute_method(entry_token, args)?;
-        let (final_heap, tee) = interp.into_parts();
+        let (final_heap, statics, tee) = interp.into_parts();
 
         let exit_code = if expects_i32_exit {
             match outcome.return_value {
@@ -264,6 +299,7 @@ impl ForgeClrRuntime {
         };
 
         self.heap = final_heap;
+        self.statics = statics;
         self.last_instructions_executed = outcome.instructions_executed;
 
         Ok(ExecutionResult {

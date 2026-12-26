@@ -1,44 +1,17 @@
-//! Explicit managed heap and runtime value model for the Phase 4 `ForgeCLR` interpreter.
-//!
-//! Managed objects live exclusively inside [`ManagedHeap`] and are referenced from the
-//! evaluation stack, arguments, and locals via opaque [`HeapId`] handles wrapped in
-//! [`Value::ObjectRef`]. This preserves strict separation between Rust ownership and the
-//! managed CLR object model ahead of the Phase 5 precise garbage collector.
-//!
-//! # Phase 4 Prototype Scope
-//!
-//! [`ManagedHeap`] is currently a **non-moving handle-table allocator** without a mark/sweep
-//! collection cycle. Allocation capacity is bounded by
-//! [`crate::ExecutionConfig::max_heap_objects`].
+//! Runtime evaluation-stack value model bridging the `ECMA-335` interpreter stack with
+//! [`forge_gc::GcHeap`] and [`forge_gc::ManagedValue`].
 
 use core::fmt;
 
 use forge_foundation::{ForgeError, Result};
+use forge_gc::{GcRef, ManagedValue};
 use forge_metadata::ElementType;
 
-use crate::config::DEFAULT_MAX_HEAP_OBJECTS;
-
-/// Opaque handle referencing an object allocated in [`ManagedHeap`].
-///
-/// Handle `0` is never issued so raw zero remains distinguishable from valid managed
-/// references.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct HeapId(u32);
-
-impl HeapId {
-    /// Returns the underlying 1-based raw handle identifier.
-    pub const fn raw(self) -> u32 {
-        self.0
-    }
-}
-
-impl fmt::Display for HeapId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "heap#{}", self.0)
-    }
-}
-
 /// Runtime value residing on the `ECMA-335` evaluation stack, argument slots, or locals.
+///
+/// Per `ECMA-335` Partition I §12.3.2.1, `bool`, `char`, `sbyte`, `byte`, `int16`, and
+/// `uint16` widen to `int32` (`Value::I32`) on the evaluation stack, while managed object
+/// references carry generational [`GcRef`] handles into [`forge_gc::GcHeap`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Value {
     /// 32-bit integer value (`int32`, `uint32`, `bool`, `char`, and narrower integer types).
@@ -47,17 +20,89 @@ pub enum Value {
     I64(i64),
     /// Null managed object reference (`ldnull`).
     Null,
-    /// Managed object reference handle into [`ManagedHeap`].
-    ObjectRef(HeapId),
+    /// Managed object reference handle into [`forge_gc::GcHeap`].
+    ObjectRef(GcRef),
 }
 
 impl Value {
+    /// Converts a heap/storage [`ManagedValue`] onto the `ECMA-335` evaluation stack.
+    pub const fn from_managed(value: ManagedValue) -> Self {
+        match value {
+            ManagedValue::Null => Self::Null,
+            ManagedValue::I32(v) => Self::I32(v),
+            ManagedValue::I64(v) => Self::I64(v),
+            ManagedValue::Bool(b) => Self::I32(if b { 1 } else { 0 }),
+            ManagedValue::Object(r) => Self::ObjectRef(r),
+        }
+    }
+
+    /// Converts this evaluation-stack [`Value`] into a [`ManagedValue`] suitable for
+    /// storing into a field or storage slot of type `element_type`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] in [`forge_foundation::ErrorDomain::Runtime`] if `self` is
+    /// incompatible with `element_type`.
+    pub fn into_managed(self, element_type: &ElementType) -> Result<ManagedValue> {
+        match (self, element_type) {
+            (Self::I32(v), ElementType::Boolean) => Ok(ManagedValue::Bool(v != 0)),
+            (Self::I32(v), ElementType::I1) => {
+                let b = v.to_le_bytes()[0];
+                Ok(ManagedValue::I32(i32::from(i8::from_le_bytes([b]))))
+            }
+            (Self::I32(v), ElementType::U1) => Ok(ManagedValue::I32(v & 0xFF)),
+            (Self::I32(v), ElementType::I2) => {
+                let bytes = v.to_le_bytes();
+                Ok(ManagedValue::I32(i32::from(i16::from_le_bytes([
+                    bytes[0], bytes[1],
+                ]))))
+            }
+            (Self::I32(v), ElementType::U2 | ElementType::Char) => {
+                Ok(ManagedValue::I32(v & 0xFFFF))
+            }
+            (Self::I32(v), ElementType::I4 | ElementType::U4) => Ok(ManagedValue::I32(v)),
+            (
+                Self::I64(v),
+                ElementType::I8 | ElementType::U8 | ElementType::IntPtr | ElementType::UIntPtr,
+            ) => Ok(ManagedValue::I64(v)),
+            (Self::I32(v), ElementType::IntPtr | ElementType::UIntPtr) => {
+                Ok(ManagedValue::I64(i64::from(v)))
+            }
+            (
+                Self::Null,
+                ElementType::String
+                | ElementType::Object
+                | ElementType::Class(_)
+                | ElementType::SzArray(_)
+                | ElementType::GenericInst {
+                    is_value_type: false,
+                    ..
+                },
+            ) => Ok(ManagedValue::Null),
+            (
+                Self::ObjectRef(r),
+                ElementType::String
+                | ElementType::Object
+                | ElementType::Class(_)
+                | ElementType::SzArray(_)
+                | ElementType::GenericInst {
+                    is_value_type: false,
+                    ..
+                },
+            ) => Ok(ManagedValue::Object(r)),
+            (other, ty) => Err(ForgeError::runtime(
+                509,
+                format!("value {other} is incompatible with field/slot type {ty:?}"),
+            )),
+        }
+    }
+
     /// Returns the default zero-initialized [`Value`] for `element_type`.
     ///
     /// # Errors
     ///
     /// Returns a [`ForgeError`] in [`forge_foundation::ErrorDomain::Runtime`] if
-    /// `element_type` is not yet modeled by the Phase 4 interpreter.
+    /// `element_type` is not yet modeled by the Phase 5A interpreter.
     pub fn default_for_element_type(element_type: &ElementType) -> Result<Self> {
         match element_type {
             ElementType::Boolean
@@ -152,6 +197,26 @@ impl Value {
         }
     }
 
+    /// Extracts a non-null [`GcRef`], returning a structured `NullReferenceException` for
+    /// [`Value::Null`] or a type mismatch error for primitive stack values.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] in [`forge_foundation::ErrorDomain::Runtime`].
+    pub fn expect_non_null_ref(self, context: &str) -> Result<GcRef> {
+        match self {
+            Self::ObjectRef(r) => Ok(r),
+            Self::Null => Err(ForgeError::runtime(
+                540,
+                format!("System.NullReferenceException: null object reference in {context}"),
+            )),
+            other => Err(ForgeError::runtime(
+                509,
+                format!("expected managed object reference in {context}, found {other}"),
+            )),
+        }
+    }
+
     /// Returns `true` if this value is truthy according to `ECMA-335` branch rules
     /// (`brtrue` / `brfalse`): non-zero integer or non-null object reference.
     pub const fn is_truthy(self) -> bool {
@@ -172,117 +237,5 @@ impl fmt::Display for Value {
             Self::Null => f.write_str("null"),
             Self::ObjectRef(id) => write!(f, "ref({id})"),
         }
-    }
-}
-
-/// Object stored inside [`ManagedHeap`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ManagedObject {
-    /// Immutable managed `System.String` instance.
-    String(String),
-    /// Managed `System.String[]` array placeholder (for example `Main(string[] args)`).
-    StringArray(Vec<Option<HeapId>>),
-}
-
-/// Explicit non-moving handle-table managed heap (Phase 4 prototype foundation ahead of
-/// Phase 5 precise garbage collection).
-#[derive(Debug, Clone)]
-pub struct ManagedHeap {
-    objects: Vec<ManagedObject>,
-    max_objects: usize,
-}
-
-impl Default for ManagedHeap {
-    fn default() -> Self {
-        Self::new(DEFAULT_MAX_HEAP_OBJECTS)
-    }
-}
-
-impl ManagedHeap {
-    /// Creates an empty [`ManagedHeap`] allowing at most `max_objects` allocations.
-    pub const fn new(max_objects: usize) -> Self {
-        Self {
-            objects: Vec::new(),
-            max_objects,
-        }
-    }
-
-    /// Returns the number of currently allocated managed objects.
-    pub const fn len(&self) -> usize {
-        self.objects.len()
-    }
-
-    /// Returns `true` if no objects have been allocated on the heap.
-    pub const fn is_empty(&self) -> bool {
-        self.objects.is_empty()
-    }
-
-    /// Allocates a managed `System.String` on the heap and returns its [`HeapId`].
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`ForgeError`] in [`forge_foundation::ErrorDomain::Runtime`] if the heap
-    /// reaches its configured allocation limit.
-    pub fn alloc_string(&mut self, value: impl Into<String>) -> Result<HeapId> {
-        self.alloc(ManagedObject::String(value.into()))
-    }
-
-    /// Allocates a managed `System.String[]` on the heap and returns its [`HeapId`].
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`ForgeError`] in [`forge_foundation::ErrorDomain::Runtime`] if the heap
-    /// reaches its configured allocation limit.
-    pub fn alloc_string_array(&mut self, elements: Vec<Option<HeapId>>) -> Result<HeapId> {
-        self.alloc(ManagedObject::StringArray(elements))
-    }
-
-    /// Looks up an allocated [`ManagedObject`] by its [`HeapId`].
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`ForgeError`] in [`forge_foundation::ErrorDomain::Runtime`] if `id` is
-    /// invalid or out of bounds.
-    pub fn get(&self, id: HeapId) -> Result<&ManagedObject> {
-        let index = usize::try_from(
-            id.0.checked_sub(1)
-                .ok_or_else(|| ForgeError::runtime(504, "invalid zero HeapId dereference"))?,
-        )
-        .map_err(|_| ForgeError::runtime(504, "HeapId exceeds platform usize"))?;
-        self.objects.get(index).ok_or_else(|| {
-            ForgeError::runtime(505, format!("dangling or invalid managed heap handle {id}"))
-                .with_context(format!("heap_len={}", self.objects.len()))
-        })
-    }
-
-    /// Looks up a managed `System.String` by its [`HeapId`].
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`ForgeError`] in [`forge_foundation::ErrorDomain::Runtime`] if `id` is
-    /// invalid or does not refer to a [`ManagedObject::String`].
-    pub fn get_string(&self, id: HeapId) -> Result<&str> {
-        match self.get(id)? {
-            ManagedObject::String(s) => Ok(s.as_str()),
-            other @ ManagedObject::StringArray(_) => Err(ForgeError::runtime(
-                506,
-                format!("managed object {id} is not a System.String"),
-            )
-            .with_context(format!("actual={other:?}"))),
-        }
-    }
-
-    fn alloc(&mut self, obj: ManagedObject) -> Result<HeapId> {
-        if self.objects.len() >= self.max_objects {
-            return Err(
-                ForgeError::runtime(503, "managed heap object allocation limit exceeded")
-                    .with_context(format!("max_heap_objects={}", self.max_objects)),
-            );
-        }
-        let next_raw = u32::try_from(self.objects.len() + 1).map_err(|_| {
-            ForgeError::runtime(503, "managed heap handle space exhausted (exceeds u32)")
-        })?;
-        self.objects.push(obj);
-        Ok(HeapId(next_raw))
     }
 }

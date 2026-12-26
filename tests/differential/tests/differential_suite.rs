@@ -15,6 +15,7 @@
 use std::error::Error;
 use std::process::Command;
 
+use forge_clr::{ExecutionConfig, ForgeClrRuntime, ManagedAssembly};
 use forge_differential::{
     BuildConfiguration, DifferentialOutcome, DifferentialRunner, resolve_workspace_binary,
     workspace_root,
@@ -591,8 +592,7 @@ namespace DiffDivByZero
 }
 
 #[test]
-fn diff_06b_negative_unsupported_bcl_and_heap_allocation_honest_failure()
--> Result<(), Box<dyn Error>> {
+fn diff_06b_negative_unsupported_bcl_and_boxing_honest_failure() -> Result<(), Box<dyn Error>> {
     let unsupported_bcl_cs = r"using System;
 
 namespace DiffUnsupportedBcl
@@ -609,16 +609,21 @@ namespace DiffUnsupportedBcl
 }
 ";
 
-    let unsupported_newobj_cs = r"using System;
+    let unsupported_box_cs = r"using System;
 
-namespace DiffUnsupportedNewObj
+namespace DiffUnsupportedBox
 {
     public static class Program
     {
+        public static object BoxValue(int x)
+        {
+            return x;
+        }
+
         public static int Main()
         {
-            object obj = new object();
-            Console.WriteLine(obj != null);
+            object boxed = BoxValue(42);
+            Console.WriteLine(boxed != null);
             return 0;
         }
     }
@@ -649,34 +654,38 @@ namespace DiffUnsupportedNewObj
                 err.domain(),
                 err
             );
-            assert!(
-                !err.message().is_empty(),
+            assert_ne!(
+                err.message(),
+                "",
                 "error message must name unsupported construct"
             );
         }
 
-        // Case 2: Heap allocation with `new object()` (`newobj`) — succeeds on .NET 10,
-        // explicitly rejected by ForgeCLR naming `newobj`.
-        let newobj_compiled =
-            runner.compile_csharp_source("DiffUnsupportedNewObj", unsupported_newobj_cs, config)?;
-        let dotnet_newobj = runner.run_dotnet(newobj_compiled.dll_path())?;
+        // Case 2: Value-type boxing (`box`, Phase 5B) — succeeds on .NET 10,
+        // explicitly rejected by ForgeCLR without panicking.
+        let box_compiled =
+            runner.compile_csharp_source("DiffUnsupportedBox", unsupported_box_cs, config)?;
+        let dotnet_box = runner.run_dotnet(box_compiled.dll_path())?;
         assert_eq!(
-            dotnet_newobj.exit_code, 0,
-            ".NET 10 should execute `new object()` cleanly ({config})"
+            dotnet_box.exit_code, 0,
+            ".NET 10 should execute value-type boxing cleanly ({config})"
         );
 
-        let forge_newobj_err = runner
-            .run_forge_in_process(newobj_compiled.dll_path())
-            .err();
+        let forge_box_err = runner.run_forge_in_process(box_compiled.dll_path()).err();
         assert!(
-            forge_newobj_err.is_some(),
-            "ForgeCLR must explicitly reject `new object()` ({config})"
+            forge_box_err.is_some(),
+            "ForgeCLR must explicitly reject `box` in Phase 5A ({config})"
         );
-        if let Some(err) = forge_newobj_err {
-            assert_eq!(err.domain(), ErrorDomain::Runtime);
+        if let Some(err) = forge_box_err {
             assert!(
-                err.message().contains("newobj"),
-                "expected error naming `newobj`, got: {}",
+                matches!(err.domain(), ErrorDomain::Cil | ErrorDomain::Runtime),
+                "expected Cil or Runtime error domain for `box`, got {:?} ({})",
+                err.domain(),
+                err
+            );
+            assert!(
+                err.message().contains("0x8C") || err.message().contains("box"),
+                "expected error naming `box` / opcode 0x8C, got: {}",
                 err.message()
             );
         }
@@ -715,6 +724,652 @@ fn diff_07_independent_dual_plane_verification() -> Result<(), Box<dyn Error>> {
     assert_eq!(forge_cli.exit_code, 0);
     assert_eq!(forge_cli.stdout, dotnet.stdout);
     assert_eq!(forge_cli.stderr, "");
+
+    Ok(())
+}
+
+const PHASE5A_CLASSES_FIELDS_CCTOR_CS: &str = r#"using System;
+
+namespace DiffObjectsAndStatics
+{
+    public class Counter
+    {
+        public static int TotalCreated;
+        public static long SeedOffset;
+        public static string Prefix;
+
+        static Counter()
+        {
+            TotalCreated = 100;
+            SeedOffset = 1000L;
+            Prefix = "CTR:";
+        }
+
+        public int Value;
+        public long Accumulated;
+        public bool Active;
+        public string Label;
+
+        public Counter(string label, int initial)
+        {
+            TotalCreated = TotalCreated + 1;
+            Label = label;
+            Value = initial;
+            Accumulated = SeedOffset + (long)initial;
+            Active = initial > 0;
+        }
+
+        public void Add(int delta)
+        {
+            Value = Value + delta;
+            Accumulated = Accumulated + (long)delta;
+            Active = Value > 0;
+        }
+
+        public string Describe()
+        {
+            return Prefix + Label;
+        }
+    }
+
+    public static class Program
+    {
+        public static int Main()
+        {
+            object rawObj = new object();
+            Console.WriteLine(rawObj != null);
+            Console.WriteLine(rawObj.ToString());
+
+            Counter a = new Counter("alpha", 10);
+            Counter b = new Counter("beta", -5);
+            a.Add(15);
+            b.Add(12);
+
+            Console.Write(a.Describe());
+            Console.Write(" val=");
+            Console.Write(a.Value);
+            Console.Write(" acc=");
+            Console.Write(a.Accumulated);
+            Console.Write(" active=");
+            Console.WriteLine(a.Active);
+
+            Console.Write(b.Describe());
+            Console.Write(" val=");
+            Console.Write(b.Value);
+            Console.Write(" acc=");
+            Console.Write(b.Accumulated);
+            Console.Write(" active=");
+            Console.WriteLine(b.Active);
+
+            Console.Write("TotalCreated=");
+            Console.WriteLine(Counter.TotalCreated);
+
+            return (a.Value + b.Value == 32 && Counter.TotalCreated == 102) ? 0 : 5;
+        }
+    }
+}
+"#;
+
+const PHASE5A_INHERITANCE_CALLVIRT_CS: &str = r#"using System;
+
+namespace DiffVirtualDispatch
+{
+    public class Shape
+    {
+        public string Name;
+        public int Scale;
+
+        public Shape(string name, int scale)
+        {
+            Name = name;
+            Scale = scale;
+        }
+
+        public virtual int Area()
+        {
+            return Scale;
+        }
+
+        public virtual string Describe()
+        {
+            return "Shape:" + Name;
+        }
+
+        public override string ToString()
+        {
+            return Describe();
+        }
+    }
+
+    public class Rect : Shape
+    {
+        public int Width;
+        public int Height;
+
+        public Rect(string name, int width, int height)
+            : base(name, 1)
+        {
+            Width = width;
+            Height = height;
+        }
+
+        public override int Area()
+        {
+            return Width * Height * Scale;
+        }
+
+        public override string Describe()
+        {
+            return base.Describe() + "/Rect";
+        }
+    }
+
+    public class Square : Rect
+    {
+        public Square(string name, int side)
+            : base(name, side, side)
+        {
+        }
+
+        public override string Describe()
+        {
+            return base.Describe() + "/Square";
+        }
+    }
+
+    public class Triangle : Shape
+    {
+        public int BaseLen;
+        public int Height;
+
+        public Triangle(string name, int baseLen, int height)
+            : base(name, 1)
+        {
+            BaseLen = baseLen;
+            Height = height;
+        }
+
+        public override int Area()
+        {
+            return (BaseLen * Height) / 2;
+        }
+
+        public override string Describe()
+        {
+            return "Tri:" + Name;
+        }
+    }
+
+    public static class Program
+    {
+        public static int TotalArea(Shape s1, Shape s2, Shape s3, Shape s4)
+        {
+            return s1.Area() + s2.Area() + s3.Area() + s4.Area();
+        }
+
+        public static int Main()
+        {
+            Shape s1 = new Shape("unit", 7);
+            Shape s2 = new Rect("box", 4, 6);
+            Shape s3 = new Square("tile", 5);
+            Shape s4 = new Triangle("roof", 10, 8);
+
+            Console.WriteLine(s1.ToString());
+            Console.WriteLine(s2.ToString());
+            Console.WriteLine(s3.ToString());
+            Console.WriteLine(s4.ToString());
+
+            int total = TotalArea(s1, s2, s3, s4);
+            Console.Write("TotalArea=");
+            Console.WriteLine(total);
+
+            // Polymorphic `isinst` (`is` / `as`) and `castclass` checks.
+            Console.Write("s3 is Rect=");
+            Console.WriteLine(s3 is Rect);
+            Console.Write("s3 is Square=");
+            Console.WriteLine(s3 is Square);
+            Console.Write("s4 is Rect=");
+            Console.WriteLine(s4 is Rect);
+
+            Rect asRect = s3 as Rect;
+            Rect nullRect = s4 as Rect;
+            Console.Write("asRect!=null:");
+            Console.WriteLine(asRect != null);
+            Console.Write("nullRect==null:");
+            Console.WriteLine(nullRect == null);
+
+            Rect castRect = (Rect)s2;
+            Console.Write("castRect.Width=");
+            Console.WriteLine(castRect.Width);
+
+            return total == 96 ? 0 : 9;
+        }
+    }
+}
+"#;
+
+const PHASE5A_ARRAYS_CS: &str = r#"using System;
+
+namespace DiffArrays1D
+{
+    public class Item
+    {
+        public string Name;
+        public int Weight;
+
+        public Item(string name, int weight)
+        {
+            Name = name;
+            Weight = weight;
+        }
+
+        public virtual int Score()
+        {
+            return Weight * 2;
+        }
+    }
+
+    public class BonusItem : Item
+    {
+        public int Bonus;
+
+        public BonusItem(string name, int weight, int bonus)
+            : base(name, weight)
+        {
+            Bonus = bonus;
+        }
+
+        public override int Score()
+        {
+            return base.Score() + Bonus;
+        }
+    }
+
+    public static class Program
+    {
+        public static void ReverseInts(int[] arr)
+        {
+            int left = 0;
+            int right = arr.Length - 1;
+            while (left < right)
+            {
+                int tmp = arr[left];
+                arr[left] = arr[right];
+                arr[right] = tmp;
+                left = left + 1;
+                right = right - 1;
+            }
+        }
+
+        public static int Main()
+        {
+            int[] nums = new int[6];
+            for (int i = 0; i < nums.Length; i++)
+            {
+                nums[i] = (i + 1) * 10;
+            }
+            ReverseInts(nums);
+
+            int sum32 = 0;
+            for (int i = 0; i < nums.Length; i++)
+            {
+                sum32 = sum32 + nums[i];
+                Console.Write(nums[i]);
+                if (i + 1 < nums.Length)
+                {
+                    Console.Write(",");
+                }
+            }
+            Console.WriteLine();
+
+            long[] bigs = new long[4];
+            bigs[0] = 10000000000L;
+            bigs[1] = 20000000000L;
+            bigs[2] = -5000000000L;
+            bigs[3] = 7L;
+            long sum64 = 0L;
+            for (int i = 0; i < bigs.Length; i++)
+            {
+                sum64 = sum64 + bigs[i];
+            }
+            Console.Write("sum64=");
+            Console.WriteLine(sum64);
+
+            string[] words = new string[3];
+            words[0] = "Forge";
+            words[1] = "CLR";
+            words[2] = "Arrays";
+            Console.WriteLine(words[0] + "-" + words[1] + "-" + words[2]);
+
+            object[] objs = new object[3];
+            objs[0] = words[0];
+            objs[1] = new Item("plain", 5);
+            objs[2] = new BonusItem("gold", 5, 11);
+            Console.Write("objs.Length=");
+            Console.WriteLine(objs.Length);
+
+            Item[] items = new Item[2];
+            items[0] = (Item)objs[1];
+            items[1] = (Item)objs[2];
+            int totalScore = items[0].Score() + items[1].Score();
+            Console.Write("totalScore=");
+            Console.WriteLine(totalScore);
+
+            return (sum32 == 210 && sum64 == 25000000007L && totalScore == 31) ? 0 : 8;
+        }
+    }
+}
+"#;
+
+const PHASE5A_GC_STRESS_CYCLES_CS: &str = r#"using System;
+
+namespace DiffGcStressCycles
+{
+    public class Node
+    {
+        public int Id;
+        public Node Next;
+        public Node Peer;
+
+        public Node(int id)
+        {
+            Id = id;
+        }
+    }
+
+    public static class Program
+    {
+        public static Node StaticAnchor;
+
+        public static int SumChain(Node head)
+        {
+            int sum = 0;
+            Node cur = head;
+            while (cur != null)
+            {
+                sum = sum + cur.Id;
+                cur = cur.Next;
+            }
+            return sum;
+        }
+
+        public static Node BuildRecursiveWithChurn(int depth)
+        {
+            Node current = new Node(depth * 3);
+            // Trigger GC churn while `current` lives in this recursive frame's local slot.
+            for (int i = 0; i < 40; i++)
+            {
+                Node g1 = new Node(i);
+                Node g2 = new Node(i + 1);
+                g1.Peer = g2;
+                g2.Peer = g1;
+            }
+            if (depth > 1)
+            {
+                current.Next = BuildRecursiveWithChurn(depth - 1);
+            }
+            return current;
+        }
+
+        public static int Main()
+        {
+            // Retained static root anchor.
+            StaticAnchor = new Node(777);
+            StaticAnchor.Peer = new Node(888);
+
+            // Retained live array of 16 objects.
+            Node[] kept = new Node[16];
+            for (int i = 0; i < kept.Length; i++)
+            {
+                kept[i] = new Node((i + 1) * 100);
+            }
+
+            // Retained live linked list of 20 nodes built recursively under heavy GC churn.
+            Node liveHead = BuildRecursiveWithChurn(20);
+
+            // Allocate and discard 1,500 cyclic object graphs (3,000 unreachable nodes).
+            int checksum = 0;
+            for (int round = 0; round < 1500; round++)
+            {
+                Node a = new Node(round);
+                Node b = new Node(round + 1);
+                a.Peer = b;
+                b.Peer = a; // cycle A <-> B
+                checksum = checksum + (a.Peer.Id - b.Peer.Id);
+            }
+
+            int arraySum = 0;
+            for (int i = 0; i < kept.Length; i++)
+            {
+                arraySum = arraySum + kept[i].Id;
+            }
+            int chainSum = SumChain(liveHead);
+            int staticSum = StaticAnchor.Id + StaticAnchor.Peer.Id;
+
+            Console.Write("checksum=");
+            Console.WriteLine(checksum);
+            Console.Write("arraySum=");
+            Console.WriteLine(arraySum);
+            Console.Write("chainSum=");
+            Console.WriteLine(chainSum);
+            Console.Write("staticSum=");
+            Console.WriteLine(staticSum);
+
+            return (checksum == 1500 && arraySum == 13600 && chainSum == 630 && staticSum == 1665)
+                ? 0
+                : 11;
+        }
+    }
+}
+"#;
+
+#[test]
+fn diff_08_classes_constructors_fields_and_cctor_debug_and_release() -> Result<(), Box<dyn Error>> {
+    let runner = DifferentialRunner::new();
+    for config in BuildConfiguration::all() {
+        let outcome = runner.compare_csharp_source(
+            "DiffObjectsAndStatics",
+            PHASE5A_CLASSES_FIELDS_CCTOR_CS,
+            config,
+        )?;
+        assert_differential_parity(&outcome)?;
+        assert_eq!(outcome.dotnet_exit_code, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn diff_09_inheritance_virtual_dispatch_and_casts_debug_and_release() -> Result<(), Box<dyn Error>>
+{
+    let runner = DifferentialRunner::new();
+    for config in BuildConfiguration::all() {
+        let outcome = runner.compare_csharp_source(
+            "DiffVirtualDispatch",
+            PHASE5A_INHERITANCE_CALLVIRT_CS,
+            config,
+        )?;
+        assert_differential_parity(&outcome)?;
+        assert_eq!(outcome.dotnet_exit_code, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn diff_10_1d_arrays_primitives_strings_and_objects_debug_and_release() -> Result<(), Box<dyn Error>>
+{
+    let runner = DifferentialRunner::new();
+    for config in BuildConfiguration::all() {
+        let outcome = runner.compare_csharp_source("DiffArrays1D", PHASE5A_ARRAYS_CS, config)?;
+        assert_differential_parity(&outcome)?;
+        assert_eq!(outcome.dotnet_exit_code, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn diff_11_gc_stress_cyclic_graphs_reclamation_and_parity_debug_and_release()
+-> Result<(), Box<dyn Error>> {
+    let gc_config = ExecutionConfig::new()
+        .with_max_steps(2_000_000)
+        .with_max_heap_objects(4_096)
+        .with_gc_collection_threshold(Some(256));
+    let runner = DifferentialRunner::new().with_config(gc_config);
+
+    for config in BuildConfiguration::all() {
+        let compiled = runner.compile_csharp_source(
+            "DiffGcStressCycles",
+            PHASE5A_GC_STRESS_CYCLES_CS,
+            config,
+        )?;
+
+        // Differential parity across .NET 10, in-process ForgeCLR, and forge-run CLI.
+        let outcome = runner.compare_compiled(&compiled)?;
+        assert_differential_parity(&outcome)?;
+        assert_eq!(outcome.dotnet_exit_code, 0);
+
+        // Observe ForgeClrRuntime::gc_stats() directly to prove cyclic garbage was actually
+        // reclaimed during execution and static roots survive manual post-run GC.
+        let assembly = ManagedAssembly::from_file(compiled.dll_path())?;
+        let mut runtime = ForgeClrRuntime::with_config(gc_config);
+        let exec = runtime.execute_entry_point(&assembly)?;
+        assert_eq!(exec.exit_code, 0);
+
+        let stats_after_run = runtime.gc_stats();
+        assert!(
+            stats_after_run.collections_run >= 8,
+            "expected multiple GC cycles during stress run ({config}), got {stats_after_run:?}"
+        );
+        assert!(
+            stats_after_run.total_reclaimed >= 2_500,
+            "expected unreachable cyclic graphs to be reclaimed ({config}), got {stats_after_run:?}"
+        );
+        assert!(
+            stats_after_run.total_allocations >= 3_000,
+            "expected >3,000 total allocations ({config}), got {stats_after_run:?}"
+        );
+
+        // After Main returns, the call stack is empty so manual collect_garbage() retains
+        // StaticAnchor + StaticAnchor.Peer (2 objects) and sweeps remaining local objects.
+        let post_report = runtime.collect_garbage()?;
+        assert_eq!(
+            post_report.live_after, 2,
+            "expected only StaticAnchor and StaticAnchor.Peer to survive post-Main GC ({config})"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn diff_12_negative_null_bounds_negative_length_and_invalid_cast_parity()
+-> Result<(), Box<dyn Error>> {
+    let cases: &[(&str, &str, &str, &str)] = &[
+        (
+            "DiffNullField",
+            r"using System;
+public class Boxed { public int X; }
+public static class Program {
+    public static int ReadNull(Boxed b) { return b.X; }
+    public static int Main() { return ReadNull(null); }
+}",
+            "NullReferenceException",
+            "NullReferenceException",
+        ),
+        (
+            "DiffNullCallVirt",
+            r"using System;
+public class Greeter { public virtual int Ping() { return 1; } }
+public static class Program {
+    public static int CallNull(Greeter g) { return g.Ping(); }
+    public static int Main() { return CallNull(null); }
+}",
+            "NullReferenceException",
+            "NullReferenceException",
+        ),
+        (
+            "DiffArrayOob",
+            r"using System;
+public static class Program {
+    public static int ReadAt(int[] arr, int idx) { return arr[idx]; }
+    public static int Main() {
+        int[] a = new int[3];
+        return ReadAt(a, 5);
+    }
+}",
+            "IndexOutOfRangeException",
+            "IndexOutOfRangeException",
+        ),
+        (
+            "DiffNegativeArrayLen",
+            r"using System;
+public static class Program {
+    public static int[] Make(int n) { return new int[n]; }
+    public static int Main() {
+        int[] a = Make(-4);
+        return a.Length;
+    }
+}",
+            "OverflowException",
+            "OverflowException",
+        ),
+        (
+            "DiffInvalidCast",
+            r"using System;
+public class Alpha { }
+public class Beta { }
+public static class Program {
+    public static Beta CastIt(object o) { return (Beta)o; }
+    public static int Main() {
+        object a = new Alpha();
+        Beta b = CastIt(a);
+        return b != null ? 1 : 0;
+    }
+}",
+            "InvalidCastException",
+            "InvalidCastException",
+        ),
+    ];
+
+    let runner = DifferentialRunner::new();
+    for &(name, src, dotnet_expected, forge_expected) in cases {
+        for config in BuildConfiguration::all() {
+            let compiled = runner.compile_csharp_source(name, src, config)?;
+
+            let dotnet = runner.run_dotnet(compiled.dll_path())?;
+            assert_ne!(
+                dotnet.exit_code, 0,
+                "expected .NET 10 ({config}) to fail for `{name}`"
+            );
+            assert!(
+                dotnet.stderr.contains(dotnet_expected) || dotnet.stdout.contains(dotnet_expected),
+                "expected `{dotnet_expected}` from .NET 10 for `{name}` ({config}): stdout={:?}, stderr={:?}",
+                dotnet.stdout,
+                dotnet.stderr
+            );
+
+            let forge_err = runner.run_forge_in_process(compiled.dll_path()).err();
+            assert!(
+                forge_err.is_some(),
+                "expected ForgeCLR ({config}) to return Err for `{name}`"
+            );
+            if let Some(err) = forge_err {
+                assert_eq!(err.domain(), ErrorDomain::Runtime);
+                assert!(
+                    err.message().contains(forge_expected),
+                    "expected `{forge_expected}` in ForgeCLR error for `{name}` ({config}), got: {}",
+                    err.message()
+                );
+            }
+
+            let cli = runner.run_forge_cli(compiled.dll_path())?;
+            assert_ne!(cli.exit_code, 0, "expected forge-run non-zero for `{name}`");
+            assert!(
+                cli.stderr.contains(forge_expected),
+                "expected `{forge_expected}` in forge-run stderr for `{name}` ({config}), got: {:?}",
+                cli.stderr
+            );
+        }
+    }
 
     Ok(())
 }

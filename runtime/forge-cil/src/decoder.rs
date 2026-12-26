@@ -79,6 +79,10 @@ pub enum Instruction {
     CltUn,
 
     // --- Conversions ---
+    /// `0x67`: Convert to `int8` (`conv.i1`).
+    ConvI1,
+    /// `0x68`: Convert to `int16` (`conv.i2`).
+    ConvI2,
     /// `0x69`: Convert to `int32` (`conv.i4`).
     ConvI4,
     /// `0x6A`: Convert to `int64` (`conv.i8`).
@@ -87,6 +91,14 @@ pub enum Instruction {
     ConvU4,
     /// `0x6E`: Convert to `uint64` (`conv.u8`).
     ConvU8,
+    /// `0xD1`: Convert to `uint16` (`conv.u2`).
+    ConvU2,
+    /// `0xD2`: Convert to `uint8` (`conv.u1`).
+    ConvU1,
+    /// `0xD3`: Convert to `native int` (`conv.i`).
+    ConvI,
+    /// `0xE0`: Convert to `native uint` (`conv.u`).
+    ConvU,
 
     // --- Control flow (signed byte delta relative to next instruction offset) ---
     /// `0x2B` / `0x38`: Unconditional branch (`br.s` / `br`).
@@ -116,13 +128,17 @@ pub enum Instruction {
     /// `0x37` / `0x44`: Branch if unsigned/unordered less-than (`blt.un.s` / `blt.un`).
     BltUn(i32),
 
-    // --- Calls, fields, objects, return ---
+    // --- Calls, fields, objects, casts, arrays, return ---
     /// `0x28`: Direct method call (`call`).
     Call(MetadataToken),
     /// `0x6F`: Virtual/late-bound method call (`callvirt`).
     CallVirt(MetadataToken),
     /// `0x73`: Allocate object and invoke constructor (`newobj`).
     NewObj(MetadataToken),
+    /// `0x74`: Cast object reference to target class (`castclass`).
+    CastClass(MetadataToken),
+    /// `0x75`: Test object reference against target class (`isinst`).
+    IsInst(MetadataToken),
     /// `0x7B`: Load instance field (`ldfld`).
     LdFld(MetadataToken),
     /// `0x7D`: Store instance field (`stfld`).
@@ -131,6 +147,40 @@ pub enum Instruction {
     LdSFld(MetadataToken),
     /// `0x80`: Store static field (`stsfld`).
     StSFld(MetadataToken),
+    /// `0x8D`: Allocate zero-based 1D array (`newarr`).
+    NewArr(MetadataToken),
+    /// `0x8E`: Push length of zero-based 1D array (`ldlen`).
+    LdLen,
+    /// `0x90`: Load `int8` array element (`ldelem.i1`).
+    LdElemI1,
+    /// `0x91`: Load `uint8` / `bool` array element (`ldelem.u1`).
+    LdElemU1,
+    /// `0x92`: Load `int16` array element (`ldelem.i2`).
+    LdElemI2,
+    /// `0x93`: Load `uint16` / `char` array element (`ldelem.u2`).
+    LdElemU2,
+    /// `0x94`: Load `int32` array element (`ldelem.i4`).
+    LdElemI4,
+    /// `0x95`: Load `uint32` array element (`ldelem.u4`).
+    LdElemU4,
+    /// `0x96`: Load `int64` array element (`ldelem.i8`).
+    LdElemI8,
+    /// `0x97`: Load `native int` array element (`ldelem.i`).
+    LdElemI,
+    /// `0x9A`: Load object reference array element (`ldelem.ref`).
+    LdElemRef,
+    /// `0x9B`: Store `native int` array element (`stelem.i`).
+    StElemI,
+    /// `0x9C`: Store `int8` / `bool` array element (`stelem.i1`).
+    StElemI1,
+    /// `0x9D`: Store `int16` array element (`stelem.i2`).
+    StElemI2,
+    /// `0x9E`: Store `int32` array element (`stelem.i4`).
+    StElemI4,
+    /// `0x9F`: Store `int64` array element (`stelem.i8`).
+    StElemI8,
+    /// `0xA2`: Store object reference array element (`stelem.ref`).
+    StElemRef,
     /// `0x2A`: Return from current method (`ret`).
     Ret,
 }
@@ -191,10 +241,16 @@ impl fmt::Display for Instruction {
             Self::CgtUn => f.write_str("cgt.un"),
             Self::Clt => f.write_str("clt"),
             Self::CltUn => f.write_str("clt.un"),
+            Self::ConvI1 => f.write_str("conv.i1"),
+            Self::ConvI2 => f.write_str("conv.i2"),
             Self::ConvI4 => f.write_str("conv.i4"),
             Self::ConvI8 => f.write_str("conv.i8"),
             Self::ConvU4 => f.write_str("conv.u4"),
             Self::ConvU8 => f.write_str("conv.u8"),
+            Self::ConvU2 => f.write_str("conv.u2"),
+            Self::ConvU1 => f.write_str("conv.u1"),
+            Self::ConvI => f.write_str("conv.i"),
+            Self::ConvU => f.write_str("conv.u"),
             Self::Br(d) => write!(f, "br {d:+}"),
             Self::BrFalse(d) => write!(f, "brfalse {d:+}"),
             Self::BrTrue(d) => write!(f, "brtrue {d:+}"),
@@ -211,10 +267,29 @@ impl fmt::Display for Instruction {
             Self::Call(tok) => write!(f, "call {tok}"),
             Self::CallVirt(tok) => write!(f, "callvirt {tok}"),
             Self::NewObj(tok) => write!(f, "newobj {tok}"),
+            Self::CastClass(tok) => write!(f, "castclass {tok}"),
+            Self::IsInst(tok) => write!(f, "isinst {tok}"),
             Self::LdFld(tok) => write!(f, "ldfld {tok}"),
             Self::StFld(tok) => write!(f, "stfld {tok}"),
             Self::LdSFld(tok) => write!(f, "ldsfld {tok}"),
             Self::StSFld(tok) => write!(f, "stsfld {tok}"),
+            Self::NewArr(tok) => write!(f, "newarr {tok}"),
+            Self::LdLen => f.write_str("ldlen"),
+            Self::LdElemI1 => f.write_str("ldelem.i1"),
+            Self::LdElemU1 => f.write_str("ldelem.u1"),
+            Self::LdElemI2 => f.write_str("ldelem.i2"),
+            Self::LdElemU2 => f.write_str("ldelem.u2"),
+            Self::LdElemI4 => f.write_str("ldelem.i4"),
+            Self::LdElemU4 => f.write_str("ldelem.u4"),
+            Self::LdElemI8 => f.write_str("ldelem.i8"),
+            Self::LdElemI => f.write_str("ldelem.i"),
+            Self::LdElemRef => f.write_str("ldelem.ref"),
+            Self::StElemI => f.write_str("stelem.i"),
+            Self::StElemI1 => f.write_str("stelem.i1"),
+            Self::StElemI2 => f.write_str("stelem.i2"),
+            Self::StElemI4 => f.write_str("stelem.i4"),
+            Self::StElemI8 => f.write_str("stelem.i8"),
+            Self::StElemRef => f.write_str("stelem.ref"),
             Self::Ret => f.write_str("ret"),
         }
     }
@@ -457,22 +532,50 @@ impl CilDecoder {
             0x66 => (Instruction::Not, 1),
 
             // Conversions
+            0x67 => (Instruction::ConvI1, 1),
+            0x68 => (Instruction::ConvI2, 1),
             0x69 => (Instruction::ConvI4, 1),
             0x6A => (Instruction::ConvI8, 1),
             0x6D => (Instruction::ConvU4, 1),
             0x6E => (Instruction::ConvU8, 1),
+            0xD1 => (Instruction::ConvU2, 1),
+            0xD2 => (Instruction::ConvU1, 1),
+            0xD3 => (Instruction::ConvI, 1),
+            0xE0 => (Instruction::ConvU, 1),
 
-            // Calls & fields/objects
+            // Calls, fields, objects, casts & 1D arrays
             0x28 => (Instruction::Call(read_token(code, offset, 1, opcode)?), 5),
             0x6F => (
                 Instruction::CallVirt(read_token(code, offset, 1, opcode)?),
                 5,
             ),
             0x73 => (Instruction::NewObj(read_token(code, offset, 1, opcode)?), 5),
+            0x74 => (
+                Instruction::CastClass(read_token(code, offset, 1, opcode)?),
+                5,
+            ),
+            0x75 => (Instruction::IsInst(read_token(code, offset, 1, opcode)?), 5),
             0x7B => (Instruction::LdFld(read_token(code, offset, 1, opcode)?), 5),
             0x7D => (Instruction::StFld(read_token(code, offset, 1, opcode)?), 5),
             0x7E => (Instruction::LdSFld(read_token(code, offset, 1, opcode)?), 5),
             0x80 => (Instruction::StSFld(read_token(code, offset, 1, opcode)?), 5),
+            0x8D => (Instruction::NewArr(read_token(code, offset, 1, opcode)?), 5),
+            0x8E => (Instruction::LdLen, 1),
+            0x90 => (Instruction::LdElemI1, 1),
+            0x91 => (Instruction::LdElemU1, 1),
+            0x92 => (Instruction::LdElemI2, 1),
+            0x93 => (Instruction::LdElemU2, 1),
+            0x94 => (Instruction::LdElemI4, 1),
+            0x95 => (Instruction::LdElemU4, 1),
+            0x96 => (Instruction::LdElemI8, 1),
+            0x97 => (Instruction::LdElemI, 1),
+            0x9A => (Instruction::LdElemRef, 1),
+            0x9B => (Instruction::StElemI, 1),
+            0x9C => (Instruction::StElemI1, 1),
+            0x9D => (Instruction::StElemI2, 1),
+            0x9E => (Instruction::StElemI4, 1),
+            0x9F => (Instruction::StElemI8, 1),
+            0xA2 => (Instruction::StElemRef, 1),
 
             // Two-byte 0xFE prefixed opcodes
             0xFE => decode_fe_prefixed(code, offset)?,
@@ -741,6 +844,98 @@ mod tests {
         assert_eq!(decoded[7].instruction, Instruction::BltUn(-8));
         assert_eq!(decoded[0].instruction.branch_delta(), Some(2));
         assert_eq!(decoded[6].instruction.branch_delta(), Some(-4));
+        Ok(())
+    }
+
+    #[test]
+    fn decodes_objects_fields_casts_and_1d_array_opcodes() -> Result<()> {
+        let tok_ctor = MetadataToken::from_raw(0x0600_0001);
+        let tok_virt = MetadataToken::from_raw(0x0600_0002);
+        let tok_instance_field = MetadataToken::from_raw(0x0400_0001);
+        let tok_static_field = MetadataToken::from_raw(0x0400_0002);
+        let tok_type = MetadataToken::from_raw(0x0200_0002);
+
+        let mut code = Vec::new();
+        for (op, tok) in [
+            (0x73u8, tok_ctor),
+            (0x6F, tok_virt),
+            (0x7B, tok_instance_field),
+            (0x7D, tok_instance_field),
+            (0x7E, tok_static_field),
+            (0x80, tok_static_field),
+            (0x74, tok_type),
+            (0x75, tok_type),
+            (0x8D, tok_type),
+        ] {
+            code.push(op);
+            code.extend_from_slice(&tok.raw().to_le_bytes());
+        }
+        code.extend_from_slice(&[
+            0x8E, // ldlen
+            0xD3, // conv.i
+            0xE0, // conv.u
+            0x67, // conv.i1
+            0x68, // conv.i2
+            0xD1, // conv.u2
+            0xD2, // conv.u1
+            0x90, // ldelem.i1
+            0x91, // ldelem.u1
+            0x92, // ldelem.i2
+            0x93, // ldelem.u2
+            0x94, // ldelem.i4
+            0x95, // ldelem.u4
+            0x96, // ldelem.i8
+            0x97, // ldelem.i
+            0x9A, // ldelem.ref
+            0x9B, // stelem.i
+            0x9C, // stelem.i1
+            0x9D, // stelem.i2
+            0x9E, // stelem.i4
+            0x9F, // stelem.i8
+            0xA2, // stelem.ref
+            0x2A, // ret
+        ]);
+
+        let decoded = CilDecoder::decode_all(&code)?;
+        let expected = [
+            Instruction::NewObj(tok_ctor),
+            Instruction::CallVirt(tok_virt),
+            Instruction::LdFld(tok_instance_field),
+            Instruction::StFld(tok_instance_field),
+            Instruction::LdSFld(tok_static_field),
+            Instruction::StSFld(tok_static_field),
+            Instruction::CastClass(tok_type),
+            Instruction::IsInst(tok_type),
+            Instruction::NewArr(tok_type),
+            Instruction::LdLen,
+            Instruction::ConvI,
+            Instruction::ConvU,
+            Instruction::ConvI1,
+            Instruction::ConvI2,
+            Instruction::ConvU2,
+            Instruction::ConvU1,
+            Instruction::LdElemI1,
+            Instruction::LdElemU1,
+            Instruction::LdElemI2,
+            Instruction::LdElemU2,
+            Instruction::LdElemI4,
+            Instruction::LdElemU4,
+            Instruction::LdElemI8,
+            Instruction::LdElemI,
+            Instruction::LdElemRef,
+            Instruction::StElemI,
+            Instruction::StElemI1,
+            Instruction::StElemI2,
+            Instruction::StElemI4,
+            Instruction::StElemI8,
+            Instruction::StElemRef,
+            Instruction::Ret,
+        ];
+        assert_eq!(decoded.len(), expected.len());
+        for (dec, exp) in decoded.iter().zip(expected) {
+            assert_eq!(dec.instruction, exp);
+            assert_ne!(dec.to_string(), "");
+        }
         Ok(())
     }
 

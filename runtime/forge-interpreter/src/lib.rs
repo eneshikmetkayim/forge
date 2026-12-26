@@ -1,48 +1,45 @@
 //! Clean-room `ECMA-335` Partition I & III stack-based `CIL` reference interpreter for
-//! `ForgeCLR` (`VS-004`).
+//! `ForgeCLR` (`VS-004` + `Phase 5A`).
 //!
 //! `forge-interpreter` executes decoded `CIL` bytecode purely in Rust using [`forge_pe`],
-//! [`forge_metadata`], and [`forge_cil`] without hosting or invoking Microsoft's `CoreCLR`.
+//! [`forge_metadata`], [`forge_cil`], [`forge_gc`], and [`forge_cts`] without hosting or
+//! invoking Microsoft's `CoreCLR`.
 //!
 //! # Architectural Boundaries
 //!
-//! - **Managed Heap Separation:** Managed strings and array placeholders live inside
-//!   [`ManagedHeap`] behind opaque [`HeapId`] handles ([`Value::ObjectRef`]), decoupling
-//!   managed object lifetimes from Rust stack ownership.
-//! - **Structured Runtime Errors:** All CLR runtime faults (division by zero, signed
-//!   overflow, stack underflow/overflow, invalid branch targets, unsupported opcodes or
-//!   external `MemberRef` targets, step/call-depth limits) return
-//!   [`forge_foundation::ForgeError`] in [`forge_foundation::ErrorDomain::Runtime`] rather
-//!   than using Rust `panic!`.
+//! - **Independent Precise GC Heap:** Managed strings, class instances, and 1D arrays live
+//!   inside [`GcHeap`] behind generational [`GcRef`] handles ([`Value::ObjectRef`]),
+//!   decoupling managed object lifetimes from Rust stack ownership with deterministic
+//!   non-moving mark-sweep collection and precise root scanning across call frames, static
+//!   fields, and interned string literals.
+//! - **CTS Object Model & Virtual Dispatch:** [`TypeTable`] and [`StaticStorage`] provide
+//!   deterministic single-inheritance instance field layouts, `VTable`-driven `callvirt`
+//!   dispatch, one-time `.cctor` execution, `isinst`/`castclass` checks, and bounds-checked
+//!   zero-based 1D arrays.
+//! - **Structured Runtime Errors:** All CLR runtime faults (null dereference, out-of-bounds
+//!   array access, negative array length, invalid cast, division by zero, signed overflow,
+//!   stack/call-depth/step limits) return [`forge_foundation::ForgeError`] in
+//!   [`forge_foundation::ErrorDomain::Runtime`] rather than using Rust `panic!`.
 //! - **Injectable Host I/O:** Managed `System.Console` intrinsics write through the
 //!   [`HostIo`] trait ([`StandardHostIo`] for real stdout, [`BufferedHostIo`] for tests).
 //!
-//! # Known Limitations (Phase 4 Prototype)
+//! # Known Limitations (Phase 5A)
 //!
-//! - **No GC Collection Cycle Yet:** [`ManagedHeap`] is a bounded non-moving handle-table
-//!   allocator; mark-sweep / generational collection arrives in Phase 5.
-//! - **No Managed Exception Handling Yet:** `try`/`catch`/`finally` exception tables
-//!   (`SEH`/`EH` clauses) and `throw`/`leave` opcodes are not yet implemented; runtime
-//!   faults surface directly as [`forge_foundation::ForgeError`].
-//! - **No Object Allocation, Fields, Generics, or Virtual Dispatch Yet:** `newobj`,
-//!   `callvirt`, `ldfld`/`stfld`, `ldsfld`/`stsfld`, instance methods (`HASTHIS`), and
-//!   generic instantiations fail deterministically with structured runtime errors.
-//! - **Limited Host Intrinsics:** Only static `System.Console` (`WriteLine` / `Write` for
-//!   empty, `string`, `int32`, `uint32`, `int64`, `uint64`, and `bool`) and
-//!   `System.String::Concat` (2-, 3-, and 4-string overloads) are dispatched; all other
-//!   external `MemberRef` calls fail with an explicit diagnostic naming the unsupported
-//!   symbol.
-//! - **Integer & Reference Stack Subset:** Floating-point (`r4`/`r8`), managed pointers
-//!   (`byref`), and arbitrary user-defined value types (`struct`) are not yet modeled.
+//! - **No Managed Exception Handling Yet (Phase 5B):** Two-pass `try`/`catch`/`finally` EH
+//!   clauses and `throw`/`leave` opcodes arrive in Phase 5B; runtime faults surface directly
+//!   as structured [`forge_foundation::ForgeError`] values.
+//! - **No Generics, Delegates, Boxing, or Multi-Dimensional Arrays Yet (Phase 5B):**
+//!   Generic instantiations (`MethodSpec`/`TypeSpec` generics), delegates, `box`/`unbox`,
+//!   and arbitrary user-defined `struct` value types are deferred to Phase 5B.
 //!
 //! # Examples
 //!
 //! ```
-//! use forge_interpreter::{ExecutionConfig, ManagedHeap, Value};
+//! use forge_interpreter::{ExecutionConfig, GcHeap, Value};
 //!
 //! # fn main() -> forge_foundation::Result<()> {
 //! let config = ExecutionConfig::new().with_max_steps(10_000).with_max_call_depth(32);
-//! let mut heap = ManagedHeap::new(config.max_heap_objects);
+//! let mut heap = GcHeap::new(config.gc_policy());
 //! let id = heap.alloc_string("ForgeCLR")?;
 //! let val = Value::ObjectRef(id);
 //! assert!(val.is_truthy());
@@ -64,9 +61,15 @@ mod io;
 mod tests;
 
 pub use config::{
-    DEFAULT_MAX_CALL_DEPTH, DEFAULT_MAX_HEAP_OBJECTS, DEFAULT_MAX_STEPS, ExecutionConfig,
+    DEFAULT_GC_COLLECTION_THRESHOLD, DEFAULT_MAX_CALL_DEPTH, DEFAULT_MAX_HEAP_OBJECTS,
+    DEFAULT_MAX_STEPS, ExecutionConfig,
 };
 pub use engine::{Interpreter, MethodExecutionResult};
-pub use frame::CallFrame;
-pub use heap::{HeapId, ManagedHeap, ManagedObject, Value};
+pub use forge_cts::{StaticStorage, TypeTable};
+pub use forge_gc::{
+    ArrayElementKind, GcCycleReport, GcHeap, GcPolicy, GcRef, GcStats, HeapObject, ManagedValue,
+    TypeId,
+};
+pub use frame::{CallFrame, FrameCompletion};
+pub use heap::Value;
 pub use io::{BufferedHostIo, HostIo, PLATFORM_NEWLINE, StandardHostIo};

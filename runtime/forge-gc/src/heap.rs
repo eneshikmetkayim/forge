@@ -1,0 +1,827 @@
+//! Non-moving mark-sweep managed heap implementation with generational handles,
+//! precise reference tracing, and deterministic collection statistics.
+
+use forge_foundation::{ForgeError, Result};
+
+use crate::types::{ArrayElementKind, GcRef, HeapObject, ManagedValue, TypeId};
+
+/// Default maximum number of live objects allowed in [`GcHeap`].
+pub const DEFAULT_MAX_HEAP_OBJECTS: usize = 65_536;
+/// Default allocation count between automatic GC trigger recommendations.
+pub const DEFAULT_COLLECTION_THRESHOLD: usize = 512;
+
+/// Garbage collection policy governing heap capacity and automatic trigger thresholds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GcPolicy {
+    /// Maximum number of simultaneously live objects permitted on the heap.
+    pub max_heap_objects: usize,
+    /// Number of allocations since the last collection after which
+    /// [`GcHeap::should_collect`] returns `true`. `None` disables threshold triggers
+    /// (manual collections only).
+    pub collection_threshold: Option<usize>,
+}
+
+impl Default for GcPolicy {
+    fn default() -> Self {
+        Self {
+            max_heap_objects: DEFAULT_MAX_HEAP_OBJECTS,
+            collection_threshold: Some(DEFAULT_COLLECTION_THRESHOLD),
+        }
+    }
+}
+
+impl GcPolicy {
+    /// Creates a new [`GcPolicy`] with default limits and automatic threshold.
+    pub const fn new() -> Self {
+        Self {
+            max_heap_objects: DEFAULT_MAX_HEAP_OBJECTS,
+            collection_threshold: Some(DEFAULT_COLLECTION_THRESHOLD),
+        }
+    }
+
+    /// Sets the maximum number of live managed objects.
+    #[must_use]
+    pub const fn with_max_heap_objects(mut self, max_heap_objects: usize) -> Self {
+        self.max_heap_objects = max_heap_objects;
+        self
+    }
+
+    /// Sets the allocation count threshold for automatic collection triggers.
+    #[must_use]
+    pub const fn with_collection_threshold(mut self, threshold: Option<usize>) -> Self {
+        self.collection_threshold = threshold;
+        self
+    }
+}
+
+/// Cumulative observable statistics for a [`GcHeap`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct GcStats {
+    /// Total number of managed object allocations performed over the heap's lifetime.
+    pub total_allocations: u64,
+    /// Current number of live (reachable / allocated) managed objects on the heap.
+    pub live_objects: usize,
+    /// Total number of mark-sweep collection cycles executed.
+    pub collections_run: u64,
+    /// Total number of unreachable objects reclaimed across all collection cycles.
+    pub total_reclaimed: u64,
+    /// Peak number of simultaneously live objects observed.
+    pub peak_live_objects: usize,
+}
+
+/// Summary report returned by a single [`GcHeap::collect`] mark-sweep cycle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GcCycleReport {
+    /// Number of root handles provided to this collection cycle.
+    pub roots_scanned: usize,
+    /// Number of unique live objects marked reachable from `roots`.
+    pub marked_objects: usize,
+    /// Number of unreachable objects swept and reclaimed during this cycle.
+    pub reclaimed_objects: usize,
+    /// Number of live objects remaining on the heap immediately after sweep.
+    pub live_after: usize,
+}
+
+#[derive(Debug, Clone)]
+struct Slot {
+    generation: u32,
+    object: Option<HeapObject>,
+}
+
+const fn next_generation(current: u32) -> u32 {
+    let next = current.wrapping_add(1);
+    if next == 0 { 1 } else { next }
+}
+
+/// Deterministic non-moving mark-sweep managed heap with generational [`GcRef`] handles.
+#[derive(Debug, Clone)]
+pub struct GcHeap {
+    policy: GcPolicy,
+    slots: Vec<Slot>,
+    free_list: Vec<u32>,
+    stats: GcStats,
+    allocations_since_last_gc: usize,
+}
+
+impl Default for GcHeap {
+    fn default() -> Self {
+        Self::new(GcPolicy::default())
+    }
+}
+
+impl GcHeap {
+    /// Creates an empty [`GcHeap`] configured with `policy`.
+    pub const fn new(policy: GcPolicy) -> Self {
+        Self {
+            policy,
+            slots: Vec::new(),
+            free_list: Vec::new(),
+            stats: GcStats {
+                total_allocations: 0,
+                live_objects: 0,
+                collections_run: 0,
+                total_reclaimed: 0,
+                peak_live_objects: 0,
+            },
+            allocations_since_last_gc: 0,
+        }
+    }
+
+    /// Creates an empty [`GcHeap`] with the specified maximum live object count and
+    /// default automatic collection threshold.
+    pub const fn with_max_objects(max_heap_objects: usize) -> Self {
+        Self::new(GcPolicy::new().with_max_heap_objects(max_heap_objects))
+    }
+
+    /// Returns the active [`GcPolicy`].
+    pub const fn policy(&self) -> GcPolicy {
+        self.policy
+    }
+
+    /// Replaces the active [`GcPolicy`].
+    pub const fn set_policy(&mut self, policy: GcPolicy) {
+        self.policy = policy;
+    }
+
+    /// Returns current cumulative [`GcStats`].
+    pub const fn stats(&self) -> GcStats {
+        self.stats
+    }
+
+    /// Returns the number of currently live objects on the heap.
+    pub const fn len(&self) -> usize {
+        self.stats.live_objects
+    }
+
+    /// Returns `true` if no live objects currently exist on the heap.
+    pub const fn is_empty(&self) -> bool {
+        self.stats.live_objects == 0
+    }
+
+    /// Returns `true` if the heap has reached its configured allocation threshold or
+    /// capacity limit and the runtime should trigger [`Self::collect`] at the next
+    /// safepoint.
+    pub const fn should_collect(&self) -> bool {
+        if self.stats.live_objects >= self.policy.max_heap_objects
+            && self.policy.max_heap_objects > 0
+        {
+            return true;
+        }
+        match self.policy.collection_threshold {
+            Some(threshold) if threshold > 0 => self.allocations_since_last_gc >= threshold,
+            _ => false,
+        }
+    }
+
+    /// Returns `true` if `r` currently refers to a live object with matching generation.
+    pub fn is_live(&self, r: GcRef) -> bool {
+        self.resolve_slot(r).is_ok()
+    }
+
+    /// Allocates an immutable managed `System.String` on the heap.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] in [`forge_foundation::ErrorDomain::Runtime`] if the heap
+    /// has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_string(&mut self, value: impl Into<String>) -> Result<GcRef> {
+        self.alloc(HeapObject::String(value.into()))
+    }
+
+    /// Allocates a managed class instance with `type_id` and initial `fields`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] in [`forge_foundation::ErrorDomain::Runtime`] if the heap
+    /// has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_instance(&mut self, type_id: TypeId, fields: Vec<ManagedValue>) -> Result<GcRef> {
+        self.alloc(HeapObject::Instance { type_id, fields })
+    }
+
+    /// Allocates a zero-based 1D managed array of `length` elements initialized to
+    /// `element_kind.default_value()`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] in [`forge_foundation::ErrorDomain::Runtime`] if the heap
+    /// has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_array(&mut self, element_kind: ArrayElementKind, length: usize) -> Result<GcRef> {
+        let elements = vec![element_kind.default_value(); length];
+        self.alloc(HeapObject::Array {
+            element_kind,
+            elements,
+        })
+    }
+
+    /// Allocates a zero-based 1D managed array with caller-supplied `elements`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] in [`forge_foundation::ErrorDomain::Runtime`] if the heap
+    /// has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_array_with_elements(
+        &mut self,
+        element_kind: ArrayElementKind,
+        elements: Vec<ManagedValue>,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::Array {
+            element_kind,
+            elements,
+        })
+    }
+
+    /// Returns a shared reference to the live [`HeapObject`] referenced by `r`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] in [`forge_foundation::ErrorDomain::Runtime`] if `r` is
+    /// stale, swept, or out of bounds.
+    pub fn get(&self, r: GcRef) -> Result<&HeapObject> {
+        let idx = self.resolve_slot(r)?;
+        self.slots[idx].object.as_ref().ok_or_else(|| {
+            ForgeError::runtime(505, format!("dangling or swept managed handle {r}"))
+        })
+    }
+
+    /// Returns a mutable reference to the live [`HeapObject`] referenced by `r`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] in [`forge_foundation::ErrorDomain::Runtime`] if `r` is
+    /// stale, swept, or out of bounds.
+    pub fn get_mut(&mut self, r: GcRef) -> Result<&mut HeapObject> {
+        let idx = self.resolve_slot(r)?;
+        self.slots[idx].object.as_mut().ok_or_else(|| {
+            ForgeError::runtime(505, format!("dangling or swept managed handle {r}"))
+        })
+    }
+
+    /// Returns the runtime [`TypeId`] of the live object referenced by `r`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid or stale.
+    pub fn object_type_id(&self, r: GcRef) -> Result<TypeId> {
+        Ok(self.get(r)?.runtime_type_id())
+    }
+
+    /// Looks up a managed `System.String` by its [`GcRef`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] in [`forge_foundation::ErrorDomain::Runtime`] if `r` is
+    /// stale/invalid or does not refer to a [`HeapObject::String`].
+    pub fn get_string(&self, r: GcRef) -> Result<&str> {
+        match self.get(r)? {
+            HeapObject::String(s) => Ok(s.as_str()),
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a System.String"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Reads instance field `field_index` from the [`HeapObject::Instance`] referenced by `r`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid, not an instance, or `field_index` is out
+    /// of bounds.
+    pub fn get_field(&self, r: GcRef, field_index: usize) -> Result<ManagedValue> {
+        match self.get(r)? {
+            HeapObject::Instance { type_id, fields } => {
+                fields.get(field_index).copied().ok_or_else(|| {
+                    ForgeError::runtime(
+                        507,
+                        format!(
+                            "field slot {field_index} out of bounds on instance {r} ({type_id})"
+                        ),
+                    )
+                    .with_context(format!("field_count={}", fields.len()))
+                })
+            }
+            other => Err(ForgeError::runtime(
+                507,
+                format!("cannot read field slot {field_index} on non-instance {r}"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Writes `value` into instance field `field_index` of the [`HeapObject::Instance`]
+    /// referenced by `r`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid, not an instance, or `field_index` is out
+    /// of bounds.
+    pub fn set_field(&mut self, r: GcRef, field_index: usize, value: ManagedValue) -> Result<()> {
+        match self.get_mut(r)? {
+            HeapObject::Instance { type_id, fields } => {
+                let type_id = *type_id;
+                let field_count = fields.len();
+                let slot = fields.get_mut(field_index).ok_or_else(|| {
+                    ForgeError::runtime(
+                        507,
+                        format!(
+                            "field slot {field_index} out of bounds on instance {r} ({type_id})"
+                        ),
+                    )
+                    .with_context(format!("field_count={field_count}"))
+                })?;
+                *slot = value;
+                Ok(())
+            }
+            other => Err(ForgeError::runtime(
+                507,
+                format!("cannot write field slot {field_index} on non-instance {r}"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Returns the element kind and length of the [`HeapObject::Array`] referenced by `r`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid or does not refer to an array.
+    pub fn array_info(&self, r: GcRef) -> Result<(ArrayElementKind, usize)> {
+        match self.get(r)? {
+            HeapObject::Array {
+                element_kind,
+                elements,
+            } => Ok((*element_kind, elements.len())),
+            other => Err(
+                ForgeError::runtime(506, format!("managed object {r} is not an array"))
+                    .with_context(format!("actual_type={}", other.runtime_type_id())),
+            ),
+        }
+    }
+
+    /// Reads element `index` from the [`HeapObject::Array`] referenced by `r`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid, not an array, or `index` is out of bounds.
+    pub fn get_array_element(
+        &self,
+        r: GcRef,
+        index: usize,
+    ) -> Result<(ArrayElementKind, ManagedValue)> {
+        match self.get(r)? {
+            HeapObject::Array {
+                element_kind,
+                elements,
+            } => {
+                let val = elements.get(index).copied().ok_or_else(|| {
+                    ForgeError::runtime(
+                        542,
+                        format!(
+                            "System.IndexOutOfRangeException: array index {index} out of bounds (length={})",
+                            elements.len()
+                        ),
+                    )
+                    .with_context(format!("array={r}"))
+                })?;
+                Ok((*element_kind, val))
+            }
+            other => Err(
+                ForgeError::runtime(506, format!("managed object {r} is not an array"))
+                    .with_context(format!("actual_type={}", other.runtime_type_id())),
+            ),
+        }
+    }
+
+    /// Writes `value` into element `index` of the [`HeapObject::Array`] referenced by `r`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid, not an array, or `index` is out of bounds.
+    pub fn set_array_element(&mut self, r: GcRef, index: usize, value: ManagedValue) -> Result<()> {
+        match self.get_mut(r)? {
+            HeapObject::Array { elements, .. } => {
+                let len = elements.len();
+                let slot = elements.get_mut(index).ok_or_else(|| {
+                    ForgeError::runtime(
+                        542,
+                        format!(
+                            "System.IndexOutOfRangeException: array index {index} out of bounds (length={len})"
+                        ),
+                    )
+                    .with_context(format!("array={r}"))
+                })?;
+                *slot = value;
+                Ok(())
+            }
+            other => Err(
+                ForgeError::runtime(506, format!("managed object {r} is not an array"))
+                    .with_context(format!("actual_type={}", other.runtime_type_id())),
+            ),
+        }
+    }
+
+    /// Returns every outgoing [`GcRef`] directly referenced by the live object `r`
+    /// (visiting all [`ManagedValue::Object`] entries in `Instance.fields` and
+    /// `Array.elements`).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid or stale.
+    pub fn trace_references(&self, r: GcRef) -> Result<Vec<GcRef>> {
+        let mut refs = Vec::new();
+        Self::push_child_references(self.get(r)?, &mut refs);
+        Ok(refs)
+    }
+
+    /// Runs a complete deterministic **non-moving Mark-Sweep** garbage collection cycle
+    /// starting strictly from the precise `roots` set.
+    ///
+    /// All objects unreachable from `roots`—including cyclic object graphs (`A <-> B`)—are
+    /// swept, their slot generation tags are incremented to invalidate stale handles, and
+    /// their slots are returned to the free list for reuse.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] in [`forge_foundation::ErrorDomain::Runtime`] if any root
+    /// or traced heap reference is stale or invalid (exposing root-tracking bugs
+    /// deterministically).
+    pub fn collect(&mut self, roots: &[GcRef]) -> Result<GcCycleReport> {
+        let slot_count = self.slots.len();
+        let mut marked = vec![false; slot_count];
+        let mut worklist = Vec::with_capacity(roots.len());
+        let mut marked_objects = 0usize;
+
+        for &root in roots {
+            let idx = self.resolve_slot(root)?;
+            if !marked[idx] {
+                marked[idx] = true;
+                marked_objects += 1;
+                worklist.push(idx);
+            }
+        }
+
+        // Iterative mark traversal (safe for arbitrarily deep reference chains).
+        let mut child_buf = Vec::new();
+        while let Some(idx) = worklist.pop() {
+            child_buf.clear();
+            if let Some(obj) = &self.slots[idx].object {
+                Self::push_child_references(obj, &mut child_buf);
+            }
+            for child in &child_buf {
+                let child_idx = self.resolve_slot(*child)?;
+                if !marked[child_idx] {
+                    marked[child_idx] = true;
+                    marked_objects += 1;
+                    worklist.push(child_idx);
+                }
+            }
+        }
+
+        // Deterministic sweep phase.
+        let mut reclaimed_objects = 0usize;
+        for (idx, slot) in self.slots.iter_mut().enumerate() {
+            if slot.object.is_some() && !marked[idx] {
+                slot.object = None;
+                slot.generation = next_generation(slot.generation);
+                if let Ok(slot_u32) = u32::try_from(idx) {
+                    self.free_list.push(slot_u32);
+                }
+                reclaimed_objects += 1;
+            }
+        }
+
+        self.stats.live_objects = marked_objects;
+        self.stats.collections_run = self.stats.collections_run.saturating_add(1);
+        self.stats.total_reclaimed = self
+            .stats
+            .total_reclaimed
+            .saturating_add(u64::try_from(reclaimed_objects).unwrap_or(u64::MAX));
+        self.allocations_since_last_gc = 0;
+
+        Ok(GcCycleReport {
+            roots_scanned: roots.len(),
+            marked_objects,
+            reclaimed_objects,
+            live_after: marked_objects,
+        })
+    }
+
+    fn alloc(&mut self, obj: HeapObject) -> Result<GcRef> {
+        if self.stats.live_objects >= self.policy.max_heap_objects {
+            return Err(
+                ForgeError::runtime(503, "managed heap object allocation limit exceeded")
+                    .with_context(format!(
+                        "live_objects={}, max_heap_objects={}",
+                        self.stats.live_objects, self.policy.max_heap_objects
+                    )),
+            );
+        }
+
+        let gc_ref = if let Some(slot_u32) = self.free_list.pop() {
+            let idx = usize::try_from(slot_u32)
+                .map_err(|_| ForgeError::runtime(503, "GC free slot index exceeds usize"))?;
+            let slot = self.slots.get_mut(idx).ok_or_else(|| {
+                ForgeError::runtime(503, "GC internal error: free-list index out of range")
+            })?;
+            slot.object = Some(obj);
+            GcRef::new(slot_u32, slot.generation)
+        } else {
+            let slot_u32 = u32::try_from(self.slots.len()).map_err(|_| {
+                ForgeError::runtime(503, "managed heap handle space exhausted (exceeds u32)")
+            })?;
+            self.slots.push(Slot {
+                generation: 1,
+                object: Some(obj),
+            });
+            GcRef::new(slot_u32, 1)
+        };
+
+        self.stats.total_allocations = self.stats.total_allocations.saturating_add(1);
+        self.stats.live_objects += 1;
+        if self.stats.live_objects > self.stats.peak_live_objects {
+            self.stats.peak_live_objects = self.stats.live_objects;
+        }
+        self.allocations_since_last_gc = self.allocations_since_last_gc.saturating_add(1);
+
+        Ok(gc_ref)
+    }
+
+    fn resolve_slot(&self, r: GcRef) -> Result<usize> {
+        if r.generation() == 0 {
+            return Err(ForgeError::runtime(
+                504,
+                format!("invalid zero-generation managed handle {r}"),
+            ));
+        }
+        let idx = usize::try_from(r.slot())
+            .map_err(|_| ForgeError::runtime(504, "GcRef slot index exceeds platform usize"))?;
+        let slot = self.slots.get(idx).ok_or_else(|| {
+            ForgeError::runtime(505, format!("out-of-bounds managed handle {r}"))
+                .with_context(format!("slot_count={}", self.slots.len()))
+        })?;
+        if slot.generation != r.generation() || slot.object.is_none() {
+            return Err(ForgeError::runtime(
+                505,
+                format!(
+                    "stale or dangling managed handle {r} (slot generation={})",
+                    slot.generation
+                ),
+            ));
+        }
+        Ok(idx)
+    }
+
+    fn push_child_references(obj: &HeapObject, out: &mut Vec<GcRef>) {
+        match obj {
+            HeapObject::String(_) => {}
+            HeapObject::Instance { fields, .. } => {
+                for val in fields {
+                    if let ManagedValue::Object(child) = val {
+                        out.push(*child);
+                    }
+                }
+            }
+            HeapObject::Array { elements, .. } => {
+                for val in elements {
+                    if let ManagedValue::Object(child) = val {
+                        out.push(*child);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use forge_foundation::ErrorDomain;
+
+    use super::*;
+
+    #[test]
+    fn reclaims_unreachable_cyclic_graphs_and_preserves_rooted_cycles() -> Result<()> {
+        let mut heap = GcHeap::new(GcPolicy::default());
+        let node_ty = TypeId::from_raw(TypeId::FIRST_USER_TYPE_ID);
+
+        // Unreachable 2-cycle: u1 <-> u2
+        let u1 = heap.alloc_instance(node_ty, vec![ManagedValue::I32(10), ManagedValue::Null])?;
+        let u2 = heap.alloc_instance(
+            node_ty,
+            vec![ManagedValue::I32(20), ManagedValue::Object(u1)],
+        )?;
+        heap.set_field(u1, 1, ManagedValue::Object(u2))?;
+
+        // Unreachable 3-cycle: c1 -> c2 -> c3 -> c1
+        let c1 = heap.alloc_instance(node_ty, vec![ManagedValue::I32(1), ManagedValue::Null])?;
+        let c2 = heap.alloc_instance(
+            node_ty,
+            vec![ManagedValue::I32(2), ManagedValue::Object(c1)],
+        )?;
+        let c3 = heap.alloc_instance(
+            node_ty,
+            vec![ManagedValue::I32(3), ManagedValue::Object(c2)],
+        )?;
+        heap.set_field(c1, 1, ManagedValue::Object(c3))?;
+
+        // Rooted 2-cycle: r1 <-> r2
+        let r1 = heap.alloc_instance(node_ty, vec![ManagedValue::I32(101), ManagedValue::Null])?;
+        let r2 = heap.alloc_instance(
+            node_ty,
+            vec![ManagedValue::I32(202), ManagedValue::Object(r1)],
+        )?;
+        heap.set_field(r1, 1, ManagedValue::Object(r2))?;
+
+        assert_eq!(heap.len(), 7);
+        assert_eq!(heap.trace_references(r1)?, vec![r2]);
+        assert_eq!(heap.trace_references(r2)?, vec![r1]);
+
+        let report = heap.collect(&[r1])?;
+        assert_eq!(report.roots_scanned, 1);
+        assert_eq!(report.marked_objects, 2);
+        assert_eq!(report.reclaimed_objects, 5);
+        assert_eq!(report.live_after, 2);
+        assert_eq!(heap.stats().collections_run, 1);
+        assert_eq!(heap.stats().total_reclaimed, 5);
+
+        // Rooted cycle remains completely intact.
+        assert_eq!(heap.get_field(r1, 0)?, ManagedValue::I32(101));
+        assert_eq!(heap.get_field(r2, 0)?, ManagedValue::I32(202));
+        assert_eq!(heap.get_field(r1, 1)?, ManagedValue::Object(r2));
+        assert_eq!(heap.get_field(r2, 1)?, ManagedValue::Object(r1));
+
+        // Unreachable cycle handles are rejected deterministically as stale/dangling.
+        for dead in [u1, u2, c1, c2, c3] {
+            assert!(!heap.is_live(dead));
+            let err = heap.get(dead).err();
+            assert!(err.is_some());
+            if let Some(err) = err {
+                assert_eq!(err.domain(), ErrorDomain::Runtime);
+                assert!(err.message().contains("stale or dangling"));
+            }
+        }
+
+        // Reusing swept slots bumps generation so old GcRef still fails deterministically!
+        let reused = heap.alloc_string("slot-reused")?;
+        assert_eq!(heap.get_string(reused)?, "slot-reused");
+        for dead in [u1, u2, c1, c2, c3] {
+            assert!(heap.get(dead).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn traces_deep_chains_without_stack_overflow() -> Result<()> {
+        let mut heap = GcHeap::new(
+            GcPolicy::new()
+                .with_max_heap_objects(20_000)
+                .with_collection_threshold(None),
+        );
+        let node_ty = TypeId::from_raw(TypeId::FIRST_USER_TYPE_ID);
+
+        // Build a 6,000-node linked chain.
+        let chain_len: i32 = 6_000;
+        let mut chain_top = ManagedValue::Null;
+        for i in 0..chain_len {
+            let node = heap.alloc_instance(node_ty, vec![ManagedValue::I32(i), chain_top])?;
+            chain_top = ManagedValue::Object(node);
+        }
+        let Some(top_ref) = chain_top.as_gc_ref() else {
+            return Err(ForgeError::runtime(599, "expected non-null chain head"));
+        };
+
+        // Also allocate 2,000 unrooted garbage strings.
+        for i in 0..2_000 {
+            let _ = heap.alloc_string(format!("garbage-{i}"))?;
+        }
+
+        let report = heap.collect(&[top_ref])?;
+        assert_eq!(report.marked_objects, 6_000);
+        assert_eq!(report.reclaimed_objects, 2_000);
+        assert_eq!(report.live_after, 6_000);
+
+        // Walk the entire chain and verify every field value remained intact.
+        let mut cursor = Some(top_ref);
+        let mut expected = chain_len - 1;
+        while let Some(curr) = cursor {
+            assert_eq!(heap.get_field(curr, 0)?, ManagedValue::I32(expected));
+            cursor = heap.get_field(curr, 1)?.as_gc_ref();
+            expected -= 1;
+        }
+        assert_eq!(expected, -1);
+
+        // Drop the head root and verify all 6,000 nodes are reclaimed.
+        let sweep_all = heap.collect(&[])?;
+        assert_eq!(sweep_all.reclaimed_objects, 6_000);
+        assert_eq!(sweep_all.live_after, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn traces_arrays_of_objects_and_survives_repeated_stress_cycles() -> Result<()> {
+        let mut heap = GcHeap::new(
+            GcPolicy::new()
+                .with_max_heap_objects(512)
+                .with_collection_threshold(Some(128)),
+        );
+        let item_ty = TypeId::from_raw(TypeId::FIRST_USER_TYPE_ID);
+
+        // Keep an array of 32 rooted objects alive while churning 4,000 cyclic garbage pairs.
+        let live_arr = heap.alloc_array(ArrayElementKind::Object(item_ty), 32)?;
+        for idx in 0..32usize {
+            let label = heap.alloc_string(format!("item-{idx}"))?;
+            let id_i32 = i32::try_from(idx).unwrap_or(0);
+            let item = heap.alloc_instance(
+                item_ty,
+                vec![
+                    ManagedValue::I32(id_i32 * 10),
+                    ManagedValue::Bool(idx % 2 == 0),
+                    ManagedValue::Object(label),
+                ],
+            )?;
+            heap.set_array_element(live_arr, idx, ManagedValue::Object(item))?;
+        }
+
+        // Total live so far: 1 array + 32 items + 32 strings = 65 objects.
+        assert_eq!(heap.len(), 65);
+
+        for round in 0..2_000i32 {
+            if heap.should_collect() {
+                let report = heap.collect(&[live_arr])?;
+                assert_eq!(report.live_after, 65);
+                assert!(report.reclaimed_objects > 0);
+            }
+            let a =
+                heap.alloc_instance(item_ty, vec![ManagedValue::I32(round), ManagedValue::Null])?;
+            let b = heap.alloc_instance(
+                item_ty,
+                vec![ManagedValue::I32(-round), ManagedValue::Object(a)],
+            )?;
+            heap.set_field(a, 1, ManagedValue::Object(b))?;
+        }
+
+        let final_report = heap.collect(&[live_arr])?;
+        assert_eq!(final_report.live_after, 65);
+
+        let stats = heap.stats();
+        assert_eq!(stats.total_allocations, 65 + 4_000);
+        assert_eq!(stats.live_objects, 65);
+        assert_eq!(stats.total_reclaimed, 4_000);
+        assert!(stats.collections_run >= 30);
+
+        // Verify every element in the rooted array kept its exact field values and strings.
+        for idx in 0..32usize {
+            let (kind, val) = heap.get_array_element(live_arr, idx)?;
+            assert_eq!(kind, ArrayElementKind::Object(item_ty));
+            let Some(item_ref) = val.as_gc_ref() else {
+                return Err(ForgeError::runtime(599, "expected live item in array"));
+            };
+            let id_i32 = i32::try_from(idx).unwrap_or(0);
+            assert_eq!(heap.get_field(item_ref, 0)?, ManagedValue::I32(id_i32 * 10));
+            assert_eq!(
+                heap.get_field(item_ref, 1)?,
+                ManagedValue::Bool(idx % 2 == 0)
+            );
+            let Some(str_ref) = heap.get_field(item_ref, 2)?.as_gc_ref() else {
+                return Err(ForgeError::runtime(599, "expected live label string"));
+            };
+            assert_eq!(heap.get_string(str_ref)?, format!("item-{idx}"));
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn enforces_max_heap_objects_and_detects_invalid_roots() -> Result<()> {
+        let mut heap = GcHeap::new(
+            GcPolicy::new()
+                .with_max_heap_objects(2)
+                .with_collection_threshold(None),
+        );
+        let a = heap.alloc_string("one")?;
+        let b = heap.alloc_string("two")?;
+        let oom = heap.alloc_string("three").err();
+        assert!(oom.is_some());
+        if let Some(err) = oom {
+            assert_eq!(err.domain(), ErrorDomain::Runtime);
+            assert!(err.message().contains("allocation limit"));
+        }
+
+        // Sweep `b`, leaving `a` live.
+        let report = heap.collect(&[a])?;
+        assert_eq!(report.reclaimed_objects, 1);
+
+        // Passing stale `b` as a root fails deterministically.
+        let stale_root = heap.collect(&[b]).err();
+        assert!(stale_root.is_some());
+        if let Some(err) = stale_root {
+            assert_eq!(err.domain(), ErrorDomain::Runtime);
+            assert!(err.message().contains("stale or dangling"));
+        }
+
+        // Re-allocation succeeds after sweep.
+        let c = heap.alloc_string("three")?;
+        assert_eq!(heap.get_string(c)?, "three");
+        Ok(())
+    }
+}
