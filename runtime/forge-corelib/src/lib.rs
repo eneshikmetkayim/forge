@@ -1,0 +1,496 @@
+//! Clean-room `CoreLib` / Base Class Library (`BCL`) intrinsic runtime for `ForgeCLR`
+//! (`Phase 6A`).
+//!
+//! `forge-corelib` consolidates managed BCL intrinsics into clean, independently testable
+//! modules without bloating `forge-interpreter`:
+//!
+//! - [`System.String`]: `Length`, `Concat`, `Equals`, `op_Equality`/`op_Inequality`,
+//!   `Contains`, `StartsWith`, `EndsWith`, `Substring` (UTF-16 bounds-checked),
+//!   `ToUpperInvariant`, `ToLowerInvariant`, `Trim`, `IndexOf`, `get_Chars`,
+//!   `IsNullOrEmpty`, and `IsNullOrWhiteSpace`.
+//! - [`System.Text.StringBuilder`]: GC-heap-backed mutable builder (`.ctor()`,
+//!   `.ctor(string)`, `.ctor(int)`, `Append` overloads, `AppendLine`, `get_Length`,
+//!   `Clear`, `ToString`).
+//! - [`System.Collections.Generic.List<T>`]: GC-traced growable generic list (`.ctor()`,
+//!   `.ctor(int)`, `Add`, `get_Count`, `get_Item`, `set_Item`, `Contains`, `RemoveAt`,
+//!   `Clear`).
+//! - [`System.Threading.Monitor`]: Re-entrant object monitor synchronization wired to
+//!   [`forge_threading::MonitorTable`] (`Enter(object)`, `Enter(object, ref bool)`,
+//!   `Exit(object)`, `IsEntered(object)`).
+//! - [`System.Math`]: `Abs`, `Min`, `Max`, and `Clamp` for `int` and `long`.
+//! - [`System.Environment`]: `NewLine` and `CurrentManagedThreadId`.
+//! - [`System.Console`] & [`System.Object`]: `Write`/`WriteLine` overloads,
+//!   `Object.ToString`, `Object.ReferenceEquals`, and `Object.Equals`.
+//!
+//! All runtime faults (such as `ArgumentNullException`, `ArgumentOutOfRangeException`,
+//! `SynchronizationLockException`, `NullReferenceException`, and `OverflowException`)
+//! are returned via [`CoreLibOutcome::Thrown`] so the interpreter dispatches them through
+//! `forge-eh`'s genuine two-pass managed exception engine.
+//!
+//! # Examples
+//!
+//! ```
+//! use forge_corelib::{CoreValue, PLATFORM_NEWLINE};
+//! use forge_gc::ManagedValue;
+//!
+//! assert!(!PLATFORM_NEWLINE.is_empty());
+//! assert_eq!(CoreValue::from_managed(ManagedValue::Bool(true)), CoreValue::I32(1));
+//! assert_eq!(CoreValue::from_managed(ManagedValue::I32(42)), CoreValue::I32(42));
+//! ```
+
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+
+mod console;
+mod environment;
+mod list;
+mod math;
+mod monitor;
+mod object;
+mod string;
+mod string_builder;
+
+#[cfg(test)]
+mod tests;
+
+use core::fmt;
+
+use forge_cts::TypeTable;
+use forge_eh::BuiltInExceptionKind;
+use forge_foundation::{ForgeError, Result};
+use forge_gc::{ArrayElementKind, GcHeap, GcRef, ManagedValue, TypeId};
+use forge_metadata::{ElementType, MetadataToken, MethodSig};
+use forge_threading::{ManagedThreadId, MonitorTable};
+
+pub use object::{default_object_to_string, format_boxed_value};
+
+/// Platform-native line terminator matching `.NET 10 LTS` (`System.Environment.NewLine`):
+/// `"\r\n"` on Windows and `"\n"` on Unix-like platforms.
+pub const PLATFORM_NEWLINE: &str = if cfg!(windows) { "\r\n" } else { "\n" };
+
+/// Managed address target for byref intrinsic parameters (for example `ref bool lockTaken`
+/// in `System.Threading.Monitor::Enter(object, ref bool)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ByRefTarget {
+    /// Local variable slot in the active call frame (`ldloca` / `ldloca.s`).
+    Local(u16),
+    /// Argument slot in the active call frame (`ldarga` / `ldarga.s`).
+    Arg(u16),
+}
+
+/// Evaluation-stack value passed across the `forge-interpreter` <-> `forge-corelib` boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CoreValue {
+    /// 32-bit integer value (`int32`, `uint32`, `bool`, `char`, and narrower integers).
+    I32(i32),
+    /// 64-bit integer value (`int64`, `uint64`, `nint`, `nuint`).
+    I64(i64),
+    /// Null managed object reference.
+    Null,
+    /// Live managed heap object handle.
+    ObjectRef(GcRef),
+    /// Managed byref pointer to a local or argument slot in the active frame.
+    ByRef(ByRefTarget),
+}
+
+impl CoreValue {
+    /// Converts a [`ManagedValue`] to its stack [`CoreValue`] representation.
+    pub const fn from_managed(value: ManagedValue) -> Self {
+        match value {
+            ManagedValue::Null => Self::Null,
+            ManagedValue::I32(v) => Self::I32(v),
+            ManagedValue::I64(v) => Self::I64(v),
+            ManagedValue::Bool(b) => Self::I32(if b { 1 } else { 0 }),
+            ManagedValue::Object(r) => Self::ObjectRef(r),
+        }
+    }
+
+    /// Converts this [`CoreValue`] into a [`ManagedValue`] for storage in a slot of `element_type`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `self` is incompatible with `element_type`.
+    pub fn into_managed(self, element_type: &ElementType) -> Result<ManagedValue> {
+        match (self, element_type) {
+            (Self::I32(v), ElementType::Boolean) => Ok(ManagedValue::Bool(v != 0)),
+            (Self::I32(v), ElementType::I1) => {
+                let b = v.to_le_bytes()[0];
+                Ok(ManagedValue::I32(i32::from(i8::from_le_bytes([b]))))
+            }
+            (Self::I32(v), ElementType::U1) => Ok(ManagedValue::I32(v & 0xFF)),
+            (Self::I32(v), ElementType::I2) => {
+                let bytes = v.to_le_bytes();
+                Ok(ManagedValue::I32(i32::from(i16::from_le_bytes([
+                    bytes[0], bytes[1],
+                ]))))
+            }
+            (Self::I32(v), ElementType::U2 | ElementType::Char) => {
+                Ok(ManagedValue::I32(v & 0xFFFF))
+            }
+            (Self::I32(v), ElementType::I4 | ElementType::U4) => Ok(ManagedValue::I32(v)),
+            (
+                Self::I64(v),
+                ElementType::I8 | ElementType::U8 | ElementType::IntPtr | ElementType::UIntPtr,
+            ) => Ok(ManagedValue::I64(v)),
+            (Self::I32(v), ElementType::IntPtr | ElementType::UIntPtr) => {
+                Ok(ManagedValue::I64(i64::from(v)))
+            }
+            (
+                Self::Null,
+                ElementType::String
+                | ElementType::Object
+                | ElementType::Class(_)
+                | ElementType::SzArray(_)
+                | ElementType::GenericInst {
+                    is_value_type: false,
+                    ..
+                },
+            ) => Ok(ManagedValue::Null),
+            (
+                Self::ObjectRef(r),
+                ElementType::String
+                | ElementType::Object
+                | ElementType::Class(_)
+                | ElementType::SzArray(_)
+                | ElementType::GenericInst {
+                    is_value_type: false,
+                    ..
+                },
+            ) => Ok(ManagedValue::Object(r)),
+            (other, ty) => Err(ForgeError::runtime(
+                509,
+                format!("value {other} is incompatible with CoreLib element type {ty:?}"),
+            )),
+        }
+    }
+
+    /// Extracts an `i32` value or returns a structured type mismatch error.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `self` is not [`CoreValue::I32`].
+    pub fn expect_i32(self, context: &str) -> Result<i32> {
+        match self {
+            Self::I32(v) => Ok(v),
+            other => Err(ForgeError::runtime(
+                509,
+                format!("expected int32 value in {context}, found {other}"),
+            )),
+        }
+    }
+
+    /// Extracts an `i64` value or returns a structured type mismatch error.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `self` is not [`CoreValue::I64`].
+    pub fn expect_i64(self, context: &str) -> Result<i64> {
+        match self {
+            Self::I64(v) => Ok(v),
+            other => Err(ForgeError::runtime(
+                509,
+                format!("expected int64 value in {context}, found {other}"),
+            )),
+        }
+    }
+
+    /// Extracts a [`ByRefTarget`] or returns a structured type mismatch error.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `self` is not [`CoreValue::ByRef`].
+    pub fn expect_byref(self, context: &str) -> Result<ByRefTarget> {
+        match self {
+            Self::ByRef(target) => Ok(target),
+            other => Err(ForgeError::runtime(
+                509,
+                format!("expected managed byref pointer in {context}, found {other}"),
+            )),
+        }
+    }
+
+    /// Returns the referenced [`GcRef`] if `self` is [`CoreValue::ObjectRef`].
+    pub const fn as_gc_ref(self) -> Option<GcRef> {
+        match self {
+            Self::ObjectRef(r) => Some(r),
+            Self::I32(_) | Self::I64(_) | Self::Null | Self::ByRef(_) => None,
+        }
+    }
+}
+
+impl fmt::Display for CoreValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::I32(v) => write!(f, "i32({v})"),
+            Self::I64(v) => write!(f, "i64({v})"),
+            Self::Null => f.write_str("null"),
+            Self::ObjectRef(r) => write!(f, "ref({r})"),
+            Self::ByRef(ByRefTarget::Local(idx)) => write!(f, "&loc({idx})"),
+            Self::ByRef(ByRefTarget::Arg(idx)) => write!(f, "&arg({idx})"),
+        }
+    }
+}
+
+/// Result returned by a `CoreLib` intrinsic dispatch function.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CoreLibOutcome {
+    /// No `CoreLib` intrinsic matched the requested type, method name, and signature.
+    NotHandled,
+    /// The intrinsic completed normally with an optional return value (`None` for `void`).
+    Returned(Option<CoreValue>),
+    /// The intrinsic raised a managed CLR exception to be dispatched via `forge-eh`.
+    Thrown {
+        /// Built-in exception kind to allocate and throw.
+        kind: BuiltInExceptionKind,
+        /// Optional custom exception message (`None` uses the canonical `.NET 10` default).
+        message: Option<String>,
+    },
+    /// `System.Console::Write(object)` / `WriteLine(object)` requires invoking an overridden
+    /// managed `ToString()` method on `receiver` and printing its returned string.
+    InvokeToStringAndPrint {
+        /// Target managed receiver object.
+        receiver: GcRef,
+        /// `MethodDef` token of the overridden `ToString()` method.
+        method_token: MetadataToken,
+        /// Whether to append [`PLATFORM_NEWLINE`] after printing.
+        newline: bool,
+    },
+}
+
+impl CoreLibOutcome {
+    /// Helper for constructing a [`Self::Thrown`] outcome with the default exception message.
+    pub const fn throw(kind: BuiltInExceptionKind) -> Self {
+        Self::Thrown {
+            kind,
+            message: None,
+        }
+    }
+
+    /// Helper for constructing a [`Self::Thrown`] outcome with a custom exception message.
+    pub fn throw_with_message(kind: BuiltInExceptionKind, message: impl Into<String>) -> Self {
+        Self::Thrown {
+            kind,
+            message: Some(message.into()),
+        }
+    }
+}
+
+/// Host callback interface provided by `forge-interpreter` when invoking `CoreLib` intrinsics.
+pub trait CoreLibHost {
+    /// Writes `text` to managed standard output without appending a newline.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if writing to the host I/O sink fails.
+    fn write_stdout(&mut self, text: &str) -> Result<()>;
+
+    /// Writes `text` followed by [`PLATFORM_NEWLINE`] to managed standard output.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if writing to the host I/O sink fails.
+    fn write_stdout_line(&mut self, text: &str) -> Result<()>;
+
+    /// Reads the current [`CoreValue`] stored at the active frame's `target` slot.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the local or argument index is out of bounds.
+    fn load_byref(&self, target: ByRefTarget) -> Result<CoreValue>;
+
+    /// Writes `value` into the active frame's `target` slot.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the local or argument index is out of bounds.
+    fn store_byref(&mut self, target: ByRefTarget, value: CoreValue) -> Result<()>;
+
+    /// Triggers a GC safepoint check on `heap`, ensuring `extra_roots` are included in the
+    /// precise root set alongside all active frames, statics, and interned strings.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if garbage collection encounters a corrupt handle.
+    fn maybe_collect_garbage(&mut self, heap: &mut GcHeap, extra_roots: &[GcRef]) -> Result<()>;
+}
+
+/// Mutable execution context passed to `CoreLib` intrinsic handlers.
+pub struct CoreLibContext<'a> {
+    /// Managed garbage-collected heap.
+    pub heap: &'a mut GcHeap,
+    /// Loaded Common Type System table.
+    pub types: &'a TypeTable,
+    /// Managed monitor lock table.
+    pub monitors: &'a mut MonitorTable,
+    /// Active managed thread identifier.
+    pub thread_id: ManagedThreadId,
+    /// Host callbacks for stdout, byref slot access, and GC safepoints.
+    pub host: &'a mut dyn CoreLibHost,
+}
+
+impl CoreLibContext<'_> {
+    pub(crate) fn maybe_gc(&mut self, extra_roots: &[GcRef]) -> Result<()> {
+        self.host.maybe_collect_garbage(self.heap, extra_roots)
+    }
+}
+
+pub(crate) fn require_arg(args: &[CoreValue], index: usize) -> Result<CoreValue> {
+    args.get(index)
+        .copied()
+        .ok_or_else(|| ForgeError::runtime(511, "evaluation stack underflow invoking CoreLib call"))
+}
+
+pub(crate) fn collect_roots(receiver: Option<CoreValue>, args: &[CoreValue]) -> Vec<GcRef> {
+    let mut roots = Vec::with_capacity(args.len() + usize::from(receiver.is_some()));
+    if let Some(CoreValue::ObjectRef(r)) = receiver {
+        roots.push(r);
+    }
+    for arg in args {
+        if let CoreValue::ObjectRef(r) = arg {
+            roots.push(*r);
+        }
+    }
+    roots
+}
+
+/// Dispatches a `newobj` targeting a `CoreLib` non-generic type (`System.Text.StringBuilder`).
+///
+/// # Errors
+///
+/// Returns a [`ForgeError`] if argument types mismatch or heap allocation fails.
+pub fn dispatch_newobj(
+    ctx: &mut CoreLibContext<'_>,
+    namespace: &str,
+    type_name: &str,
+    sig: &MethodSig,
+    args: &[CoreValue],
+) -> Result<CoreLibOutcome> {
+    match (namespace, type_name) {
+        ("System.Text", "StringBuilder") => string_builder::dispatch_ctor(ctx, sig, args),
+        _ => Ok(CoreLibOutcome::NotHandled),
+    }
+}
+
+/// Dispatches a `newobj` targeting a closed `System.Collections.Generic.List<T>` instantiation.
+///
+/// # Errors
+///
+/// Returns a [`ForgeError`] if argument types mismatch or heap allocation fails.
+pub fn dispatch_list_newobj(
+    ctx: &mut CoreLibContext<'_>,
+    list_type_id: TypeId,
+    elem_kind: ArrayElementKind,
+    sig: &MethodSig,
+    args: &[CoreValue],
+) -> Result<CoreLibOutcome> {
+    list::dispatch_ctor(ctx, list_type_id, elem_kind, sig, args)
+}
+
+/// Dispatches an instance method call targeting a closed `System.Collections.Generic.List<T>`.
+///
+/// # Errors
+///
+/// Returns a [`ForgeError`] if argument types mismatch or heap inspection fails.
+pub fn dispatch_list_method(
+    ctx: &mut CoreLibContext<'_>,
+    method_name: &str,
+    elem_type: &ElementType,
+    sig: &MethodSig,
+    receiver: CoreValue,
+    args: &[CoreValue],
+) -> Result<CoreLibOutcome> {
+    list::dispatch_instance(ctx, method_name, elem_type, sig, receiver, args)
+}
+
+/// Dispatches an instance method call on a `CoreLib` non-generic `TypeRef` (`System.String`,
+/// `System.Text.StringBuilder`).
+///
+/// # Errors
+///
+/// Returns a [`ForgeError`] if argument types mismatch or heap operations fail.
+pub fn dispatch_instance_method(
+    ctx: &mut CoreLibContext<'_>,
+    namespace: &str,
+    type_name: &str,
+    method_name: &str,
+    sig: &MethodSig,
+    receiver: CoreValue,
+    args: &[CoreValue],
+) -> Result<CoreLibOutcome> {
+    if !sig.has_this || sig.generic_param_count != 0 {
+        return Ok(CoreLibOutcome::NotHandled);
+    }
+    match (namespace, type_name) {
+        ("System", "String") => string::dispatch_instance(ctx, method_name, sig, receiver, args),
+        ("System.Text", "StringBuilder") => {
+            string_builder::dispatch_instance(ctx, method_name, sig, receiver, args)
+        }
+        (
+            "System",
+            "Int32" | "UInt32" | "Int64" | "UInt64" | "Boolean" | "Char" | "Byte" | "SByte"
+            | "Int16" | "UInt16",
+        ) if method_name == "ToString"
+            && sig.params.is_empty()
+            && sig.return_type == ElementType::String =>
+        {
+            let raw = match receiver {
+                CoreValue::ByRef(target) => ctx.host.load_byref(target)?,
+                other => other,
+            };
+            let text = match (type_name, raw) {
+                ("Int32" | "SByte" | "Int16", CoreValue::I32(v)) => v.to_string(),
+                ("UInt32" | "Byte" | "UInt16", CoreValue::I32(v)) => v.cast_unsigned().to_string(),
+                ("Int64", CoreValue::I64(v)) => v.to_string(),
+                ("UInt64", CoreValue::I64(v)) => v.cast_unsigned().to_string(),
+                ("Boolean", CoreValue::I32(v)) => {
+                    if v != 0 {
+                        String::from("True")
+                    } else {
+                        String::from("False")
+                    }
+                }
+                ("Char", CoreValue::I32(v)) => {
+                    let ch = char::from_u32(u32::from(u16::try_from(v & 0xFFFF).unwrap_or(0)))
+                        .unwrap_or(char::REPLACEMENT_CHARACTER);
+                    ch.to_string()
+                }
+                _ => return Ok(CoreLibOutcome::NotHandled),
+            };
+            ctx.maybe_gc(&[])?;
+            let str_ref = ctx.heap.alloc_string(text)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
+                str_ref,
+            ))))
+        }
+        _ => Ok(CoreLibOutcome::NotHandled),
+    }
+}
+
+/// Dispatches a static method call on a `CoreLib` `TypeRef` (`System.String`,
+/// `System.Threading.Monitor`, `System.Math`, `System.Environment`, `System.Console`,
+/// `System.Object`).
+///
+/// # Errors
+///
+/// Returns a [`ForgeError`] if argument types mismatch or host/heap operations fail.
+pub fn dispatch_static_method(
+    ctx: &mut CoreLibContext<'_>,
+    namespace: &str,
+    type_name: &str,
+    method_name: &str,
+    sig: &MethodSig,
+    args: &[CoreValue],
+) -> Result<CoreLibOutcome> {
+    if sig.has_this || sig.generic_param_count != 0 {
+        return Ok(CoreLibOutcome::NotHandled);
+    }
+    match (namespace, type_name) {
+        ("System", "String") => string::dispatch_static(ctx, method_name, sig, args),
+        ("System.Threading", "Monitor") => monitor::dispatch_static(ctx, method_name, sig, args),
+        ("System", "Math") => math::dispatch_static(ctx, method_name, sig, args),
+        ("System", "Environment") => environment::dispatch_static(ctx, method_name, sig, args),
+        ("System", "Console") => console::dispatch_static(ctx, method_name, sig, args),
+        ("System", "Object") => object::dispatch_static(ctx, method_name, sig, args),
+        _ => Ok(CoreLibOutcome::NotHandled),
+    }
+}

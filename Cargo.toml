@@ -14,6 +14,8 @@ members = [
     "runtime/forge-gc",
     "runtime/forge-cts",
     "runtime/forge-eh",
+    "runtime/forge-threading",
+    "runtime/forge-corelib",
     "runtime/forge-interpreter",
     "runtime/forge-clr",
     "tools/forge-inspect",

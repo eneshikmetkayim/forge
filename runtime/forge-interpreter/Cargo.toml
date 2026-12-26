@@ -11,12 +11,14 @@ publish.workspace = true
 
 [dependencies]
 forge-cil = { path = "../forge-cil" }
+forge-corelib = { path = "../forge-corelib" }
 forge-cts = { path = "../forge-cts" }
 forge-eh = { path = "../forge-eh" }
 forge-foundation = { path = "../../crates/forge-foundation" }
 forge-gc = { path = "../forge-gc" }
 forge-metadata = { path = "../forge-metadata" }
 forge-pe = { path = "../forge-pe" }
+forge-threading = { path = "../forge-threading" }
 
 [lints]
 workspace = true

@@ -15,6 +15,7 @@ struct CtsTestBuilder {
     type_defs: Vec<BuilderTypeDef>,
     fields: Vec<BuilderField>,
     methods: Vec<BuilderMethod>,
+    interface_impls: Vec<(u16, u16)>,
 }
 
 struct BuilderTypeDef {
@@ -47,6 +48,7 @@ impl CtsTestBuilder {
             type_defs: Vec::new(),
             fields: Vec::new(),
             methods: Vec::new(),
+            interface_impls: Vec::new(),
         };
         let mod_name = b.add_string("<Module>");
         b.type_defs.push(BuilderTypeDef {
@@ -85,6 +87,20 @@ impl CtsTestBuilder {
     }
 
     fn start_type(&mut self, ns: &str, name: &str, extends_coded: u16) -> u16 {
+        self.start_type_with_flags(ns, name, 0x0000_0001, extends_coded)
+    }
+
+    fn start_interface(&mut self, ns: &str, name: &str) -> u16 {
+        self.start_type_with_flags(ns, name, 0x0000_00A1, 0)
+    }
+
+    fn start_type_with_flags(
+        &mut self,
+        ns: &str,
+        name: &str,
+        flags: u32,
+        extends_coded: u16,
+    ) -> u16 {
         let name_idx = self.add_string(name);
         let ns_idx = if ns.is_empty() {
             0
@@ -94,7 +110,7 @@ impl CtsTestBuilder {
         let field_list = u16::try_from(self.fields.len() + 1).unwrap_or(1);
         let method_list = u16::try_from(self.methods.len() + 1).unwrap_or(1);
         self.type_defs.push(BuilderTypeDef {
-            flags: 0x0000_0001,
+            flags,
             name_idx,
             ns_idx,
             extends_coded,
@@ -104,6 +120,11 @@ impl CtsTestBuilder {
         // TypeDefOrRef coded index for TypeDef: (row << 2) | 0
         let row = u16::try_from(self.type_defs.len()).unwrap_or(0);
         row << 2
+    }
+
+    fn add_interface_impl(&mut self, class_type_def_coded: u16, iface_coded: u16) {
+        self.interface_impls
+            .push((class_type_def_coded >> 2, iface_coded));
     }
 
     fn add_field(&mut self, name: &str, flags: u16, sig: &[u8]) -> MetadataToken {
@@ -158,6 +179,10 @@ impl CtsTestBuilder {
             valid_mask |= 1u64 << (TableId::MethodDef as u32);
             counts.push(u32::try_from(self.methods.len()).unwrap_or(0));
         }
+        if !self.interface_impls.is_empty() {
+            valid_mask |= 1u64 << (TableId::InterfaceImpl as u32);
+            counts.push(u32::try_from(self.interface_impls.len()).unwrap_or(0));
+        }
         valid_mask |= 1u64 << (TableId::Assembly as u32);
         counts.push(1);
         valid_mask |= 1u64 << (TableId::AssemblyRef as u32);
@@ -194,6 +219,10 @@ impl CtsTestBuilder {
             tables.extend_from_slice(&m.name_idx.to_le_bytes());
             tables.extend_from_slice(&m.sig_idx.to_le_bytes());
             tables.extend_from_slice(&1u16.to_le_bytes());
+        }
+        for &(class_row, iface_coded) in &self.interface_impls {
+            tables.extend_from_slice(&class_row.to_le_bytes());
+            tables.extend_from_slice(&iface_coded.to_le_bytes());
         }
         // Assembly
         tables.extend_from_slice(&0x8004u32.to_le_bytes());
@@ -404,5 +433,70 @@ fn resolves_out_of_order_inheritance_field_layout_vtable_and_static_storage() ->
     assert_eq!(report.reclaimed_objects, 1);
     assert!(heap.is_live(tag_str));
     assert!(!heap.is_live(dead_str));
+    Ok(())
+}
+
+#[test]
+fn resolves_interface_impl_assignability_inheritance_and_dispatch() -> Result<()> {
+    let mut b = CtsTestBuilder::new();
+    let obj_tr = b.add_type_ref("System", "Object");
+
+    // IGreeter { string Greet(); }
+    let igreeter_coded = b.start_interface("Demo", "IGreeter");
+    let igreeter_greet = b.add_method("Greet", 0x05C6, &[0x20, 0x00, 0x0E]); // public abstract virtual newslot
+
+    // BaseGreeter : IGreeter { public virtual string Greet(); }
+    let base_coded = b.start_type("Demo", "BaseGreeter", obj_tr);
+    let base_greet = b.add_method("Greet", 0x0146, &[0x20, 0x00, 0x0E]); // public virtual newslot
+
+    // DerivedGreeter : BaseGreeter { public override string Greet(); }
+    let _derived_coded = b.start_type("Demo", "DerivedGreeter", base_coded);
+    let derived_greet = b.add_method("Greet", 0x0046, &[0x20, 0x00, 0x0E]); // public virtual reuse
+
+    // Unrelated : Object {}
+    let _unrelated_coded = b.start_type("Demo", "Unrelated", obj_tr);
+
+    b.add_interface_impl(base_coded, igreeter_coded);
+
+    let bytes = b.build();
+    let pe = PeImage::parse(&bytes)?;
+    let metadata = Metadata::from_pe(&pe)?;
+    let types = TypeTable::from_metadata(&metadata)?;
+
+    let igreeter = types
+        .find_by_full_name("Demo.IGreeter")
+        .ok_or_else(|| forge_foundation::ForgeError::runtime(599, "missing IGreeter"))?;
+    let base = types
+        .find_by_full_name("Demo.BaseGreeter")
+        .ok_or_else(|| forge_foundation::ForgeError::runtime(599, "missing BaseGreeter"))?;
+    let derived = types
+        .find_by_full_name("Demo.DerivedGreeter")
+        .ok_or_else(|| forge_foundation::ForgeError::runtime(599, "missing DerivedGreeter"))?;
+    let unrelated = types
+        .find_by_full_name("Demo.Unrelated")
+        .ok_or_else(|| forge_foundation::ForgeError::runtime(599, "missing Unrelated"))?;
+
+    assert!(igreeter.is_interface());
+    assert!(!base.is_interface());
+
+    // Interface assignability (direct and inherited from base class)
+    assert!(types.is_assignable_to(base.id, igreeter.id));
+    assert!(types.is_assignable_to(derived.id, igreeter.id));
+    assert!(!types.is_assignable_to(unrelated.id, igreeter.id));
+
+    // Polymorphic interface dispatch (including virtual override on DerivedGreeter!)
+    assert_eq!(
+        types.resolve_virtual_call(base.id, igreeter_greet)?,
+        VTableTarget::MethodDef(base_greet)
+    );
+    assert_eq!(
+        types.resolve_virtual_call(derived.id, igreeter_greet)?,
+        VTableTarget::MethodDef(derived_greet)
+    );
+    assert!(
+        types
+            .resolve_virtual_call(unrelated.id, igreeter_greet)
+            .is_err()
+    );
     Ok(())
 }
