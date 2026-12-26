@@ -9,7 +9,7 @@ This document defines the mandatory 6-layer dependency architecture for the **FO
 ```mermaid
 flowchart TD
     subgraph L6["Layer 6: tools/ (CLI, Differential Harness, Diagnostics)"]
-        T_CLI["forge-cli (planned: VS-007)"]
+        T_CLI["forge-cli (planned: VS-007 / Phase 10)"]
         T_DIFF["forge-diff-harness (planned: VS-007)"]
     end
 
@@ -22,14 +22,14 @@ flowchart TD
     end
 
     subgraph L3["Layer 3: runtime/ (ForgeCLR — Managed Execution Plane — ADR-005)"]
-        R_META["forge-metadata (planned: VS-002)"]
+        R_META["forge-metadata (planned: VS-002 / Phase 3)"]
         R_CLR["forge-clr-interp / forge-gc (planned: VS-003..Phase 6)"]
         R_JIT["forge-jit-x64 (planned: Phase 7)"]
     end
 
     subgraph L2["Layer 2: platforms/ (Windows 11 x64 Isolation via windows-rs 0.101.x)"]
-        P_WIN["forge-platform-win32 (planned: Phase 7/8)"]
-        P_GFX["forge-platform-d2d (planned: Phase 8/9)"]
+        P_WIN["forge-platform-win32 (planned: Phase 2 / VS-006)"]
+        P_GFX["forge-platform-d2d (planned: Phase 2 / VS-006 & Phase 9)"]
     end
 
     subgraph L1["Layer 1: crates/ (Pure Shared Foundations — No OS, No CLR, No unsafe)"]

@@ -10,7 +10,7 @@ FORGE strictly separates two execution environments:
 | Execution Plane | Workspace Directories | Memory Model | Error / Exception Model | Execution Engine |
 |---|---|---|---|---|
 | **Rust-Native Plane** | `crates/`, `platforms/`, `frameworks/`, `desktop/`, `tools/` | Rust ownership, borrowing, RAII, explicit arena/allocator control | `Result<T, ForgeError>` (structured domain errors; no panic-driven control flow) | Ahead-of-time compiled Rust (`x86_64-pc-windows-msvc`) |
-| **Managed CLR Plane (ForgeCLR)** | `runtime/` | Managed GC heap with precise root scanning & object headers (Phases 3–6+) | ECMA-335 structured exception handling (`try`/`catch`/`finally`/`fault` + Windows x64 SEH in JIT) | Interpreter-first (Phases 0–6), then custom Windows x64 JIT (Phase 7+) |
+| **Managed CLR Plane (ForgeCLR)** | `runtime/` | Managed GC heap with precise root scanning & object headers (Phases 4–6+) | ECMA-335 structured exception handling (`try`/`catch`/`finally`/`fault` + Windows x64 SEH in JIT) | Interpreter-first (Phases 0–6), then custom Windows x64 JIT (Phase 7+) |
 
 ### Non-Negotiable Boundary Invariants
 

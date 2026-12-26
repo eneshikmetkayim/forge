@@ -1,39 +1,37 @@
 # FORGE Roadmap
 
 > **Last Updated:** 2026-12-26  
-> **Active Vertical Slice:** `VS-001` (Phase 0 / Phase 1 Bootstrap)  
+> **Active Vertical Slice:** `VS-001` (Phase 0 / Phase 1)  
 > **Verified .NET 10 LTS Compatibility:** 0% across L1–L4
 
-This roadmap tracks both the **13-phase long-term program (Phases 0–12)** and the **approved initial vertical slices (`VS-001..VS-007`)** from ADR-003. Statuses reflect only verified, merged, or actively in-progress work.
+This roadmap tracks both the **approved initial vertical slices (`VS-001..VS-007`)** from ADR-003 and the **13-phase development roadmap (Phases 0–12)**. Statuses reflect only verified, merged, or actively in-progress work.
 
 ## 1. Initial Vertical Slices (`VS-001..VS-007`, Approved via ADR-003)
 
-The first milestone sequence establishes an end-to-end verifiable pipeline from repository bootstrap to executing real C# / `.NET 10 LTS`-compiled assemblies through the ForgeCLR interpreter with automated differential testing against `.NET 10 LTS`.
-
-| Slice | Name | Target Layer(s) | Scope & Exit Criteria | Status |
+| Slice | Name | Target Layer(s) | Scope (Master Specification) | Status |
 |---|---|---|---|---|
-| **VS-001** | Workspace Bootstrap, `forge-foundation`, & Mandatory Phase 0/1 Docs | Root, `crates/forge-foundation`, `docs/`, `architecture/`, `specifications/` | Cargo workspace, pinned Rust `1.100.0`, dual MIT/Apache-2.0 licenses, CI on `windows-latest`, ADRs 001–005, honest specs, tested `forge-foundation` crate. | **In Progress** |
-| **VS-002** | PE32/PE32+ & ECMA-335 Metadata Reader | `runtime/` | Parse real `.NET 10 LTS` assemblies (DOS/PE/CLI headers, `BSJB` metadata root, `#~`/`#-` tables, `#Strings`/`#Blob`/`#GUID`/`#US` heaps) with zero panics on malformed inputs. | Not Started |
-| **VS-003** | Type System, Signatures & Assembly Loader | `runtime/` | Resolve TypeDef/TypeRef/MethodDef/Field/MemberRef tables, decode ECMA-335 II.23.2 signatures, compute primitive and struct field layouts. | Not Started |
-| **VS-004** | CIL Bytecode Decoder & Core Stack Interpreter | `runtime/` | Decode core CIL opcodes, evaluation stack, locals, arguments, branches, arithmetic, calls; execute integer/control-flow methods end-to-end. | Not Started |
-| **VS-005** | Minimal Managed Heap, Strings & CoreLib Intrinsics | `runtime/` | Managed object allocation, arrays, strings, `Console.WriteLine` host bridge, basic reference-type dispatch (`newobj`, `ldfld`, `stfld`, `callvirt`). | Not Started |
-| **VS-006** | Managed Exception Handling (`try`/`catch`/`finally`) | `runtime/` | Parse CIL exception clauses (tiny/fat), execute two-pass ECMA-335 exception dispatch without Rust `panic!` unwinding. | Not Started |
-| **VS-007** | Automated `.NET 10 LTS` Differential Test Harness & CLI Runner | `tools/` | Compile C# test corpus with `.NET 10 LTS` SDK, execute identically on `dotnet` and ForgeCLR CLI, assert identical stdout/stderr/exit codes in CI. | Not Started |
+| **VS-001** | Workspace bootstrap | Root, `crates/forge-foundation`, `docs/`, `architecture/`, `specifications/` | Create the foundational workspace without implementing unrelated frameworks. | **In Progress** |
+| **VS-002** | Managed assembly inspection | `runtime/` | Read a C# compiler-produced PE file, identify the CLI header and extract assembly metadata. | Not Started |
+| **VS-003** | CIL decoding | `runtime/` | Decode a small verified subset of CIL instructions with structured errors. | Not Started |
+| **VS-004** | Interpreter prototype | `runtime/` | Execute a minimal managed method and return a result. | Not Started |
+| **VS-005** | Managed console application | `runtime/` | Execute a minimal application produced by Microsoft's .NET SDK without loading Microsoft's CLR. | Not Started |
+| **VS-006** | Windows native application | `platforms/` | Create a Rust-native Windows 11 application using the selected Windows API backend (`windows-rs` + Win32/Direct2D per ADR-004). | Not Started |
+| **VS-007** | Differential test | `tools/` | Execute equivalent test logic in Microsoft .NET (`.NET 10 LTS`) and ForgeCLR and compare observable behavior. | Not Started |
 
-## 2. Long-Term Program Phases (Phases 0–12)
+## 2. Development Roadmap (Phases 0–12)
 
-| Phase | Title | Focus | Status |
+| Phase | Title | Focus & Vertical Slice Mapping | Status |
 |---|---|---|---|
-| **Phase 0** | Architecture, Governance & Specifications | ADRs 001–005, risk register, crate dependency DAG, runtime/platform/interop spec baselines, honest compatibility matrix. | **In Progress (`VS-001`)** |
-| **Phase 1** | Repository Foundation & `forge-foundation` | Cargo workspace, Rust `1.100.0` toolchain pin, strict lints, Windows CI, `forge-foundation` errors & contracts. | **In Progress (`VS-001`)** |
-| **Phase 2** | Metadata, Type System & Core CIL Interpreter | `VS-002..VS-004`: PE/ECMA-335 metadata reader, signature decoder, assembly loader, stack-based CIL interpreter. | Not Started |
-| **Phase 3** | Managed Object Model, Exceptions & Differential Harness | `VS-005..VS-007`: Managed heap, strings/arrays, virtual dispatch, ECMA-335 exceptions, `.NET 10 LTS` differential harness. | Not Started |
-| **Phase 4** | Generics, Interfaces, Delegates & Value-Type Semantics | Reified generics, variance, interface dispatch tables, boxing/unboxing, delegates, `Span<T>` / `ref` structs. | Not Started |
-| **Phase 5** | Precise Garbage Collector & Finalization | Stop-the-world precise mark-sweep/generational GC, write barriers, GC handles, weak references, finalizer queue. | Not Started |
-| **Phase 6** | L1/L2 BCL Coverage, Threading, `async`/`await` & P/Invoke | Managed threading primitives, task/state-machine support, explicit P/Invoke & COM interop boundaries, L1–L2 differential suite. | Not Started |
-| **Phase 7** | Custom Windows x64 JIT Compiler (ADR-005) | Custom SSA IR, custom x64 machine code emitter, executable page management via `platforms/`, precise GC stack maps, `RtlAddFunctionTable` SEH. | Not Started |
-| **Phase 8** | Windows 11 Native Platform & Rust Frameworks | `platforms/` Win32/COM/DXGI/Direct2D/DirectWrite/Composition crates (`windows-rs 0.101.x`) and Rust-native `frameworks/` (`tokio`/`hyper`/`tower`/`opentelemetry`). | Not Started |
-| **Phase 9** | Custom Direct2D / DirectWrite Fluent 2 Desktop UI Engine (ADR-004) | Scene graph, layout engine, DirectWrite text shaping, Direct2D/Composition renderer, Fluent 2 controls, input & accessibility (no WinUI 3, no `windows-reactor`). | Not Started |
-| **Phase 10** | L3 Framework Compatibility & Managed/Native Host Integration | Higher-level .NET library compatibility (collections, I/O, JSON, HTTP host bridges), managed-to-native C/COM interop ergonomics. | Not Started |
-| **Phase 11** | Diagnostics, Profiling, Fuzzing & Security Hardening | Metadata/CIL fuzzers, JIT/GC stress tests, ETW/OpenTelemetry integration, memory-safety audits across all `unsafe` boundaries. | Not Started |
-| **Phase 12** | Performance Tuning, Packaging & Release Readiness | Tiered JIT optimizations, startup latency & memory footprint tuning, verified compatibility publication, release engineering. | Not Started |
+| **Phase 0** | Architecture Validation and Research | ADRs 001–005, risk register, 6-layer crate dependency DAG, runtime/platform/interop specification baselines, and honest compatibility matrix. | **In Progress (`VS-001`)** |
+| **Phase 1** | Repository Foundation | `VS-001`: Cargo workspace, pinned Rust `1.100.0` toolchain, strict lints, Windows CI, dual MIT/Apache-2.0 licenses, and `crates/forge-foundation`. | **In Progress (`VS-001`)** |
+| **Phase 2** | Windows Native Foundation | `VS-006`: Isolated `platforms/` layer on `windows-rs` (`0.101.x`) for Win32, COM, Direct2D, DirectWrite, DXGI, and Windows Composition (ADR-004). | Not Started |
+| **Phase 3** | CLR Parsing and Metadata | `VS-002..VS-003`: PE32/PE32+ & CLI header inspection, ECMA-335 metadata tables/heaps, signature decoding, and verified CIL instruction decoding with structured errors. | Not Started |
+| **Phase 4** | Initial Managed Execution | `VS-004..VS-005`, `VS-007`: Correctness-first CIL interpreter prototype, running a minimal `.NET` SDK-produced managed console application without Microsoft's CLR, and `.NET 10 LTS` differential testing. | Not Started |
+| **Phase 5** | Core Runtime and GC | Managed object model, value types, generics, interfaces, ECMA-335 structured exception handling (interpreter), precise garbage collector, and finalization. | Not Started |
+| **Phase 6** | Core Library Compatibility | L1/L2 Base Class Library compatibility verified against `.NET 10 LTS`, managed threading, `async`/`await`, `Span<T>`, and explicit P/Invoke boundaries. | Not Started |
+| **Phase 7** | Native JIT (Custom Windows x64 JIT per ADR-005) | Custom SSA/CFG IR, custom Windows x64 machine code emitter, W^X executable page management via `platforms/`, precise GC stack maps, and Windows x64 SEH via `RtlAddFunctionTable` (no Cranelift). | Not Started |
+| **Phase 8** | Rust Native Application Framework | Rust-native async/service frameworks (`frameworks/`) built on `tokio`, `hyper`, `tower`, `serde`, and `opentelemetry` over `crates/` and `platforms/`. | Not Started |
+| **Phase 9** | Fluent Desktop Framework (Custom Direct2D/DirectWrite Fluent 2 engine per ADR-004) | Custom Direct2D/DirectWrite rendering pipeline, Windows Composition integration, Fluent 2 design system, layout, input, and accessibility (no WinUI 3, no `windows-reactor`). | Not Started |
+| **Phase 10** | Unified SDK and CLI | End-to-end FORGE developer CLI, project tooling, diagnostics, and unified Rust-native + ForgeCLR hosting workflows (`tools/`). | Not Started |
+| **Phase 11** | Advanced Compatibility | L3/L4 compatibility expansion: ecosystem framework workloads, COM ABI interop, reflection/dynamic code, diagnostics, SIMD, and fuzzing/security hardening. | Not Started |
+| **Phase 12** | Production Maturity | Tiered JIT optimization, startup/memory performance tuning, security audits across all `unsafe` boundaries, verified compatibility publication, and release readiness. | Not Started |

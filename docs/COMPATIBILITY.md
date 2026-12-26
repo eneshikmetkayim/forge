@@ -1,6 +1,6 @@
 # FORGE Compatibility Matrix (vs. `.NET 10 LTS` / ECMA-335 6th Edition)
 
-> **Last Verified:** 2026-12-26 (`VS-001` Bootstrap)  
+> **Last Verified:** 2026-12-26 (`VS-001` Workspace Bootstrap)  
 > **Reference Runtime:** `.NET 10 LTS` (normative specification: **ECMA-335 6th Edition**)  
 > **Overall Verified Compatibility (L1–L4):** **0% (Not Yet Started)**
 
@@ -14,26 +14,24 @@
 
 | Level | Contract Enum | Scope Description | Verified Coverage | Status | Target Phase(s) |
 |---|---|---|---:|---|---|
-| **L1** | `CompatibilityLevel::L1Cli` | Core ECMA-335 CLI: PE32+ metadata, primitives, structs, classes, arrays, strings, core CIL opcodes, methods, exceptions, basic console I/O | **0%** | Not Started | Phases 2–3 (`VS-002..VS-007`) |
-| **L2** | `CompatibilityLevel::L2ModernDotNet` | Modern `.NET 10 LTS` runtime semantics: reified generics, interfaces, delegates, precise GC, threading, `async`/`await` state machines, `Span<T>`/`byref`, core BCL, P/Invoke | **0%** | Not Started | Phases 4–6 |
-| **L3** | `CompatibilityLevel::L3Framework` | Ecosystem framework workloads: `System.Collections.Generic`, `System.IO`, `System.Text.Json`, networking/HTTP, dependency injection & hosting patterns | **0%** | Not Started | Phases 8–10 |
-| **L4** | `CompatibilityLevel::L4Advanced` | Advanced runtime features: reflection emit / dynamic methods, COM interop, native x64 tiered JIT parity, diagnostics/EventPipe, SIMD/hardware intrinsics | **0%** | Not Started | Phases 7, 10–12 |
+| **L1** | `CompatibilityLevel::L1Cli` | Core ECMA-335 CLI: PE32+ metadata inspection, CIL decoding, interpreter execution, minimal managed console apps, basic objects & exceptions | **0%** | Not Started | Phases 3–5 (`VS-002..VS-005`, `VS-007`) |
+| **L2** | `CompatibilityLevel::L2ModernDotNet` | Modern `.NET 10 LTS` runtime semantics: reified generics, interfaces, delegates, precise GC, core BCL compatibility, threading, `async`/`await`, `Span<T>`, P/Invoke | **0%** | Not Started | Phases 5–6 |
+| **L3** | `CompatibilityLevel::L3Framework` | Ecosystem framework workloads: `System.Collections.Generic`, `System.IO`, `System.Text.Json`, networking/HTTP, dependency injection & hosting patterns | **0%** | Not Started | Phases 6, 10–11 |
+| **L4** | `CompatibilityLevel::L4Advanced` | Advanced runtime features: reflection emit / dynamic methods, COM interop, native x64 tiered JIT parity, diagnostics/EventPipe, SIMD/hardware intrinsics | **0%** | Not Started | Phases 7, 11–12 |
 
 ## Subsystem Breakdown (Current Verified State)
 
-| Subsystem | Normative Reference | Verified State | Notes |
+| Subsystem | Normative Reference | Verified State | Target Slice / Phase |
 |---|---|---|---|
-| PE32/PE32+ & CLI Header Parser | ECMA-335 II.25 | **Not Started (0%)** | Scheduled for `VS-002` |
-| Metadata Tables & Heaps (`#~`, `#Strings`, `#Blob`, `#GUID`, `#US`) | ECMA-335 II.22–II.24 | **Not Started (0%)** | Scheduled for `VS-002` |
-| Type Loader & Signature Decoder | ECMA-335 II.23.2 | **Not Started (0%)** | Scheduled for `VS-003` |
-| CIL Decoder & Reference Interpreter | ECMA-335 III | **Not Started (0%)** | Scheduled for `VS-004` |
-| Managed Heap, Strings & Object Dispatch | ECMA-335 I.8, III.4 | **Not Started (0%)** | Scheduled for `VS-005` |
-| Structured Exception Handling (Interpreter) | ECMA-335 I.12.4.2 | **Not Started (0%)** | Scheduled for `VS-006` |
-| `.NET 10 LTS` Differential Harness | ADR-003 | **Not Started (0%)** | Scheduled for `VS-007` |
-| Generics, Interfaces & Delegates | ECMA-335 I.8, II.9 | **Not Started (0%)** | Scheduled for Phase 4 |
-| Precise Garbage Collector | ForgeCLR Spec | **Not Started (0%)** | Scheduled for Phase 5 |
-| Custom Windows x64 JIT & `RtlAddFunctionTable` SEH | ADR-005 | **Not Started (0%)** | Scheduled for Phase 7 |
-| P/Invoke & COM ABI Interop | ECMA-335 II.15.5 | **Not Started (0%)** | Scheduled for Phase 6 / 10 |
+| Managed Assembly Inspection (PE32/PE32+, CLI Header, Metadata Tables/Heaps) | ECMA-335 II.22–II.25 | **Not Started (0%)** | `VS-002` (Phase 3) |
+| CIL Instruction Decoding & Structured Errors | ECMA-335 III | **Not Started (0%)** | `VS-003` (Phase 3) |
+| Reference Interpreter Prototype | ECMA-335 I.12, III | **Not Started (0%)** | `VS-004` (Phase 4) |
+| Managed Console Application Execution (`.NET` SDK assembly without Microsoft CLR) | ECMA-335 / `.NET 10 LTS` | **Not Started (0%)** | `VS-005` (Phase 4) |
+| `.NET 10 LTS` Differential Test Harness | ADR-003 | **Not Started (0%)** | `VS-007` (Phase 4) |
+| Core Runtime, Managed Heap, Exceptions, Generics & Precise GC | ECMA-335 I.8, I.12.4.2 | **Not Started (0%)** | Phase 5 |
+| Core Library Compatibility (L1/L2 BCL, Threading, `async`/`await`, P/Invoke) | `.NET 10 LTS` / ECMA-335 II.15.5 | **Not Started (0%)** | Phase 6 |
+| Custom Windows x64 JIT & `RtlAddFunctionTable` SEH | ADR-005 | **Not Started (0%)** | Phase 7 |
+| Advanced Compatibility (COM ABI Interop, Reflection Emit, Diagnostics, SIMD) | `.NET 10 LTS` / ECMA-335 | **Not Started (0%)** | Phase 11 |
 
 ## Explicitly Unsupported / Out of Scope Areas
 

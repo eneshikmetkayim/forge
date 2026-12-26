@@ -22,7 +22,7 @@ Only crates required by the active vertical slice (`VS-001`) exist in the worksp
 
 - **OS:** Windows 11 x64 (`x86_64-pc-windows-msvc`)
 - **Rust:** `1.100.0` (pinned via `rust-toolchain.toml` with `rustfmt` and `clippy`)
-- **Reference Runtime (for Phase 1+ differential testing):** `.NET 10 LTS` SDK
+- **Reference Runtime (for `VS-002..VS-007` / Phase 3+ inspection & differential testing):** `.NET 10 LTS` SDK
 
 ## Quick Verification
 

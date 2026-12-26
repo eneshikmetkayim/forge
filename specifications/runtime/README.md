@@ -21,19 +21,19 @@ Specifications are authored alongside or immediately ahead of their implementing
 
 | Spec ID | Title | Target Slice / Phase | Status |
 |---|---|---|---|
-| **RT-001** | PE32/PE32+ & ECMA-335 CLI Metadata Reader | `VS-002` (Phase 2) | Planned |
-| **RT-002** | Type System, Signatures, Assembly Loader & Field Layout | `VS-003` (Phase 2) | Planned |
-| **RT-003** | CIL Bytecode Decoder & Reference Interpreter | `VS-004` (Phase 2) | Planned |
-| **RT-004** | Managed Heap, Object Headers, Strings & Arrays | `VS-005` (Phase 3) | Planned |
-| **RT-005** | ECMA-335 Structured Exception Handling (Interpreter) | `VS-006` (Phase 3) | Planned |
-| **RT-006** | `.NET 10 LTS` Differential Verification Protocol | `VS-007` (Phase 3) | Planned |
-| **RT-007** | Generics, Interfaces, Virtual Dispatch & Value Types | Phase 4 | Planned |
-| **RT-008** | Precise Garbage Collector, Root Maps & Finalization | Phase 5 | Planned |
-| **RT-009** | Custom Windows x64 JIT IR, x64 Emitter, GC Stack Maps & `RtlAddFunctionTable` SEH | Phase 7 (ADR-005) | Planned |
+| **RT-001** | Managed Assembly Inspection — PE32/PE32+ & ECMA-335 CLI Metadata | `VS-002` (Phase 3) | Planned |
+| **RT-002** | CIL Instruction Decoding & Structured Error Diagnostics | `VS-003` (Phase 3) | Planned |
+| **RT-003** | Reference Interpreter Prototype | `VS-004` (Phase 4) | Planned |
+| **RT-004** | Managed Console Application Hosting & Minimal Runtime | `VS-005` (Phase 4) | Planned |
+| **RT-005** | `.NET 10 LTS` Differential Verification Protocol | `VS-007` (Phase 4) | Planned |
+| **RT-006** | Core Runtime, Object Model, Exceptions, Generics & Precise GC | Phase 5 | Planned |
+| **RT-007** | Core Library Compatibility — L1/L2 BCL, Threading & `async`/`await` | Phase 6 | Planned |
+| **RT-008** | Custom Windows x64 JIT IR, x64 Emitter, GC Stack Maps & `RtlAddFunctionTable` SEH | Phase 7 (ADR-005) | Planned |
+| **RT-009** | Advanced Compatibility — Dynamic Code, Diagnostics & SIMD | Phase 11 | Planned |
 
 ## 3. Custom Windows x64 JIT Requirements (ADR-005)
 
-When Phase 7 begins, the native JIT specification (`RT-009`) MUST define:
+When Phase 7 begins, the native JIT specification (`RT-008`) MUST define:
 1. **Custom SSA/CFG Intermediate Representation (IR):** Explicit typed managed pointers (`byref`), GC object references (`objref`), overflow-checked arithmetic, and explicit safepoints.
 2. **Custom Windows x64 Machine Code Emitter:** Direct x64 encoding targeting the Microsoft x64 calling convention (`RCX`, `RDX`, `R8`, `R9`, 32-byte shadow space, 16-byte stack alignment).
 3. **Precise GC Stack Maps:** Per-safepoint register and stack-slot bitmaps distinguishing object references and interior pointers for exact root scanning.

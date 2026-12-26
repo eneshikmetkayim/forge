@@ -22,13 +22,13 @@
 
 | Dependency | Target Version / Scope | License | Planned Layer / Phase | Decision & Rationale |
 |---|---|---|---|---|
-| **`windows` (`windows-rs`)** | `0.101.x` | MIT OR Apache-2.0 | `platforms/` (Phase 7–9) | **Approved (ADR-004).** Official Microsoft Rust projections for Win32, COM, Direct2D, DirectWrite, DXGI, and Windows Composition. Strictly isolated behind `platforms/`. |
+| **`windows` (`windows-rs`)** | `0.101.x` | MIT OR Apache-2.0 | `platforms/` (Phase 2 / `VS-006`, Phases 7–9) | **Approved (ADR-004).** Official Microsoft Rust projections for Win32, COM, Direct2D, DirectWrite, DXGI, and Windows Composition. Strictly isolated behind `platforms/`. |
 | **`tokio`** | `1.x` | MIT | `frameworks/` (Phase 8) | **Approved for Rust-native frameworks.** Mature multi-threaded async runtime for Rust-native services and I/O. MUST NOT be conflated with ForgeCLR managed thread pools. |
 | **`hyper`** | `1.x` | MIT | `frameworks/` (Phase 8) | **Approved for Rust-native HTTP.** Low-level HTTP/1 and HTTP/2 engine for Rust-native service frameworks. |
 | **`tower`** | `0.5.x` | MIT | `frameworks/` (Phase 8) | **Approved for Rust-native middleware.** Composable service/middleware traits pairing with `hyper` and `tokio`. |
 | **`serde`** | `1.0` | MIT OR Apache-2.0 | `crates/`, `frameworks/`, `tools/` (Active) | **Approved & Active.** Standard Rust serialization framework for contracts, test reports, and configuration. |
 | **`opentelemetry`** | Latest stable at Phase 8/11 | Apache-2.0 | `frameworks/`, `tools/` (Phase 8/11) | **Approved for observability.** Vendor-neutral traces, metrics, and structured telemetry for diagnostics and tooling. |
-| **`dotnet/runtime` (`.NET 10 LTS` SDK)** | `.NET 10 LTS` | MIT (external tool only) | `tools/` differential harness (Phase 3 / `VS-007`) | **Approved as Reference Oracle Only (ADR-003).** Used exclusively as an external compiler (`csc`/`dotnet build`) and behavioral reference runtime for automated differential testing. Never linked or copied into FORGE crates. |
+| **`dotnet/runtime` (`.NET 10 LTS` SDK)** | `.NET 10 LTS` | MIT (external tool only) | `tools/` differential harness (`VS-002..VS-007` / Phases 3–4) | **Approved as Reference Oracle Only (ADR-003).** Used exclusively as an external compiler (`csc`/`dotnet build`) and behavioral reference runtime for automated differential testing. Never linked or copied into FORGE crates. |
 
 ## 4. Explicitly Rejected Dependencies (Per Owner ADRs)
 

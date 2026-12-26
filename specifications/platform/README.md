@@ -18,12 +18,12 @@ Mandatory rules from ADR-004:
 
 ## 2. Planned Specification Documents
 
-| Spec ID | Title | Target Phase | Status |
+| Spec ID | Title | Target Slice / Phase | Status |
 |---|---|---|---|
-| **PL-001** | Virtual Memory, W^X Executable Pages (`VirtualAlloc`/`VirtualProtect`) & SEH (`RtlAddFunctionTable`) | Phase 7 | Planned |
-| **PL-002** | Windows Threading, Synchronization, Process & Console Primitives | Phase 6–8 | Planned |
-| **PL-003** | DXGI Swap Chain, Direct2D Device Context & Windows Composition Integration | Phase 8–9 | Planned |
-| **PL-004** | DirectWrite Text Shaping, Font Fallback & High-DPI Scaling | Phase 9 | Planned |
+| **PL-001** | Windows Native Foundation (`windows-rs 0.101.x`, Win32 Windowing & Direct2D Surface) | `VS-006` (Phase 2) | Planned |
+| **PL-002** | Windows Threading, Synchronization, Process & Console Primitives | Phase 2 / 5–6 | Planned |
+| **PL-003** | Virtual Memory, W^X Executable Pages (`VirtualAlloc`/`VirtualProtect`) & SEH (`RtlAddFunctionTable`) | Phase 7 | Planned |
+| **PL-004** | DXGI Swap Chain, Direct2D Device Context, DirectWrite & Windows Composition | Phase 2 / 9 | Planned |
 | **PL-005** | Custom Fluent 2 Layout, Retained Scene Graph, Input & UI Automation | Phase 9 | Planned |
 
 ## 3. Safety Requirements for `platforms/`

@@ -18,7 +18,7 @@ FORGE contains two strictly separated execution planes—**Rust-Native (`Executi
 
 | Spec ID | Title | Target Slice / Phase | Status |
 |---|---|---|---|
-| **IO-001** | Runtime Host C ABI & `ForgeError` Boundary Translation | `VS-005` / `VS-007` | Planned |
-| **IO-002** | ECMA-335 P/Invoke Marshaling & Blittable Type Rules (Windows x64) | Phase 6 | Planned |
+| **IO-001** | Runtime Host C ABI & `ForgeError` Boundary Translation | `VS-005` / `VS-007` (Phase 4) | Planned |
+| **IO-002** | ECMA-335 P/Invoke Marshaling & Blittable Type Rules (Windows x64) | Phase 5–6 | Planned |
 | **IO-003** | Managed-to-Native Reverse P/Invoke & Delegate Thunks | Phase 6–7 | Planned |
-| **IO-004** | COM ABI (`IUnknown`, `HRESULT`, RCW/CCW) Interop Contract | Phase 10 | Planned |
+| **IO-004** | COM ABI (`IUnknown`, `HRESULT`, RCW/CCW) Interop Contract | Phase 11 | Planned |
