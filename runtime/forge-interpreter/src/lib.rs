@@ -23,14 +23,16 @@
 //! - **Injectable Host I/O:** Managed `System.Console` intrinsics write through the
 //!   [`HostIo`] trait ([`StandardHostIo`] for real stdout, [`BufferedHostIo`] for tests).
 //!
-//! # Known Limitations (Phase 5A)
+//! # Known Limitations (Phase 5B)
 //!
-//! - **No Managed Exception Handling Yet (Phase 5B):** Two-pass `try`/`catch`/`finally` EH
-//!   clauses and `throw`/`leave` opcodes arrive in Phase 5B; runtime faults surface directly
-//!   as structured [`forge_foundation::ForgeError`] values.
-//! - **No Generics, Delegates, Boxing, or Multi-Dimensional Arrays Yet (Phase 5B):**
-//!   Generic instantiations (`MethodSpec`/`TypeSpec` generics), delegates, `box`/`unbox`,
-//!   and arbitrary user-defined `struct` value types are deferred to Phase 5B.
+//! - **Managed Exception Handling (`forge-eh`):** Genuine two-pass `ECMA-335` I §12.4.2
+//!   `try`/`catch`/`finally`/`fault`/`throw`/`rethrow`/`leave`/`endfinally` dispatch is
+//!   supported; user-defined `filter` clauses (`when (...)`) remain for a later phase.
+//! - **Generics, Delegates & Boxing:** Closed generic classes (`TypeSpec` `GenericInst`),
+//!   generic static/instance methods (`MethodSpec`), single-target static/instance/virtual
+//!   delegates (`ldftn`/`ldvirtftn`), and primitive boxing/unboxing (`box`/`unbox.any`) are
+//!   supported; interface dispatch, multicast delegate combining, custom user `struct` value
+//!   types, threading/`Monitor`, and full BCL coverage remain for Phase 6+.
 //!
 //! # Examples
 //!
@@ -66,9 +68,10 @@ pub use config::{
 };
 pub use engine::{Interpreter, MethodExecutionResult};
 pub use forge_cts::{StaticStorage, TypeTable};
+pub use forge_eh::{BuiltInExceptionKind, ExceptionDispatcher};
 pub use forge_gc::{
     ArrayElementKind, GcCycleReport, GcHeap, GcPolicy, GcRef, GcStats, HeapObject, ManagedValue,
-    TypeId,
+    MethodHandle, TypeId,
 };
 pub use frame::{CallFrame, FrameCompletion};
 pub use heap::Value;

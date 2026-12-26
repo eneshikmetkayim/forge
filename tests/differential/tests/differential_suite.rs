@@ -592,7 +592,7 @@ namespace DiffDivByZero
 }
 
 #[test]
-fn diff_06b_negative_unsupported_bcl_and_boxing_honest_failure() -> Result<(), Box<dyn Error>> {
+fn diff_06b_negative_unsupported_bcl_and_reflection_honest_failure() -> Result<(), Box<dyn Error>> {
     let unsupported_bcl_cs = r"using System;
 
 namespace DiffUnsupportedBcl
@@ -609,21 +609,16 @@ namespace DiffUnsupportedBcl
 }
 ";
 
-    let unsupported_box_cs = r"using System;
+    let unsupported_ldtoken_cs = r"using System;
 
-namespace DiffUnsupportedBox
+namespace DiffUnsupportedLdToken
 {
     public static class Program
     {
-        public static object BoxValue(int x)
-        {
-            return x;
-        }
-
         public static int Main()
         {
-            object boxed = BoxValue(42);
-            Console.WriteLine(boxed != null);
+            Type t = typeof(int);
+            Console.WriteLine(t != null);
             return 0;
         }
     }
@@ -661,31 +656,34 @@ namespace DiffUnsupportedBox
             );
         }
 
-        // Case 2: Value-type boxing (`box`, Phase 5B) — succeeds on .NET 10,
-        // explicitly rejected by ForgeCLR without panicking.
-        let box_compiled =
-            runner.compile_csharp_source("DiffUnsupportedBox", unsupported_box_cs, config)?;
-        let dotnet_box = runner.run_dotnet(box_compiled.dll_path())?;
+        // Case 2: Runtime reflection (`typeof(int)` -> `ldtoken` 0xD0, Phase 6+) — succeeds on
+        // .NET 10, explicitly rejected by ForgeCLR without panicking.
+        let tok_compiled = runner.compile_csharp_source(
+            "DiffUnsupportedLdToken",
+            unsupported_ldtoken_cs,
+            config,
+        )?;
+        let dotnet_tok = runner.run_dotnet(tok_compiled.dll_path())?;
         assert_eq!(
-            dotnet_box.exit_code, 0,
-            ".NET 10 should execute value-type boxing cleanly ({config})"
+            dotnet_tok.exit_code, 0,
+            ".NET 10 should execute typeof(int) cleanly ({config})"
         );
 
-        let forge_box_err = runner.run_forge_in_process(box_compiled.dll_path()).err();
+        let forge_tok_err = runner.run_forge_in_process(tok_compiled.dll_path()).err();
         assert!(
-            forge_box_err.is_some(),
-            "ForgeCLR must explicitly reject `box` in Phase 5A ({config})"
+            forge_tok_err.is_some(),
+            "ForgeCLR must explicitly reject `ldtoken` in Phase 5B ({config})"
         );
-        if let Some(err) = forge_box_err {
+        if let Some(err) = forge_tok_err {
             assert!(
                 matches!(err.domain(), ErrorDomain::Cil | ErrorDomain::Runtime),
-                "expected Cil or Runtime error domain for `box`, got {:?} ({})",
+                "expected Cil or Runtime error domain for `ldtoken`, got {:?} ({})",
                 err.domain(),
                 err
             );
             assert!(
-                err.message().contains("0x8C") || err.message().contains("box"),
-                "expected error naming `box` / opcode 0x8C, got: {}",
+                err.message().contains("0xD0") || err.message().contains("GetTypeFromHandle"),
+                "expected error naming `ldtoken` / opcode 0xD0, got: {}",
                 err.message()
             );
         }
@@ -1371,5 +1369,564 @@ public static class Program {
         }
     }
 
+    Ok(())
+}
+
+const PHASE5B_EXCEPTIONS_CS: &str = r#"using System;
+
+namespace DiffExceptions
+{
+    public class DomainException : Exception
+    {
+        public int ErrorCode;
+
+        public DomainException(string message, int code)
+            : base(message)
+        {
+            ErrorCode = code;
+        }
+    }
+
+    public class SpecificDomainException : DomainException
+    {
+        public SpecificDomainException(string message, int code)
+            : base(message, code)
+        {
+        }
+    }
+
+    public class Holder
+    {
+        public int Value;
+    }
+
+    public static class Program
+    {
+        public static void LeafThrow(bool specific)
+        {
+            try
+            {
+                if (specific)
+                {
+                    throw new SpecificDomainException("specific-boom", 404);
+                }
+                throw new DomainException("domain-boom", 500);
+            }
+            finally
+            {
+                // Allocate garbage during Pass-2 finally unwind to prove the in-flight
+                // exception GcRef is preserved as a precise GC root!
+                for (int i = 0; i < 300; i++)
+                {
+                    Holder trash = new Holder();
+                    trash.Value = i;
+                }
+                Console.WriteLine("leaf-finally");
+            }
+        }
+
+        public static void MiddleRethrow(bool specific)
+        {
+            try
+            {
+                LeafThrow(specific);
+            }
+            catch (DomainException ex)
+            {
+                Console.Write("middle-saw:");
+                Console.WriteLine(ex.Message);
+                throw;
+            }
+            finally
+            {
+                Console.WriteLine("middle-finally");
+            }
+        }
+
+        public static int SafeDivide(int a, int b)
+        {
+            try
+            {
+                return a / b;
+            }
+            catch (DivideByZeroException)
+            {
+                Console.WriteLine("caught-div0");
+                return -1;
+            }
+            finally
+            {
+                Console.WriteLine("div-finally");
+            }
+        }
+
+        public static int SafeReadNull(Holder h)
+        {
+            try
+            {
+                return h.Value;
+            }
+            catch (NullReferenceException)
+            {
+                Console.WriteLine("caught-nre");
+                return -2;
+            }
+        }
+
+        public static int SafeArrayRead(int[] arr, int idx)
+        {
+            try
+            {
+                return arr[idx];
+            }
+            catch (IndexOutOfRangeException)
+            {
+                Console.WriteLine("caught-oob");
+                return -3;
+            }
+        }
+
+        public static int Main()
+        {
+            // 1. Normal leave executing nested finally blocks.
+            int trace = 0;
+            try
+            {
+                try
+                {
+                    trace = trace + 1;
+                    Console.WriteLine("normal-try");
+                }
+                finally
+                {
+                    trace = trace + 10;
+                    Console.WriteLine("normal-inner-finally");
+                }
+            }
+            finally
+            {
+                trace = trace + 100;
+                Console.WriteLine("normal-outer-finally");
+            }
+
+            // 2. Cross-method throw, finally unwinding, rethrow, and subclass catch.
+            try
+            {
+                MiddleRethrow(true);
+            }
+            catch (SpecificDomainException ex)
+            {
+                Console.Write("outer-specific:");
+                Console.Write(ex.Message);
+                Console.Write(":");
+                Console.WriteLine(ex.ErrorCode);
+            }
+            catch (Exception ex)
+            {
+                Console.Write("outer-base:");
+                Console.WriteLine(ex.Message);
+            }
+
+            // 3. Base Exception catch on non-specific DomainException.
+            try
+            {
+                MiddleRethrow(false);
+            }
+            catch (SpecificDomainException)
+            {
+                Console.WriteLine("wrong-catch");
+            }
+            catch (Exception ex)
+            {
+                Console.Write("outer-base:");
+                Console.WriteLine(ex.Message);
+            }
+
+            // 4. Runtime-thrown CLR faults caught in managed C#.
+            int d1 = SafeDivide(20, 4);
+            int d2 = SafeDivide(20, 0);
+            int n1 = SafeReadNull(null);
+            int[] nums = new int[2];
+            nums[0] = 77;
+            int a1 = SafeArrayRead(nums, 0);
+            int a2 = SafeArrayRead(nums, 5);
+
+            Console.Write("results=");
+            Console.Write(trace);
+            Console.Write(",");
+            Console.Write(d1);
+            Console.Write(",");
+            Console.Write(d2);
+            Console.Write(",");
+            Console.Write(n1);
+            Console.Write(",");
+            Console.Write(a1);
+            Console.Write(",");
+            Console.WriteLine(a2);
+
+            return (trace == 111 && d1 == 5 && d2 == -1 && n1 == -2 && a1 == 77 && a2 == -3)
+                ? 0
+                : 13;
+        }
+    }
+}
+"#;
+
+const PHASE5B_BOXING_CS: &str = r#"using System;
+
+namespace DiffBoxing
+{
+    public static class Program
+    {
+        public static object BoxInt(int v) { return v; }
+        public static object BoxUInt(uint v) { return v; }
+        public static object BoxLong(long v) { return v; }
+        public static object BoxULong(ulong v) { return v; }
+        public static object BoxBool(bool v) { return v; }
+
+        public static int UnboxInt(object o) { return (int)o; }
+        public static uint UnboxUInt(object o) { return (uint)o; }
+        public static long UnboxLong(object o) { return (long)o; }
+        public static ulong UnboxULong(object o) { return (ulong)o; }
+
+        public static int Main()
+        {
+            object bi = BoxInt(-12345);
+            object bu = BoxUInt(4000000001u);
+            object bl = BoxLong(9876543210123L);
+            object bul = BoxULong(18000000000000000005UL);
+            object bb = BoxBool(true);
+            object bs = "boxed-str";
+
+            Console.WriteLine(bi);
+            Console.WriteLine(bu);
+            Console.WriteLine(bl);
+            Console.WriteLine(bul);
+            Console.WriteLine(bb);
+            Console.Write("inline:");
+            Console.Write(bi);
+            Console.Write("|");
+            Console.Write(bu);
+            Console.Write("|");
+            Console.WriteLine(bs);
+
+            int ui = UnboxInt(bi);
+            uint uu = UnboxUInt(bu);
+            long ul = UnboxLong(bl);
+            ulong uul = UnboxULong(bul);
+            bool ub = (bool)bb;
+            Console.Write("unboxed=");
+            Console.Write(ui);
+            Console.Write(",");
+            Console.Write(uu);
+            Console.Write(",");
+            Console.Write(ul);
+            Console.Write(",");
+            Console.Write(uul);
+            Console.Write(",");
+            Console.WriteLine(ub);
+
+            // Mismatched unbox -> InvalidCastException
+            int castFails = 0;
+            try
+            {
+                long wrong = UnboxLong(bi);
+                Console.WriteLine(wrong);
+            }
+            catch (InvalidCastException)
+            {
+                castFails = castFails + 1;
+                Console.WriteLine("caught-invalid-cast-1");
+            }
+
+            try
+            {
+                int wrong2 = UnboxInt(bs);
+                Console.WriteLine(wrong2);
+            }
+            catch (InvalidCastException)
+            {
+                castFails = castFails + 1;
+                Console.WriteLine("caught-invalid-cast-2");
+            }
+
+            // Null unbox to value type -> NullReferenceException
+            int nullFails = 0;
+            try
+            {
+                int fromNull = UnboxInt(null);
+                Console.WriteLine(fromNull);
+            }
+            catch (NullReferenceException)
+            {
+                nullFails = nullFails + 1;
+                Console.WriteLine("caught-null-unbox");
+            }
+
+            return (ui == -12345
+                && uu == 4000000001u
+                && ul == 9876543210123L
+                && uul == 18000000000000000005UL
+                && ub
+                && castFails == 2
+                && nullFails == 1)
+                ? 0
+                : 14;
+        }
+    }
+}
+"#;
+
+const PHASE5B_DELEGATES_CS: &str = r#"using System;
+
+namespace DiffDelegates
+{
+    public delegate int IntOp(int a, int b);
+
+    public class Adder
+    {
+        public int Bias;
+
+        public Adder(int bias)
+        {
+            Bias = bias;
+        }
+
+        public int Add(int a, int b)
+        {
+            return a + b + Bias;
+        }
+
+        public virtual int Compute(int a, int b)
+        {
+            return (a + b) * Bias;
+        }
+    }
+
+    public class SubAdder : Adder
+    {
+        public SubAdder(int bias)
+            : base(bias)
+        {
+        }
+
+        public override int Compute(int a, int b)
+        {
+            return (a - b) * Bias;
+        }
+    }
+
+    public static class Program
+    {
+        public static int Multiply(int a, int b)
+        {
+            return a * b;
+        }
+
+        public static int ApplyTwice(IntOp op, int x, int y)
+        {
+            int first = op(x, y);
+            return op(first, y);
+        }
+
+        public static int Main()
+        {
+            IntOp staticDel = Multiply;
+            Adder adder = new Adder(10);
+            IntOp instanceDel = adder.Add;
+            Adder poly = new SubAdder(3);
+            IntOp virtualDel = poly.Compute;
+
+            // Churn garbage to prove bound delegate targets survive precise GC!
+            for (int i = 0; i < 600; i++)
+            {
+                Adder tmp = new Adder(i);
+                if (tmp.Bias < 0)
+                {
+                    Console.WriteLine(tmp.Bias);
+                }
+            }
+
+            int r1 = ApplyTwice(staticDel, 3, 4);   // (3*4)*4 = 48
+            int r2 = ApplyTwice(instanceDel, 3, 4); // (3+4+10)+4+10 = 31
+            int r3 = ApplyTwice(virtualDel, 10, 4); // ((10-4)*3 - 4)*3 = (18-4)*3 = 42
+
+            Console.Write("r1=");
+            Console.WriteLine(r1);
+            Console.Write("r2=");
+            Console.WriteLine(r2);
+            Console.Write("r3=");
+            Console.WriteLine(r3);
+
+            return (r1 == 48 && r2 == 31 && r3 == 42) ? 0 : 15;
+        }
+    }
+}
+"#;
+
+const PHASE5B_GENERICS_CS: &str = r#"using System;
+
+namespace DiffGenerics
+{
+    public class Box<T>
+    {
+        public T Value;
+
+        public Box(T value)
+        {
+            Value = value;
+        }
+
+        public T GetValue()
+        {
+            return Value;
+        }
+
+        public void SetValue(T next)
+        {
+            Value = next;
+        }
+    }
+
+    public class Pair<TFirst, TSecond>
+    {
+        public TFirst First;
+        public TSecond Second;
+
+        public Pair(TFirst first, TSecond second)
+        {
+            First = first;
+            Second = second;
+        }
+
+        public TFirst GetFirst()
+        {
+            return First;
+        }
+
+        public TSecond GetSecond()
+        {
+            return Second;
+        }
+    }
+
+    public static class Program
+    {
+        public static T Identity<T>(T x)
+        {
+            return x;
+        }
+
+        public static Box<T> Wrap<T>(T x)
+        {
+            return new Box<T>(x);
+        }
+
+        public static T PickSecond<T>(T a, T b)
+        {
+            return b;
+        }
+
+        public static int Main()
+        {
+            Box<int> intBox = new Box<int>(42);
+            Box<string> strBox = new Box<string>("ForgeGenerics");
+            Pair<int, string> pair = new Pair<int, string>(7, "seven");
+
+            // GC churn while generic instances hold both primitives and heap references.
+            for (int i = 0; i < 400; i++)
+            {
+                Box<string> trash = new Box<string>("trash");
+                if (trash.Value == null)
+                {
+                    Console.WriteLine("unexpected");
+                }
+            }
+
+            intBox.SetValue(intBox.GetValue() + 8);
+            int v1 = Identity<int>(intBox.GetValue());
+            string s1 = Identity<string>(strBox.GetValue());
+            Box<int> wrappedInt = Wrap<int>(99);
+            Box<string> wrappedStr = Wrap<string>("wrapped");
+            int pickedInt = PickSecond<int>(1, 2);
+            string pickedStr = PickSecond<string>("first", "second");
+
+            Console.WriteLine(v1);
+            Console.WriteLine(s1);
+            Console.Write(pair.GetFirst());
+            Console.Write(":");
+            Console.WriteLine(pair.GetSecond());
+            Console.WriteLine(wrappedInt.GetValue());
+            Console.WriteLine(wrappedStr.GetValue());
+            Console.Write(pickedInt);
+            Console.Write(":");
+            Console.WriteLine(pickedStr);
+
+            return (v1 == 50 && pair.First == 7 && wrappedInt.Value == 99 && pickedInt == 2)
+                ? 0
+                : 16;
+        }
+    }
+}
+"#;
+
+#[test]
+fn diff_13_managed_exceptions_try_catch_finally_rethrow_and_faults_debug_and_release()
+-> Result<(), Box<dyn Error>> {
+    let gc_config = ExecutionConfig::new()
+        .with_max_steps(2_000_000)
+        .with_max_heap_objects(4_096)
+        .with_gc_collection_threshold(Some(128));
+    let runner = DifferentialRunner::new().with_config(gc_config);
+    for config in BuildConfiguration::all() {
+        let outcome =
+            runner.compare_csharp_source("DiffExceptions", PHASE5B_EXCEPTIONS_CS, config)?;
+        assert_differential_parity(&outcome)?;
+        assert_eq!(outcome.dotnet_exit_code, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn diff_14_boxing_unboxing_and_invalid_cast_debug_and_release() -> Result<(), Box<dyn Error>> {
+    let runner = DifferentialRunner::new();
+    for config in BuildConfiguration::all() {
+        let outcome = runner.compare_csharp_source("DiffBoxing", PHASE5B_BOXING_CS, config)?;
+        assert_differential_parity(&outcome)?;
+        assert_eq!(outcome.dotnet_exit_code, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn diff_15_delegates_static_instance_virtual_and_higher_order_debug_and_release()
+-> Result<(), Box<dyn Error>> {
+    let gc_config = ExecutionConfig::new()
+        .with_max_steps(2_000_000)
+        .with_max_heap_objects(4_096)
+        .with_gc_collection_threshold(Some(128));
+    let runner = DifferentialRunner::new().with_config(gc_config);
+    for config in BuildConfiguration::all() {
+        let outcome =
+            runner.compare_csharp_source("DiffDelegates", PHASE5B_DELEGATES_CS, config)?;
+        assert_differential_parity(&outcome)?;
+        assert_eq!(outcome.dotnet_exit_code, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn diff_16_generics_closed_classes_and_generic_methods_debug_and_release()
+-> Result<(), Box<dyn Error>> {
+    let gc_config = ExecutionConfig::new()
+        .with_max_steps(2_000_000)
+        .with_max_heap_objects(4_096)
+        .with_gc_collection_threshold(Some(128));
+    let runner = DifferentialRunner::new().with_config(gc_config);
+    for config in BuildConfiguration::all() {
+        let outcome = runner.compare_csharp_source("DiffGenerics", PHASE5B_GENERICS_CS, config)?;
+        assert_differential_parity(&outcome)?;
+        assert_eq!(outcome.dotnet_exit_code, 0);
+    }
     Ok(())
 }

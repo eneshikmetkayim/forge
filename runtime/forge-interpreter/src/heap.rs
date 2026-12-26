@@ -4,7 +4,7 @@
 use core::fmt;
 
 use forge_foundation::{ForgeError, Result};
-use forge_gc::{GcRef, ManagedValue};
+use forge_gc::{GcRef, ManagedValue, MethodHandle};
 use forge_metadata::ElementType;
 
 /// Runtime value residing on the `ECMA-335` evaluation stack, argument slots, or locals.
@@ -22,6 +22,12 @@ pub enum Value {
     Null,
     /// Managed object reference handle into [`forge_gc::GcHeap`].
     ObjectRef(GcRef),
+    /// Managed method pointer loaded via `ldftn` or `ldvirtftn` (`native int` / `IntPtr`).
+    MethodPtr(MethodHandle),
+    /// Managed address of a local variable slot in the current frame (`ldloca`).
+    LocalRef(u16),
+    /// Managed address of an argument slot in the current frame (`ldarga`).
+    ArgRef(u16),
 }
 
 impl Value {
@@ -68,6 +74,9 @@ impl Value {
             (Self::I32(v), ElementType::IntPtr | ElementType::UIntPtr) => {
                 Ok(ManagedValue::I64(i64::from(v)))
             }
+            (Self::MethodPtr(h), ElementType::IntPtr | ElementType::UIntPtr) => {
+                Ok(ManagedValue::I64(i64::from(h.raw())))
+            }
             (
                 Self::Null,
                 ElementType::String
@@ -102,7 +111,7 @@ impl Value {
     /// # Errors
     ///
     /// Returns a [`ForgeError`] in [`forge_foundation::ErrorDomain::Runtime`] if
-    /// `element_type` is not yet modeled by the Phase 5A interpreter.
+    /// `element_type` is not yet modeled by the interpreter.
     pub fn default_for_element_type(element_type: &ElementType) -> Result<Self> {
         match element_type {
             ElementType::Boolean
@@ -145,10 +154,15 @@ impl Value {
                     | ElementType::I2
                     | ElementType::U2
                     | ElementType::I4
-                    | ElementType::U4,
+                    | ElementType::U4
+                    | ElementType::IntPtr
+                    | ElementType::UIntPtr,
             ) | (
                 Self::I64(_),
                 ElementType::I8 | ElementType::U8 | ElementType::IntPtr | ElementType::UIntPtr,
+            ) | (
+                Self::MethodPtr(_),
+                ElementType::IntPtr | ElementType::UIntPtr,
             ) | (
                 Self::Null | Self::ObjectRef(_),
                 ElementType::String
@@ -218,13 +232,13 @@ impl Value {
     }
 
     /// Returns `true` if this value is truthy according to `ECMA-335` branch rules
-    /// (`brtrue` / `brfalse`): non-zero integer or non-null object reference.
+    /// (`brtrue` / `brfalse`): non-zero integer or non-null object/method reference.
     pub const fn is_truthy(self) -> bool {
         match self {
             Self::I32(v) => v != 0,
             Self::I64(v) => v != 0,
             Self::Null => false,
-            Self::ObjectRef(_) => true,
+            Self::ObjectRef(_) | Self::MethodPtr(_) | Self::LocalRef(_) | Self::ArgRef(_) => true,
         }
     }
 }
@@ -236,6 +250,9 @@ impl fmt::Display for Value {
             Self::I64(v) => write!(f, "i64({v})"),
             Self::Null => f.write_str("null"),
             Self::ObjectRef(id) => write!(f, "ref({id})"),
+            Self::MethodPtr(h) => write!(f, "ftn({h})"),
+            Self::LocalRef(idx) => write!(f, "&loc({idx})"),
+            Self::ArgRef(idx) => write!(f, "&arg({idx})"),
         }
     }
 }

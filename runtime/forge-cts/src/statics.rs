@@ -6,7 +6,7 @@ use forge_foundation::{ForgeError, Result};
 use forge_gc::{GcRef, ManagedValue, TypeId};
 
 use crate::layout::FieldDescriptor;
-use crate::table::TypeTable;
+use crate::table::{TypeDescriptor, TypeTable};
 use forge_metadata::MetadataToken;
 
 /// Initialization lifecycle state for a type's static constructor (`.cctor`).
@@ -60,6 +60,23 @@ impl StaticStorage {
         self.entries
             .get(&type_id)
             .map_or(CctorState::Initialized, |entry| entry.cctor_state)
+    }
+
+    /// Ensures static storage and `.cctor` tracking exist for dynamically registered types
+    /// (such as closed generic instantiations).
+    pub fn ensure_type(&mut self, desc: &TypeDescriptor) {
+        self.entries.entry(desc.id).or_insert_with(|| {
+            let fields = desc.static_fields.iter().map(|f| f.default_value).collect();
+            let cctor_state = if desc.cctor.is_some() {
+                CctorState::Uninitialized
+            } else {
+                CctorState::Initialized
+            };
+            TypeStaticEntry {
+                fields,
+                cctor_state,
+            }
+        });
     }
 
     /// Returns `Some(cctor_token)` if `type_id` declares a `.cctor` that has not yet started

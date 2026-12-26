@@ -40,7 +40,10 @@ mod vtable;
 mod tests;
 
 pub use forge_gc::TypeId;
-pub use layout::{FieldDescriptor, FieldLayout, MethodDescriptor, default_value_for_element_type};
+pub use layout::{
+    EXCEPTION_MESSAGE_FIELD_SLOT, FieldDescriptor, FieldLayout, MethodDescriptor,
+    default_value_for_element_type, substitute_element_type,
+};
 pub use statics::{CctorState, StaticStorage};
 pub use table::{TypeDescriptor, TypeTable};
 pub use vtable::{

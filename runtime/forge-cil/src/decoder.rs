@@ -27,10 +27,14 @@ pub enum Instruction {
     // --- Arguments & locals ---
     /// `0x02..=0x05`, `0x0E`, `0xFE 0x09`: Load argument onto stack (`ldarg.*`).
     LdArg(u16),
+    /// `0x0F`, `0xFE 0x0A`: Load address of argument (`ldarga.s` / `ldarga`).
+    LdArgA(u16),
     /// `0x10`, `0xFE 0x0B`: Store top stack value into argument (`starg.*`).
     StArg(u16),
     /// `0x06..=0x09`, `0x11`, `0xFE 0x0C`: Load local variable onto stack (`ldloc.*`).
     LdLoc(u16),
+    /// `0x12`, `0xFE 0x0D`: Load address of local variable (`ldloca.s` / `ldloca`).
+    LdLocA(u16),
     /// `0x0A..=0x0D`, `0x13`, `0xFE 0x0E`: Store top stack value into local variable (`stloc.*`).
     StLoc(u16),
 
@@ -181,12 +185,41 @@ pub enum Instruction {
     StElemI8,
     /// `0xA2`: Store object reference array element (`stelem.ref`).
     StElemRef,
+    /// `0xA3`: Load typed array element (`ldelem <typeTok>`).
+    LdElem(MetadataToken),
+    /// `0xA4`: Store typed array element (`stelem <typeTok>`).
+    StElem(MetadataToken),
+
+    // --- Exception handling ---
+    /// `0x7A`: Throw managed exception object (`throw`).
+    Throw,
+    /// `0xFE 0x1A`: Rethrow current active catch exception (`rethrow`).
+    Rethrow,
+    /// `0xDD` / `0xDE`: Exit protected region via `finally` chain (`leave` / `leave.s`).
+    Leave(i32),
+    /// `0xDC`: End `finally` or `fault` handler (`endfinally` / `endfault`).
+    EndFinally,
+
+    // --- Boxing, delegates & generic helpers ---
+    /// `0x8C`: Box value type to object reference (`box <typeTok>`).
+    Box(MetadataToken),
+    /// `0xA5`: Unbox value type or cast reference type (`unbox.any <typeTok>`).
+    UnboxAny(MetadataToken),
+    /// `0xFE 0x06`: Load static or instance method function pointer (`ldftn <method>`).
+    LdFtn(MetadataToken),
+    /// `0xFE 0x07`: Load virtual method function pointer for receiver (`ldvirtftn <method>`).
+    LdVirtFtn(MetadataToken),
+    /// `0xFE 0x15`: Initialize value at managed address to default value (`initobj <typeTok>`).
+    InitObj(MetadataToken),
+    /// `0xFE 0x16`: Constrain type of receiver for immediately following `callvirt` (`constrained.`).
+    Constrained(MetadataToken),
+
     /// `0x2A`: Return from current method (`ret`).
     Ret,
 }
 
 impl Instruction {
-    /// Returns the signed branch delta if this instruction is a branch, or `None` otherwise.
+    /// Returns the signed branch delta if this instruction is a branch or `leave`, or `None` otherwise.
     pub const fn branch_delta(self) -> Option<i32> {
         match self {
             Self::Br(d)
@@ -201,7 +234,8 @@ impl Instruction {
             | Self::BgeUn(d)
             | Self::BgtUn(d)
             | Self::BleUn(d)
-            | Self::BltUn(d) => Some(d),
+            | Self::BltUn(d)
+            | Self::Leave(d) => Some(d),
             _ => None,
         }
     }
@@ -218,8 +252,10 @@ impl fmt::Display for Instruction {
             Self::LdcI8(v) => write!(f, "ldc.i8 {v}"),
             Self::LdStr(tok) => write!(f, "ldstr {tok}"),
             Self::LdArg(idx) => write!(f, "ldarg {idx}"),
+            Self::LdArgA(idx) => write!(f, "ldarga {idx}"),
             Self::StArg(idx) => write!(f, "starg {idx}"),
             Self::LdLoc(idx) => write!(f, "ldloc {idx}"),
+            Self::LdLocA(idx) => write!(f, "ldloca {idx}"),
             Self::StLoc(idx) => write!(f, "stloc {idx}"),
             Self::Add => f.write_str("add"),
             Self::Sub => f.write_str("sub"),
@@ -290,6 +326,18 @@ impl fmt::Display for Instruction {
             Self::StElemI4 => f.write_str("stelem.i4"),
             Self::StElemI8 => f.write_str("stelem.i8"),
             Self::StElemRef => f.write_str("stelem.ref"),
+            Self::LdElem(tok) => write!(f, "ldelem {tok}"),
+            Self::StElem(tok) => write!(f, "stelem {tok}"),
+            Self::Throw => f.write_str("throw"),
+            Self::Rethrow => f.write_str("rethrow"),
+            Self::Leave(d) => write!(f, "leave {d:+}"),
+            Self::EndFinally => f.write_str("endfinally"),
+            Self::Box(tok) => write!(f, "box {tok}"),
+            Self::UnboxAny(tok) => write!(f, "unbox.any {tok}"),
+            Self::LdFtn(tok) => write!(f, "ldftn {tok}"),
+            Self::LdVirtFtn(tok) => write!(f, "ldvirtftn {tok}"),
+            Self::InitObj(tok) => write!(f, "initobj {tok}"),
+            Self::Constrained(tok) => write!(f, "constrained. {tok}"),
             Self::Ret => f.write_str("ret"),
         }
     }
@@ -431,12 +479,20 @@ impl CilDecoder {
                 Instruction::LdArg(u16::from(read_u8(code, offset, 1, opcode)?)),
                 2,
             ),
+            0x0F => (
+                Instruction::LdArgA(u16::from(read_u8(code, offset, 1, opcode)?)),
+                2,
+            ),
             0x10 => (
                 Instruction::StArg(u16::from(read_u8(code, offset, 1, opcode)?)),
                 2,
             ),
             0x11 => (
                 Instruction::LdLoc(u16::from(read_u8(code, offset, 1, opcode)?)),
+                2,
+            ),
+            0x12 => (
+                Instruction::LdLocA(u16::from(read_u8(code, offset, 1, opcode)?)),
                 2,
             ),
             0x13 => (
@@ -576,6 +632,22 @@ impl CilDecoder {
             0x9E => (Instruction::StElemI4, 1),
             0x9F => (Instruction::StElemI8, 1),
             0xA2 => (Instruction::StElemRef, 1),
+            0xA3 => (Instruction::LdElem(read_token(code, offset, 1, opcode)?), 5),
+            0xA4 => (Instruction::StElem(read_token(code, offset, 1, opcode)?), 5),
+
+            // Exception handling & boxing
+            0x7A => (Instruction::Throw, 1),
+            0x8C => (Instruction::Box(read_token(code, offset, 1, opcode)?), 5),
+            0xA5 => (
+                Instruction::UnboxAny(read_token(code, offset, 1, opcode)?),
+                5,
+            ),
+            0xDC => (Instruction::EndFinally, 1),
+            0xDD => (Instruction::Leave(read_i32(code, offset, 1, opcode)?), 5),
+            0xDE => (
+                Instruction::Leave(i32::from(read_i8(code, offset, 1, opcode)?)),
+                2,
+            ),
 
             // Two-byte 0xFE prefixed opcodes
             0xFE => decode_fe_prefixed(code, offset)?,
@@ -618,10 +690,26 @@ fn decode_fe_prefixed(code: &[u8], offset: usize) -> Result<(Instruction, usize)
         0x03 => Ok((Instruction::CgtUn, 2)),
         0x04 => Ok((Instruction::Clt, 2)),
         0x05 => Ok((Instruction::CltUn, 2)),
+        0x06 => Ok((Instruction::LdFtn(read_token_fe(code, offset, second)?), 6)),
+        0x07 => Ok((
+            Instruction::LdVirtFtn(read_token_fe(code, offset, second)?),
+            6,
+        )),
         0x09 => Ok((Instruction::LdArg(read_u16_fe(code, offset, second)?), 4)),
+        0x0A => Ok((Instruction::LdArgA(read_u16_fe(code, offset, second)?), 4)),
         0x0B => Ok((Instruction::StArg(read_u16_fe(code, offset, second)?), 4)),
         0x0C => Ok((Instruction::LdLoc(read_u16_fe(code, offset, second)?), 4)),
+        0x0D => Ok((Instruction::LdLocA(read_u16_fe(code, offset, second)?), 4)),
         0x0E => Ok((Instruction::StLoc(read_u16_fe(code, offset, second)?), 4)),
+        0x15 => Ok((
+            Instruction::InitObj(read_token_fe(code, offset, second)?),
+            6,
+        )),
+        0x16 => Ok((
+            Instruction::Constrained(read_token_fe(code, offset, second)?),
+            6,
+        )),
+        0x1A => Ok((Instruction::Rethrow, 2)),
         other => Err(ForgeError::cil(
             305,
             format!(
@@ -692,6 +780,13 @@ fn read_i64(code: &[u8], inst_offset: usize, rel: usize, opcode: u8) -> Result<i
 
 fn read_token(code: &[u8], inst_offset: usize, rel: usize, opcode: u8) -> Result<MetadataToken> {
     let bytes = read_operand_slice(code, inst_offset, rel, 4, &format!("0x{opcode:02X}"))?;
+    Ok(MetadataToken::from_raw(u32::from_le_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3],
+    ])))
+}
+
+fn read_token_fe(code: &[u8], inst_offset: usize, second: u8) -> Result<MetadataToken> {
+    let bytes = read_operand_slice(code, inst_offset, 2, 4, &format!("0xFE 0x{second:02X}"))?;
     Ok(MetadataToken::from_raw(u32::from_le_bytes([
         bytes[0], bytes[1], bytes[2], bytes[3],
     ])))
@@ -940,6 +1035,70 @@ mod tests {
     }
 
     #[test]
+    fn decodes_phase5b_eh_boxing_delegates_and_generic_opcodes() -> Result<()> {
+        let tok_type = MetadataToken::from_raw(0x0100_0005);
+        let tok_method = MetadataToken::from_raw(0x0600_0003);
+
+        let mut code = vec![
+            0x7A, // throw
+            0xFE, 0x1A, // rethrow
+            0xDC, // endfinally
+            0xDE, 0x06, // leave.s +6
+        ];
+        code.push(0xDD);
+        code.extend_from_slice(&(-12i32).to_le_bytes()); // leave -12
+        code.push(0x8C);
+        code.extend_from_slice(&tok_type.raw().to_le_bytes()); // box
+        code.push(0xA5);
+        code.extend_from_slice(&tok_type.raw().to_le_bytes()); // unbox.any
+        code.extend_from_slice(&[0xFE, 0x06]);
+        code.extend_from_slice(&tok_method.raw().to_le_bytes()); // ldftn
+        code.extend_from_slice(&[0xFE, 0x07]);
+        code.extend_from_slice(&tok_method.raw().to_le_bytes()); // ldvirtftn
+        code.extend_from_slice(&[0x0F, 0x01]); // ldarga.s 1
+        code.extend_from_slice(&[0x12, 0x02]); // ldloca.s 2
+        code.extend_from_slice(&[0xFE, 0x0A, 0x03, 0x01]); // ldarga 259
+        code.extend_from_slice(&[0xFE, 0x0D, 0x04, 0x01]); // ldloca 260
+        code.extend_from_slice(&[0xFE, 0x15]);
+        code.extend_from_slice(&tok_type.raw().to_le_bytes()); // initobj
+        code.extend_from_slice(&[0xFE, 0x16]);
+        code.extend_from_slice(&tok_type.raw().to_le_bytes()); // constrained.
+        code.push(0xA3);
+        code.extend_from_slice(&tok_type.raw().to_le_bytes()); // ldelem
+        code.push(0xA4);
+        code.extend_from_slice(&tok_type.raw().to_le_bytes()); // stelem
+
+        let decoded = CilDecoder::decode_all(&code)?;
+        let expected = [
+            Instruction::Throw,
+            Instruction::Rethrow,
+            Instruction::EndFinally,
+            Instruction::Leave(6),
+            Instruction::Leave(-12),
+            Instruction::Box(tok_type),
+            Instruction::UnboxAny(tok_type),
+            Instruction::LdFtn(tok_method),
+            Instruction::LdVirtFtn(tok_method),
+            Instruction::LdArgA(1),
+            Instruction::LdLocA(2),
+            Instruction::LdArgA(259),
+            Instruction::LdLocA(260),
+            Instruction::InitObj(tok_type),
+            Instruction::Constrained(tok_type),
+            Instruction::LdElem(tok_type),
+            Instruction::StElem(tok_type),
+        ];
+        assert_eq!(decoded.len(), expected.len());
+        for (dec, exp) in decoded.iter().zip(expected) {
+            assert_eq!(dec.instruction, exp);
+            assert_ne!(dec.to_string(), "");
+        }
+        assert_eq!(decoded[3].instruction.branch_delta(), Some(6));
+        assert_eq!(decoded[4].instruction.branch_delta(), Some(-12));
+        Ok(())
+    }
+
+    #[test]
     fn sweeping_all_single_and_fe_opcodes_never_panics() {
         for op in 0u8..=u8::MAX {
             let _ = CilDecoder::decode_all(&[op]);
@@ -947,7 +1106,7 @@ mod tests {
         }
         for op2 in 0u8..=u8::MAX {
             let _ = CilDecoder::decode_all(&[0xFE, op2]);
-            let _ = CilDecoder::decode_all(&[0xFE, op2, 0, 0]);
+            let _ = CilDecoder::decode_all(&[0xFE, op2, 0, 0, 0, 0]);
         }
     }
 }

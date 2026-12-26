@@ -1,8 +1,15 @@
 //! Instance/static field descriptors, deterministic instance field layout, and method
 //! metadata descriptors for `forge-cts`.
 
+use forge_foundation::{ForgeError, Result};
 use forge_gc::{ManagedValue, TypeId};
 use forge_metadata::{ElementType, MetadataToken, MethodSig};
+
+/// Deterministic instance field slot index of `System.Exception._message` (`0`).
+pub const EXCEPTION_MESSAGE_FIELD_SLOT: usize = 0;
+
+/// Maximum nesting depth permitted when substituting generic type arguments.
+const MAX_SUBSTITUTION_DEPTH: usize = 64;
 
 /// `ECMA-335` II.23.1.5 `FieldAttributes::Static`.
 pub(crate) const FIELD_ATTR_STATIC: u16 = 0x0010;
@@ -19,6 +26,102 @@ pub(crate) const METHOD_ATTR_VIRTUAL: u16 = 0x0040;
 pub(crate) const METHOD_ATTR_NEW_SLOT: u16 = 0x0100;
 /// `ECMA-335` II.23.1.10 `MethodAttributes::Abstract`.
 pub(crate) const METHOD_ATTR_ABSTRACT: u16 = 0x0400;
+
+/// Substitutes `ElementType::Var(n)` with `type_args[n]` and `ElementType::MVar(n)` with
+/// `method_args[n]` recursively through compound types (`SzArray`, `ByRef`, `Ptr`,
+/// `GenericInst`).
+///
+/// # Errors
+///
+/// Returns a [`ForgeError`] in [`forge_foundation::ErrorDomain::Runtime`] if a generic
+/// parameter index is out of bounds or nesting depth exceeds the safety limit.
+pub fn substitute_element_type(
+    ty: &ElementType,
+    type_args: &[ElementType],
+    method_args: &[ElementType],
+) -> Result<ElementType> {
+    substitute_element_type_depth(ty, type_args, method_args, 0)
+}
+
+fn substitute_element_type_depth(
+    ty: &ElementType,
+    type_args: &[ElementType],
+    method_args: &[ElementType],
+    depth: usize,
+) -> Result<ElementType> {
+    if depth > MAX_SUBSTITUTION_DEPTH {
+        return Err(ForgeError::runtime(
+            549,
+            "generic type substitution exceeded maximum nesting depth",
+        ));
+    }
+    match ty {
+        ElementType::Var(idx) => {
+            let i = usize::try_from(*idx).map_err(|_| {
+                ForgeError::runtime(549, format!("generic type parameter !{idx} exceeds usize"))
+            })?;
+            type_args.get(i).cloned().ok_or_else(|| {
+                ForgeError::runtime(
+                    549,
+                    format!(
+                        "generic type parameter !{idx} out of bounds (available={})",
+                        type_args.len()
+                    ),
+                )
+            })
+        }
+        ElementType::MVar(idx) => {
+            let i = usize::try_from(*idx).map_err(|_| {
+                ForgeError::runtime(
+                    549,
+                    format!("generic method parameter !!{idx} exceeds usize"),
+                )
+            })?;
+            method_args.get(i).cloned().ok_or_else(|| {
+                ForgeError::runtime(
+                    549,
+                    format!(
+                        "generic method parameter !!{idx} out of bounds (available={})",
+                        method_args.len()
+                    ),
+                )
+            })
+        }
+        ElementType::SzArray(inner) => Ok(ElementType::SzArray(Box::new(
+            substitute_element_type_depth(inner, type_args, method_args, depth + 1)?,
+        ))),
+        ElementType::ByRef(inner) => Ok(ElementType::ByRef(Box::new(
+            substitute_element_type_depth(inner, type_args, method_args, depth + 1)?,
+        ))),
+        ElementType::Ptr(inner) => Ok(ElementType::Ptr(Box::new(substitute_element_type_depth(
+            inner,
+            type_args,
+            method_args,
+            depth + 1,
+        )?))),
+        ElementType::GenericInst {
+            is_value_type,
+            generic_type,
+            type_args: inner_args,
+        } => {
+            let mut substituted = Vec::with_capacity(inner_args.len());
+            for arg in inner_args {
+                substituted.push(substitute_element_type_depth(
+                    arg,
+                    type_args,
+                    method_args,
+                    depth + 1,
+                )?);
+            }
+            Ok(ElementType::GenericInst {
+                is_value_type: *is_value_type,
+                generic_type: *generic_type,
+                type_args: substituted,
+            })
+        }
+        other => Ok(other.clone()),
+    }
+}
 
 /// Returns the default zero/null [`ManagedValue`] for `element_type`.
 ///

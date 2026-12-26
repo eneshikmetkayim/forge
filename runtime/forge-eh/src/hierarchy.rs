@@ -1,0 +1,169 @@
+//! Core `System.Exception` hierarchy descriptors and managed exception heap helpers.
+
+use forge_cts::{EXCEPTION_MESSAGE_FIELD_SLOT, TypeTable};
+use forge_foundation::{ForgeError, Result};
+use forge_gc::{GcHeap, GcRef, ManagedValue, TypeId};
+
+/// Built-in core CLR exception types registered in [`TypeTable`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BuiltInExceptionKind {
+    /// `System.Exception`.
+    Exception,
+    /// `System.SystemException`.
+    SystemException,
+    /// `System.NullReferenceException`.
+    NullReferenceException,
+    /// `System.DivideByZeroException`.
+    DivideByZeroException,
+    /// `System.IndexOutOfRangeException`.
+    IndexOutOfRangeException,
+    /// `System.InvalidCastException`.
+    InvalidCastException,
+    /// `System.OverflowException`.
+    OverflowException,
+}
+
+impl BuiltInExceptionKind {
+    /// Returns the runtime [`TypeId`] assigned to this built-in exception type.
+    pub const fn type_id(self) -> TypeId {
+        match self {
+            Self::Exception => TypeId::EXCEPTION,
+            Self::SystemException => TypeId::SYSTEM_EXCEPTION,
+            Self::NullReferenceException => TypeId::NULL_REFERENCE_EXCEPTION,
+            Self::DivideByZeroException => TypeId::DIVIDE_BY_ZERO_EXCEPTION,
+            Self::IndexOutOfRangeException => TypeId::INDEX_OUT_OF_RANGE_EXCEPTION,
+            Self::InvalidCastException => TypeId::INVALID_CAST_EXCEPTION,
+            Self::OverflowException => TypeId::OVERFLOW_EXCEPTION,
+        }
+    }
+
+    /// Returns the fully qualified .NET type name (`"System.*"`).
+    pub const fn full_name(self) -> &'static str {
+        match self {
+            Self::Exception => "System.Exception",
+            Self::SystemException => "System.SystemException",
+            Self::NullReferenceException => "System.NullReferenceException",
+            Self::DivideByZeroException => "System.DivideByZeroException",
+            Self::IndexOutOfRangeException => "System.IndexOutOfRangeException",
+            Self::InvalidCastException => "System.InvalidCastException",
+            Self::OverflowException => "System.OverflowException",
+        }
+    }
+
+    /// Returns the canonical `.NET 10` default message for this built-in exception type.
+    pub const fn default_message(self) -> &'static str {
+        match self {
+            Self::Exception => "Exception of type 'System.Exception' was thrown.",
+            Self::SystemException => "System error.",
+            Self::NullReferenceException => "Object reference not set to an instance of an object.",
+            Self::DivideByZeroException => "Attempted to divide by zero.",
+            Self::IndexOutOfRangeException => "Index was outside the bounds of the array.",
+            Self::InvalidCastException => "Specified cast is not valid.",
+            Self::OverflowException => "Arithmetic operation resulted in an overflow.",
+        }
+    }
+
+    /// Maps a `(namespace, name)` pair from a `TypeRef` to a [`BuiltInExceptionKind`], if any.
+    pub fn from_namespace_and_name(namespace: &str, name: &str) -> Option<Self> {
+        if namespace != "System" {
+            return None;
+        }
+        match name {
+            "Exception" => Some(Self::Exception),
+            "SystemException" => Some(Self::SystemException),
+            "NullReferenceException" => Some(Self::NullReferenceException),
+            "DivideByZeroException" => Some(Self::DivideByZeroException),
+            "IndexOutOfRangeException" => Some(Self::IndexOutOfRangeException),
+            "InvalidCastException" => Some(Self::InvalidCastException),
+            "OverflowException" => Some(Self::OverflowException),
+            _ => None,
+        }
+    }
+
+    /// Maps a runtime [`TypeId`] to a [`BuiltInExceptionKind`], if it is one of the built-ins.
+    pub const fn from_type_id(type_id: TypeId) -> Option<Self> {
+        match type_id {
+            TypeId::EXCEPTION => Some(Self::Exception),
+            TypeId::SYSTEM_EXCEPTION => Some(Self::SystemException),
+            TypeId::NULL_REFERENCE_EXCEPTION => Some(Self::NullReferenceException),
+            TypeId::DIVIDE_BY_ZERO_EXCEPTION => Some(Self::DivideByZeroException),
+            TypeId::INDEX_OUT_OF_RANGE_EXCEPTION => Some(Self::IndexOutOfRangeException),
+            TypeId::INVALID_CAST_EXCEPTION => Some(Self::InvalidCastException),
+            TypeId::OVERFLOW_EXCEPTION => Some(Self::OverflowException),
+            _ => None,
+        }
+    }
+}
+
+/// Returns `true` if `type_id` is `System.Exception` or derives from it.
+pub fn is_exception_type(types: &TypeTable, type_id: TypeId) -> bool {
+    types.is_subtype_of(type_id, TypeId::EXCEPTION)
+}
+
+/// Allocates a managed exception object of `type_id` on `heap` with an optional message
+/// stored in the inherited `System.Exception._message` slot (`slot 0`).
+///
+/// # Errors
+///
+/// Returns a [`ForgeError`] if `type_id` does not derive from `System.Exception` or if
+/// heap allocation fails.
+pub fn allocate_exception(
+    heap: &mut GcHeap,
+    types: &TypeTable,
+    type_id: TypeId,
+    message: Option<&str>,
+) -> Result<GcRef> {
+    if !is_exception_type(types, type_id) {
+        return Err(ForgeError::runtime(
+            560,
+            format!("cannot allocate non-exception type {type_id} as a managed exception"),
+        ));
+    }
+    let mut fields = types.default_instance_fields(type_id)?;
+    if let Some(msg) = message {
+        let msg_ref = heap.alloc_string(msg)?;
+        if let Some(slot) = fields.get_mut(EXCEPTION_MESSAGE_FIELD_SLOT) {
+            *slot = ManagedValue::Object(msg_ref);
+        }
+    }
+    heap.alloc_instance(type_id, fields)
+}
+
+/// Updates the `_message` field of a managed exception object on `heap`.
+///
+/// # Errors
+///
+/// Returns a [`ForgeError`] if `exception_ref` is invalid or lacks slot `0`.
+pub fn set_exception_message(
+    heap: &mut GcHeap,
+    exception_ref: GcRef,
+    message_ref: Option<GcRef>,
+) -> Result<()> {
+    let val = match message_ref {
+        Some(r) => ManagedValue::Object(r),
+        None => ManagedValue::Null,
+    };
+    heap.set_field(exception_ref, EXCEPTION_MESSAGE_FIELD_SLOT, val)
+}
+
+/// Reads the managed `Message` string of an exception object, computing the canonical
+/// `.NET 10` fallback message if `_message` is `null`.
+///
+/// # Errors
+///
+/// Returns a [`ForgeError`] if `exception_ref` is invalid or its `_message` slot is corrupt.
+pub fn exception_message(heap: &GcHeap, types: &TypeTable, exception_ref: GcRef) -> Result<String> {
+    let type_id = heap.object_type_id(exception_ref)?;
+    if let Ok(mv) = heap.get_field(exception_ref, EXCEPTION_MESSAGE_FIELD_SLOT)
+        && let ManagedValue::Object(msg_ref) = mv
+    {
+        return Ok(heap.get_string(msg_ref)?.to_owned());
+    }
+    if let Some(builtin) = BuiltInExceptionKind::from_type_id(type_id) {
+        return Ok(builtin.default_message().to_owned());
+    }
+    let full_name = types
+        .get(type_id)
+        .map_or("System.Exception", |d| d.full_name.as_str());
+    Ok(format!("Exception of type '{full_name}' was thrown."))
+}

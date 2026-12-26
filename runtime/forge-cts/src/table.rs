@@ -5,11 +5,14 @@ use std::collections::HashMap;
 
 use forge_foundation::{ForgeError, Result};
 use forge_gc::{ManagedValue, TypeId};
-use forge_metadata::{ElementType, FieldSig, Metadata, MetadataToken, MethodSig, TableId};
+use forge_metadata::{
+    ElementType, FieldSig, Metadata, MetadataToken, MethodSig, TableId, TypeSpecSig,
+};
 
 use crate::layout::{
-    FIELD_ATTR_LITERAL, FIELD_ATTR_STATIC, FieldDescriptor, FieldLayout, METHOD_ATTR_NEW_SLOT,
-    METHOD_ATTR_STATIC, METHOD_ATTR_VIRTUAL, MethodDescriptor, default_value_for_element_type,
+    EXCEPTION_MESSAGE_FIELD_SLOT, FIELD_ATTR_LITERAL, FIELD_ATTR_STATIC, FieldDescriptor,
+    FieldLayout, METHOD_ATTR_NEW_SLOT, METHOD_ATTR_STATIC, METHOD_ATTR_VIRTUAL, MethodDescriptor,
+    default_value_for_element_type, substitute_element_type,
 };
 use crate::vtable::{NormalizedMethodSig, ObjectIntrinsic, VTable, VTableTarget};
 
@@ -43,6 +46,10 @@ pub struct TypeDescriptor {
     pub vtable: VTable,
     /// Static constructor (`MethodDef` token for `.cctor`), if declared on this type.
     pub cctor: Option<MetadataToken>,
+    /// Open generic type definition [`TypeId`] if this descriptor is a closed generic instantiation.
+    pub generic_def: Option<TypeId>,
+    /// Concrete generic type arguments if this descriptor is a closed generic instantiation.
+    pub generic_type_args: Vec<ElementType>,
 }
 
 /// Complete Common Type System table for a loaded `ECMA-335` assembly.
@@ -54,11 +61,14 @@ pub struct TypeTable {
     by_full_name: HashMap<String, TypeId>,
     fields_by_token: HashMap<MetadataToken, FieldDescriptor>,
     methods_by_token: HashMap<MetadataToken, MethodDescriptor>,
+    next_type_id: u32,
+    generic_instantiations: HashMap<(TypeId, Vec<ElementType>), TypeId>,
 }
 
 impl TypeTable {
-    /// Constructs a minimal [`TypeTable`] containing only the built-in core reference types
-    /// (`System.Object`, `System.String`, `System.Array`).
+    /// Constructs a minimal [`TypeTable`] containing only the built-in core types
+    /// (`System.Object`, `System.String`, `System.Array`, core exception hierarchy,
+    /// delegates, and primitive value types).
     pub fn builtin_only() -> Self {
         let mut table = Self {
             types: Vec::new(),
@@ -67,6 +77,8 @@ impl TypeTable {
             by_full_name: HashMap::new(),
             fields_by_token: HashMap::new(),
             methods_by_token: HashMap::new(),
+            next_type_id: TypeId::FIRST_USER_TYPE_ID,
+            generic_instantiations: HashMap::new(),
         };
         table.register_builtins();
         table
@@ -86,16 +98,12 @@ impl TypeTable {
 
         // Pass 1: Assign deterministic TypeIds to all non-<Module> TypeDef rows.
         let mut ordered_defs = Vec::new();
-        let mut next_raw_id = TypeId::FIRST_USER_TYPE_ID;
         for td in type_defs {
             if td.row_index == 1 && td.type_name == "<Module>" {
                 continue;
             }
             let token = MetadataToken::for_table(TableId::TypeDef, td.row_index)?;
-            let type_id = TypeId::from_raw(next_raw_id);
-            next_raw_id = next_raw_id.checked_add(1).ok_or_else(|| {
-                ForgeError::runtime(546, "TypeId space exhausted while loading TypeDefs")
-            })?;
+            let type_id = table.alloc_type_id()?;
             table.by_token.insert(token, type_id);
             ordered_defs.push((type_id, token, td));
         }
@@ -289,6 +297,8 @@ impl TypeTable {
                 methods,
                 vtable,
                 cctor,
+                generic_def: None,
+                generic_type_args: Vec::new(),
             };
 
             let vec_idx = table.types.len();
@@ -335,11 +345,12 @@ impl TypeTable {
     }
 
     /// Resolves a `TypeDef` or known `TypeRef` token (`System.Object`, `System.String`,
-    /// `System.Array`, or intra-assembly full name) to its runtime [`TypeId`].
+    /// `System.Array`, core exception types, delegates, primitive value types, or
+    /// intra-assembly full name) to its runtime [`TypeId`].
     ///
     /// # Errors
     ///
-    /// Returns a [`ForgeError`] if `token` cannot be resolved to a known reference type.
+    /// Returns a [`ForgeError`] if `token` cannot be resolved to a known type.
     pub fn resolve_type_token(
         &self,
         token: MetadataToken,
@@ -351,27 +362,318 @@ impl TypeTable {
             }),
             Some(TableId::TypeRef) => {
                 let tr = metadata.type_ref(token.row_index())?;
-                match (tr.type_namespace, tr.type_name) {
-                    ("System", "Object") => Ok(TypeId::OBJECT),
-                    ("System", "String") => Ok(TypeId::STRING),
-                    ("System", "Array") => Ok(TypeId::ARRAY),
-                    (ns, name) => {
-                        let full = format_full_name(ns, name);
-                        self.by_full_name.get(&full).copied().ok_or_else(|| {
-                            ForgeError::runtime(
-                                546,
-                                format!("unsupported or unresolved external TypeRef `{full}`"),
-                            )
-                            .with_context(format!("token={token}"))
-                        })
-                    }
+                if let Some(builtin) = builtin_type_id_by_name(tr.type_namespace, tr.type_name) {
+                    return Ok(builtin);
                 }
+                let full = format_full_name(tr.type_namespace, tr.type_name);
+                self.by_full_name.get(&full).copied().ok_or_else(|| {
+                    ForgeError::runtime(
+                        546,
+                        format!("unsupported or unresolved external TypeRef `{full}`"),
+                    )
+                    .with_context(format!("token={token}"))
+                })
             }
             _ => Err(ForgeError::runtime(
                 546,
                 format!("unsupported type metadata token {token}"),
             )),
         }
+    }
+
+    /// Resolves a `TypeDef`, `TypeRef`, or `TypeSpec` token into a substituted [`ElementType`]
+    /// using the active generic `type_args` and `method_args`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the metadata token or `TypeSpec` signature is malformed.
+    pub fn resolve_type_token_to_element_type(
+        &self,
+        token: MetadataToken,
+        metadata: &Metadata<'_>,
+        type_args: &[ElementType],
+        method_args: &[ElementType],
+    ) -> Result<ElementType> {
+        match token.table() {
+            Some(TableId::TypeDef) => Ok(ElementType::Class(token)),
+            Some(TableId::TypeRef) => {
+                let tr = metadata.type_ref(token.row_index())?;
+                Ok(match (tr.type_namespace, tr.type_name) {
+                    ("System", "Void") => ElementType::Void,
+                    ("System", "Boolean") => ElementType::Boolean,
+                    ("System", "Char") => ElementType::Char,
+                    ("System", "SByte") => ElementType::I1,
+                    ("System", "Byte") => ElementType::U1,
+                    ("System", "Int16") => ElementType::I2,
+                    ("System", "UInt16") => ElementType::U2,
+                    ("System", "Int32") => ElementType::I4,
+                    ("System", "UInt32") => ElementType::U4,
+                    ("System", "Int64") => ElementType::I8,
+                    ("System", "UInt64") => ElementType::U8,
+                    ("System", "IntPtr") => ElementType::IntPtr,
+                    ("System", "UIntPtr") => ElementType::UIntPtr,
+                    ("System", "String") => ElementType::String,
+                    ("System", "Object") => ElementType::Object,
+                    _ => ElementType::Class(token),
+                })
+            }
+            Some(TableId::TypeSpec) => {
+                let row = metadata.type_spec(token.row_index())?;
+                let parsed = TypeSpecSig::parse(row.signature)?;
+                substitute_element_type(&parsed.element_type, type_args, method_args)
+            }
+            _ => Err(ForgeError::runtime(
+                546,
+                format!("unsupported type metadata token {token}"),
+            )),
+        }
+    }
+
+    /// Resolves a `TypeDef`, `TypeRef`, or `TypeSpec` token to a concrete runtime [`TypeId`],
+    /// instantiating closed generic types on demand when encountering `GenericInst`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the token or generic arguments cannot be resolved.
+    pub fn resolve_type_token_in_context(
+        &mut self,
+        token: MetadataToken,
+        metadata: &Metadata<'_>,
+        type_args: &[ElementType],
+        method_args: &[ElementType],
+    ) -> Result<TypeId> {
+        match token.table() {
+            Some(TableId::TypeDef | TableId::TypeRef) => self.resolve_type_token(token, metadata),
+            Some(TableId::TypeSpec) => {
+                let elem = self.resolve_type_token_to_element_type(
+                    token,
+                    metadata,
+                    type_args,
+                    method_args,
+                )?;
+                self.resolve_element_type_to_type_id(&elem, metadata)
+            }
+            _ => Err(ForgeError::runtime(
+                546,
+                format!("unsupported type metadata token {token}"),
+            )),
+        }
+    }
+
+    /// Resolves a concrete (already substituted) [`ElementType`] to its runtime [`TypeId`],
+    /// instantiating closed generic types on demand.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `ty` contains an unresolved open generic parameter or
+    /// unknown external type.
+    pub fn resolve_element_type_to_type_id(
+        &mut self,
+        ty: &ElementType,
+        metadata: &Metadata<'_>,
+    ) -> Result<TypeId> {
+        match ty {
+            ElementType::Boolean => Ok(TypeId::BOOLEAN),
+            ElementType::Char => Ok(TypeId::CHAR),
+            ElementType::I1 => Ok(TypeId::SBYTE),
+            ElementType::U1 => Ok(TypeId::BYTE),
+            ElementType::I2 => Ok(TypeId::INT16),
+            ElementType::U2 => Ok(TypeId::UINT16),
+            ElementType::I4 => Ok(TypeId::INT32),
+            ElementType::U4 => Ok(TypeId::UINT32),
+            ElementType::I8 => Ok(TypeId::INT64),
+            ElementType::U8 => Ok(TypeId::UINT64),
+            ElementType::IntPtr => Ok(TypeId::INT_PTR),
+            ElementType::UIntPtr => Ok(TypeId::UINT_PTR),
+            ElementType::String => Ok(TypeId::STRING),
+            ElementType::Object => Ok(TypeId::OBJECT),
+            ElementType::SzArray(_) => Ok(TypeId::ARRAY),
+            ElementType::Class(tok) | ElementType::ValueType(tok) => {
+                self.resolve_type_token(*tok, metadata)
+            }
+            ElementType::GenericInst {
+                generic_type,
+                type_args,
+                ..
+            } => self.instantiate_generic_type(*generic_type, type_args.clone(), metadata),
+            other => Err(ForgeError::runtime(
+                546,
+                format!("cannot resolve ElementType {other:?} to a concrete runtime TypeId"),
+            )),
+        }
+    }
+
+    /// Returns (or instantiates and caches) the concrete closed generic [`TypeId`] for
+    /// `generic_def_token` specialized with `type_args`.
+    ///
+    /// All instance and static field types are substituted with `type_args` and assigned
+    /// matching type-safe default values so `GcHeap` tracing remains exact.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `generic_def_token` is not a known generic type definition
+    /// or field type substitution fails.
+    pub fn instantiate_generic_type(
+        &mut self,
+        generic_def_token: MetadataToken,
+        type_args: Vec<ElementType>,
+        metadata: &Metadata<'_>,
+    ) -> Result<TypeId> {
+        // Support built-in external generic delegates (`System.Action*` / `System.Func*`) as well.
+        if generic_def_token.table() == Some(TableId::TypeRef) {
+            let tr = metadata.type_ref(generic_def_token.row_index())?;
+            if tr.type_namespace == "System"
+                && (tr.type_name.starts_with("Action`") || tr.type_name.starts_with("Func`"))
+            {
+                let key = (TypeId::MULTICAST_DELEGATE, type_args.clone());
+                if let Some(&existing) = self.generic_instantiations.get(&key) {
+                    return Ok(existing);
+                }
+                let id = self.alloc_type_id()?;
+                let formatted_args = format_type_arg_list(&type_args, self, metadata);
+                let full_name = format!("System.{}[{formatted_args}]", tr.type_name);
+                let desc = TypeDescriptor {
+                    id,
+                    token: None,
+                    namespace: String::from("System"),
+                    name: tr.type_name.to_owned(),
+                    full_name: full_name.clone(),
+                    flags: 0x0000_0101,
+                    base_type: Some(TypeId::MULTICAST_DELEGATE),
+                    external_base: None,
+                    instance_fields: FieldLayout::new(),
+                    static_fields: Vec::new(),
+                    methods: Vec::new(),
+                    vtable: VTable::system_object(),
+                    cctor: None,
+                    generic_def: Some(TypeId::MULTICAST_DELEGATE),
+                    generic_type_args: type_args,
+                };
+                let idx = self.types.len();
+                self.types.push(desc);
+                self.by_id.insert(id, idx);
+                self.by_full_name.entry(full_name).or_insert(id);
+                self.generic_instantiations.insert(key, id);
+                return Ok(id);
+            }
+        }
+
+        let def_id = self.resolve_type_token(generic_def_token, metadata)?;
+        let key = (def_id, type_args.clone());
+        if let Some(&existing) = self.generic_instantiations.get(&key) {
+            return Ok(existing);
+        }
+
+        let template = self.get(def_id)?.clone();
+        let new_id = self.alloc_type_id()?;
+
+        let mut substituted_instance_fields = FieldLayout::new();
+        for field in template.instance_fields.fields() {
+            let field_type = substitute_element_type(&field.field_type, &type_args, &[])?;
+            let default_value = default_value_for_element_type(&field_type);
+            substituted_instance_fields.push(FieldDescriptor {
+                token: field.token,
+                owner_type_id: new_id,
+                name: field.name.clone(),
+                flags: field.flags,
+                is_static: false,
+                slot_index: field.slot_index,
+                field_type,
+                default_value,
+            });
+        }
+
+        let mut substituted_static_fields = Vec::with_capacity(template.static_fields.len());
+        for field in &template.static_fields {
+            let field_type = substitute_element_type(&field.field_type, &type_args, &[])?;
+            let default_value = default_value_for_element_type(&field_type);
+            substituted_static_fields.push(FieldDescriptor {
+                token: field.token,
+                owner_type_id: new_id,
+                name: field.name.clone(),
+                flags: field.flags,
+                is_static: true,
+                slot_index: field.slot_index,
+                field_type,
+                default_value,
+            });
+        }
+
+        let formatted_args = format_type_arg_list(&type_args, self, metadata);
+        let full_name = format!("{}[{formatted_args}]", template.full_name);
+
+        let desc = TypeDescriptor {
+            id: new_id,
+            token: template.token,
+            namespace: template.namespace,
+            name: template.name,
+            full_name: full_name.clone(),
+            flags: template.flags,
+            base_type: template.base_type,
+            external_base: template.external_base,
+            instance_fields: substituted_instance_fields,
+            static_fields: substituted_static_fields,
+            methods: template.methods,
+            vtable: template.vtable,
+            cctor: template.cctor,
+            generic_def: Some(def_id),
+            generic_type_args: type_args,
+        };
+
+        let idx = self.types.len();
+        self.types.push(desc);
+        self.by_id.insert(new_id, idx);
+        self.by_full_name.entry(full_name).or_insert(new_id);
+        self.generic_instantiations.insert(key, new_id);
+        Ok(new_id)
+    }
+
+    /// Finds a declared `MethodDef` token on `type_id` (walking its inheritance chain if
+    /// needed) matching `name` and signature `sig`.
+    pub fn find_method_on_type(
+        &self,
+        type_id: TypeId,
+        name: &str,
+        sig: &MethodSig,
+    ) -> Option<MetadataToken> {
+        let mut cursor = Some(type_id);
+        let mut steps = 0usize;
+        while let Some(cur) = cursor {
+            if steps > self.types.len() {
+                break;
+            }
+            steps += 1;
+            let desc = self.get(cur).ok()?;
+            // Prefer exact signature match first.
+            if let Some(m) = desc.methods.iter().find(|m| {
+                m.name == name
+                    && m.signature.has_this == sig.has_this
+                    && m.signature.generic_param_count == sig.generic_param_count
+                    && m.signature.params == sig.params
+                    && m.signature.return_type == sig.return_type
+            }) {
+                return Some(m.token);
+            }
+            // Fallback: match by name, calling convention, generic arity, and parameter count.
+            if let Some(m) = desc.methods.iter().find(|m| {
+                m.name == name
+                    && m.signature.has_this == sig.has_this
+                    && m.signature.generic_param_count == sig.generic_param_count
+                    && m.signature.params.len() == sig.params.len()
+            }) {
+                return Some(m.token);
+            }
+            cursor = desc.base_type;
+        }
+        None
+    }
+
+    fn alloc_type_id(&mut self) -> Result<TypeId> {
+        let raw = self.next_type_id;
+        self.next_type_id = raw.checked_add(1).ok_or_else(|| {
+            ForgeError::runtime(546, "TypeId space exhausted while registering types")
+        })?;
+        Ok(TypeId::from_raw(raw))
     }
 
     /// Finds a type descriptor by its fully qualified name (`"Namespace.Type"`).
@@ -496,53 +798,218 @@ impl TypeTable {
         Ok(self.get(type_id)?.instance_fields.default_values())
     }
 
+    #[allow(clippy::too_many_lines)]
     fn register_builtins(&mut self) {
+        let exception_fields = FieldLayout::from_fields(vec![FieldDescriptor {
+            token: MetadataToken::NULL,
+            owner_type_id: TypeId::EXCEPTION,
+            name: String::from("_message"),
+            flags: 0,
+            is_static: false,
+            slot_index: EXCEPTION_MESSAGE_FIELD_SLOT,
+            field_type: ElementType::String,
+            default_value: ManagedValue::Null,
+        }]);
+
+        let make_builtin =
+            |id: TypeId,
+             name: &str,
+             flags: u32,
+             base_type: Option<TypeId>,
+             instance_fields: FieldLayout| TypeDescriptor {
+                id,
+                token: None,
+                namespace: String::from("System"),
+                name: String::from(name),
+                full_name: format!("System.{name}"),
+                flags,
+                base_type,
+                external_base: None,
+                instance_fields,
+                static_fields: Vec::new(),
+                methods: Vec::new(),
+                vtable: VTable::system_object(),
+                cctor: None,
+                generic_def: None,
+                generic_type_args: Vec::new(),
+            };
+
         let builtins = [
-            TypeDescriptor {
-                id: TypeId::OBJECT,
-                token: None,
-                namespace: String::from("System"),
-                name: String::from("Object"),
-                full_name: String::from("System.Object"),
-                flags: 0x0000_0001,
-                base_type: None,
-                external_base: None,
-                instance_fields: FieldLayout::new(),
-                static_fields: Vec::new(),
-                methods: Vec::new(),
-                vtable: VTable::system_object(),
-                cctor: None,
-            },
-            TypeDescriptor {
-                id: TypeId::STRING,
-                token: None,
-                namespace: String::from("System"),
-                name: String::from("String"),
-                full_name: String::from("System.String"),
-                flags: 0x0000_0101,
-                base_type: Some(TypeId::OBJECT),
-                external_base: None,
-                instance_fields: FieldLayout::new(),
-                static_fields: Vec::new(),
-                methods: Vec::new(),
-                vtable: VTable::system_object(),
-                cctor: None,
-            },
-            TypeDescriptor {
-                id: TypeId::ARRAY,
-                token: None,
-                namespace: String::from("System"),
-                name: String::from("Array"),
-                full_name: String::from("System.Array"),
-                flags: 0x0000_0081,
-                base_type: Some(TypeId::OBJECT),
-                external_base: None,
-                instance_fields: FieldLayout::new(),
-                static_fields: Vec::new(),
-                methods: Vec::new(),
-                vtable: VTable::system_object(),
-                cctor: None,
-            },
+            make_builtin(
+                TypeId::OBJECT,
+                "Object",
+                0x0000_0001,
+                None,
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::STRING,
+                "String",
+                0x0000_0101,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::ARRAY,
+                "Array",
+                0x0000_0081,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::EXCEPTION,
+                "Exception",
+                0x0000_0001,
+                Some(TypeId::OBJECT),
+                exception_fields.clone(),
+            ),
+            make_builtin(
+                TypeId::SYSTEM_EXCEPTION,
+                "SystemException",
+                0x0000_0001,
+                Some(TypeId::EXCEPTION),
+                exception_fields.clone(),
+            ),
+            make_builtin(
+                TypeId::NULL_REFERENCE_EXCEPTION,
+                "NullReferenceException",
+                0x0000_0001,
+                Some(TypeId::SYSTEM_EXCEPTION),
+                exception_fields.clone(),
+            ),
+            make_builtin(
+                TypeId::DIVIDE_BY_ZERO_EXCEPTION,
+                "DivideByZeroException",
+                0x0000_0001,
+                Some(TypeId::SYSTEM_EXCEPTION),
+                exception_fields.clone(),
+            ),
+            make_builtin(
+                TypeId::INDEX_OUT_OF_RANGE_EXCEPTION,
+                "IndexOutOfRangeException",
+                0x0000_0101,
+                Some(TypeId::SYSTEM_EXCEPTION),
+                exception_fields.clone(),
+            ),
+            make_builtin(
+                TypeId::INVALID_CAST_EXCEPTION,
+                "InvalidCastException",
+                0x0000_0001,
+                Some(TypeId::SYSTEM_EXCEPTION),
+                exception_fields.clone(),
+            ),
+            make_builtin(
+                TypeId::OVERFLOW_EXCEPTION,
+                "OverflowException",
+                0x0000_0001,
+                Some(TypeId::SYSTEM_EXCEPTION),
+                exception_fields,
+            ),
+            make_builtin(
+                TypeId::DELEGATE,
+                "Delegate",
+                0x0000_0081,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::MULTICAST_DELEGATE,
+                "MulticastDelegate",
+                0x0000_0081,
+                Some(TypeId::DELEGATE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::VALUE_TYPE,
+                "ValueType",
+                0x0000_0081,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::BOOLEAN,
+                "Boolean",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::CHAR,
+                "Char",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::SBYTE,
+                "SByte",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::BYTE,
+                "Byte",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::INT16,
+                "Int16",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::UINT16,
+                "UInt16",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::INT32,
+                "Int32",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::UINT32,
+                "UInt32",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::INT64,
+                "Int64",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::UINT64,
+                "UInt64",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::INT_PTR,
+                "IntPtr",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::UINT_PTR,
+                "UIntPtr",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
         ];
 
         for desc in builtins {
@@ -551,6 +1018,96 @@ impl TypeTable {
             self.by_full_name.insert(desc.full_name.clone(), desc.id);
             self.types.push(desc);
         }
+    }
+}
+
+fn builtin_type_id_by_name(namespace: &str, name: &str) -> Option<TypeId> {
+    if namespace != "System" {
+        return None;
+    }
+    match name {
+        "Object" => Some(TypeId::OBJECT),
+        "String" => Some(TypeId::STRING),
+        "Array" => Some(TypeId::ARRAY),
+        "Exception" => Some(TypeId::EXCEPTION),
+        "SystemException" => Some(TypeId::SYSTEM_EXCEPTION),
+        "NullReferenceException" => Some(TypeId::NULL_REFERENCE_EXCEPTION),
+        "DivideByZeroException" => Some(TypeId::DIVIDE_BY_ZERO_EXCEPTION),
+        "IndexOutOfRangeException" => Some(TypeId::INDEX_OUT_OF_RANGE_EXCEPTION),
+        "InvalidCastException" => Some(TypeId::INVALID_CAST_EXCEPTION),
+        "OverflowException" => Some(TypeId::OVERFLOW_EXCEPTION),
+        "Delegate" => Some(TypeId::DELEGATE),
+        "MulticastDelegate" => Some(TypeId::MULTICAST_DELEGATE),
+        "ValueType" => Some(TypeId::VALUE_TYPE),
+        "Boolean" => Some(TypeId::BOOLEAN),
+        "Char" => Some(TypeId::CHAR),
+        "SByte" => Some(TypeId::SBYTE),
+        "Byte" => Some(TypeId::BYTE),
+        "Int16" => Some(TypeId::INT16),
+        "UInt16" => Some(TypeId::UINT16),
+        "Int32" => Some(TypeId::INT32),
+        "UInt32" => Some(TypeId::UINT32),
+        "Int64" => Some(TypeId::INT64),
+        "UInt64" => Some(TypeId::UINT64),
+        "IntPtr" => Some(TypeId::INT_PTR),
+        "UIntPtr" => Some(TypeId::UINT_PTR),
+        _ => None,
+    }
+}
+
+fn format_type_arg_list(
+    args: &[ElementType],
+    table: &TypeTable,
+    metadata: &Metadata<'_>,
+) -> String {
+    args.iter()
+        .map(|arg| format_element_type_name(arg, table, metadata))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn format_element_type_name(
+    ty: &ElementType,
+    table: &TypeTable,
+    metadata: &Metadata<'_>,
+) -> String {
+    match ty {
+        ElementType::Boolean => String::from("System.Boolean"),
+        ElementType::Char => String::from("System.Char"),
+        ElementType::I1 => String::from("System.SByte"),
+        ElementType::U1 => String::from("System.Byte"),
+        ElementType::I2 => String::from("System.Int16"),
+        ElementType::U2 => String::from("System.UInt16"),
+        ElementType::I4 => String::from("System.Int32"),
+        ElementType::U4 => String::from("System.UInt32"),
+        ElementType::I8 => String::from("System.Int64"),
+        ElementType::U8 => String::from("System.UInt64"),
+        ElementType::IntPtr => String::from("System.IntPtr"),
+        ElementType::UIntPtr => String::from("System.UIntPtr"),
+        ElementType::String => String::from("System.String"),
+        ElementType::Object => String::from("System.Object"),
+        ElementType::SzArray(inner) => {
+            format!("{}[]", format_element_type_name(inner, table, metadata))
+        }
+        ElementType::Class(tok) | ElementType::ValueType(tok) => table
+            .resolve_type_token(*tok, metadata)
+            .ok()
+            .and_then(|id| table.get(id).ok())
+            .map_or_else(|| tok.to_string(), |d| d.full_name.clone()),
+        ElementType::GenericInst {
+            generic_type,
+            type_args,
+            ..
+        } => {
+            let base = table
+                .resolve_type_token(*generic_type, metadata)
+                .ok()
+                .and_then(|id| table.get(id).ok())
+                .map_or_else(|| generic_type.to_string(), |d| d.full_name.clone());
+            let inner = format_type_arg_list(type_args, table, metadata);
+            format!("{base}[{inner}]")
+        }
+        other => format!("{other:?}"),
     }
 }
 
@@ -582,12 +1139,13 @@ fn resolve_base_type(
         }
         Some(TableId::TypeRef) => {
             let tr = metadata.type_ref(extends.row_index())?;
-            match (tr.type_namespace, tr.type_name) {
-                ("System", "Object") => Ok((Some(TypeId::OBJECT), None)),
-                ("System", "String") => Ok((Some(TypeId::STRING), None)),
-                ("System", "Array") => Ok((Some(TypeId::ARRAY), None)),
-                (ns, name) => Ok((Some(TypeId::OBJECT), Some(format_full_name(ns, name)))),
+            if let Some(builtin) = builtin_type_id_by_name(tr.type_namespace, tr.type_name) {
+                return Ok((Some(builtin), None));
             }
+            Ok((
+                Some(TypeId::OBJECT),
+                Some(format_full_name(tr.type_namespace, tr.type_name)),
+            ))
         }
         _ => Ok((Some(TypeId::OBJECT), None)),
     }

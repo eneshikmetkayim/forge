@@ -15,6 +15,8 @@ const CALLCONV_HAS_THIS: u8 = 0x20;
 const CALLCONV_EXPLICIT_THIS: u8 = 0x40;
 /// Calling convention flag indicating a generic method signature (`GENERIC`).
 const CALLCONV_GENERIC: u8 = 0x10;
+/// `GENERICINST` leading byte (`0x0A`) for `MethodSpec` instantiation blobs (`ECMA-335` II.23.2.15).
+const CALLCONV_GENERIC_INST: u8 = 0x0A;
 /// `FIELD` signature leading byte (`0x06`).
 const CALLCONV_FIELD: u8 = 0x06;
 /// `LOCAL_SIG` leading byte (`0x07`).
@@ -29,7 +31,7 @@ const ELEMENT_TYPE_CMOD_REQD: u8 = 0x1F;
 const ELEMENT_TYPE_CMOD_OPT: u8 = 0x20;
 
 /// Decoded `ECMA-335` II.23.1.16 `ELEMENT_TYPE_*` type descriptor.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ElementType {
     /// `0x01`: `System.Void`.
     Void,
@@ -240,6 +242,70 @@ impl FieldSig {
     }
 }
 
+/// Decoded `ECMA-335` II.23.2.14 `TypeSpec` signature blob.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TypeSpecSig {
+    /// Decoded type specification (for example `GenericInst`, `SzArray`, `Var`, or `MVar`).
+    pub element_type: ElementType,
+}
+
+impl TypeSpecSig {
+    /// Decodes a `TypeSpec` signature from a `#Blob` byte slice.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the blob is empty, truncated, or exceeds maximum nesting depth.
+    pub fn parse(blob: &[u8]) -> Result<Self> {
+        let mut cursor = SigCursor::new(blob);
+        let element_type = cursor.read_type(0, false)?;
+        Ok(Self { element_type })
+    }
+}
+
+/// Decoded `ECMA-335` II.23.2.15 `MethodSpec` generic instantiation blob.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct MethodSpecSig {
+    /// Concrete or open type arguments supplied to the generic method.
+    pub type_args: Vec<ElementType>,
+}
+
+impl MethodSpecSig {
+    /// Decodes a `MethodSpec` instantiation signature from a `#Blob` byte slice.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the leading byte is not `0x0A` (`GENERICINST`), the argument
+    /// count exceeds remaining bytes, or any type argument is malformed.
+    pub fn parse(blob: &[u8]) -> Result<Self> {
+        let mut cursor = SigCursor::new(blob);
+        let tag = cursor.read_u8("MethodSpecSig tag")?;
+        if tag != CALLCONV_GENERIC_INST {
+            return Err(ForgeError::metadata(
+                281,
+                "invalid MethodSpecSig leading byte (expected 0x0A GENERICINST)",
+            )
+            .with_context(format!("found=0x{tag:02X}")));
+        }
+        let count_u32 = cursor.read_compressed_u32("MethodSpecSig gen_arg_count")?;
+        let count = usize::try_from(count_u32).map_err(|_| {
+            ForgeError::metadata(282, "MethodSpecSig gen_arg_count exceeds platform usize")
+                .with_context(format!("count={count_u32}"))
+        })?;
+        if count > cursor.remaining() {
+            return Err(ForgeError::metadata(
+                283,
+                "MethodSpecSig gen_arg_count exceeds remaining blob bytes",
+            )
+            .with_context(format!("count={count}, remaining={}", cursor.remaining())));
+        }
+        let mut type_args = Vec::with_capacity(count);
+        for _ in 0..count {
+            type_args.push(cursor.read_type(0, false)?);
+        }
+        Ok(Self { type_args })
+    }
+}
+
 struct SigCursor<'a> {
     bytes: &'a [u8],
     pos: usize,
@@ -426,6 +492,25 @@ mod tests {
         // Unsupported fallback
         let fallback = FieldSig::parse(&[0x06, 0xFF])?;
         assert_eq!(fallback.field_type, ElementType::Unsupported(0xFF));
+
+        // TypeSpecSig with GenericInst(Class TypeDef #4, [I4, String])
+        // TypeDef #4 => (4 << 2) | 0 = 0x10
+        let ts = TypeSpecSig::parse(&[0x15, 0x12, 0x10, 0x02, 0x08, 0x0E])?;
+        assert_eq!(
+            ts.element_type,
+            ElementType::GenericInst {
+                is_value_type: false,
+                generic_type: MetadataToken::for_table(TableId::TypeDef, 4)?,
+                type_args: vec![ElementType::I4, ElementType::String],
+            }
+        );
+
+        // MethodSpecSig with [Var(0), MVar(1)]
+        let ms = MethodSpecSig::parse(&[0x0A, 0x02, 0x13, 0x00, 0x1E, 0x01])?;
+        assert_eq!(
+            ms.type_args,
+            vec![ElementType::Var(0), ElementType::MVar(1)]
+        );
         Ok(())
     }
 

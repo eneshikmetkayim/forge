@@ -44,6 +44,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-eh"
+version = "0.1.0"
+dependencies = [
+ "forge-cts",
+ "forge-foundation",
+ "forge-gc",
+ "forge-metadata",
+]
+
+[[package]]
 name = "forge-fluent-gallery"
 version = "0.1.0"
 dependencies = [
@@ -87,6 +97,7 @@ version = "0.1.0"
 dependencies = [
  "forge-cil",
  "forge-cts",
+ "forge-eh",
  "forge-foundation",
  "forge-gc",
  "forge-metadata",

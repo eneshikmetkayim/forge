@@ -10,7 +10,8 @@ use crate::heaps::{BlobHeap, GuidHeap, StringsHeap, UserStringsHeap};
 use crate::method_body::MethodBody;
 use crate::token::{
     MetadataToken, TableId, USER_STRING_TABLE_ID, decode_member_ref_parent,
-    decode_resolution_scope, decode_type_def_or_ref,
+    decode_method_def_or_ref, decode_resolution_scope, decode_type_def_or_ref,
+    decode_type_or_method_def,
 };
 
 /// Total table slots in the 64-bit `valid` bitmask.
@@ -448,6 +449,45 @@ pub struct StandAloneSigRow<'a> {
     pub signature_blob_index: u32,
     /// Raw signature bytes from `#Blob` (for example a `LocalVarSig`).
     pub signature: &'a [u8],
+}
+
+/// Decoded row from the `TypeSpec` table (`0x1B`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypeSpecRow<'a> {
+    /// 1-based row index.
+    pub row_index: u32,
+    /// Index of the type specification signature in `#Blob`.
+    pub signature_blob_index: u32,
+    /// Raw `TypeSpec` signature bytes from `#Blob`.
+    pub signature: &'a [u8],
+}
+
+/// Decoded row from the `GenericParam` table (`0x2A`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GenericParamRow<'a> {
+    /// 1-based row index.
+    pub row_index: u32,
+    /// 0-based index of this generic parameter within its owning type or method.
+    pub number: u16,
+    /// `GenericParamAttributes` bitmask (variance and special constraints).
+    pub flags: u16,
+    /// Owning `TypeDef` or `MethodDef` (`TypeOrMethodDef` coded token).
+    pub owner: MetadataToken,
+    /// Generic parameter name from `#Strings`.
+    pub name: &'a str,
+}
+
+/// Decoded row from the `MethodSpec` table (`0x2B`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MethodSpecRow<'a> {
+    /// 1-based row index.
+    pub row_index: u32,
+    /// Underlying generic `MethodDef` or `MemberRef` (`MethodDefOrRef` coded token).
+    pub method: MetadataToken,
+    /// Index of the instantiation signature in `#Blob`.
+    pub instantiation_blob_index: u32,
+    /// Raw `MethodSpec` instantiation signature bytes from `#Blob`.
+    pub instantiation: &'a [u8],
 }
 
 /// Decoded row from the `Assembly` table (`0x20`).
@@ -950,6 +990,106 @@ impl<'a> Metadata<'a> {
         let mut rows = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
         for idx in 1..=count {
             rows.push(self.stand_alone_sig(idx)?);
+        }
+        Ok(rows)
+    }
+
+    /// Reads a 1-based row from the `TypeSpec` (`0x1B`) table.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `row_index` is out of range or malformed.
+    pub fn type_spec(&self, row_index: u32) -> Result<TypeSpecRow<'a>> {
+        let mut cur = self.row_cursor(TableId::TypeSpec, row_index)?;
+        let signature_blob_index = cur.read_index(self.header.blob_index_size())?;
+        Ok(TypeSpecRow {
+            row_index,
+            signature_blob_index,
+            signature: self.blobs.get(signature_blob_index)?,
+        })
+    }
+
+    /// Reads all rows in the `TypeSpec` (`0x1B`) table.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if any row is malformed.
+    pub fn type_specs(&self) -> Result<Vec<TypeSpecRow<'a>>> {
+        let count = self.row_count(TableId::TypeSpec);
+        let mut rows = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
+        for idx in 1..=count {
+            rows.push(self.type_spec(idx)?);
+        }
+        Ok(rows)
+    }
+
+    /// Reads a 1-based row from the `GenericParam` (`0x2A`) table.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `row_index` is out of range or malformed.
+    pub fn generic_param(&self, row_index: u32) -> Result<GenericParamRow<'a>> {
+        let mut cur = self.row_cursor(TableId::GenericParam, row_index)?;
+        let number = cur.read_u16()?;
+        let flags = cur.read_u16()?;
+        let owner_size = self
+            .header
+            .coded_index_size(&[TableId::TypeDef, TableId::MethodDef], 1);
+        let owner = decode_type_or_method_def(cur.read_index(owner_size)?)?;
+        let name_idx = cur.read_index(self.header.strings_index_size())?;
+        Ok(GenericParamRow {
+            row_index,
+            number,
+            flags,
+            owner,
+            name: self.strings.get(name_idx)?,
+        })
+    }
+
+    /// Reads all rows in the `GenericParam` (`0x2A`) table.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if any row is malformed.
+    pub fn generic_params(&self) -> Result<Vec<GenericParamRow<'a>>> {
+        let count = self.row_count(TableId::GenericParam);
+        let mut rows = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
+        for idx in 1..=count {
+            rows.push(self.generic_param(idx)?);
+        }
+        Ok(rows)
+    }
+
+    /// Reads a 1-based row from the `MethodSpec` (`0x2B`) table.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `row_index` is out of range or malformed.
+    pub fn method_spec(&self, row_index: u32) -> Result<MethodSpecRow<'a>> {
+        let mut cur = self.row_cursor(TableId::MethodSpec, row_index)?;
+        let method_size = self
+            .header
+            .coded_index_size(&[TableId::MethodDef, TableId::MemberRef], 1);
+        let method = decode_method_def_or_ref(cur.read_index(method_size)?)?;
+        let instantiation_blob_index = cur.read_index(self.header.blob_index_size())?;
+        Ok(MethodSpecRow {
+            row_index,
+            method,
+            instantiation_blob_index,
+            instantiation: self.blobs.get(instantiation_blob_index)?,
+        })
+    }
+
+    /// Reads all rows in the `MethodSpec` (`0x2B`) table.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if any row is malformed.
+    pub fn method_specs(&self) -> Result<Vec<MethodSpecRow<'a>>> {
+        let count = self.row_count(TableId::MethodSpec);
+        let mut rows = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
+        for idx in 1..=count {
+            rows.push(self.method_spec(idx)?);
         }
         Ok(rows)
     }
@@ -1473,5 +1613,128 @@ mod tests {
                 let _ = Metadata::parse(root);
             }
         }
+    }
+
+    #[test]
+    fn parses_type_spec_generic_param_and_method_spec_rows() -> Result<()> {
+        // #Strings: "\0Box`1\0T\0Id\0"
+        let strings: &[u8] = b"\0Box`1\0T\0Id\0";
+        let off_box = 1u16;
+        let off_t = 7u16;
+        let off_id = 9u16;
+
+        // #Blob:
+        //   0: 0x00
+        //   1: MethodSig (len=4): GENERIC(0x10), gen_count=1, param_count=1, ret=MVar(0), param=MVar(0) => wait: [0x06, 0x10, 0x01, 0x01, 0x1E, 0x00, 0x1E, 0x00]
+        //   1..8 (len=7): MethodSig
+        //   8..14 (len=5): TypeSpec GenericInst(Class TypeDef#1=(1<<2)|0=4, [I4]) => [0x05, 0x15, 0x12, 0x04, 0x01, 0x08]
+        //   14..18 (len=3): MethodSpec [0x03, 0x0A, 0x01, 0x08]
+        let blobs: &[u8] = &[
+            0x00, 0x07, 0x10, 0x01, 0x01, 0x1E, 0x00, 0x1E, 0x00, 0x05, 0x15, 0x12, 0x04, 0x01,
+            0x08, 0x03, 0x0A, 0x01, 0x08,
+        ];
+        let off_method_sig = 1u16;
+        let off_type_spec = 9u16;
+        let off_method_spec = 15u16;
+
+        let valid: u64 =
+            (1u64 << 0x02) | (1u64 << 0x06) | (1u64 << 0x1B) | (1u64 << 0x2A) | (1u64 << 0x2B);
+
+        let mut tables = Vec::new();
+        tables.extend_from_slice(&0u32.to_le_bytes());
+        tables.push(2);
+        tables.push(0);
+        tables.push(0);
+        tables.push(1);
+        tables.extend_from_slice(&valid.to_le_bytes());
+        tables.extend_from_slice(&0u64.to_le_bytes());
+        tables.extend_from_slice(&1u32.to_le_bytes()); // TypeDef
+        tables.extend_from_slice(&1u32.to_le_bytes()); // MethodDef
+        tables.extend_from_slice(&1u32.to_le_bytes()); // TypeSpec
+        tables.extend_from_slice(&1u32.to_le_bytes()); // GenericParam
+        tables.extend_from_slice(&1u32.to_le_bytes()); // MethodSpec
+
+        // TypeDef row 1: Box`1
+        tables.extend_from_slice(&0x0010_0001u32.to_le_bytes());
+        tables.extend_from_slice(&off_box.to_le_bytes());
+        tables.extend_from_slice(&0u16.to_le_bytes());
+        tables.extend_from_slice(&0u16.to_le_bytes());
+        tables.extend_from_slice(&1u16.to_le_bytes());
+        tables.extend_from_slice(&1u16.to_le_bytes());
+
+        // MethodDef row 1: Id
+        tables.extend_from_slice(&0x2050u32.to_le_bytes());
+        tables.extend_from_slice(&0u16.to_le_bytes());
+        tables.extend_from_slice(&0x0096u16.to_le_bytes());
+        tables.extend_from_slice(&off_id.to_le_bytes());
+        tables.extend_from_slice(&off_method_sig.to_le_bytes());
+        tables.extend_from_slice(&1u16.to_le_bytes());
+
+        // TypeSpec row 1
+        tables.extend_from_slice(&off_type_spec.to_le_bytes());
+
+        // GenericParam row 1: number=0, flags=0, owner=TypeDef#1 ((1<<1)|0 = 2), name="T"
+        tables.extend_from_slice(&0u16.to_le_bytes());
+        tables.extend_from_slice(&0u16.to_le_bytes());
+        tables.extend_from_slice(&2u16.to_le_bytes());
+        tables.extend_from_slice(&off_t.to_le_bytes());
+
+        // MethodSpec row 1: method=MethodDef#1 ((1<<1)|0 = 2), instantiation=off_method_spec
+        tables.extend_from_slice(&2u16.to_le_bytes());
+        tables.extend_from_slice(&off_method_spec.to_le_bytes());
+
+        let mut root = Vec::new();
+        root.extend_from_slice(&METADATA_ROOT_SIGNATURE.to_le_bytes());
+        root.extend_from_slice(&1u16.to_le_bytes());
+        root.extend_from_slice(&1u16.to_le_bytes());
+        root.extend_from_slice(&0u32.to_le_bytes());
+        root.extend_from_slice(&12u32.to_le_bytes());
+        root.extend_from_slice(b"v4.0.30319\0\0");
+        root.extend_from_slice(&0u16.to_le_bytes());
+        root.extend_from_slice(&3u16.to_le_bytes());
+
+        // Stream headers: #~ (12), #Strings (20), #Blob (16) => 48 bytes
+        let header_end = 32 + 48;
+        let off_tables = header_end;
+        let off_strings = off_tables + tables.len();
+        let off_blobs = off_strings + strings.len();
+
+        let write_stream_hdr = |buf: &mut Vec<u8>, off: usize, len: usize, name: &[u8]| {
+            buf.extend_from_slice(&(u32::try_from(off).unwrap_or(0)).to_le_bytes());
+            buf.extend_from_slice(&(u32::try_from(len).unwrap_or(0)).to_le_bytes());
+            buf.extend_from_slice(name);
+        };
+        write_stream_hdr(&mut root, off_tables, tables.len(), b"#~\0\0");
+        write_stream_hdr(&mut root, off_strings, strings.len(), b"#Strings\0\0\0\0");
+        write_stream_hdr(&mut root, off_blobs, blobs.len(), b"#Blob\0\0\0");
+
+        root.extend_from_slice(&tables);
+        root.extend_from_slice(strings);
+        root.extend_from_slice(blobs);
+
+        let parsed_root = MetadataRoot::parse(&root)?;
+        let md = Metadata::parse(parsed_root)?;
+
+        let type_specs = md.type_specs()?;
+        assert_eq!(type_specs.len(), 1);
+        assert_eq!(type_specs[0].signature, &[0x15, 0x12, 0x04, 0x01, 0x08]);
+
+        let gen_params = md.generic_params()?;
+        assert_eq!(gen_params.len(), 1);
+        assert_eq!(gen_params[0].number, 0);
+        assert_eq!(gen_params[0].name, "T");
+        assert_eq!(
+            gen_params[0].owner,
+            MetadataToken::for_table(TableId::TypeDef, 1)?
+        );
+
+        let method_specs = md.method_specs()?;
+        assert_eq!(method_specs.len(), 1);
+        assert_eq!(
+            method_specs[0].method,
+            MetadataToken::for_table(TableId::MethodDef, 1)?
+        );
+        assert_eq!(method_specs[0].instantiation, &[0x0A, 0x01, 0x08]);
+        Ok(())
     }
 }
