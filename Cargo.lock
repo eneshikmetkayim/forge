@@ -11,6 +11,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-clr"
+version = "0.1.0"
+dependencies = [
+ "forge-cil",
+ "forge-foundation",
+ "forge-interpreter",
+ "forge-metadata",
+ "forge-pe",
+]
+
+[[package]]
 name = "forge-foundation"
 version = "0.1.0"
 dependencies = [
@@ -21,6 +32,16 @@ dependencies = [
 
 [[package]]
 name = "forge-inspect"
+version = "0.1.0"
+dependencies = [
+ "forge-cil",
+ "forge-foundation",
+ "forge-metadata",
+ "forge-pe",
+]
+
+[[package]]
+name = "forge-interpreter"
 version = "0.1.0"
 dependencies = [
  "forge-cil",
@@ -49,6 +70,14 @@ dependencies = [
 name = "forge-pe"
 version = "0.1.0"
 dependencies = [
+ "forge-foundation",
+]
+
+[[package]]
+name = "forge-run"
+version = "0.1.0"
+dependencies = [
+ "forge-clr",
  "forge-foundation",
 ]
 
