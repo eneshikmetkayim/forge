@@ -1,0 +1,18 @@
+[package]
+name = "forge-windows"
+description = "Safe, idiomatic Rust-native Windows 11 platform abstractions for FORGE."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+forge-foundation = { path = "../../crates/forge-foundation" }
+forge-win32 = { path = "../forge-win32" }
+serde.workspace = true
+
+[lints]
+workspace = true
