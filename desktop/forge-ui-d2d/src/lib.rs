@@ -1,9 +1,9 @@
-//! `Direct2D` + `DirectWrite` desktop UI runtime bridging `forge-ui-core` and
-//! `forge-ui-fluent` to the `#![forbid(unsafe_code)]` `forge-windows` platform layer
-//! (ADR-004).
+//! `Direct2D` + `DirectWrite` desktop UI runtime bridging `forge-ui-core`,
+//! `forge-ui-fluent`, and `forge-ui-accessibility` to the `#![forbid(unsafe_code)]`
+//! `forge-windows` platform layer (ADR-004).
 //!
-//! All `unsafe` Win32, DWM, `Direct2D`, and `DirectWrite` FFI calls remain strictly
-//! isolated inside `platforms/forge-win32`.
+//! All `unsafe` Win32, DWM, `Direct2D`, `DirectWrite`, clipboard, and UI Automation FFI
+//! calls remain strictly isolated inside `platforms/forge-win32`.
 //!
 //! # Examples
 //!
@@ -28,5 +28,6 @@ pub mod bridge;
 
 pub use app::{AppContext, FluentApp, FluentWindow, FluentWindowConfig, ViewContext};
 pub use bridge::{
-    DirectWriteTextMeasurer, commands_to_primitives, mode_to_system_theme, system_theme_to_mode,
+    DirectWriteTextMeasurer, WindowsClipboard, commands_to_primitives, mode_to_system_theme,
+    system_theme_to_mode, translate_key, translate_modifiers, wheel_delta_to_dip,
 };

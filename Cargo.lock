@@ -48,6 +48,7 @@ name = "forge-fluent-gallery"
 version = "0.1.0"
 dependencies = [
  "forge-foundation",
+ "forge-ui-accessibility",
  "forge-ui-core",
  "forge-ui-d2d",
  "forge-ui-fluent",
@@ -124,6 +125,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-ui-accessibility"
+version = "0.1.0"
+dependencies = [
+ "forge-ui-core",
+ "forge-windows",
+ "serde",
+]
+
+[[package]]
 name = "forge-ui-core"
 version = "0.1.0"
 dependencies = [
@@ -135,6 +145,7 @@ name = "forge-ui-d2d"
 version = "0.1.0"
 dependencies = [
  "forge-foundation",
+ "forge-ui-accessibility",
  "forge-ui-core",
  "forge-ui-fluent",
  "forge-windows",

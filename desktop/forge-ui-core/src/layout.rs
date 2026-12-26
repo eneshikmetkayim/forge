@@ -68,6 +68,10 @@ pub enum LayoutKind {
     HStack,
     /// Padding wrapper around one or more children.
     Padding,
+    /// Vertical scrollable viewport that clips children and shifts them by `-scroll_offset_y`.
+    ScrollView,
+    /// Layered overlay stack where each child occupies the full content area (used for modals).
+    Overlay,
     /// Flexible empty spacer that expands along its parent's main axis.
     Spacer,
     /// Leaf box sized by explicit dimensions or constraints.
@@ -92,6 +96,8 @@ pub enum InteractionMode {
         /// Whether this node can receive keyboard focus via `Tab` or pointer down.
         focusable: bool,
     },
+    /// Node participates in hit-testing, focus traversal, and receives character/text-editing keys.
+    TextInput,
     /// Node blocks pointer hits beneath it without hovering, focusing, or activating.
     Disabled,
 }
@@ -123,6 +129,8 @@ pub struct LayoutStyle {
     pub max_height: Option<f32>,
     /// Whether child rendering and hit-testing are clipped to this node's bounds.
     pub clip_children: bool,
+    /// Vertical scroll translation offset in DIPs for [`LayoutKind::ScrollView`].
+    pub scroll_offset_y: f32,
     /// Hit-testing and focus participation mode.
     pub interaction: InteractionMode,
     /// Explicit z-order layer for hit-testing (higher values sit on top).
@@ -132,9 +140,10 @@ pub struct LayoutStyle {
 impl LayoutStyle {
     /// Creates a [`LayoutStyle`] for the given [`LayoutKind`] with sensible defaults.
     pub fn new(kind: LayoutKind) -> Self {
-        let (width, height) = match &kind {
-            LayoutKind::Spacer => (Length::Fill, Length::Fill),
-            _ => (Length::Auto, Length::Auto),
+        let (width, height, clip_children) = match &kind {
+            LayoutKind::Spacer | LayoutKind::Overlay => (Length::Fill, Length::Fill, false),
+            LayoutKind::ScrollView => (Length::Fill, Length::Fill, true),
+            _ => (Length::Auto, Length::Auto, false),
         };
         Self {
             kind,
@@ -148,7 +157,8 @@ impl LayoutStyle {
             max_width: None,
             min_height: 0.0,
             max_height: None,
-            clip_children: false,
+            clip_children,
+            scroll_offset_y: 0.0,
             interaction: InteractionMode::None,
             z_index: 0,
         }
@@ -167,6 +177,18 @@ impl LayoutStyle {
     /// Creates a padding wrapper layout style.
     pub fn padding_box(padding: Edges) -> Self {
         Self::new(LayoutKind::Padding).with_padding(padding)
+    }
+
+    /// Creates a vertical [`LayoutKind::ScrollView`] layout style with `scroll_offset_y`.
+    pub fn scroll_view(scroll_offset_y: f32) -> Self {
+        Self::new(LayoutKind::ScrollView)
+            .with_scroll_offset_y(scroll_offset_y)
+            .with_cross_align(CrossAlign::Stretch)
+    }
+
+    /// Creates a layered [`LayoutKind::Overlay`] layout style.
+    pub fn overlay() -> Self {
+        Self::new(LayoutKind::Overlay).with_cross_align(CrossAlign::Center)
     }
 
     /// Creates a flexible spacer layout style.
@@ -249,6 +271,13 @@ impl LayoutStyle {
     #[must_use]
     pub const fn with_clip(mut self, clip_children: bool) -> Self {
         self.clip_children = clip_children;
+        self
+    }
+
+    /// Sets the vertical scroll offset in DIPs for [`LayoutKind::ScrollView`].
+    #[must_use]
+    pub const fn with_scroll_offset_y(mut self, offset_y: f32) -> Self {
+        self.scroll_offset_y = offset_y;
         self
     }
 
@@ -486,6 +515,7 @@ pub struct ComputedLayout {
     entries: Vec<LayoutEntry>,
     index_by_id: HashMap<NodeId, usize>,
     interactive_nodes: Vec<InteractiveNode>,
+    content_heights: HashMap<NodeId, f32>,
 }
 
 impl ComputedLayout {
@@ -503,6 +533,12 @@ impl ComputedLayout {
             .get(&id)
             .and_then(|&idx| self.entries.get(idx))
             .and_then(|entry| entry.clip)
+    }
+
+    /// Looks up the measured scrollable content height (including vertical padding) for a
+    /// [`LayoutKind::ScrollView`] node, if applicable.
+    pub fn content_height(&self, id: NodeId) -> Option<f32> {
+        self.content_heights.get(&id).copied()
     }
 
     /// Returns all computed layout entries in paint traversal order.
@@ -632,7 +668,12 @@ fn measure_node(
     let content_size = match &style.kind {
         LayoutKind::VStack => measure_vstack(tree, node, inner_avail_w, inner_avail_h, measurer),
         LayoutKind::HStack => measure_hstack(tree, node, inner_avail_w, inner_avail_h, measurer),
-        LayoutKind::Padding => measure_padding(tree, node, inner_avail_w, inner_avail_h, measurer),
+        LayoutKind::Padding | LayoutKind::Overlay => {
+            measure_padding(tree, node, inner_avail_w, inner_avail_h, measurer)
+        }
+        LayoutKind::ScrollView => {
+            measure_vstack(tree, node, inner_avail_w, f32::INFINITY, measurer)
+        }
         LayoutKind::Spacer | LayoutKind::Leaf => Size::ZERO,
         LayoutKind::Text { text, style_id } => {
             measurer.measure_text(text, *style_id, inner_avail_w)
@@ -780,6 +821,19 @@ fn arrange_node(
                 clip: inherited_clip,
                 enabled: true,
                 focusable,
+                accepts_text: false,
+                z_index: style.z_index,
+                order,
+            });
+        }
+        InteractionMode::TextInput => {
+            output.interactive_nodes.push(InteractiveNode {
+                id: node_id,
+                rect: border_rect,
+                clip: inherited_clip,
+                enabled: true,
+                focusable: true,
+                accepts_text: true,
                 z_index: style.z_index,
                 order,
             });
@@ -791,6 +845,7 @@ fn arrange_node(
                 clip: inherited_clip,
                 enabled: false,
                 focusable: false,
+                accepts_text: false,
                 z_index: style.z_index,
                 order,
             });
@@ -817,6 +872,21 @@ fn arrange_node(
         }
         LayoutKind::Padding => {
             arrange_padding(tree, node, content_rect, child_clip, measurer, output);
+        }
+        LayoutKind::ScrollView => {
+            let total_content = arrange_scroll_view(
+                tree,
+                node,
+                border_rect,
+                content_rect,
+                child_clip,
+                measurer,
+                output,
+            );
+            output.content_heights.insert(node_id, total_content);
+        }
+        LayoutKind::Overlay => {
+            arrange_overlay(tree, node, content_rect, child_clip, measurer, output);
         }
         LayoutKind::Spacer | LayoutKind::Leaf | LayoutKind::Text { .. } => {}
     }
@@ -1064,6 +1134,137 @@ fn arrange_padding(
     }
 }
 
+fn arrange_scroll_view(
+    tree: &UiTree,
+    node: &UiNode,
+    border_rect: Rect,
+    content_rect: Rect,
+    child_clip: Option<Rect>,
+    measurer: &dyn TextMeasurer,
+    output: &mut ComputedLayout,
+) -> f32 {
+    let style = node.style();
+    let children = node.children();
+    if children.is_empty() {
+        return style.padding.vertical();
+    }
+
+    let mut measured_children = Vec::with_capacity(children.len());
+    let mut inner_height = 0.0_f32;
+    for (idx, &child_id) in children.iter().enumerate() {
+        if idx > 0 {
+            inner_height += style.gap;
+        }
+        let Some(child) = tree.node(child_id) else {
+            continue;
+        };
+        let cs = child.style();
+        let avail_w = (content_rect.width - cs.margin.horizontal()).max(0.0);
+        let child_size = measure_node(tree, child_id, avail_w, f32::INFINITY, measurer);
+        inner_height += child_size.height + cs.margin.vertical();
+        measured_children.push((child_id, child_size));
+    }
+
+    let total_content_height = inner_height + style.padding.vertical();
+    let max_offset = (total_content_height - border_rect.height).max(0.0);
+    let clamped_offset = style.scroll_offset_y.clamp(0.0, max_offset);
+
+    let mut cursor_y = content_rect.y - clamped_offset;
+    for (idx, (child_id, measured)) in measured_children.into_iter().enumerate() {
+        if idx > 0 {
+            cursor_y += style.gap;
+        }
+        let Some(child) = tree.node(child_id) else {
+            continue;
+        };
+        let cs = child.style();
+        let avail_w = (content_rect.width - cs.margin.horizontal()).max(0.0);
+        let stretch_w = matches!(cs.width, Length::Fill)
+            || (matches!(cs.width, Length::Auto) && style.cross_align == CrossAlign::Stretch);
+        let child_w = if stretch_w {
+            cs.clamp_width(avail_w)
+        } else {
+            measured.width.min(avail_w.max(cs.min_width))
+        };
+        let child_h = measured.height;
+        let child_x = match style.cross_align {
+            CrossAlign::Start | CrossAlign::Stretch => content_rect.x + cs.margin.left,
+            CrossAlign::Center => {
+                content_rect.x + cs.margin.left + ((avail_w - child_w).max(0.0) * 0.5)
+            }
+            CrossAlign::End => content_rect.x + cs.margin.left + (avail_w - child_w).max(0.0),
+        };
+        let child_y = cursor_y + cs.margin.top;
+
+        arrange_node(
+            tree,
+            child_id,
+            Rect::new(child_x, child_y, child_w, child_h),
+            child_clip,
+            measurer,
+            output,
+        );
+        cursor_y += child_h + cs.margin.vertical();
+    }
+
+    total_content_height
+}
+
+fn arrange_overlay(
+    tree: &UiTree,
+    node: &UiNode,
+    content_rect: Rect,
+    child_clip: Option<Rect>,
+    measurer: &dyn TextMeasurer,
+    output: &mut ComputedLayout,
+) {
+    let style = node.style();
+    for &child_id in node.children() {
+        let Some(child) = tree.node(child_id) else {
+            continue;
+        };
+        let cs = child.style();
+        let avail_w = (content_rect.width - cs.margin.horizontal()).max(0.0);
+        let avail_h = (content_rect.height - cs.margin.vertical()).max(0.0);
+        let child_size = measure_node(tree, child_id, avail_w, avail_h, measurer);
+
+        let child_w = match cs.width {
+            Length::Fill => cs.clamp_width(avail_w),
+            Length::Fixed(px) => cs.clamp_width(px),
+            Length::Auto => child_size.width.min(avail_w.max(cs.min_width)),
+        };
+        let child_h = match cs.height {
+            Length::Fill => cs.clamp_height(avail_h),
+            Length::Fixed(px) => cs.clamp_height(px),
+            Length::Auto => child_size.height.min(avail_h.max(cs.min_height)),
+        };
+
+        let child_x = match style.cross_align {
+            CrossAlign::Start | CrossAlign::Stretch => content_rect.x + cs.margin.left,
+            CrossAlign::Center => {
+                content_rect.x + cs.margin.left + ((avail_w - child_w).max(0.0) * 0.5)
+            }
+            CrossAlign::End => content_rect.x + cs.margin.left + (avail_w - child_w).max(0.0),
+        };
+        let child_y = match style.cross_align {
+            CrossAlign::Start | CrossAlign::Stretch => content_rect.y + cs.margin.top,
+            CrossAlign::Center => {
+                content_rect.y + cs.margin.top + ((avail_h - child_h).max(0.0) * 0.5)
+            }
+            CrossAlign::End => content_rect.y + cs.margin.top + (avail_h - child_h).max(0.0),
+        };
+
+        arrange_node(
+            tree,
+            child_id,
+            Rect::new(child_x, child_y, child_w, child_h),
+            child_clip,
+            measurer,
+            output,
+        );
+    }
+}
+
 fn u32_to_f32(value: u32) -> f32 {
     f32::from(u16::try_from(value).unwrap_or(u16::MAX))
 }
@@ -1258,5 +1459,43 @@ mod tests {
             LayoutEngine::compute(&tree, Size::new(200.0, 200.0), &EstimatedTextMeasurer);
         // `back` has higher z_index (10 > 5) so it wins over paint order.
         assert_eq!(computed.hit_test(Point::new(50.0, 50.0)), Some(back));
+    }
+
+    #[test]
+    fn scroll_view_translates_children_clips_hits_and_reports_content_height() {
+        let mut tree = UiTree::new();
+        let scroller = tree.add_node(
+            LayoutStyle::scroll_view(100.0)
+                .with_width(Length::Fixed(300.0))
+                .with_height(Length::Fixed(200.0))
+                .with_gap(10.0),
+        );
+        let top = tree.add_node(
+            LayoutStyle::leaf()
+                .with_width(Length::Fill)
+                .with_height(Length::Fixed(150.0))
+                .with_interaction(InteractionMode::Enabled { focusable: true }),
+        );
+        let bottom = tree.add_node(
+            LayoutStyle::leaf()
+                .with_width(Length::Fill)
+                .with_height(Length::Fixed(200.0))
+                .with_interaction(InteractionMode::Enabled { focusable: true }),
+        );
+        tree.add_child(scroller, top);
+        tree.add_child(scroller, bottom);
+
+        let computed =
+            LayoutEngine::compute(&tree, Size::new(300.0, 200.0), &EstimatedTextMeasurer);
+        // Content height = 150 + 10 + 200 = 360.
+        assert_eq!(computed.content_height(scroller), Some(360.0));
+        let top_rect = computed.rect(top).unwrap_or_default();
+        let bottom_rect = computed.rect(bottom).unwrap_or_default();
+        assert!(approx_eq(top_rect.y, -100.0));
+        assert!(approx_eq(bottom_rect.y, 60.0));
+
+        // Hit inside viewport hits bottom; hit outside clip (y=250) misses.
+        assert_eq!(computed.hit_test(Point::new(100.0, 120.0)), Some(bottom));
+        assert_eq!(computed.hit_test(Point::new(100.0, 250.0)), None);
     }
 }

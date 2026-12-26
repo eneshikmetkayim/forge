@@ -4,12 +4,14 @@
 use core::cell::{Cell, RefCell};
 use core::pin::Pin;
 use std::collections::VecDeque;
+use std::sync::{Arc, RwLock};
 
 use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::HWND;
 
 use crate::error::{PLATFORM_CODE_WINDOW, platform_message};
 use crate::probe::{DpiInfo, SystemTheme, query_system_theme, query_window_dpi};
+use crate::uia::UiaSnapshot;
 
 /// Initial visibility of a native Win32 window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -62,10 +64,37 @@ impl WindowSize {
     }
 }
 
+/// Keyboard modifier state captured via `GetKeyState` during Win32 key events.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Win32Modifiers {
+    /// Whether `VK_SHIFT` is held.
+    pub shift: bool,
+    /// Whether `VK_CONTROL` is held.
+    pub ctrl: bool,
+    /// Whether `VK_MENU` (Alt) is held.
+    pub alt: bool,
+}
+
 /// Keyboard key translated from `WM_KEYDOWN` virtual-key codes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Win32Key {
+    /// `VK_BACK` key.
+    Backspace,
+    /// `VK_DELETE` key.
+    Delete,
+    /// `VK_LEFT` arrow key.
+    Left,
+    /// `VK_RIGHT` arrow key.
+    Right,
+    /// `VK_UP` arrow key.
+    Up,
+    /// `VK_DOWN` arrow key.
+    Down,
+    /// `VK_HOME` key.
+    Home,
+    /// `VK_END` key.
+    End,
     /// `VK_TAB` key.
     Tab,
     /// `VK_RETURN` key.
@@ -74,6 +103,8 @@ pub enum Win32Key {
     Space,
     /// `VK_ESCAPE` key.
     Escape,
+    /// Uppercase ASCII letter virtual key (`'A'..='Z'`), useful for `Ctrl+A/C/V/X` shortcuts.
+    CharKey(char),
     /// Unmapped Win32 virtual-key code.
     Other(u16),
 }
@@ -104,8 +135,24 @@ pub enum Win32Event {
     },
     /// Pointer exited the client area (`WM_MOUSELEAVE`).
     PointerLeave,
-    /// Key pressed (`WM_KEYDOWN`).
-    KeyDown(Win32Key),
+    /// Vertical mouse wheel scroll (`WM_MOUSEWHEEL`) at client pixel coordinates.
+    PointerWheel {
+        /// Horizontal coordinate in physical client pixels.
+        x_px: i32,
+        /// Vertical coordinate in physical client pixels.
+        y_px: i32,
+        /// Signed Win32 wheel delta (multiples of `WHEEL_DELTA = 120`; positive = scroll up).
+        delta: i16,
+    },
+    /// Key pressed (`WM_KEYDOWN`) with active modifier flags.
+    KeyDown {
+        /// Decoded virtual key.
+        key: Win32Key,
+        /// Active Shift/Ctrl/Alt modifier flags.
+        modifiers: Win32Modifiers,
+    },
+    /// Printable character input (`WM_CHAR`).
+    Char(char),
     /// Window client area resized (`WM_SIZE`).
     Resized(WindowSize),
     /// Window DPI updated (`WM_DPICHANGED`).
@@ -162,10 +209,11 @@ pub(crate) struct WindowState {
     latest_dpi: Cell<u32>,
     last_theme: Cell<SystemTheme>,
     events: RefCell<VecDeque<Win32Event>>,
+    uia_snapshot: Arc<RwLock<UiaSnapshot>>,
 }
 
-impl Default for WindowState {
-    fn default() -> Self {
+impl WindowState {
+    fn new(title: &str) -> Self {
         Self {
             close_requested: Cell::new(false),
             destroyed: Cell::new(false),
@@ -176,11 +224,10 @@ impl Default for WindowState {
             latest_dpi: Cell::new(0),
             last_theme: Cell::new(query_system_theme()),
             events: RefCell::new(VecDeque::new()),
+            uia_snapshot: Arc::new(RwLock::new(UiaSnapshot::new(title))),
         }
     }
-}
 
-impl WindowState {
     fn push_event(&self, event: Win32Event) {
         if let Ok(mut queue) = self.events.try_borrow_mut() {
             queue.push_back(event);
@@ -376,6 +423,22 @@ impl Win32Window {
         self.state.drain_events()
     }
 
+    /// Publishes an updated [`UiaSnapshot`] served to Windows UI Automation clients via
+    /// `WM_GETOBJECT`.
+    pub fn update_uia_snapshot(&self, snapshot: UiaSnapshot) {
+        if let Ok(mut guard) = self.state.uia_snapshot.write() {
+            *guard = snapshot;
+        }
+    }
+
+    /// Returns a clone of the latest [`UiaSnapshot`] published on this window.
+    pub fn uia_snapshot(&self) -> UiaSnapshot {
+        self.state
+            .uia_snapshot
+            .read()
+            .map_or_else(|_| UiaSnapshot::new("FORGE"), |guard| guard.clone())
+    }
+
     /// Drains all currently queued Win32 messages for this thread without blocking.
     ///
     /// Returns the number of dispatched messages.
@@ -449,19 +512,20 @@ mod ffi {
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::OnceLock;
 
-    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows::Win32::Graphics::Dwm::{
         DWM_WINDOW_CORNER_PREFERENCE, DWMWA_USE_IMMERSIVE_DARK_MODE,
         DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DEFAULT, DWMWCP_ROUND, DwmSetWindowAttribute,
     };
     use windows::Win32::Graphics::Gdi::{
-        BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT, UpdateWindow,
+        BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT, ScreenToClient, UpdateWindow,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE,
-        VK_RETURN, VK_SPACE, VK_TAB,
+        GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+        VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_MENU,
+        VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW,
@@ -469,16 +533,16 @@ mod ffi {
         GetWindowLongPtrW, IDC_ARROW, LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage,
         RegisterClassExW, SW_HIDE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
         SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WINDOW_EX_STYLE,
-        WINDOW_STYLE, WM_CLOSE, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-        WM_MOUSEMOVE, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_QUIT, WM_SETTINGCHANGE, WM_SIZE,
-        WNDCLASSEXW, WS_CAPTION, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED,
-        WS_OVERLAPPEDWINDOW, WS_SYSMENU,
+        WINDOW_STYLE, WM_CHAR, WM_CLOSE, WM_DPICHANGED, WM_GETOBJECT, WM_KEYDOWN, WM_LBUTTONDOWN,
+        WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_QUIT,
+        WM_SETTINGCHANGE, WM_SIZE, WNDCLASSEXW, WS_CAPTION, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
+        WS_OVERLAPPED, WS_OVERLAPPEDWINDOW, WS_SYSMENU,
     };
     use windows_core::{BOOL, HSTRING, PCWSTR, w};
 
     use super::{
-        CornerStyle, TitlebarAppearance, Win32Event, Win32Key, Win32Window, WindowConfig,
-        WindowSize, WindowState, WindowVisibility,
+        CornerStyle, TitlebarAppearance, Win32Event, Win32Key, Win32Modifiers, Win32Window,
+        WindowConfig, WindowSize, WindowState, WindowVisibility,
     };
     use crate::error::{PLATFORM_CODE_WINDOW, from_windows_error, platform_message};
     use crate::probe::{DpiInfo, STANDARD_DPI, query_system_dpi, query_system_theme};
@@ -496,9 +560,37 @@ mod ffi {
         (x, y)
     }
 
+    fn current_modifiers() -> Win32Modifiers {
+        // SAFETY: `GetKeyState` queries the synchronous key state of standard virtual keys
+        // on the calling UI thread without dereferencing any pointers.
+        unsafe {
+            Win32Modifiers {
+                shift: GetKeyState(i32::from(VK_SHIFT.0)) < 0,
+                ctrl: GetKeyState(i32::from(VK_CONTROL.0)) < 0,
+                alt: GetKeyState(i32::from(VK_MENU.0)) < 0,
+            }
+        }
+    }
+
     fn decode_virtual_key(wparam: WPARAM) -> Win32Key {
         let vk = u16::try_from(wparam.0 & 0xFFFF).unwrap_or(0);
-        if vk == VK_TAB.0 {
+        if vk == VK_BACK.0 {
+            Win32Key::Backspace
+        } else if vk == VK_DELETE.0 {
+            Win32Key::Delete
+        } else if vk == VK_LEFT.0 {
+            Win32Key::Left
+        } else if vk == VK_RIGHT.0 {
+            Win32Key::Right
+        } else if vk == VK_UP.0 {
+            Win32Key::Up
+        } else if vk == VK_DOWN.0 {
+            Win32Key::Down
+        } else if vk == VK_HOME.0 {
+            Win32Key::Home
+        } else if vk == VK_END.0 {
+            Win32Key::End
+        } else if vk == VK_TAB.0 {
             Win32Key::Tab
         } else if vk == VK_RETURN.0 {
             Win32Key::Enter
@@ -506,9 +598,18 @@ mod ffi {
             Win32Key::Space
         } else if vk == VK_ESCAPE.0 {
             Win32Key::Escape
+        } else if (0x0041..=0x005A).contains(&vk)
+            && let Some(ch) = char::from_u32(u32::from(vk))
+        {
+            Win32Key::CharKey(ch)
         } else {
             Win32Key::Other(vk)
         }
+    }
+
+    fn unpack_wheel_delta(wparam: WPARAM) -> i16 {
+        let high = u16::try_from((wparam.0 >> 16) & 0xFFFF).unwrap_or(0);
+        i16::from_ne_bytes(high.to_ne_bytes())
     }
 
     fn is_immersive_color_set(lparam: LPARAM) -> bool {
@@ -642,7 +743,7 @@ mod ffi {
         let (outer_w, outer_h) =
             compute_outer_window_size(config.size, style, ex_style, initial_dpi)?;
 
-        let state = Box::pin(WindowState::default());
+        let state = Box::pin(WindowState::new(&config.title));
         let state_ptr: *const WindowState = &raw const *state;
         let title_wide = HSTRING::from(config.title.as_str());
 
@@ -1013,13 +1114,74 @@ mod ffi {
                 }
                 Some(LRESULT(0))
             }
+            WM_MOUSEWHEEL => {
+                if let Some(state) = state_from_hwnd(hwnd) {
+                    let (screen_x, screen_y) = unpack_signed_point(lparam);
+                    let mut pt = POINT {
+                        x: screen_x,
+                        y: screen_y,
+                    };
+                    // SAFETY: `hwnd` is a valid window handle and `pt` is a stack-local `POINT`.
+                    unsafe {
+                        let _ = ScreenToClient(hwnd, &raw mut pt);
+                    }
+                    let delta = unpack_wheel_delta(wparam);
+                    state.push_event(Win32Event::PointerWheel {
+                        x_px: pt.x,
+                        y_px: pt.y,
+                        delta,
+                    });
+                }
+                Some(LRESULT(0))
+            }
             WM_KEYDOWN => {
                 if let Some(state) = state_from_hwnd(hwnd) {
-                    state.push_event(Win32Event::KeyDown(decode_virtual_key(wparam)));
+                    state.push_event(Win32Event::KeyDown {
+                        key: decode_virtual_key(wparam),
+                        modifiers: current_modifiers(),
+                    });
+                }
+                Some(LRESULT(0))
+            }
+            WM_CHAR => {
+                if let Some(state) = state_from_hwnd(hwnd) {
+                    let code_unit = u32::try_from(wparam.0 & 0xFFFF).unwrap_or(0);
+                    if let Some(ch) = char::from_u32(code_unit)
+                        && !ch.is_control()
+                    {
+                        state.push_event(Win32Event::Char(ch));
+                    }
                 }
                 Some(LRESULT(0))
             }
             _ => None,
+        }
+    }
+
+    fn handle_dpi_changed(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) {
+        if let Some(state) = state_from_hwnd(hwnd) {
+            let new_dpi = u32::try_from(wparam.0 & 0xFFFF).unwrap_or(STANDARD_DPI);
+            state.latest_dpi.set(new_dpi);
+            state.needs_paint.set(true);
+            state.push_event(Win32Event::DpiChanged(new_dpi));
+        }
+        let suggested_rect = lparam.0 as *const RECT;
+        if !suggested_rect.is_null() {
+            // SAFETY: During `WM_DPICHANGED`, Windows passes a pointer to the
+            // suggested new window `RECT` in `lparam`.
+            let rect = unsafe { *suggested_rect };
+            // SAFETY: Apply the Windows-suggested DPI bounds to `hwnd`.
+            unsafe {
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    rect.left,
+                    rect.top,
+                    rect.right - rect.left,
+                    rect.bottom - rect.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
         }
     }
 
@@ -1069,30 +1231,7 @@ mod ffi {
                 LRESULT(0)
             }
             WM_DPICHANGED => {
-                if let Some(state) = state_from_hwnd(hwnd) {
-                    let new_dpi = u32::try_from(wparam.0 & 0xFFFF).unwrap_or(STANDARD_DPI);
-                    state.latest_dpi.set(new_dpi);
-                    state.needs_paint.set(true);
-                    state.push_event(Win32Event::DpiChanged(new_dpi));
-                }
-                let suggested_rect = lparam.0 as *const RECT;
-                if !suggested_rect.is_null() {
-                    // SAFETY: During `WM_DPICHANGED`, Windows passes a pointer to the
-                    // suggested new window `RECT` in `lparam`.
-                    let rect = unsafe { *suggested_rect };
-                    // SAFETY: Apply the Windows-suggested DPI bounds to `hwnd`.
-                    unsafe {
-                        let _ = SetWindowPos(
-                            hwnd,
-                            None,
-                            rect.left,
-                            rect.top,
-                            rect.right - rect.left,
-                            rect.bottom - rect.top,
-                            SWP_NOZORDER | SWP_NOACTIVATE,
-                        );
-                    }
-                }
+                handle_dpi_changed(hwnd, wparam, lparam);
                 LRESULT(0)
             }
             WM_PAINT => {
@@ -1118,6 +1257,16 @@ mod ffi {
                     }
                 }
                 LRESULT(0)
+            }
+            WM_GETOBJECT => {
+                if let Some(state) = state_from_hwnd(hwnd)
+                    && let Some(lres) =
+                        crate::uia::handle_wm_getobject(hwnd, wparam, lparam, &state.uia_snapshot)
+                {
+                    return lres;
+                }
+                // SAFETY: Forward non-UIA `WM_GETOBJECT` requests to `DefWindowProcW`.
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
             WM_NCDESTROY => {
                 if let Some(state) = state_from_hwnd(hwnd) {

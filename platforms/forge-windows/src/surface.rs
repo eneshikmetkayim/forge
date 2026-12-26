@@ -4,8 +4,8 @@
 use forge_foundation::Result;
 use forge_win32::{
     CornerStyle, Direct2DContext, DpiInfo, DrawPrimitive, FrameStats, HwndRenderer, SystemTheme,
-    TextMetrics, TextStyleKind, TitlebarAppearance, Win32Event, Win32Window, WindowConfig,
-    WindowSize, WindowVisibility,
+    TextMetrics, TextStyleKind, TitlebarAppearance, UiaSnapshot, Win32Event, Win32Window,
+    WindowConfig, WindowSize, WindowVisibility,
 };
 
 use crate::probe::{PlatformProbe, WindowsEnvironment};
@@ -323,6 +323,16 @@ impl Direct2DSurface {
         self.window.should_close()
     }
 
+    /// Publishes an updated Windows UI Automation [`UiaSnapshot`] served on `WM_GETOBJECT`.
+    pub fn update_uia_snapshot(&self, snapshot: UiaSnapshot) {
+        self.window.update_uia_snapshot(snapshot);
+    }
+
+    /// Returns a clone of the latest Windows UI Automation [`UiaSnapshot`].
+    pub fn uia_snapshot(&self) -> UiaSnapshot {
+        self.window.uia_snapshot()
+    }
+
     /// Runs the blocking Win32 event loop until the window closes, synchronizing render
     /// target resize/DPI automatically before invoking `on_events` with a safe
     /// [`SurfaceLoopContext`].
@@ -429,6 +439,11 @@ impl SurfaceLoopContext<'_> {
     /// Requests the message loop to exit cleanly.
     pub fn request_close(&self) {
         self.window.request_close();
+    }
+
+    /// Publishes an updated Windows UI Automation [`UiaSnapshot`] served on `WM_GETOBJECT`.
+    pub fn update_uia_snapshot(&self, snapshot: UiaSnapshot) {
+        self.window.update_uia_snapshot(snapshot);
     }
 }
 

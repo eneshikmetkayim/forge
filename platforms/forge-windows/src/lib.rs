@@ -12,6 +12,8 @@
 //!   Windows DWM titlebar appearance.
 //! - [`WindowBuilder`] & [`AppWindow`]: Safe native Windows 11 window backed by our
 //!   custom `Direct2D` + `DirectWrite` renderer (ADR-004).
+//! - [`SystemClipboard`]: Safe Win32 Unicode clipboard helper.
+//! - [`UiaSnapshot`] & [`UiaControlKind`]: Safe Windows UI Automation snapshot bridge.
 //!
 //! # Examples
 //!
@@ -33,15 +35,21 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod accessibility;
+pub mod clipboard;
 pub mod probe;
 pub mod surface;
 pub mod theme;
 pub mod window;
 
+pub use accessibility::{
+    UiaControlKind, UiaSnapshot, uia_clients_are_listening, uia_control_type_id,
+};
+pub use clipboard::SystemClipboard;
 pub use forge_win32::{
     ColorRgba, CornerStyle, DpiInfo, DrawPrimitive, FramePalette, FrameStats, STANDARD_DPI,
-    SystemTheme, TextAlignment, TextMetrics, TextStyleKind, Win32Event, Win32Key, WindowSize,
-    WindowVisibility, WindowsVersion,
+    SystemTheme, TextAlignment, TextMetrics, TextStyleKind, Win32Event, Win32Key, Win32Modifiers,
+    WindowSize, WindowVisibility, WindowsVersion,
 };
 pub use probe::{PlatformProbe, WindowsEnvironment};
 pub use surface::{Direct2DSurface, DirectWriteMeasurer, SurfaceBuilder, SurfaceLoopContext};

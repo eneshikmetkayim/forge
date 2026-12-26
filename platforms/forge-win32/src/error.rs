@@ -11,6 +11,10 @@ pub const PLATFORM_CODE_OS_PROBE: u16 = 10;
 pub const PLATFORM_CODE_WINDOW: u16 = 20;
 /// Platform error number for `Direct2D` and `DirectWrite` rendering failures.
 pub const PLATFORM_CODE_DIRECT2D: u16 = 30;
+/// Platform error number for Win32 clipboard operations.
+pub const PLATFORM_CODE_CLIPBOARD: u16 = 40;
+/// Platform error number for Windows UI Automation provider operations.
+pub const PLATFORM_CODE_ACCESSIBILITY: u16 = 50;
 
 /// Maps a [`windows_core::Error`] into a [`ForgeError`] in [`ErrorDomain::Platform`].
 pub fn from_windows_error(

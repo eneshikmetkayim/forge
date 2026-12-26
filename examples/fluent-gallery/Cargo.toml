@@ -1,6 +1,6 @@
 [package]
 name = "forge-fluent-gallery"
-description = "Phase 9A Windows 11 native Fluent 2 component gallery built on forge-ui-core, forge-ui-fluent, and forge-ui-d2d."
+description = "Phase 9B Windows 11 native Fluent 2 interactive controls & UIA gallery built on forge-ui-core, forge-ui-fluent, forge-ui-accessibility, and forge-ui-d2d."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -15,6 +15,7 @@ path = "src/main.rs"
 
 [dependencies]
 forge-foundation = { path = "../../crates/forge-foundation" }
+forge-ui-accessibility = { path = "../../desktop/forge-ui-accessibility" }
 forge-ui-core = { path = "../../desktop/forge-ui-core" }
 forge-ui-d2d = { path = "../../desktop/forge-ui-d2d" }
 forge-ui-fluent = { path = "../../desktop/forge-ui-fluent" }

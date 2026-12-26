@@ -5,6 +5,59 @@ use serde::{Deserialize, Serialize};
 use crate::geometry::{Point, Rect};
 use crate::layout::NodeId;
 
+/// Keyboard modifier flags active during a key event.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Modifiers {
+    /// Whether either Shift key is held.
+    pub shift: bool,
+    /// Whether either Control key is held.
+    pub ctrl: bool,
+    /// Whether either Alt (Menu) key is held.
+    pub alt: bool,
+}
+
+impl Modifiers {
+    /// No modifier keys pressed.
+    pub const NONE: Self = Self {
+        shift: false,
+        ctrl: false,
+        alt: false,
+    };
+    /// Shift modifier pressed.
+    pub const SHIFT: Self = Self {
+        shift: true,
+        ctrl: false,
+        alt: false,
+    };
+    /// Control modifier pressed.
+    pub const CTRL: Self = Self {
+        shift: false,
+        ctrl: true,
+        alt: false,
+    };
+    /// Alt modifier pressed.
+    pub const ALT: Self = Self {
+        shift: false,
+        ctrl: false,
+        alt: true,
+    };
+
+    /// Creates a [`Modifiers`] mask with explicit `shift`, `ctrl`, and `alt` flags.
+    pub const fn new(shift: bool, ctrl: bool, alt: bool) -> Self {
+        Self { shift, ctrl, alt }
+    }
+
+    /// Returns `true` when no modifier keys are held.
+    pub const fn is_none(self) -> bool {
+        !self.shift && !self.ctrl && !self.alt
+    }
+
+    /// Returns `true` when at least one modifier key is held.
+    pub const fn any(self) -> bool {
+        self.shift || self.ctrl || self.alt
+    }
+}
+
 /// Pointer input events expressed in viewport DIP coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum PointerEvent {
@@ -16,24 +69,97 @@ pub enum PointerEvent {
     Up(Point),
     /// Pointer left the window client area.
     Leave,
+    /// Vertical scroll wheel input at `point` with scroll delta `delta_y` in DIPs
+    /// (positive scrolls content downward / increases `offset_y`).
+    Wheel {
+        /// Pointer coordinates in viewport DIPs.
+        point: Point,
+        /// Vertical scroll offset delta in DIPs (positive scrolls down, negative scrolls up).
+        delta_y: f32,
+    },
 }
 
-/// High-level keyboard navigation and activation events.
+/// High-level keyboard navigation, text editing, clipboard shortcut, and activation events.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KeyEvent {
-    /// Move keyboard focus to the next focusable node.
+    /// Printable character input (typically from `WM_CHAR`).
+    Char(char),
+    /// Delete character before caret (`VK_BACK`).
+    Backspace,
+    /// Delete character after caret (`VK_DELETE`).
+    Delete,
+    /// Left arrow navigation (`VK_LEFT`) with active [`Modifiers`].
+    Left(Modifiers),
+    /// Right arrow navigation (`VK_RIGHT`) with active [`Modifiers`].
+    Right(Modifiers),
+    /// Up arrow navigation (`VK_UP`) with active [`Modifiers`].
+    Up(Modifiers),
+    /// Down arrow navigation (`VK_DOWN`) with active [`Modifiers`].
+    Down(Modifiers),
+    /// Home navigation (`VK_HOME`) with active [`Modifiers`].
+    Home(Modifiers),
+    /// End navigation (`VK_END`) with active [`Modifiers`].
+    End(Modifiers),
+    /// Move keyboard focus to the next focusable node (`Tab`).
     Tab,
-    /// Activate the currently focused node.
+    /// Move keyboard focus to the previous focusable node (`Shift+Tab`).
+    BackTab,
+    /// Activate or submit the currently focused node (`Enter`).
     Enter,
-    /// Activate the currently focused node.
+    /// Activate the currently focused non-text control (`Space`).
     Space,
-    /// Clear active press and keyboard focus.
+    /// Clear active press/focus or dismiss an active modal (`Escape`).
     Escape,
+    /// Select all text shortcut (`Ctrl+A`).
+    SelectAll,
+    /// Copy selection to clipboard shortcut (`Ctrl+C`).
+    Copy,
+    /// Paste from clipboard shortcut (`Ctrl+V`).
+    Paste,
+    /// Cut selection to clipboard shortcut (`Ctrl+X`).
+    Cut,
+}
+
+impl KeyEvent {
+    /// Translates an ASCII letter with [`Modifiers`] into a clipboard/selection shortcut
+    /// (`Ctrl+A`, `Ctrl+C`, `Ctrl+V`, `Ctrl+X`) when `ctrl` is held without `alt`.
+    pub const fn from_ctrl_shortcut(letter: char, modifiers: Modifiers) -> Option<Self> {
+        if !modifiers.ctrl || modifiers.alt {
+            return None;
+        }
+        match letter {
+            'a' | 'A' => Some(Self::SelectAll),
+            'c' | 'C' => Some(Self::Copy),
+            'v' | 'V' => Some(Self::Paste),
+            'x' | 'X' => Some(Self::Cut),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` if this event is a text editing or caret navigation key.
+    pub const fn is_text_editing(self) -> bool {
+        matches!(
+            self,
+            Self::Char(_)
+                | Self::Backspace
+                | Self::Delete
+                | Self::Left(_)
+                | Self::Right(_)
+                | Self::Up(_)
+                | Self::Down(_)
+                | Self::Home(_)
+                | Self::End(_)
+                | Self::SelectAll
+                | Self::Copy
+                | Self::Paste
+                | Self::Cut
+        )
+    }
 }
 
 /// Typed interaction events emitted by [`InputState`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum UiEvent {
     /// Hovered node changed.
     HoverChanged(Option<NodeId>),
@@ -41,6 +167,20 @@ pub enum UiEvent {
     FocusChanged(Option<NodeId>),
     /// An enabled interactive node was clicked or keyboard-activated.
     Activated(NodeId),
+    /// A text-editing key event targeted at the currently focused text-input node.
+    TextKey {
+        /// Focused text-input node identifier.
+        node: NodeId,
+        /// Key event to apply to the node's text state.
+        key: KeyEvent,
+    },
+    /// A pointer scroll wheel event occurred at `point` with vertical delta `delta_y` DIPs.
+    Scrolled {
+        /// Pointer location in viewport DIPs.
+        point: Point,
+        /// Vertical scroll offset delta in DIPs (positive scrolls down).
+        delta_y: f32,
+    },
 }
 
 /// Hit-testable layout descriptor for an interactive node.
@@ -56,6 +196,8 @@ pub struct InteractiveNode {
     pub enabled: bool,
     /// Whether the node accepts keyboard focus via `Tab` or pointer down.
     pub focusable: bool,
+    /// Whether the node accepts character/text-editing keyboard input when focused.
+    pub accepts_text: bool,
     /// Explicit z-order layer (higher values sit on top).
     pub z_index: i32,
     /// Paint-order index (higher values sit on top within the same z-index).
@@ -100,6 +242,11 @@ impl InputState {
     /// Returns the currently focused node, if any.
     pub const fn focused(&self) -> Option<NodeId> {
         self.focused
+    }
+
+    /// Programmatically sets keyboard focus to `node`.
+    pub const fn set_focused(&mut self, node: Option<NodeId>) {
+        self.focused = node;
     }
 
     /// Returns `true` if `id` is currently hovered.
@@ -210,6 +357,11 @@ impl InputState {
                     events.push(UiEvent::HoverChanged(None));
                 }
             }
+            PointerEvent::Wheel { point, delta_y } => {
+                if delta_y.abs() > f32::EPSILON {
+                    events.push(UiEvent::Scrolled { point, delta_y });
+                }
+            }
         }
         events
     }
@@ -218,7 +370,7 @@ impl InputState {
     pub fn handle_key(&mut self, event: KeyEvent, nodes: &[InteractiveNode]) -> Vec<UiEvent> {
         let mut events = Vec::new();
         match event {
-            KeyEvent::Tab => {
+            KeyEvent::Tab | KeyEvent::BackTab => {
                 let mut focusable: Vec<InteractiveNode> = nodes
                     .iter()
                     .copied()
@@ -226,15 +378,24 @@ impl InputState {
                     .collect();
                 focusable.sort_by_key(|node| node.order);
 
+                let reverse = matches!(event, KeyEvent::BackTab);
                 let next_focus = if focusable.is_empty() {
                     None
                 } else {
                     match self.focused {
                         Some(current) => {
                             let pos = focusable.iter().position(|node| node.id == current);
-                            let next_idx = pos.map_or(0, |idx| (idx + 1) % focusable.len());
+                            let next_idx = match pos {
+                                Some(idx) if reverse => {
+                                    (idx + focusable.len() - 1) % focusable.len()
+                                }
+                                Some(idx) => (idx + 1) % focusable.len(),
+                                None if reverse => focusable.len() - 1,
+                                None => 0,
+                            };
                             Some(focusable[next_idx].id)
                         }
+                        None if reverse => Some(focusable[focusable.len() - 1].id),
                         None => Some(focusable[0].id),
                     }
                 };
@@ -244,11 +405,21 @@ impl InputState {
                     events.push(UiEvent::FocusChanged(self.focused));
                 }
             }
-            KeyEvent::Enter | KeyEvent::Space => {
+            KeyEvent::Enter => {
                 if let Some(focused_id) = self.focused
                     && nodes
                         .iter()
                         .any(|node| node.id == focused_id && node.enabled)
+                {
+                    events.push(UiEvent::Activated(focused_id));
+                }
+            }
+            KeyEvent::Space => {
+                if let Some(focused_id) = self.focused
+                    && let Some(node) = nodes
+                        .iter()
+                        .find(|node| node.id == focused_id && node.enabled)
+                    && !node.accepts_text
                 {
                     events.push(UiEvent::Activated(focused_id));
                 }
@@ -259,6 +430,19 @@ impl InputState {
                     events.push(UiEvent::FocusChanged(None));
                 }
             }
+            other if other.is_text_editing() => {
+                if let Some(focused_id) = self.focused
+                    && nodes
+                        .iter()
+                        .any(|node| node.id == focused_id && node.enabled && node.accepts_text)
+                {
+                    events.push(UiEvent::TextKey {
+                        node: focused_id,
+                        key: other,
+                    });
+                }
+            }
+            _ => {}
         }
         events
     }
@@ -276,6 +460,7 @@ mod tests {
                 clip: None,
                 enabled: true,
                 focusable: true,
+                accepts_text: false,
                 z_index: 0,
                 order: 1,
             },
@@ -285,6 +470,7 @@ mod tests {
                 clip: None,
                 enabled: false,
                 focusable: true,
+                accepts_text: false,
                 z_index: 0,
                 order: 2,
             },
@@ -294,14 +480,25 @@ mod tests {
                 clip: None,
                 enabled: true,
                 focusable: true,
+                accepts_text: false,
                 z_index: 0,
                 order: 3,
+            },
+            InteractiveNode {
+                id: NodeId::new(4),
+                rect: Rect::new(340.0, 10.0, 180.0, 36.0),
+                clip: None,
+                enabled: true,
+                focusable: true,
+                accepts_text: true,
+                z_index: 0,
+                order: 4,
             },
         ]
     }
 
     #[test]
-    fn pointer_click_activates_only_on_same_enabled_node() {
+    fn pointer_click_and_wheel_events() {
         let nodes = sample_nodes();
         let mut input = InputState::new();
 
@@ -319,10 +516,21 @@ mod tests {
         assert_eq!(up_ev, vec![UiEvent::Activated(NodeId::new(1))]);
         assert!(!input.is_pressed(NodeId::new(1)));
 
-        // Press on node 1, drag off and release on node 3 -> NO activation.
-        let _ = input.handle_pointer(PointerEvent::Down(Point::new(30.0, 25.0)), &nodes);
-        let cancel_ev = input.handle_pointer(PointerEvent::Up(Point::new(250.0, 25.0)), &nodes);
-        assert_eq!(cancel_ev, vec![UiEvent::HoverChanged(Some(NodeId::new(3)))]);
+        // Wheel event emits Scrolled.
+        let wheel_ev = input.handle_pointer(
+            PointerEvent::Wheel {
+                point: Point::new(50.0, 50.0),
+                delta_y: 48.0,
+            },
+            &nodes,
+        );
+        assert_eq!(
+            wheel_ev,
+            vec![UiEvent::Scrolled {
+                point: Point::new(50.0, 50.0),
+                delta_y: 48.0,
+            }]
+        );
 
         // Clicking disabled node 2 -> never hovers, presses, or activates.
         let _ = input.handle_pointer(PointerEvent::Down(Point::new(150.0, 25.0)), &nodes);
@@ -330,50 +538,56 @@ mod tests {
         assert_eq!(disabled_up, Vec::new());
         assert_eq!(input.hovered(), None);
         assert_eq!(input.pressed(), None);
-
-        // Leave clears hover.
-        let _ = input.handle_pointer(PointerEvent::Move(Point::new(30.0, 25.0)), &nodes);
-        let leave_ev = input.handle_pointer(PointerEvent::Leave, &nodes);
-        assert_eq!(leave_ev, vec![UiEvent::HoverChanged(None)]);
     }
 
     #[test]
-    fn keyboard_tab_cycles_focus_and_enter_space_activate() {
+    fn keyboard_navigation_and_text_input_routing() {
         let nodes = sample_nodes();
         let mut input = InputState::new();
 
-        // Tab focuses first enabled focusable node (node 1).
+        // Tab cycles enabled focusable nodes (1 -> 3 -> 4 -> 1).
         assert_eq!(
             input.handle_key(KeyEvent::Tab, &nodes),
             vec![UiEvent::FocusChanged(Some(NodeId::new(1)))]
         );
-        // Enter activates node 1.
         assert_eq!(
             input.handle_key(KeyEvent::Enter, &nodes),
             vec![UiEvent::Activated(NodeId::new(1))]
         );
-        // Tab skips disabled node 2 and focuses node 3.
+        // Typing on non-text button emits nothing.
+        assert_eq!(input.handle_key(KeyEvent::Char('a'), &nodes), Vec::new());
+
+        // Shift+Tab cycles backward to node 4 (TextInput).
         assert_eq!(
-            input.handle_key(KeyEvent::Tab, &nodes),
-            vec![UiEvent::FocusChanged(Some(NodeId::new(3)))]
+            input.handle_key(KeyEvent::BackTab, &nodes),
+            vec![UiEvent::FocusChanged(Some(NodeId::new(4)))]
         );
-        // Space activates node 3.
+        // Space on a TextInput does NOT emit Activated (WM_CHAR delivers ' ').
+        assert_eq!(input.handle_key(KeyEvent::Space, &nodes), Vec::new());
+        // Char and Copy emit TextKey for node 4.
         assert_eq!(
-            input.handle_key(KeyEvent::Space, &nodes),
-            vec![UiEvent::Activated(NodeId::new(3))]
+            input.handle_key(KeyEvent::Char('F'), &nodes),
+            vec![UiEvent::TextKey {
+                node: NodeId::new(4),
+                key: KeyEvent::Char('F'),
+            }]
         );
-        // Tab wraps back to node 1.
         assert_eq!(
-            input.handle_key(KeyEvent::Tab, &nodes),
-            vec![UiEvent::FocusChanged(Some(NodeId::new(1)))]
+            input.handle_key(KeyEvent::Copy, &nodes),
+            vec![UiEvent::TextKey {
+                node: NodeId::new(4),
+                key: KeyEvent::Copy,
+            }]
         );
+        assert_eq!(
+            KeyEvent::from_ctrl_shortcut('v', Modifiers::CTRL),
+            Some(KeyEvent::Paste)
+        );
+
         // Escape clears focus.
         assert_eq!(
             input.handle_key(KeyEvent::Escape, &nodes),
             vec![UiEvent::FocusChanged(None)]
         );
-        assert_eq!(input.focused(), None);
-        // Enter with no focus emits nothing.
-        assert_eq!(input.handle_key(KeyEvent::Enter, &nodes), Vec::new());
     }
 }

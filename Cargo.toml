@@ -6,6 +6,7 @@ members = [
     "platforms/forge-windows",
     "desktop/forge-ui-core",
     "desktop/forge-ui-fluent",
+    "desktop/forge-ui-accessibility",
     "desktop/forge-ui-d2d",
     "runtime/forge-pe",
     "runtime/forge-metadata",
