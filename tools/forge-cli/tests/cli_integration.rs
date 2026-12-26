@@ -1,0 +1,364 @@
+//! End-to-end and offline template verification integration tests for `forge` (`tools/forge-cli`).
+
+#![forbid(unsafe_code)]
+
+use std::error::Error;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use forge_cli::{
+    CompatReport, DoctorReport, InspectReport, RunReport, ScaffoldReport, TemplateListReport,
+};
+use forge_foundation::{CompatibilityLevel, ExecutionPlane};
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// RAII temporary directory removed automatically on drop.
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(prefix: &str) -> Result<Self, Box<dyn Error>> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "forge_cli_it_{prefix}_{}_{nanos}_{seq}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path)?;
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn forge_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_forge")
+}
+
+fn workspace_root() -> Result<PathBuf, Box<dyn Error>> {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let root = manifest_dir
+        .parent()
+        .and_then(Path::parent)
+        .ok_or("could not resolve FORGE workspace root from CARGO_MANIFEST_DIR")?;
+    Ok(root.to_path_buf())
+}
+
+fn run_forge(args: &[&str]) -> Result<Output, Box<dyn Error>> {
+    let output = Command::new(forge_bin()).args(args).output()?;
+    Ok(output)
+}
+
+fn assert_success(label: &str, output: &Output) {
+    assert!(
+        output.status.success(),
+        "{label} failed with status {:?}\nstdout:\n{}\nstderr:\n{}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn verify_offline_cargo_check(
+    project_dir: &Path,
+    repo_root: &Path,
+    target_dir: &Path,
+) -> Result<(), Box<dyn Error>> {
+    fs::copy(repo_root.join("Cargo.lock"), project_dir.join("Cargo.lock"))?;
+
+    let output = Command::new("cargo")
+        .args(["check", "--offline", "--manifest-path"])
+        .arg(project_dir.join("Cargo.toml"))
+        .arg("--target-dir")
+        .arg(target_dir)
+        .env_remove("CARGO_TARGET_DIR")
+        .output()?;
+    assert_success(
+        &format!("cargo check --offline ({})", project_dir.display()),
+        &output,
+    );
+    Ok(())
+}
+
+#[test]
+fn cli_doctor_and_compat_emit_honest_json_and_text() -> Result<(), Box<dyn Error>> {
+    let doctor_json_out = run_forge(&["doctor", "--json"])?;
+    assert_success("forge doctor --json", &doctor_json_out);
+    let doctor: DoctorReport = serde_json::from_slice(&doctor_json_out.stdout)?;
+    assert!(doctor.rust.available, "expected rustc and cargo available");
+    assert!(doctor.rust.rustc_version.is_some());
+    assert!(doctor.rust.cargo_version.is_some());
+    assert!(doctor.dotnet.available, "expected dotnet CLI available");
+    assert!(
+        doctor.dotnet.dotnet_10_lts_available,
+        "expected .NET 10 LTS SDK installed: {:?}",
+        doctor.dotnet.sdks
+    );
+    assert!(doctor.healthy);
+    assert!(
+        doctor
+            .execution_planes
+            .iter()
+            .any(|p| p.plane == ExecutionPlane::RustNative && p.ready)
+    );
+    assert!(
+        doctor
+            .execution_planes
+            .iter()
+            .any(|p| p.plane == ExecutionPlane::ForgeClr && p.ready)
+    );
+
+    let doctor_text_out = run_forge(&["doctor"])?;
+    assert_success("forge doctor", &doctor_text_out);
+    let doctor_text = String::from_utf8_lossy(&doctor_text_out.stdout);
+    assert!(doctor_text.contains("FORGE Environment Doctor"));
+    assert!(doctor_text.contains("READY"));
+
+    let compat_json_out = run_forge(&["compat", "--json"])?;
+    assert_success("forge compat --json", &compat_json_out);
+    let compat: CompatReport = serde_json::from_slice(&compat_json_out.stdout)?;
+    assert_eq!(compat.reference_runtime, ".NET 10 LTS");
+    assert_eq!(compat.tiers.len(), 4);
+    assert_eq!(compat.tiers[0].level, CompatibilityLevel::L1Cli);
+    assert_eq!(compat.tiers[0].status, "Core Subset Verified");
+    assert_eq!(compat.tiers[1].level, CompatibilityLevel::L2ModernDotNet);
+    assert_eq!(compat.tiers[1].status, "Early CoreLib Subset Verified");
+    assert_eq!(compat.tiers[2].level, CompatibilityLevel::L3Framework);
+    assert_eq!(compat.tiers[2].verified_percent, Some(0));
+    assert!(compat.tiers[2].status.contains("0%"));
+    assert_eq!(compat.tiers[3].level, CompatibilityLevel::L4Advanced);
+    assert_eq!(compat.tiers[3].verified_percent, Some(0));
+    assert!(compat.tiers[3].status.contains("0%"));
+    assert!(
+        compat
+            .unsupported_areas
+            .iter()
+            .any(|area| area.contains("WinUI 3"))
+    );
+    assert!(
+        compat
+            .unsupported_areas
+            .iter()
+            .any(|area| area.contains("Cranelift"))
+    );
+
+    let compat_text_out = run_forge(&["compat"])?;
+    assert_success("forge compat", &compat_text_out);
+    let compat_text = String::from_utf8_lossy(&compat_text_out.stdout);
+    assert!(compat_text.contains("FORGE Compatibility Profile"));
+    assert!(compat_text.contains("0% (Not Started)"));
+
+    let list_json_out = run_forge(&["new", "--list", "--json"])?;
+    assert_success("forge new --list --json", &list_json_out);
+    let list: TemplateListReport = serde_json::from_slice(&list_json_out.stdout)?;
+    assert_eq!(list.templates.len(), 4);
+    Ok(())
+}
+
+#[test]
+fn cli_managed_console_new_build_inspect_and_run_end_to_end() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new("managed_console")?;
+    let project_dir = tmp.path().join("demo-console");
+    let project_dir_str = project_dir.to_string_lossy().into_owned();
+
+    // 1. Scaffold managed-console project.
+    let scaffold_out = run_forge(&[
+        "new",
+        "managed-console",
+        &project_dir_str,
+        "--name",
+        "DemoConsole",
+        "--json",
+    ])?;
+    assert_success("forge new managed-console", &scaffold_out);
+    let scaffold: ScaffoldReport = serde_json::from_slice(&scaffold_out.stdout)?;
+    assert_eq!(scaffold.template, "managed-console");
+    assert_eq!(scaffold.execution_plane, ExecutionPlane::ForgeClr);
+    assert_eq!(scaffold.project_name, "DemoConsole");
+    assert!(project_dir.join("DemoConsole.csproj").is_file());
+    assert!(project_dir.join("Program.cs").is_file());
+
+    // 2. Verify overwrite protection without --force.
+    let overwrite_err = run_forge(&["new", "managed-console", &project_dir_str])?;
+    assert!(
+        !overwrite_err.status.success(),
+        "expected forge new to refuse non-empty directory without --force"
+    );
+    let stderr_text = String::from_utf8_lossy(&overwrite_err.stderr);
+    assert!(stderr_text.contains("FORGE-TOOL-"));
+    assert!(stderr_text.contains("--force"));
+
+    // 3. Build with local .NET 10 SDK (zero NuGet packages, offline-safe).
+    let csproj = project_dir.join("DemoConsole.csproj");
+    let build_out = Command::new("dotnet")
+        .args(["build"])
+        .arg(&csproj)
+        .args([
+            "-c",
+            "Release",
+            "--nologo",
+            "-p:RestoreIgnoreFailedSources=true",
+        ])
+        .output()?;
+    assert_success("dotnet build DemoConsole", &build_out);
+
+    let dll_path = project_dir
+        .join("bin")
+        .join("Release")
+        .join("net10.0")
+        .join("DemoConsole.dll");
+    assert!(
+        dll_path.is_file(),
+        "expected compiled managed assembly at {}",
+        dll_path.display()
+    );
+    let dll_str = dll_path.to_string_lossy().into_owned();
+
+    // 4. Inspect with `forge inspect --disasm --json` and text mode.
+    let inspect_json_out = run_forge(&["inspect", &dll_str, "--disasm", "--json"])?;
+    assert_success("forge inspect --disasm --json", &inspect_json_out);
+    let inspect: InspectReport = serde_json::from_slice(&inspect_json_out.stdout)?;
+    let asm = inspect
+        .assembly
+        .as_ref()
+        .ok_or("missing Assembly metadata")?;
+    assert_eq!(asm.name, "DemoConsole");
+    assert!(inspect.type_defs.iter().any(|t| t.name == "IWorkItem"));
+    assert!(inspect.type_defs.iter().any(|t| t.name == "WorkItem"));
+    let main_method = inspect
+        .method_defs
+        .iter()
+        .find(|m| m.name == "Main")
+        .ok_or("expected Main MethodDef")?;
+    let main_disasm = main_method
+        .disasm
+        .as_ref()
+        .ok_or("expected CIL disassembly for Main")?;
+    assert!(main_disasm.instructions.len() > 5);
+
+    let inspect_text_out = run_forge(&["inspect", &dll_str])?;
+    assert_success("forge inspect", &inspect_text_out);
+    assert!(
+        String::from_utf8_lossy(&inspect_text_out.stdout)
+            .contains("=== FORGE Assembly Inspection ===")
+    );
+
+    // 5. Execute on independent ForgeCLR via `forge run --json` and text mode.
+    let run_json_out = run_forge(&["run", &dll_str, "--json"])?;
+    assert_success("forge run --json", &run_json_out);
+    let run_report: RunReport = serde_json::from_slice(&run_json_out.stdout)?;
+    assert_eq!(run_report.exit_code, 0);
+    assert!(run_report.instructions_executed > 0);
+    assert!(run_report.gc_stats.total_allocations > 0);
+    assert!(
+        run_report
+            .stdout
+            .contains("Hello from DemoConsole on ForgeCLR!")
+    );
+    assert!(run_report.stdout.contains("pe-loader:10"));
+    assert!(run_report.stdout.contains("cil-interp:20"));
+    assert!(run_report.stdout.contains("mark-sweep-gc:12"));
+    assert!(run_report.stdout.contains("Finally: cleanup complete"));
+    assert!(run_report.stdout.contains("TotalScore=42"));
+    assert!(run_report.stdout.contains("Status: OK"));
+
+    let run_text_out = run_forge(&["run", &dll_str])?;
+    assert_success("forge run", &run_text_out);
+    let run_text = String::from_utf8_lossy(&run_text_out.stdout);
+    assert_eq!(run_text.as_ref(), run_report.stdout);
+
+    Ok(())
+}
+
+#[test]
+fn cli_native_service_and_native_web_compile_offline() -> Result<(), Box<dyn Error>> {
+    let repo_root = workspace_root()?;
+    let repo_root_str = repo_root.to_string_lossy().into_owned();
+    let tmp = TempDir::new("native_frameworks")?;
+    let shared_target = tmp.path().join("target");
+
+    // 1. native-service
+    let svc_dir = tmp.path().join("demo-service");
+    let svc_dir_str = svc_dir.to_string_lossy().into_owned();
+    let svc_out = run_forge(&[
+        "new",
+        "native-service",
+        &svc_dir_str,
+        "--forge-root",
+        &repo_root_str,
+        "--json",
+    ])?;
+    assert_success("forge new native-service", &svc_out);
+    let svc_report: ScaffoldReport = serde_json::from_slice(&svc_out.stdout)?;
+    assert_eq!(svc_report.template, "native-service");
+    assert_eq!(svc_report.execution_plane, ExecutionPlane::RustNative);
+    assert_eq!(svc_report.project_name, "demo-service");
+    verify_offline_cargo_check(&svc_dir, &repo_root, &shared_target)?;
+
+    // 2. native-web
+    let web_dir = tmp.path().join("demo-web");
+    let web_dir_str = web_dir.to_string_lossy().into_owned();
+    let web_out = run_forge(&[
+        "new",
+        "native-web",
+        &web_dir_str,
+        "--forge-root",
+        &repo_root_str,
+        "--json",
+    ])?;
+    assert_success("forge new native-web", &web_out);
+    let web_report: ScaffoldReport = serde_json::from_slice(&web_out.stdout)?;
+    assert_eq!(web_report.template, "native-web");
+    assert_eq!(web_report.execution_plane, ExecutionPlane::RustNative);
+    assert_eq!(web_report.project_name, "demo-web");
+    verify_offline_cargo_check(&web_dir, &repo_root, &shared_target)?;
+
+    Ok(())
+}
+
+#[test]
+fn cli_native_desktop_compiles_offline() -> Result<(), Box<dyn Error>> {
+    let repo_root = workspace_root()?;
+    let repo_root_str = repo_root.to_string_lossy().into_owned();
+    let tmp = TempDir::new("native_desktop")?;
+    let desktop_dir = tmp.path().join("demo-desktop");
+    let desktop_dir_str = desktop_dir.to_string_lossy().into_owned();
+    let target_dir = tmp.path().join("target");
+
+    let desktop_out = run_forge(&[
+        "new",
+        "native-desktop",
+        &desktop_dir_str,
+        "--forge-root",
+        &repo_root_str,
+        "--json",
+    ])?;
+    assert_success("forge new native-desktop", &desktop_out);
+    let desktop_report: ScaffoldReport = serde_json::from_slice(&desktop_out.stdout)?;
+    assert_eq!(desktop_report.template, "native-desktop");
+    assert_eq!(desktop_report.execution_plane, ExecutionPlane::RustNative);
+    assert_eq!(desktop_report.project_name, "demo-desktop");
+
+    let main_rs = fs::read_to_string(desktop_dir.join("src").join("main.rs"))?;
+    assert!(main_rs.contains("forge_ui_d2d"));
+    assert!(main_rs.contains("forge_ui_fluent"));
+    assert!(!main_rs.contains("WinUI"));
+
+    verify_offline_cargo_check(&desktop_dir, &repo_root, &target_dir)?;
+    Ok(())
+}
