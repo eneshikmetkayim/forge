@@ -45,6 +45,12 @@ pub enum BuiltInExceptionKind {
     InvalidOperationException,
     /// `System.AggregateException`.
     AggregateException,
+    /// `System.Text.Json.JsonException`.
+    JsonException,
+    /// `System.Net.Http.HttpRequestException`.
+    HttpRequestException,
+    /// `System.Reflection.TargetInvocationException`.
+    TargetInvocationException,
 }
 
 impl BuiltInExceptionKind {
@@ -70,6 +76,9 @@ impl BuiltInExceptionKind {
             Self::EntryPointNotFoundException => TypeId::ENTRY_POINT_NOT_FOUND_EXCEPTION,
             Self::InvalidOperationException => TypeId::INVALID_OPERATION_EXCEPTION,
             Self::AggregateException => TypeId::AGGREGATE_EXCEPTION,
+            Self::JsonException => TypeId::JSON_EXCEPTION,
+            Self::HttpRequestException => TypeId::HTTP_REQUEST_EXCEPTION,
+            Self::TargetInvocationException => TypeId::TARGET_INVOCATION_EXCEPTION,
         }
     }
 
@@ -95,6 +104,9 @@ impl BuiltInExceptionKind {
             Self::EntryPointNotFoundException => "System.EntryPointNotFoundException",
             Self::InvalidOperationException => "System.InvalidOperationException",
             Self::AggregateException => "System.AggregateException",
+            Self::JsonException => "System.Text.Json.JsonException",
+            Self::HttpRequestException => "System.Net.Http.HttpRequestException",
+            Self::TargetInvocationException => "System.Reflection.TargetInvocationException",
         }
     }
 
@@ -128,6 +140,11 @@ impl BuiltInExceptionKind {
                 "Operation is not valid due to the current state of the object."
             }
             Self::AggregateException => "One or more errors occurred.",
+            Self::JsonException => "The JSON value could not be converted.",
+            Self::HttpRequestException => "An error occurred while sending the request.",
+            Self::TargetInvocationException => {
+                "Exception has been thrown by the target of an invocation."
+            }
         }
     }
 
@@ -157,6 +174,11 @@ impl BuiltInExceptionKind {
             ("System", "EntryPointNotFoundException") => Some(Self::EntryPointNotFoundException),
             ("System", "InvalidOperationException") => Some(Self::InvalidOperationException),
             ("System", "AggregateException") => Some(Self::AggregateException),
+            ("System.Text.Json", "JsonException") => Some(Self::JsonException),
+            ("System.Net.Http", "HttpRequestException") => Some(Self::HttpRequestException),
+            ("System.Reflection", "TargetInvocationException") => {
+                Some(Self::TargetInvocationException)
+            }
             _ => None,
         }
     }
@@ -183,6 +205,9 @@ impl BuiltInExceptionKind {
             TypeId::ENTRY_POINT_NOT_FOUND_EXCEPTION => Some(Self::EntryPointNotFoundException),
             TypeId::INVALID_OPERATION_EXCEPTION => Some(Self::InvalidOperationException),
             TypeId::AGGREGATE_EXCEPTION => Some(Self::AggregateException),
+            TypeId::JSON_EXCEPTION => Some(Self::JsonException),
+            TypeId::HTTP_REQUEST_EXCEPTION => Some(Self::HttpRequestException),
+            TypeId::TARGET_INVOCATION_EXCEPTION => Some(Self::TargetInvocationException),
             _ => None,
         }
     }

@@ -208,7 +208,10 @@ dependencies = [
  "forge-foundation",
  "forge-gc",
  "forge-metadata",
+ "forge-reflection",
  "forge-threading",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -354,6 +357,7 @@ dependencies = [
  "forge-jit",
  "forge-metadata",
  "forge-pe",
+ "forge-reflection",
  "forge-threading",
 ]
 
@@ -468,6 +472,17 @@ name = "forge-pe"
 version = "0.1.0"
 dependencies = [
  "forge-foundation",
+]
+
+[[package]]
+name = "forge-reflection"
+version = "0.1.0"
+dependencies = [
+ "forge-cts",
+ "forge-foundation",
+ "forge-gc",
+ "forge-metadata",
+ "forge-pe",
 ]
 
 [[package]]

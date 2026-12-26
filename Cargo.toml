@@ -29,6 +29,7 @@ members = [
     "runtime/forge-cts",
     "runtime/forge-eh",
     "runtime/forge-threading",
+    "runtime/forge-reflection",
     "runtime/forge-corelib",
     "runtime/forge-ir",
     "runtime/forge-jit",

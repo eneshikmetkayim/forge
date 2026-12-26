@@ -423,6 +423,21 @@ pub(crate) fn decode_member_forwarded(encoded: u32) -> Result<MetadataToken> {
     MetadataToken::for_table(table, row)
 }
 
+/// Decodes a `HasSemantics` coded index (`1` tag bit: `0 => Event`, `1 => Property`).
+pub(crate) fn decode_has_semantics(encoded: u32) -> Result<MetadataToken> {
+    if encoded == 0 {
+        return Ok(MetadataToken::NULL);
+    }
+    let tag = encoded & 0x01;
+    let row = encoded >> 1;
+    let table = match tag {
+        0 => TableId::Event,
+        1 => TableId::Property,
+        _ => unreachable!(),
+    };
+    MetadataToken::for_table(table, row)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

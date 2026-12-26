@@ -31,6 +31,8 @@ pub enum Value {
     ArgRef(u16),
     /// Managed address of an instance field slot on a heap object (`ldflda`).
     FieldRef(GcRef, usize),
+    /// Managed address of an array element (`ldelema`).
+    ArrayElemRef(GcRef, usize),
 }
 
 impl Value {
@@ -44,6 +46,7 @@ impl Value {
             CoreValue::ByRef(ByRefTarget::Local(idx)) => Self::LocalRef(idx),
             CoreValue::ByRef(ByRefTarget::Arg(idx)) => Self::ArgRef(idx),
             CoreValue::ByRef(ByRefTarget::Field(obj, slot)) => Self::FieldRef(obj, slot),
+            CoreValue::ByRef(ByRefTarget::ArrayElem(arr, idx)) => Self::ArrayElemRef(arr, idx),
         }
     }
 
@@ -62,6 +65,7 @@ impl Value {
             Self::LocalRef(idx) => Ok(CoreValue::ByRef(ByRefTarget::Local(idx))),
             Self::ArgRef(idx) => Ok(CoreValue::ByRef(ByRefTarget::Arg(idx))),
             Self::FieldRef(obj, slot) => Ok(CoreValue::ByRef(ByRefTarget::Field(obj, slot))),
+            Self::ArrayElemRef(arr, idx) => Ok(CoreValue::ByRef(ByRefTarget::ArrayElem(arr, idx))),
             Self::MethodPtr(h) => Err(ForgeError::runtime(
                 509,
                 format!("method pointer {h} cannot be passed as a CoreLib intrinsic argument"),
@@ -207,7 +211,10 @@ impl Value {
                 Self::MethodPtr(_),
                 ElementType::IntPtr | ElementType::UIntPtr,
             ) | (
-                Self::LocalRef(_) | Self::ArgRef(_) | Self::FieldRef(_, _),
+                Self::LocalRef(_)
+                    | Self::ArgRef(_)
+                    | Self::FieldRef(_, _)
+                    | Self::ArrayElemRef(_, _),
                 ElementType::ByRef(_),
             ) | (
                 Self::Null | Self::ObjectRef(_),
@@ -286,7 +293,8 @@ impl Value {
             | Self::MethodPtr(_)
             | Self::LocalRef(_)
             | Self::ArgRef(_)
-            | Self::FieldRef(_, _) => true,
+            | Self::FieldRef(_, _)
+            | Self::ArrayElemRef(_, _) => true,
         }
     }
 }
@@ -302,6 +310,7 @@ impl fmt::Display for Value {
             Self::LocalRef(idx) => write!(f, "&loc({idx})"),
             Self::ArgRef(idx) => write!(f, "&arg({idx})"),
             Self::FieldRef(obj, slot) => write!(f, "&field({obj}#{slot})"),
+            Self::ArrayElemRef(arr, idx) => write!(f, "&elem({arr}[{idx}])"),
         }
     }
 }

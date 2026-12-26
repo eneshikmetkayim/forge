@@ -609,16 +609,17 @@ namespace DiffUnsupportedBcl
 }
 ";
 
-    let unsupported_ldtoken_cs = r"using System;
+    let unsupported_reflection_cs = r"using System;
+using System.Reflection;
 
-namespace DiffUnsupportedLdToken
+namespace DiffUnsupportedReflection
 {
     public static class Program
     {
         public static int Main()
         {
-            Type t = typeof(int);
-            Console.WriteLine(t != null);
+            Assembly asm = Assembly.GetExecutingAssembly();
+            Console.WriteLine(asm != null);
             return 0;
         }
     }
@@ -656,34 +657,35 @@ namespace DiffUnsupportedLdToken
             );
         }
 
-        // Case 2: Runtime reflection (`typeof(int)` -> `ldtoken` 0xD0, Phase 6+) — succeeds on
-        // .NET 10, explicitly rejected by ForgeCLR without panicking.
-        let tok_compiled = runner.compile_csharp_source(
-            "DiffUnsupportedLdToken",
-            unsupported_ldtoken_cs,
+        // Case 2: Unsupported reflection API (`System.Reflection.Assembly.GetExecutingAssembly`)
+        // — succeeds on .NET 10, explicitly rejected by ForgeCLR without panicking.
+        let refl_compiled = runner.compile_csharp_source(
+            "DiffUnsupportedReflection",
+            unsupported_reflection_cs,
             config,
         )?;
-        let dotnet_tok = runner.run_dotnet(tok_compiled.dll_path())?;
+        let dotnet_refl = runner.run_dotnet(refl_compiled.dll_path())?;
         assert_eq!(
-            dotnet_tok.exit_code, 0,
-            ".NET 10 should execute typeof(int) cleanly ({config})"
+            dotnet_refl.exit_code, 0,
+            ".NET 10 should execute Assembly.GetExecutingAssembly() cleanly ({config})"
         );
 
-        let forge_tok_err = runner.run_forge_in_process(tok_compiled.dll_path()).err();
+        let forge_refl_err = runner.run_forge_in_process(refl_compiled.dll_path()).err();
         assert!(
-            forge_tok_err.is_some(),
-            "ForgeCLR must explicitly reject `ldtoken` in Phase 5B ({config})"
+            forge_refl_err.is_some(),
+            "ForgeCLR must explicitly reject `Assembly.GetExecutingAssembly()` ({config})"
         );
-        if let Some(err) = forge_tok_err {
+        if let Some(err) = forge_refl_err {
             assert!(
                 matches!(err.domain(), ErrorDomain::Cil | ErrorDomain::Runtime),
-                "expected Cil or Runtime error domain for `ldtoken`, got {:?} ({})",
+                "expected Cil or Runtime error domain for `Assembly.GetExecutingAssembly()`, got {:?} ({})",
                 err.domain(),
                 err
             );
             assert!(
-                err.message().contains("0xD0") || err.message().contains("GetTypeFromHandle"),
-                "expected error naming `ldtoken` / opcode 0xD0, got: {}",
+                err.message().contains("GetExecutingAssembly")
+                    || err.message().contains("Assembly"),
+                "expected error naming `Assembly.GetExecutingAssembly`, got: {}",
                 err.message()
             );
         }

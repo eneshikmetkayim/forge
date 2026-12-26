@@ -44,6 +44,14 @@ pub fn default_object_to_string(ctx: &mut CoreLibContext<'_>, receiver: GcRef) -
         | HeapObject::Dictionary { type_id, .. }
         | HeapObject::Task { type_id, .. } => ctx.types.get(*type_id)?.full_name.clone(),
         HeapObject::Boxed { type_id, value } => format_boxed_value(*type_id, *value),
+        HeapObject::RuntimeType { full_name, .. } => full_name.clone(),
+        HeapObject::MethodInfo { name, .. }
+        | HeapObject::FieldInfo { name, .. }
+        | HeapObject::PropertyInfo { name, .. } => name.clone(),
+        HeapObject::HttpClient { .. } => String::from("System.Net.Http.HttpClient"),
+        HeapObject::HttpResponseMessage { .. } => {
+            String::from("System.Net.Http.HttpResponseMessage")
+        }
         HeapObject::Array { element_kind, .. } => match element_kind {
             ArrayElementKind::Bool => String::from("System.Boolean[]"),
             ArrayElementKind::I32 => String::from("System.Int32[]"),
@@ -101,6 +109,11 @@ pub(crate) fn managed_values_equal(heap: &GcHeap, lhs: ManagedValue, rhs: Manage
             }
             if let (Ok((t1, v1)), Ok((t2, v2))) = (heap.get_boxed(a), heap.get_boxed(b)) {
                 return t1 == t2 && v1 == v2;
+            }
+            if let (Ok((t1, _)), Ok((t2, _))) =
+                (heap.runtime_type_info(a), heap.runtime_type_info(b))
+            {
+                return t1 == t2;
             }
             false
         }

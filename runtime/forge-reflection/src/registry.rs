@@ -1,0 +1,664 @@
+//! Runtime reflection descriptors and [`ReflectionRegistry`] built from `ECMA-335`
+//! metadata tables (`TypeDef`, `MethodDef`, `Field`, `PropertyMap`, `Property`,
+//! `MethodSemantics`) and [`forge_cts::TypeTable`].
+
+use std::collections::HashMap;
+
+use forge_cts::{TypeDescriptor, TypeTable};
+use forge_foundation::Result;
+use forge_gc::TypeId;
+use forge_metadata::{Metadata, MetadataToken, TableId};
+
+/// `ECMA-335` II.23.1.10 `MethodAttributes::MemberAccessMask`.
+const METHOD_ACCESS_MASK: u16 = 0x0007;
+/// `ECMA-335` II.23.1.10 `MethodAttributes::Public`.
+const METHOD_ACCESS_PUBLIC: u16 = 0x0006;
+
+/// `ECMA-335` II.23.1.5 `FieldAttributes::FieldAccessMask`.
+const FIELD_ACCESS_MASK: u16 = 0x0007;
+/// `ECMA-335` II.23.1.5 `FieldAttributes::Public`.
+const FIELD_ACCESS_PUBLIC: u16 = 0x0006;
+
+/// Runtime reflection descriptor for a single managed method (`MethodDef`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReflectedMethod {
+    /// `MethodDef` metadata token (`0x06xxxxxx`).
+    pub token: MetadataToken,
+    /// Method simple name.
+    pub name: String,
+    /// `true` if `MethodAttributes::Static` is set.
+    pub is_static: bool,
+    /// `true` if `MethodAttributes::Public` is set.
+    pub is_public: bool,
+    /// `true` if `MethodAttributes::Virtual` is set.
+    pub is_virtual: bool,
+    /// Number of formal parameters (excluding implicit `this`).
+    pub param_count: usize,
+}
+
+/// Runtime reflection descriptor for a single managed field (`Field`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReflectedField {
+    /// `Field` metadata token (`0x04xxxxxx`).
+    pub token: MetadataToken,
+    /// Deterministic 0-based slot index (within instance layout or static storage).
+    pub slot: usize,
+    /// Field simple name.
+    pub name: String,
+    /// `true` if this is a static field.
+    pub is_static: bool,
+    /// `true` if `FieldAttributes::Public` is set.
+    pub is_public: bool,
+}
+
+/// Runtime reflection descriptor for a single managed property (`Property`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReflectedProperty {
+    /// Property name.
+    pub name: String,
+    /// Associated getter `MethodDef` token (`get_<Name>`), if present.
+    pub getter_token: Option<MetadataToken>,
+    /// Associated setter `MethodDef` token (`set_<Name>`), if present.
+    pub setter_token: Option<MetadataToken>,
+    /// Instance field slot index of the compiler-generated auto-property backing field
+    /// (`<Name>k__BackingField`), if present.
+    pub backing_field_slot: Option<usize>,
+}
+
+/// Runtime reflection descriptor for a single managed type (built-in or `TypeDef`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReflectedType {
+    /// Assigned runtime [`TypeId`].
+    pub type_id: TypeId,
+    /// Simple type name (e.g., `"Int32"`, `"MyService"`).
+    pub name: String,
+    /// Type namespace (e.g., `"System"`, `"MyApp"`, or `""` for global namespace).
+    pub namespace: String,
+    /// Fully qualified `.NET` type name (`"Namespace.Name"` or `"Name"`).
+    pub full_name: String,
+    /// Fully qualified name of the direct base type, if any (`None` for `System.Object` and
+    /// interfaces).
+    pub base_type_name: Option<String>,
+    /// `true` for reference classes (including `System.Object`, `System.String`, delegates,
+    /// and user classes).
+    pub is_class: bool,
+    /// `true` for interfaces (`TypeAttributes::Interface`).
+    pub is_interface: bool,
+    /// `true` for value types (structs and primitives deriving from `System.ValueType`).
+    pub is_value_type: bool,
+    /// Methods declared directly on this type.
+    pub methods: Vec<ReflectedMethod>,
+    /// Fields declared directly on this type (instance fields followed by static fields).
+    pub fields: Vec<ReflectedField>,
+    /// Properties declared directly on this type.
+    pub properties: Vec<ReflectedProperty>,
+}
+
+/// Complete runtime reflection registry indexing all loaded `TypeDef`s and well-known
+/// built-in core runtime types (`System.Object`, `System.String`, `System.Int32`,
+/// `System.Int64`, `System.Boolean`, etc.).
+#[derive(Debug, Clone, Default)]
+pub struct ReflectionRegistry {
+    types: Vec<ReflectedType>,
+    by_type_id: HashMap<TypeId, usize>,
+    by_token: HashMap<MetadataToken, TypeId>,
+    by_full_name: HashMap<String, TypeId>,
+}
+
+impl ReflectionRegistry {
+    /// Constructs a [`ReflectionRegistry`] containing only the built-in runtime types
+    /// present in `type_table` (useful when no assembly metadata is loaded).
+    pub fn builtin_only(type_table: &TypeTable) -> Self {
+        let mut registry = Self::default();
+        for desc in type_table.types() {
+            let reflected = build_reflected_type(desc, type_table, Vec::new());
+            registry.insert(desc.token, reflected);
+        }
+        registry
+    }
+
+    /// Inspects every `TypeDef` in `metadata` along with all built-in core runtime types
+    /// registered in `type_table`, resolving declared methods, fields, and `PropertyMap` /
+    /// `Property` / `MethodSemantics` entries (including auto-property backing field slots).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`forge_foundation::ForgeError`] if metadata property tables are malformed.
+    pub fn from_metadata(metadata: &Metadata<'_>, type_table: &TypeTable) -> Result<Self> {
+        let mut registry = Self::default();
+        for desc in type_table.types() {
+            let properties = if let Some(tok) = desc.token
+                && tok.table() == Some(TableId::TypeDef)
+            {
+                let resolved_props = metadata.type_properties(tok.row_index())?;
+                resolved_props
+                    .into_iter()
+                    .map(|p| {
+                        let backing_name = format!("<{}>k__BackingField", p.name);
+                        let backing_field_slot = desc
+                            .instance_fields
+                            .fields()
+                            .iter()
+                            .rev()
+                            .find(|f| f.name == backing_name)
+                            .map(|f| f.slot_index);
+                        ReflectedProperty {
+                            name: p.name.to_owned(),
+                            getter_token: p.getter,
+                            setter_token: p.setter,
+                            backing_field_slot,
+                        }
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
+            let reflected = build_reflected_type(desc, type_table, properties);
+            registry.insert(desc.token, reflected);
+        }
+        Ok(registry)
+    }
+
+    /// Ensures `type_id` (such as a dynamically instantiated closed generic type) is
+    /// indexed in this registry using `type_table`.
+    pub fn ensure_type(&mut self, type_table: &TypeTable, type_id: TypeId) {
+        if self.by_type_id.contains_key(&type_id) {
+            return;
+        }
+        let Ok(desc) = type_table.get(type_id) else {
+            return;
+        };
+        let properties = desc
+            .generic_def
+            .and_then(|def_id| self.get_by_type_id(def_id))
+            .map_or_default(|d| d.properties.clone());
+        let reflected = build_reflected_type(desc, type_table, properties);
+        // Closed generic instantiations share the open generic's TypeDef token; do not
+        // overwrite the open definition's `by_token` entry.
+        let token = if desc.generic_def.is_some() {
+            None
+        } else {
+            desc.token
+        };
+        self.insert(token, reflected);
+    }
+
+    /// Returns all reflected types registered in this registry.
+    pub fn types(&self) -> &[ReflectedType] {
+        &self.types
+    }
+
+    /// Looks up a [`ReflectedType`] by its runtime [`TypeId`].
+    pub fn get_by_type_id(&self, type_id: TypeId) -> Option<&ReflectedType> {
+        let &idx = self.by_type_id.get(&type_id)?;
+        self.types.get(idx)
+    }
+
+    /// Looks up a [`ReflectedType`] by its `TypeDef` [`MetadataToken`].
+    pub fn get_by_token(&self, token: MetadataToken) -> Option<&ReflectedType> {
+        let &type_id = self.by_token.get(&token)?;
+        self.get_by_type_id(type_id)
+    }
+
+    /// Looks up a [`ReflectedType`] by its fully qualified `.NET` type name.
+    pub fn get_by_full_name(&self, full_name: &str) -> Option<&ReflectedType> {
+        let &type_id = self.by_full_name.get(full_name)?;
+        self.get_by_type_id(type_id)
+    }
+
+    /// Finds a public method named `name` on `type_id`, walking base types in `type_table`.
+    pub fn find_method(
+        &self,
+        type_id: TypeId,
+        name: &str,
+        type_table: &TypeTable,
+    ) -> Option<&ReflectedMethod> {
+        let mut cursor = Some(type_id);
+        let mut steps = 0usize;
+        while let Some(cur) = cursor {
+            if steps > self.types.len() + 1 {
+                break;
+            }
+            steps += 1;
+            if let Some(rt) = self.get_by_type_id(cur)
+                && let Some(m) = rt.methods.iter().find(|m| m.is_public && m.name == name)
+            {
+                return Some(m);
+            }
+            cursor = type_table.get(cur).ok().and_then(|d| d.base_type);
+        }
+        None
+    }
+
+    /// Returns all public non-constructor methods declared on `type_id` (and its assembly
+    /// base classes).
+    pub fn public_methods(&self, type_id: TypeId, type_table: &TypeTable) -> Vec<&ReflectedMethod> {
+        let chain = self.inheritance_chain_base_first(type_id, type_table);
+        let mut out = Vec::new();
+        for cur in chain {
+            if let Some(rt) = self.get_by_type_id(cur) {
+                for m in &rt.methods {
+                    if m.is_public && m.name != ".ctor" && m.name != ".cctor" {
+                        out.push(m);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Returns all public fields declared on `type_id` (and its base classes).
+    pub fn public_fields(&self, type_id: TypeId, type_table: &TypeTable) -> Vec<&ReflectedField> {
+        let chain = self.inheritance_chain_base_first(type_id, type_table);
+        let mut out = Vec::new();
+        for cur in chain {
+            if let Some(rt) = self.get_by_type_id(cur) {
+                for f in &rt.fields {
+                    if f.is_public {
+                        out.push(f);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Finds a public field named `name` on `type_id` (walking base classes).
+    pub fn find_field(
+        &self,
+        type_id: TypeId,
+        name: &str,
+        type_table: &TypeTable,
+    ) -> Option<&ReflectedField> {
+        let mut cursor = Some(type_id);
+        let mut steps = 0usize;
+        while let Some(cur) = cursor {
+            if steps > self.types.len() + 1 {
+                break;
+            }
+            steps += 1;
+            if let Some(rt) = self.get_by_type_id(cur)
+                && let Some(f) = rt.fields.iter().find(|f| f.is_public && f.name == name)
+            {
+                return Some(f);
+            }
+            cursor = type_table.get(cur).ok().and_then(|d| d.base_type);
+        }
+        None
+    }
+
+    /// Returns all public properties declared on `type_id` (and its base classes) in
+    /// declaration order (base properties followed by derived properties).
+    pub fn public_properties(
+        &self,
+        type_id: TypeId,
+        type_table: &TypeTable,
+    ) -> Vec<&ReflectedProperty> {
+        let chain = self.inheritance_chain_base_first(type_id, type_table);
+        let mut out = Vec::new();
+        for cur in chain {
+            if let Some(rt) = self.get_by_type_id(cur) {
+                for prop in &rt.properties {
+                    if is_property_public(prop, type_table) {
+                        out.push(prop);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Finds a public property named `name` on `type_id` (walking base classes).
+    pub fn find_property(
+        &self,
+        type_id: TypeId,
+        name: &str,
+        type_table: &TypeTable,
+    ) -> Option<&ReflectedProperty> {
+        let mut cursor = Some(type_id);
+        let mut steps = 0usize;
+        while let Some(cur) = cursor {
+            if steps > self.types.len() + 1 {
+                break;
+            }
+            steps += 1;
+            if let Some(rt) = self.get_by_type_id(cur)
+                && let Some(p) = rt
+                    .properties
+                    .iter()
+                    .find(|p| p.name == name && is_property_public(p, type_table))
+            {
+                return Some(p);
+            }
+            cursor = type_table.get(cur).ok().and_then(|d| d.base_type);
+        }
+        None
+    }
+
+    fn inheritance_chain_base_first(&self, type_id: TypeId, type_table: &TypeTable) -> Vec<TypeId> {
+        let mut chain = Vec::new();
+        let mut cursor = Some(type_id);
+        let mut steps = 0usize;
+        while let Some(cur) = cursor {
+            if steps > self.types.len() + 1 {
+                break;
+            }
+            steps += 1;
+            chain.push(cur);
+            cursor = type_table.get(cur).ok().and_then(|d| d.base_type);
+        }
+        chain.reverse();
+        chain
+    }
+
+    fn insert(&mut self, token: Option<MetadataToken>, reflected: ReflectedType) {
+        let type_id = reflected.type_id;
+        let full_name = reflected.full_name.clone();
+        let idx = self.types.len();
+        self.types.push(reflected);
+        self.by_type_id.insert(type_id, idx);
+        if let Some(tok) = token {
+            self.by_token.insert(tok, type_id);
+        }
+        self.by_full_name.entry(full_name).or_insert(type_id);
+    }
+}
+
+fn is_method_public(flags: u16) -> bool {
+    (flags & METHOD_ACCESS_MASK) == METHOD_ACCESS_PUBLIC
+}
+
+fn is_field_public(flags: u16) -> bool {
+    (flags & FIELD_ACCESS_MASK) == FIELD_ACCESS_PUBLIC
+}
+
+fn is_property_public(prop: &ReflectedProperty, type_table: &TypeTable) -> bool {
+    let getter_public = prop
+        .getter_token
+        .and_then(|tok| type_table.method_descriptor(tok))
+        .is_some_and(|m| is_method_public(m.flags));
+    let setter_public = prop
+        .setter_token
+        .and_then(|tok| type_table.method_descriptor(tok))
+        .is_some_and(|m| is_method_public(m.flags));
+    getter_public || setter_public
+}
+
+fn build_reflected_type(
+    desc: &TypeDescriptor,
+    type_table: &TypeTable,
+    properties: Vec<ReflectedProperty>,
+) -> ReflectedType {
+    let is_interface = desc.is_interface();
+    let is_value_type = !is_interface
+        && desc.id != TypeId::VALUE_TYPE
+        && desc.base_type == Some(TypeId::VALUE_TYPE);
+    let is_class = !is_interface && !is_value_type;
+
+    let base_type_name = desc
+        .base_type
+        .and_then(|base_id| type_table.get(base_id).ok())
+        .map(|base_desc| base_desc.full_name.clone())
+        .or_else(|| desc.external_base.clone());
+
+    let methods = desc
+        .methods
+        .iter()
+        .map(|m| ReflectedMethod {
+            token: m.token,
+            name: m.name.clone(),
+            is_static: m.is_static(),
+            is_public: is_method_public(m.flags),
+            is_virtual: m.is_virtual(),
+            param_count: m.signature.params.len(),
+        })
+        .collect();
+
+    let mut fields = Vec::new();
+    for f in desc.instance_fields.fields() {
+        if f.owner_type_id == desc.id {
+            fields.push(ReflectedField {
+                token: f.token,
+                slot: f.slot_index,
+                name: f.name.clone(),
+                is_static: false,
+                is_public: is_field_public(f.flags),
+            });
+        }
+    }
+    for f in &desc.static_fields {
+        fields.push(ReflectedField {
+            token: f.token,
+            slot: f.slot_index,
+            name: f.name.clone(),
+            is_static: true,
+            is_public: is_field_public(f.flags),
+        });
+    }
+
+    ReflectedType {
+        type_id: desc.id,
+        name: desc.name.clone(),
+        namespace: desc.namespace.clone(),
+        full_name: desc.full_name.clone(),
+        base_type_name,
+        is_class,
+        is_interface,
+        is_value_type,
+        methods,
+        fields,
+        properties,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use forge_foundation::ForgeError;
+    use forge_pe::PeImage;
+
+    use super::*;
+
+    #[test]
+    fn builtin_registry_indexes_core_runtime_types() {
+        let type_table = TypeTable::builtin_only();
+        let registry = ReflectionRegistry::builtin_only(&type_table);
+
+        for (id, expected_full, expected_class, expected_vt) in [
+            (TypeId::OBJECT, "System.Object", true, false),
+            (TypeId::STRING, "System.String", true, false),
+            (TypeId::INT32, "System.Int32", false, true),
+            (TypeId::INT64, "System.Int64", false, true),
+            (TypeId::BOOLEAN, "System.Boolean", false, true),
+        ] {
+            let rt = registry.get_by_type_id(id);
+            assert!(rt.is_some(), "missing built-in type {expected_full}");
+            if let Some(rt) = rt {
+                assert_eq!(rt.full_name, expected_full);
+                assert_eq!(rt.namespace, "System");
+                assert_eq!(rt.is_class, expected_class);
+                assert_eq!(rt.is_value_type, expected_vt);
+                assert!(!rt.is_interface);
+            }
+            assert_eq!(
+                registry.get_by_full_name(expected_full).map(|t| t.type_id),
+                Some(id)
+            );
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn inspects_real_dotnet10_typedef_methods_fields_and_properties() -> Result<()> {
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "forge_refl_unit_{}_{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _guard = TempDirGuard(dir.clone());
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| ForgeError::tooling(1, "failed creating temp dir").with_source(e))?;
+
+        let csproj = r"<Project Sdk='Microsoft.NET.Sdk'>
+  <PropertyGroup>
+    <OutputType>Library</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+  </PropertyGroup>
+</Project>
+";
+        let source = r"namespace ReflectionProbe
+{
+    public interface IRunner
+    {
+        int Run();
+    }
+
+    public struct PointStruct
+    {
+        public int X;
+        public int Y;
+    }
+
+    public class MyService
+    {
+        public int PublicCounter;
+        public static int SharedTag;
+
+        public string Name { get; set; }
+        public int Version { get; set; }
+        public bool Active { get; set; }
+
+        public int Compute(int a, int b) => a * b;
+        public static int AddStatic(int x, int y) => x + y;
+    }
+}
+";
+        std::fs::write(dir.join("ReflectionProbe.csproj"), csproj)
+            .map_err(|e| ForgeError::tooling(1, "failed writing csproj").with_source(e))?;
+        std::fs::write(dir.join("Probe.cs"), source)
+            .map_err(|e| ForgeError::tooling(1, "failed writing C# source").with_source(e))?;
+
+        let out_dir = dir.join("out");
+        let build = Command::new("dotnet")
+            .arg("build")
+            .arg(dir.join("ReflectionProbe.csproj"))
+            .arg("-c")
+            .arg("Release")
+            .arg("-o")
+            .arg(&out_dir)
+            .arg("--nologo")
+            .output()
+            .map_err(|e| ForgeError::tooling(2, "failed running dotnet build").with_source(e))?;
+        assert!(
+            build.status.success(),
+            "dotnet build failed: {}",
+            String::from_utf8_lossy(&build.stderr)
+        );
+
+        let dll = std::fs::read(out_dir.join("ReflectionProbe.dll"))
+            .map_err(|e| ForgeError::tooling(3, "failed reading dll").with_source(e))?;
+        let pe = PeImage::parse(&dll)?;
+        let metadata = Metadata::from_pe(&pe)?;
+        let type_table = TypeTable::from_metadata(&metadata)?;
+        let registry = ReflectionRegistry::from_metadata(&metadata, &type_table)?;
+
+        // Lookup by full name, TypeId, and TypeDef token.
+        let svc_desc = type_table
+            .find_by_full_name("ReflectionProbe.MyService")
+            .ok_or_else(|| ForgeError::runtime(546, "missing MyService in TypeTable"))?;
+        let svc_tok = svc_desc
+            .token
+            .ok_or_else(|| ForgeError::runtime(546, "missing TypeDef token for MyService"))?;
+
+        let by_id = registry
+            .get_by_type_id(svc_desc.id)
+            .ok_or_else(|| ForgeError::runtime(546, "missing MyService by TypeId"))?;
+        let by_tok = registry
+            .get_by_token(svc_tok)
+            .ok_or_else(|| ForgeError::runtime(546, "missing MyService by MetadataToken"))?;
+        assert_eq!(by_id, by_tok);
+
+        assert_eq!(by_id.name, "MyService");
+        assert_eq!(by_id.namespace, "ReflectionProbe");
+        assert_eq!(by_id.full_name, "ReflectionProbe.MyService");
+        assert_eq!(by_id.base_type_name.as_deref(), Some("System.Object"));
+        assert!(by_id.is_class);
+        assert!(!by_id.is_interface);
+        assert!(!by_id.is_value_type);
+
+        // Verify properties and backing field slot resolution.
+        assert_eq!(by_id.properties.len(), 3);
+        let prop_names: Vec<&str> = by_id.properties.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(prop_names, vec!["Name", "Version", "Active"]);
+        for prop in &by_id.properties {
+            assert!(
+                prop.getter_token.is_some(),
+                "missing getter for {}",
+                prop.name
+            );
+            assert!(
+                prop.setter_token.is_some(),
+                "missing setter for {}",
+                prop.name
+            );
+            assert!(
+                prop.backing_field_slot.is_some(),
+                "missing backing field slot for {}",
+                prop.name
+            );
+        }
+
+        // Verify methods.
+        let compute = registry
+            .find_method(svc_desc.id, "Compute", &type_table)
+            .ok_or_else(|| ForgeError::runtime(546, "missing Compute method"))?;
+        assert!(!compute.is_static);
+        assert!(compute.is_public);
+        assert_eq!(compute.param_count, 2);
+
+        let add_static = registry
+            .find_method(svc_desc.id, "AddStatic", &type_table)
+            .ok_or_else(|| ForgeError::runtime(546, "missing AddStatic method"))?;
+        assert!(add_static.is_static);
+        assert!(add_static.is_public);
+        assert_eq!(add_static.param_count, 2);
+
+        // Verify public fields exclude compiler-generated private backing fields.
+        let pub_fields = registry.public_fields(svc_desc.id, &type_table);
+        let field_names: Vec<&str> = pub_fields.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(field_names, vec!["PublicCounter", "SharedTag"]);
+        assert!(!pub_fields[0].is_static);
+        assert!(pub_fields[1].is_static);
+
+        // Verify interface & value type classification.
+        let iface = registry
+            .get_by_full_name("ReflectionProbe.IRunner")
+            .ok_or_else(|| ForgeError::runtime(546, "missing IRunner"))?;
+        assert!(iface.is_interface);
+        assert!(!iface.is_class);
+        assert!(!iface.is_value_type);
+
+        let point = registry
+            .get_by_full_name("ReflectionProbe.PointStruct")
+            .ok_or_else(|| ForgeError::runtime(546, "missing PointStruct"))?;
+        assert!(point.is_value_type);
+        assert!(!point.is_class);
+        assert!(!point.is_interface);
+
+        Ok(())
+    }
+}

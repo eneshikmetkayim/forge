@@ -44,11 +44,14 @@
 mod console;
 mod dictionary;
 mod environment;
+mod http;
 mod io;
+mod json;
 mod list;
 mod math;
 mod monitor;
 mod object;
+mod reflection;
 mod string;
 mod string_builder;
 mod task;
@@ -65,7 +68,12 @@ use forge_gc::{ArrayElementKind, GcHeap, GcRef, ManagedValue, TypeId};
 use forge_metadata::{ElementType, MetadataToken, MethodSig};
 use forge_threading::{ManagedThreadId, MonitorTable};
 
+pub use http::{dispatch_http_client_instance, dispatch_http_content_instance};
+pub use json::{dispatch_json_deserialize, dispatch_json_serialize};
 pub use object::{default_object_to_string, format_boxed_value};
+pub use reflection::{
+    dispatch_reflection_instance, dispatch_reflection_static, runtime_type_for_id,
+};
 pub use task::{
     dispatch_builder_of_t_instance, dispatch_builder_of_t_static, dispatch_task_awaiter_instance,
     dispatch_task_generic_static, dispatch_task_of_t_instance,
@@ -85,6 +93,8 @@ pub enum ByRefTarget {
     Arg(u16),
     /// Instance field slot on a managed heap object (`ldflda`).
     Field(GcRef, usize),
+    /// Array element slot on a managed 1D array (`ldelema`).
+    ArrayElem(GcRef, usize),
 }
 
 /// Evaluation-stack value passed across the `forge-interpreter` <-> `forge-corelib` boundary.
@@ -233,6 +243,7 @@ impl fmt::Display for CoreValue {
             Self::ByRef(ByRefTarget::Local(idx)) => write!(f, "&loc({idx})"),
             Self::ByRef(ByRefTarget::Arg(idx)) => write!(f, "&arg({idx})"),
             Self::ByRef(ByRefTarget::Field(obj, slot)) => write!(f, "&field({obj}#{slot})"),
+            Self::ByRef(ByRefTarget::ArrayElem(arr, idx)) => write!(f, "&elem({arr}[{idx}])"),
         }
     }
 }
@@ -268,6 +279,19 @@ pub enum CoreLibOutcome {
     /// to a terminal state (`Completed` or `Faulted`) so any registered async continuations
     /// should be resumed.
     TaskSettled(GcRef),
+    /// `System.Reflection.MethodBase::Invoke` (or property getter invocation) requests that
+    /// the interpreter invoke `method_token` with the unboxed `args` and box its return value
+    /// back into `System.Object`.
+    InvokeReflectedMethod {
+        /// Target `MethodDef` metadata token.
+        method_token: MetadataToken,
+        /// Optional instance receiver (`None` for static methods).
+        receiver: Option<GcRef>,
+        /// Unboxed formal parameter values matching the method signature.
+        args: Vec<CoreValue>,
+        /// Declared return [`ElementType`] of the invoked method (used to box primitives).
+        return_type: ElementType,
+    },
 }
 
 impl CoreLibOutcome {
@@ -325,6 +349,21 @@ pub trait CoreLibHost {
     ///
     /// Returns a [`ForgeError`] if garbage collection encounters a corrupt handle.
     fn maybe_collect_garbage(&mut self, heap: &mut GcHeap, extra_roots: &[GcRef]) -> Result<()>;
+
+    /// Returns an interned `System.Type` ([`forge_gc::HeapObject::RuntimeType`]) handle for
+    /// `type_id`, allocating and caching one on first lookup.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if heap allocation fails.
+    fn intern_runtime_type(
+        &mut self,
+        heap: &mut GcHeap,
+        type_id: TypeId,
+        full_name: &str,
+    ) -> Result<GcRef> {
+        heap.alloc_runtime_type(type_id, full_name)
+    }
 }
 
 /// Mutable execution context passed to `CoreLib` intrinsic handlers.
@@ -358,10 +397,14 @@ impl CoreLibContext<'_> {
                 let mv = self.heap.get_field(obj_ref, slot)?;
                 Ok(CoreValue::from_managed(mv))
             }
+            ByRefTarget::ArrayElem(arr_ref, idx) => {
+                let (_, mv) = self.heap.get_array_element(arr_ref, idx)?;
+                Ok(CoreValue::from_managed(mv))
+            }
         }
     }
 
-    /// Writes `value` into `target` (local, argument, or instance field).
+    /// Writes `value` into `target` (local, argument, instance field, or array element).
     ///
     /// # Errors
     ///
@@ -387,6 +430,18 @@ impl CoreLibContext<'_> {
                 let mv = value.into_managed(&field_ty)?;
                 self.heap.set_field(obj_ref, slot, mv)
             }
+            ByRefTarget::ArrayElem(arr_ref, idx) => {
+                let (elem_kind, _) = self.heap.array_info(arr_ref)?;
+                let elem_ty = match elem_kind {
+                    ArrayElementKind::Bool => ElementType::Boolean,
+                    ArrayElementKind::I32 => ElementType::I4,
+                    ArrayElementKind::I64 => ElementType::I8,
+                    ArrayElementKind::String => ElementType::String,
+                    ArrayElementKind::Object(_) => ElementType::Object,
+                };
+                let mv = value.into_managed(&elem_ty)?;
+                self.heap.set_array_element(arr_ref, idx, mv)
+            }
         }
     }
 }
@@ -399,12 +454,19 @@ pub(crate) fn require_arg(args: &[CoreValue], index: usize) -> Result<CoreValue>
 
 pub(crate) fn collect_roots(receiver: Option<CoreValue>, args: &[CoreValue]) -> Vec<GcRef> {
     let mut roots = Vec::with_capacity(args.len() + usize::from(receiver.is_some()));
-    if let Some(CoreValue::ObjectRef(r) | CoreValue::ByRef(ByRefTarget::Field(r, _))) = receiver {
+    if let Some(
+        CoreValue::ObjectRef(r)
+        | CoreValue::ByRef(ByRefTarget::Field(r, _) | ByRefTarget::ArrayElem(r, _)),
+    ) = receiver
+    {
         roots.push(r);
     }
     for arg in args {
         match *arg {
-            CoreValue::ObjectRef(r) | CoreValue::ByRef(ByRefTarget::Field(r, _)) => roots.push(r),
+            CoreValue::ObjectRef(r)
+            | CoreValue::ByRef(ByRefTarget::Field(r, _) | ByRefTarget::ArrayElem(r, _)) => {
+                roots.push(r);
+            }
             _ => {}
         }
     }
@@ -425,6 +487,7 @@ pub fn dispatch_newobj(
 ) -> Result<CoreLibOutcome> {
     match (namespace, type_name) {
         ("System.Text", "StringBuilder") => string_builder::dispatch_ctor(ctx, sig, args),
+        ("System.Net.Http", "HttpClient") => http::dispatch_http_client_ctor(ctx, sig, args),
         _ => Ok(CoreLibOutcome::NotHandled),
     }
 }
@@ -524,6 +587,35 @@ pub fn dispatch_instance_method(
         }
         ("System.Runtime.CompilerServices", "AsyncTaskMethodBuilder") => {
             task::dispatch_builder_instance(ctx, method_name, sig, receiver, args)
+        }
+        ("System.Net.Http", "HttpResponseMessage") => {
+            http::dispatch_http_response_instance(ctx, method_name, sig, receiver)
+        }
+        ("System.Net.Http", "HttpMessageInvoker")
+            if method_name == "Dispose" && sig.params.is_empty() =>
+        {
+            Ok(CoreLibOutcome::Returned(None))
+        }
+        ("System", "IDisposable") if method_name == "Dispose" && sig.params.is_empty() => {
+            match receiver {
+                CoreValue::Null => Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::NullReferenceException,
+                )),
+                CoreValue::ObjectRef(r)
+                    if matches!(
+                        ctx.heap.get(r)?,
+                        forge_gc::HeapObject::HttpClient { .. }
+                            | forge_gc::HeapObject::HttpResponseMessage { .. }
+                            | forge_gc::HeapObject::Instance {
+                                type_id: TypeId::HTTP_CONTENT,
+                                ..
+                            }
+                    ) =>
+                {
+                    Ok(CoreLibOutcome::Returned(None))
+                }
+                _ => Ok(CoreLibOutcome::NotHandled),
+            }
         }
         (
             "System",

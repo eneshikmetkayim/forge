@@ -20,6 +20,7 @@ forge-interop = { path = "../../crates/forge-interop" }
 forge-jit = { path = "../forge-jit" }
 forge-metadata = { path = "../forge-metadata" }
 forge-pe = { path = "../forge-pe" }
+forge-reflection = { path = "../forge-reflection" }
 forge-threading = { path = "../forge-threading" }
 
 [lints]

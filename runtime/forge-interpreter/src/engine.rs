@@ -10,7 +10,9 @@ use forge_corelib::{
     ByRefTarget, CoreLibContext, CoreLibHost, CoreLibOutcome, CoreValue,
     default_object_to_string as corelib_default_to_string, dispatch_builder_of_t_instance,
     dispatch_builder_of_t_static, dispatch_dictionary_method, dispatch_dictionary_newobj,
-    dispatch_instance_method, dispatch_list_method, dispatch_list_newobj, dispatch_newobj,
+    dispatch_http_client_instance, dispatch_http_content_instance, dispatch_instance_method,
+    dispatch_json_deserialize, dispatch_json_serialize, dispatch_list_method, dispatch_list_newobj,
+    dispatch_newobj, dispatch_reflection_instance, dispatch_reflection_static,
     dispatch_static_method, dispatch_task_awaiter_instance, dispatch_task_generic_static,
     dispatch_task_of_t_instance,
 };
@@ -40,6 +42,7 @@ use forge_metadata::{
     MethodSpecSig, PInvokeCharSet as MetadataPInvokeCharSet, TableId,
 };
 use forge_pe::PeImage;
+use forge_reflection::ReflectionRegistry;
 use forge_threading::{ManagedThreadId, MonitorTable};
 
 use crate::config::ExecutionConfig;
@@ -112,12 +115,14 @@ pub struct Interpreter<'a, H: HostIo> {
     metadata: &'a Metadata<'a>,
     config: ExecutionConfig,
     types: TypeTable,
+    reflection: ReflectionRegistry,
     statics: StaticStorage,
     heap: GcHeap,
     monitors: MonitorTable,
     thread_id: ManagedThreadId,
     host_io: H,
     interned_strings: HashMap<MetadataToken, GcRef>,
+    interned_types: HashMap<TypeId, GcRef>,
     method_cache: HashMap<MetadataToken, CompiledMethod>,
     unwind_stack: Vec<UnwindPlan>,
     method_targets: Vec<ResolvedMethodTarget>,
@@ -164,18 +169,21 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         host_io: H,
     ) -> Result<Self> {
         let types = TypeTable::from_metadata(metadata)?;
+        let reflection = ReflectionRegistry::from_metadata(metadata, &types)?;
         let statics = StaticStorage::from_type_table(&types);
         Ok(Self {
             pe,
             metadata,
             config,
             types,
+            reflection,
             statics,
             heap,
             monitors: MonitorTable::new(),
             thread_id: ManagedThreadId::MAIN,
             host_io,
             interned_strings: HashMap::new(),
+            interned_types: HashMap::new(),
             method_cache: HashMap::new(),
             unwind_stack: Vec::new(),
             method_targets: Vec::new(),
@@ -202,17 +210,20 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         host_io: H,
     ) -> Result<Self> {
         let types = TypeTable::from_metadata(metadata)?;
+        let reflection = ReflectionRegistry::from_metadata(metadata, &types)?;
         Ok(Self {
             pe,
             metadata,
             config,
             types,
+            reflection,
             statics,
             heap,
             monitors: MonitorTable::new(),
             thread_id: ManagedThreadId::MAIN,
             host_io,
             interned_strings: HashMap::new(),
+            interned_types: HashMap::new(),
             method_cache: HashMap::new(),
             unwind_stack: Vec::new(),
             method_targets: Vec::new(),
@@ -301,6 +312,7 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         let mut roots = Vec::new();
         self.statics.collect_roots(&mut roots);
         roots.extend(self.interned_strings.values().copied());
+        roots.extend(self.interned_types.values().copied());
         for (&task_ref, conts) in &self.pending_continuations {
             roots.push(task_ref);
             for c in conts {
@@ -538,7 +550,8 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         }
 
         let field_descs = self.resolve_compiled_static_fields_for_key(key)?;
-        let external_roots: Vec<GcRef> = self.interned_strings.values().copied().collect();
+        let mut external_roots: Vec<GcRef> = self.interned_strings.values().copied().collect();
+        external_roots.extend(self.interned_types.values().copied());
 
         let (invoke_res, safepoint_cycles, safepoint_reclaimed) = {
             let Some(tiered) = self.tiered.as_mut() else {
@@ -650,6 +663,7 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         }
         self.statics.collect_roots(&mut roots);
         roots.extend(self.interned_strings.values().copied());
+        roots.extend(self.interned_types.values().copied());
         roots.extend_from_slice(extra_roots);
         let _ = self.heap.collect(&roots)?;
         let heap = &self.heap;
@@ -984,6 +998,9 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                 })?;
                 current_frame_mut(call_stack)?.push(Value::I32(len_i32))?;
             }
+            Instruction::LdElemA(token) => {
+                self.execute_ldelema(call_stack, token, offset)?;
+            }
             Instruction::LdElemI1
             | Instruction::LdElemU1
             | Instruction::LdElemI2
@@ -1026,6 +1043,9 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
             }
             Instruction::UnboxAny(token) => {
                 self.execute_unbox_any(call_stack, token, offset)?;
+            }
+            Instruction::LdToken(token) => {
+                self.execute_ldtoken(call_stack, token, offset)?;
             }
             Instruction::LdFtn(token) => {
                 self.execute_ldftn(call_stack, token, offset)?;
@@ -1540,6 +1560,10 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                 let mv = self.heap.get_field(obj_ref, slot)?;
                 Ok(Value::from_managed(mv))
             }
+            Value::ArrayElemRef(arr_ref, idx) => {
+                let (_, mv) = self.heap.get_array_element(arr_ref, idx)?;
+                Ok(Value::from_managed(mv))
+            }
             other => Err(ForgeError::runtime(
                 509,
                 format!("expected managed address (local/arg/field ref), found {other}"),
@@ -1577,6 +1601,18 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                 let mv = val.into_managed(&field_ty)?;
                 self.heap.set_field(obj_ref, slot, mv)
             }
+            Value::ArrayElemRef(arr_ref, idx) => {
+                let (elem_kind, _) = self.heap.array_info(arr_ref)?;
+                let elem_ty = match elem_kind {
+                    ArrayElementKind::Bool => ElementType::Boolean,
+                    ArrayElementKind::I32 => ElementType::I4,
+                    ArrayElementKind::I64 => ElementType::I8,
+                    ArrayElementKind::String => ElementType::String,
+                    ArrayElementKind::Object(_) => ElementType::Object,
+                };
+                let mv = val.into_managed(&elem_ty)?;
+                self.heap.set_array_element(arr_ref, idx, mv)
+            }
             other => Err(ForgeError::runtime(
                 509,
                 format!("expected managed address (local/arg/field ref), found {other}"),
@@ -1599,7 +1635,10 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                 self.throw_builtin(call_stack, BuiltInExceptionKind::NullReferenceException)?;
                 Ok(None)
             }
-            addr @ (Value::LocalRef(_) | Value::ArgRef(_) | Value::FieldRef(_, _)) => {
+            addr @ (Value::LocalRef(_)
+            | Value::ArgRef(_)
+            | Value::FieldRef(_, _)
+            | Value::ArrayElemRef(_, _)) => {
                 let loaded = self.read_managed_address(call_stack, addr, offset)?;
                 match loaded {
                     Value::ObjectRef(r) => Ok(Some(r)),
@@ -1977,6 +2016,28 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                 format!("unsupported newarr element type {other:?}"),
             )),
         }
+    }
+
+    fn execute_ldelema(
+        &mut self,
+        call_stack: &mut Vec<CallFrame>,
+        _token: MetadataToken,
+        offset: usize,
+    ) -> Result<()> {
+        let (arr_val, idx_val) = {
+            let frame = current_frame_mut(call_stack)?;
+            let idx_val = frame.pop()?;
+            let arr_val = frame.pop()?;
+            (arr_val, idx_val)
+        };
+        let Some(arr_ref) = self.expect_non_null_or_throw(call_stack, arr_val, "ldelema")? else {
+            return Ok(());
+        };
+        let (_, len) = self.heap.array_info(arr_ref)?;
+        let Some(idx) = self.extract_array_index_or_throw(call_stack, idx_val, len, offset)? else {
+            return Ok(());
+        };
+        current_frame_mut(call_stack)?.push(Value::ArrayElemRef(arr_ref, idx))
     }
 
     fn execute_ldelem(
@@ -2360,6 +2421,37 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                         self.invoke_async_builder_await(call_stack, offset)?;
                         Ok(true)
                     }
+                    ("System.Text.Json", "JsonSerializer", "Serialize") => {
+                        let sig = MethodSig::parse(member_ref.signature)?;
+                        let target_ty = method_args.first().cloned().unwrap_or(ElementType::Object);
+                        let core_args = pop_core_args(call_stack, sig.params.len())?;
+                        let val_arg = core_args.first().copied().unwrap_or(CoreValue::Null);
+                        let metadata = self.metadata;
+                        let outcome =
+                            self.run_corelib_with_reflection(call_stack, |ctx, reflection| {
+                                dispatch_json_serialize(
+                                    ctx, reflection, metadata, &target_ty, val_arg,
+                                )
+                            })?;
+                        self.apply_corelib_outcome(call_stack, outcome)
+                    }
+                    ("System.Text.Json", "JsonSerializer", "Deserialize") => {
+                        let sig = MethodSig::parse(member_ref.signature)?;
+                        let target_ty = method_args.first().cloned().unwrap_or(ElementType::Object);
+                        let core_args = pop_core_args(call_stack, sig.params.len())?;
+                        let json_arg = core_args.first().copied().unwrap_or(CoreValue::Null);
+                        let extra_roots: Vec<GcRef> = json_arg.as_gc_ref().into_iter().collect();
+                        self.maybe_collect_garbage(call_stack, &extra_roots)?;
+                        let outcome = dispatch_json_deserialize(
+                            &mut self.heap,
+                            &mut self.types,
+                            &self.reflection,
+                            self.metadata,
+                            &target_ty,
+                            json_arg,
+                        )?;
+                        self.apply_corelib_outcome(call_stack, outcome)
+                    }
                     _ => Ok(false),
                 }
             }
@@ -2398,9 +2490,10 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         offset: usize,
     ) -> Result<GcRef> {
         let resolved = match sm_arg {
-            Value::LocalRef(_) | Value::ArgRef(_) | Value::FieldRef(_, _) => {
-                self.read_managed_address(call_stack, sm_arg, offset)?
-            }
+            Value::LocalRef(_)
+            | Value::ArgRef(_)
+            | Value::FieldRef(_, _)
+            | Value::ArrayElemRef(_, _) => self.read_managed_address(call_stack, sm_arg, offset)?,
             other => other,
         };
         resolved.expect_non_null_ref("IAsyncStateMachine")
@@ -2630,6 +2723,7 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                         external_roots.push(plan.exception_ref);
                     }
                     external_roots.extend(self.interned_strings.values().copied());
+                    external_roots.extend(self.interned_types.values().copied());
 
                     let (invoke_res, safepoint_cycles, safepoint_reclaimed) = {
                         let Some(tiered) = self.tiered.as_mut() else {
@@ -3126,7 +3220,10 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
     ) -> Result<Value> {
         let (raw_val, type_args, method_args) = {
             let val = match addr_val {
-                Value::LocalRef(_) | Value::ArgRef(_) | Value::FieldRef(_, _) => {
+                Value::LocalRef(_)
+                | Value::ArgRef(_)
+                | Value::FieldRef(_, _)
+                | Value::ArrayElemRef(_, _) => {
                     self.read_managed_address(call_stack, addr_val, 0)?
                 }
                 other => other,
@@ -3250,7 +3347,7 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
             Some(value)
         };
 
-        match frame.completion() {
+        match frame.completion().clone() {
             FrameCompletion::MarkCctorInitialized(type_id) => {
                 self.statics.mark_cctor_initialized(type_id);
                 if call_stack.is_empty() {
@@ -3274,6 +3371,27 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                     return Ok(StepOutcome::Returned(None));
                 }
                 return Ok(StepOutcome::Continue);
+            }
+            FrameCompletion::BoxReflectionReturn(expected_ret_ty) => {
+                let boxed_val = if expected_ret_ty == ElementType::Void {
+                    Value::Null
+                } else if let Some(val) = return_value {
+                    if let Some(box_ty) = primitive_box_type_id(&expected_ret_ty) {
+                        let mv = val.into_managed(&expected_ret_ty)?;
+                        self.maybe_collect_garbage(call_stack, &[])?;
+                        let boxed_ref = self.heap.alloc_boxed(box_ty, mv)?;
+                        Value::ObjectRef(boxed_ref)
+                    } else {
+                        val
+                    }
+                } else {
+                    Value::Null
+                };
+                if let Some(caller) = call_stack.last_mut() {
+                    caller.push(boxed_val)?;
+                    return Ok(StepOutcome::Continue);
+                }
+                return Ok(StepOutcome::Returned(Some(boxed_val)));
             }
             FrameCompletion::Normal => {}
         }
@@ -3697,6 +3815,26 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                     let _this = current_frame_mut(call_stack)?.pop()?;
                     return Ok(());
                 }
+                ("System", "Object", "GetType", [], _) => {
+                    let mut this_val = current_frame_mut(call_stack)?.pop()?;
+                    if let Some(ctok) = constrained_token {
+                        this_val =
+                            self.materialize_constrained_receiver(call_stack, this_val, ctok)?;
+                    }
+                    let Some(this_ref) = self.expect_non_null_or_throw(
+                        call_stack,
+                        this_val,
+                        "System.Object::GetType",
+                    )?
+                    else {
+                        return Ok(());
+                    };
+                    let runtime_type = self.heap.object_type_id(this_ref)?;
+                    self.reflection.ensure_type(&self.types, runtime_type);
+                    let rt_ref = self.intern_runtime_type_ref(call_stack, runtime_type)?;
+                    current_frame_mut(call_stack)?.push(Value::ObjectRef(rt_ref))?;
+                    return Ok(());
+                }
                 ("System", "Object", "ToString", [], ElementType::String) => {
                     let mut this_val = current_frame_mut(call_stack)?.pop()?;
                     if let Some(ctok) = constrained_token {
@@ -3846,6 +3984,92 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                 _ => {}
             }
 
+            // `System.Net.Http.HttpClient` and `HttpContent` async methods need closed `Task<T>` TypeIds.
+            if type_ref.type_namespace == "System.Net.Http" && type_ref.type_name == "HttpClient" {
+                let task_type_id = match member_ref.name {
+                    "GetStringAsync" => self.types.instantiate_generic_type_by_id(
+                        TypeId::TASK_OF_T,
+                        vec![ElementType::String],
+                        self.metadata,
+                    )?,
+                    "GetAsync" => self.types.instantiate_generic_type_by_id(
+                        TypeId::TASK_OF_T,
+                        vec![ElementType::Object],
+                        self.metadata,
+                    )?,
+                    _ => TypeId::TASK,
+                };
+                if let Some((receiver, core_args)) =
+                    try_pop_core_receiver_and_args(call_stack, sig.params.len())?
+                {
+                    let outcome = self.run_corelib(call_stack, |ctx| {
+                        dispatch_http_client_instance(
+                            ctx,
+                            member_ref.name,
+                            task_type_id,
+                            &sig,
+                            receiver,
+                            &core_args,
+                        )
+                    })?;
+                    if self.apply_corelib_outcome(call_stack, outcome)? {
+                        return Ok(());
+                    }
+                }
+            }
+
+            if type_ref.type_namespace == "System.Net.Http" && type_ref.type_name == "HttpContent" {
+                let task_string_id = self.types.instantiate_generic_type_by_id(
+                    TypeId::TASK_OF_T,
+                    vec![ElementType::String],
+                    self.metadata,
+                )?;
+                if let Some((receiver, _core_args)) =
+                    try_pop_core_receiver_and_args(call_stack, sig.params.len())?
+                {
+                    let outcome = self.run_corelib(call_stack, |ctx| {
+                        dispatch_http_content_instance(
+                            ctx,
+                            member_ref.name,
+                            task_string_id,
+                            &sig,
+                            receiver,
+                        )
+                    })?;
+                    if self.apply_corelib_outcome(call_stack, outcome)? {
+                        return Ok(());
+                    }
+                }
+            }
+
+            // Reflection instance intrinsics (`System.Type`, `System.Reflection.*`).
+            if matches!(
+                (type_ref.type_namespace, type_ref.type_name),
+                ("System", "Type")
+                    | (
+                        "System.Reflection",
+                        "MemberInfo" | "MethodBase" | "MethodInfo" | "FieldInfo" | "PropertyInfo"
+                    )
+            ) && let Some((receiver, core_args)) =
+                try_pop_core_receiver_and_args(call_stack, sig.params.len())?
+            {
+                let outcome = self.run_corelib_with_reflection(call_stack, |ctx, reflection| {
+                    dispatch_reflection_instance(
+                        ctx,
+                        reflection,
+                        type_ref.type_namespace,
+                        type_ref.type_name,
+                        member_ref.name,
+                        &sig,
+                        receiver,
+                        &core_args,
+                    )
+                })?;
+                if self.apply_corelib_outcome(call_stack, outcome)? {
+                    return Ok(());
+                }
+            }
+
             // Delegate remaining CoreLib instance intrinsics (`System.String`,
             // `System.Text.StringBuilder`, primitive `.ToString()`) to `forge-corelib`.
             if let Some((mut receiver, core_args)) =
@@ -3877,8 +4101,141 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         }
 
         // Static MemberRef intrinsics (`System.Console`, `System.String`, `System.Threading.Monitor`,
-        // `System.Math`, `System.Environment`, `System.Object`) via `forge-corelib`.
+        // `System.Math`, `System.Environment`, `System.Object`, `System.Type`, `JsonSerializer`,
+        // `RuntimeHelpers.InitializeArray`) via `forge-corelib`.
         if !sig.has_this && sig.generic_param_count == 0 {
+            if type_ref.type_namespace == "System.Runtime.CompilerServices"
+                && type_ref.type_name == "RuntimeHelpers"
+                && member_ref.name == "InitializeArray"
+                && sig.params.len() == 2
+            {
+                let (arr_val, handle_val) = {
+                    let caller = current_frame_mut(call_stack)?;
+                    let handle_val = caller.pop()?;
+                    let arr_val = caller.pop()?;
+                    (arr_val, handle_val)
+                };
+                let Some(arr_ref) = self.expect_non_null_or_throw(
+                    call_stack,
+                    arr_val,
+                    "RuntimeHelpers.InitializeArray",
+                )?
+                else {
+                    return Ok(());
+                };
+                let field_tok_raw = match handle_val {
+                    Value::I64(v) => u32::try_from(v).map_err(|_| {
+                        ForgeError::runtime(546, format!("invalid RuntimeFieldHandle {v}"))
+                    })?,
+                    Value::I32(v) => v.cast_unsigned(),
+                    other => {
+                        return Err(ForgeError::runtime(
+                            509,
+                            format!(
+                                "RuntimeHelpers.InitializeArray expected RuntimeFieldHandle, found {other}"
+                            ),
+                        ));
+                    }
+                };
+                let field_tok = MetadataToken::from_raw(field_tok_raw);
+                let rva = self.metadata.find_field_rva(field_tok)?.ok_or_else(|| {
+                    ForgeError::runtime(
+                        547,
+                        format!("FieldRVA entry missing for RuntimeFieldHandle {field_tok}"),
+                    )
+                })?;
+                let raw_data = self.pe.slice_from_rva(rva)?;
+                let (elem_kind, len) = self.heap.array_info(arr_ref)?;
+                match elem_kind {
+                    ArrayElementKind::Bool => {
+                        for idx in 0..len {
+                            let byte = *raw_data.get(idx).ok_or_else(|| {
+                                ForgeError::runtime(541, "truncated FieldRVA bool array data")
+                            })?;
+                            self.heap.set_array_element(
+                                arr_ref,
+                                idx,
+                                ManagedValue::Bool(byte != 0),
+                            )?;
+                        }
+                    }
+                    ArrayElementKind::I32 => {
+                        for idx in 0..len {
+                            let start = idx * 4;
+                            let bytes = raw_data.get(start..start + 4).ok_or_else(|| {
+                                ForgeError::runtime(541, "truncated FieldRVA int32 array data")
+                            })?;
+                            let v = i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                            self.heap
+                                .set_array_element(arr_ref, idx, ManagedValue::I32(v))?;
+                        }
+                    }
+                    ArrayElementKind::I64 => {
+                        for idx in 0..len {
+                            let start = idx * 8;
+                            let bytes = raw_data.get(start..start + 8).ok_or_else(|| {
+                                ForgeError::runtime(541, "truncated FieldRVA int64 array data")
+                            })?;
+                            let v = i64::from_le_bytes([
+                                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5],
+                                bytes[6], bytes[7],
+                            ]);
+                            self.heap
+                                .set_array_element(arr_ref, idx, ManagedValue::I64(v))?;
+                        }
+                    }
+                    other => {
+                        return Err(ForgeError::runtime(
+                            531,
+                            format!(
+                                "RuntimeHelpers.InitializeArray unsupported for array element kind {other:?}"
+                            ),
+                        ));
+                    }
+                }
+                return Ok(());
+            }
+
+            if type_ref.type_namespace == "System" && type_ref.type_name == "Type" {
+                let core_args = try_pop_core_args(call_stack, sig.params.len())?;
+                let outcome = self.run_corelib_with_reflection(call_stack, |ctx, reflection| {
+                    dispatch_reflection_static(
+                        ctx,
+                        reflection,
+                        type_ref.type_namespace,
+                        type_ref.type_name,
+                        member_ref.name,
+                        &sig,
+                        &core_args,
+                    )
+                })?;
+                if self.apply_corelib_outcome(call_stack, outcome)? {
+                    return Ok(());
+                }
+            }
+
+            if type_ref.type_namespace == "System.Text.Json"
+                && type_ref.type_name == "JsonSerializer"
+                && member_ref.name == "Serialize"
+                && !sig.params.is_empty()
+            {
+                let core_args = try_pop_core_args(call_stack, sig.params.len())?;
+                let val_arg = core_args.first().copied().unwrap_or(CoreValue::Null);
+                let metadata = self.metadata;
+                let outcome = self.run_corelib_with_reflection(call_stack, |ctx, reflection| {
+                    dispatch_json_serialize(
+                        ctx,
+                        reflection,
+                        metadata,
+                        &ElementType::Object,
+                        val_arg,
+                    )
+                })?;
+                if self.apply_corelib_outcome(call_stack, outcome)? {
+                    return Ok(());
+                }
+            }
+
             let core_args = try_pop_core_args(call_stack, sig.params.len())?;
             let outcome = self.run_corelib(call_stack, |ctx| {
                 dispatch_static_method(
@@ -3909,11 +4266,19 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
     where
         F: FnOnce(&mut CoreLibContext<'_>) -> Result<T>,
     {
+        self.run_corelib_with_reflection(call_stack, |ctx, _| f(ctx))
+    }
+
+    fn run_corelib_with_reflection<T, F>(&mut self, call_stack: &mut [CallFrame], f: F) -> Result<T>
+    where
+        F: FnOnce(&mut CoreLibContext<'_>, &ReflectionRegistry) -> Result<T>,
+    {
         let mut host = InterpreterCoreHost {
             host_io: &mut self.host_io,
             call_stack,
             statics: &self.statics,
             interned_strings: &self.interned_strings,
+            interned_types: &mut self.interned_types,
             unwind_stack: &self.unwind_stack,
             pending_continuations: &self.pending_continuations,
         };
@@ -3924,12 +4289,35 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
             thread_id: self.thread_id,
             host: &mut host,
         };
-        let result = f(&mut ctx);
+        let result = f(&mut ctx, &self.reflection);
         let heap = &self.heap;
         self.monitors.release_dead_objects(|r| heap.is_live(r));
         result
     }
 
+    fn intern_runtime_type_ref(
+        &mut self,
+        call_stack: &[CallFrame],
+        type_id: TypeId,
+    ) -> Result<GcRef> {
+        if let Some(&existing) = self.interned_types.get(&type_id)
+            && self.heap.is_live(existing)
+        {
+            return Ok(existing);
+        }
+        let full_name = self
+            .reflection
+            .get_by_type_id(type_id)
+            .map(|rt| rt.full_name.clone())
+            .or_else(|| self.types.get(type_id).ok().map(|d| d.full_name.clone()))
+            .ok_or_else(|| ForgeError::runtime(546, format!("unknown runtime TypeId {type_id}")))?;
+        self.maybe_collect_garbage(call_stack, &[])?;
+        let rt_ref = self.heap.alloc_runtime_type(type_id, full_name)?;
+        self.interned_types.insert(type_id, rt_ref);
+        Ok(rt_ref)
+    }
+
+    #[allow(clippy::too_many_lines)]
     fn apply_corelib_outcome(
         &mut self,
         call_stack: &mut Vec<CallFrame>,
@@ -4002,6 +4390,66 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                         call_stack.push(frame);
                     }
                 }
+                Ok(true)
+            }
+            CoreLibOutcome::InvokeReflectedMethod {
+                method_token,
+                receiver,
+                args,
+                return_type,
+            } => {
+                if call_stack.len() >= self.config.max_call_depth {
+                    return Err(ForgeError::runtime(
+                        514,
+                        format!(
+                            "maximum call depth ({}) exceeded invoking reflected method {method_token}",
+                            self.config.max_call_depth
+                        ),
+                    ));
+                }
+
+                let mut final_args =
+                    Vec::with_capacity(args.len() + usize::from(receiver.is_some()));
+                let (resolved_token, type_args) = if let Some(recv_ref) = receiver {
+                    let runtime_type = self.heap.object_type_id(recv_ref)?;
+                    let rt_type_args = self.types.get(runtime_type)?.generic_type_args.clone();
+                    match self
+                        .types
+                        .resolve_virtual_call(runtime_type, method_token)?
+                    {
+                        VTableTarget::MethodDef(tok) => {
+                            final_args.push(Value::ObjectRef(recv_ref));
+                            (tok, rt_type_args)
+                        }
+                        VTableTarget::Intrinsic(intr) => {
+                            let val_args: Vec<Value> =
+                                args.into_iter().map(Value::from_core_value).collect();
+                            self.execute_object_intrinsic(call_stack, intr, recv_ref, &val_args)?;
+                            if let Some(box_ty) = primitive_box_type_id(&return_type) {
+                                let top = current_frame_mut(call_stack)?.pop()?;
+                                let mv = top.into_managed(&return_type)?;
+                                self.maybe_collect_garbage(call_stack, &[])?;
+                                let boxed = self.heap.alloc_boxed(box_ty, mv)?;
+                                current_frame_mut(call_stack)?.push(Value::ObjectRef(boxed))?;
+                            }
+                            return Ok(true);
+                        }
+                    }
+                } else {
+                    if let Some(owner_type) = self.types.method_owner(method_token) {
+                        self.run_cctor_synchronously(owner_type)?;
+                    }
+                    (method_token, Vec::new())
+                };
+
+                for arg in args {
+                    final_args.push(Value::from_core_value(arg));
+                }
+
+                let frame = self
+                    .prepare_frame_with_generics(resolved_token, final_args, type_args, Vec::new())?
+                    .with_completion(FrameCompletion::BoxReflectionReturn(return_type));
+                call_stack.push(frame);
                 Ok(true)
             }
         }
@@ -4435,6 +4883,32 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                 .with_context(format!("token={token}, offset=0x{offset:04X}"))),
             }
         }
+    }
+
+    fn execute_ldtoken(
+        &mut self,
+        call_stack: &mut [CallFrame],
+        token: MetadataToken,
+        _offset: usize,
+    ) -> Result<()> {
+        let handle_raw = match token.table() {
+            Some(TableId::TypeDef | TableId::TypeRef | TableId::TypeSpec) => {
+                let (type_args, method_args) = {
+                    let frame = current_frame_mut(call_stack)?;
+                    (frame.type_args().to_vec(), frame.method_args().to_vec())
+                };
+                let type_id = self.types.resolve_type_token_in_context(
+                    token,
+                    self.metadata,
+                    &type_args,
+                    &method_args,
+                )?;
+                self.reflection.ensure_type(&self.types, type_id);
+                i64::from(type_id.raw())
+            }
+            _ => i64::from(token.raw()),
+        };
+        current_frame_mut(call_stack)?.push(Value::I64(handle_raw))
     }
 
     fn execute_ldftn(
@@ -5041,6 +5515,7 @@ struct InterpreterCoreHost<'a, H: HostIo> {
     call_stack: &'a mut [CallFrame],
     statics: &'a StaticStorage,
     interned_strings: &'a HashMap<MetadataToken, GcRef>,
+    interned_types: &'a mut HashMap<TypeId, GcRef>,
     unwind_stack: &'a [UnwindPlan],
     pending_continuations: &'a HashMap<GcRef, Vec<PendingContinuation>>,
 }
@@ -5067,6 +5542,12 @@ impl<H: HostIo> CoreLibHost for InterpreterCoreHost<'_, H> {
                     format!("field byref ({obj}#{slot}) must be loaded via CoreLibContext"),
                 ));
             }
+            ByRefTarget::ArrayElem(arr, idx) => {
+                return Err(ForgeError::runtime(
+                    515,
+                    format!("array element byref ({arr}[{idx}]) must be loaded via CoreLibContext"),
+                ));
+            }
         };
         val.to_core_value()
     }
@@ -5080,6 +5561,10 @@ impl<H: HostIo> CoreLibHost for InterpreterCoreHost<'_, H> {
             ByRefTarget::Field(obj, slot) => Err(ForgeError::runtime(
                 515,
                 format!("field byref ({obj}#{slot}) must be stored via CoreLibContext"),
+            )),
+            ByRefTarget::ArrayElem(arr, idx) => Err(ForgeError::runtime(
+                515,
+                format!("array element byref ({arr}[{idx}]) must be stored via CoreLibContext"),
             )),
         }
     }
@@ -5103,9 +5588,26 @@ impl<H: HostIo> CoreLibHost for InterpreterCoreHost<'_, H> {
         }
         self.statics.collect_roots(&mut roots);
         roots.extend(self.interned_strings.values().copied());
+        roots.extend(self.interned_types.values().copied());
         roots.extend_from_slice(extra_roots);
         let _ = heap.collect(&roots)?;
         Ok(())
+    }
+
+    fn intern_runtime_type(
+        &mut self,
+        heap: &mut GcHeap,
+        type_id: TypeId,
+        full_name: &str,
+    ) -> Result<GcRef> {
+        if let Some(&existing) = self.interned_types.get(&type_id)
+            && heap.is_live(existing)
+        {
+            return Ok(existing);
+        }
+        let rt_ref = heap.alloc_runtime_type(type_id, full_name)?;
+        self.interned_types.insert(type_id, rt_ref);
+        Ok(rt_ref)
     }
 }
 
