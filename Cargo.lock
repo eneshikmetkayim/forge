@@ -120,6 +120,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1"
 
 [[package]]
+name = "forge-auth"
+version = "0.1.0"
+dependencies = [
+ "forge-foundation",
+ "forge-http",
+ "forge-security",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "forge-bench"
 version = "0.1.0"
 dependencies = [
@@ -403,12 +414,15 @@ dependencies = [
 name = "forge-native-web"
 version = "0.1.0"
 dependencies = [
+ "forge-auth",
  "forge-config",
  "forge-di",
  "forge-foundation",
  "forge-hosting",
  "forge-http",
  "forge-logging",
+ "forge-openapi",
+ "forge-security",
  "forge-telemetry",
  "forge-web",
  "serde",
@@ -423,6 +437,16 @@ version = "0.1.0"
 dependencies = [
  "forge-foundation",
  "forge-windows",
+]
+
+[[package]]
+name = "forge-openapi"
+version = "0.1.0"
+dependencies = [
+ "forge-foundation",
+ "forge-http",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

@@ -1,7 +1,7 @@
-//! Phase 8B runnable Rust-native HTTP web application example.
+//! Runnable Rust-native HTTP web application example for FORGE.
 //!
-//! Demonstrates end-to-end composition of FORGE's Rust-native web and telemetry
-//! stack:
+//! Demonstrates end-to-end composition of FORGE's Rust-native web, telemetry,
+//! HS256 authentication/RBAC, and `OpenAPI` 3.1.0 stack:
 //!
 //! - [`forge_config`]: layered defaults + JSON + `FORGE_` environment overrides.
 //! - [`forge_logging`]: structured logging configured from [`LogConfig`].
@@ -9,10 +9,17 @@
 //!   [`forge_telemetry::TelemetryProvider`].
 //! - [`forge_di`]: singleton application state alongside per-request scoped
 //!   correlation services proving request-level DI scope isolation.
+//! - [`forge_auth`]: strict HS256 JWT verification (`alg=HS256` pinned,
+//!   zeroized [`forge_security::SecretBytes`] signing key, constant-time MAC
+//!   verification, deterministic clock in `--smoke-test`) guarding
+//!   `GET /api/admin` with `AuthPolicy::RequireRole("admin")`.
+//! - [`forge_openapi`]: `OpenAPI` `3.1.0` specification served at
+//!   `GET /openapi.json` with `components.securitySchemes.bearerAuth`.
 //! - [`forge_http`] & [`forge_web`]: typed routing (`GET /health`,
-//!   `GET /api/info`, `GET /api/items/:id`, `POST /api/echo`), `x-request-id`
-//!   propagation, RFC 7807 JSON errors, ephemeral-port binding (`127.0.0.1:0`),
-//!   and graceful shutdown via [`forge_hosting::ShutdownToken`].
+//!   `GET /api/info`, `GET /api/items/:id`, `POST /api/echo`, `GET /api/admin`,
+//!   `GET /openapi.json`), `x-request-id` propagation, RFC 7807 JSON errors,
+//!   ephemeral-port binding (`127.0.0.1:0`), and graceful shutdown via
+//!   [`forge_hosting::ShutdownToken`].
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -22,16 +29,30 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use forge_auth::{
+    AuthPolicy, Claims, Hs256Auth, ManualAuthClock, TokenValidationConfig, WWW_AUTHENTICATE_BEARER,
+    authorize_request, encode_base64url,
+};
 use forge_config::REDACTED_VALUE;
 use forge_foundation::{ForgeError, Result};
 use forge_http::client::send_http1_request;
 use forge_http::{HttpRequest, HttpResponse, ProblemDetails, REQUEST_ID_HEADER, StatusCode};
 use forge_logging::{LogConfig, LogFormat, LogLevel};
+use forge_openapi::{
+    OPENAPI_VERSION, OpenApiBuilder, OpenApiDocument, OperationObject, ParameterObject,
+    SchemaObject, SecurityScheme,
+};
+use forge_security::SecretBytes;
 use forge_web::{
     HealthCheck, HealthCheckFuture, HealthCheckResult, HealthReport, HealthStatus, RequestContext,
     WebApp, WebAppBuilder,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+const SMOKE_TEST_UNIX_TIME: u64 = 1_700_000_000;
+const AUTH_ISSUER: &str = "forge-native-web";
+const AUTH_AUDIENCE: &str = "forge-native-web-api";
 
 const DEFAULT_JSON_CONFIG: &str = r#"{
     "service": {
@@ -50,7 +71,8 @@ const DEFAULT_JSON_CONFIG: &str = r#"{
         "enable_metrics": true
     },
     "auth": {
-        "api_key": "forge_web_demo_secret_key"
+        "api_key": "forge_web_demo_secret_key",
+        "jwt_signing_key": "forge_web_demo_hs256_signing_key_32b"
     }
 }"#;
 
@@ -67,9 +89,15 @@ struct ServerSettings {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+struct AuthSettings {
+    jwt_signing_key: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 struct AppSettings {
     service: ServiceSettings,
     server: ServerSettings,
+    auth: AuthSettings,
 }
 
 /// Singleton application state shared across all HTTP requests.
@@ -184,6 +212,140 @@ struct EchoResponse {
     request_id: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct AdminResponse {
+    sub: String,
+    roles: Vec<String>,
+    request_number: u64,
+    scope_id: u64,
+    request_id: String,
+}
+
+fn register_openapi_schemas(builder: OpenApiBuilder) -> OpenApiBuilder {
+    let problem_schema = SchemaObject::object()
+        .with_property("type", SchemaObject::string(), true)
+        .with_property("title", SchemaObject::string(), true)
+        .with_property("status", SchemaObject::integer(), true)
+        .with_property("detail", SchemaObject::string(), true)
+        .with_property("code", SchemaObject::string(), true)
+        .with_property("domain", SchemaObject::string(), true);
+
+    let echo_request_schema = SchemaObject::object()
+        .with_property("message", SchemaObject::string(), true)
+        .with_property("count", SchemaObject::integer().with_format("uint32"), true);
+
+    let echo_response_schema = SchemaObject::object()
+        .with_property("echoed_message", SchemaObject::string(), true)
+        .with_property("count", SchemaObject::integer().with_format("uint32"), true)
+        .with_property(
+            "request_number",
+            SchemaObject::integer().with_format("uint64"),
+            true,
+        )
+        .with_property(
+            "scope_id",
+            SchemaObject::integer().with_format("uint64"),
+            true,
+        )
+        .with_property("request_id", SchemaObject::string(), true);
+
+    let admin_response_schema = SchemaObject::object()
+        .with_property("sub", SchemaObject::string(), true)
+        .with_property("roles", SchemaObject::array(SchemaObject::string()), true)
+        .with_property(
+            "request_number",
+            SchemaObject::integer().with_format("uint64"),
+            true,
+        )
+        .with_property(
+            "scope_id",
+            SchemaObject::integer().with_format("uint64"),
+            true,
+        )
+        .with_property("request_id", SchemaObject::string(), true);
+
+    builder
+        .schema("ProblemDetails", problem_schema)
+        .schema("EchoRequest", echo_request_schema)
+        .schema("EchoResponse", echo_response_schema)
+        .schema("AdminResponse", admin_response_schema)
+}
+
+fn build_openapi_document(settings: &ServiceSettings) -> OpenApiDocument {
+    let builder = OpenApiBuilder::new(&settings.name, &settings.version)
+        .description("FORGE Rust-native web application with strict HS256 RBAC and OpenAPI 3.1.0.");
+
+    register_openapi_schemas(builder)
+        .add_security_scheme(
+            SecurityScheme::http_bearer("bearerAuth", "JWT")
+                .with_description("Strict HS256 JWT Bearer authentication"),
+        )
+        .get(
+            "/health",
+            OperationObject::new("Service health report")
+                .with_operation_id("getHealth")
+                .with_tag("diagnostics")
+                .with_json_response("200", "Health check summary", SchemaObject::object()),
+        )
+        .get(
+            "/api/info",
+            OperationObject::new("Service runtime metadata")
+                .with_operation_id("getInfo")
+                .with_tag("diagnostics")
+                .with_json_response("200", "Service info response", SchemaObject::object()),
+        )
+        .get(
+            "/api/items/{id}",
+            OperationObject::new("Fetch item by identifier")
+                .with_operation_id("getItemById")
+                .with_tag("items")
+                .with_parameter(
+                    ParameterObject::path("id", SchemaObject::string())
+                        .with_description("Item identifier"),
+                )
+                .with_json_response("200", "Item details", SchemaObject::object()),
+        )
+        .post(
+            "/api/echo",
+            OperationObject::new("Echo JSON payload")
+                .with_operation_id("postEcho")
+                .with_tag("diagnostics")
+                .with_json_request_body(
+                    "Payload to echo",
+                    true,
+                    SchemaObject::component_ref("EchoRequest"),
+                )
+                .with_json_response(
+                    "200",
+                    "Echoed payload",
+                    SchemaObject::component_ref("EchoResponse"),
+                ),
+        )
+        .get(
+            "/api/admin",
+            OperationObject::new("Admin-only protected endpoint")
+                .with_operation_id("getAdmin")
+                .with_tag("admin")
+                .require_bearer_auth("bearerAuth")
+                .with_json_response(
+                    "200",
+                    "Authenticated admin principal details",
+                    SchemaObject::component_ref("AdminResponse"),
+                )
+                .with_problem_response(
+                    "401",
+                    "Missing or invalid HS256 Bearer token",
+                    SchemaObject::component_ref("ProblemDetails"),
+                )
+                .with_problem_response(
+                    "403",
+                    "Authenticated principal lacks 'admin' role",
+                    SchemaObject::component_ref("ProblemDetails"),
+                ),
+        )
+        .build()
+}
+
 fn build_web_app(smoke_test: bool) -> Result<WebApp> {
     let log_level = if smoke_test {
         LogLevel::Warn
@@ -218,11 +380,27 @@ fn build_web_app(smoke_test: bool) -> Result<WebApp> {
                 .with_level(log_level)
                 .with_format(LogFormat::Compact),
         )
-        .try_configure_services(|services, cfg| {
+        .try_configure_services(move |services, cfg| {
             let settings: AppSettings = cfg.bind()?;
             let app_state = Arc::new(AppState::new(&settings.service));
+            let openapi_doc = Arc::new(build_openapi_document(&settings.service));
+
+            let validation = TokenValidationConfig::new()
+                .with_issuer(AUTH_ISSUER)
+                .with_audience(AUTH_AUDIENCE);
+            let mut hs256_auth =
+                Hs256Auth::new(SecretBytes::new(settings.auth.jwt_signing_key.as_bytes()))?
+                    .with_validation(validation);
+            if smoke_test {
+                let manual_clock = Arc::new(ManualAuthClock::new(SMOKE_TEST_UNIX_TIME));
+                hs256_auth = hs256_auth.with_clock(Arc::clone(&manual_clock));
+                services.add_singleton_instance(manual_clock);
+            }
+
             services.add_singleton_instance(Arc::new(settings));
             services.add_singleton_instance(app_state);
+            services.add_singleton_instance(Arc::new(hs256_auth));
+            services.add_singleton_instance(openapi_doc);
             services.add_scoped::<RequestCorrelation, _>(|sp| {
                 let state = sp.resolve::<AppState>()?;
                 Ok(Arc::new(RequestCorrelation::new(state.next_scope())))
@@ -234,7 +412,9 @@ fn build_web_app(smoke_test: bool) -> Result<WebApp> {
         .add_health_endpoint("/health")
         .get("/api/info", handle_info)
         .get("/api/items/:id", handle_item)
-        .post("/api/echo", handle_echo);
+        .post("/api/echo", handle_echo)
+        .get("/api/admin", handle_admin)
+        .get("/openapi.json", handle_openapi);
 
     if smoke_test {
         builder = builder.with_in_memory_telemetry();
@@ -298,7 +478,36 @@ async fn handle_echo(ctx: RequestContext) -> Result<HttpResponse> {
     HttpResponse::json(StatusCode::OK, &payload)
 }
 
-struct SmokeResponses {
+async fn handle_admin(ctx: RequestContext) -> Result<HttpResponse> {
+    let auth = ctx.services().resolve::<Hs256Auth>()?;
+    let policy = AuthPolicy::RequireRole("admin".to_owned());
+
+    let principal = match authorize_request(&auth, ctx.request(), &policy) {
+        Ok(principal) => principal,
+        Err(rejection) => return Ok(rejection.into_http_response()),
+    };
+
+    let state = ctx.services().resolve::<AppState>()?;
+    let corr = ctx.services().resolve::<RequestCorrelation>()?;
+    let request_number = state.record_request();
+    let _ = corr.touch();
+
+    let payload = AdminResponse {
+        sub: principal.sub().to_owned(),
+        roles: principal.roles().to_vec(),
+        request_number,
+        scope_id: corr.scope_id,
+        request_id: ctx.request_id().to_owned(),
+    };
+    HttpResponse::json(StatusCode::OK, &payload)
+}
+
+async fn handle_openapi(ctx: RequestContext) -> Result<HttpResponse> {
+    let doc = ctx.services().resolve::<OpenApiDocument>()?;
+    doc.to_http_response()
+}
+
+struct CoreSmokeResponses {
     health_status: StatusCode,
     health_req_id: String,
     health: HealthReport,
@@ -316,7 +525,22 @@ struct SmokeResponses {
     missing_problem: ProblemDetails,
 }
 
-async fn execute_smoke_requests(addr: SocketAddr) -> Result<SmokeResponses> {
+struct AuthOpenApiSmokeResponses {
+    no_token_status: StatusCode,
+    no_token_www_auth: String,
+    no_token_problem: ProblemDetails,
+    alg_none_status: StatusCode,
+    tampered_status: StatusCode,
+    expired_status: StatusCode,
+    user_role_status: StatusCode,
+    user_role_problem: ProblemDetails,
+    admin_ok_status: StatusCode,
+    admin_ok: AdminResponse,
+    openapi_status: StatusCode,
+    openapi_json: Value,
+}
+
+async fn execute_core_smoke_requests(addr: SocketAddr) -> Result<CoreSmokeResponses> {
     let health_resp = send_http1_request(addr, HttpRequest::get("/health")?).await?;
     let health_req_id = health_resp
         .header(REQUEST_ID_HEADER)
@@ -350,7 +574,7 @@ async fn execute_smoke_requests(addr: SocketAddr) -> Result<SmokeResponses> {
         .to_owned();
     let missing_problem: ProblemDetails = missing_resp.json_body()?;
 
-    Ok(SmokeResponses {
+    Ok(CoreSmokeResponses {
         health_status: health_resp.status(),
         health_req_id,
         health,
@@ -369,10 +593,237 @@ async fn execute_smoke_requests(addr: SocketAddr) -> Result<SmokeResponses> {
     })
 }
 
+async fn execute_auth_and_openapi_smoke_requests(
+    addr: SocketAddr,
+    auth: &Hs256Auth,
+) -> Result<AuthOpenApiSmokeResponses> {
+    // 1. No token -> 401 + WWW-Authenticate: Bearer + RFC 7807 JSON
+    let no_token_resp = send_http1_request(addr, HttpRequest::get("/api/admin")?).await?;
+    let no_token_www_auth = no_token_resp
+        .header("www-authenticate")
+        .unwrap_or("")
+        .to_owned();
+    let no_token_problem: ProblemDetails = no_token_resp.json_body()?;
+
+    // 2. alg=none forged token -> 401
+    let alg_none_header = encode_base64url(br#"{"alg":"none","typ":"JWT"}"#);
+    let alg_none_payload = encode_base64url(
+        format!(
+            r#"{{"sub":"forger","iss":"{AUTH_ISSUER}","aud":"{AUTH_AUDIENCE}","exp":{},"roles":["admin"]}}"#,
+            SMOKE_TEST_UNIX_TIME + 600
+        )
+        .as_bytes(),
+    );
+    let alg_none_token = format!("{alg_none_header}.{alg_none_payload}.");
+    let alg_none_req = HttpRequest::get("/api/admin")?
+        .try_with_header("Authorization", &format!("Bearer {alg_none_token}"))?;
+    let alg_none_resp = send_http1_request(addr, alg_none_req).await?;
+
+    // 3. Valid HS256 token with tampered payload -> 401
+    let user_claims = Claims::new("user-smoke", SMOKE_TEST_UNIX_TIME + 600)
+        .with_issuer(AUTH_ISSUER)
+        .with_audience(AUTH_AUDIENCE)
+        .with_role("user");
+    let user_token = auth.issue_token(&user_claims)?;
+    let segments: Vec<&str> = user_token.split('.').collect();
+    let tampered_token = if segments.len() == 3 {
+        format!("{}.{}.{}", segments[0], alg_none_payload, segments[2])
+    } else {
+        "invalid.tampered.token".to_owned()
+    };
+    let tampered_req = HttpRequest::get("/api/admin")?
+        .try_with_header("Authorization", &format!("Bearer {tampered_token}"))?;
+    let tampered_resp = send_http1_request(addr, tampered_req).await?;
+
+    // 4. Expired HS256 token (deterministic via ManualAuthClock, zero sleeps) -> 401
+    let expired_claims = Claims::new("admin-expired", SMOKE_TEST_UNIX_TIME)
+        .with_issuer(AUTH_ISSUER)
+        .with_audience(AUTH_AUDIENCE)
+        .with_role("admin");
+    let expired_token = auth.issue_token(&expired_claims)?;
+    let expired_req = HttpRequest::get("/api/admin")?
+        .try_with_header("Authorization", &format!("Bearer {expired_token}"))?;
+    let expired_resp = send_http1_request(addr, expired_req).await?;
+
+    // 5. Valid HS256 token with role "user" -> 403 Forbidden
+    let user_req = HttpRequest::get("/api/admin")?
+        .try_with_header("Authorization", &format!("Bearer {user_token}"))?;
+    let user_role_resp = send_http1_request(addr, user_req).await?;
+    let user_role_problem: ProblemDetails = user_role_resp.json_body()?;
+
+    // 6. Valid HS256 token with role "admin" -> 200 OK
+    let admin_claims = Claims::new("admin-smoke", SMOKE_TEST_UNIX_TIME + 600)
+        .with_issuer(AUTH_ISSUER)
+        .with_audience(AUTH_AUDIENCE)
+        .with_role("admin");
+    let admin_token = auth.issue_token(&admin_claims)?;
+    let admin_req = HttpRequest::get("/api/admin")?
+        .try_with_header("Authorization", &format!("Bearer {admin_token}"))?;
+    let admin_ok_resp = send_http1_request(addr, admin_req).await?;
+    let admin_ok: AdminResponse = admin_ok_resp.json_body()?;
+
+    // 7. GET /openapi.json -> 200 OK
+    let openapi_resp = send_http1_request(addr, HttpRequest::get("/openapi.json")?).await?;
+    let openapi_json: Value = openapi_resp.json_body()?;
+
+    Ok(AuthOpenApiSmokeResponses {
+        no_token_status: no_token_resp.status(),
+        no_token_www_auth,
+        no_token_problem,
+        alg_none_status: alg_none_resp.status(),
+        tampered_status: tampered_resp.status(),
+        expired_status: expired_resp.status(),
+        user_role_status: user_role_resp.status(),
+        user_role_problem,
+        admin_ok_status: admin_ok_resp.status(),
+        admin_ok,
+        openapi_status: openapi_resp.status(),
+        openapi_json,
+    })
+}
+
+fn verify_openapi_payload(spec: &Value) -> (bool, bool, bool) {
+    let version_ok = spec["openapi"] == OPENAPI_VERSION;
+    let bearer_scheme = &spec["components"]["securitySchemes"]["bearerAuth"];
+    let bearer_scheme_ok = bearer_scheme["type"] == "http"
+        && bearer_scheme["scheme"] == "bearer"
+        && bearer_scheme["bearerFormat"] == "JWT";
+
+    let paths = &spec["paths"];
+    let all_routes_present = paths.get("/health").is_some()
+        && paths.get("/api/info").is_some()
+        && paths.get("/api/items/{id}").is_some()
+        && paths.get("/api/echo").is_some()
+        && paths.get("/api/admin").is_some();
+
+    let admin_secured = all_routes_present
+        && paths["/api/admin"]["get"]["security"]
+            .as_array()
+            .is_some_and(|entries| {
+                entries
+                    .iter()
+                    .any(|entry| entry.get("bearerAuth").is_some())
+            });
+
+    (version_ok, bearer_scheme_ok, admin_secured)
+}
+
+struct OpenApiReportFlags {
+    bearer_scheme: bool,
+    admin_secured: bool,
+}
+
+struct CoreReportFlags {
+    scope_isolation: bool,
+    secret_redacted: bool,
+    graceful_shutdown: bool,
+}
+
+struct SmokeReportTelemetry {
+    request_count: u64,
+    exported_spans_len: usize,
+    exported_metrics_len: usize,
+}
+
+fn print_smoke_test_report(
+    addr: SocketAddr,
+    core: &CoreSmokeResponses,
+    sec: &AuthOpenApiSmokeResponses,
+    openapi_flags: &OpenApiReportFlags,
+    core_flags: &CoreReportFlags,
+    telemetry: &SmokeReportTelemetry,
+) {
+    println!("FORGE Phase 8B+8E Native Web Smoke Test: PASS");
+    println!("bound_addr={addr}");
+    println!("service_name={}", core.info.service);
+    println!("environment={}", core.info.environment);
+    println!("health_status={}", core.health.status);
+    println!("health_checks={}", core.health.checks.len());
+    println!("item_id={}", core.item.id);
+    println!("echo_message={}", core.echo.echoed_message);
+    println!("missing_status={}", core.missing_problem.status);
+    println!("admin_no_token_status={}", sec.no_token_status.as_u16());
+    println!("admin_alg_none_status={}", sec.alg_none_status.as_u16());
+    println!("admin_tampered_status={}", sec.tampered_status.as_u16());
+    println!("admin_expired_status={}", sec.expired_status.as_u16());
+    println!("admin_user_role_status={}", sec.user_role_status.as_u16());
+    println!("admin_ok_status={}", sec.admin_ok_status.as_u16());
+    println!("admin_sub={}", sec.admin_ok.sub);
+    println!(
+        "openapi_version={}",
+        sec.openapi_json["openapi"].as_str().unwrap_or("")
+    );
+    println!("openapi_bearer_scheme={}", openapi_flags.bearer_scheme);
+    println!("openapi_admin_secured={}", openapi_flags.admin_secured);
+    println!(
+        "request_id_propagated={}",
+        core.info_req_id == "smoke-info-001"
+    );
+    println!("scope_isolation={}", core_flags.scope_isolation);
+    println!("secret_redacted={}", core_flags.secret_redacted);
+    println!("otel_http_requests={}", telemetry.request_count);
+    println!("otel_exported_spans={}", telemetry.exported_spans_len);
+    println!(
+        "otel_exported_metric_batches={}",
+        telemetry.exported_metrics_len
+    );
+    println!("graceful_shutdown={}", core_flags.graceful_shutdown);
+}
+
+fn verify_auth_and_openapi_checks(
+    sec: &AuthOpenApiSmokeResponses,
+    openapi_version_ok: bool,
+    openapi_flags: &OpenApiReportFlags,
+) -> bool {
+    sec.no_token_status == StatusCode::UNAUTHORIZED
+        && sec.no_token_www_auth == WWW_AUTHENTICATE_BEARER
+        && sec.no_token_problem.status == 401
+        && sec.alg_none_status == StatusCode::UNAUTHORIZED
+        && sec.tampered_status == StatusCode::UNAUTHORIZED
+        && sec.expired_status == StatusCode::UNAUTHORIZED
+        && sec.user_role_status == StatusCode::FORBIDDEN
+        && sec.user_role_problem.status == 403
+        && sec.admin_ok_status == StatusCode::OK
+        && sec.admin_ok.sub == "admin-smoke"
+        && sec.admin_ok.roles == vec!["admin".to_owned()]
+        && sec.openapi_status == StatusCode::OK
+        && openapi_version_ok
+        && openapi_flags.bearer_scheme
+        && openapi_flags.admin_secured
+}
+
+fn verify_core_checks(core: &CoreSmokeResponses, scope_isolation: bool) -> bool {
+    let all_request_ids_present = !core.health_req_id.is_empty()
+        && core.info_req_id == "smoke-info-001"
+        && core.info.request_id == "smoke-info-001"
+        && !core.item_req_id.is_empty()
+        && !core.echo_req_id.is_empty()
+        && !core.missing_req_id.is_empty();
+
+    core.health_status == StatusCode::OK
+        && core.health.status == HealthStatus::Healthy
+        && core.health.checks.len() == 2
+        && core.info_status == StatusCode::OK
+        && core.info.service == "forge-native-web"
+        && core.info.environment == "smoke-test"
+        && core.item_status == StatusCode::OK
+        && core.item.id == "42"
+        && core.echo_status == StatusCode::OK
+        && core.echo.echoed_message == "hello-forge-web"
+        && core.echo.count == 42
+        && core.missing_status == StatusCode::NOT_FOUND
+        && core.missing_problem.status == 404
+        && all_request_ids_present
+        && scope_isolation
+}
+
 async fn run_smoke_test(app: WebApp) -> Result<()> {
+    let auth = app.services().resolve::<Hs256Auth>()?;
     let running = app.bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
     let addr = running.addr();
-    let res = execute_smoke_requests(addr).await?;
+
+    let core = execute_core_smoke_requests(addr).await?;
+    let sec = execute_auth_and_openapi_smoke_requests(addr, &auth).await?;
 
     let secret_redacted = running
         .config()
@@ -389,37 +840,36 @@ async fn run_smoke_test(app: WebApp) -> Result<()> {
     let exported_metrics = telemetry.exported_metrics()?;
     telemetry.shutdown()?;
 
-    let all_request_ids_present = !res.health_req_id.is_empty()
-        && res.info_req_id == "smoke-info-001"
-        && res.info.request_id == "smoke-info-001"
-        && !res.item_req_id.is_empty()
-        && !res.echo_req_id.is_empty()
-        && !res.missing_req_id.is_empty();
+    let scope_isolation = core.item.same_scope_reused
+        && core.item.scope_touches == 2
+        && core.info.scope_id != core.item.scope_id
+        && core.item.scope_id != core.echo.scope_id
+        && core.info.scope_id != core.echo.scope_id;
 
-    let scope_isolation = res.item.same_scope_reused
-        && res.item.scope_touches == 2
-        && res.info.scope_id != res.item.scope_id
-        && res.item.scope_id != res.echo.scope_id
-        && res.info.scope_id != res.echo.scope_id;
+    let (openapi_version_ok, bearer_scheme, admin_secured) =
+        verify_openapi_payload(&sec.openapi_json);
+    let openapi_flags = OpenApiReportFlags {
+        bearer_scheme,
+        admin_secured,
+    };
+    let core_flags = CoreReportFlags {
+        scope_isolation,
+        secret_redacted,
+        graceful_shutdown: shutdown_token.is_cancelled(),
+    };
+    let telemetry_summary = SmokeReportTelemetry {
+        request_count,
+        exported_spans_len: exported_spans.len(),
+        exported_metrics_len: exported_metrics.len(),
+    };
 
-    let checks_ok = res.health_status == StatusCode::OK
-        && res.health.status == HealthStatus::Healthy
-        && res.health.checks.len() == 2
-        && res.info_status == StatusCode::OK
-        && res.info.service == "forge-native-web"
-        && res.info.environment == "smoke-test"
-        && res.item_status == StatusCode::OK
-        && res.item.id == "42"
-        && res.echo_status == StatusCode::OK
-        && res.echo.echoed_message == "hello-forge-web"
-        && res.echo.count == 42
-        && res.missing_status == StatusCode::NOT_FOUND
-        && res.missing_problem.status == 404
-        && all_request_ids_present
-        && scope_isolation
+    let core_checks_ok = verify_core_checks(&core, scope_isolation);
+    let auth_checks_ok = verify_auth_and_openapi_checks(&sec, openapi_version_ok, &openapi_flags);
+    let checks_ok = core_checks_ok
+        && auth_checks_ok
         && secret_redacted
-        && request_count == 5
-        && exported_spans.len() == 5
+        && request_count == 12
+        && exported_spans.len() == 12
         && !exported_metrics.is_empty()
         && shutdown_token.is_cancelled()
         && telemetry.is_shutdown();
@@ -428,40 +878,21 @@ async fn run_smoke_test(app: WebApp) -> Result<()> {
         return Err(ForgeError::foundation(
             799,
             format!(
-                "smoke-test verification failed: health={}, info={}, item={}, echo={}, missing={}, req_ids={}, scope_isolation={}, request_count={}, spans={}, metrics={}",
-                res.health_status,
-                res.info_status,
-                res.item_status,
-                res.echo_status,
-                res.missing_status,
-                all_request_ids_present,
-                scope_isolation,
-                request_count,
+                "smoke-test verification failed: core_ok={core_checks_ok}, auth_ok={auth_checks_ok}, request_count={request_count}, spans={}, metrics={}",
                 exported_spans.len(),
                 exported_metrics.len()
             ),
         ));
     }
 
-    println!("FORGE Phase 8B Native Web Smoke Test: PASS");
-    println!("bound_addr={addr}");
-    println!("service_name={}", res.info.service);
-    println!("environment={}", res.info.environment);
-    println!("health_status={}", res.health.status);
-    println!("health_checks={}", res.health.checks.len());
-    println!("item_id={}", res.item.id);
-    println!("echo_message={}", res.echo.echoed_message);
-    println!("missing_status={}", res.missing_problem.status);
-    println!(
-        "request_id_propagated={}",
-        res.info_req_id == "smoke-info-001"
+    print_smoke_test_report(
+        addr,
+        &core,
+        &sec,
+        &openapi_flags,
+        &core_flags,
+        &telemetry_summary,
     );
-    println!("scope_isolation={scope_isolation}");
-    println!("secret_redacted={secret_redacted}");
-    println!("otel_http_requests={request_count}");
-    println!("otel_exported_spans={}", exported_spans.len());
-    println!("otel_exported_metric_batches={}", exported_metrics.len());
-    println!("graceful_shutdown={}", shutdown_token.is_cancelled());
     Ok(())
 }
 
