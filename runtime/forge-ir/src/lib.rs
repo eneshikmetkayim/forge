@@ -41,6 +41,7 @@
 
 mod ir;
 mod lower;
+pub mod opt;
 mod types;
 
 #[cfg(test)]
@@ -53,6 +54,7 @@ pub use lower::{
     CalleeDescriptor, CtorDescriptor, InstanceFieldDescriptor, LoweringOutcome,
     StaticFieldDescriptor, lower_assembly_method_group, lower_cil_instructions, lower_cil_method,
 };
+pub use opt::{OptStats, optimize_function, optimize_module};
 pub use types::{
     BlockId, IrType, JitEligibility, JitFaultKind, SafepointId, SafepointMetadata, ValueId,
 };

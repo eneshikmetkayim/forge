@@ -248,6 +248,8 @@ dependencies = [
  "forge-clr",
  "forge-cts",
  "forge-foundation",
+ "forge-ir",
+ "forge-jit",
  "forge-metadata",
  "forge-pe",
  "serde",

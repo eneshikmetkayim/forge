@@ -1,12 +1,12 @@
-//! Reproducible **`ForgeCLR`** Tier 0 Interpreter vs Tier 1 Custom Windows x64 JIT benchmark
-//! suite (`benchmarks/forge-bench`).
+//! Reproducible **`ForgeCLR`** Tier 0 Interpreter vs Tier 1 Baseline x64 JIT vs Tier 2
+//! Optimizing Custom Windows x64 JIT benchmark suite (`benchmarks/forge-bench`).
 //!
 //! Compiles real `net10.0` C# Release compute kernels via Microsoft's `.NET 10` SDK in an
-//! RAII-cleaned temporary directory, proves exact numeric output parity and Windows x64 SEH /
-//! W^X verification (`jit_compiled_methods > 0`, `unwind_entry_verified == true`,
-//! `wx_execute_read_only == true`) BEFORE timing, and emits either an aligned Markdown/text
-//! summary table or deterministic `--json` output explicitly tagged with `"build_profile"`
-//! (`"release"` or `"debug"`).
+//! RAII-cleaned temporary directory, proves exact numeric output parity (`Tier 0 == Tier 1 == Tier 2`)
+//! and Windows x64 SEH / W^X verification (`jit_compiled_methods > 0`,
+//! `unwind_entry_verified == true`, `wx_execute_read_only == true`) BEFORE timing, and emits
+//! either an aligned Markdown/text summary table or deterministic `--json` output explicitly
+//! tagged with `"build_profile"` (`"release"` or `"debug"`).
 //!
 //! # Examples
 //!
@@ -37,7 +37,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use forge_clr::ManagedAssembly;
 use forge_foundation::{ForgeError, PlatformTarget, Result};
 use forge_interpreter::{BufferedHostIo, ExecutionConfig, Interpreter, Value};
-use forge_jit::{JitCompileOutcome, JitExecutionEngine, JitValue};
+use forge_jit::{JitEngine, JitValue, OptLevel};
 use forge_metadata::Metadata;
 use forge_pe::PeImage;
 use serde::{Deserialize, Serialize};
@@ -100,7 +100,7 @@ impl Default for BenchOptions {
 /// Renders CLI usage text for `forge-bench --help`.
 pub fn render_help() -> String {
     String::from(
-        "FORGE Reproducible Tier 0 vs Tier 1 x64 JIT Benchmark Suite (forge-bench)\n\
+        "FORGE Reproducible Tier 0 vs Tier 1 vs Tier 2 x64 JIT Benchmark Suite (forge-bench)\n\
          \n\
          Usage:\n\
            forge-bench [--warmup <n>] [--iterations <n>] [--smoke] [--json] [--help]\n\
@@ -226,6 +226,7 @@ pub struct BenchmarkEnvironment {
 
 /// Exact per-kernel timing, verification, and speedup measurements.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct KernelBenchmarkResult {
     /// Canonical kernel identifier (`fib_iter`, `prime_count`, `gcd_batch`, `sum_loop`).
     pub name: String,
@@ -241,28 +242,52 @@ pub struct KernelBenchmarkResult {
     pub iterations: usize,
     /// Exact numeric output returned by Tier 0 (`forge-interpreter`).
     pub tier0_output: i64,
-    /// Exact numeric output returned by Tier 1 (`forge-jit`).
+    /// Exact numeric output returned by Tier 1 (`forge-jit` baseline).
     pub tier1_output: i64,
-    /// Whether Tier 0 and Tier 1 outputs matched identically on verification and every iteration.
+    /// Exact numeric output returned by Tier 2 (`forge-jit` optimizing).
+    pub tier2_output: i64,
+    /// Whether Tier 0, Tier 1, and Tier 2 outputs matched identically on every iteration.
     pub verified_equal: bool,
     /// Number of managed methods compiled to native x64 code for this kernel.
     pub jit_compiled_methods: usize,
-    /// Whether `RtlLookupFunctionEntry` verified every compiled method's Windows x64 SEH entry.
+    /// Whether `RtlLookupFunctionEntry` verified every compiled Tier 1 method's SEH entry.
     pub unwind_entry_verified: bool,
-    /// Whether Windows `VirtualQuery` confirmed strict `PAGE_EXECUTE_READ` (zero RWX) pages.
+    /// Whether Windows `VirtualQuery` confirmed strict `PAGE_EXECUTE_READ` for Tier 1 pages.
     pub wx_execute_read_only: bool,
+    /// Whether `RtlLookupFunctionEntry` verified every compiled Tier 2 method's SEH entry.
+    pub tier2_unwind_entry_verified: bool,
+    /// Whether Windows `VirtualQuery` confirmed strict `PAGE_EXECUTE_READ` for Tier 2 pages.
+    pub tier2_wx_execute_read_only: bool,
     /// One-time Tier 1 JIT compilation + W^X sealing duration in microseconds.
     pub jit_compile_us: f64,
+    /// One-time Tier 2 IR optimization + regalloc + x64 compilation + W^X sealing duration in microseconds.
+    pub tier2_compile_us: f64,
+    /// Emitted Tier 1 baseline x86-64 machine code size in bytes.
+    pub tier1_code_size_bytes: usize,
+    /// Emitted Tier 2 optimizing x86-64 machine code size in bytes.
+    pub tier2_code_size_bytes: usize,
+    /// Hardware register assignments allocated by Tier 2 across compiled methods.
+    pub tier2_registers_allocated: usize,
+    /// Total SSA IR optimizations applied by `forge-ir` before Tier 2 codegen.
+    pub tier2_opt_total: usize,
     /// Median Tier 0 interpreter execution latency in microseconds.
     pub tier0_median_us: f64,
     /// 95th-percentile Tier 0 interpreter execution latency in microseconds.
     pub tier0_p95_us: f64,
-    /// Median Tier 1 custom Windows x64 JIT execution latency in microseconds.
+    /// Median Tier 1 baseline custom Windows x64 JIT execution latency in microseconds.
     pub tier1_median_us: f64,
-    /// 95th-percentile Tier 1 custom Windows x64 JIT execution latency in microseconds.
+    /// 95th-percentile Tier 1 baseline custom Windows x64 JIT execution latency in microseconds.
     pub tier1_p95_us: f64,
-    /// Median speedup ratio (`tier0_median_us / tier1_median_us`).
+    /// Median Tier 2 optimizing custom Windows x64 JIT execution latency in microseconds.
+    pub tier2_median_us: f64,
+    /// 95th-percentile Tier 2 optimizing custom Windows x64 JIT execution latency in microseconds.
+    pub tier2_p95_us: f64,
+    /// Median Tier 1 vs Tier 0 speedup ratio (`tier0_median_us / tier1_median_us`).
     pub speedup_median_x: f64,
+    /// Median Tier 2 vs Tier 0 speedup ratio (`tier0_median_us / tier2_median_us`).
+    pub tier2_vs_tier0_speedup_x: f64,
+    /// Median Tier 2 vs Tier 1 speedup ratio (`tier1_median_us / tier2_median_us`).
+    pub tier2_vs_tier1_speedup_x: f64,
 }
 
 /// Complete machine-readable benchmark report emitted by `forge-bench --json`.
@@ -574,6 +599,7 @@ pub fn run_benchmarks(options: BenchOptions) -> Result<BenchmarkReport> {
     })
 }
 
+#[allow(clippy::too_many_lines)]
 fn benchmark_single_kernel(
     assembly: &ManagedAssembly,
     pe: &PeImage<'_>,
@@ -585,7 +611,7 @@ fn benchmark_single_kernel(
 ) -> Result<KernelBenchmarkResult> {
     let token = assembly.find_method_token(spec.method_name)?;
 
-    // 1. Pre-timing correctness & JIT metadata verification.
+    // 1. Pre-timing correctness & JIT metadata verification across Tier 0, Tier 1, and Tier 2.
     let tier0_verify = extract_interp_i64(
         interp
             .execute_method(token, spec.interp_args.clone())?
@@ -593,26 +619,19 @@ fn benchmark_single_kernel(
         spec.name,
     )?;
 
-    let mut jit_engine = JitExecutionEngine::new();
-    let compile_start = Instant::now();
-    let compiled = match jit_engine.try_compile_method(pe, metadata, token)? {
-        JitCompileOutcome::Compiled(module) => module,
-        JitCompileOutcome::Fallback(elig) => {
-            return Err(ForgeError::runtime(
-                830,
-                format!(
-                    "benchmark kernel `{}` unexpectedly fell back to interpreter: {:?}",
-                    spec.name,
-                    elig.unsupported_reason()
-                ),
-            ));
-        }
-    };
-    let jit_compile_us = duration_to_us(compile_start.elapsed());
+    let mut jit_engine_t1 = JitEngine::new();
+    let compile_t1_start = Instant::now();
+    let (compiled_t1, report_t1) = jit_engine_t1.compile_assembly_method_with_level(
+        pe,
+        metadata,
+        token,
+        OptLevel::Tier1Baseline,
+    )?;
+    let jit_compile_us = duration_to_us(compile_t1_start.elapsed());
 
-    let jit_compiled_methods = jit_engine.stats().jit_compiled_methods;
-    let unwind_entry_verified = compiled.unwind_entry_verified();
-    let wx_execute_read_only = compiled.is_execute_read_only()?;
+    let jit_compiled_methods = jit_engine_t1.stats().jit_compiled_methods;
+    let unwind_entry_verified = report_t1.unwind_entry_verified;
+    let wx_execute_read_only = compiled_t1.is_execute_read_only()?;
     verify_compiled_kernel(
         spec.name,
         jit_compiled_methods,
@@ -620,29 +639,50 @@ fn benchmark_single_kernel(
         wx_execute_read_only,
     )?;
 
-    let tier1_verify = extract_jit_i64(compiled.invoke(&spec.jit_args)?, spec.name)?;
-    if tier0_verify != tier1_verify {
+    let mut jit_engine_t2 = JitEngine::new();
+    let compile_t2_start = Instant::now();
+    let (compiled_t2, report_t2) = jit_engine_t2.compile_assembly_method_with_level(
+        pe,
+        metadata,
+        token,
+        OptLevel::Tier2Optimizing,
+    )?;
+    let tier2_compile_us = duration_to_us(compile_t2_start.elapsed());
+
+    let tier2_compiled_methods = jit_engine_t2.stats().jit_compiled_methods;
+    let tier2_unwind_entry_verified = report_t2.unwind_entry_verified;
+    let tier2_wx_execute_read_only = compiled_t2.is_execute_read_only()?;
+    verify_compiled_kernel(
+        spec.name,
+        tier2_compiled_methods,
+        tier2_unwind_entry_verified,
+        tier2_wx_execute_read_only,
+    )?;
+
+    let tier1_verify = extract_jit_i64(compiled_t1.invoke(&spec.jit_args)?, spec.name)?;
+    let tier2_verify = extract_jit_i64(compiled_t2.invoke(&spec.jit_args)?, spec.name)?;
+    if tier0_verify != tier1_verify || tier0_verify != tier2_verify {
         return Err(ForgeError::runtime(
             834,
             format!(
-                "Tier 0 vs Tier 1 output mismatch on kernel `{}`: tier0={tier0_verify}, tier1={tier1_verify}",
+                "Tier 0 vs Tier 1 vs Tier 2 output mismatch on kernel `{}`: tier0={tier0_verify}, tier1={tier1_verify}, tier2={tier2_verify}",
                 spec.name
             ),
         ));
     }
 
-    // 2. Warmup iterations (untimed) on both tiers.
+    // 2. Warmup iterations (untimed) on all three tiers.
     warmup_kernel(
         interp,
-        &compiled,
+        &compiled_t1,
+        &compiled_t2,
         token,
         spec,
         options.warmup,
         tier0_verify,
-        tier1_verify,
     )?;
 
-    // 3. Timed Tier 0 & Tier 1 iterations.
+    // 3. Timed Tier 0, Tier 1, and Tier 2 iterations.
     let tier0_samples = measure_tier0(
         interp,
         token,
@@ -651,20 +691,42 @@ fn benchmark_single_kernel(
         tier0_verify,
         spec.name,
     )?;
-    let tier1_samples = measure_tier1(
-        &compiled,
+    let tier1_samples = measure_jit(
+        &compiled_t1,
         &spec.jit_args,
         options.iterations,
         tier1_verify,
         spec.name,
+        "Tier 1",
+    )?;
+    let tier2_samples = measure_jit(
+        &compiled_t2,
+        &spec.jit_args,
+        options.iterations,
+        tier2_verify,
+        spec.name,
+        "Tier 2",
     )?;
 
     let tier0_median_us = round_3(percentile_median(&tier0_samples));
     let tier0_p95_us = round_3(percentile_p95(&tier0_samples));
     let tier1_median_us = round_3(percentile_median(&tier1_samples));
     let tier1_p95_us = round_3(percentile_p95(&tier1_samples));
+    let tier2_median_us = round_3(percentile_median(&tier2_samples));
+    let tier2_p95_us = round_3(percentile_p95(&tier2_samples));
+
     let speedup_median_x = if tier1_median_us > 0.0 {
         round_2(tier0_median_us / tier1_median_us)
+    } else {
+        0.0
+    };
+    let tier2_vs_tier0_speedup_x = if tier2_median_us > 0.0 {
+        round_2(tier0_median_us / tier2_median_us)
+    } else {
+        0.0
+    };
+    let tier2_vs_tier1_speedup_x = if tier2_median_us > 0.0 {
+        round_2(tier1_median_us / tier2_median_us)
     } else {
         0.0
     };
@@ -678,27 +740,39 @@ fn benchmark_single_kernel(
         iterations: options.iterations,
         tier0_output: tier0_verify,
         tier1_output: tier1_verify,
-        verified_equal: tier0_verify == tier1_verify,
+        tier2_output: tier2_verify,
+        verified_equal: tier0_verify == tier1_verify && tier0_verify == tier2_verify,
         jit_compiled_methods,
         unwind_entry_verified,
         wx_execute_read_only,
+        tier2_unwind_entry_verified,
+        tier2_wx_execute_read_only,
         jit_compile_us: round_3(jit_compile_us),
+        tier2_compile_us: round_3(tier2_compile_us),
+        tier1_code_size_bytes: report_t1.code_size_bytes,
+        tier2_code_size_bytes: report_t2.code_size_bytes,
+        tier2_registers_allocated: report_t2.registers_allocated,
+        tier2_opt_total: report_t2.opt_stats.total_optimizations(),
         tier0_median_us,
         tier0_p95_us,
         tier1_median_us,
         tier1_p95_us,
+        tier2_median_us,
+        tier2_p95_us,
         speedup_median_x,
+        tier2_vs_tier0_speedup_x,
+        tier2_vs_tier1_speedup_x,
     })
 }
 
 fn warmup_kernel(
     interp: &mut Interpreter<'_, BufferedHostIo>,
-    compiled: &forge_jit::CompiledModule,
+    compiled_t1: &forge_jit::CompiledModule,
+    compiled_t2: &forge_jit::CompiledModule,
     token: forge_metadata::MetadataToken,
     spec: &KernelSpec,
     warmup: usize,
-    tier0_expected: i64,
-    tier1_expected: i64,
+    expected: i64,
 ) -> Result<()> {
     for _ in 0..warmup {
         let w0 = extract_interp_i64(
@@ -707,8 +781,9 @@ fn warmup_kernel(
                 .return_value,
             spec.name,
         )?;
-        let w1 = extract_jit_i64(compiled.invoke(&spec.jit_args)?, spec.name)?;
-        if black_box(w0) != tier0_expected || black_box(w1) != tier1_expected {
+        let w1 = extract_jit_i64(compiled_t1.invoke(&spec.jit_args)?, spec.name)?;
+        let w2 = extract_jit_i64(compiled_t2.invoke(&spec.jit_args)?, spec.name)?;
+        if black_box(w0) != expected || black_box(w1) != expected || black_box(w2) != expected {
             return Err(ForgeError::runtime(
                 835,
                 format!("warmup parity check failed for kernel `{}`", spec.name),
@@ -774,12 +849,13 @@ fn measure_tier0(
     Ok(samples)
 }
 
-fn measure_tier1(
+fn measure_jit(
     compiled: &forge_jit::CompiledModule,
     args: &[JitValue],
     iterations: usize,
     expected: i64,
     kernel_name: &str,
+    tier_label: &str,
 ) -> Result<Vec<f64>> {
     let mut samples = Vec::with_capacity(iterations);
     for _ in 0..iterations {
@@ -790,7 +866,7 @@ fn measure_tier1(
         if black_box(val) != expected {
             return Err(ForgeError::runtime(
                 837,
-                format!("Tier 1 result drifted during timing for kernel `{kernel_name}`"),
+                format!("{tier_label} result drifted during timing for kernel `{kernel_name}`"),
             ));
         }
         samples.push(elapsed_us);
@@ -803,7 +879,7 @@ pub fn format_markdown_table(report: &BenchmarkReport) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "FORGE Tier 0 Interpreter vs Tier 1 Custom Windows x64 JIT Benchmark"
+        "FORGE Tier 0 Interpreter vs Tier 1 Baseline vs Tier 2 Optimizing Windows x64 JIT Benchmark"
     );
     let _ = writeln!(
         out,
@@ -823,26 +899,33 @@ pub fn format_markdown_table(report: &BenchmarkReport) -> String {
     let _ = writeln!(out);
     let _ = writeln!(
         out,
-        "| Kernel      | Inputs            | Tier 0 Median (us) | Tier 0 P95 (us) | Tier 1 Median (us) | Tier 1 P95 (us) | Speedup (Median) | Parity | JIT Methods | SEH |"
+        "| Kernel      | Inputs            | Tier 0 Med (us) | Tier 1 Med (us) | Tier 2 Med (us) | Tier 2 P95 (us) | T2/T0 | T2/T1 | Code B (T1->T2) | Regs | Parity | SEH |"
     );
     let _ = writeln!(
         out,
-        "|-------------|-------------------|-------------------:|----------------:|-------------------:|----------------:|-----------------:|:------:|------------:|:---:|"
+        "|-------------|-------------------|----------------:|----------------:|----------------:|----------------:|------:|------:|----------------:|-----:|:------:|:---:|"
     );
     for k in &report.kernels {
+        let code_col = format!("{}->{}", k.tier1_code_size_bytes, k.tier2_code_size_bytes);
         let _ = writeln!(
             out,
-            "| {:<11} | {:<17} | {:>18.3} | {:>15.3} | {:>18.3} | {:>15.3} | {:>15.2}x | {:^6} | {:>11} | {:^3} |",
+            "| {:<11} | {:<17} | {:>15.3} | {:>15.3} | {:>15.3} | {:>15.3} | {:>4.1}x | {:>4.2}x | {:>15} | {:>4} | {:^6} | {:^3} |",
             k.name,
             k.input_summary,
             k.tier0_median_us,
-            k.tier0_p95_us,
             k.tier1_median_us,
-            k.tier1_p95_us,
-            k.speedup_median_x,
+            k.tier2_median_us,
+            k.tier2_p95_us,
+            k.tier2_vs_tier0_speedup_x,
+            k.tier2_vs_tier1_speedup_x,
+            code_col,
+            k.tier2_registers_allocated,
             if k.verified_equal { "EXACT" } else { "FAIL" },
-            k.jit_compiled_methods,
-            if k.unwind_entry_verified { "OK" } else { "NO" }
+            if k.unwind_entry_verified && k.tier2_unwind_entry_verified {
+                "OK"
+            } else {
+                "NO"
+            }
         );
     }
     out

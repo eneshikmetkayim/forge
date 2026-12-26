@@ -16,7 +16,10 @@ use forge_metadata::{Metadata, MetadataToken};
 use forge_pe::PeImage;
 use forge_windows::ExecutableCodeBuffer;
 
-use crate::compiler::{GcStackMap, RuntimeCodegenBindings, compile_module_with_bindings};
+use crate::compiler::{
+    CompileReport, GcStackMap, OptLevel, RuntimeCodegenBindings,
+    compile_module_with_bindings_and_level,
+};
 use crate::trampoline::{
     JitHelperTable, invoke_sealed, invoke_sealed_with_context, managed_value_from_jit_i64,
 };
@@ -533,6 +536,7 @@ struct CompiledModuleMeta {
     entry_return_type: Option<IrType>,
     stack_maps: Vec<GcStackMap>,
     unwind_verified: bool,
+    compile_report: CompileReport,
 }
 
 /// Sealed, immutable Windows x64 native code unit ready for safe execution via typed Win64
@@ -602,6 +606,16 @@ impl CompiledModule {
     /// unwind entry immediately after sealing.
     pub const fn unwind_entry_verified(&self) -> bool {
         self.meta.unwind_verified
+    }
+
+    /// Returns the structured [`CompileReport`] produced when this module was compiled.
+    pub const fn compile_report(&self) -> CompileReport {
+        self.meta.compile_report
+    }
+
+    /// Returns the [`OptLevel`] used to compile this module.
+    pub const fn opt_level(&self) -> OptLevel {
+        self.meta.compile_report.opt_level
     }
 
     /// Queries the Windows OS SEH table (`RtlLookupFunctionEntry`) live for the entry
@@ -932,6 +946,9 @@ pub struct JitExecutionEngine {
     stats: JitStats,
 }
 
+/// Ergonomic alias for [`JitExecutionEngine`].
+pub type JitEngine = JitExecutionEngine;
+
 impl JitExecutionEngine {
     /// Creates a new [`JitExecutionEngine`] with zeroed metrics.
     pub fn new() -> Self {
@@ -953,32 +970,64 @@ impl JitExecutionEngine {
         self.stats.interpreter_fallbacks += 1;
     }
 
-    /// Compiles a standalone [`IrFunction`] into a sealed W^X [`CompiledModule`] with
-    /// registered Windows x64 SEH unwind info and wired [`JitHelperTable`].
+    /// Compiles a standalone [`IrFunction`] at [`OptLevel::Tier1Baseline`] into a sealed W^X
+    /// [`CompiledModule`] with registered Windows x64 SEH unwind info and wired [`JitHelperTable`].
     ///
     /// # Errors
     ///
     /// Returns a [`ForgeError`] if IR validation, code generation, W^X sealing, or SEH
     /// registration fails.
     pub fn compile_ir_function(&mut self, func: &IrFunction) -> Result<CompiledModule> {
+        let (compiled, _) = self.compile_ir_function_with_level(func, OptLevel::Tier1Baseline)?;
+        Ok(compiled)
+    }
+
+    /// Compiles a standalone [`IrFunction`] at the requested [`OptLevel`] into a sealed W^X
+    /// [`CompiledModule`] and returns both the module and its [`CompileReport`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if IR validation, optimization, code generation, W^X sealing,
+    /// or SEH registration fails.
+    pub fn compile_ir_function_with_level(
+        &mut self,
+        func: &IrFunction,
+        opt_level: OptLevel,
+    ) -> Result<(CompiledModule, CompileReport)> {
         let module = IrModule {
             functions: vec![func.clone()],
             entry_index: 0,
             method_tokens: Vec::new(),
             static_fields: Vec::new(),
         };
-        self.compile_ir_module(&module)
+        self.compile_ir_module_with_level(&module, opt_level)
     }
 
-    /// Compiles a validated multi-function [`IrModule`] into a single sealed W^X
-    /// [`CompiledModule`] with direct intra-module `call rel32`, registered SEH unwind
-    /// tables, and wired [`JitHelperTable`].
+    /// Compiles a validated multi-function [`IrModule`] at [`OptLevel::Tier1Baseline`] into a
+    /// single sealed W^X [`CompiledModule`] with direct intra-module `call rel32`, registered
+    /// SEH unwind tables, and wired [`JitHelperTable`].
     ///
     /// # Errors
     ///
     /// Returns a [`ForgeError`] if IR validation, code generation, W^X sealing, or SEH
     /// registration fails.
     pub fn compile_ir_module(&mut self, module: &IrModule) -> Result<CompiledModule> {
+        let (compiled, _) = self.compile_ir_module_with_level(module, OptLevel::Tier1Baseline)?;
+        Ok(compiled)
+    }
+
+    /// Compiles a validated multi-function [`IrModule`] at `opt_level` into a sealed W^X
+    /// [`CompiledModule`] and returns its [`CompileReport`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if IR validation, optimization, code generation, W^X sealing,
+    /// or SEH registration fails.
+    pub fn compile_ir_module_with_level(
+        &mut self,
+        module: &IrModule,
+        opt_level: OptLevel,
+    ) -> Result<(CompiledModule, CompileReport)> {
         let trap_slot = Box::pin(AtomicU32::new(0));
         let ctx_slot = Box::pin(AtomicUsize::new(0));
         let helper_table = Box::pin(JitHelperTable::new());
@@ -989,7 +1038,8 @@ impl JitExecutionEngine {
             helper_table: (&raw const *helper_table).addr(),
         };
 
-        let artifact = compile_module_with_bindings(module, bindings)?;
+        let artifact = compile_module_with_bindings_and_level(module, bindings, opt_level)?;
+        let code_size_bytes = artifact.machine_code.len();
         let code = ExecutableCodeBuffer::from_machine_code(
             &artifact.machine_code,
             Some(&artifact.unwind_spec),
@@ -1011,8 +1061,16 @@ impl JitExecutionEngine {
         self.stats.unwind_entries_verified += verified_count;
         self.stats.safepoints_recorded += safepoint_count;
 
+        let compile_report = CompileReport {
+            opt_level: artifact.opt_level,
+            opt_stats: artifact.opt_stats,
+            registers_allocated: artifact.registers_allocated,
+            code_size_bytes,
+            unwind_entry_verified: unwind_verified,
+        };
+
         let entry = &module.functions[module.entry_index];
-        Ok(CompiledModule {
+        let compiled = CompiledModule {
             code,
             trap_slot,
             ctx_slot,
@@ -1031,13 +1089,14 @@ impl JitExecutionEngine {
                 entry_return_type: entry.return_type,
                 stack_maps: artifact.stack_maps,
                 unwind_verified,
+                compile_report,
             }),
-        })
+        };
+        Ok((compiled, compile_report))
     }
 
-    /// Attempts to lower and JIT-compile a managed static `MethodDef` (along with any
-    /// transitively called intra-assembly static `MethodDef`s and static field accesses)
-    /// from a parsed `PE`/`ECMA-335` assembly.
+    /// Attempts to lower and JIT-compile a managed static `MethodDef` at
+    /// [`OptLevel::Tier1Baseline`] from a parsed `PE`/`ECMA-335` assembly.
     ///
     /// Returns [`JitCompileOutcome::Fallback`] cleanly if the method or any callee uses
     /// features outside the JIT subset.
@@ -1051,15 +1110,60 @@ impl JitExecutionEngine {
         metadata: &Metadata<'_>,
         token: MetadataToken,
     ) -> Result<JitCompileOutcome> {
+        self.try_compile_method_with_level(pe, metadata, token, OptLevel::Tier1Baseline)
+    }
+
+    /// Attempts to lower and JIT-compile a managed static `MethodDef` at `opt_level` from a
+    /// parsed `PE`/`ECMA-335` assembly.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if assembly metadata/CIL is malformed or W^X sealing fails.
+    pub fn try_compile_method_with_level(
+        &mut self,
+        pe: &PeImage<'_>,
+        metadata: &Metadata<'_>,
+        token: MetadataToken,
+        opt_level: OptLevel,
+    ) -> Result<JitCompileOutcome> {
         match lower_assembly_method_group(pe, metadata, token)? {
             LoweringOutcome::Lowered(ir_module) => {
-                let compiled = self.compile_ir_module(&ir_module)?;
+                let (compiled, _) = self.compile_ir_module_with_level(&ir_module, opt_level)?;
                 Ok(JitCompileOutcome::Compiled(compiled))
             }
             LoweringOutcome::Unsupported(elig) => {
                 self.stats.interpreter_fallbacks += 1;
                 Ok(JitCompileOutcome::Fallback(elig))
             }
+        }
+    }
+
+    /// Lowers and compiles an eligible managed `MethodDef` from `pe`/`metadata` at
+    /// `opt_level`, returning both the sealed [`CompiledModule`] and its [`CompileReport`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the method is ineligible for JIT compilation, metadata/CIL
+    /// is malformed, or W^X sealing/SEH registration fails.
+    pub fn compile_assembly_method_with_level(
+        &mut self,
+        pe: &PeImage<'_>,
+        metadata: &Metadata<'_>,
+        token: MetadataToken,
+        opt_level: OptLevel,
+    ) -> Result<(CompiledModule, CompileReport)> {
+        match self.try_compile_method_with_level(pe, metadata, token, opt_level)? {
+            JitCompileOutcome::Compiled(module) => {
+                let report = module.compile_report();
+                Ok((module, report))
+            }
+            JitCompileOutcome::Fallback(elig) => Err(ForgeError::runtime(
+                784,
+                format!(
+                    "method {token} is not eligible for native JIT compilation: {}",
+                    elig.unsupported_reason().unwrap_or("unsupported construct")
+                ),
+            )),
         }
     }
 }

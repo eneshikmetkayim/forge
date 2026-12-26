@@ -13,6 +13,7 @@ use std::process::Command;
 use forge_bench::{BenchmarkReport, SMOKE_ITERATIONS, current_build_profile};
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn forge_bench_smoke_json_and_table_verify_tier0_vs_tier1_parity() -> Result<(), Box<dyn Error>> {
     let bin = env!("CARGO_BIN_EXE_forge-bench");
 
@@ -37,10 +38,11 @@ fn forge_bench_smoke_json_and_table_verify_tier0_vs_tier1_parity() -> Result<(),
         assert_eq!(kernel.iterations, SMOKE_ITERATIONS);
         assert!(
             kernel.verified_equal,
-            "expected Tier 0 == Tier 1 parity for {}",
+            "expected Tier 0 == Tier 1 == Tier 2 parity for {}",
             kernel.name
         );
         assert_eq!(kernel.tier0_output, kernel.tier1_output);
+        assert_eq!(kernel.tier0_output, kernel.tier2_output);
         assert_ne!(
             kernel.tier0_output, 0,
             "expected non-trivial non-zero verified output for {}",
@@ -53,16 +55,39 @@ fn forge_bench_smoke_json_and_table_verify_tier0_vs_tier1_parity() -> Result<(),
         );
         assert!(
             kernel.unwind_entry_verified,
-            "expected RtlLookupFunctionEntry SEH verification for {}",
+            "expected RtlLookupFunctionEntry SEH verification for Tier 1 {}",
+            kernel.name
+        );
+        assert!(
+            kernel.tier2_unwind_entry_verified,
+            "expected RtlLookupFunctionEntry SEH verification for Tier 2 {}",
             kernel.name
         );
         assert!(
             kernel.wx_execute_read_only,
-            "expected strict W^X PAGE_EXECUTE_READ for {}",
+            "expected strict W^X PAGE_EXECUTE_READ for Tier 1 {}",
+            kernel.name
+        );
+        assert!(
+            kernel.tier2_wx_execute_read_only,
+            "expected strict W^X PAGE_EXECUTE_READ for Tier 2 {}",
+            kernel.name
+        );
+        assert!(
+            kernel.tier2_registers_allocated > 0,
+            "expected Tier 2 register allocation for {}",
+            kernel.name
+        );
+        assert!(
+            kernel.tier2_code_size_bytes < kernel.tier1_code_size_bytes,
+            "expected Tier 2 code ({}B) < Tier 1 ({}B) for {}",
+            kernel.tier2_code_size_bytes,
+            kernel.tier1_code_size_bytes,
             kernel.name
         );
         assert!(kernel.tier0_median_us >= 0.0);
         assert!(kernel.tier1_median_us >= 0.0);
+        assert!(kernel.tier2_median_us >= 0.0);
     }
 
     // Verify prime_count(200) == 46 mathematically.
@@ -73,6 +98,7 @@ fn forge_bench_smoke_json_and_table_verify_tier0_vs_tier1_parity() -> Result<(),
         .ok_or("missing prime_count kernel")?;
     assert_eq!(prime_kernel.tier0_output, 46);
     assert_eq!(prime_kernel.tier1_output, 46);
+    assert_eq!(prime_kernel.tier2_output, 46);
 
     // Verify gcd_batch compiled both GcdBatch and RecGcd.
     let gcd_kernel = report

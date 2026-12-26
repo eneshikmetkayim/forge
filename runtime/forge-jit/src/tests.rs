@@ -1195,3 +1195,540 @@ fn executes_jit_instance_alloc_write_barrier_gc_survival_and_null_guard() -> Res
     assert_eq!(ctx2.jit_exceptions_unwound(), 1);
     Ok(())
 }
+
+#[test]
+fn verifies_tier2_x64_immediate_and_shift_encodings() -> Result<()> {
+    let mut asm = Assembler::new();
+    asm.add_ri32(Reg::R12, 1); // 41 83 C4 01
+    asm.sub_ri32(Reg::Rbx, 2); // 83 EB 02
+    asm.and_ri32(Reg::Rax, 0x7F); // 83 E0 7F
+    asm.or_ri64(Reg::R13, 4); // 49 83 CD 04
+    asm.xor_ri32(Reg::Rcx, 1); // 83 F1 01
+    asm.imul_rri64(Reg::Rax, Reg::Rcx, 3); // 48 6B C1 03
+    asm.shl_ri32(Reg::Rax, 1); // D1 E0
+    asm.shl_ri64(Reg::Rax, 3); // 48 C1 E0 03
+    asm.sar_ri64(Reg::R9, 1); // 49 D1 F9
+    asm.shr_ri32(Reg::Rax, 4); // C1 E8 04
+    asm.ret(); // C3
+
+    let bytes = asm.finish()?;
+    assert_eq!(
+        bytes,
+        vec![
+            0x41, 0x83, 0xC4, 0x01, // add r12d, 1
+            0x83, 0xEB, 0x02, // sub ebx, 2
+            0x83, 0xE0, 0x7F, // and eax, 0x7F
+            0x49, 0x83, 0xCD, 0x04, // or r13, 4
+            0x83, 0xF1, 0x01, // xor ecx, 1
+            0x48, 0x6B, 0xC1, 0x03, // imul rax, rcx, 3
+            0xD1, 0xE0, // shl eax, 1
+            0x48, 0xC1, 0xE0, 0x03, // shl rax, 3
+            0x49, 0xD1, 0xF9, // sar r9, 1
+            0xC1, 0xE8, 0x04, // shr eax, 4
+            0xC3, // ret
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn tier2_regalloc_assigns_nonvol_for_hot_loop_and_spills_gc_refs() -> Result<()> {
+    use crate::{SlotLocation, ValueLocation, allocate_registers};
+
+    let func = IrFunction {
+        name: String::from("LoopWithGcSlot"),
+        params: vec![IrType::I32, IrType::GC_REF],
+        return_type: Some(IrType::I32),
+        locals: vec![IrType::I32, IrType::I32, IrType::GC_REF],
+        value_types: vec![
+            IrType::I32,    // v0: 0
+            IrType::I32,    // v1: 1
+            IrType::I32,    // v2: i
+            IrType::I32,    // v3: n
+            IrType::I32,    // v4: acc
+            IrType::I32,    // v5: acc + i
+            IrType::I32,    // v6: i + 1
+            IrType::I32,    // v7: final acc
+            IrType::GC_REF, // v8: gc param load
+        ],
+        blocks: vec![
+            BasicBlock {
+                id: BlockId(0),
+                il_start_offset: 0,
+                instructions: vec![
+                    IrInst::LoadArg {
+                        dst: ValueId(8),
+                        index: 1,
+                        ty: IrType::GC_REF,
+                    },
+                    IrInst::StoreLocal {
+                        index: 2,
+                        value: ValueId(8),
+                        ty: IrType::GC_REF,
+                    },
+                    IrInst::ConstI32 {
+                        dst: ValueId(0),
+                        value: 0,
+                    },
+                    IrInst::StoreLocal {
+                        index: 0,
+                        value: ValueId(0),
+                        ty: IrType::I32,
+                    },
+                    IrInst::ConstI32 {
+                        dst: ValueId(1),
+                        value: 1,
+                    },
+                    IrInst::StoreLocal {
+                        index: 1,
+                        value: ValueId(1),
+                        ty: IrType::I32,
+                    },
+                ],
+                terminator: Terminator::Br { target: BlockId(1) },
+            },
+            BasicBlock {
+                id: BlockId(1),
+                il_start_offset: 8,
+                instructions: vec![
+                    IrInst::LoadLocal {
+                        dst: ValueId(2),
+                        index: 1,
+                        ty: IrType::I32,
+                    },
+                    IrInst::LoadArg {
+                        dst: ValueId(3),
+                        index: 0,
+                        ty: IrType::I32,
+                    },
+                ],
+                terminator: Terminator::CondBr {
+                    kind: CondBranchKind::Bgt,
+                    lhs: ValueId(2),
+                    rhs: ValueId(3),
+                    operand_ty: IrType::I32,
+                    target: BlockId(3),
+                    fallthrough: BlockId(2),
+                },
+            },
+            BasicBlock {
+                id: BlockId(2),
+                il_start_offset: 16,
+                instructions: vec![
+                    IrInst::LoadLocal {
+                        dst: ValueId(4),
+                        index: 0,
+                        ty: IrType::I32,
+                    },
+                    IrInst::Add {
+                        dst: ValueId(5),
+                        lhs: ValueId(4),
+                        rhs: ValueId(2),
+                        ty: IrType::I32,
+                    },
+                    IrInst::StoreLocal {
+                        index: 0,
+                        value: ValueId(5),
+                        ty: IrType::I32,
+                    },
+                    IrInst::Add {
+                        dst: ValueId(6),
+                        lhs: ValueId(2),
+                        rhs: ValueId(1),
+                        ty: IrType::I32,
+                    },
+                    IrInst::StoreLocal {
+                        index: 1,
+                        value: ValueId(6),
+                        ty: IrType::I32,
+                    },
+                    IrInst::SafepointPoll {
+                        id: SafepointId(0),
+                        live_gc_slots: vec![2],
+                    },
+                ],
+                terminator: Terminator::Br { target: BlockId(1) },
+            },
+            BasicBlock {
+                id: BlockId(3),
+                il_start_offset: 28,
+                instructions: vec![IrInst::LoadLocal {
+                    dst: ValueId(7),
+                    index: 0,
+                    ty: IrType::I32,
+                }],
+                terminator: Terminator::Ret(Some((ValueId(7), IrType::I32))),
+            },
+        ],
+        safepoints: vec![SafepointMetadata {
+            id: SafepointId(0),
+            block: BlockId(2),
+            il_offset: 24,
+            live_gc_slots: vec![2],
+        }],
+    };
+    func.validate()?;
+
+    let plan = allocate_registers(&func, true);
+    assert!(plan.registers_allocated >= 3);
+    assert!(matches!(plan.param_locs[0], SlotLocation::Reg(_)));
+    assert_eq!(plan.param_locs[1], SlotLocation::Stack);
+    assert!(matches!(plan.local_locs[0], SlotLocation::Reg(_)));
+    assert!(matches!(plan.local_locs[1], SlotLocation::Reg(_)));
+    assert_eq!(plan.local_locs[2], SlotLocation::Stack);
+    assert_eq!(plan.value_locs[8], ValueLocation::Stack);
+    Ok(())
+}
+
+#[test]
+fn tier2_compiles_cil_loop_smaller_than_tier1_with_seh_lifecycle() -> Result<()> {
+    use crate::{JitCompiler, OptLevel};
+
+    // Real CIL for: int acc = 0; while (n > 0) { acc += (n * 4) + 0; n -= 1; } return acc;
+    // 00: ldc.i4.0 (0x16)
+    // 01: stloc.0  (0x0A)
+    // 02: ldarg.0  (0x02)         <-- loop header
+    // 03: ldc.i4.0 (0x16)
+    // 04: ble.s +15 (0x31, 0x0F)  --> target = 0x06 + 15 = 0x15
+    // 06: ldloc.0  (0x06)
+    // 07: ldarg.0  (0x02)
+    // 08: ldc.i4.4 (0x1A)
+    // 09: mul      (0x5A)
+    // 0A: ldc.i4.0 (0x16)
+    // 0B: add      (0x58)
+    // 0C: add      (0x58)
+    // 0D: stloc.0  (0x0A)
+    // 0E: ldarg.0  (0x02)
+    // 0F: ldc.i4.1 (0x17)
+    // 10: sub      (0x59)
+    // 11: starg.s 0 (0x10, 0x00)
+    // 13: br.s -19 (0x2B, 0xED)   --> target = 0x15 - 19 = 0x02
+    // 15: ldloc.0  (0x06)
+    // 16: ret      (0x2A)
+    let cil: &[u8] = &[
+        0x16, 0x0A, 0x02, 0x16, 0x31, 0x0F, 0x06, 0x02, 0x1A, 0x5A, 0x16, 0x58, 0x58, 0x0A, 0x02,
+        0x17, 0x59, 0x10, 0x00, 0x2B, 0xED, 0x06, 0x2A,
+    ];
+    let decoded = CilDecoder::decode_all(cil)?;
+    let ir_fn = lower_cil_instructions(
+        "SumScaledDown",
+        vec![IrType::I32],
+        Some(IrType::I32),
+        vec![IrType::I32],
+        &decoded,
+        &HashMap::new(),
+    )?
+    .as_lowered()
+    .cloned()
+    .ok_or_else(|| ForgeError::runtime(799, "expected eligible IR"))?;
+
+    let ir_mod = IrModule {
+        functions: vec![ir_fn.clone()],
+        entry_index: 0,
+        method_tokens: Vec::new(),
+        static_fields: Vec::new(),
+    };
+    let art_t1 = JitCompiler::compile_with_level(&ir_mod, 0, OptLevel::Tier1Baseline)?;
+    let art_t2 = JitCompiler::compile_with_level(&ir_mod, 0, OptLevel::Tier2Optimizing)?;
+    assert_eq!(art_t1.opt_level, OptLevel::Tier1Baseline);
+    assert_eq!(art_t2.opt_level, OptLevel::Tier2Optimizing);
+    assert!(art_t2.registers_allocated > 0);
+    assert!(art_t2.opt_stats.total_optimizations() > 0);
+    assert!(
+        art_t2.machine_code.len() < art_t1.machine_code.len(),
+        "expected Tier 2 code ({}B) to be smaller than Tier 1 ({}B)",
+        art_t2.machine_code.len(),
+        art_t1.machine_code.len()
+    );
+
+    let mut engine = JitExecutionEngine::new();
+    let (m1, r1) = engine.compile_ir_function_with_level(&ir_fn, OptLevel::Tier1Baseline)?;
+    let (m2, r2) = engine.compile_ir_function_with_level(&ir_fn, OptLevel::Tier2Optimizing)?;
+
+    assert!(r1.unwind_entry_verified);
+    assert!(r2.unwind_entry_verified);
+    assert!(r2.registers_allocated > 0);
+    assert!(r2.code_size_bytes < r1.code_size_bytes);
+    assert!(m2.is_execute_read_only()?);
+
+    for n in [0, 1, 5, 10, 100, 1000] {
+        let expected = 4 * (n * (n + 1) / 2);
+        let v1 = m1.invoke_i32_1(n)?;
+        let v2 = m2.invoke_i32_1(n)?;
+        assert_eq!(v1, expected);
+        assert_eq!(v2, expected);
+    }
+
+    // Verify Windows OS RtlLookupFunctionEntry lifecycle: true while alive -> Drop -> false!
+    let addr = m2.code_addr();
+    assert!(forge_windows::verify_unwind_entry_registered(addr));
+    drop(m2);
+    assert!(!forge_windows::verify_unwind_entry_registered(addr));
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn tier2_recursion_and_guarded_div_zero_parity_with_tier1() -> Result<()> {
+    use crate::OptLevel;
+
+    // Recursive Fib(n) in IR: if (n <= 1) return n; return Fib(n-1) + Fib(n-2);
+    let fib_fn = IrFunction {
+        name: String::from("RecFib"),
+        params: vec![IrType::I32],
+        return_type: Some(IrType::I32),
+        locals: Vec::new(),
+        value_types: vec![
+            IrType::I32, // v0: n
+            IrType::I32, // v1: 1
+            IrType::I32, // v2: n - 1
+            IrType::I32, // v3: Fib(n - 1)
+            IrType::I32, // v4: 2
+            IrType::I32, // v5: n - 2
+            IrType::I32, // v6: Fib(n - 2)
+            IrType::I32, // v7: sum
+        ],
+        blocks: vec![
+            BasicBlock {
+                id: BlockId(0),
+                il_start_offset: 0,
+                instructions: vec![
+                    IrInst::LoadArg {
+                        dst: ValueId(0),
+                        index: 0,
+                        ty: IrType::I32,
+                    },
+                    IrInst::ConstI32 {
+                        dst: ValueId(1),
+                        value: 1,
+                    },
+                ],
+                terminator: Terminator::CondBr {
+                    kind: CondBranchKind::Ble,
+                    lhs: ValueId(0),
+                    rhs: ValueId(1),
+                    operand_ty: IrType::I32,
+                    target: BlockId(1),
+                    fallthrough: BlockId(2),
+                },
+            },
+            BasicBlock {
+                id: BlockId(1),
+                il_start_offset: 6,
+                instructions: Vec::new(),
+                terminator: Terminator::Ret(Some((ValueId(0), IrType::I32))),
+            },
+            BasicBlock {
+                id: BlockId(2),
+                il_start_offset: 8,
+                instructions: vec![
+                    IrInst::Sub {
+                        dst: ValueId(2),
+                        lhs: ValueId(0),
+                        rhs: ValueId(1),
+                        ty: IrType::I32,
+                    },
+                    IrInst::Call {
+                        dst: Some(ValueId(3)),
+                        callee_index: 0,
+                        args: vec![ValueId(2)],
+                        return_type: Some(IrType::I32),
+                    },
+                    IrInst::ConstI32 {
+                        dst: ValueId(4),
+                        value: 2,
+                    },
+                    IrInst::Sub {
+                        dst: ValueId(5),
+                        lhs: ValueId(0),
+                        rhs: ValueId(4),
+                        ty: IrType::I32,
+                    },
+                    IrInst::Call {
+                        dst: Some(ValueId(6)),
+                        callee_index: 0,
+                        args: vec![ValueId(5)],
+                        return_type: Some(IrType::I32),
+                    },
+                    IrInst::Add {
+                        dst: ValueId(7),
+                        lhs: ValueId(3),
+                        rhs: ValueId(6),
+                        ty: IrType::I32,
+                    },
+                ],
+                terminator: Terminator::Ret(Some((ValueId(7), IrType::I32))),
+            },
+        ],
+        safepoints: Vec::new(),
+    };
+
+    let mut engine = JitExecutionEngine::new();
+    let (fib_t1, _) = engine.compile_ir_function_with_level(&fib_fn, OptLevel::Tier1Baseline)?;
+    let (fib_t2, fib_report) =
+        engine.compile_ir_function_with_level(&fib_fn, OptLevel::Tier2Optimizing)?;
+    assert!(fib_report.registers_allocated > 0);
+    assert!(fib_report.unwind_entry_verified);
+    for (n, expected) in [(0, 0), (1, 1), (2, 1), (10, 55), (18, 2584)] {
+        assert_eq!(fib_t1.invoke_i32_1(n)?, expected);
+        assert_eq!(fib_t2.invoke_i32_1(n)?, expected);
+    }
+
+    // Guarded divide-by-zero and MIN / -1 overflow in Tier 2.
+    let div_fn = IrFunction {
+        name: String::from("GuardedDiv"),
+        params: vec![IrType::I32, IrType::I32],
+        return_type: Some(IrType::I32),
+        locals: Vec::new(),
+        value_types: vec![IrType::I32, IrType::I32, IrType::I32],
+        blocks: vec![BasicBlock {
+            id: BlockId(0),
+            il_start_offset: 0,
+            instructions: vec![
+                IrInst::LoadArg {
+                    dst: ValueId(0),
+                    index: 0,
+                    ty: IrType::I32,
+                },
+                IrInst::LoadArg {
+                    dst: ValueId(1),
+                    index: 1,
+                    ty: IrType::I32,
+                },
+                IrInst::Div {
+                    dst: ValueId(2),
+                    lhs: ValueId(0),
+                    rhs: ValueId(1),
+                    ty: IrType::I32,
+                },
+            ],
+            terminator: Terminator::Ret(Some((ValueId(2), IrType::I32))),
+        }],
+        safepoints: Vec::new(),
+    };
+    let (div_mod, div_report) =
+        engine.compile_ir_function_with_level(&div_fn, OptLevel::Tier2Optimizing)?;
+    assert!(div_report.unwind_entry_verified);
+    assert_eq!(div_mod.invoke_i32_2(42, 6)?, 7);
+    let dz_err = div_mod
+        .invoke_i32_2(42, 0)
+        .err()
+        .ok_or_else(|| ForgeError::runtime(799, "expected divide-by-zero"))?;
+    assert_eq!(dz_err.code().number(), 522);
+    let ovf_err = div_mod
+        .invoke_i32_2(i32::MIN, -1)
+        .err()
+        .ok_or_else(|| ForgeError::runtime(799, "expected overflow"))?;
+    assert_eq!(ovf_err.code().number(), 523);
+    assert_eq!(div_mod.invoke_i32_2(-100, 3)?, -33);
+    Ok(())
+}
+
+#[test]
+fn tier2_gc_array_allocation_and_safepoint_gc_safety() -> Result<()> {
+    use forge_cts::StaticStorage;
+    use forge_gc::{GcHeap, GcPolicy};
+
+    use crate::{JitFaultKind, JitRuntimeContext, OptLevel};
+
+    // Allocates int[len], stores 11 at [0], triggers forced GC safepoint poll, reads back [0] + len.
+    let arr_fn = IrFunction {
+        name: String::from("Tier2ArraySafepoint"),
+        params: vec![IrType::I32],
+        return_type: Some(IrType::I32),
+        locals: vec![IrType::GC_REF],
+        value_types: vec![
+            IrType::I32,    // v0: len
+            IrType::GC_REF, // v1: arr
+            IrType::I32,    // v2: 0
+            IrType::I32,    // v3: 11
+            IrType::GC_REF, // v4: loaded arr
+            IrType::I32,    // v5: arr[0]
+            IrType::I32,    // v6: arr.Length
+            IrType::I32,    // v7: arr[0] + arr.Length
+        ],
+        blocks: vec![BasicBlock {
+            id: BlockId(0),
+            il_start_offset: 0,
+            instructions: vec![
+                IrInst::LoadArg {
+                    dst: ValueId(0),
+                    index: 0,
+                    ty: IrType::I32,
+                },
+                IrInst::AllocArrayI32 {
+                    dst: ValueId(1),
+                    length: ValueId(0),
+                },
+                IrInst::StoreLocal {
+                    index: 0,
+                    value: ValueId(1),
+                    ty: IrType::GC_REF,
+                },
+                IrInst::ConstI32 {
+                    dst: ValueId(2),
+                    value: 0,
+                },
+                IrInst::ConstI32 {
+                    dst: ValueId(3),
+                    value: 11,
+                },
+                IrInst::StoreArrayElemI32 {
+                    array: ValueId(1),
+                    index: ValueId(2),
+                    value: ValueId(3),
+                },
+                IrInst::SafepointPoll {
+                    id: SafepointId(0),
+                    live_gc_slots: vec![0],
+                },
+                IrInst::LoadLocal {
+                    dst: ValueId(4),
+                    index: 0,
+                    ty: IrType::GC_REF,
+                },
+                IrInst::LoadArrayElemI32 {
+                    dst: ValueId(5),
+                    array: ValueId(4),
+                    index: ValueId(2),
+                },
+                IrInst::LoadArrayLen {
+                    dst: ValueId(6),
+                    array: ValueId(4),
+                },
+                IrInst::Add {
+                    dst: ValueId(7),
+                    lhs: ValueId(5),
+                    rhs: ValueId(6),
+                    ty: IrType::I32,
+                },
+            ],
+            terminator: Terminator::Ret(Some((ValueId(7), IrType::I32))),
+        }],
+        safepoints: vec![SafepointMetadata {
+            id: SafepointId(0),
+            block: BlockId(0),
+            il_offset: 12,
+            live_gc_slots: vec![0],
+        }],
+    };
+
+    let mut engine = JitExecutionEngine::new();
+    let (compiled, report) =
+        engine.compile_ir_function_with_level(&arr_fn, OptLevel::Tier2Optimizing)?;
+    assert!(report.unwind_entry_verified);
+    assert!(report.registers_allocated > 0);
+    assert!(compiled.is_execute_read_only()?);
+
+    let mut heap = GcHeap::new(GcPolicy::new().with_collection_threshold(None));
+    let mut statics = StaticStorage::default();
+    let mut ctx =
+        JitRuntimeContext::new(&mut heap, &mut statics, &[], &[]).with_force_collect_once(true);
+    let ret = compiled.invoke_with_context(&[JitValue::I32(8)], &mut ctx)?;
+    assert_eq!(ret, Some(JitValue::I32(19)));
+    assert_eq!(ctx.jit_allocations(), 1);
+    assert_eq!(ctx.safepoint_gc_cycles(), 1);
+    assert_eq!(ctx.fault(), JitFaultKind::None);
+    Ok(())
+}

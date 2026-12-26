@@ -18,6 +18,8 @@ serde_json = "1.0"
 [dev-dependencies]
 forge-cil = { path = "../../runtime/forge-cil" }
 forge-cts = { path = "../../runtime/forge-cts" }
+forge-ir = { path = "../../runtime/forge-ir" }
+forge-jit = { path = "../../runtime/forge-jit" }
 forge-metadata = { path = "../../runtime/forge-metadata" }
 forge-pe = { path = "../../runtime/forge-pe" }
 
