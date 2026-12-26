@@ -1,4 +1,4 @@
-//! End-to-end process smoke test for the Phase 9B `forge-fluent-gallery` executable.
+//! End-to-end process smoke test for the Phase 9C `forge-fluent-gallery` executable.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -6,7 +6,7 @@
 use std::process::Command;
 
 #[test]
-fn fluent_gallery_smoke_test_exits_zero_and_verifies_phase_9b_controls_and_uia()
+fn fluent_gallery_smoke_test_exits_zero_and_verifies_phase_9c_mica_animation_and_listview()
 -> Result<(), Box<dyn std::error::Error>> {
     let exe = env!("CARGO_BIN_EXE_forge-fluent-gallery");
     let output = Command::new(exe).arg("--smoke-test").output()?;
@@ -20,16 +20,34 @@ fn fluent_gallery_smoke_test_exits_zero_and_verifies_phase_9b_controls_and_uia()
         output.status
     );
     assert!(
-        stdout.contains("FORGE Phase 9B Fluent Gallery Smoke Test: PASS"),
+        stdout.contains("FORGE Phase 9C Fluent Gallery Smoke Test: PASS"),
         "stdout:\n{stdout}"
     );
     assert!(stdout.contains("windows_11=true"), "stdout:\n{stdout}");
+    assert!(
+        stdout.contains("backdrop_requested=mica"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("verify_tree_integrity=ok"),
+        "stdout:\n{stdout}"
+    );
     assert!(
         stdout.contains("textbox_final=FORGE FORGE"),
         "stdout:\n{stdout}"
     );
     assert!(stdout.contains("theme_before=dark"), "stdout:\n{stdout}");
     assert!(stdout.contains("theme_after=light"), "stdout:\n{stdout}");
+    assert!(
+        stdout.contains("anim_toggle_thumb=t0:1.000,"),
+        "stdout:\n{stdout}"
+    );
+    assert!(stdout.contains(",t300:0.000"), "stdout:\n{stdout}");
+    assert!(
+        stdout.contains("anim_progress=t0:0.000,"),
+        "stdout:\n{stdout}"
+    );
+    assert!(stdout.contains(",t300:0.100"), "stdout:\n{stdout}");
     assert!(stdout.contains("checkbox_after=true"), "stdout:\n{stdout}");
     assert!(
         stdout.contains("modal_confirmed_count=1"),
@@ -38,6 +56,14 @@ fn fluent_gallery_smoke_test_exits_zero_and_verifies_phase_9b_controls_and_uia()
     assert!(stdout.contains("counter_before=0"), "stdout:\n{stdout}");
     assert!(stdout.contains("counter_after=1"), "stdout:\n{stdout}");
     assert!(stdout.contains("progress_after=0.10"), "stdout:\n{stdout}");
+    assert!(
+        stdout.contains("listview_total_rows=10000"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("listview_set_position=") && stdout.contains("/10000"),
+        "stdout:\n{stdout}"
+    );
     assert!(
         stdout.contains("resized_client=1040x740"),
         "stdout:\n{stdout}"

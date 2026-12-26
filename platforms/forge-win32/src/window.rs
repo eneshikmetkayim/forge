@@ -2,6 +2,7 @@
 //! message loop.
 
 use core::cell::{Cell, RefCell};
+use core::fmt;
 use core::pin::Pin;
 use std::collections::VecDeque;
 use std::sync::{Arc, RwLock};
@@ -41,6 +42,72 @@ pub enum CornerStyle {
     Default,
     /// Request standard Windows 11 rounded corners (`DWMWCP_ROUND`).
     Rounded,
+}
+
+/// Windows 11 system backdrop material applied via `DWMWA_SYSTEMBACKDROP_TYPE` (`38`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackdropMaterial {
+    /// Solid Fluent surface without DWM translucent backdrop (`DWMSBT_NONE = 1`).
+    #[default]
+    None,
+    /// Windows 11 Mica material (`DWMSBT_MAINWINDOW = 2`).
+    Mica,
+    /// Windows 11 Mica Alt (tabbed) material (`DWMSBT_TABBEDWINDOW = 4`).
+    MicaAlt,
+    /// Windows 11 Desktop Acrylic material (`DWMSBT_TRANSIENTWINDOW = 3`).
+    Acrylic,
+}
+
+impl BackdropMaterial {
+    /// Returns the canonical lowercase identifier for this backdrop material.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Mica => "mica",
+            Self::MicaAlt => "mica_alt",
+            Self::Acrylic => "acrylic",
+        }
+    }
+
+    /// Returns the Win32 `DWM_SYSTEMBACKDROP_TYPE` integer constant for this material.
+    pub const fn dwm_type_id(self) -> i32 {
+        match self {
+            Self::None => 1,
+            Self::Mica => 2,
+            Self::Acrylic => 3,
+            Self::MicaAlt => 4,
+        }
+    }
+}
+
+impl fmt::Display for BackdropMaterial {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Result of requesting a Windows 11 DWM system backdrop via `DWMWA_SYSTEMBACKDROP_TYPE`.
+///
+/// When the host OS build or DWM session does not support system backdrops, FORGE
+/// degrades gracefully to solid Fluent surface fills (`applied: false, fallback_solid: true`)
+/// without failing window creation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct BackdropStatus {
+    /// Backdrop material requested on the window.
+    pub requested: BackdropMaterial,
+    /// `true` when `DwmSetWindowAttribute(DWMWA_SYSTEMBACKDROP_TYPE)` succeeded.
+    pub applied: bool,
+    /// `true` when DWM rejected or does not support the requested backdrop and the
+    /// surface should fall back to solid Fluent surface fills.
+    pub fallback_solid: bool,
+}
+
+impl BackdropStatus {
+    /// Returns `true` when rendering should use an opaque solid Fluent surface fill.
+    pub const fn uses_solid_fill(self) -> bool {
+        self.fallback_solid || matches!(self.requested, BackdropMaterial::None)
+    }
 }
 
 /// Client-area dimensions of a native Win32 window in physical pixels.
@@ -176,6 +243,8 @@ pub struct WindowConfig {
     pub titlebar: TitlebarAppearance,
     /// Requested Windows 11 DWM corner rounding preference.
     pub corners: CornerStyle,
+    /// Requested Windows 11 DWM system backdrop material (`None`, `Mica`, `MicaAlt`, `Acrylic`).
+    pub backdrop: BackdropMaterial,
     /// Whether the window includes a thick resizable border and maximize box.
     pub resizable: bool,
 }
@@ -188,6 +257,7 @@ impl Default for WindowConfig {
             visibility: WindowVisibility::Visible,
             titlebar: TitlebarAppearance::Dark,
             corners: CornerStyle::Rounded,
+            backdrop: BackdropMaterial::None,
             resizable: true,
         }
     }
@@ -252,6 +322,7 @@ pub struct Win32Window {
     ex_style: u32,
     dark_titlebar_applied: bool,
     rounded_corners_applied: bool,
+    backdrop_status: Cell<BackdropStatus>,
     state: Pin<Box<WindowState>>,
 }
 
@@ -289,6 +360,26 @@ impl Win32Window {
     /// Returns whether DWM accepted the Windows 11 rounded-corners attribute.
     pub const fn rounded_corners_applied(&self) -> bool {
         self.rounded_corners_applied
+    }
+
+    /// Returns the most recent Windows 11 DWM system backdrop status.
+    pub fn backdrop_status(&self) -> BackdropStatus {
+        self.backdrop_status.get()
+    }
+
+    /// Applies a Windows 11 DWM system backdrop (`DWMWA_SYSTEMBACKDROP_TYPE`), degrading
+    /// gracefully to solid Fluent fill (`applied: false, fallback_solid: true`) if the
+    /// OS build or DWM session does not support it.
+    pub fn set_backdrop(&mut self, material: BackdropMaterial) -> BackdropStatus {
+        self.apply_backdrop(material)
+    }
+
+    /// Applies a Windows 11 DWM system backdrop on a live window handle without requiring
+    /// mutable ownership (for use inside event-loop callbacks).
+    pub fn apply_backdrop(&self, material: BackdropMaterial) -> BackdropStatus {
+        let status = ffi::apply_system_backdrop(self.hwnd, material);
+        self.backdrop_status.set(status);
+        status
     }
 
     /// Updates the DWM immersive dark-mode titlebar attribute (`DWMWA_USE_IMMERSIVE_DARK_MODE`).
@@ -516,8 +607,10 @@ mod ffi {
         ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
     };
     use windows::Win32::Graphics::Dwm::{
-        DWM_WINDOW_CORNER_PREFERENCE, DWMWA_USE_IMMERSIVE_DARK_MODE,
-        DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DEFAULT, DWMWCP_ROUND, DwmSetWindowAttribute,
+        DWM_SYSTEMBACKDROP_TYPE, DWM_WINDOW_CORNER_PREFERENCE, DWMSBT_MAINWINDOW, DWMSBT_NONE,
+        DWMSBT_TABBEDWINDOW, DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE,
+        DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DEFAULT,
+        DWMWCP_ROUND, DwmSetWindowAttribute,
     };
     use windows::Win32::Graphics::Gdi::{
         BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT, ScreenToClient, UpdateWindow,
@@ -543,8 +636,8 @@ mod ffi {
     use windows_core::{BOOL, HSTRING, PCWSTR, w};
 
     use super::{
-        CornerStyle, TitlebarAppearance, Win32Event, Win32Key, Win32Modifiers, Win32Window,
-        WindowConfig, WindowSize, WindowState, WindowVisibility,
+        BackdropMaterial, BackdropStatus, CornerStyle, TitlebarAppearance, Win32Event, Win32Key,
+        Win32Modifiers, Win32Window, WindowConfig, WindowSize, WindowState, WindowVisibility,
     };
     use crate::error::{PLATFORM_CODE_WINDOW, from_windows_error, platform_message};
     use crate::probe::{DpiInfo, STANDARD_DPI, query_system_dpi, query_system_theme};
@@ -793,6 +886,7 @@ mod ffi {
         let dark_titlebar_applied =
             apply_dark_titlebar(hwnd, matches!(config.titlebar, TitlebarAppearance::Dark)).is_ok();
         let rounded_corners_applied = apply_corner_style(hwnd, config.corners).is_ok();
+        let backdrop_status = apply_system_backdrop(hwnd, config.backdrop);
 
         match config.visibility {
             WindowVisibility::Visible => show_window(hwnd, true),
@@ -805,8 +899,50 @@ mod ffi {
             ex_style: ex_style.0,
             dark_titlebar_applied,
             rounded_corners_applied,
+            backdrop_status: core::cell::Cell::new(backdrop_status),
             state,
         })
+    }
+
+    pub(super) fn apply_system_backdrop(hwnd: HWND, material: BackdropMaterial) -> BackdropStatus {
+        let backdrop_type: DWM_SYSTEMBACKDROP_TYPE = match material {
+            BackdropMaterial::None => DWMSBT_NONE,
+            BackdropMaterial::Mica => DWMSBT_MAINWINDOW,
+            BackdropMaterial::Acrylic => DWMSBT_TRANSIENTWINDOW,
+            BackdropMaterial::MicaAlt => DWMSBT_TABBEDWINDOW,
+        };
+        let Ok(size) = u32::try_from(size_of::<DWM_SYSTEMBACKDROP_TYPE>()) else {
+            return BackdropStatus {
+                requested: material,
+                applied: false,
+                fallback_solid: true,
+            };
+        };
+
+        // SAFETY: `hwnd` is a valid top-level window handle and `backdrop_type` is a
+        // stack-local `DWM_SYSTEMBACKDROP_TYPE` matching `DWMWA_SYSTEMBACKDROP_TYPE` (38)
+        // with its exact byte size passed via `size`.
+        let result = unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_SYSTEMBACKDROP_TYPE,
+                (&raw const backdrop_type).cast::<c_void>(),
+                size,
+            )
+        };
+
+        match result {
+            Ok(()) => BackdropStatus {
+                requested: material,
+                applied: true,
+                fallback_solid: false,
+            },
+            Err(_) => BackdropStatus {
+                requested: material,
+                applied: false,
+                fallback_solid: true,
+            },
+        }
     }
 
     pub(super) fn apply_dark_titlebar(hwnd: HWND, enabled: bool) -> forge_foundation::Result<()> {
@@ -1319,11 +1455,26 @@ mod tests {
             visibility: WindowVisibility::Hidden,
             titlebar: TitlebarAppearance::Dark,
             corners: CornerStyle::Rounded,
+            backdrop: BackdropMaterial::Mica,
             resizable: true,
         };
 
-        let window = Win32Window::create(&config)?;
+        let mut window = Win32Window::create(&config)?;
         assert!(!window.hwnd().is_invalid());
+
+        let initial_backdrop = window.backdrop_status();
+        assert_eq!(initial_backdrop.requested, BackdropMaterial::Mica);
+        assert_ne!(initial_backdrop.applied, initial_backdrop.fallback_solid);
+
+        let acrylic = window.set_backdrop(BackdropMaterial::Acrylic);
+        assert_eq!(acrylic.requested, BackdropMaterial::Acrylic);
+        assert_ne!(acrylic.applied, acrylic.fallback_solid);
+        let mica_alt = window.set_backdrop(BackdropMaterial::MicaAlt);
+        assert_eq!(mica_alt.requested, BackdropMaterial::MicaAlt);
+        assert_ne!(mica_alt.applied, mica_alt.fallback_solid);
+        let solid = window.set_backdrop(BackdropMaterial::None);
+        assert_eq!(solid.requested, BackdropMaterial::None);
+        assert!(solid.uses_solid_fill());
 
         let initial = window.client_size()?;
         assert!(initial.width > 0);
@@ -1382,6 +1533,7 @@ mod tests {
                     visibility: WindowVisibility::Hidden,
                     titlebar: TitlebarAppearance::Dark,
                     corners: CornerStyle::Rounded,
+                    backdrop: BackdropMaterial::None,
                     resizable: false,
                 };
                 let win = Win32Window::create(&config)?;

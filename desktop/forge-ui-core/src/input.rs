@@ -174,6 +174,14 @@ pub enum UiEvent {
         /// Key event to apply to the node's text state.
         key: KeyEvent,
     },
+    /// A directional/list navigation key event (`Up`, `Down`, `Home`, `End`) targeted at
+    /// a focused non-text interactive control such as a virtualized `ListView`.
+    NavigationKey {
+        /// Focused interactive control identifier.
+        node: NodeId,
+        /// Navigation key event (`Up`, `Down`, `Home`, or `End`).
+        key: KeyEvent,
+    },
     /// A pointer scroll wheel event occurred at `point` with vertical delta `delta_y` DIPs.
     Scrolled {
         /// Pointer location in viewport DIPs.
@@ -432,14 +440,24 @@ impl InputState {
             }
             other if other.is_text_editing() => {
                 if let Some(focused_id) = self.focused
-                    && nodes
+                    && let Some(node) = nodes
                         .iter()
-                        .any(|node| node.id == focused_id && node.enabled && node.accepts_text)
+                        .find(|node| node.id == focused_id && node.enabled)
                 {
-                    events.push(UiEvent::TextKey {
-                        node: focused_id,
-                        key: other,
-                    });
+                    if node.accepts_text {
+                        events.push(UiEvent::TextKey {
+                            node: focused_id,
+                            key: other,
+                        });
+                    } else if matches!(
+                        other,
+                        KeyEvent::Up(_) | KeyEvent::Down(_) | KeyEvent::Home(_) | KeyEvent::End(_)
+                    ) {
+                        events.push(UiEvent::NavigationKey {
+                            node: focused_id,
+                            key: other,
+                        });
+                    }
                 }
             }
             _ => {}

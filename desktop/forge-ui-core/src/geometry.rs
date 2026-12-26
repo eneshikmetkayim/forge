@@ -341,6 +341,23 @@ impl Color {
         Self { a: alpha, ..self }
     }
 
+    /// Linearly interpolates each RGBA channel from `self` toward `other` by `t`, clamping
+    /// `t` into `[0.0, 1.0]`.
+    #[must_use]
+    pub fn lerp(self, other: Self, t: f32) -> Self {
+        let factor = if t.is_finite() {
+            t.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        Self {
+            r: self.r + (other.r - self.r) * factor,
+            g: self.g + (other.g - self.g) * factor,
+            b: self.b + (other.b - self.b) * factor,
+            a: self.a + (other.a - self.a) * factor,
+        }
+    }
+
     /// Computes WCAG 2.1 relative luminance (`0.0..=1.0`) for sRGB channels.
     pub fn relative_luminance(self) -> f32 {
         fn linearize(channel: f32) -> f32 {
@@ -399,5 +416,22 @@ mod tests {
 
         let same = Color::WHITE.contrast_ratio(Color::WHITE);
         assert!((same - 1.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn color_lerp_interpolates_and_clamps_channels() {
+        let a = Color::new(0.0, 0.2, 0.4, 0.5);
+        let b = Color::new(1.0, 0.6, 0.8, 1.0);
+
+        assert_eq!(a.lerp(b, 0.0), a);
+        assert_eq!(a.lerp(b, -2.0), a);
+        assert_eq!(a.lerp(b, 1.0), b);
+        assert_eq!(a.lerp(b, 3.0), b);
+
+        let mid = a.lerp(b, 0.5);
+        assert!((mid.r - 0.5).abs() < 0.001);
+        assert!((mid.g - 0.4).abs() < 0.001);
+        assert!((mid.b - 0.6).abs() < 0.001);
+        assert!((mid.a - 0.75).abs() < 0.001);
     }
 }

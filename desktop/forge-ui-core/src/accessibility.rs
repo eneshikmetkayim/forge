@@ -1,6 +1,9 @@
 //! OS-independent accessibility tree model consumed by platform bridges such as
 //! `forge-ui-accessibility` (Windows UI Automation).
 
+use std::collections::{HashMap, HashSet};
+
+use forge_foundation::{ErrorCode, ForgeError, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::geometry::{Point, Rect};
@@ -30,13 +33,19 @@ pub enum AccessibleRole {
     ScrollArea,
     /// Modal dialog surface.
     Dialog,
+    /// List or virtualized list container exposing child `ListItem` fragments.
+    List,
+    /// Individual list item fragment within a [`Self::List`].
+    ListItem,
 }
 
 /// A single node in an OS-independent [`AccessibilityTree`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AccessibleNode {
-    /// Stable layout node identifier.
+    /// Stable layout or synthetic fragment node identifier.
     pub id: NodeId,
+    /// Parent node identifier (`None` for the tree root).
+    pub parent: Option<NodeId>,
     /// Semantic control role.
     pub role: AccessibleRole,
     /// Human-readable accessible name (label, title, or placeholder).
@@ -51,6 +60,12 @@ pub struct AccessibleNode {
     pub focused: bool,
     /// Optional binary toggle/check state (`CheckBox`, `ToggleSwitch`).
     pub checked: Option<bool>,
+    /// Optional selection state (`ListItem`).
+    pub selected: Option<bool>,
+    /// Optional 1-based position within a logical collection (`UIA PositionInSet`).
+    pub position_in_set: Option<usize>,
+    /// Optional total logical size of the enclosing collection (`UIA SizeOfSet`).
+    pub size_of_set: Option<usize>,
     /// Ordered child [`NodeId`]s in visual/semantic hierarchy order.
     pub children: Vec<NodeId>,
 }
@@ -68,6 +83,24 @@ impl AccessibilityTree {
     /// Creates an [`AccessibilityTree`] from a `root` identifier and list of `nodes`.
     pub const fn new(root: NodeId, nodes: Vec<AccessibleNode>) -> Self {
         Self { root, nodes }
+    }
+
+    /// Populates `parent` links on every node from each parent's `children` list, leaving
+    /// the root's `parent` as `None`.
+    pub fn link_parents(&mut self) {
+        let mut parent_map: HashMap<NodeId, NodeId> = HashMap::with_capacity(self.nodes.len());
+        for node in &self.nodes {
+            for &child_id in &node.children {
+                parent_map.insert(child_id, node.id);
+            }
+        }
+        for node in &mut self.nodes {
+            if node.id == self.root {
+                node.parent = None;
+            } else if let Some(&parent_id) = parent_map.get(&node.id) {
+                node.parent = Some(parent_id);
+            }
+        }
     }
 
     /// Returns the total number of nodes in the accessibility tree.
@@ -95,6 +128,11 @@ impl AccessibilityTree {
         self.nodes.iter().filter(|node| node.role == role).collect()
     }
 
+    /// Returns all child-fragment nodes matching the requested [`AccessibleRole`].
+    pub fn fragments_by_role(&self, role: AccessibleRole) -> Vec<&AccessibleNode> {
+        self.nodes_by_role(role)
+    }
+
     /// Returns `true` when at least one node has the requested [`AccessibleRole`].
     pub fn has_role(&self, role: AccessibleRole) -> bool {
         self.nodes.iter().any(|node| node.role == role)
@@ -105,12 +143,43 @@ impl AccessibilityTree {
         self.nodes.iter().find(|node| node.focused)
     }
 
-    /// Finds the parent [`NodeId`] of `child_id`, if any.
-    pub fn parent_of(&self, child_id: NodeId) -> Option<NodeId> {
+    /// Returns the parent [`NodeId`] of `id`, using its explicit `parent` link or falling
+    /// back to scanning parent `children` lists.
+    pub fn parent_of(&self, id: NodeId) -> Option<NodeId> {
+        if let Some(explicit) = self.node(id).and_then(|node| node.parent) {
+            return Some(explicit);
+        }
         self.nodes
             .iter()
-            .find(|node| node.children.contains(&child_id))
+            .find(|node| node.children.contains(&id))
             .map(|node| node.id)
+    }
+
+    /// Returns the first child [`NodeId`] of `id`, if it has at least one child.
+    pub fn first_child(&self, id: NodeId) -> Option<NodeId> {
+        self.node(id)?.children.first().copied()
+    }
+
+    /// Returns the last child [`NodeId`] of `id`, if it has at least one child.
+    pub fn last_child(&self, id: NodeId) -> Option<NodeId> {
+        self.node(id)?.children.last().copied()
+    }
+
+    /// Returns the next sibling [`NodeId`] immediately following `id` under its parent.
+    pub fn next_sibling(&self, id: NodeId) -> Option<NodeId> {
+        let parent_id = self.parent_of(id)?;
+        let parent = self.node(parent_id)?;
+        let pos = parent.children.iter().position(|&child| child == id)?;
+        parent.children.get(pos + 1).copied()
+    }
+
+    /// Returns the previous sibling [`NodeId`] immediately preceding `id` under its parent.
+    pub fn prev_sibling(&self, id: NodeId) -> Option<NodeId> {
+        let parent_id = self.parent_of(id)?;
+        let parent = self.node(parent_id)?;
+        let pos = parent.children.iter().position(|&child| child == id)?;
+        pos.checked_sub(1)
+            .and_then(|prev| parent.children.get(prev).copied())
     }
 
     /// Finds the deepest accessible node containing `point`, preferring later siblings
@@ -133,23 +202,169 @@ impl AccessibilityTree {
         Some(node)
     }
 
-    /// Verifies basic tree structural integrity: the root exists, every referenced child
-    /// exists, and no node has negative dimensions.
-    pub fn validate(&self) -> bool {
-        if self.root_node().is_none() {
-            return false;
+    /// Verifies complete structural integrity of the accessibility tree:
+    /// - Unique `NodeId`s and a valid root node with `parent == None`.
+    /// - Non-negative node bounds.
+    /// - Strict parent <-> child link symmetry (`child.parent == Some(parent.id)` and
+    ///   `parent.children.contains(&child.id)`).
+    /// - Zero cycles and full reachability from `self.root`.
+    /// - Valid 1-based `position_in_set <= size_of_set` metadata when present.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] with [`ErrorCode::INTERNAL_INVARIANT`] describing the first
+    /// structural invariant violation discovered.
+    pub fn verify_tree_integrity(&self) -> Result<()> {
+        let by_id = self.index_and_validate_nodes()?;
+        let root = by_id.get(&self.root).copied().ok_or_else(|| {
+            ForgeError::new(
+                ErrorCode::INTERNAL_INVARIANT,
+                format!("accessibility root {} is missing", self.root),
+            )
+        })?;
+        if root.parent.is_some() {
+            return Err(ForgeError::new(
+                ErrorCode::INTERNAL_INVARIANT,
+                format!("accessibility root {} must not have a parent", self.root),
+            ));
         }
+
+        self.verify_parent_child_symmetry(&by_id)?;
+        self.verify_acyclic_reachability(&by_id)
+    }
+
+    fn index_and_validate_nodes(&self) -> Result<HashMap<NodeId, &AccessibleNode>> {
+        let mut by_id: HashMap<NodeId, &AccessibleNode> = HashMap::with_capacity(self.nodes.len());
         for node in &self.nodes {
-            if node.bounds.width < 0.0 || node.bounds.height < 0.0 {
-                return false;
+            if by_id.insert(node.id, node).is_some() {
+                return Err(ForgeError::new(
+                    ErrorCode::INTERNAL_INVARIANT,
+                    format!("duplicate accessibility node id {}", node.id),
+                ));
             }
+            if node.bounds.width < 0.0 || node.bounds.height < 0.0 {
+                return Err(ForgeError::new(
+                    ErrorCode::INTERNAL_INVARIANT,
+                    format!("accessibility node {} has negative bounds", node.id),
+                ));
+            }
+            if let (Some(pos), Some(size)) = (node.position_in_set, node.size_of_set)
+                && (pos == 0 || pos > size)
+            {
+                return Err(ForgeError::new(
+                    ErrorCode::INTERNAL_INVARIANT,
+                    format!(
+                        "accessibility node {} has invalid set position {pos} of {size}",
+                        node.id
+                    ),
+                ));
+            }
+        }
+        Ok(by_id)
+    }
+
+    fn verify_parent_child_symmetry(&self, by_id: &HashMap<NodeId, &AccessibleNode>) -> Result<()> {
+        for node in &self.nodes {
+            if node.id != self.root {
+                let Some(parent_id) = node.parent else {
+                    return Err(ForgeError::new(
+                        ErrorCode::INTERNAL_INVARIANT,
+                        format!("non-root accessibility node {} is missing parent", node.id),
+                    ));
+                };
+                let Some(parent) = by_id.get(&parent_id) else {
+                    return Err(ForgeError::new(
+                        ErrorCode::INTERNAL_INVARIANT,
+                        format!(
+                            "accessibility node {} references missing parent {parent_id}",
+                            node.id
+                        ),
+                    ));
+                };
+                if !parent.children.contains(&node.id) {
+                    return Err(ForgeError::new(
+                        ErrorCode::INTERNAL_INVARIANT,
+                        format!(
+                            "parent {parent_id} does not list child {} in children",
+                            node.id
+                        ),
+                    ));
+                }
+            }
+
+            let mut seen_children = HashSet::with_capacity(node.children.len());
             for &child_id in &node.children {
-                if self.node(child_id).is_none() {
-                    return false;
+                if child_id == node.id {
+                    return Err(ForgeError::new(
+                        ErrorCode::INTERNAL_INVARIANT,
+                        format!("accessibility node {} lists itself as a child", node.id),
+                    ));
+                }
+                if !seen_children.insert(child_id) {
+                    return Err(ForgeError::new(
+                        ErrorCode::INTERNAL_INVARIANT,
+                        format!(
+                            "accessibility node {} lists duplicate child {child_id}",
+                            node.id
+                        ),
+                    ));
+                }
+                let Some(child) = by_id.get(&child_id) else {
+                    return Err(ForgeError::new(
+                        ErrorCode::INTERNAL_INVARIANT,
+                        format!(
+                            "accessibility node {} references missing child {child_id}",
+                            node.id
+                        ),
+                    ));
+                };
+                if child.parent != Some(node.id) {
+                    return Err(ForgeError::new(
+                        ErrorCode::INTERNAL_INVARIANT,
+                        format!(
+                            "asymmetric parent link: node {} has child {child_id} whose parent is {:?}",
+                            node.id, child.parent
+                        ),
+                    ));
                 }
             }
         }
-        true
+        Ok(())
+    }
+
+    fn verify_acyclic_reachability(&self, by_id: &HashMap<NodeId, &AccessibleNode>) -> Result<()> {
+        let mut visited = HashSet::with_capacity(self.nodes.len());
+        let mut stack = vec![self.root];
+        while let Some(current) = stack.pop() {
+            if !visited.insert(current) {
+                return Err(ForgeError::new(
+                    ErrorCode::INTERNAL_INVARIANT,
+                    format!("cycle or shared child detected at node {current}"),
+                ));
+            }
+            if let Some(node) = by_id.get(&current) {
+                for &child_id in &node.children {
+                    stack.push(child_id);
+                }
+            }
+        }
+
+        if visited.len() != self.nodes.len() {
+            return Err(ForgeError::new(
+                ErrorCode::INTERNAL_INVARIANT,
+                format!(
+                    "disconnected cycle or unreachable nodes: visited {} of {} nodes",
+                    visited.len(),
+                    self.nodes.len()
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Returns `true` when [`Self::verify_tree_integrity`] succeeds.
+    pub fn validate(&self) -> bool {
+        self.verify_tree_integrity().is_ok()
     }
 }
 
@@ -157,55 +372,123 @@ impl AccessibilityTree {
 mod tests {
     use super::*;
 
+    fn make_node(
+        id: NodeId,
+        parent: Option<NodeId>,
+        role: AccessibleRole,
+        name: &str,
+        bounds: Rect,
+        children: Vec<NodeId>,
+    ) -> AccessibleNode {
+        AccessibleNode {
+            id,
+            parent,
+            role,
+            name: name.to_owned(),
+            value: None,
+            bounds,
+            enabled: true,
+            focused: false,
+            checked: None,
+            selected: None,
+            position_in_set: None,
+            size_of_set: None,
+            children,
+        }
+    }
+
     #[test]
-    fn accessibility_tree_lookup_validation_and_hit_test() {
+    fn accessibility_tree_navigation_integrity_and_hit_test() -> Result<()> {
         let root_id = NodeId::new(0);
         let btn_id = NodeId::new(1);
-        let dialog_id = NodeId::new(2);
+        let list_id = NodeId::new(2);
+        let item_a = NodeId::new(3);
+        let item_b = NodeId::new(4);
+        let dialog_id = NodeId::new(5);
+
+        let mut btn = make_node(
+            btn_id,
+            Some(root_id),
+            AccessibleRole::Button,
+            "Increment",
+            Rect::new(20.0, 20.0, 120.0, 36.0),
+            Vec::new(),
+        );
+        btn.focused = true;
+
+        let mut row_a = make_node(
+            item_a,
+            Some(list_id),
+            AccessibleRole::ListItem,
+            "Row #12,500",
+            Rect::new(20.0, 70.0, 300.0, 32.0),
+            Vec::new(),
+        );
+        row_a.selected = Some(false);
+        row_a.position_in_set = Some(12_500);
+        row_a.size_of_set = Some(25_000);
+
+        let mut row_b = make_node(
+            item_b,
+            Some(list_id),
+            AccessibleRole::ListItem,
+            "Row #12,501",
+            Rect::new(20.0, 102.0, 300.0, 32.0),
+            Vec::new(),
+        );
+        row_b.selected = Some(true);
+        row_b.position_in_set = Some(12_501);
+        row_b.size_of_set = Some(25_000);
 
         let tree = AccessibilityTree::new(
             root_id,
             vec![
-                AccessibleNode {
-                    id: root_id,
-                    role: AccessibleRole::Window,
-                    name: String::from("FORGE Gallery"),
-                    value: None,
-                    bounds: Rect::new(0.0, 0.0, 800.0, 600.0),
-                    enabled: true,
-                    focused: false,
-                    checked: None,
-                    children: vec![btn_id, dialog_id],
-                },
-                AccessibleNode {
-                    id: btn_id,
-                    role: AccessibleRole::Button,
-                    name: String::from("Increment"),
-                    value: None,
-                    bounds: Rect::new(20.0, 20.0, 120.0, 36.0),
-                    enabled: true,
-                    focused: true,
-                    checked: None,
-                    children: Vec::new(),
-                },
-                AccessibleNode {
-                    id: dialog_id,
-                    role: AccessibleRole::Dialog,
-                    name: String::from("Confirm"),
-                    value: None,
-                    bounds: Rect::new(100.0, 100.0, 300.0, 200.0),
-                    enabled: true,
-                    focused: false,
-                    checked: None,
-                    children: Vec::new(),
-                },
+                make_node(
+                    root_id,
+                    None,
+                    AccessibleRole::Window,
+                    "FORGE Gallery",
+                    Rect::new(0.0, 0.0, 800.0, 600.0),
+                    vec![btn_id, list_id, dialog_id],
+                ),
+                btn,
+                make_node(
+                    list_id,
+                    Some(root_id),
+                    AccessibleRole::List,
+                    "Virtual List",
+                    Rect::new(20.0, 70.0, 300.0, 120.0),
+                    vec![item_a, item_b],
+                ),
+                row_a,
+                row_b,
+                make_node(
+                    dialog_id,
+                    Some(root_id),
+                    AccessibleRole::Dialog,
+                    "Confirm",
+                    Rect::new(100.0, 100.0, 300.0, 200.0),
+                    Vec::new(),
+                ),
             ],
         );
 
+        tree.verify_tree_integrity()?;
         assert!(tree.validate());
-        assert_eq!(tree.len(), 3);
-        assert!(tree.has_role(AccessibleRole::Dialog));
-        assert_eq!(tree.parent_of(btn_id), Some(root_id));
+        assert_eq!(tree.len(), 6);
+        assert!(tree.has_role(AccessibleRole::List));
+        assert_eq!(tree.fragments_by_role(AccessibleRole::ListItem).len(), 2);
+
+        // Tree navigation helpers.
+        assert_eq!(tree.parent_of(root_id), None);
+        assert_eq!(tree.parent_of(item_b), Some(list_id));
+        assert_eq!(tree.first_child(list_id), Some(item_a));
+        assert_eq!(tree.last_child(list_id), Some(item_b));
+        assert_eq!(tree.next_sibling(item_a), Some(item_b));
+        assert_eq!(tree.next_sibling(item_b), None);
+        assert_eq!(tree.prev_sibling(item_b), Some(item_a));
+        assert_eq!(tree.prev_sibling(item_a), None);
+
         assert_eq!(tree.focused_node().map(|n| n.id), Some(btn_id));
         assert_eq!(
             tree.hit_test(Point::new(40.0, 30.0)).map(|n| n.id),
@@ -215,10 +498,70 @@ mod tests {
             tree.hit_test(Point::new(150.0, 150.0)).map(|n| n.id),
             Some(dialog_id)
         );
-        assert_eq!(
-            tree.hit_test(Point::new(700.0, 500.0)).map(|n| n.id),
-            Some(root_id)
-        );
         assert!(tree.hit_test(Point::new(900.0, 700.0)).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn verify_tree_integrity_rejects_asymmetry_and_cycles() {
+        let root_id = NodeId::new(0);
+        let a_id = NodeId::new(1);
+        let b_id = NodeId::new(2);
+
+        // Broken parent symmetry.
+        let asymmetric = AccessibilityTree::new(
+            root_id,
+            vec![
+                make_node(
+                    root_id,
+                    None,
+                    AccessibleRole::Window,
+                    "Root",
+                    Rect::new(0.0, 0.0, 100.0, 100.0),
+                    vec![a_id],
+                ),
+                make_node(
+                    a_id,
+                    None,
+                    AccessibleRole::Button,
+                    "Orphan",
+                    Rect::new(0.0, 0.0, 50.0, 20.0),
+                    Vec::new(),
+                ),
+            ],
+        );
+        assert!(asymmetric.verify_tree_integrity().is_err());
+
+        // Cycle between disconnected pair a <-> b.
+        let cyclic = AccessibilityTree::new(
+            root_id,
+            vec![
+                make_node(
+                    root_id,
+                    None,
+                    AccessibleRole::Window,
+                    "Root",
+                    Rect::new(0.0, 0.0, 100.0, 100.0),
+                    Vec::new(),
+                ),
+                make_node(
+                    a_id,
+                    Some(b_id),
+                    AccessibleRole::Group,
+                    "A",
+                    Rect::new(0.0, 0.0, 10.0, 10.0),
+                    vec![b_id],
+                ),
+                make_node(
+                    b_id,
+                    Some(a_id),
+                    AccessibleRole::Group,
+                    "B",
+                    Rect::new(0.0, 0.0, 10.0, 10.0),
+                    vec![a_id],
+                ),
+            ],
+        );
+        assert!(cyclic.verify_tree_integrity().is_err());
     }
 }

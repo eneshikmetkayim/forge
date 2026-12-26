@@ -1,6 +1,6 @@
 //! Safe `#![forbid(unsafe_code)]` Windows UI Automation query helpers backed by `forge-win32`.
 
-pub use forge_win32::{UiaControlKind, UiaSnapshot};
+pub use forge_win32::{UiaControlKind, UiaFragmentRecord, UiaSnapshot};
 
 /// Returns `true` when one or more Windows UI Automation clients (such as Narrator) are
 /// actively listening for UIA accessibility events.

@@ -39,6 +39,7 @@
 #![deny(missing_docs)]
 
 pub mod accessibility;
+pub mod animation;
 pub mod draw;
 pub mod geometry;
 pub mod input;
@@ -47,6 +48,7 @@ pub mod scroll;
 pub mod text_edit;
 
 pub use accessibility::{AccessibilityTree, AccessibleNode, AccessibleRole};
+pub use animation::{AnimationClock, AnimationTimeline, Easing, ScalarTween};
 pub use draw::{DisplayList, DrawCommand, TextAlign, TextStyleId};
 pub use geometry::{Color, CornerRadius, Edges, Point, Rect, Size};
 pub use input::{InputState, InteractiveNode, KeyEvent, Modifiers, PointerEvent, UiEvent};
@@ -54,5 +56,5 @@ pub use layout::{
     ComputedLayout, CrossAlign, EstimatedTextMeasurer, InteractionMode, LayoutEngine, LayoutEntry,
     LayoutKind, LayoutStyle, Length, NodeId, TextMeasurer, UiNode, UiTree,
 };
-pub use scroll::{ScrollState, ScrollThumbMetrics};
+pub use scroll::{ScrollState, ScrollThumbMetrics, VirtualListViewport, VisibleRange};
 pub use text_edit::{Clipboard, MockClipboard, TextEditState};

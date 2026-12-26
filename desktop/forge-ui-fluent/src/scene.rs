@@ -7,11 +7,11 @@ use forge_ui_core::{
     AccessibilityTree, AccessibleNode, AccessibleRole, Color, ComputedLayout, CornerRadius,
     CrossAlign, DisplayList, DrawCommand, Edges, InputState, InteractionMode, InteractiveNode,
     LayoutEngine, LayoutStyle, Length, NodeId, Point, Rect, ScrollState, Size, TextAlign,
-    TextMeasurer, UiTree,
+    TextMeasurer, UiTree, VirtualListViewport, VisibleRange,
 };
 
 use crate::theme::{FluentCornerRadius, FluentSpacing, FluentTheme, TextStyle};
-use crate::widget::{BadgeTone, ButtonVariant, ButtonVisualState, Widget};
+use crate::widget::{BadgeTone, ButtonVariant, ButtonVisualState, VirtualItemProvider, Widget};
 
 const SCROLLBAR_RESERVE_WIDTH: f32 = 12.0;
 const SCROLLBAR_TRACK_WIDTH: f32 = 6.0;
@@ -33,6 +33,64 @@ pub struct ScrollViewMetrics {
     pub state: ScrollState,
 }
 
+/// Layout, viewport, and row hit-testing metrics captured for a compiled [`Widget::ListView`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ListViewMetrics {
+    /// Layout node identifier of the virtualized list view.
+    pub node_id: NodeId,
+    /// Registered stable key (or `"list_view"` if unkeyed).
+    pub key: String,
+    /// Viewport bounding rectangle in DIPs.
+    pub rect: Rect,
+    /// Total logical item count.
+    pub total_items: usize,
+    /// Fixed height of each row in DIPs.
+    pub item_height: f32,
+    /// Clamped vertical scroll offset in DIPs.
+    pub scroll_offset_y: f32,
+    /// Overscan row buffer count.
+    pub overscan: usize,
+    /// Computed O(visible) materialized row range.
+    pub visible: VisibleRange,
+    /// Selected logical row index, if any.
+    pub selected_index: Option<usize>,
+}
+
+impl ListViewMetrics {
+    /// Hit-tests `point` (in viewport DIPs) against this list view, returning the logical
+    /// row index under the pointer if `point` lies inside the list bounds.
+    pub fn hit_test_point(&self, point: Point) -> Option<usize> {
+        if !self.rect.contains(point) {
+            return None;
+        }
+        let vp = VirtualListViewport::new(
+            self.total_items,
+            self.item_height,
+            self.rect.height,
+            self.scroll_offset_y,
+            self.overscan,
+        );
+        vp.hit_test_row(point.y - self.rect.y)
+    }
+
+    /// Returns the bounding rectangle in viewport DIPs for logical row `index` when it is
+    /// within the currently materialized `visible` range.
+    pub fn row_rect(&self, index: usize) -> Option<Rect> {
+        if index < self.visible.start || index >= self.visible.end {
+            return None;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let offset_rows = (index - self.visible.start) as f32;
+        let row_y = self.rect.y + self.visible.first_item_y + offset_rows * self.item_height;
+        Some(Rect::new(
+            self.rect.x + 4.0,
+            row_y + 1.0,
+            (self.rect.width - SCROLLBAR_RESERVE_WIDTH - 8.0).max(0.0),
+            (self.item_height - 2.0).max(0.0),
+        ))
+    }
+}
+
 /// Complete compiled frame output produced by [`build_scene`].
 #[derive(Debug, Clone)]
 pub struct BuiltScene {
@@ -46,6 +104,8 @@ pub struct BuiltScene {
     pub accessibility: AccessibilityTree,
     /// Scrollable regions compiled in this frame (paint order).
     pub scroll_views: Vec<ScrollViewMetrics>,
+    /// Virtualized list views compiled in this frame (paint order).
+    pub list_views: Vec<ListViewMetrics>,
     key_to_node: HashMap<String, NodeId>,
     node_to_key: HashMap<NodeId, String>,
 }
@@ -82,6 +142,19 @@ impl BuiltScene {
             .rev()
             .find(|view| view.rect.contains(point))
     }
+
+    /// Looks up compiled [`ListViewMetrics`] by `key`.
+    pub fn list_view_by_key(&self, key: &str) -> Option<&ListViewMetrics> {
+        self.list_views.iter().find(|view| view.key == key)
+    }
+
+    /// Finds the topmost [`ListViewMetrics`] containing `point`, if any.
+    pub fn list_view_at(&self, point: Point) -> Option<&ListViewMetrics> {
+        self.list_views
+            .iter()
+            .rev()
+            .find(|view| view.rect.contains(point))
+    }
 }
 
 /// Compiles `root_widget` into a [`BuiltScene`] for the given `viewport`, `theme`,
@@ -105,12 +178,14 @@ pub fn build_scene(
         widget_node_ids: &lower.widget_node_ids,
         modal_slots: &lower.modal_slots,
         cursor: 0,
+        next_synthetic_id: window_a11y_id.raw().saturating_add(1),
         layouts: &layouts,
         theme,
         input_state,
         text_measurer,
         display_list: DisplayList::new(),
         scroll_views: Vec::new(),
+        list_views: Vec::new(),
         a11y_nodes: Vec::new(),
     };
     emitter.display_list.clear_color(theme.canvas_bg);
@@ -119,6 +194,7 @@ pub fn build_scene(
     let mut all_a11y_nodes = Vec::with_capacity(emitter.a11y_nodes.len() + 1);
     all_a11y_nodes.push(AccessibleNode {
         id: window_a11y_id,
+        parent: None,
         role: AccessibleRole::Window,
         name: String::from("FORGE Application Window"),
         value: None,
@@ -126,13 +202,18 @@ pub fn build_scene(
         enabled: true,
         focused: false,
         checked: None,
+        selected: None,
+        position_in_set: None,
+        size_of_set: None,
         children: top_a11y_children,
     });
     all_a11y_nodes.extend(emitter.a11y_nodes);
 
-    let accessibility = AccessibilityTree::new(window_a11y_id, all_a11y_nodes);
+    let mut accessibility = AccessibilityTree::new(window_a11y_id, all_a11y_nodes);
+    accessibility.link_parents();
     let commands = emitter.display_list.into_vec();
     let scroll_views = emitter.scroll_views;
+    let list_views = emitter.list_views;
 
     BuiltScene {
         layouts,
@@ -140,6 +221,7 @@ pub fn build_scene(
         interactive_nodes,
         accessibility,
         scroll_views,
+        list_views,
         key_to_node: lower.key_to_node,
         node_to_key: lower.node_to_key,
     }
@@ -461,21 +543,7 @@ impl<'a> LowerContext<'a> {
                 key,
                 width,
                 ..
-            } => {
-                let interaction = if *enabled {
-                    InteractionMode::TextInput
-                } else {
-                    InteractionMode::Disabled
-                };
-                (
-                    LayoutStyle::leaf()
-                        .with_width(*width)
-                        .with_height(Length::Fixed(36.0))
-                        .with_min_size(160.0, 36.0)
-                        .with_interaction(interaction),
-                    key.as_deref(),
-                )
-            }
+            } => (textbox_layout_style(*enabled, *width), key.as_deref()),
             Widget::ToggleSwitch {
                 label,
                 on,
@@ -483,6 +551,7 @@ impl<'a> LowerContext<'a> {
                 off_label,
                 enabled,
                 key,
+                ..
             } => (
                 self.toggle_layout_style(
                     label,
@@ -491,6 +560,17 @@ impl<'a> LowerContext<'a> {
                     off_label.as_deref(),
                     *enabled,
                 ),
+                key.as_deref(),
+            ),
+            Widget::ListView {
+                viewport_height,
+                enabled,
+                width,
+                height,
+                key,
+                ..
+            } => (
+                listview_layout_style(*viewport_height, *enabled, *width, *height),
                 key.as_deref(),
             ),
             Widget::CheckBox {
@@ -599,16 +679,23 @@ struct EmitContext<'a> {
     widget_node_ids: &'a [NodeId],
     modal_slots: &'a HashMap<NodeId, ModalDialogNodes>,
     cursor: usize,
+    next_synthetic_id: u32,
     layouts: &'a ComputedLayout,
     theme: &'a FluentTheme,
     input_state: &'a InputState,
     text_measurer: &'a dyn TextMeasurer,
     display_list: DisplayList,
     scroll_views: Vec<ScrollViewMetrics>,
+    list_views: Vec<ListViewMetrics>,
     a11y_nodes: Vec<AccessibleNode>,
 }
 
 impl EmitContext<'_> {
+    fn alloc_synthetic_node_id(&mut self) -> NodeId {
+        let id = NodeId::new(self.next_synthetic_id);
+        self.next_synthetic_id = self.next_synthetic_id.saturating_add(1);
+        id
+    }
     /// Emits draw commands and accessibility nodes for `widget`, returning the
     /// [`NodeId`]s of accessible nodes contributed to the enclosing accessible parent.
     fn emit(&mut self, widget: &Widget) -> Vec<NodeId> {
@@ -658,7 +745,8 @@ impl EmitContext<'_> {
             Widget::TextBox { .. }
             | Widget::ToggleSwitch { .. }
             | Widget::CheckBox { .. }
-            | Widget::ModalDialog { .. } => self.emit_phase9b_control(node_id, rect, widget),
+            | Widget::ModalDialog { .. }
+            | Widget::ListView { .. } => self.emit_phase9b_control(node_id, rect, widget),
             Widget::Badge { label, tone } => self.emit_badge(node_id, rect, label, *tone),
             Widget::Divider { thickness } => {
                 let mid_y = rect.y + rect.height * 0.5;
@@ -711,6 +799,7 @@ impl EmitContext<'_> {
             Widget::ToggleSwitch {
                 label,
                 on,
+                thumb_progress,
                 on_label,
                 off_label,
                 enabled,
@@ -720,9 +809,34 @@ impl EmitContext<'_> {
                 rect,
                 label,
                 *on,
+                *thumb_progress,
                 on_label.as_deref(),
                 off_label.as_deref(),
                 *enabled,
+            ),
+            Widget::ListView {
+                total_items,
+                item_height,
+                overscan,
+                scroll_offset_y,
+                selected_index,
+                hovered_index,
+                item_provider,
+                enabled,
+                key,
+                ..
+            } => self.emit_list_view(
+                node_id,
+                rect,
+                *total_items,
+                *item_height,
+                *overscan,
+                *scroll_offset_y,
+                *selected_index,
+                *hovered_index,
+                item_provider,
+                *enabled,
+                key.as_deref(),
             ),
             Widget::CheckBox {
                 label,
@@ -763,6 +877,7 @@ impl EmitContext<'_> {
         let child_ids = self.emit_children(children);
         self.a11y_nodes.push(AccessibleNode {
             id: node_id,
+            parent: None,
             role: AccessibleRole::Group,
             name: key.unwrap_or("Card").to_owned(),
             value: None,
@@ -770,6 +885,9 @@ impl EmitContext<'_> {
             enabled: true,
             focused: false,
             checked: None,
+            selected: None,
+            position_in_set: None,
+            size_of_set: None,
             children: child_ids,
         });
         vec![node_id]
@@ -793,6 +911,7 @@ impl EmitContext<'_> {
         );
         self.a11y_nodes.push(AccessibleNode {
             id: node_id,
+            parent: None,
             role: AccessibleRole::Text,
             name: content.to_owned(),
             value: None,
@@ -800,6 +919,9 @@ impl EmitContext<'_> {
             enabled: true,
             focused: false,
             checked: None,
+            selected: None,
+            position_in_set: None,
+            size_of_set: None,
             children: Vec::new(),
         });
         vec![node_id]
@@ -816,6 +938,7 @@ impl EmitContext<'_> {
         self.emit_button(node_id, rect, label, variant, enabled);
         self.a11y_nodes.push(AccessibleNode {
             id: node_id,
+            parent: None,
             role: AccessibleRole::Button,
             name: label.to_owned(),
             value: None,
@@ -823,6 +946,9 @@ impl EmitContext<'_> {
             enabled,
             focused: self.input_state.is_focused(node_id) && enabled,
             checked: None,
+            selected: None,
+            position_in_set: None,
+            size_of_set: None,
             children: Vec::new(),
         });
         vec![node_id]
@@ -847,6 +973,7 @@ impl EmitContext<'_> {
         );
         self.a11y_nodes.push(AccessibleNode {
             id: node_id,
+            parent: None,
             role: AccessibleRole::Text,
             name: label.to_owned(),
             value: None,
@@ -854,6 +981,9 @@ impl EmitContext<'_> {
             enabled: true,
             focused: false,
             checked: None,
+            selected: None,
+            position_in_set: None,
+            size_of_set: None,
             children: Vec::new(),
         });
         vec![node_id]
@@ -871,6 +1001,7 @@ impl EmitContext<'_> {
         }
         self.a11y_nodes.push(AccessibleNode {
             id: node_id,
+            parent: None,
             role: AccessibleRole::ProgressBar,
             name: String::from("Progress"),
             value: Some(format!("{:.0}%", (progress * 100.0).round())),
@@ -878,6 +1009,9 @@ impl EmitContext<'_> {
             enabled: true,
             focused: false,
             checked: None,
+            selected: None,
+            position_in_set: None,
+            size_of_set: None,
             children: Vec::new(),
         });
         vec![node_id]
@@ -950,6 +1084,7 @@ impl EmitContext<'_> {
 
         self.a11y_nodes.push(AccessibleNode {
             id: node_id,
+            parent: None,
             role: AccessibleRole::ScrollArea,
             name: scroll_key,
             value: Some(format!(
@@ -960,6 +1095,9 @@ impl EmitContext<'_> {
             enabled: true,
             focused: false,
             checked: None,
+            selected: None,
+            position_in_set: None,
+            size_of_set: None,
             children: child_ids,
         });
         vec![node_id]
@@ -1061,6 +1199,7 @@ impl EmitContext<'_> {
         };
         self.a11y_nodes.push(AccessibleNode {
             id: node_id,
+            parent: None,
             role: AccessibleRole::TextInput,
             name: accessible_name,
             value: Some(text.to_owned()),
@@ -1068,6 +1207,9 @@ impl EmitContext<'_> {
             enabled,
             focused,
             checked: None,
+            selected: None,
+            position_in_set: None,
+            size_of_set: None,
             children: Vec::new(),
         });
         vec![node_id]
@@ -1080,6 +1222,7 @@ impl EmitContext<'_> {
         rect: Rect,
         label: &str,
         on: bool,
+        thumb_progress: Option<f32>,
         on_label: Option<&str>,
         off_label: Option<&str>,
         enabled: bool,
@@ -1093,7 +1236,12 @@ impl EmitContext<'_> {
         let track_rect = Rect::new(rect.x + 2.0, track_y, track_w, track_h);
         let track_radius = CornerRadius::uniform(track_h * 0.5);
 
-        let (track_fill, track_stroke, thumb_color) = toggle_colors(on, enabled, state, self.theme);
+        let progress = thumb_progress.map_or(if on { 1.0 } else { 0.0 }, |v| v.clamp(0.0, 1.0));
+        let (off_fill, off_stroke, off_thumb) = toggle_colors(false, enabled, state, self.theme);
+        let (on_fill, _, on_thumb) = toggle_colors(true, enabled, state, self.theme);
+        let track_fill = off_fill.lerp(on_fill, progress);
+        let thumb_color = off_thumb.lerp(on_thumb, progress);
+        let track_stroke = if progress < 0.5 { off_stroke } else { None };
 
         self.display_list
             .fill_rounded_rect(track_rect, track_radius, track_fill);
@@ -1103,11 +1251,9 @@ impl EmitContext<'_> {
         }
 
         let thumb_size = 12.0;
-        let thumb_x = if on {
-            track_rect.right() - thumb_size - 4.0
-        } else {
-            track_rect.left() + 4.0
-        };
+        let off_x = track_rect.left() + 4.0;
+        let on_x = track_rect.right() - thumb_size - 4.0;
+        let thumb_x = off_x + (on_x - off_x) * progress;
         let thumb_rect = Rect::new(
             thumb_x,
             track_rect.top() + (track_h - thumb_size) * 0.5,
@@ -1157,6 +1303,7 @@ impl EmitContext<'_> {
         };
         self.a11y_nodes.push(AccessibleNode {
             id: node_id,
+            parent: None,
             role: AccessibleRole::ToggleSwitch,
             name: label.to_owned(),
             value: Some(state_text.to_owned()),
@@ -1164,9 +1311,298 @@ impl EmitContext<'_> {
             enabled,
             focused,
             checked: Some(on),
+            selected: None,
+            position_in_set: None,
+            size_of_set: None,
             children: Vec::new(),
         });
         vec![node_id]
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_list_view(
+        &mut self,
+        node_id: NodeId,
+        rect: Rect,
+        total_items: usize,
+        item_height: f32,
+        overscan: usize,
+        scroll_offset_y: f32,
+        selected_index: Option<usize>,
+        hovered_index: Option<usize>,
+        item_provider: &VirtualItemProvider,
+        enabled: bool,
+        key: Option<&str>,
+    ) -> Vec<NodeId> {
+        let focused = enabled && self.input_state.is_focused(node_id);
+        let vp = VirtualListViewport::new(
+            total_items,
+            item_height,
+            rect.height,
+            scroll_offset_y,
+            overscan,
+        );
+        let visible = vp.visible_range();
+        let scroll_state = vp.scroll_state();
+
+        let radius = FluentCornerRadius::card();
+        self.display_list
+            .fill_rounded_rect(rect, radius, self.theme.control_fill);
+        self.display_list.stroke_rounded_rect(
+            rect,
+            radius,
+            if focused {
+                self.theme.focus_ring
+            } else {
+                self.theme.card_stroke
+            },
+            if focused { 1.5 } else { 1.0 },
+        );
+
+        let inner_clip = rect.inset(Edges::all(1.0));
+        self.display_list.push_clip(inner_clip);
+
+        let row_width = (rect.width - SCROLLBAR_RESERVE_WIDTH - 8.0).max(0.0);
+        let mut child_a11y_ids = Vec::with_capacity(visible.len());
+
+        for row_idx in visible.indices() {
+            #[allow(clippy::cast_precision_loss)]
+            let row_y =
+                rect.y + visible.first_item_y + ((row_idx - visible.start) as f32) * item_height;
+            let row_rect = Rect::new(
+                rect.x + 4.0,
+                row_y + 1.0,
+                row_width,
+                (item_height - 2.0).max(0.0),
+            );
+            let row_state = if selected_index == Some(row_idx) {
+                ListRowVisualState::Selected
+            } else if hovered_index == Some(row_idx) {
+                ListRowVisualState::Hovered
+            } else {
+                ListRowVisualState::Normal
+            };
+            let item_a11y_id = self.emit_list_view_row(
+                node_id,
+                row_idx,
+                total_items,
+                row_rect,
+                ListRowFlags {
+                    state: row_state,
+                    list_focused: focused,
+                    enabled,
+                },
+                item_provider,
+            );
+            child_a11y_ids.push(item_a11y_id);
+        }
+
+        self.display_list.pop_clip();
+        self.emit_overlay_scrollbar(rect, scroll_state);
+
+        let list_key = key.unwrap_or("list_view").to_owned();
+        self.scroll_views.push(ScrollViewMetrics {
+            node_id,
+            key: list_key.clone(),
+            rect,
+            state: scroll_state,
+        });
+        self.list_views.push(ListViewMetrics {
+            node_id,
+            key: list_key.clone(),
+            rect,
+            total_items,
+            item_height,
+            scroll_offset_y: scroll_state.offset_y,
+            overscan,
+            visible,
+            selected_index,
+        });
+
+        let summary = selected_index.map_or_else(
+            || format!("{total_items} items"),
+            |sel| format!("Selected {} of {total_items}", sel + 1),
+        );
+        self.a11y_nodes.push(AccessibleNode {
+            id: node_id,
+            parent: None,
+            role: AccessibleRole::List,
+            name: list_key,
+            value: Some(summary),
+            bounds: rect,
+            enabled,
+            focused,
+            checked: None,
+            selected: None,
+            position_in_set: None,
+            size_of_set: Some(total_items),
+            children: child_a11y_ids,
+        });
+        vec![node_id]
+    }
+
+    fn emit_list_view_row(
+        &mut self,
+        list_node_id: NodeId,
+        row_idx: usize,
+        total_items: usize,
+        row_rect: Rect,
+        flags: ListRowFlags,
+        item_provider: &VirtualItemProvider,
+    ) -> NodeId {
+        let row_radius = FluentCornerRadius::control();
+        match flags.state {
+            ListRowVisualState::Selected => {
+                self.display_list.fill_rounded_rect(
+                    row_rect,
+                    row_radius,
+                    self.theme.accent_fill.with_alpha(0.18),
+                );
+                let pill_h = (row_rect.height * 0.56).clamp(10.0, 20.0);
+                let pill_rect = Rect::new(
+                    row_rect.x + 2.0,
+                    row_rect.y + (row_rect.height - pill_h) * 0.5,
+                    3.0,
+                    pill_h,
+                );
+                self.display_list.fill_rounded_rect(
+                    pill_rect,
+                    CornerRadius::uniform(1.5),
+                    self.theme.accent_fill,
+                );
+            }
+            ListRowVisualState::Hovered => {
+                self.display_list.fill_rounded_rect(
+                    row_rect,
+                    row_radius,
+                    self.theme.control_fill_hover,
+                );
+            }
+            ListRowVisualState::Normal => {}
+        }
+
+        let item = item_provider.item(row_idx);
+        self.emit_list_row_text(row_rect, &item, flags);
+
+        let is_selected = matches!(flags.state, ListRowVisualState::Selected);
+        let item_a11y_id = self.alloc_synthetic_node_id();
+        self.a11y_nodes.push(AccessibleNode {
+            id: item_a11y_id,
+            parent: Some(list_node_id),
+            role: AccessibleRole::ListItem,
+            name: item.title,
+            value: item.subtitle,
+            bounds: row_rect,
+            enabled: flags.enabled,
+            focused: flags.list_focused && is_selected,
+            checked: None,
+            selected: Some(is_selected),
+            position_in_set: Some(row_idx + 1),
+            size_of_set: Some(total_items),
+            children: Vec::new(),
+        });
+        item_a11y_id
+    }
+
+    fn emit_list_row_text(
+        &mut self,
+        row_rect: Rect,
+        item: &crate::widget::VirtualItem,
+        flags: ListRowFlags,
+    ) {
+        let text_left = row_rect.x + 12.0;
+        let badge_reserve = if item.badge.is_some() { 96.0 } else { 0.0 };
+        let text_width = (row_rect.right() - text_left - badge_reserve - 8.0).max(0.0);
+        let title_color = if flags.enabled {
+            self.theme.text_primary
+        } else {
+            self.theme.text_disabled
+        };
+        let title_style = if matches!(flags.state, ListRowVisualState::Selected) {
+            TextStyle::BodyStrong.style_id()
+        } else {
+            TextStyle::Body.style_id()
+        };
+
+        if let Some(subtitle) = &item.subtitle {
+            let half_h = (row_rect.height * 0.5).max(12.0);
+            self.display_list.draw_text(
+                Rect::new(text_left, row_rect.y + 1.0, text_width, half_h),
+                &item.title,
+                title_style,
+                title_color,
+                TextAlign::Start,
+            );
+            self.display_list.draw_text(
+                Rect::new(
+                    text_left,
+                    row_rect.y + half_h - 1.0,
+                    text_width,
+                    (row_rect.height - half_h).max(10.0),
+                ),
+                subtitle,
+                TextStyle::Caption.style_id(),
+                self.theme.text_secondary,
+                TextAlign::Start,
+            );
+        } else {
+            self.display_list.draw_text(
+                Rect::new(text_left, row_rect.y, text_width, row_rect.height),
+                &item.title,
+                title_style,
+                title_color,
+                TextAlign::Start,
+            );
+        }
+
+        if let Some(badge) = &item.badge {
+            self.display_list.draw_text(
+                Rect::new(
+                    row_rect.right() - badge_reserve - 4.0,
+                    row_rect.y,
+                    badge_reserve,
+                    row_rect.height,
+                ),
+                badge,
+                TextStyle::Caption.style_id(),
+                self.theme.accent_fill,
+                TextAlign::End,
+            );
+        }
+    }
+
+    fn emit_overlay_scrollbar(&mut self, rect: Rect, scroll_state: ScrollState) {
+        if !scroll_state.can_scroll() {
+            return;
+        }
+        let track_x = rect.right() - SCROLLBAR_TRACK_WIDTH - 3.0;
+        let track_rect = Rect::new(
+            track_x,
+            rect.top() + 4.0,
+            SCROLLBAR_TRACK_WIDTH,
+            (rect.height - 8.0).max(0.0),
+        );
+        let track_radius = CornerRadius::uniform(SCROLLBAR_TRACK_WIDTH * 0.5);
+        self.display_list.fill_rounded_rect(
+            track_rect,
+            track_radius,
+            self.theme.progress_track.with_alpha(0.45),
+        );
+        if let Some(thumb) =
+            scroll_state.thumb_metrics(track_rect.height, SCROLLBAR_MIN_THUMB_HEIGHT)
+        {
+            let thumb_rect = Rect::new(
+                track_rect.x,
+                track_rect.y + thumb.thumb_offset,
+                track_rect.width,
+                thumb.thumb_height,
+            );
+            self.display_list.fill_rounded_rect(
+                thumb_rect,
+                track_radius,
+                self.theme.text_secondary.with_alpha(0.75),
+            );
+        }
     }
 
     fn emit_check_box(
@@ -1248,6 +1684,7 @@ impl EmitContext<'_> {
 
         self.a11y_nodes.push(AccessibleNode {
             id: node_id,
+            parent: None,
             role: AccessibleRole::CheckBox,
             name: label.to_owned(),
             value: None,
@@ -1255,6 +1692,9 @@ impl EmitContext<'_> {
             enabled,
             focused,
             checked: Some(checked),
+            selected: None,
+            position_in_set: None,
+            size_of_set: None,
             children: Vec::new(),
         });
         vec![node_id]
@@ -1323,49 +1763,30 @@ impl EmitContext<'_> {
         if let (Some(sec_id), Some(sec_label)) = (slots.secondary, secondary_label)
             && let Some(sec_rect) = self.layouts.rect(sec_id)
         {
-            self.emit_button(sec_id, sec_rect, sec_label, ButtonVariant::Standard, true);
-            let sec_focused = self.input_state.is_focused(sec_id);
-            any_focused |= sec_focused;
-            self.a11y_nodes.push(AccessibleNode {
-                id: sec_id,
-                role: AccessibleRole::Button,
-                name: sec_label.to_owned(),
-                value: None,
-                bounds: sec_rect,
-                enabled: true,
-                focused: sec_focused,
-                checked: None,
-                children: Vec::new(),
-            });
+            any_focused |= self.emit_modal_action_button(
+                slots.card,
+                sec_id,
+                sec_rect,
+                sec_label,
+                ButtonVariant::Standard,
+            );
             dialog_children.push(sec_id);
         }
 
         if let Some(pri_rect) = self.layouts.rect(slots.primary) {
-            self.emit_button(
+            any_focused |= self.emit_modal_action_button(
+                slots.card,
                 slots.primary,
                 pri_rect,
                 primary_label,
                 ButtonVariant::Accent,
-                true,
             );
-            let pri_focused = self.input_state.is_focused(slots.primary);
-            any_focused |= pri_focused;
-            self.a11y_nodes.push(AccessibleNode {
-                id: slots.primary,
-                role: AccessibleRole::Button,
-                name: primary_label.to_owned(),
-                value: None,
-                bounds: pri_rect,
-                enabled: true,
-                focused: pri_focused,
-                checked: None,
-                children: Vec::new(),
-            });
             dialog_children.push(slots.primary);
         }
 
         self.a11y_nodes.push(AccessibleNode {
             id: slots.card,
+            parent: None,
             role: AccessibleRole::Dialog,
             name: title.to_owned(),
             value: Some(body.to_owned()),
@@ -1373,9 +1794,40 @@ impl EmitContext<'_> {
             enabled: true,
             focused: any_focused,
             checked: None,
+            selected: None,
+            position_in_set: None,
+            size_of_set: None,
             children: dialog_children,
         });
         vec![slots.card]
+    }
+
+    fn emit_modal_action_button(
+        &mut self,
+        dialog_id: NodeId,
+        button_id: NodeId,
+        rect: Rect,
+        label: &str,
+        variant: ButtonVariant,
+    ) -> bool {
+        self.emit_button(button_id, rect, label, variant, true);
+        let focused = self.input_state.is_focused(button_id);
+        self.a11y_nodes.push(AccessibleNode {
+            id: button_id,
+            parent: Some(dialog_id),
+            role: AccessibleRole::Button,
+            name: label.to_owned(),
+            value: None,
+            bounds: rect,
+            enabled: true,
+            focused,
+            checked: None,
+            selected: None,
+            position_in_set: None,
+            size_of_set: None,
+            children: Vec::new(),
+        });
+        focused
     }
 
     fn emit_button(
@@ -1456,6 +1908,46 @@ impl EmitContext<'_> {
             .measure_text(prefix, style_id, f32::INFINITY)
             .width
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListRowVisualState {
+    Normal,
+    Hovered,
+    Selected,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ListRowFlags {
+    state: ListRowVisualState,
+    list_focused: bool,
+    enabled: bool,
+}
+
+fn textbox_layout_style(enabled: bool, width: Length) -> LayoutStyle {
+    let interaction = if enabled {
+        InteractionMode::TextInput
+    } else {
+        InteractionMode::Disabled
+    };
+    LayoutStyle::leaf()
+        .with_width(width)
+        .with_height(Length::Fixed(36.0))
+        .with_min_size(160.0, 36.0)
+        .with_interaction(interaction)
+}
+
+fn listview_layout_style(
+    viewport_height: f32,
+    enabled: bool,
+    width: Length,
+    height: Length,
+) -> LayoutStyle {
+    LayoutStyle::leaf()
+        .with_width(width)
+        .with_height(height)
+        .with_min_size(180.0, viewport_height.max(32.0))
+        .with_interaction(enabled_focusable(enabled))
 }
 
 fn enabled_focusable(enabled: bool) -> InteractionMode {
@@ -1805,5 +2297,108 @@ mod tests {
                 input.handle_pointer(PointerEvent::Up(rect.center()), &initial.interactive_nodes);
             assert!(!events.iter().any(|ev| matches!(ev, UiEvent::Activated(_))));
         }
+    }
+
+    #[test]
+    fn virtualized_list_view_25k_rows_proves_strict_o_visible_bounds() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::widget::ListViewState;
+
+        let provider_calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&provider_calls);
+
+        let mut list_state = ListViewState::new(25_000, 32.0, 320.0);
+        list_state.overscan = 2;
+        list_state.set_scroll_offset(12_500.0 * 32.0);
+        list_state.select(Some(12_500));
+
+        let root = Widget::list_view_labels(
+            list_state.total_items,
+            list_state.item_height,
+            list_state.viewport_height,
+            list_state.scroll_offset_y,
+            move |idx| {
+                calls_ref.fetch_add(1, Ordering::Relaxed);
+                format!("Row #{}", idx + 1)
+            },
+        )
+        .overscan(list_state.overscan)
+        .selected_index(list_state.selected_index)
+        .key("huge_list");
+
+        let theme = FluentTheme::dark();
+        let input = InputState::new();
+        let scene = build_scene(
+            &root,
+            Size::new(640.0, 320.0),
+            &theme,
+            &input,
+            &EstimatedTextMeasurer,
+        );
+
+        let metrics = scene.list_view_by_key("huge_list");
+        assert!(metrics.is_some());
+        if let Some(m) = metrics {
+            assert_eq!(m.visible.start, 12_498);
+            assert_eq!(m.visible.end, 12_512);
+            assert_eq!(m.visible.len(), 14);
+        }
+
+        // Strict O(visible) proof: provider calls, ListItem nodes, and DrawCommands are
+        // bounded by visible rows + 2*overscan, NEVER proportional to 25,000.
+        assert_eq!(provider_calls.load(Ordering::Relaxed), 14);
+
+        let list_items = scene
+            .accessibility
+            .fragments_by_role(AccessibleRole::ListItem);
+        assert!(
+            list_items.len() <= 16,
+            "expected <= 16 materialized ListItem nodes, got {}",
+            list_items.len()
+        );
+        assert_eq!(list_items.len(), 14);
+
+        assert!(
+            scene.commands.len() < 120,
+            "expected < 120 DrawCommands for 25,000-row ListView, got {}",
+            scene.commands.len()
+        );
+
+        // Tree integrity & set-position metadata ("Row 12,501 of 25,000").
+        assert!(scene.accessibility.verify_tree_integrity().is_ok());
+        let selected_node = list_items.iter().find(|n| n.selected == Some(true));
+        assert!(selected_node.is_some());
+        if let Some(sel) = selected_node {
+            assert_eq!(sel.name, "Row #12501");
+            assert_eq!(sel.position_in_set, Some(12_501));
+            assert_eq!(sel.size_of_set, Some(25_000));
+            assert!(sel.parent.is_some());
+        }
+    }
+
+    #[test]
+    fn list_view_state_supports_click_and_keyboard_navigation() {
+        use forge_ui_core::{KeyEvent, Modifiers};
+
+        use crate::widget::ListViewState;
+
+        let mut state = ListViewState::new(10_000, 32.0, 256.0);
+        // Click row at local_y = 80.0 (row index 2).
+        assert_eq!(state.handle_click(80.0), Some(2));
+        assert_eq!(state.selected_index, Some(2));
+
+        // Down -> 3, Up -> 2, End -> 9_999, Home -> 0.
+        assert!(state.handle_key(KeyEvent::Down(Modifiers::NONE)));
+        assert_eq!(state.selected_index, Some(3));
+        assert!(state.handle_key(KeyEvent::Up(Modifiers::NONE)));
+        assert_eq!(state.selected_index, Some(2));
+        assert!(state.handle_key(KeyEvent::End(Modifiers::NONE)));
+        assert_eq!(state.selected_index, Some(9_999));
+        assert!(state.scroll_offset_y > 300_000.0);
+        assert!(state.handle_key(KeyEvent::Home(Modifiers::NONE)));
+        assert_eq!(state.selected_index, Some(0));
+        assert!(state.scroll_offset_y.abs() < f32::EPSILON);
     }
 }

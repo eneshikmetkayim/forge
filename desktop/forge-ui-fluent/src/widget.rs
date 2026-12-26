@@ -1,8 +1,11 @@
 //! Declarative Fluent 2 component builders (`Widget` and `ComponentTree`).
 
+use core::fmt;
+use std::sync::Arc;
+
 use forge_ui_core::{
-    Color, CrossAlign, Edges, InputState, Length, ScrollState, Size, TextAlign, TextEditState,
-    TextMeasurer,
+    Color, CrossAlign, Edges, InputState, KeyEvent, Length, ScrollState, Size, TextAlign,
+    TextEditState, TextMeasurer, VirtualListViewport, VisibleRange,
 };
 use serde::{Deserialize, Serialize};
 
@@ -88,6 +91,223 @@ impl TextTone {
             Self::Danger => theme.danger,
             Self::Custom(color) => color,
         }
+    }
+}
+
+/// Structured row content returned lazily for materialized rows of a virtualized
+/// [`Widget::ListView`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VirtualItem {
+    /// Primary row title.
+    pub title: String,
+    /// Optional secondary subtitle displayed alongside the title.
+    pub subtitle: Option<String>,
+    /// Optional compact trailing badge text.
+    pub badge: Option<String>,
+}
+
+impl VirtualItem {
+    /// Creates a [`VirtualItem`] with the given `title`.
+    pub fn new(title: impl Into<String>) -> Self {
+        Self {
+            title: title.into(),
+            subtitle: None,
+            badge: None,
+        }
+    }
+
+    /// Attaches a secondary subtitle to this row item.
+    #[must_use]
+    pub fn subtitle(mut self, text: impl Into<String>) -> Self {
+        self.subtitle = Some(text.into());
+        self
+    }
+
+    /// Attaches a trailing badge caption to this row item.
+    #[must_use]
+    pub fn badge(mut self, text: impl Into<String>) -> Self {
+        self.badge = Some(text.into());
+        self
+    }
+}
+
+/// Shareable lazy item provider invoked strictly for visible rows of a [`Widget::ListView`].
+#[derive(Clone)]
+pub struct VirtualItemProvider {
+    func: Arc<dyn Fn(usize) -> VirtualItem + Send + Sync>,
+}
+
+impl VirtualItemProvider {
+    /// Creates a [`VirtualItemProvider`] from a structured row closure.
+    pub fn new<F>(func: F) -> Self
+    where
+        F: Fn(usize) -> VirtualItem + Send + Sync + 'static,
+    {
+        Self {
+            func: Arc::new(func),
+        }
+    }
+
+    /// Creates a [`VirtualItemProvider`] from a plain string label closure.
+    pub fn from_labels<F>(func: F) -> Self
+    where
+        F: Fn(usize) -> String + Send + Sync + 'static,
+    {
+        Self::new(move |idx| VirtualItem::new(func(idx)))
+    }
+
+    /// Materializes the [`VirtualItem`] at logical row `index`.
+    pub fn item(&self, index: usize) -> VirtualItem {
+        (self.func)(index)
+    }
+}
+
+impl fmt::Debug for VirtualItemProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("VirtualItemProvider(..)")
+    }
+}
+
+impl PartialEq for VirtualItemProvider {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.func, &other.func)
+    }
+}
+
+/// Deterministic controller state for a virtualized [`Widget::ListView`], handling
+/// O(1) viewport scrolling, pointer click row selection, and keyboard `Up`/`Down`/`Home`/`End`
+/// navigation with automatic scroll-into-view clamping.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ListViewState {
+    /// Total logical item count.
+    pub total_items: usize,
+    /// Fixed height of each row in DIPs.
+    pub item_height: f32,
+    /// Viewport height in DIPs.
+    pub viewport_height: f32,
+    /// Extra buffer rows materialized above and below the visible window.
+    pub overscan: usize,
+    /// Current vertical scroll offset in DIPs.
+    pub scroll_offset_y: f32,
+    /// Currently selected logical row index, if any.
+    pub selected_index: Option<usize>,
+    /// Currently hovered logical row index, if any.
+    pub hovered_index: Option<usize>,
+}
+
+impl ListViewState {
+    /// Creates a new [`ListViewState`] with default `overscan = 2` and no initial selection.
+    pub fn new(total_items: usize, item_height: f32, viewport_height: f32) -> Self {
+        Self {
+            total_items,
+            item_height: item_height.max(1.0),
+            viewport_height: viewport_height.max(1.0),
+            overscan: 2,
+            scroll_offset_y: 0.0,
+            selected_index: None,
+            hovered_index: None,
+        }
+    }
+
+    /// Returns the [`VirtualListViewport`] matching this state.
+    pub fn viewport(&self) -> VirtualListViewport {
+        VirtualListViewport::new(
+            self.total_items,
+            self.item_height,
+            self.viewport_height,
+            self.scroll_offset_y,
+            self.overscan,
+        )
+    }
+
+    /// Computes the active O(visible) [`VisibleRange`].
+    pub fn visible_range(&self) -> VisibleRange {
+        self.viewport().visible_range()
+    }
+
+    /// Updates `scroll_offset_y`, clamping cleanly into `[0.0, max_scroll_offset()]`.
+    pub fn set_scroll_offset(&mut self, offset_y: f32) {
+        self.scroll_offset_y = offset_y;
+        self.scroll_offset_y = self.viewport().clamped_scroll_offset();
+    }
+
+    /// Advances `scroll_offset_y` by `delta_y` DIPs (positive scrolls down) and returns
+    /// the clamped offset.
+    pub fn scroll_by(&mut self, delta_y: f32) -> f32 {
+        let mut state = self.viewport().scroll_state();
+        let next = state.scroll_by(delta_y);
+        self.scroll_offset_y = next;
+        next
+    }
+
+    /// Selects `index` (clamped to `< total_items`), returning `true` if selection changed.
+    pub fn select(&mut self, index: Option<usize>) -> bool {
+        let clamped = index.filter(|&i| i < self.total_items);
+        if self.selected_index == clamped {
+            false
+        } else {
+            self.selected_index = clamped;
+            true
+        }
+    }
+
+    /// Ensures logical row `index` is visible inside the viewport by minimally adjusting
+    /// `scroll_offset_y`.
+    pub fn ensure_visible(&mut self, index: usize) {
+        if self.total_items == 0 || index >= self.total_items {
+            return;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let row_top = (index as f64) * f64::from(self.item_height);
+        let row_bottom = row_top + f64::from(self.item_height);
+        let view_top = f64::from(self.viewport().clamped_scroll_offset());
+        let view_bottom = view_top + f64::from(self.viewport_height);
+
+        #[allow(clippy::cast_possible_truncation)]
+        if row_top < view_top {
+            self.set_scroll_offset(row_top as f32);
+        } else if row_bottom > view_bottom {
+            self.set_scroll_offset((row_bottom - f64::from(self.viewport_height)).max(0.0) as f32);
+        }
+    }
+
+    /// Hit-tests a pointer click at viewport-local `local_y` DIPs, selects the hit row,
+    /// and returns the selected row index if any.
+    pub fn handle_click(&mut self, local_y: f32) -> Option<usize> {
+        let row = self.viewport().hit_test_row(local_y)?;
+        self.selected_index = Some(row);
+        self.ensure_visible(row);
+        Some(row)
+    }
+
+    /// Updates keyboard selection on `Up`, `Down`, `Home`, and `End` keys, automatically
+    /// scrolling the newly selected row into view. Returns `true` if state changed.
+    pub fn handle_key(&mut self, key: KeyEvent) -> bool {
+        if self.total_items == 0 {
+            return false;
+        }
+        let last = self.total_items - 1;
+        let next = match key {
+            KeyEvent::Down(_) => match self.selected_index {
+                None => Some(0),
+                Some(i) => Some((i + 1).min(last)),
+            },
+            KeyEvent::Up(_) => match self.selected_index {
+                None => Some(0),
+                Some(i) => Some(i.saturating_sub(1)),
+            },
+            KeyEvent::Home(_) => Some(0),
+            KeyEvent::End(_) => Some(last),
+            _ => return false,
+        };
+
+        let prev_sel = self.selected_index;
+        let prev_scroll = self.scroll_offset_y;
+        self.selected_index = next;
+        if let Some(row) = next {
+            self.ensure_visible(row);
+        }
+        self.selected_index != prev_sel || (self.scroll_offset_y - prev_scroll).abs() > f32::EPSILON
     }
 }
 
@@ -215,6 +435,8 @@ pub enum Widget {
         label: String,
         /// Current binary toggle state (`true` = On, `false` = Off).
         on: bool,
+        /// Optional animated thumb interpolation factor (`0.0` = Off, `1.0` = On).
+        thumb_progress: Option<f32>,
         /// Optional caption appended when toggled on (defaults to `"On"`).
         on_label: Option<String>,
         /// Optional caption appended when toggled off (defaults to `"Off"`).
@@ -273,6 +495,34 @@ pub enum Widget {
         height: f32,
         /// Width sizing behavior.
         width: Length,
+    },
+    /// O(visible) virtualized Fluent 2 list view supporting 10,000+ logical rows while
+    /// materializing strictly `start..end` draw commands and `ListItem` accessibility nodes.
+    ListView {
+        /// Total logical number of rows in the list.
+        total_items: usize,
+        /// Fixed height of each row in DIPs.
+        item_height: f32,
+        /// Visible viewport height in DIPs.
+        viewport_height: f32,
+        /// Number of overscan buffer rows above and below the visible window.
+        overscan: usize,
+        /// Current vertical scroll offset in DIPs.
+        scroll_offset_y: f32,
+        /// Currently selected logical row index, if any.
+        selected_index: Option<usize>,
+        /// Currently hovered logical row index, if any.
+        hovered_index: Option<usize>,
+        /// Lazy O(1) item provider invoked strictly for materialized rows in `start..end`.
+        item_provider: VirtualItemProvider,
+        /// Whether the list accepts pointer and keyboard interaction.
+        enabled: bool,
+        /// Width sizing behavior.
+        width: Length,
+        /// Height sizing behavior.
+        height: Length,
+        /// Optional stable lookup/scroll/selection key.
+        key: Option<String>,
     },
     /// Flexible empty spacer consuming remaining axis space.
     Spacer {
@@ -380,11 +630,88 @@ impl Widget {
         Self::ToggleSwitch {
             label: label.into(),
             on,
+            thumb_progress: None,
             on_label: Some(String::from("On")),
             off_label: Some(String::from("Off")),
             enabled: true,
             key: None,
         }
+    }
+
+    /// Creates an enabled O(visible) virtualized [`Widget::ListView`] driven by a
+    /// structured [`VirtualItem`] provider closure.
+    pub fn list_view<F>(
+        total_items: usize,
+        item_height: f32,
+        viewport_height: f32,
+        scroll_offset_y: f32,
+        item_provider: F,
+    ) -> Self
+    where
+        F: Fn(usize) -> VirtualItem + Send + Sync + 'static,
+    {
+        let safe_view_h = viewport_height.max(1.0);
+        Self::ListView {
+            total_items,
+            item_height: item_height.max(1.0),
+            viewport_height: safe_view_h,
+            overscan: 2,
+            scroll_offset_y,
+            selected_index: None,
+            hovered_index: None,
+            item_provider: VirtualItemProvider::new(item_provider),
+            enabled: true,
+            width: Length::Fill,
+            height: Length::Fixed(safe_view_h),
+            key: None,
+        }
+    }
+
+    /// Creates an enabled O(visible) virtualized [`Widget::ListView`] driven by a plain
+    /// `Fn(usize) -> String` label provider.
+    pub fn list_view_labels<F>(
+        total_items: usize,
+        item_height: f32,
+        viewport_height: f32,
+        scroll_offset_y: f32,
+        label_provider: F,
+    ) -> Self
+    where
+        F: Fn(usize) -> String + Send + Sync + 'static,
+    {
+        let safe_view_h = viewport_height.max(1.0);
+        Self::ListView {
+            total_items,
+            item_height: item_height.max(1.0),
+            viewport_height: safe_view_h,
+            overscan: 2,
+            scroll_offset_y,
+            selected_index: None,
+            hovered_index: None,
+            item_provider: VirtualItemProvider::from_labels(label_provider),
+            enabled: true,
+            width: Length::Fill,
+            height: Length::Fixed(safe_view_h),
+            key: None,
+        }
+    }
+
+    /// Creates an enabled O(visible) virtualized [`Widget::ListView`] configured directly
+    /// from a [`ListViewState`].
+    pub fn list_view_from_state<F>(state: &ListViewState, item_provider: F) -> Self
+    where
+        F: Fn(usize) -> VirtualItem + Send + Sync + 'static,
+    {
+        Self::list_view(
+            state.total_items,
+            state.item_height,
+            state.viewport_height,
+            state.scroll_offset_y,
+            item_provider,
+        )
+        .overscan(state.overscan)
+        .selected_index(state.selected_index)
+        .hovered_index(state.hovered_index)
     }
 
     /// Creates an enabled [`Widget::CheckBox`] with `label` and `checked` state.
@@ -499,6 +826,7 @@ impl Widget {
             | Self::Button { width, .. }
             | Self::TextBox { width, .. }
             | Self::ProgressBar { width, .. }
+            | Self::ListView { width, .. }
             | Self::Spacer { width, .. } => {
                 *width = value;
             }
@@ -515,6 +843,7 @@ impl Widget {
             | Self::Row { height, .. }
             | Self::ScrollView { height, .. }
             | Self::Card { height, .. }
+            | Self::ListView { height, .. }
             | Self::Spacer { height, .. } => {
                 *height = value;
             }
@@ -561,7 +890,8 @@ impl Widget {
             Self::Button { enabled, .. }
             | Self::TextBox { enabled, .. }
             | Self::ToggleSwitch { enabled, .. }
-            | Self::CheckBox { enabled, .. } => {
+            | Self::CheckBox { enabled, .. }
+            | Self::ListView { enabled, .. } => {
                 *enabled = value;
             }
             _ => {}
@@ -607,6 +937,43 @@ impl Widget {
         self
     }
 
+    /// Sets the deterministic animated thumb position (`0.0` = Off, `1.0` = On) on a
+    /// [`Widget::ToggleSwitch`].
+    #[must_use]
+    pub fn thumb_progress(mut self, progress: f32) -> Self {
+        if let Self::ToggleSwitch { thumb_progress, .. } = &mut self {
+            *thumb_progress = Some(progress.clamp(0.0, 1.0));
+        }
+        self
+    }
+
+    /// Sets the overscan row buffer count on a [`Widget::ListView`].
+    #[must_use]
+    pub fn overscan(mut self, rows: usize) -> Self {
+        if let Self::ListView { overscan, .. } = &mut self {
+            *overscan = rows;
+        }
+        self
+    }
+
+    /// Sets the selected logical row index on a [`Widget::ListView`].
+    #[must_use]
+    pub fn selected_index(mut self, index: Option<usize>) -> Self {
+        if let Self::ListView { selected_index, .. } = &mut self {
+            *selected_index = index;
+        }
+        self
+    }
+
+    /// Sets the hovered logical row index on a [`Widget::ListView`].
+    #[must_use]
+    pub fn hovered_index(mut self, index: Option<usize>) -> Self {
+        if let Self::ListView { hovered_index, .. } = &mut self {
+            *hovered_index = index;
+        }
+        self
+    }
+
     /// Attaches a stable lookup/action key to a widget.
     #[must_use]
     pub fn key(mut self, value: impl Into<String>) -> Self {
@@ -617,7 +984,8 @@ impl Widget {
             | Self::ToggleSwitch { key, .. }
             | Self::CheckBox { key, .. }
             | Self::ScrollView { key, .. }
-            | Self::ModalDialog { key, .. } => {
+            | Self::ModalDialog { key, .. }
+            | Self::ListView { key, .. } => {
                 *key = Some(value.into());
             }
             _ => {}

@@ -2,8 +2,8 @@
 
 use forge_foundation::{Result, WorkspaceInfo};
 use forge_win32::{
-    CornerStyle, Direct2DContext, DpiInfo, FrameContent, FrameStats, HwndRenderer, Win32Window,
-    WindowConfig, WindowSize, WindowVisibility,
+    BackdropMaterial, BackdropStatus, CornerStyle, Direct2DContext, DpiInfo, FrameContent,
+    FrameStats, HwndRenderer, Win32Window, WindowConfig, WindowSize, WindowVisibility,
 };
 
 use crate::probe::{PlatformProbe, WindowsEnvironment};
@@ -18,6 +18,7 @@ pub struct WindowBuilder {
     visibility: WindowVisibility,
     theme: Option<SurfaceTheme>,
     corners: CornerStyle,
+    backdrop: BackdropMaterial,
     resizable: bool,
 }
 
@@ -31,6 +32,7 @@ impl WindowBuilder {
             visibility: WindowVisibility::Visible,
             theme: None,
             corners: CornerStyle::Rounded,
+            backdrop: BackdropMaterial::None,
             resizable: true,
         }
     }
@@ -71,6 +73,13 @@ impl WindowBuilder {
         self
     }
 
+    /// Requests a Windows 11 DWM system backdrop (`None`, `Mica`, `MicaAlt`, or `Acrylic`).
+    #[must_use]
+    pub const fn backdrop(mut self, material: BackdropMaterial) -> Self {
+        self.backdrop = material;
+        self
+    }
+
     /// Controls whether the window border allows interactive resizing.
     #[must_use]
     pub const fn resizable(mut self, resizable: bool) -> Self {
@@ -98,6 +107,7 @@ impl WindowBuilder {
             visibility: self.visibility,
             titlebar: surface_theme.titlebar_appearance(),
             corners: self.corners,
+            backdrop: self.backdrop,
             resizable: self.resizable,
         };
 
@@ -155,6 +165,19 @@ impl AppWindow {
     /// Returns whether DWM accepted the Windows 11 rounded-corners attribute.
     pub const fn rounded_corners_applied(&self) -> bool {
         self.window.rounded_corners_applied()
+    }
+
+    /// Returns the most recent Windows 11 DWM system backdrop status.
+    pub fn backdrop_status(&self) -> BackdropStatus {
+        self.window.backdrop_status()
+    }
+
+    /// Updates the Windows 11 DWM system backdrop (`DWMWA_SYSTEMBACKDROP_TYPE`), degrading
+    /// gracefully to solid Fluent fill (`fallback_solid: true`) if unsupported.
+    pub fn set_backdrop(&mut self, material: BackdropMaterial) -> BackdropStatus {
+        let status = self.window.set_backdrop(material);
+        self.window.request_redraw();
+        status
     }
 
     /// Switches the window's active [`SurfaceTheme`] and updates the DWM titlebar chrome.
@@ -371,10 +394,17 @@ mod tests {
             .size(720, 460)
             .visibility(WindowVisibility::Hidden)
             .theme(SurfaceTheme::dark())
+            .backdrop(BackdropMaterial::Mica)
             .build()?;
 
         assert!(app.environment().is_windows_11());
         assert!(app.window_dpi()?.dpi() >= 96);
+        let initial_backdrop = app.backdrop_status();
+        assert_eq!(initial_backdrop.requested, BackdropMaterial::Mica);
+        assert_ne!(initial_backdrop.applied, initial_backdrop.fallback_solid);
+        let acrylic = app.set_backdrop(BackdropMaterial::Acrylic);
+        assert_eq!(acrylic.requested, BackdropMaterial::Acrylic);
+        assert_ne!(acrylic.applied, acrylic.fallback_solid);
 
         let frame1 = app.render_status_frame()?;
         assert_eq!(frame1.frames_rendered, 1);

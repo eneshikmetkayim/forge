@@ -51,8 +51,10 @@ pub use probe::{
     DpiInfo, STANDARD_DPI, SystemTheme, WindowsVersion, enable_per_monitor_dpi_awareness_v2,
     query_system_dpi, query_system_theme, query_window_dpi, query_windows_version,
 };
-pub use uia::{UiaControlKind, UiaSnapshot, uia_clients_are_listening, uia_control_type_id};
+pub use uia::{
+    UiaControlKind, UiaFragmentRecord, UiaSnapshot, uia_clients_are_listening, uia_control_type_id,
+};
 pub use window::{
-    CornerStyle, TitlebarAppearance, Win32Event, Win32Key, Win32Modifiers, Win32Window,
-    WindowConfig, WindowSize, WindowVisibility,
+    BackdropMaterial, BackdropStatus, CornerStyle, TitlebarAppearance, Win32Event, Win32Key,
+    Win32Modifiers, Win32Window, WindowConfig, WindowSize, WindowVisibility,
 };

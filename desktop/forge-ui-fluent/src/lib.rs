@@ -33,9 +33,12 @@ pub mod scene;
 pub mod theme;
 pub mod widget;
 
-pub use scene::{BuiltScene, ScrollViewMetrics, build_scene};
+pub use scene::{BuiltScene, ListViewMetrics, ScrollViewMetrics, build_scene};
 pub use theme::{
     FluentCornerRadius, FluentSpacing, FluentTheme, FontWeight, TextStyle, TextStyleMetrics,
     ThemeMode,
 };
-pub use widget::{BadgeTone, ButtonVariant, ButtonVisualState, ComponentTree, TextTone, Widget};
+pub use widget::{
+    BadgeTone, ButtonVariant, ButtonVisualState, ComponentTree, ListViewState, TextTone,
+    VirtualItem, VirtualItemProvider, Widget,
+};

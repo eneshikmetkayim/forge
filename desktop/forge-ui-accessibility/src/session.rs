@@ -1,8 +1,11 @@
 //! Live accessibility session tracking focus, value, toggle, and modal dialog changes
 //! and producing Windows UI Automation snapshots.
 
+use forge_foundation::{ErrorCode, ForgeError, Result};
 use forge_ui_core::{AccessibilityTree, AccessibleNode, AccessibleRole, NodeId};
-use forge_windows::{UiaControlKind, UiaSnapshot, uia_clients_are_listening, uia_control_type_id};
+use forge_windows::{
+    UiaControlKind, UiaFragmentRecord, UiaSnapshot, uia_clients_are_listening, uia_control_type_id,
+};
 use serde::{Deserialize, Serialize};
 
 /// Maps an OS-independent [`AccessibleRole`] to its Windows UI Automation [`UiaControlKind`].
@@ -18,6 +21,8 @@ pub const fn role_to_uia_control_kind(role: AccessibleRole) -> UiaControlKind {
         AccessibleRole::ProgressBar => UiaControlKind::ProgressBar,
         AccessibleRole::ScrollArea => UiaControlKind::ScrollArea,
         AccessibleRole::Dialog => UiaControlKind::Dialog,
+        AccessibleRole::List => UiaControlKind::List,
+        AccessibleRole::ListItem => UiaControlKind::ListItem,
     }
 }
 
@@ -69,6 +74,17 @@ pub enum AccessibilityEvent {
     DialogClosed {
         /// Previously active dialog title/name.
         name: String,
+    },
+    /// Selection changed on a [`AccessibleRole::ListItem`] fragment.
+    SelectionChanged {
+        /// Selected item node identifier.
+        node_id: NodeId,
+        /// Accessible name of the selected item.
+        name: String,
+        /// 1-based position within the logical list, if known.
+        position_in_set: Option<usize>,
+        /// Total logical size of the list, if known.
+        size_of_set: Option<usize>,
     },
 }
 
@@ -137,6 +153,55 @@ impl AccessibilitySession {
         self.update_count
     }
 
+    /// Returns the parent [`NodeId`] of `id` in the active tree, if any.
+    pub fn parent_of(&self, id: NodeId) -> Option<NodeId> {
+        self.tree.as_ref()?.parent_of(id)
+    }
+
+    /// Returns the first child [`NodeId`] of `id` in the active tree, if any.
+    pub fn first_child(&self, id: NodeId) -> Option<NodeId> {
+        self.tree.as_ref()?.first_child(id)
+    }
+
+    /// Returns the last child [`NodeId`] of `id` in the active tree, if any.
+    pub fn last_child(&self, id: NodeId) -> Option<NodeId> {
+        self.tree.as_ref()?.last_child(id)
+    }
+
+    /// Returns the next sibling [`NodeId`] of `id` in the active tree, if any.
+    pub fn next_sibling(&self, id: NodeId) -> Option<NodeId> {
+        self.tree.as_ref()?.next_sibling(id)
+    }
+
+    /// Returns the previous sibling [`NodeId`] of `id` in the active tree, if any.
+    pub fn prev_sibling(&self, id: NodeId) -> Option<NodeId> {
+        self.tree.as_ref()?.prev_sibling(id)
+    }
+
+    /// Returns all materialized child fragments matching `role` in the active tree.
+    pub fn fragments_by_role(&self, role: AccessibleRole) -> Vec<&AccessibleNode> {
+        self.tree
+            .as_ref()
+            .map_or_default(|tree| tree.fragments_by_role(role))
+    }
+
+    /// Verifies parent<->child symmetry, acyclicity, and set-position invariants on the
+    /// active [`AccessibilityTree`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] with [`ErrorCode::INTERNAL_INVARIANT`] if no tree has been
+    /// published yet or if structural validation fails.
+    pub fn verify_tree_integrity(&self) -> Result<()> {
+        let tree = self.tree.as_ref().ok_or_else(|| {
+            ForgeError::new(
+                ErrorCode::INTERNAL_INVARIANT,
+                "accessibility session has no published tree",
+            )
+        })?;
+        tree.verify_tree_integrity()
+    }
+
     /// Returns all accumulated [`AccessibilityEvent`] announcements.
     pub fn announcements(&self) -> &[AccessibilityEvent] {
         &self.announcements
@@ -174,18 +239,43 @@ impl AccessibilitySession {
     }
 
     /// Produces a [`UiaSnapshot`] suitable for publishing to `forge-windows` / `forge-win32`'s
-    /// `WM_GETOBJECT` UIA COM provider.
+    /// `WM_GETOBJECT` UIA COM provider, including materialized child-fragment hierarchy
+    /// records, parent links, and set-position metadata.
     pub fn to_uia_snapshot(&self) -> UiaSnapshot {
         let Some(tree) = &self.tree else {
             return UiaSnapshot::new(&self.window_title);
         };
         let focused = tree.focused_node();
+        let fragments: Vec<UiaFragmentRecord> = tree
+            .nodes
+            .iter()
+            .map(|node| UiaFragmentRecord {
+                node_id: node.id.raw(),
+                parent_id: node.parent.map(NodeId::raw),
+                kind: role_to_uia_control_kind(node.role),
+                name: node.name.clone(),
+                selected: node.selected,
+                position_in_set: node.position_in_set,
+                size_of_set: node.size_of_set,
+                child_count: node.children.len(),
+            })
+            .collect();
+        let child_fragment_count = tree
+            .nodes
+            .iter()
+            .filter(|node| node.id != tree.root)
+            .count();
+
         UiaSnapshot {
             window_name: self.window_title.clone(),
             focused_name: focused.map(|node| node.name.clone()),
             focused_kind: focused.map(|node| role_to_uia_control_kind(node.role)),
             focused_value: focused.and_then(|node| node.value.clone()),
+            focused_position_in_set: focused.and_then(|node| node.position_in_set),
+            focused_size_of_set: focused.and_then(|node| node.size_of_set),
             node_count: tree.len(),
+            child_fragment_count,
+            fragments,
             enabled: tree.root_node().is_none_or(|root| root.enabled),
         }
     }
@@ -244,6 +334,8 @@ const fn is_interactive_role(role: AccessibleRole) -> bool {
             | AccessibleRole::CheckBox
             | AccessibleRole::ToggleSwitch
             | AccessibleRole::Dialog
+            | AccessibleRole::List
+            | AccessibleRole::ListItem
     )
 }
 
@@ -291,6 +383,21 @@ fn diff_trees(
                     value: next_node.value.clone(),
                 });
             }
+            if prev_node.selected != next_node.selected && next_node.selected == Some(true) {
+                out.push(AccessibilityEvent::SelectionChanged {
+                    node_id: next_node.id,
+                    name: next_node.name.clone(),
+                    position_in_set: next_node.position_in_set,
+                    size_of_set: next_node.size_of_set,
+                });
+            }
+        } else if next_node.role == AccessibleRole::ListItem && next_node.selected == Some(true) {
+            out.push(AccessibilityEvent::SelectionChanged {
+                node_id: next_node.id,
+                name: next_node.name.clone(),
+                position_in_set: next_node.position_in_set,
+                size_of_set: next_node.size_of_set,
+            });
         }
     }
 
@@ -353,6 +460,7 @@ mod tests {
         let mut nodes = vec![
             AccessibleNode {
                 id: root_id,
+                parent: None,
                 role: AccessibleRole::Window,
                 name: String::from("FORGE Gallery"),
                 value: None,
@@ -360,10 +468,14 @@ mod tests {
                 enabled: true,
                 focused: false,
                 checked: None,
+                selected: None,
+                position_in_set: None,
+                size_of_set: None,
                 children,
             },
             AccessibleNode {
                 id: input_id,
+                parent: Some(root_id),
                 role: AccessibleRole::TextInput,
                 name: String::from("Message"),
                 value: Some(text_value.to_owned()),
@@ -371,10 +483,14 @@ mod tests {
                 enabled: true,
                 focused: focused_input,
                 checked: None,
+                selected: None,
+                position_in_set: None,
+                size_of_set: None,
                 children: Vec::new(),
             },
             AccessibleNode {
                 id: check_id,
+                parent: Some(root_id),
                 role: AccessibleRole::CheckBox,
                 name: String::from("Show Banner"),
                 value: None,
@@ -382,6 +498,9 @@ mod tests {
                 enabled: true,
                 focused: false,
                 checked: Some(checked),
+                selected: None,
+                position_in_set: None,
+                size_of_set: None,
                 children: Vec::new(),
             },
         ];
@@ -389,6 +508,7 @@ mod tests {
         if with_dialog {
             nodes.push(AccessibleNode {
                 id: dialog_id,
+                parent: Some(root_id),
                 role: AccessibleRole::Dialog,
                 name: String::from("Confirm"),
                 value: Some(String::from("Save changes?")),
@@ -396,6 +516,9 @@ mod tests {
                 enabled: true,
                 focused: false,
                 checked: None,
+                selected: None,
+                position_in_set: None,
+                size_of_set: None,
                 children: Vec::new(),
             });
         }
@@ -449,6 +572,14 @@ mod tests {
         assert_eq!(snap.focused_kind, Some(UiaControlKind::Edit));
         assert_eq!(snap.focused_value.as_deref(), Some("FORGE 9B"));
         assert_eq!(snap.node_count, 4);
+        assert_eq!(snap.child_fragment_count, 3);
+        assert_eq!(snap.fragments.len(), 4);
+        assert!(session.verify_tree_integrity().is_ok());
+        assert_eq!(session.parent_of(NodeId::new(1)), Some(NodeId::new(0)));
+        assert_eq!(session.first_child(NodeId::new(0)), Some(NodeId::new(1)));
+        assert_eq!(session.last_child(NodeId::new(0)), Some(NodeId::new(3)));
+        assert_eq!(session.next_sibling(NodeId::new(1)), Some(NodeId::new(2)));
+        assert_eq!(session.prev_sibling(NodeId::new(2)), Some(NodeId::new(1)));
 
         // Close dialog -> DialogClosed emitted.
         let close_events = session.update_tree(sample_tree(true, "FORGE 9B", true, false));
@@ -466,6 +597,8 @@ mod tests {
             role_to_uia_control_type_id(AccessibleRole::TextInput),
             50004
         );
+        assert_eq!(role_to_uia_control_type_id(AccessibleRole::ListItem), 50007);
+        assert_eq!(role_to_uia_control_type_id(AccessibleRole::List), 50008);
         assert_eq!(
             role_to_uia_control_type_id(AccessibleRole::ProgressBar),
             50012
