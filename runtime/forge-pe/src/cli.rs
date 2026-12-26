@@ -162,6 +162,18 @@ impl<'a> MetadataRoot<'a> {
 
         let flags = reader.read_u16("metadata root flags")?;
         let stream_count = usize::from(reader.read_u16("metadata root stream count")?);
+        // Each ECMA-335 stream header requires at least 12 bytes (offset + size + 4-byte padded name).
+        let min_stream_table_bytes = stream_count.saturating_mul(12);
+        if reader.remaining() < min_stream_table_bytes {
+            return Err(
+                ForgeError::metadata(155, "truncated metadata stream header table").with_context(
+                    format!(
+                        "stream_count={stream_count}, min_bytes={min_stream_table_bytes}, remaining={}",
+                        reader.remaining()
+                    ),
+                ),
+            );
+        }
 
         let mut streams = Vec::with_capacity(stream_count);
         for index in 0..stream_count {
@@ -428,6 +440,19 @@ mod tests {
             assert!(img.rva_to_offset(0x9000).is_err());
             assert!(img.slice_rva(0x2000, 0xFFFF).is_err());
         }
+
+        // Crafted BSJB header claiming u16::MAX streams in a tiny 32-byte buffer must be rejected
+        // immediately without allocating a 65,535-element Vec.
+        let mut tiny_stream_bomb = Vec::new();
+        tiny_stream_bomb.extend_from_slice(&METADATA_ROOT_SIGNATURE.to_le_bytes());
+        tiny_stream_bomb.extend_from_slice(&1u16.to_le_bytes());
+        tiny_stream_bomb.extend_from_slice(&1u16.to_le_bytes());
+        tiny_stream_bomb.extend_from_slice(&0u32.to_le_bytes());
+        tiny_stream_bomb.extend_from_slice(&4u32.to_le_bytes());
+        tiny_stream_bomb.extend_from_slice(b"v4\0\0");
+        tiny_stream_bomb.extend_from_slice(&0u16.to_le_bytes());
+        tiny_stream_bomb.extend_from_slice(&u16::MAX.to_le_bytes());
+        assert!(MetadataRoot::parse(&tiny_stream_bomb).is_err());
     }
 
     #[test]

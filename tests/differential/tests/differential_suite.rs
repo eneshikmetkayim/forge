@@ -3007,3 +3007,328 @@ fn diff_23_real_windows_kernel32_pinvoke_debug_and_release() -> Result<(), Box<d
     }
     Ok(())
 }
+
+const PHASE11A_ASYNC_CHAINED_TASK_T_CS: &str = r#"using System;
+using System.Threading.Tasks;
+
+namespace DiffAsyncTaskT
+{
+    public static class Program
+    {
+        public static async Task<int> LeafDoubleAsync(int x)
+        {
+            int v = await Task.FromResult(x);
+            return v * 2;
+        }
+
+        public static async Task<int> SumLoopAsync(int n)
+        {
+            int acc = await Task.FromResult(1);
+            for (int i = 1; i <= n; i++)
+            {
+                if ((i % 2) == 0)
+                {
+                    acc = acc + await LeafDoubleAsync(i);
+                }
+                else
+                {
+                    acc = acc + await Task.FromResult(i + 3);
+                }
+            }
+            int bonus = await LeafDoubleAsync(acc);
+            return acc + bonus;
+        }
+
+        public static async Task<string> BuildPipelineAsync(int count)
+        {
+            string head = await Task.FromResult("HEAD");
+            string acc = head;
+            for (int i = 0; i < count; i++)
+            {
+                string step = await Task.FromResult("-" + i.ToString());
+                acc = acc + step;
+            }
+            int score = await SumLoopAsync(count + 2);
+            string tail = await Task.FromResult(":SCORE=" + score.ToString());
+            return acc + tail;
+        }
+
+        public static int Main()
+        {
+            Task<int> numTask = SumLoopAsync(6);
+            Console.Write("numCompleted=");
+            Console.WriteLine(numTask.IsCompleted);
+            Console.Write("numOk=");
+            Console.WriteLine(numTask.IsCompletedSuccessfully);
+            Console.Write("numFaulted=");
+            Console.WriteLine(numTask.IsFaulted);
+            int num = numTask.Result;
+            Console.Write("num=");
+            Console.WriteLine(num);
+
+            Task<string> strTask = BuildPipelineAsync(4);
+            string summary = strTask.GetAwaiter().GetResult();
+            Console.WriteLine(summary);
+
+            return (num == 129 && summary == "HEAD-0-1-2-3:SCORE=129") ? 0 : 11;
+        }
+    }
+}
+"#;
+
+const PHASE11A_ASYNC_VOID_TASK_CS: &str = r#"using System;
+using System.Threading.Tasks;
+
+namespace DiffAsyncVoidTask
+{
+    public class Ledger
+    {
+        public int Steps;
+        public int Balance;
+        public string Trace;
+
+        public Ledger()
+        {
+            Steps = 0;
+            Balance = 10;
+            Trace = "INIT";
+        }
+    }
+
+    public static class Program
+    {
+        public static async Task DepositAsync(Ledger ledger, int amount, string tag)
+        {
+            await Task.CompletedTask;
+            int delta = await Task.FromResult(amount);
+            ledger.Balance = ledger.Balance + delta;
+            ledger.Steps = ledger.Steps + 1;
+            ledger.Trace = ledger.Trace + ">" + tag;
+        }
+
+        public static async Task RunWorkflowAsync(Ledger ledger)
+        {
+            await Task.CompletedTask;
+            await DepositAsync(ledger, 25, "A");
+            await Task.CompletedTask;
+            await DepositAsync(ledger, 15, "B");
+            await DepositAsync(ledger, -5, "C");
+            await Task.CompletedTask;
+        }
+
+        public static int Main()
+        {
+            Ledger ledger = new Ledger();
+            Task workflow = RunWorkflowAsync(ledger);
+            workflow.Wait();
+
+            Console.Write("completed=");
+            Console.WriteLine(workflow.IsCompleted);
+            Console.Write("ok=");
+            Console.WriteLine(workflow.IsCompletedSuccessfully);
+            Console.Write("faulted=");
+            Console.WriteLine(workflow.IsFaulted);
+            Console.Write("steps=");
+            Console.WriteLine(ledger.Steps);
+            Console.Write("balance=");
+            Console.WriteLine(ledger.Balance);
+            Console.Write("trace=");
+            Console.WriteLine(ledger.Trace);
+
+            Task completed = Task.CompletedTask;
+            completed.GetAwaiter().GetResult();
+            Console.Write("completedTask=");
+            Console.WriteLine(completed.IsCompletedSuccessfully);
+
+            return (ledger.Steps == 3 && ledger.Balance == 45) ? 0 : 12;
+        }
+    }
+}
+"#;
+
+const PHASE11A_ASYNC_EXCEPTIONS_CS: &str = r#"using System;
+using System.Threading.Tasks;
+
+namespace DiffAsyncExceptions
+{
+    public class AsyncPipelineException : InvalidOperationException
+    {
+        public int Stage;
+
+        public AsyncPipelineException(string message, int stage) : base(message)
+        {
+            Stage = stage;
+        }
+    }
+
+    public static class Program
+    {
+        public static async Task<int> FailingIntAsync(int stage)
+        {
+            await Task.CompletedTask;
+            int computed = await Task.FromResult(stage * 10);
+            if (computed > 0)
+            {
+                throw new AsyncPipelineException("stage-failed-" + stage.ToString(), stage);
+            }
+            return computed;
+        }
+
+        public static async Task FailingVoidAsync()
+        {
+            await Task.CompletedTask;
+            await Task.FromException(new InvalidOperationException("void-fault"));
+        }
+
+        public static async Task<int> CatchingWrapperAsync()
+        {
+            int outcome = 0;
+            try
+            {
+                outcome = await FailingIntAsync(4);
+            }
+            catch (AsyncPipelineException ex)
+            {
+                Console.Write("caught-sub=");
+                Console.Write(ex.Message);
+                Console.Write(",stage=");
+                Console.WriteLine(ex.Stage);
+                outcome = ex.Stage * 100;
+            }
+            finally
+            {
+                Console.WriteLine("finally-wrapper");
+            }
+
+            try
+            {
+                await FailingVoidAsync();
+            }
+            catch (InvalidOperationException ex)
+            {
+                Console.Write("caught-void=");
+                Console.WriteLine(ex.Message);
+                outcome = outcome + 7;
+            }
+            finally
+            {
+                Console.WriteLine("finally-void");
+            }
+
+            try
+            {
+                int x = await Task.FromException<int>(new InvalidOperationException("from-ex-t"));
+                outcome = outcome + x;
+            }
+            catch (InvalidOperationException ex)
+            {
+                Console.Write("caught-from-ex=");
+                Console.WriteLine(ex.Message);
+                outcome = outcome + 2;
+            }
+
+            return outcome;
+        }
+
+        public static int Main()
+        {
+            int result = CatchingWrapperAsync().GetAwaiter().GetResult();
+            Console.Write("result=");
+            Console.WriteLine(result);
+
+            Task<int> rawFaulted = FailingIntAsync(2);
+            Console.Write("rawFaulted=");
+            Console.WriteLine(rawFaulted.IsFaulted);
+            Console.Write("rawCompleted=");
+            Console.WriteLine(rawFaulted.IsCompleted);
+            Console.Write("rawSuccess=");
+            Console.WriteLine(rawFaulted.IsCompletedSuccessfully);
+
+            int aggCaught = 0;
+            try
+            {
+                rawFaulted.Wait();
+            }
+            catch (AggregateException)
+            {
+                aggCaught = 1;
+                Console.WriteLine("caught-aggregate");
+            }
+
+            return (result == 409 && aggCaught == 1) ? 0 : 13;
+        }
+    }
+}
+"#;
+
+#[test]
+fn diff_24_async_task_int_and_string_chained_state_machines_debug_and_release()
+-> Result<(), Box<dyn Error>> {
+    // Low GC threshold proves HeapObject::Task result tracing survives real GC cycles
+    // during both Debug (class) and Release (struct) async state-machine execution.
+    let gc_config = ExecutionConfig::new()
+        .with_max_steps(2_000_000)
+        .with_max_heap_objects(4_096)
+        .with_gc_collection_threshold(Some(32));
+    let runner = DifferentialRunner::new().with_config(gc_config);
+    for config in BuildConfiguration::all() {
+        let outcome = runner.compare_csharp_source(
+            "DiffAsyncTaskT",
+            PHASE11A_ASYNC_CHAINED_TASK_T_CS,
+            config,
+        )?;
+        assert_differential_parity(&outcome)?;
+        assert_eq!(outcome.dotnet_exit_code, 0);
+        assert!(outcome.forge_stdout.contains("HEAD-0-1-2-3:SCORE=129"));
+    }
+    Ok(())
+}
+
+#[test]
+fn diff_25_async_void_like_task_and_completed_task_debug_and_release() -> Result<(), Box<dyn Error>>
+{
+    let runner = DifferentialRunner::new();
+    for config in BuildConfiguration::all() {
+        let outcome = runner.compare_csharp_source(
+            "DiffAsyncVoidTask",
+            PHASE11A_ASYNC_VOID_TASK_CS,
+            config,
+        )?;
+        assert_differential_parity(&outcome)?;
+        assert_eq!(outcome.dotnet_exit_code, 0);
+        assert!(outcome.forge_stdout.contains("trace=INIT>A>B>C"));
+        assert!(outcome.forge_stdout.contains("balance=45"));
+    }
+    Ok(())
+}
+
+#[test]
+fn diff_26_async_await_exception_propagation_and_finally_debug_and_release()
+-> Result<(), Box<dyn Error>> {
+    let gc_config = ExecutionConfig::new()
+        .with_max_steps(2_000_000)
+        .with_max_heap_objects(4_096)
+        .with_gc_collection_threshold(Some(32));
+    let runner = DifferentialRunner::new().with_config(gc_config);
+    for config in BuildConfiguration::all() {
+        let outcome = runner.compare_csharp_source(
+            "DiffAsyncExceptions",
+            PHASE11A_ASYNC_EXCEPTIONS_CS,
+            config,
+        )?;
+        assert_differential_parity(&outcome)?;
+        assert_eq!(outcome.dotnet_exit_code, 0);
+        assert!(
+            outcome
+                .forge_stdout
+                .contains("caught-sub=stage-failed-4,stage=4")
+        );
+        assert!(outcome.forge_stdout.contains("finally-wrapper"));
+        assert!(outcome.forge_stdout.contains("caught-void=void-fault"));
+        assert!(outcome.forge_stdout.contains("finally-void"));
+        assert!(outcome.forge_stdout.contains("caught-from-ex=from-ex-t"));
+        assert!(outcome.forge_stdout.contains("caught-aggregate"));
+        assert!(outcome.forge_stdout.contains("result=409"));
+    }
+    Ok(())
+}

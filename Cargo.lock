@@ -159,8 +159,12 @@ dependencies = [
 name = "forge-differential"
 version = "0.1.0"
 dependencies = [
+ "forge-cil",
  "forge-clr",
+ "forge-cts",
  "forge-foundation",
+ "forge-metadata",
+ "forge-pe",
  "serde",
  "serde_json",
 ]

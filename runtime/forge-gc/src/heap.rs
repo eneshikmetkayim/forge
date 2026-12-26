@@ -3,7 +3,9 @@
 
 use forge_foundation::{ForgeError, Result};
 
-use crate::types::{ArrayElementKind, GcRef, HeapObject, ManagedValue, MethodHandle, TypeId};
+use crate::types::{
+    ArrayElementKind, GcRef, HeapObject, ManagedValue, MethodHandle, TaskState, TypeId,
+};
 
 /// Default maximum number of live objects allowed in [`GcHeap`].
 pub const DEFAULT_MAX_HEAP_OBJECTS: usize = 65_536;
@@ -452,6 +454,102 @@ impl GcHeap {
         }
     }
 
+    /// Allocates a managed `System.Threading.Tasks.Task` or `Task<T>` instance.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] in [`forge_foundation::ErrorDomain::Runtime`] if the heap
+    /// has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_task(
+        &mut self,
+        type_id: TypeId,
+        state: TaskState,
+        result: ManagedValue,
+        exception: Option<GcRef>,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::Task {
+            type_id,
+            state,
+            result,
+            exception,
+        })
+    }
+
+    /// Reads `(type_id, state, result, exception)` from the managed `Task` referenced by `r`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or is not a [`HeapObject::Task`].
+    pub fn task_info(&self, r: GcRef) -> Result<(TypeId, TaskState, ManagedValue, Option<GcRef>)> {
+        match self.get(r)? {
+            HeapObject::Task {
+                type_id,
+                state,
+                result,
+                exception,
+            } => Ok((*type_id, *state, *result, *exception)),
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a System.Threading.Tasks.Task"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Transitions the managed `Task` referenced by `r` to [`TaskState::Completed`] with
+    /// `result`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or is not a [`HeapObject::Task`].
+    pub fn complete_task(&mut self, r: GcRef, value: ManagedValue) -> Result<()> {
+        match self.get_mut(r)? {
+            HeapObject::Task {
+                state,
+                result,
+                exception,
+                ..
+            } => {
+                *state = TaskState::Completed;
+                *result = value;
+                *exception = None;
+                Ok(())
+            }
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a System.Threading.Tasks.Task"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Transitions the managed `Task` referenced by `r` to [`TaskState::Faulted`] with
+    /// `ex_ref`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or is not a [`HeapObject::Task`].
+    pub fn fault_task(&mut self, r: GcRef, ex_ref: GcRef) -> Result<()> {
+        match self.get_mut(r)? {
+            HeapObject::Task {
+                state,
+                result,
+                exception,
+                ..
+            } => {
+                *state = TaskState::Faulted;
+                *result = ManagedValue::Null;
+                *exception = Some(ex_ref);
+                Ok(())
+            }
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a System.Threading.Tasks.Task"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
     /// Reads `(type_id, value)` from a boxed value-type object referenced by `r`.
     ///
     /// # Errors
@@ -875,6 +973,16 @@ impl GcHeap {
                     }
                 }
             }
+            HeapObject::Task {
+                result, exception, ..
+            } => {
+                if let ManagedValue::Object(child) = result {
+                    out.push(*child);
+                }
+                if let Some(ex) = exception {
+                    out.push(*ex);
+                }
+            }
         }
     }
 }
@@ -1258,6 +1366,67 @@ mod tests {
         assert!(!heap.is_live(removed_key));
         assert!(!heap.is_live(removed_val));
         assert!(!heap.is_live(removed_label));
+        Ok(())
+    }
+
+    #[test]
+    fn traces_task_result_and_exception_across_gc_cycles() -> Result<()> {
+        let mut heap = GcHeap::new(
+            GcPolicy::new()
+                .with_max_heap_objects(1_024)
+                .with_collection_threshold(None),
+        );
+
+        let result_str = heap.alloc_string("async-result-payload")?;
+        let completed_task = heap.alloc_task(
+            TypeId::TASK_OF_T,
+            TaskState::Completed,
+            ManagedValue::Object(result_str),
+            None,
+        )?;
+
+        let ex_msg = heap.alloc_string("async-boom")?;
+        let ex_obj = heap.alloc_instance(
+            TypeId::INVALID_OPERATION_EXCEPTION,
+            vec![ManagedValue::Object(ex_msg)],
+        )?;
+        let faulted_task = heap.alloc_task(
+            TypeId::TASK_OF_T,
+            TaskState::Faulted,
+            ManagedValue::Null,
+            Some(ex_obj),
+        )?;
+
+        // Unreachable garbage task with its own string payload.
+        let dead_str = heap.alloc_string("unreachable-task-result")?;
+        let dead_task = heap.alloc_task(
+            TypeId::TASK_OF_T,
+            TaskState::Completed,
+            ManagedValue::Object(dead_str),
+            None,
+        )?;
+
+        assert_eq!(heap.trace_references(completed_task)?, vec![result_str]);
+        assert_eq!(heap.trace_references(faulted_task)?, vec![ex_obj]);
+
+        // Collect with only the two live tasks rooted:
+        // expected live: completed_task + result_str + faulted_task + ex_obj + ex_msg = 5
+        // expected reclaimed: dead_task + dead_str = 2
+        let report = heap.collect(&[completed_task, faulted_task])?;
+        assert_eq!(report.marked_objects, 5);
+        assert_eq!(report.reclaimed_objects, 2);
+        assert!(heap.is_live(result_str));
+        assert!(heap.is_live(ex_obj));
+        assert!(heap.is_live(ex_msg));
+        assert!(!heap.is_live(dead_task));
+        assert!(!heap.is_live(dead_str));
+
+        assert_eq!(heap.get_string(result_str)?, "async-result-payload");
+        assert_eq!(heap.get_string(ex_msg)?, "async-boom");
+        let (_, state, res, ex) = heap.task_info(faulted_task)?;
+        assert_eq!(state, TaskState::Faulted);
+        assert_eq!(res, ManagedValue::Null);
+        assert_eq!(ex, Some(ex_obj));
         Ok(())
     }
 }

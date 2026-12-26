@@ -163,12 +163,16 @@ pub enum Instruction {
     BleUn(i32),
     /// `0x37` / `0x44`: Branch if unsigned/unordered less-than (`blt.un.s` / `blt.un`).
     BltUn(i32),
+    /// `0x45`: Jump-table branch with `N` 4-byte signed deltas (`switch`).
+    Switch(u32),
 
     // --- Calls, fields, objects, casts, arrays, return ---
     /// `0x28`: Direct method call (`call`).
     Call(MetadataToken),
     /// `0x6F`: Virtual/late-bound method call (`callvirt`).
     CallVirt(MetadataToken),
+    /// `0x71`: Copy value type from managed address (`ldobj <typeTok>`).
+    LdObj(MetadataToken),
     /// `0x73`: Allocate object and invoke constructor (`newobj`).
     NewObj(MetadataToken),
     /// `0x74`: Cast object reference to target class (`castclass`).
@@ -177,12 +181,16 @@ pub enum Instruction {
     IsInst(MetadataToken),
     /// `0x7B`: Load instance field (`ldfld`).
     LdFld(MetadataToken),
+    /// `0x7C`: Load address of instance field (`ldflda`).
+    LdFldA(MetadataToken),
     /// `0x7D`: Store instance field (`stfld`).
     StFld(MetadataToken),
     /// `0x7E`: Load static field (`ldsfld`).
     LdSFld(MetadataToken),
     /// `0x80`: Store static field (`stsfld`).
     StSFld(MetadataToken),
+    /// `0x81`: Store value type to managed address (`stobj <typeTok>`).
+    StObj(MetadataToken),
     /// `0x8D`: Allocate zero-based 1D array (`newarr`).
     NewArr(MetadataToken),
     /// `0x8E`: Push length of zero-based 1D array (`ldlen`).
@@ -348,15 +356,19 @@ impl fmt::Display for Instruction {
             Self::BgtUn(d) => write!(f, "bgt.un {d:+}"),
             Self::BleUn(d) => write!(f, "ble.un {d:+}"),
             Self::BltUn(d) => write!(f, "blt.un {d:+}"),
+            Self::Switch(count) => write!(f, "switch ({count} targets)"),
             Self::Call(tok) => write!(f, "call {tok}"),
             Self::CallVirt(tok) => write!(f, "callvirt {tok}"),
+            Self::LdObj(tok) => write!(f, "ldobj {tok}"),
             Self::NewObj(tok) => write!(f, "newobj {tok}"),
             Self::CastClass(tok) => write!(f, "castclass {tok}"),
             Self::IsInst(tok) => write!(f, "isinst {tok}"),
             Self::LdFld(tok) => write!(f, "ldfld {tok}"),
+            Self::LdFldA(tok) => write!(f, "ldflda {tok}"),
             Self::StFld(tok) => write!(f, "stfld {tok}"),
             Self::LdSFld(tok) => write!(f, "ldsfld {tok}"),
             Self::StSFld(tok) => write!(f, "stsfld {tok}"),
+            Self::StObj(tok) => write!(f, "stobj {tok}"),
             Self::NewArr(tok) => write!(f, "newarr {tok}"),
             Self::LdLen => f.write_str("ldlen"),
             Self::LdElemI1 => f.write_str("ldelem.i1"),
@@ -438,6 +450,81 @@ impl DecodedInstruction {
             ))
         })?;
         Ok(Some(target))
+    }
+
+    /// Resolves all target byte offsets of a [`Instruction::Switch`] jump table from the
+    /// original method `code` slice (`offset + length + delta_i` for each entry).
+    ///
+    /// Returns `Ok(Vec::new())` for non-switch instructions.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] in [`forge_foundation::ErrorDomain::Cil`] if the switch table
+    /// is out of bounds or any branch target underflows below zero or overflows `usize`.
+    pub fn switch_targets(&self, code: &[u8]) -> Result<Vec<usize>> {
+        let Instruction::Switch(count) = self.instruction else {
+            return Ok(Vec::new());
+        };
+        let count_usize = usize::try_from(count).map_err(|_| {
+            ForgeError::cil(314, "switch target count exceeds platform usize")
+                .with_context(format!("offset=0x{:04X}, count={count}", self.offset))
+        })?;
+        let next_offset = self.offset.checked_add(self.length).ok_or_else(|| {
+            ForgeError::cil(310, "switch next-instruction offset overflow")
+                .with_context(format!("offset=0x{:04X}, len={}", self.offset, self.length))
+        })?;
+        let base = i64::try_from(next_offset).map_err(|_| {
+            ForgeError::cil(311, "switch base offset exceeds i64 range")
+                .with_context(format!("next_offset=0x{next_offset:04X}"))
+        })?;
+        let table_start = self.offset.checked_add(5).ok_or_else(|| {
+            ForgeError::cil(314, "switch table start offset overflow")
+                .with_context(format!("offset=0x{:04X}", self.offset))
+        })?;
+        let table_bytes = count_usize.checked_mul(4).ok_or_else(|| {
+            ForgeError::cil(314, "switch table byte length overflow")
+                .with_context(format!("offset=0x{:04X}, count={count}", self.offset))
+        })?;
+        let table_end = table_start.checked_add(table_bytes).ok_or_else(|| {
+            ForgeError::cil(314, "switch table end offset overflow")
+                .with_context(format!("offset=0x{:04X}, count={count}", self.offset))
+        })?;
+        let slice = code.get(table_start..table_end).ok_or_else(|| {
+            ForgeError::cil(
+                307,
+                format!(
+                    "truncated switch jump table ({count} targets) at offset 0x{:04X}",
+                    self.offset
+                ),
+            )
+            .with_context(format!(
+                "offset=0x{:04X}, need={table_bytes}, remaining={}",
+                self.offset,
+                code.len().saturating_sub(table_start)
+            ))
+        })?;
+
+        let (chunks, _) = slice.as_chunks::<4>();
+        let mut targets = Vec::with_capacity(chunks.len());
+        for (idx, chunk) in chunks.iter().enumerate() {
+            let delta = i32::from_le_bytes(*chunk);
+            let target_i64 = base.checked_add(i64::from(delta)).ok_or_else(|| {
+                ForgeError::cil(312, "switch branch target signed arithmetic overflow")
+                    .with_context(format!("base=0x{base:04X}, case={idx}, delta={delta}"))
+            })?;
+            let target = usize::try_from(target_i64).map_err(|_| {
+                ForgeError::cil(
+                    313,
+                    "switch branch target resolves to negative or out-of-range offset",
+                )
+                .with_context(format!(
+                    "instruction_offset=0x{:04X}, case={idx}, delta={delta}, target={target_i64}",
+                    self.offset
+                ))
+            })?;
+            targets.push(target);
+        }
+        Ok(targets)
     }
 }
 
@@ -617,6 +704,7 @@ impl CilDecoder {
             0x42 => (Instruction::BgtUn(read_i32(code, offset, 1, opcode)?), 5),
             0x43 => (Instruction::BleUn(read_i32(code, offset, 1, opcode)?), 5),
             0x44 => (Instruction::BltUn(read_i32(code, offset, 1, opcode)?), 5),
+            0x45 => decode_switch(code, offset)?,
 
             // Indirect managed-pointer load/store
             0x46 => (Instruction::LdIndI1, 1),
@@ -670,6 +758,7 @@ impl CilDecoder {
                 Instruction::CallVirt(read_token(code, offset, 1, opcode)?),
                 5,
             ),
+            0x71 => (Instruction::LdObj(read_token(code, offset, 1, opcode)?), 5),
             0x73 => (Instruction::NewObj(read_token(code, offset, 1, opcode)?), 5),
             0x74 => (
                 Instruction::CastClass(read_token(code, offset, 1, opcode)?),
@@ -677,9 +766,11 @@ impl CilDecoder {
             ),
             0x75 => (Instruction::IsInst(read_token(code, offset, 1, opcode)?), 5),
             0x7B => (Instruction::LdFld(read_token(code, offset, 1, opcode)?), 5),
+            0x7C => (Instruction::LdFldA(read_token(code, offset, 1, opcode)?), 5),
             0x7D => (Instruction::StFld(read_token(code, offset, 1, opcode)?), 5),
             0x7E => (Instruction::LdSFld(read_token(code, offset, 1, opcode)?), 5),
             0x80 => (Instruction::StSFld(read_token(code, offset, 1, opcode)?), 5),
+            0x81 => (Instruction::StObj(read_token(code, offset, 1, opcode)?), 5),
             0x8D => (Instruction::NewArr(read_token(code, offset, 1, opcode)?), 5),
             0x8E => (Instruction::LdLen, 1),
             0x90 => (Instruction::LdElemI1, 1),
@@ -734,6 +825,31 @@ impl CilDecoder {
             instruction,
         })
     }
+}
+
+fn decode_switch(code: &[u8], offset: usize) -> Result<(Instruction, usize)> {
+    let count_bytes = read_operand_slice(code, offset, 1, 4, "0x45")?;
+    let count = u32::from_le_bytes([
+        count_bytes[0],
+        count_bytes[1],
+        count_bytes[2],
+        count_bytes[3],
+    ]);
+    let count_usize = usize::try_from(count).map_err(|_| {
+        ForgeError::cil(314, "switch target count exceeds platform usize")
+            .with_context(format!("offset=0x{offset:04X}, count={count}"))
+    })?;
+    let table_bytes = count_usize.checked_mul(4).ok_or_else(|| {
+        ForgeError::cil(314, "switch jump table byte size overflow")
+            .with_context(format!("offset=0x{offset:04X}, count={count}"))
+    })?;
+    // Verify the full jump table fits within `code` without allocating.
+    let _ = read_operand_slice(code, offset, 5, table_bytes, "0x45")?;
+    let total_len = 5usize.checked_add(table_bytes).ok_or_else(|| {
+        ForgeError::cil(314, "switch instruction total length overflow")
+            .with_context(format!("offset=0x{offset:04X}, count={count}"))
+    })?;
+    Ok((Instruction::Switch(count), total_len))
 }
 
 fn decode_fe_prefixed(code: &[u8], offset: usize) -> Result<(Instruction, usize)> {
@@ -1192,6 +1308,48 @@ mod tests {
             assert_eq!(dec.instruction, exp);
             assert_ne!(dec.to_string(), "");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn decodes_switch_ldflda_ldobj_and_stobj_opcodes() -> Result<()> {
+        let field_tok = MetadataToken::from_raw(0x0400_0005);
+        let type_tok = MetadataToken::from_raw(0x0200_0003);
+
+        let mut code = vec![0x45]; // switch
+        code.extend_from_slice(&2u32.to_le_bytes()); // 2 targets
+        code.extend_from_slice(&0i32.to_le_bytes()); // case 0 -> next inst (offset 13)
+        code.extend_from_slice(&5i32.to_le_bytes()); // case 1 -> offset 18
+        code.push(0x7C);
+        code.extend_from_slice(&field_tok.raw().to_le_bytes()); // ldflda at offset 13 (len 5)
+        code.push(0x71);
+        code.extend_from_slice(&type_tok.raw().to_le_bytes()); // ldobj at offset 18 (len 5)
+        code.push(0x81);
+        code.extend_from_slice(&type_tok.raw().to_le_bytes()); // stobj at offset 23 (len 5)
+        code.push(0x2A); // ret
+
+        let decoded = CilDecoder::decode_all(&code)?;
+        assert_eq!(decoded.len(), 5);
+        assert_eq!(decoded[0].instruction, Instruction::Switch(2));
+        assert_eq!(decoded[0].length, 13);
+        assert_eq!(decoded[0].switch_targets(&code)?, vec![13, 18]);
+        assert_eq!(decoded[1].instruction, Instruction::LdFldA(field_tok));
+        assert_eq!(decoded[2].instruction, Instruction::LdObj(type_tok));
+        assert_eq!(decoded[3].instruction, Instruction::StObj(type_tok));
+        assert_eq!(decoded[4].instruction, Instruction::Ret);
+
+        // Overflowing switch count (0xFFFF_FFFF) and truncated switch tables fail cleanly.
+        let mut overflow_switch = vec![0x45];
+        overflow_switch.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(CilDecoder::decode_all(&overflow_switch).is_err());
+        assert!(CilDecoder::decode_all(&[0x45, 0x02, 0x00, 0x00, 0x00, 0x00]).is_err());
+
+        // Negative switch target resolves to Err without panicking.
+        let mut neg_switch = vec![0x45];
+        neg_switch.extend_from_slice(&1u32.to_le_bytes());
+        neg_switch.extend_from_slice(&(-100i32).to_le_bytes());
+        let neg_dec = CilDecoder::decode_all(&neg_switch)?;
+        assert!(neg_dec[0].switch_targets(&neg_switch).is_err());
         Ok(())
     }
 

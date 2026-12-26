@@ -41,7 +41,8 @@ pub fn default_object_to_string(ctx: &mut CoreLibContext<'_>, receiver: GcRef) -
         HeapObject::Instance { type_id, .. }
         | HeapObject::Delegate { type_id, .. }
         | HeapObject::List { type_id, .. }
-        | HeapObject::Dictionary { type_id, .. } => ctx.types.get(*type_id)?.full_name.clone(),
+        | HeapObject::Dictionary { type_id, .. }
+        | HeapObject::Task { type_id, .. } => ctx.types.get(*type_id)?.full_name.clone(),
         HeapObject::Boxed { type_id, value } => format_boxed_value(*type_id, *value),
         HeapObject::Array { element_kind, .. } => match element_kind {
             ArrayElementKind::Bool => String::from("System.Boolean[]"),
