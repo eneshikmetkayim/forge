@@ -57,6 +57,7 @@ mod runtime;
 pub use assembly::ManagedAssembly;
 pub use forge_interpreter::{
     BufferedHostIo, DEFAULT_MAX_CALL_DEPTH, DEFAULT_MAX_HEAP_OBJECTS, DEFAULT_MAX_STEPS,
-    ExecutionConfig, HeapId, HostIo, ManagedHeap, ManagedObject, StandardHostIo, Value,
+    ExecutionConfig, HeapId, HostIo, ManagedHeap, ManagedObject, PLATFORM_NEWLINE, StandardHostIo,
+    Value,
 };
 pub use runtime::{ExecutionResult, ForgeClrRuntime};

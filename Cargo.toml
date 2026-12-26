@@ -12,6 +12,7 @@ members = [
     "tools/forge-inspect",
     "tools/forge-run",
     "examples/native-window",
+    "tests/differential",
 ]
 
 [workspace.package]

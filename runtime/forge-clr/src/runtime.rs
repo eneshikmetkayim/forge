@@ -3,7 +3,8 @@
 
 use forge_foundation::{ForgeError, Result};
 use forge_interpreter::{
-    BufferedHostIo, ExecutionConfig, HostIo, Interpreter, ManagedHeap, StandardHostIo, Value,
+    BufferedHostIo, ExecutionConfig, HostIo, Interpreter, ManagedHeap, PLATFORM_NEWLINE,
+    StandardHostIo, Value,
 };
 use forge_metadata::{ElementType, Metadata, MetadataToken, MethodSig, TableId};
 use forge_pe::PeImage;
@@ -46,7 +47,7 @@ impl HostIo for TeeHostIo<'_> {
 
     fn write_stdout_line(&mut self, text: &str) -> Result<()> {
         self.captured.push_str(text);
-        self.captured.push('\n');
+        self.captured.push_str(PLATFORM_NEWLINE);
         self.inner.write_stdout_line(text)
     }
 }

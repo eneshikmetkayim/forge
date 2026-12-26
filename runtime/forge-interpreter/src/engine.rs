@@ -349,7 +349,11 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
             | Instruction::Bgt(_)
             | Instruction::Ble(_)
             | Instruction::Blt(_)
-            | Instruction::BneUn(_) => {
+            | Instruction::BneUn(_)
+            | Instruction::BgeUn(_)
+            | Instruction::BgtUn(_)
+            | Instruction::BleUn(_)
+            | Instruction::BltUn(_) => {
                 let target_index = require_branch_target(compiled_inst)?;
                 let frame = current_frame_mut(call_stack)?;
                 let rhs = frame.pop()?;
@@ -561,11 +565,27 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                     self.host_io.write_stdout_line(&val.to_string())?;
                     return Ok(());
                 }
+                ("System", "Console", "WriteLine", [ElementType::U4], ElementType::Void) => {
+                    let val = caller
+                        .pop()?
+                        .expect_i32("System.Console::WriteLine(uint32)")?;
+                    self.host_io
+                        .write_stdout_line(&val.cast_unsigned().to_string())?;
+                    return Ok(());
+                }
                 ("System", "Console", "WriteLine", [ElementType::I8], ElementType::Void) => {
                     let val = caller
                         .pop()?
                         .expect_i64("System.Console::WriteLine(int64)")?;
                     self.host_io.write_stdout_line(&val.to_string())?;
+                    return Ok(());
+                }
+                ("System", "Console", "WriteLine", [ElementType::U8], ElementType::Void) => {
+                    let val = caller
+                        .pop()?
+                        .expect_i64("System.Console::WriteLine(uint64)")?;
+                    self.host_io
+                        .write_stdout_line(&val.cast_unsigned().to_string())?;
                     return Ok(());
                 }
                 ("System", "Console", "WriteLine", [ElementType::Boolean], ElementType::Void) => {
@@ -587,9 +607,21 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                     self.host_io.write_stdout(&val.to_string())?;
                     return Ok(());
                 }
+                ("System", "Console", "Write", [ElementType::U4], ElementType::Void) => {
+                    let val = caller.pop()?.expect_i32("System.Console::Write(uint32)")?;
+                    self.host_io
+                        .write_stdout(&val.cast_unsigned().to_string())?;
+                    return Ok(());
+                }
                 ("System", "Console", "Write", [ElementType::I8], ElementType::Void) => {
                     let val = caller.pop()?.expect_i64("System.Console::Write(int64)")?;
                     self.host_io.write_stdout(&val.to_string())?;
+                    return Ok(());
+                }
+                ("System", "Console", "Write", [ElementType::U8], ElementType::Void) => {
+                    let val = caller.pop()?.expect_i64("System.Console::Write(uint64)")?;
+                    self.host_io
+                        .write_stdout(&val.cast_unsigned().to_string())?;
                     return Ok(());
                 }
                 ("System", "Console", "Write", [ElementType::Boolean], ElementType::Void) => {
@@ -637,6 +669,36 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                     combined.push_str(&s1);
                     combined.push_str(&s2);
                     combined.push_str(&s3);
+                    let id = self.heap.alloc_string(combined)?;
+                    caller.push(Value::ObjectRef(id))?;
+                    return Ok(());
+                }
+                (
+                    "System",
+                    "String",
+                    "Concat",
+                    [
+                        ElementType::String,
+                        ElementType::String,
+                        ElementType::String,
+                        ElementType::String,
+                    ],
+                    ElementType::String,
+                ) => {
+                    let s4_val = caller.pop()?;
+                    let s3_val = caller.pop()?;
+                    let s2_val = caller.pop()?;
+                    let s1_val = caller.pop()?;
+                    let s1 = self.extract_string_or_empty(s1_val, "System.String::Concat")?;
+                    let s2 = self.extract_string_or_empty(s2_val, "System.String::Concat")?;
+                    let s3 = self.extract_string_or_empty(s3_val, "System.String::Concat")?;
+                    let s4 = self.extract_string_or_empty(s4_val, "System.String::Concat")?;
+                    let mut combined =
+                        String::with_capacity(s1.len() + s2.len() + s3.len() + s4.len());
+                    combined.push_str(&s1);
+                    combined.push_str(&s2);
+                    combined.push_str(&s3);
+                    combined.push_str(&s4);
                     let id = self.heap.alloc_string(combined)?;
                     caller.push(Value::ObjectRef(id))?;
                     return Ok(());
@@ -1071,6 +1133,26 @@ fn eval_branch_condition(inst: Instruction, lhs: Value, rhs: Value, offset: usiz
         Instruction::Blt(_) => match (lhs, rhs) {
             (Value::I32(a), Value::I32(b)) => Ok(a < b),
             (Value::I64(a), Value::I64(b)) => Ok(a < b),
+            _ => Err(operand_type_error(inst, lhs, rhs, offset)),
+        },
+        Instruction::BgeUn(_) => match (lhs, rhs) {
+            (Value::I32(a), Value::I32(b)) => Ok(a.cast_unsigned() >= b.cast_unsigned()),
+            (Value::I64(a), Value::I64(b)) => Ok(a.cast_unsigned() >= b.cast_unsigned()),
+            _ => Err(operand_type_error(inst, lhs, rhs, offset)),
+        },
+        Instruction::BgtUn(_) => match (lhs, rhs) {
+            (Value::I32(a), Value::I32(b)) => Ok(a.cast_unsigned() > b.cast_unsigned()),
+            (Value::I64(a), Value::I64(b)) => Ok(a.cast_unsigned() > b.cast_unsigned()),
+            _ => Err(operand_type_error(inst, lhs, rhs, offset)),
+        },
+        Instruction::BleUn(_) => match (lhs, rhs) {
+            (Value::I32(a), Value::I32(b)) => Ok(a.cast_unsigned() <= b.cast_unsigned()),
+            (Value::I64(a), Value::I64(b)) => Ok(a.cast_unsigned() <= b.cast_unsigned()),
+            _ => Err(operand_type_error(inst, lhs, rhs, offset)),
+        },
+        Instruction::BltUn(_) => match (lhs, rhs) {
+            (Value::I32(a), Value::I32(b)) => Ok(a.cast_unsigned() < b.cast_unsigned()),
+            (Value::I64(a), Value::I64(b)) => Ok(a.cast_unsigned() < b.cast_unsigned()),
             _ => Err(operand_type_error(inst, lhs, rhs, offset)),
         },
         _ => Err(operand_type_error(inst, lhs, rhs, offset)),

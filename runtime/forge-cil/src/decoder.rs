@@ -107,6 +107,14 @@ pub enum Instruction {
     Blt(i32),
     /// `0x33` / `0x40`: Branch if not-equal / unordered (`bne.un.s` / `bne.un`).
     BneUn(i32),
+    /// `0x34` / `0x41`: Branch if unsigned/unordered greater-or-equal (`bge.un.s` / `bge.un`).
+    BgeUn(i32),
+    /// `0x35` / `0x42`: Branch if unsigned/unordered greater-than (`bgt.un.s` / `bgt.un`).
+    BgtUn(i32),
+    /// `0x36` / `0x43`: Branch if unsigned/unordered less-or-equal (`ble.un.s` / `ble.un`).
+    BleUn(i32),
+    /// `0x37` / `0x44`: Branch if unsigned/unordered less-than (`blt.un.s` / `blt.un`).
+    BltUn(i32),
 
     // --- Calls, fields, objects, return ---
     /// `0x28`: Direct method call (`call`).
@@ -139,7 +147,11 @@ impl Instruction {
             | Self::Bgt(d)
             | Self::Ble(d)
             | Self::Blt(d)
-            | Self::BneUn(d) => Some(d),
+            | Self::BneUn(d)
+            | Self::BgeUn(d)
+            | Self::BgtUn(d)
+            | Self::BleUn(d)
+            | Self::BltUn(d) => Some(d),
             _ => None,
         }
     }
@@ -192,6 +204,10 @@ impl fmt::Display for Instruction {
             Self::Ble(d) => write!(f, "ble {d:+}"),
             Self::Blt(d) => write!(f, "blt {d:+}"),
             Self::BneUn(d) => write!(f, "bne.un {d:+}"),
+            Self::BgeUn(d) => write!(f, "bge.un {d:+}"),
+            Self::BgtUn(d) => write!(f, "bgt.un {d:+}"),
+            Self::BleUn(d) => write!(f, "ble.un {d:+}"),
+            Self::BltUn(d) => write!(f, "blt.un {d:+}"),
             Self::Call(tok) => write!(f, "call {tok}"),
             Self::CallVirt(tok) => write!(f, "callvirt {tok}"),
             Self::NewObj(tok) => write!(f, "newobj {tok}"),
@@ -391,6 +407,22 @@ impl CilDecoder {
                 Instruction::BneUn(i32::from(read_i8(code, offset, 1, opcode)?)),
                 2,
             ),
+            0x34 => (
+                Instruction::BgeUn(i32::from(read_i8(code, offset, 1, opcode)?)),
+                2,
+            ),
+            0x35 => (
+                Instruction::BgtUn(i32::from(read_i8(code, offset, 1, opcode)?)),
+                2,
+            ),
+            0x36 => (
+                Instruction::BleUn(i32::from(read_i8(code, offset, 1, opcode)?)),
+                2,
+            ),
+            0x37 => (
+                Instruction::BltUn(i32::from(read_i8(code, offset, 1, opcode)?)),
+                2,
+            ),
 
             // Control flow: long branches (4-byte signed delta)
             0x38 => (Instruction::Br(read_i32(code, offset, 1, opcode)?), 5),
@@ -402,6 +434,10 @@ impl CilDecoder {
             0x3E => (Instruction::Ble(read_i32(code, offset, 1, opcode)?), 5),
             0x3F => (Instruction::Blt(read_i32(code, offset, 1, opcode)?), 5),
             0x40 => (Instruction::BneUn(read_i32(code, offset, 1, opcode)?), 5),
+            0x41 => (Instruction::BgeUn(read_i32(code, offset, 1, opcode)?), 5),
+            0x42 => (Instruction::BgtUn(read_i32(code, offset, 1, opcode)?), 5),
+            0x43 => (Instruction::BleUn(read_i32(code, offset, 1, opcode)?), 5),
+            0x44 => (Instruction::BltUn(read_i32(code, offset, 1, opcode)?), 5),
 
             // Arithmetic & bitwise
             0x58 => (Instruction::Add, 1),
@@ -674,6 +710,38 @@ mod tests {
             instruction: Instruction::Br(-10),
         };
         assert!(neg_branch.branch_target().is_err());
+    }
+
+    #[test]
+    fn decodes_unsigned_short_and_long_conditional_branches() -> Result<()> {
+        let mut code = vec![
+            0x34, 0x02, // bge.un.s +2
+            0x35, 0x04, // bgt.un.s +4
+            0x36, 0x06, // ble.un.s +6
+            0x37, 0x08, // blt.un.s +8
+        ];
+        code.push(0x41);
+        code.extend_from_slice(&100i32.to_le_bytes()); // bge.un +100
+        code.push(0x42);
+        code.extend_from_slice(&200i32.to_le_bytes()); // bgt.un +200
+        code.push(0x43);
+        code.extend_from_slice(&(-4i32).to_le_bytes()); // ble.un -4
+        code.push(0x44);
+        code.extend_from_slice(&(-8i32).to_le_bytes()); // blt.un -8
+
+        let decoded = CilDecoder::decode_all(&code)?;
+        assert_eq!(decoded.len(), 8);
+        assert_eq!(decoded[0].instruction, Instruction::BgeUn(2));
+        assert_eq!(decoded[1].instruction, Instruction::BgtUn(4));
+        assert_eq!(decoded[2].instruction, Instruction::BleUn(6));
+        assert_eq!(decoded[3].instruction, Instruction::BltUn(8));
+        assert_eq!(decoded[4].instruction, Instruction::BgeUn(100));
+        assert_eq!(decoded[5].instruction, Instruction::BgtUn(200));
+        assert_eq!(decoded[6].instruction, Instruction::BleUn(-4));
+        assert_eq!(decoded[7].instruction, Instruction::BltUn(-8));
+        assert_eq!(decoded[0].instruction.branch_delta(), Some(2));
+        assert_eq!(decoded[6].instruction.branch_delta(), Some(-4));
+        Ok(())
     }
 
     #[test]

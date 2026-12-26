@@ -4,7 +4,7 @@ use forge_foundation::{ErrorDomain, Result};
 use forge_metadata::{Metadata, MetadataToken, TableId};
 use forge_pe::{METADATA_ROOT_SIGNATURE, PeImage};
 
-use crate::{BufferedHostIo, ExecutionConfig, Interpreter, Value};
+use crate::{BufferedHostIo, ExecutionConfig, Interpreter, PLATFORM_NEWLINE, Value};
 
 /// Minimal valid `PE32+` / `ECMA-335` synthetic assembly builder for deterministic
 /// unit testing of the full `PeImage -> Metadata -> CilDecoder -> Interpreter` pipeline.
@@ -592,9 +592,10 @@ fn executes_console_and_string_concat_intrinsics() -> Result<()> {
 
     let res = interp.execute_method(m_main, vec![])?;
     assert_eq!(res.return_value, None);
+    let nl = PLATFORM_NEWLINE;
     assert_eq!(
         interp.host_io().stdout(),
-        "Hello, FORGE!\nN=42\n9000000000\n\n"
+        format!("Hello, FORGE!{nl}N=42{nl}9000000000{nl}{nl}")
     );
     assert_eq!(interp.heap().len(), 4); // 3 interned literals + 1 concatenated string
     Ok(())
@@ -833,5 +834,98 @@ fn executes_stack_ops_starg_shifts_and_all_branch_variants() -> Result<()> {
         assert_eq!(err.domain(), ErrorDomain::Runtime);
         assert!(err.message().contains("without ret"));
     }
+    Ok(())
+}
+
+#[test]
+fn executes_unsigned_conditional_branches_and_unsigned_console_intrinsics() -> Result<()> {
+    let mut builder = TestAssemblyBuilder::new();
+    let console_tr = builder.add_type_ref("System", "Console");
+    // WriteLine(uint32): DEFAULT, 1 param, VOID(0x01), U4(0x09)
+    let write_line_u4 = builder.add_member_ref(console_tr, "WriteLine", &[0x00, 0x01, 0x01, 0x09]);
+    // WriteLine(uint64): DEFAULT, 1 param, VOID(0x01), U8(0x0B)
+    let write_line_u8 = builder.add_member_ref(console_tr, "WriteLine", &[0x00, 0x01, 0x01, 0x0B]);
+
+    // UnsignedCmp(uint a, uint b) -> int:
+    // Tests ble.un.s, bgt.un.s, blt.un.s, and bge.un.s on high-bit values (e.g. u32::MAX vs 1).
+    //  0..4:  ble.un.s +6  -> offset 10 (a <= b unsigned)
+    //  4..8:  bgt.un.s +14 -> offset 22 (a > b unsigned -> return 2)
+    //  8..10: return -1 (unreachable)
+    // 10..14: blt.un.s +6  -> offset 20 (a < b unsigned -> return 0)
+    // 14..18: bge.un.s +6  -> offset 24 (a == b unsigned -> return 1)
+    // 18..20: return -1 (unreachable)
+    // 20..22: return 0; 22..24: return 2; 24..26: return 1
+    let code = vec![
+        0x02, 0x03, 0x36, 0x06, // 0..4: ble.un.s +6 -> 10
+        0x02, 0x03, 0x35, 0x0E, // 4..8: bgt.un.s +14 -> 22
+        0x15, 0x2A, // 8..10: return -1
+        0x02, 0x03, 0x37, 0x06, // 10..14: blt.un.s +6 -> 20
+        0x02, 0x03, 0x34, 0x06, // 14..18: bge.un.s +6 -> 24
+        0x15, 0x2A, // 18..20: return -1
+        0x16, 0x2A, // 20..22: return 0 (a < b unsigned)
+        0x18, 0x2A, // 22..24: return 2 (a > b unsigned)
+        0x17, 0x2A, // 24..26: return 1 (a == b unsigned)
+    ];
+    let m_cmp = builder.add_method(
+        "UnsignedCmp",
+        &[0x00, 0x02, 0x08, 0x09, 0x09],
+        4,
+        MetadataToken::NULL,
+        code,
+    );
+
+    // UnsignedPrint(): prints 0xFFFF_FFFFu and 0xFFFF_FFFF_FFFF_FFFFUL
+    let mut print_code = vec![0x15]; // ldc.i4.m1 (u32::MAX)
+    push_token(&mut print_code, 0x28, write_line_u4);
+    print_code.push(0x21); // ldc.i8 -1 (u64::MAX)
+    print_code.extend_from_slice(&(-1i64).to_le_bytes());
+    push_token(&mut print_code, 0x28, write_line_u8);
+    print_code.push(0x2A);
+    let m_print = builder.add_method(
+        "UnsignedPrint",
+        &[0x00, 0x00, 0x01],
+        4,
+        MetadataToken::NULL,
+        print_code,
+    );
+
+    let bytes = builder.build();
+    let pe = PeImage::parse(&bytes)?;
+    let metadata = Metadata::from_pe(&pe)?;
+    let mut interp = Interpreter::new(
+        &pe,
+        &metadata,
+        ExecutionConfig::default(),
+        BufferedHostIo::new(),
+    );
+
+    // -1i32 as u32 (4294967295) > 1u32 -> returns 2
+    assert_eq!(
+        interp
+            .execute_method(m_cmp, vec![Value::I32(-1), Value::I32(1)])?
+            .return_value,
+        Some(Value::I32(2))
+    );
+    // 1u32 < -1i32 as u32 -> returns 0
+    assert_eq!(
+        interp
+            .execute_method(m_cmp, vec![Value::I32(1), Value::I32(-1)])?
+            .return_value,
+        Some(Value::I32(0))
+    );
+    // equal -> returns 1
+    assert_eq!(
+        interp
+            .execute_method(m_cmp, vec![Value::I32(-1), Value::I32(-1)])?
+            .return_value,
+        Some(Value::I32(1))
+    );
+
+    interp.execute_method(m_print, vec![])?;
+    let nl = PLATFORM_NEWLINE;
+    assert_eq!(
+        interp.host_io().stdout(),
+        format!("4294967295{nl}18446744073709551615{nl}")
+    );
     Ok(())
 }

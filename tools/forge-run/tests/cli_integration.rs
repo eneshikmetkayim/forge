@@ -9,6 +9,8 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use forge_clr::PLATFORM_NEWLINE;
+
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 struct TempDirGuard {
@@ -87,9 +89,10 @@ fn forge_run_cli_executes_managed_hello_and_propagates_exit_code() -> Result<(),
         Some(0),
         "forge-run failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
+    let nl = PLATFORM_NEWLINE;
     assert_eq!(
         stdout,
-        "Hello from ForgeCLR!\nSum(1..10) = 55\nFactorial(5) = 120\nStatus: OK\n"
+        format!("Hello from ForgeCLR!{nl}Sum(1..10) = 55{nl}Factorial(5) = 120{nl}Status: OK{nl}")
     );
     assert!(stderr.is_empty());
 
@@ -135,6 +138,9 @@ public static class Program
     let output = Command::new(forge_run).arg(&dll_path).output()?;
 
     assert_eq!(output.status.code(), Some(37));
-    assert_eq!(String::from_utf8_lossy(&output.stdout), "Returning 37\n");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        format!("Returning 37{PLATFORM_NEWLINE}")
+    );
     Ok(())
 }
