@@ -56,10 +56,13 @@ pub fn build_compat_report() -> CompatReport {
     let unsupported_areas = vec![
         String::from("Multi-threaded OS scheduler"),
         String::from("Task / async / await"),
-        String::from("System.IO / System.Net"),
-        String::from("P/Invoke native interop"),
-        String::from("WinForms / WPF / WinUI 3"),
-        String::from("Cranelift (excluded by ADR-005; custom Windows x64 JIT planned)"),
+        String::from("System.Net / System.Text.Json / full BCL"),
+        String::from("Tier 2 optimizing JIT"),
+        String::from("JIT-to-managed EH unwinding & JIT heap allocation/write barriers"),
+        String::from("WinForms / WPF / WinUI 3 (excluded by ADR-004)"),
+        String::from(
+            "Cranelift (excluded by ADR-005; custom Windows x64 JIT implemented in forge-ir/forge-jit)",
+        ),
     ];
 
     CompatReport {
@@ -84,8 +87,10 @@ fn build_tier_report(info: &WorkspaceInfo, level: CompatibilityLevel) -> Compati
             foundation_baseline_percent: baseline,
             verified_capabilities: vec![
                 String::from("PE32/PE32+ image and CLI runtime header parsing"),
-                String::from("ECMA-335 metadata tables and heaps (#Strings, #US, #Blob, #GUID)"),
-                String::from("CIL bytecode decoding and stack-machine interpretation"),
+                String::from(
+                    "ECMA-335 metadata tables and heaps (#Strings, #US, #Blob, #GUID, ImplMap, ModuleRef)",
+                ),
+                String::from("CIL bytecode decoding and Tier 0 stack-machine interpretation"),
                 String::from("Managed objects, fields, 1D arrays, and VTable callvirt dispatch"),
                 String::from("InterfaceImpl dispatch, isinst/castclass checks"),
                 String::from("Two-pass try/catch/finally structured exception handling (EH)"),
@@ -97,7 +102,7 @@ fn build_tier_report(info: &WorkspaceInfo, level: CompatibilityLevel) -> Compati
             level,
             code: level.code().to_owned(),
             scope: level.summary().to_owned(),
-            status: String::from("Early CoreLib Subset Verified"),
+            status: String::from("CoreLib & P/Invoke Subset Verified"),
             verified_percent: None,
             foundation_baseline_percent: baseline,
             verified_capabilities: vec![
@@ -113,23 +118,48 @@ fn build_tier_report(info: &WorkspaceInfo, level: CompatibilityLevel) -> Compati
                     "System.Collections.Generic.List<T> (Add, indexer, RemoveAt, Contains, Clear, Count)",
                 ),
                 String::from(
+                    "System.Collections.Generic.Dictionary<K,V> (GC-traced Add, indexer, TryGetValue, ContainsKey, Remove, Clear, Count)",
+                ),
+                String::from("System.IO.Path, System.IO.File, and System.IO.Directory"),
+                String::from(
+                    "Win64 [DllImport] P/Invoke via forge-interop (with DllNotFoundException / EntryPointNotFoundException)",
+                ),
+                String::from(
                     "System.Threading.Monitor / C# lock (re-entrant enter/exit, finally release)",
                 ),
                 String::from("System.Math (Abs, Min, Max, Clamp)"),
-                String::from("System.Environment (NewLine)"),
+                String::from("System.Environment (NewLine, CurrentManagedThreadId)"),
             ],
         },
-        CompatibilityLevel::L3Framework | CompatibilityLevel::L4Advanced => {
-            CompatibilityTierReport {
-                level,
-                code: level.code().to_owned(),
-                scope: level.summary().to_owned(),
-                status: String::from("0% (Not Started)"),
-                verified_percent: Some(0),
-                foundation_baseline_percent: baseline,
-                verified_capabilities: Vec::new(),
-            }
-        }
+        CompatibilityLevel::L3Framework => CompatibilityTierReport {
+            level,
+            code: level.code().to_owned(),
+            scope: level.summary().to_owned(),
+            status: String::from("0% (Not Started)"),
+            verified_percent: Some(0),
+            foundation_baseline_percent: baseline,
+            verified_capabilities: Vec::new(),
+        },
+        CompatibilityLevel::L4Advanced => CompatibilityTierReport {
+            level,
+            code: level.code().to_owned(),
+            scope: level.summary().to_owned(),
+            status: String::from("0% (Early Tier 1 x64 JIT Subset; Full L4 Not Started)"),
+            verified_percent: Some(0),
+            foundation_baseline_percent: baseline,
+            verified_capabilities: vec![
+                String::from(
+                    "Custom Windows x64 baseline JIT per ADR-005 (forge-ir + forge-jit, zero Cranelift)",
+                ),
+                String::from(
+                    "Strict W^X executable code sealing (PAGE_READWRITE -> PAGE_EXECUTE_READ) & RtlAddFunctionTable SEH unwind registration",
+                ),
+                String::from(
+                    "Tiered Tier 0 -> Tier 1 hot-method promotion (JitCodeCache) & Win64 static field helpers",
+                ),
+                String::from("Live JIT-to-GC safepoint root preservation & cyclic reclamation"),
+            ],
+        },
     }
 }
 
@@ -178,8 +208,22 @@ mod tests {
         assert!(l1.verified_capabilities.len() >= 5);
 
         assert_eq!(l2.level, CompatibilityLevel::L2ModernDotNet);
-        assert_eq!(l2.status, "Early CoreLib Subset Verified");
-        assert!(l2.verified_capabilities.len() >= 5);
+        assert_eq!(l2.status, "CoreLib & P/Invoke Subset Verified");
+        assert!(
+            l2.verified_capabilities
+                .iter()
+                .any(|cap| cap.contains("Dictionary<K,V>"))
+        );
+        assert!(
+            l2.verified_capabilities
+                .iter()
+                .any(|cap| cap.contains("System.IO.Path"))
+        );
+        assert!(
+            l2.verified_capabilities
+                .iter()
+                .any(|cap| cap.contains("[DllImport]"))
+        );
 
         assert_eq!(l3.level, CompatibilityLevel::L3Framework);
         assert_eq!(l3.verified_percent, Some(0));
@@ -188,6 +232,16 @@ mod tests {
         assert_eq!(l4.level, CompatibilityLevel::L4Advanced);
         assert_eq!(l4.verified_percent, Some(0));
         assert!(l4.status.contains("0%"));
+        assert!(
+            l4.verified_capabilities
+                .iter()
+                .any(|cap| cap.contains("RtlAddFunctionTable"))
+        );
+        assert!(
+            l4.verified_capabilities
+                .iter()
+                .any(|cap| cap.contains("Tier 0 -> Tier 1"))
+        );
 
         assert!(
             report
@@ -200,6 +254,12 @@ mod tests {
                 .unsupported_areas
                 .iter()
                 .any(|item| item.contains("Cranelift"))
+        );
+        assert!(
+            report
+                .unsupported_areas
+                .iter()
+                .any(|item| item.contains("Tier 2 optimizing JIT"))
         );
 
         let json = serde_json::to_string_pretty(&report)?;

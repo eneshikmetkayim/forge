@@ -151,7 +151,7 @@ pub fn run_doctor() -> DoctorReport {
                 plane: ExecutionPlane::ForgeClr,
                 ready: true,
                 summary: String::from(
-                    "Ready (Independent pure-Rust ECMA-335 CIL interpreter, EH, generics, mark-sweep GC)",
+                    "Ready (Independent pure-Rust ECMA-335 CIL interpreter, custom Windows x64 tiered JIT, EH, generics, mark-sweep GC, Win64 P/Invoke)",
                 ),
             },
         ],

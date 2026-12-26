@@ -144,3 +144,63 @@ public static class Program
     );
     Ok(())
 }
+
+#[test]
+fn forge_run_cli_supports_jit_and_tiered_modes() -> Result<(), Box<dyn Error>> {
+    let csproj = r#"<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <Nullable>disable</Nullable>
+    <AssemblyName>TieredRunnerApp</AssemblyName>
+  </PropertyGroup>
+</Project>
+"#;
+    let program_cs = r#"using System;
+
+public static class Program
+{
+    public static int Mix(int x)
+    {
+        return (x * 7) ^ (x + 13);
+    }
+
+    public static int Main()
+    {
+        int acc = 0;
+        for (int i = 1; i <= 12; i++)
+        {
+            acc += Mix(i);
+        }
+        Console.WriteLine("Acc=" + acc.ToString());
+        return 0;
+    }
+}
+"#;
+
+    let temp = TempDirGuard::create("forge_run_cli_tiered")?;
+    let dll_path = build_fixture(&temp.path, "TieredRunnerApp", csproj, program_cs)?;
+    let forge_run = env!("CARGO_BIN_EXE_forge-run");
+
+    let interp_out = Command::new(forge_run)
+        .args(["--interpreter"])
+        .arg(&dll_path)
+        .output()?;
+    assert_eq!(interp_out.status.code(), Some(0));
+
+    let jit_out = Command::new(forge_run)
+        .args(["--jit"])
+        .arg(&dll_path)
+        .output()?;
+    assert_eq!(jit_out.status.code(), Some(0));
+    assert_eq!(jit_out.stdout, interp_out.stdout);
+
+    let tiered_out = Command::new(forge_run)
+        .args(["--tiered", "--hot-threshold", "2"])
+        .arg(&dll_path)
+        .output()?;
+    assert_eq!(tiered_out.status.code(), Some(0));
+    assert_eq!(tiered_out.stdout, interp_out.stdout);
+    Ok(())
+}

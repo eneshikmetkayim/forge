@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use forge_clr::ExecutionConfig;
+use forge_clr::{DEFAULT_HOT_CALL_THRESHOLD, ExecutionConfig, ExecutionMode, TieredConfig};
 use forge_foundation::{ForgeError, Result, WorkspaceInfo};
 
 /// Help topic requested by `--help` or `forge help [topic]`.
@@ -52,9 +52,12 @@ pub struct InspectCliOptions {
 pub struct RunCliOptions {
     /// Path to the managed `.dll` assembly to execute on `ForgeCLR`.
     pub path: PathBuf,
-    /// Execution guardrails applied to the `ForgeCLR` interpreter.
+    /// Execution guardrails applied to `ForgeCLR`.
     pub config: ExecutionConfig,
-    /// Emit structured JSON output including stdout, exit code, instruction count, and GC stats.
+    /// Execution backend mode (`InterpreterOnly`, `JitWithInterpreterFallback`, or `TieredJit`).
+    pub execution_mode: ExecutionMode,
+    /// Emit structured JSON output including execution mode, stdout, exit code, instruction count,
+    /// GC stats, and tiered JIT stats.
     pub json: bool,
 }
 
@@ -237,11 +240,19 @@ fn parse_inspect_args(args: &[String]) -> Result<Command> {
     Ok(Command::Inspect(InspectCliOptions { path, disasm, json }))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunModeFlag {
+    Interpreter,
+    Jit,
+    Tiered,
+}
+
 fn parse_run_args(args: &[String]) -> Result<Command> {
-    const USAGE: &str =
-        "usage: forge run <path-to-dll> [--max-steps <n>] [--max-depth <n>] [--json]";
+    const USAGE: &str = "usage: forge run <path-to-dll> [--interpreter|--jit|--tiered] [--hot-threshold <n>] [--max-steps <n>] [--max-depth <n>] [--json]";
     let mut path: Option<PathBuf> = None;
     let mut config = ExecutionConfig::default();
+    let mut mode_flag: Option<RunModeFlag> = None;
+    let mut hot_threshold: Option<u32> = None;
     let mut json = false;
     let mut idx = 0;
 
@@ -249,6 +260,27 @@ fn parse_run_args(args: &[String]) -> Result<Command> {
         match arg.as_str() {
             "-h" | "--help" => return Ok(Command::Help(HelpTopic::Run)),
             "--json" => json = true,
+            "--interpreter" => {
+                set_run_mode_flag(&mut mode_flag, RunModeFlag::Interpreter, USAGE)?;
+            }
+            "--jit" => {
+                set_run_mode_flag(&mut mode_flag, RunModeFlag::Jit, USAGE)?;
+            }
+            "--tiered" => {
+                set_run_mode_flag(&mut mode_flag, RunModeFlag::Tiered, USAGE)?;
+            }
+            "--hot-threshold" => {
+                idx += 1;
+                let raw = args.get(idx).ok_or_else(|| {
+                    ForgeError::tooling(729, "--hot-threshold requires an integer value")
+                        .with_context(USAGE)
+                })?;
+                hot_threshold = Some(parse_u32_flag("--hot-threshold", raw, USAGE)?);
+            }
+            other if other.starts_with("--hot-threshold=") => {
+                let raw = other.trim_start_matches("--hot-threshold=");
+                hot_threshold = Some(parse_u32_flag("--hot-threshold", raw, USAGE)?);
+            }
             "--max-steps" => {
                 idx += 1;
                 let raw = args.get(idx).ok_or_else(|| {
@@ -294,12 +326,46 @@ fn parse_run_args(args: &[String]) -> Result<Command> {
         idx += 1;
     }
 
+    if hot_threshold.is_some() && mode_flag != Some(RunModeFlag::Tiered) {
+        return Err(
+            ForgeError::tooling(731, "--hot-threshold requires `--tiered` execution mode")
+                .with_context(USAGE),
+        );
+    }
+
+    let execution_mode = match mode_flag.unwrap_or(RunModeFlag::Interpreter) {
+        RunModeFlag::Interpreter => ExecutionMode::InterpreterOnly,
+        RunModeFlag::Jit => ExecutionMode::JitWithInterpreterFallback,
+        RunModeFlag::Tiered => ExecutionMode::TieredJit(TieredConfig::new(
+            hot_threshold.unwrap_or(DEFAULT_HOT_CALL_THRESHOLD),
+        )),
+    };
+
     let path = path.ok_or_else(|| {
         ForgeError::tooling(719, "missing assembly path argument for `forge run`")
             .with_context(USAGE)
     })?;
 
-    Ok(Command::Run(RunCliOptions { path, config, json }))
+    Ok(Command::Run(RunCliOptions {
+        path,
+        config,
+        execution_mode,
+        json,
+    }))
+}
+
+fn set_run_mode_flag(slot: &mut Option<RunModeFlag>, next: RunModeFlag, usage: &str) -> Result<()> {
+    if let Some(prev) = *slot
+        && prev != next
+    {
+        return Err(ForgeError::tooling(
+            730,
+            "conflicting execution mode flags for `forge run`: choose at most one of --interpreter, --jit, or --tiered",
+        )
+        .with_context(usage));
+    }
+    *slot = Some(next);
+    Ok(())
 }
 
 fn parse_new_args(args: &[String]) -> Result<Command> {
@@ -390,6 +456,14 @@ fn parse_new_args(args: &[String]) -> Result<Command> {
     })))
 }
 
+fn parse_u32_flag(flag: &str, raw: &str, usage: &str) -> Result<u32> {
+    raw.parse::<u32>().map_err(|err| {
+        ForgeError::tooling(732, format!("invalid {flag} value: {raw}"))
+            .with_context(usage)
+            .with_source(err)
+    })
+}
+
 fn parse_u64_flag(flag: &str, raw: &str, usage: &str) -> Result<u64> {
     raw.parse::<u64>().map_err(|err| {
         ForgeError::tooling(727, format!("invalid {flag} value: {raw}"))
@@ -464,12 +538,16 @@ pub fn render_help(topic: HelpTopic) -> String {
         ),
         HelpTopic::Run => String::from(
             "Usage:\n\
-               forge run <path-to-dll> [--max-steps <n>] [--max-depth <n>] [--json]\n\
+               forge run <path-to-dll> [--interpreter|--jit|--tiered] [--hot-threshold <n>] [--max-steps <n>] [--max-depth <n>] [--json]\n\
              \n\
              Options:\n\
-               --max-steps <n>  Maximum CIL instruction execution budget\n\
-               --max-depth <n>  Maximum managed call stack depth\n\
-               --json           Capture stdout and emit structured execution & GC stats JSON\n",
+               --interpreter        Execute strictly on the Tier 0 reference CIL interpreter (default)\n\
+               --jit                Eagerly JIT-compile eligible methods to Windows x64 with interpreter fallback\n\
+               --tiered             Run Tier 0 -> Tier 1 custom Windows x64 JIT hot-method promotion\n\
+               --hot-threshold <n>  Call count threshold for Tier 1 promotion under --tiered (default: 4)\n\
+               --max-steps <n>      Maximum CIL instruction execution budget\n\
+               --max-depth <n>      Maximum managed call stack depth\n\
+               --json               Capture stdout and emit structured execution, GC, and tiered JIT stats JSON\n",
         ),
         HelpTopic::New => String::from(
             "Usage:\n\
@@ -540,6 +618,7 @@ mod tests {
                 config: ExecutionConfig::default()
                     .with_max_steps(12_345)
                     .with_max_call_depth(64),
+                execution_mode: ExecutionMode::InterpreterOnly,
                 json: true,
             })
         );
@@ -572,6 +651,45 @@ mod tests {
     }
 
     #[test]
+    fn parses_run_execution_mode_flags() -> Result<()> {
+        let jit_cmd = parse_args(["run", "--jit", "app.dll"])?;
+        assert_eq!(
+            jit_cmd,
+            Command::Run(RunCliOptions {
+                path: PathBuf::from("app.dll"),
+                config: ExecutionConfig::default(),
+                execution_mode: ExecutionMode::JitWithInterpreterFallback,
+                json: false,
+            })
+        );
+
+        let tiered_cmd = parse_args(["run", "--tiered", "--hot-threshold", "2", "app.dll"])?;
+        assert_eq!(
+            tiered_cmd,
+            Command::Run(RunCliOptions {
+                path: PathBuf::from("app.dll"),
+                config: ExecutionConfig::default(),
+                execution_mode: ExecutionMode::TieredJit(TieredConfig::new(2)),
+                json: false,
+            })
+        );
+
+        let tiered_default_cmd = parse_args(["run", "--tiered", "app.dll"])?;
+        assert_eq!(
+            tiered_default_cmd,
+            Command::Run(RunCliOptions {
+                path: PathBuf::from("app.dll"),
+                config: ExecutionConfig::default(),
+                execution_mode: ExecutionMode::TieredJit(TieredConfig::new(
+                    DEFAULT_HOT_CALL_THRESHOLD
+                )),
+                json: false,
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
     fn rejects_invalid_cli_invocations() {
         assert!(parse_args(["unknown-cmd"]).is_err());
         assert!(parse_args(["doctor", "--bogus"]).is_err());
@@ -581,6 +699,11 @@ mod tests {
         assert!(parse_args(["run"]).is_err());
         assert!(parse_args(["run", "app.dll", "--max-steps", "abc"]).is_err());
         assert!(parse_args(["run", "app.dll", "--max-depth"]).is_err());
+        assert!(parse_args(["run", "app.dll", "--jit", "--tiered"]).is_err());
+        assert!(parse_args(["run", "app.dll", "--interpreter", "--jit"]).is_err());
+        assert!(parse_args(["run", "app.dll", "--hot-threshold", "2"]).is_err());
+        assert!(parse_args(["run", "app.dll", "--jit", "--hot-threshold=2"]).is_err());
+        assert!(parse_args(["run", "app.dll", "--tiered", "--hot-threshold", "xyz"]).is_err());
         assert!(parse_args(["new"]).is_err());
         assert!(parse_args(["new", "managed-console"]).is_err());
         assert!(parse_args(["new", "--list", "managed-console"]).is_err());

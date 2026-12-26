@@ -33,6 +33,7 @@ members = [
     "tools/forge-cli",
     "tools/forge-inspect",
     "tools/forge-run",
+    "benchmarks/forge-bench",
     "examples/native-window",
     "examples/fluent-gallery",
     "examples/native-service",
