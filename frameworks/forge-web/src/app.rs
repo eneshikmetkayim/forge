@@ -1,0 +1,791 @@
+//! Ergonomic [`WebAppBuilder`], [`WebApp`], and [`RunningWebApp`] wiring
+//! configuration, logging, OpenTelemetry, scoped DI, routing, middleware, and
+//! graceful HTTP serving.
+
+use core::fmt;
+use core::future::Future;
+use core::task::{Context, Poll};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use forge_config::{ConfigBuilder, ConfigRoot};
+use forge_di::{ServiceCollection, ServiceProvider};
+use forge_foundation::{ForgeError, Result};
+use forge_hosting::{ShutdownToken, ctrl_c_trigger};
+use forge_http::{
+    BoxHttpFuture, HttpRequest, HttpResponse, HttpServer, HttpServerHandle, Method, RequestIdLayer,
+    TelemetryLayer,
+};
+use forge_logging::LogConfig;
+use forge_telemetry::{TelemetryConfig, TelemetryProvider};
+use tower::{Layer, Service, ServiceBuilder};
+
+use crate::context::RequestContext;
+use crate::health::{HealthCheck, evaluate_health_report};
+use crate::router::{
+    CompiledRouter, RouteMatch, Router, method_not_allowed_response, not_found_response,
+};
+
+type ConfigCallback = Box<dyn FnOnce(ConfigBuilder) -> ConfigBuilder>;
+type ServiceCallback = Box<dyn FnOnce(&mut ServiceCollection, &ConfigRoot) -> Result<()>>;
+
+/// Fluent builder for constructing a FORGE Rust-native [`WebApp`].
+#[derive(Default)]
+pub struct WebAppBuilder {
+    config_callbacks: Vec<ConfigCallback>,
+    log_config: Option<LogConfig>,
+    telemetry_config: Option<TelemetryConfig>,
+    telemetry_provider: Option<TelemetryProvider>,
+    in_memory_telemetry: bool,
+    service_callbacks: Vec<ServiceCallback>,
+    router: Router,
+    health_checks: Vec<Arc<dyn HealthCheck>>,
+    health_endpoint: Option<String>,
+    request_id_prefix: Option<String>,
+    drain_timeout: Option<Duration>,
+}
+
+impl WebAppBuilder {
+    /// Creates a new empty [`WebAppBuilder`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds a configuration source step applied to [`ConfigBuilder`] in
+    /// registration order.
+    #[must_use]
+    pub fn configure<F>(mut self, f: F) -> Self
+    where
+        F: FnOnce(ConfigBuilder) -> ConfigBuilder + 'static,
+    {
+        self.config_callbacks.push(Box::new(f));
+        self
+    }
+
+    /// Configures structured logging initialized during [`Self::build`].
+    #[must_use]
+    pub fn configure_logging(mut self, config: LogConfig) -> Self {
+        self.log_config = Some(config);
+        self
+    }
+
+    /// Sets an explicit [`TelemetryConfig`] used to construct the
+    /// [`TelemetryProvider`] during [`Self::build`].
+    #[must_use]
+    pub fn configure_telemetry(mut self, config: TelemetryConfig) -> Self {
+        self.telemetry_config = Some(config);
+        self
+    }
+
+    /// Uses [`TelemetryProvider::in_memory`] when building the provider so
+    /// spans and metrics can be inspected deterministically in tests.
+    #[must_use]
+    pub const fn with_in_memory_telemetry(mut self) -> Self {
+        self.in_memory_telemetry = true;
+        self
+    }
+
+    /// Supplies a pre-constructed [`TelemetryProvider`] directly.
+    #[must_use]
+    pub fn with_telemetry(mut self, provider: TelemetryProvider) -> Self {
+        self.telemetry_provider = Some(provider);
+        self
+    }
+
+    /// Registers services into the application's [`ServiceCollection`].
+    #[must_use]
+    pub fn configure_services<F>(mut self, f: F) -> Self
+    where
+        F: FnOnce(&mut ServiceCollection, &ConfigRoot) + 'static,
+    {
+        self.service_callbacks.push(Box::new(move |services, cfg| {
+            f(services, cfg);
+            Ok(())
+        }));
+        self
+    }
+
+    /// Fallible variant of [`Self::configure_services`] allowing configuration
+    /// binding errors to propagate from [`Self::build`].
+    #[must_use]
+    pub fn try_configure_services<F>(mut self, f: F) -> Self
+    where
+        F: FnOnce(&mut ServiceCollection, &ConfigRoot) -> Result<()> + 'static,
+    {
+        self.service_callbacks.push(Box::new(f));
+        self
+    }
+
+    /// Merges routes from an existing [`Router`] into this web application.
+    #[must_use]
+    pub fn with_router(mut self, router: Router) -> Self {
+        self.router = self.router.merge(router);
+        self
+    }
+
+    /// Registers a route handler for `method` and `pattern`.
+    #[must_use]
+    pub fn route<F, Fut>(mut self, method: Method, pattern: impl Into<String>, handler: F) -> Self
+    where
+        F: Fn(RequestContext) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<HttpResponse>> + Send + 'static,
+    {
+        self.router = self.router.route(method, pattern, handler);
+        self
+    }
+
+    /// Registers a `GET` route handler for `pattern`.
+    #[must_use]
+    pub fn get<F, Fut>(self, pattern: impl Into<String>, handler: F) -> Self
+    where
+        F: Fn(RequestContext) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<HttpResponse>> + Send + 'static,
+    {
+        self.route(Method::GET, pattern, handler)
+    }
+
+    /// Registers a `POST` route handler for `pattern`.
+    #[must_use]
+    pub fn post<F, Fut>(self, pattern: impl Into<String>, handler: F) -> Self
+    where
+        F: Fn(RequestContext) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<HttpResponse>> + Send + 'static,
+    {
+        self.route(Method::POST, pattern, handler)
+    }
+
+    /// Registers a `PUT` route handler for `pattern`.
+    #[must_use]
+    pub fn put<F, Fut>(self, pattern: impl Into<String>, handler: F) -> Self
+    where
+        F: Fn(RequestContext) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<HttpResponse>> + Send + 'static,
+    {
+        self.route(Method::PUT, pattern, handler)
+    }
+
+    /// Registers a `DELETE` route handler for `pattern`.
+    #[must_use]
+    pub fn delete<F, Fut>(self, pattern: impl Into<String>, handler: F) -> Self
+    where
+        F: Fn(RequestContext) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<HttpResponse>> + Send + 'static,
+    {
+        self.route(Method::DELETE, pattern, handler)
+    }
+
+    /// Registers a [`HealthCheck`] implementation evaluated by the health
+    /// endpoint configured via [`Self::add_health_endpoint`].
+    #[must_use]
+    pub fn add_health_check<C: HealthCheck>(mut self, check: C) -> Self {
+        self.health_checks.push(Arc::new(check));
+        self
+    }
+
+    /// Enables a built-in `GET` health endpoint at `path` (for example `"/health"`).
+    #[must_use]
+    pub fn add_health_endpoint(mut self, path: impl Into<String>) -> Self {
+        self.health_endpoint = Some(path.into());
+        self
+    }
+
+    /// Overrides the generated `x-request-id` prefix used by [`RequestIdLayer`].
+    #[must_use]
+    pub fn with_request_id_prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.request_id_prefix = Some(prefix.into());
+        self
+    }
+
+    /// Overrides the graceful connection drain timeout during server shutdown.
+    #[must_use]
+    pub const fn with_drain_timeout(mut self, timeout: Duration) -> Self {
+        self.drain_timeout = Some(timeout);
+        self
+    }
+
+    /// Builds configuration, logging, telemetry, DI services, and the compiled
+    /// router into a ready-to-bind [`WebApp`].
+    ///
+    /// [`ConfigRoot`], [`TelemetryProvider`], and [`ShutdownToken`] are
+    /// automatically registered as singletons inside the [`ServiceProvider`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates configuration, logging, telemetry, DI registration, or route
+    /// validation errors as structured [`ForgeError`] values.
+    pub fn build(mut self) -> Result<WebApp> {
+        let mut cfg_builder = ConfigBuilder::new();
+        for callback in self.config_callbacks {
+            cfg_builder = callback(cfg_builder);
+        }
+        let config = Arc::new(cfg_builder.build()?);
+
+        if let Some(log_config) = &self.log_config {
+            forge_logging::init_logging(log_config)?;
+        }
+
+        let telemetry = if let Some(provider) = self.telemetry_provider {
+            provider
+        } else {
+            let telemetry_cfg = if let Some(cfg) = self.telemetry_config {
+                cfg
+            } else if !config.section("telemetry").is_empty() {
+                config.bind_section::<TelemetryConfig>("telemetry")?
+            } else if let Some(name) = config.get_str("service:name") {
+                TelemetryConfig::new(name)
+            } else {
+                TelemetryConfig::default()
+            };
+
+            if self.in_memory_telemetry {
+                TelemetryProvider::in_memory(telemetry_cfg)?
+            } else {
+                TelemetryProvider::new(telemetry_cfg)?
+            }
+        };
+
+        let shutdown_token = ShutdownToken::new();
+        let mut service_collection = ServiceCollection::new();
+        service_collection.add_singleton_instance::<ConfigRoot>(Arc::clone(&config));
+        service_collection.add_singleton_instance::<TelemetryProvider>(Arc::new(telemetry.clone()));
+        service_collection
+            .add_singleton_instance::<ShutdownToken>(Arc::new(shutdown_token.clone()));
+
+        for callback in self.service_callbacks {
+            callback(&mut service_collection, &config)?;
+        }
+        let services = service_collection.build();
+
+        if let Some(health_path) = self.health_endpoint {
+            let checks = Arc::new(self.health_checks);
+            let service_name = telemetry.config().service_name.clone();
+            self.router = self.router.get(health_path, move |_ctx| {
+                let checks = Arc::clone(&checks);
+                let service_name = service_name.clone();
+                async move { evaluate_health_report(&service_name, &checks).await }
+            });
+        }
+
+        let compiled_router = self.router.compile()?;
+
+        Ok(WebApp {
+            config,
+            services,
+            telemetry,
+            shutdown_token,
+            router: compiled_router,
+            request_id_prefix: self.request_id_prefix,
+            drain_timeout: self.drain_timeout,
+        })
+    }
+}
+
+impl fmt::Debug for WebAppBuilder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WebAppBuilder")
+            .field("config_steps", &self.config_callbacks.len())
+            .field("logging_configured", &self.log_config.is_some())
+            .field("in_memory_telemetry", &self.in_memory_telemetry)
+            .field("service_steps", &self.service_callbacks.len())
+            .field("routes", &self.router.routes())
+            .field("health_endpoint", &self.health_endpoint)
+            .field("health_checks", &self.health_checks.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Configured FORGE web application ready to bind to a TCP [`SocketAddr`].
+pub struct WebApp {
+    config: Arc<ConfigRoot>,
+    services: ServiceProvider,
+    telemetry: TelemetryProvider,
+    shutdown_token: ShutdownToken,
+    router: CompiledRouter,
+    request_id_prefix: Option<String>,
+    drain_timeout: Option<Duration>,
+}
+
+impl WebApp {
+    /// Returns the shared layered application [`ConfigRoot`].
+    pub const fn config(&self) -> &Arc<ConfigRoot> {
+        &self.config
+    }
+
+    /// Returns the root [`ServiceProvider`].
+    pub const fn services(&self) -> &ServiceProvider {
+        &self.services
+    }
+
+    /// Returns the [`TelemetryProvider`] attached to this web application.
+    pub const fn telemetry(&self) -> &TelemetryProvider {
+        &self.telemetry
+    }
+
+    /// Returns the cooperative [`ShutdownToken`] controlling this web application.
+    pub const fn shutdown_token(&self) -> &ShutdownToken {
+        &self.shutdown_token
+    }
+
+    /// Binds to `addr` (use `127.0.0.1:0` for collision-free ephemeral ports in
+    /// tests), spawns the HTTP server on the current Tokio runtime, and returns
+    /// a [`RunningWebApp`] handle.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`forge_http::ERR_HTTP_BIND`] if binding the socket fails.
+    pub async fn bind(self, addr: SocketAddr) -> Result<RunningWebApp> {
+        let mut server = HttpServer::bind(addr).await?;
+        if let Some(timeout) = self.drain_timeout {
+            server = server.with_drain_timeout(timeout);
+        }
+
+        let request_id_layer = match &self.request_id_prefix {
+            Some(prefix) => RequestIdLayer::with_prefix(prefix.clone()),
+            None => RequestIdLayer::new(),
+        };
+
+        let router_service = RouterService {
+            router: self.router.clone(),
+            services: self.services.clone(),
+            config: Arc::clone(&self.config),
+            telemetry: self.telemetry.clone(),
+        };
+
+        let service = ServiceBuilder::new()
+            .layer(request_id_layer)
+            .layer(RoutePatternLayer {
+                router: self.router,
+            })
+            .layer(TelemetryLayer::new(self.telemetry.clone()))
+            .service(router_service);
+
+        let handle = server.spawn(service, self.shutdown_token.clone());
+        let bound_addr = handle.local_addr();
+
+        Ok(RunningWebApp {
+            addr: bound_addr,
+            shutdown: self.shutdown_token,
+            handle,
+            config: self.config,
+            services: self.services,
+            telemetry: self.telemetry,
+        })
+    }
+
+    /// Binds to `addr` and serves requests until `Ctrl+C` or
+    /// [`ShutdownToken::cancel`] is signaled, then shuts down gracefully.
+    ///
+    /// # Errors
+    ///
+    /// Propagates binding or server shutdown errors.
+    pub async fn serve_until_ctrl_c(self, addr: SocketAddr) -> Result<()> {
+        let running = self.bind(addr).await?;
+        let token = running.shutdown_token().clone();
+        tokio::select! {
+            () = ctrl_c_trigger() => {}
+            () = token.cancelled() => {}
+        }
+        running.shutdown().await
+    }
+}
+
+impl fmt::Debug for WebApp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WebApp")
+            .field("config", &self.config)
+            .field("services", &self.services)
+            .field("telemetry", &self.telemetry)
+            .field("shutdown_token", &self.shutdown_token)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Active running [`WebApp`] handle exposing its bound [`SocketAddr`],
+/// [`ShutdownToken`], DI container, telemetry provider, and graceful shutdown.
+#[derive(Debug)]
+pub struct RunningWebApp {
+    addr: SocketAddr,
+    shutdown: ShutdownToken,
+    handle: HttpServerHandle,
+    config: Arc<ConfigRoot>,
+    services: ServiceProvider,
+    telemetry: TelemetryProvider,
+}
+
+impl RunningWebApp {
+    /// Returns the actual bound [`SocketAddr`] (including ephemeral port).
+    pub const fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Returns the cooperative [`ShutdownToken`] controlling this running server.
+    pub const fn shutdown_token(&self) -> &ShutdownToken {
+        &self.shutdown
+    }
+
+    /// Returns the application's [`ConfigRoot`].
+    pub const fn config(&self) -> &Arc<ConfigRoot> {
+        &self.config
+    }
+
+    /// Returns the root [`ServiceProvider`].
+    pub const fn services(&self) -> &ServiceProvider {
+        &self.services
+    }
+
+    /// Returns the [`TelemetryProvider`] collecting traces and metrics.
+    pub const fn telemetry(&self) -> &TelemetryProvider {
+        &self.telemetry
+    }
+
+    /// Cancels the [`ShutdownToken`] and awaits graceful draining of all active
+    /// HTTP connections.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any server shutdown error from [`HttpServerHandle::shutdown`].
+    pub async fn shutdown(self) -> Result<()> {
+        self.shutdown.cancel();
+        self.handle.shutdown().await
+    }
+}
+
+#[derive(Clone)]
+struct RoutePatternLayer {
+    router: CompiledRouter,
+}
+
+impl<S> Layer<S> for RoutePatternLayer {
+    type Service = RoutePatternService<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        RoutePatternService {
+            inner,
+            router: self.router.clone(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct RoutePatternService<S> {
+    inner: S,
+    router: CompiledRouter,
+}
+
+impl<S> Service<HttpRequest> for RoutePatternService<S>
+where
+    S: Service<HttpRequest, Response = HttpResponse, Error = ForgeError> + Clone + Send + 'static,
+    S::Future: Send + 'static,
+{
+    type Response = HttpResponse;
+    type Error = ForgeError;
+    type Future = S::Future;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<()>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, mut req: HttpRequest) -> Self::Future {
+        if let Some(pattern) = self.router.match_pattern(req.method(), req.path()) {
+            req.set_route_pattern(pattern);
+        }
+        let clone = self.inner.clone();
+        let mut inner = std::mem::replace(&mut self.inner, clone);
+        inner.call(req)
+    }
+}
+
+#[derive(Clone)]
+struct RouterService {
+    router: CompiledRouter,
+    services: ServiceProvider,
+    config: Arc<ConfigRoot>,
+    telemetry: TelemetryProvider,
+}
+
+impl Service<HttpRequest> for RouterService {
+    type Response = HttpResponse;
+    type Error = ForgeError;
+    type Future = BoxHttpFuture;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, mut req: HttpRequest) -> Self::Future {
+        let matched = self.router.resolve(req.method(), req.path());
+        let services = self.services.clone();
+        let config = Arc::clone(&self.config);
+        let telemetry = self.telemetry.clone();
+
+        Box::pin(async move {
+            match matched {
+                RouteMatch::Matched {
+                    pattern,
+                    params,
+                    handler,
+                } => {
+                    req.set_route_pattern(pattern);
+                    req.set_params(params);
+                    let scope = services.create_scope();
+                    let ctx = RequestContext::new(req, scope, config, telemetry);
+                    match handler(ctx).await {
+                        Ok(resp) => Ok(resp),
+                        Err(err) => Ok(HttpResponse::problem_json(&err)),
+                    }
+                }
+                RouteMatch::MethodNotAllowed { allowed } => Ok(method_not_allowed_response(
+                    req.method(),
+                    req.path(),
+                    &allowed,
+                )),
+                RouteMatch::NotFound => Ok(not_found_response(req.path())),
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use forge_http::client::send_http1_request;
+    use forge_http::{ProblemDetails, REQUEST_ID_HEADER, StatusCode};
+    use serde::{Deserialize, Serialize};
+
+    use crate::health::{HealthCheckFuture, HealthCheckResult, HealthReport, HealthStatus};
+
+    use super::*;
+
+    struct ScopeCounter(AtomicU64);
+
+    struct ScopedRequestId {
+        scope_id: u64,
+    }
+
+    struct ReadyCheck;
+
+    impl HealthCheck for ReadyCheck {
+        fn name(&self) -> &'static str {
+            "ready-check"
+        }
+
+        fn check(&self) -> HealthCheckFuture<'_> {
+            Box::pin(async {
+                HealthCheckResult::healthy("ready-check").with_detail("all systems go")
+            })
+        }
+    }
+
+    #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+    struct EchoBody {
+        message: String,
+    }
+
+    #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+    struct ItemResponse {
+        id: String,
+        scope_id: u64,
+        same_scope: bool,
+        request_id: String,
+        service: String,
+    }
+
+    fn build_test_app() -> Result<WebApp> {
+        WebAppBuilder::new()
+            .configure(|cfg| {
+                cfg.add_json_str(
+                    r#"{
+                        "service": { "name": "forge-web-test" },
+                        "telemetry": {
+                            "service_name": "forge-web-test",
+                            "environment": "test"
+                        }
+                    }"#,
+                )
+            })
+            .with_in_memory_telemetry()
+            .configure_services(|services, _cfg| {
+                services.add_singleton_instance(Arc::new(ScopeCounter(AtomicU64::new(0))));
+                services.add_scoped::<ScopedRequestId, _>(|sp| {
+                    let seq = sp.resolve::<ScopeCounter>()?;
+                    Ok(Arc::new(ScopedRequestId {
+                        scope_id: seq.0.fetch_add(1, Ordering::SeqCst) + 1,
+                    }))
+                });
+            })
+            .add_health_check(ReadyCheck)
+            .add_health_endpoint("/health")
+            .get("/api/items/:id", |ctx: RequestContext| async move {
+                let id = ctx.required_param("id")?.to_owned();
+                let first = ctx.services().resolve::<ScopedRequestId>()?;
+                let second = ctx.services().resolve::<ScopedRequestId>()?;
+                let payload = ItemResponse {
+                    id,
+                    scope_id: first.scope_id,
+                    same_scope: Arc::ptr_eq(&first, &second),
+                    request_id: ctx.request_id().to_owned(),
+                    service: ctx
+                        .config()
+                        .get_str("service:name")
+                        .unwrap_or("unknown")
+                        .to_owned(),
+                };
+                HttpResponse::json(StatusCode::OK, &payload)
+            })
+            .post("/api/echo", |ctx: RequestContext| async move {
+                let body: EchoBody = ctx.json()?;
+                HttpResponse::json(StatusCode::OK, &body)
+            })
+            .build()
+    }
+
+    #[tokio::test]
+    async fn web_app_serves_routes_scoped_di_health_errors_and_telemetry() -> Result<()> {
+        let app = build_test_app()?;
+
+        let running = app.bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
+        let addr = running.addr();
+
+        // 1. Health endpoint
+        let health_resp = send_http1_request(addr, HttpRequest::get("/health")?).await?;
+        assert_eq!(health_resp.status(), StatusCode::OK);
+        assert!(health_resp.header(REQUEST_ID_HEADER).is_some());
+        let health: HealthReport = health_resp.json_body()?;
+        assert_eq!(health.status, HealthStatus::Healthy);
+        assert_eq!(health.service, "forge-web-test");
+        assert_eq!(health.checks.len(), 1);
+        assert_eq!(health.checks[0].name, "ready-check");
+
+        // 2. Parameterized route + per-request scoped DI isolation
+        let item_req_1 =
+            HttpRequest::get("/api/items/42")?.try_with_header(REQUEST_ID_HEADER, "req-item-1")?;
+        let item_resp_1 = send_http1_request(addr, item_req_1).await?;
+        assert_eq!(item_resp_1.status(), StatusCode::OK);
+        assert_eq!(item_resp_1.header(REQUEST_ID_HEADER), Some("req-item-1"));
+        let item_1: ItemResponse = item_resp_1.json_body()?;
+        assert_eq!(item_1.id, "42");
+        assert!(item_1.same_scope);
+        assert_eq!(item_1.request_id, "req-item-1");
+        assert_eq!(item_1.service, "forge-web-test");
+
+        let item_resp_2 = send_http1_request(addr, HttpRequest::get("/api/items/99")?).await?;
+        let item_2: ItemResponse = item_resp_2.json_body()?;
+        assert_eq!(item_2.id, "99");
+        assert_ne!(item_1.scope_id, item_2.scope_id);
+
+        // 3. POST JSON round-trip
+        let echo_req = HttpRequest::post_json(
+            "/api/echo",
+            &EchoBody {
+                message: "hello forge".to_owned(),
+            },
+        )?;
+        let echo_resp = send_http1_request(addr, echo_req).await?;
+        assert_eq!(echo_resp.status(), StatusCode::OK);
+        assert_eq!(
+            echo_resp.json_body::<EchoBody>()?,
+            EchoBody {
+                message: "hello forge".to_owned()
+            }
+        );
+
+        // 4. 404 Not Found structured problem JSON
+        let missing_resp = send_http1_request(addr, HttpRequest::get("/does-not-exist")?).await?;
+        assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
+        assert!(missing_resp.header(REQUEST_ID_HEADER).is_some());
+        let missing_problem: ProblemDetails = missing_resp.json_body()?;
+        assert_eq!(missing_problem.status, 404);
+
+        // 5. 405 Method Not Allowed with Allow header
+        let wrong_method_req = HttpRequest::builder(Method::DELETE, "/api/echo")?;
+        let wrong_method_resp = send_http1_request(addr, wrong_method_req).await?;
+        assert_eq!(wrong_method_resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(wrong_method_resp.header("allow"), Some("POST"));
+        let method_problem: ProblemDetails = wrong_method_resp.json_body()?;
+        assert_eq!(method_problem.status, 405);
+
+        let telemetry = running.telemetry().clone();
+        running.shutdown().await?;
+
+        assert_eq!(telemetry.http_request_count(), 6);
+        let spans = telemetry.exported_spans()?;
+        assert_eq!(spans.len(), 6);
+        assert!(spans.iter().any(|s| s.name == "GET /api/items/:id"));
+        assert!(spans.iter().any(|s| s.name == "POST /api/echo"));
+
+        telemetry.shutdown()?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn web_app_handles_put_delete_invalid_json_and_handler_errors() -> Result<()> {
+        let app = WebAppBuilder::new()
+            .with_in_memory_telemetry()
+            .put("/api/items/:id", |ctx: RequestContext| async move {
+                let id = ctx.required_param("id")?.to_owned();
+                let body: EchoBody = ctx.json()?;
+                HttpResponse::json(
+                    StatusCode::OK,
+                    &serde_json::json!({ "updated": id, "message": body.message }),
+                )
+            })
+            .delete("/api/items/:id", |ctx: RequestContext| async move {
+                let id = ctx.required_param("id")?.to_owned();
+                HttpResponse::json(StatusCode::OK, &serde_json::json!({ "deleted": id }))
+            })
+            .get("/api/fail", |_ctx: RequestContext| async {
+                Err(ForgeError::foundation(750, "simulated backend fault"))
+            })
+            .build()?;
+
+        let running = app.bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
+        let addr = running.addr();
+
+        // Valid PUT
+        let put_req = HttpRequest::builder(Method::PUT, "/api/items/7")?
+            .with_body(r#"{"message":"updated"}"#);
+        let put_resp = send_http1_request(addr, put_req).await?;
+        assert_eq!(put_resp.status(), StatusCode::OK);
+        let put_json: serde_json::Value = put_resp.json_body()?;
+        assert_eq!(put_json["updated"], "7");
+        assert_eq!(put_json["message"], "updated");
+
+        // Invalid JSON -> 400 ProblemDetails with x-request-id
+        let bad_put = HttpRequest::builder(Method::PUT, "/api/items/7")?.with_body("{broken");
+        let bad_resp = send_http1_request(addr, bad_put).await?;
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+        assert!(bad_resp.header(REQUEST_ID_HEADER).is_some());
+        let bad_problem: ProblemDetails = bad_resp.json_body()?;
+        assert_eq!(bad_problem.status, 400);
+
+        // DELETE
+        let del_resp =
+            send_http1_request(addr, HttpRequest::builder(Method::DELETE, "/api/items/7")?).await?;
+        assert_eq!(del_resp.status(), StatusCode::OK);
+        let del_json: serde_json::Value = del_resp.json_body()?;
+        assert_eq!(del_json["deleted"], "7");
+
+        // Handler ForgeError -> 500 ProblemDetails and error span
+        let err_resp = send_http1_request(addr, HttpRequest::get("/api/fail")?).await?;
+        assert_eq!(err_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(err_resp.header(REQUEST_ID_HEADER).is_some());
+        let err_problem: ProblemDetails = err_resp.json_body()?;
+        assert_eq!(err_problem.status, 500);
+        assert_eq!(err_problem.detail, "simulated backend fault");
+
+        let telemetry = running.telemetry().clone();
+        running.shutdown().await?;
+
+        assert_eq!(telemetry.http_request_count(), 4);
+        let spans = telemetry.exported_spans()?;
+        assert!(
+            spans
+                .iter()
+                .any(|s| s.name == "GET /api/fail" && s.status_error.is_some())
+        );
+        telemetry.shutdown()?;
+        Ok(())
+    }
+}

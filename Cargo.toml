@@ -4,6 +4,7 @@ members = [
     "crates/forge-foundation",
     "crates/forge-config",
     "crates/forge-logging",
+    "crates/forge-telemetry",
     "platforms/forge-win32",
     "platforms/forge-windows",
     "desktop/forge-ui-core",
@@ -12,6 +13,8 @@ members = [
     "desktop/forge-ui-d2d",
     "frameworks/forge-di",
     "frameworks/forge-hosting",
+    "frameworks/forge-http",
+    "frameworks/forge-web",
     "runtime/forge-pe",
     "runtime/forge-metadata",
     "runtime/forge-cil",
@@ -25,6 +28,7 @@ members = [
     "examples/native-window",
     "examples/fluent-gallery",
     "examples/native-service",
+    "examples/native-web",
     "tests/differential",
 ]
 
@@ -38,10 +42,18 @@ authors = ["Enes Hikmet Kayım <49413090+eneshikmetkayim@users.noreply.github.co
 publish = false
 
 [workspace.dependencies]
+bytes = "1.12"
+http = "1.6"
+http-body-util = "0.1"
+hyper = { version = "1.13", features = ["client", "server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio", "server-auto", "server-graceful", "http1", "http2"] }
+opentelemetry = { version = "0.33", features = ["trace", "metrics"] }
+opentelemetry_sdk = { version = "0.33", features = ["trace", "metrics", "testing"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }
+tower = { version = "0.5", features = ["util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt", "json", "env-filter"] }
 windows = "0.101"

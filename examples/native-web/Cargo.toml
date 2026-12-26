@@ -1,0 +1,31 @@
+[package]
+name = "forge-native-web"
+description = "Phase 8B runnable Rust-native HTTP web application demonstrating forge-config, forge-logging, forge-telemetry, forge-di, forge-hosting, forge-http, and forge-web."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "forge-native-web"
+path = "src/main.rs"
+
+[dependencies]
+forge-config = { path = "../../crates/forge-config" }
+forge-di = { path = "../../frameworks/forge-di" }
+forge-foundation = { path = "../../crates/forge-foundation" }
+forge-hosting = { path = "../../frameworks/forge-hosting" }
+forge-http = { path = "../../frameworks/forge-http" }
+forge-logging = { path = "../../crates/forge-logging" }
+forge-telemetry = { path = "../../crates/forge-telemetry" }
+forge-web = { path = "../../frameworks/forge-web" }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true
