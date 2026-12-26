@@ -73,6 +73,11 @@ pub use forge_gc::{
     ArrayElementKind, GcCycleReport, GcHeap, GcPolicy, GcRef, GcStats, HeapObject, ManagedValue,
     MethodHandle, TypeId,
 };
+pub use forge_jit::{
+    DEFAULT_HOT_CALL_THRESHOLD, JitCodeCache, JitHelperTable, JitRuntimeContext, JitStats,
+    JitValue, MethodCacheKey, MethodTierState, TierDecision, TieredConfig, TieredStats,
+    assembly_fingerprint,
+};
 pub use forge_threading::{ManagedThreadId, MonitorFault, MonitorTable};
 pub use frame::{CallFrame, FrameCompletion};
 pub use heap::Value;

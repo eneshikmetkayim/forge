@@ -46,9 +46,11 @@ mod types;
 #[cfg(test)]
 mod tests;
 
-pub use ir::{BasicBlock, CondBranchKind, IrFunction, IrInst, IrModule, Terminator};
+pub use ir::{
+    BasicBlock, CondBranchKind, IrFunction, IrInst, IrModule, StaticFieldRef, Terminator,
+};
 pub use lower::{
-    CalleeDescriptor, LoweringOutcome, lower_assembly_method_group, lower_cil_instructions,
-    lower_cil_method,
+    CalleeDescriptor, LoweringOutcome, StaticFieldDescriptor, lower_assembly_method_group,
+    lower_cil_instructions, lower_cil_method,
 };
 pub use types::{BlockId, IrType, JitEligibility, SafepointId, SafepointMetadata, ValueId};

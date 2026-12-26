@@ -1,28 +1,38 @@
-//! High-level W^X JIT compilation and native execution engine ([`JitExecutionEngine`] and
-//! [`CompiledModule`]).
+//! High-level W^X JIT compilation, runtime helper context, and native execution engine
+//! ([`JitExecutionEngine`], [`CompiledModule`], and [`JitRuntimeContext`]).
 
 use core::pin::Pin;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
+use forge_cts::{FieldDescriptor, StaticStorage};
 use forge_foundation::{ForgeError, Result};
+use forge_gc::{GcHeap, GcRef, ManagedValue};
 use forge_ir::{
-    IrFunction, IrModule, IrType, JitEligibility, LoweringOutcome, lower_assembly_method_group,
+    IrFunction, IrModule, IrType, JitEligibility, LoweringOutcome, StaticFieldRef,
+    lower_assembly_method_group,
 };
 use forge_metadata::{Metadata, MetadataToken};
 use forge_pe::PeImage;
 use forge_windows::ExecutableCodeBuffer;
 
-use crate::compiler::{GcStackMap, TRAP_ARITHMETIC_OVERFLOW, TRAP_DIVIDE_BY_ZERO, compile_module};
-use crate::trampoline::invoke_sealed;
+use crate::compiler::{
+    GcStackMap, RuntimeCodegenBindings, TRAP_ARITHMETIC_OVERFLOW, TRAP_DIVIDE_BY_ZERO,
+    TRAP_HELPER_ERROR, compile_module_with_bindings,
+};
+use crate::trampoline::{
+    JitHelperTable, invoke_sealed, invoke_sealed_with_context, managed_value_from_jit_i64,
+};
 
-/// Typed primitive value passed to or returned from a Phase 7A JIT-compiled method.
+/// Typed primitive or GC-reference value passed to or returned from a JIT-compiled method.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum JitValue {
     /// 32-bit signed integer (`int32`).
     I32(i32),
     /// 64-bit signed integer (`int64`).
     I64(i64),
+    /// Managed GC object reference (`None` represents `null`).
+    GcRef(Option<GcRef>),
 }
 
 impl JitValue {
@@ -31,6 +41,7 @@ impl JitValue {
         match self {
             Self::I32(_) => IrType::I32,
             Self::I64(_) => IrType::I64,
+            Self::GcRef(_) => IrType::GC_REF,
         }
     }
 
@@ -38,7 +49,147 @@ impl JitValue {
         match self {
             Self::I32(v) => v as i64,
             Self::I64(v) => v,
+            Self::GcRef(Some(r)) => r.to_raw_u64().cast_signed(),
+            Self::GcRef(None) => 0,
         }
+    }
+}
+
+/// Safe Rust runtime context bridged into executing native Windows x64 JIT code via
+/// [`JitHelperTable`] for static field access (`StaticStorage`) and live GC safepoint polls
+/// (`GcHeap::collect`).
+pub struct JitRuntimeContext<'a> {
+    heap: &'a mut GcHeap,
+    statics: &'a mut StaticStorage,
+    static_fields: &'a [FieldDescriptor],
+    external_roots: &'a [GcRef],
+    force_collect_once: bool,
+    safepoint_polls: u64,
+    safepoint_gc_cycles: u64,
+    safepoint_reclaimed_objects: u64,
+    last_error: Option<ForgeError>,
+}
+
+impl<'a> JitRuntimeContext<'a> {
+    /// Creates a new [`JitRuntimeContext`] bound to the active managed heap, static field
+    /// storage, dense static field descriptors (1:1 with `CompiledModule::static_fields`),
+    /// and any external GC roots (e.g., Tier 0 interpreter call frames and interned strings).
+    pub fn new(
+        heap: &'a mut GcHeap,
+        statics: &'a mut StaticStorage,
+        static_fields: &'a [FieldDescriptor],
+        external_roots: &'a [GcRef],
+    ) -> Self {
+        Self {
+            heap,
+            statics,
+            static_fields,
+            external_roots,
+            force_collect_once: false,
+            safepoint_polls: 0,
+            safepoint_gc_cycles: 0,
+            safepoint_reclaimed_objects: 0,
+            last_error: None,
+        }
+    }
+
+    /// Forces the next native JIT [`forge_ir::IrInst::SafepointPoll`] encountered during
+    /// this invocation to run a full deterministic `GcHeap::collect` cycle even if the
+    /// automatic allocation threshold has not yet been reached.
+    #[must_use]
+    pub const fn with_force_collect_once(mut self, force: bool) -> Self {
+        self.force_collect_once = force;
+        self
+    }
+
+    /// Returns the total number of native JIT safepoint polls handled during this invocation.
+    pub const fn safepoint_polls(&self) -> u64 {
+        self.safepoint_polls
+    }
+
+    /// Returns the number of `GcHeap::collect` cycles triggered by native JIT safepoint polls.
+    pub const fn safepoint_gc_cycles(&self) -> u64 {
+        self.safepoint_gc_cycles
+    }
+
+    /// Returns the total number of unreachable objects reclaimed during native JIT safepoint
+    /// GC cycles.
+    pub const fn safepoint_reclaimed_objects(&self) -> u64 {
+        self.safepoint_reclaimed_objects
+    }
+
+    /// Takes the structured [`ForgeError`] recorded by a failed JIT runtime helper, if any.
+    pub fn take_error(&mut self) -> Option<ForgeError> {
+        self.last_error.take()
+    }
+
+    pub(crate) fn record_error(&mut self, err: ForgeError) {
+        if self.last_error.is_none() {
+            self.last_error = Some(err);
+        }
+    }
+
+    pub(crate) fn load_static_i64(&self, field_slot: u32) -> Result<i64> {
+        let idx = usize::try_from(field_slot)
+            .map_err(|_| ForgeError::runtime(787, "static field slot exceeds usize"))?;
+        let field = self.static_fields.get(idx).ok_or_else(|| {
+            ForgeError::runtime(
+                787,
+                format!(
+                    "JIT load_static_i64 slot {field_slot} out of bounds (count={})",
+                    self.static_fields.len()
+                ),
+            )
+        })?;
+        match self.statics.get_field(field)? {
+            ManagedValue::I32(v) => Ok(i64::from(v)),
+            ManagedValue::I64(v) => Ok(v),
+            ManagedValue::Bool(b) => Ok(i64::from(b)),
+            other => Err(ForgeError::runtime(
+                787,
+                format!(
+                    "JIT static field `{}` held non-integer value {other}",
+                    field.name
+                ),
+            )),
+        }
+    }
+
+    pub(crate) fn store_static_i64(&mut self, field_slot: u32, value: i64) -> Result<()> {
+        let idx = usize::try_from(field_slot)
+            .map_err(|_| ForgeError::runtime(787, "static field slot exceeds usize"))?;
+        let field = self.static_fields.get(idx).ok_or_else(|| {
+            ForgeError::runtime(
+                787,
+                format!(
+                    "JIT store_static_i64 slot {field_slot} out of bounds (count={})",
+                    self.static_fields.len()
+                ),
+            )
+        })?;
+        let managed = managed_value_from_jit_i64(&field.field_type, value)?;
+        self.statics.set_field(field, managed)
+    }
+
+    pub(crate) fn poll_safepoint(&mut self, jit_frame_roots: &[GcRef]) -> Result<()> {
+        self.safepoint_polls += 1;
+        let should_collect = self.force_collect_once || self.heap.should_collect();
+        if !should_collect {
+            return Ok(());
+        }
+        self.force_collect_once = false;
+
+        let mut all_roots =
+            Vec::with_capacity(self.external_roots.len() + jit_frame_roots.len() + 8);
+        all_roots.extend_from_slice(self.external_roots);
+        all_roots.extend_from_slice(jit_frame_roots);
+        self.statics.collect_roots(&mut all_roots);
+
+        let report = self.heap.collect(&all_roots)?;
+        self.safepoint_gc_cycles += 1;
+        self.safepoint_reclaimed_objects +=
+            u64::try_from(report.reclaimed_objects).unwrap_or(u64::MAX);
+        Ok(())
     }
 }
 
@@ -65,7 +216,7 @@ pub struct JitStats {
 pub enum JitCompileOutcome {
     /// Compilation succeeded; ready for direct native x64 execution.
     Compiled(CompiledModule),
-    /// Method or transitive callee is outside Phase 7A's JIT subset; fall back cleanly to
+    /// Method or transitive callee is outside the JIT subset; fall back cleanly to
     /// `forge-interpreter`.
     Fallback(JitEligibility),
 }
@@ -75,15 +226,20 @@ pub enum JitCompileOutcome {
 ///
 /// # Drop Order Invariant
 ///
-/// `code` MUST be declared before `trap_slot` so Rust drops `code` (unregistering the SEH
-/// table and freeing executable memory) strictly BEFORE releasing `trap_slot`.
+/// `code` MUST be declared before `trap_slot`, `ctx_slot`, and `helper_table` so Rust drops
+/// `code` (unregistering the SEH table and freeing executable memory) strictly BEFORE
+/// releasing any pinned runtime address embedded in the machine code.
 #[derive(Debug)]
 pub struct CompiledModule {
     code: ExecutableCodeBuffer,
     trap_slot: Pin<Box<AtomicU32>>,
+    ctx_slot: Pin<Box<AtomicUsize>>,
+    helper_table: Pin<Box<JitHelperTable>>,
     invoke_lock: Mutex<()>,
     function_offsets: Vec<usize>,
     function_names: Vec<String>,
+    method_tokens: Vec<MetadataToken>,
+    static_fields: Vec<StaticFieldRef>,
     entry_index: usize,
     entry_params: Vec<IrType>,
     entry_return_type: Option<IrType>,
@@ -100,6 +256,17 @@ impl CompiledModule {
     /// Returns the names of all compiled functions in this module.
     pub fn function_names(&self) -> &[String] {
         &self.function_names
+    }
+
+    /// Returns the `MethodDef` tokens compiled into this module (1:1 with `function_names`).
+    pub fn method_tokens(&self) -> &[MetadataToken] {
+        &self.method_tokens
+    }
+
+    /// Returns all managed static fields referenced by this compiled module, indexed by
+    /// dense `field_slot`.
+    pub fn static_fields(&self) -> &[StaticFieldRef] {
+        &self.static_fields
     }
 
     /// Returns the entry function's parameter types.
@@ -151,14 +318,63 @@ impl CompiledModule {
         &self.stack_maps
     }
 
-    /// Invokes the module's entry function on the native x64 CPU with typed `args`.
+    /// Returns a reference to the pinned [`JitHelperTable`] wired into this compiled module.
+    pub fn helper_table(&self) -> &JitHelperTable {
+        &self.helper_table
+    }
+
+    /// Invokes the module's entry function on the native x64 CPU with typed `args` and no
+    /// runtime helper context (suitable for pure-compute methods).
     ///
     /// # Errors
     ///
     /// Returns a structured [`ForgeError`] in [`forge_foundation::ErrorDomain::Runtime`] if
     /// argument count or types do not match the signature, or if native execution triggers a
-    /// guarded divide-by-zero or signed-division-overflow trap.
+    /// guarded divide-by-zero, signed-division-overflow, or missing-context helper trap.
     pub fn invoke(&self, args: &[JitValue]) -> Result<Option<JitValue>> {
+        let (entry_addr, raw_args) = self.prepare_invocation(args)?;
+        let _guard = self
+            .invoke_lock
+            .lock()
+            .map_err(|_| ForgeError::runtime(783, "JIT module invocation mutex poisoned"))?;
+        self.trap_slot.store(0, Ordering::Release);
+        self.ctx_slot.store(0, Ordering::Release);
+
+        let raw_ret = invoke_sealed(entry_addr, self.entry_return_type, &raw_args)?;
+        self.finish_invocation(raw_ret, None)
+    }
+
+    /// Invokes the module's entry function on the native x64 CPU with typed `args` and an
+    /// active [`JitRuntimeContext`] enabling static field helpers and live GC safepoint polls.
+    ///
+    /// # Errors
+    ///
+    /// Returns a structured [`ForgeError`] in [`forge_foundation::ErrorDomain::Runtime`] if
+    /// argument validation fails, native execution traps, or any runtime helper reports an error.
+    pub fn invoke_with_context(
+        &self,
+        args: &[JitValue],
+        ctx: &mut JitRuntimeContext<'_>,
+    ) -> Result<Option<JitValue>> {
+        let (entry_addr, raw_args) = self.prepare_invocation(args)?;
+        let _guard = self
+            .invoke_lock
+            .lock()
+            .map_err(|_| ForgeError::runtime(783, "JIT module invocation mutex poisoned"))?;
+        self.trap_slot.store(0, Ordering::Release);
+
+        let raw_ret = invoke_sealed_with_context(
+            entry_addr,
+            self.entry_return_type,
+            &raw_args,
+            &self.ctx_slot,
+            &self.trap_slot,
+            ctx,
+        )?;
+        self.finish_invocation(raw_ret, Some(ctx))
+    }
+
+    fn prepare_invocation(&self, args: &[JitValue]) -> Result<(usize, Vec<i64>)> {
         if args.len() != self.entry_params.len() {
             return Err(ForgeError::runtime(
                 780,
@@ -194,13 +410,14 @@ impl CompiledModule {
             .checked_add(entry_offset)
             .ok_or_else(|| ForgeError::runtime(782, "entry_addr overflow"))?;
 
-        let _guard = self
-            .invoke_lock
-            .lock()
-            .map_err(|_| ForgeError::runtime(783, "JIT module invocation mutex poisoned"))?;
-        self.trap_slot.store(0, Ordering::Release);
+        Ok((entry_addr, raw_args))
+    }
 
-        let raw_ret = invoke_sealed(entry_addr, self.entry_return_type, &raw_args)?;
+    fn finish_invocation(
+        &self,
+        raw_ret: Option<i64>,
+        ctx: Option<&mut JitRuntimeContext<'_>>,
+    ) -> Result<Option<JitValue>> {
         let trap = self.trap_slot.load(Ordering::Acquire);
         match trap {
             0 => {}
@@ -214,6 +431,17 @@ impl CompiledModule {
                 return Err(ForgeError::runtime(
                     523,
                     "arithmetic overflow during signed division in JIT-compiled method",
+                ));
+            }
+            TRAP_HELPER_ERROR => {
+                if let Some(ctx_ref) = ctx
+                    && let Some(err) = ctx_ref.take_error()
+                {
+                    return Err(err);
+                }
+                return Err(ForgeError::runtime(
+                    787,
+                    "JIT runtime helper fault (missing JitRuntimeContext or invalid helper call)",
                 ));
             }
             other => {
@@ -230,7 +458,23 @@ impl CompiledModule {
                 let low = u32::try_from(bits.cast_unsigned() & 0xFFFF_FFFF).unwrap_or(0);
                 Ok(Some(JitValue::I32(low.cast_signed())))
             }
-            (Some(IrType::I64 | IrType::Ptr { .. }), Some(bits)) => Ok(Some(JitValue::I64(bits))),
+            (Some(IrType::I64 | IrType::Ptr { is_gc_ref: false }), Some(bits)) => {
+                Ok(Some(JitValue::I64(bits)))
+            }
+            (Some(IrType::Ptr { is_gc_ref: true }), Some(bits)) => {
+                let raw = bits.cast_unsigned();
+                if raw == 0 {
+                    Ok(Some(JitValue::GcRef(None)))
+                } else {
+                    let gc_ref = GcRef::from_raw_u64(raw).ok_or_else(|| {
+                        ForgeError::runtime(
+                            785,
+                            format!("JIT returned invalid GcRef bit pattern 0x{raw:016X}"),
+                        )
+                    })?;
+                    Ok(Some(JitValue::GcRef(Some(gc_ref))))
+                }
+            }
             other => Err(ForgeError::runtime(
                 785,
                 format!("unexpected JIT trampoline return state: {other:?}"),
@@ -355,7 +599,7 @@ impl JitExecutionEngine {
     }
 
     /// Compiles a standalone [`IrFunction`] into a sealed W^X [`CompiledModule`] with
-    /// registered Windows x64 SEH unwind info.
+    /// registered Windows x64 SEH unwind info and wired [`JitHelperTable`].
     ///
     /// # Errors
     ///
@@ -366,13 +610,14 @@ impl JitExecutionEngine {
             functions: vec![func.clone()],
             entry_index: 0,
             method_tokens: Vec::new(),
+            static_fields: Vec::new(),
         };
         self.compile_ir_module(&module)
     }
 
     /// Compiles a validated multi-function [`IrModule`] into a single sealed W^X
-    /// [`CompiledModule`] with direct intra-module `call rel32` and registered SEH unwind
-    /// tables.
+    /// [`CompiledModule`] with direct intra-module `call rel32`, registered SEH unwind
+    /// tables, and wired [`JitHelperTable`].
     ///
     /// # Errors
     ///
@@ -380,9 +625,16 @@ impl JitExecutionEngine {
     /// registration fails.
     pub fn compile_ir_module(&mut self, module: &IrModule) -> Result<CompiledModule> {
         let trap_slot = Box::pin(AtomicU32::new(0));
-        let trap_slot_addr = (&raw const *trap_slot).addr();
+        let ctx_slot = Box::pin(AtomicUsize::new(0));
+        let helper_table = Box::pin(JitHelperTable::new());
 
-        let artifact = compile_module(module, trap_slot_addr)?;
+        let bindings = RuntimeCodegenBindings {
+            trap_slot: (&raw const *trap_slot).addr(),
+            ctx_slot: (&raw const *ctx_slot).addr(),
+            helper_table: (&raw const *helper_table).addr(),
+        };
+
+        let artifact = compile_module_with_bindings(module, bindings)?;
         let code = ExecutableCodeBuffer::from_machine_code(
             &artifact.machine_code,
             Some(&artifact.unwind_spec),
@@ -408,9 +660,13 @@ impl JitExecutionEngine {
         Ok(CompiledModule {
             code,
             trap_slot,
+            ctx_slot,
+            helper_table,
             invoke_lock: Mutex::new(()),
             function_offsets: artifact.function_offsets,
             function_names: module.functions.iter().map(|f| f.name.clone()).collect(),
+            method_tokens: module.method_tokens.clone(),
+            static_fields: module.static_fields.clone(),
             entry_index: module.entry_index,
             entry_params: entry.params.clone(),
             entry_return_type: entry.return_type,
@@ -420,11 +676,11 @@ impl JitExecutionEngine {
     }
 
     /// Attempts to lower and JIT-compile a managed static `MethodDef` (along with any
-    /// transitively called intra-assembly static `MethodDef`s) from a parsed `PE`/`ECMA-335`
-    /// assembly.
+    /// transitively called intra-assembly static `MethodDef`s and static field accesses)
+    /// from a parsed `PE`/`ECMA-335` assembly.
     ///
     /// Returns [`JitCompileOutcome::Fallback`] cleanly if the method or any callee uses
-    /// features outside Phase 7A.
+    /// features outside the JIT subset.
     ///
     /// # Errors
     ///

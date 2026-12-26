@@ -8,12 +8,20 @@ use std::hash::BuildHasher;
 use forge_cil::{CilDecoder, DecodedInstruction, Instruction};
 use forge_foundation::{ForgeError, Result};
 use forge_metadata::{
-    ElementType, LocalVarSig, Metadata, MetadataToken, MethodBody, MethodDefRow, MethodSig, TableId,
+    ElementType, FieldSig, LocalVarSig, Metadata, MetadataToken, MethodBody, MethodDefRow,
+    MethodSig, TableId,
 };
 use forge_pe::PeImage;
 
-use crate::ir::{BasicBlock, CondBranchKind, IrFunction, IrInst, IrModule, Terminator};
+use crate::ir::{
+    BasicBlock, CondBranchKind, IrFunction, IrInst, IrModule, StaticFieldRef, Terminator,
+};
 use crate::types::{BlockId, IrType, JitEligibility, SafepointId, SafepointMetadata, ValueId};
+
+/// `ECMA-335` II.23.1.5 `FieldAttributes::Static`.
+const FIELD_ATTR_STATIC: u16 = 0x0010;
+/// `ECMA-335` II.23.1.5 `FieldAttributes::Literal`.
+const FIELD_ATTR_LITERAL: u16 = 0x0040;
 
 /// Result of attempting to lower a `CIL` method or call-graph into `forge-ir`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,6 +63,15 @@ pub struct CalleeDescriptor {
     pub return_type: Option<IrType>,
 }
 
+/// Static field descriptor supplied during lowering when resolving `ldsfld`/`stsfld`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StaticFieldDescriptor {
+    /// Dense zero-based static field slot index in [`IrModule::static_fields`].
+    pub field_slot: u32,
+    /// Lowered IR storage type (`IrType::I32` or `IrType::I64`).
+    pub ty: IrType,
+}
+
 /// Lowers a single decoded `CIL` method into a validated [`IrFunction`].
 ///
 /// Any unsupported signature type, local type, exception handling section, or `CIL`
@@ -77,6 +94,7 @@ pub fn lower_cil_method(
         method_def,
         body,
         instructions,
+        &HashMap::new(),
         &HashMap::new(),
         None,
     )
@@ -107,14 +125,13 @@ pub fn lower_assembly_method_group(
         )));
     }
 
-    // Build a quick lookup of declaring type names and whether any declaring type has a `.cctor`.
-    let MethodOwnershipScan {
-        method_owners,
-        types_with_cctor,
-    } = scan_method_owners_and_cctors(metadata)?;
+    // Build a quick lookup of declaring type names for qualified IR diagnostics.
+    let method_owners = scan_method_owners(metadata)?;
 
     let mut token_to_index: HashMap<MetadataToken, usize> = HashMap::new();
     let mut ordered_tokens: Vec<MetadataToken> = Vec::new();
+    let mut static_field_map: HashMap<MetadataToken, StaticFieldDescriptor> = HashMap::new();
+    let mut static_fields: Vec<StaticFieldRef> = Vec::new();
     let mut queue: VecDeque<MetadataToken> = VecDeque::new();
     let mut decoded_cache: HashMap<
         MetadataToken,
@@ -135,13 +152,10 @@ pub fn lower_assembly_method_group(
         let method_def = metadata.method_def(row_idx)?;
         let callee_index = token_to_index[&token];
 
-        if let Some((owner_type_row, _)) = method_owners.get(&row_idx)
-            && types_with_cctor.contains(owner_type_row)
-        {
-            return Ok(unsupported(format!(
-                "declaring type of `{}` defines a static constructor (.cctor)",
-                method_def.name
-            )));
+        if method_def.name == ".cctor" {
+            return Ok(unsupported(
+                "type initializer (.cctor) executes on Tier 0 interpreter",
+            ));
         }
 
         if method_def.rva == 0 {
@@ -160,7 +174,7 @@ pub fn lower_assembly_method_group(
         let body = metadata.method_body(pe, method_def.rva)?;
         if !body.exception_clauses.is_empty() {
             return Ok(unsupported(format!(
-                "method `{}` contains {} exception-handling clauses (deferred to Phase 7B)",
+                "method `{}` contains {} exception-handling clauses (deferred to managed EH JIT)",
                 method_def.name,
                 body.exception_clauses.len()
             )));
@@ -168,22 +182,61 @@ pub fn lower_assembly_method_group(
 
         let instructions = CilDecoder::decode_all(body.code)?;
 
-        // Scan for call targets before lowering bodies so recursive & mutually recursive
-        // methods have known callee indices and signatures.
+        // Scan for intra-assembly calls and static field accesses before lowering bodies so
+        // recursive methods and static field slots have dense deterministic indices.
         for inst in &instructions {
-            if let Instruction::Call(callee_tok) = inst.instruction {
-                if callee_tok.table() != Some(TableId::MethodDef) {
-                    return Ok(unsupported(format!(
-                        "method `{}` calls external or generic target {callee_tok}",
-                        method_def.name
-                    )));
+            match inst.instruction {
+                Instruction::Call(callee_tok) => {
+                    if callee_tok.table() != Some(TableId::MethodDef) {
+                        return Ok(unsupported(format!(
+                            "method `{}` calls external or generic target {callee_tok}",
+                            method_def.name
+                        )));
+                    }
+                    if let Entry::Vacant(vacant) = token_to_index.entry(callee_tok) {
+                        let next_idx = ordered_tokens.len();
+                        vacant.insert(next_idx);
+                        ordered_tokens.push(callee_tok);
+                        queue.push_back(callee_tok);
+                    }
                 }
-                if let Entry::Vacant(vacant) = token_to_index.entry(callee_tok) {
-                    let next_idx = ordered_tokens.len();
-                    vacant.insert(next_idx);
-                    ordered_tokens.push(callee_tok);
-                    queue.push_back(callee_tok);
+                Instruction::LdSFld(field_tok) | Instruction::StSFld(field_tok) => {
+                    if field_tok.table() != Some(TableId::Field) {
+                        return Ok(unsupported(format!(
+                            "method `{}` accesses external or generic static field {field_tok}",
+                            method_def.name
+                        )));
+                    }
+                    if let Entry::Vacant(vacant) = static_field_map.entry(field_tok) {
+                        let field_row = metadata.field(field_tok.row_index())?;
+                        if (field_row.flags & FIELD_ATTR_STATIC) == 0
+                            || (field_row.flags & FIELD_ATTR_LITERAL) != 0
+                        {
+                            return Ok(unsupported(format!(
+                                "method `{}` references non-storage static field `{}`",
+                                method_def.name, field_row.name
+                            )));
+                        }
+                        let field_sig = FieldSig::parse(field_row.signature)?;
+                        let Some(ty @ (IrType::I32 | IrType::I64)) =
+                            IrType::from_element_type(&field_sig.field_type)
+                        else {
+                            return Ok(unsupported(format!(
+                                "method `{}` accesses static field `{}` with unsupported type {:?}",
+                                method_def.name, field_row.name, field_sig.field_type
+                            )));
+                        };
+                        let field_slot = u32::try_from(static_fields.len()).map_err(|_| {
+                            ForgeError::runtime(716, "IR static field slot count exceeds u32::MAX")
+                        })?;
+                        static_fields.push(StaticFieldRef {
+                            token: field_tok,
+                            ty,
+                        });
+                        vacant.insert(StaticFieldDescriptor { field_slot, ty });
+                    }
                 }
+                _ => {}
             }
         }
 
@@ -217,13 +270,14 @@ pub fn lower_assembly_method_group(
         };
         let qualified_name = method_owners
             .get(&method_def.row_index)
-            .map(|(_, type_name)| format!("{type_name}::{}", method_def.name));
+            .map(|type_name| format!("{type_name}::{}", method_def.name));
         match lower_cil_method_with_callees(
             metadata,
             method_def,
             body,
             instructions,
             &callee_map,
+            &static_field_map,
             qualified_name.as_deref(),
         )? {
             LoweringOutcome::Lowered(ir_fn) => functions.push(ir_fn),
@@ -235,19 +289,14 @@ pub fn lower_assembly_method_group(
         functions,
         entry_index: 0,
         method_tokens: ordered_tokens,
+        static_fields,
     };
     module.validate()?;
     Ok(LoweringOutcome::Lowered(module))
 }
 
-struct MethodOwnershipScan {
-    method_owners: HashMap<u32, (u32, String)>,
-    types_with_cctor: BTreeSet<u32>,
-}
-
-fn scan_method_owners_and_cctors(metadata: &Metadata<'_>) -> Result<MethodOwnershipScan> {
+fn scan_method_owners(metadata: &Metadata<'_>) -> Result<HashMap<u32, String>> {
     let mut method_owners = HashMap::new();
-    let mut types_with_cctor = BTreeSet::new();
 
     for td in metadata.type_defs()? {
         let full_name = if td.type_namespace.is_empty() {
@@ -256,18 +305,11 @@ fn scan_method_owners_and_cctors(metadata: &Metadata<'_>) -> Result<MethodOwners
             format!("{}.{}", td.type_namespace, td.type_name)
         };
         for m_idx in td.methods {
-            let md = metadata.method_def(m_idx)?;
-            if md.name == ".cctor" {
-                types_with_cctor.insert(td.row_index);
-            }
-            method_owners.insert(m_idx, (td.row_index, full_name.clone()));
+            method_owners.insert(m_idx, full_name.clone());
         }
     }
 
-    Ok(MethodOwnershipScan {
-        method_owners,
-        types_with_cctor,
-    })
+    Ok(method_owners)
 }
 
 fn unsupported<T>(reason: impl Into<String>) -> LoweringOutcome<T> {
@@ -378,6 +420,7 @@ pub fn lower_cil_instructions<S: BuildHasher>(
             format!("method `{fn_name}` has an empty CIL instruction stream"),
         ));
     }
+    let empty_statics: HashMap<MetadataToken, StaticFieldDescriptor> = HashMap::new();
     lower_verified_body(
         fn_name.to_owned(),
         params,
@@ -385,6 +428,7 @@ pub fn lower_cil_instructions<S: BuildHasher>(
         declared_locals,
         instructions,
         callees,
+        &empty_statics,
     )
 }
 
@@ -395,6 +439,7 @@ fn lower_cil_method_with_callees(
     body: &MethodBody<'_>,
     instructions: &[DecodedInstruction],
     callees: &HashMap<MetadataToken, CalleeDescriptor>,
+    static_fields: &HashMap<MetadataToken, StaticFieldDescriptor>,
     qualified_name: Option<&str>,
 ) -> Result<LoweringOutcome<IrFunction>> {
     let fn_name = qualified_name.unwrap_or(method_def.name).to_owned();
@@ -429,22 +474,26 @@ fn lower_cil_method_with_callees(
         declared_locals,
         instructions,
         callees,
+        static_fields,
     )
 }
 
 #[allow(clippy::too_many_lines)]
-fn lower_verified_body<S: BuildHasher>(
+fn lower_verified_body<S: BuildHasher, S2: BuildHasher>(
     fn_name: String,
     params: Vec<IrType>,
     return_type: Option<IrType>,
     declared_locals: Vec<IrType>,
     instructions: &[DecodedInstruction],
     callees: &HashMap<MetadataToken, CalleeDescriptor, S>,
+    static_fields: &HashMap<MetadataToken, StaticFieldDescriptor, S2>,
 ) -> Result<LoweringOutcome<IrFunction>> {
     // Pass 0: quick opcode eligibility scan so unsupported opcodes cleanly fall back
     // before CFG/stack construction.
     for decoded in instructions {
-        if let Some(reason) = check_instruction_supported(decoded.instruction, callees) {
+        if let Some(reason) =
+            check_instruction_supported(decoded.instruction, callees, static_fields)
+        {
             return Ok(unsupported(format!(
                 "method `{fn_name}` at IL_{:04X}: {reason}",
                 decoded.offset
@@ -517,6 +566,7 @@ fn lower_verified_body<S: BuildHasher>(
                 &declared_locals,
                 return_type,
                 callees,
+                static_fields,
             )? {
                 TypeStepFlow::Continue => {}
                 TypeStepFlow::Branch(target_offset) => {
@@ -892,6 +942,55 @@ fn lower_verified_body<S: BuildHasher>(
                     ir_insts.push(ir);
                     sym_stack.push((dst, IrType::I64));
                 }
+                Instruction::LdSFld(field_tok) => {
+                    let desc = static_fields.get(&field_tok).ok_or_else(|| {
+                        ForgeError::runtime(
+                            730,
+                            format!("missing static field descriptor for token {field_tok}"),
+                        )
+                    })?;
+                    let dst = alloc_value(&mut value_types, desc.ty)?;
+                    match desc.ty {
+                        IrType::I32 => ir_insts.push(IrInst::LoadStaticI32 {
+                            dst,
+                            field_slot: desc.field_slot,
+                        }),
+                        IrType::I64 => ir_insts.push(IrInst::LoadStaticI64 {
+                            dst,
+                            field_slot: desc.field_slot,
+                        }),
+                        IrType::Ptr { .. } => {
+                            return Ok(unsupported(format!(
+                                "static field {field_tok} pointer load is outside JIT subset"
+                            )));
+                        }
+                    }
+                    sym_stack.push((dst, desc.ty));
+                }
+                Instruction::StSFld(field_tok) => {
+                    let desc = static_fields.get(&field_tok).ok_or_else(|| {
+                        ForgeError::runtime(
+                            730,
+                            format!("missing static field descriptor for token {field_tok}"),
+                        )
+                    })?;
+                    let (val, _) = pop_val(&fn_name, decoded.offset, &mut sym_stack)?;
+                    match desc.ty {
+                        IrType::I32 => ir_insts.push(IrInst::StoreStaticI32 {
+                            field_slot: desc.field_slot,
+                            value: val,
+                        }),
+                        IrType::I64 => ir_insts.push(IrInst::StoreStaticI64 {
+                            field_slot: desc.field_slot,
+                            value: val,
+                        }),
+                        IrType::Ptr { .. } => {
+                            return Ok(unsupported(format!(
+                                "static field {field_tok} pointer store is outside JIT subset"
+                            )));
+                        }
+                    }
+                }
                 Instruction::Call(callee_tok) => {
                     let desc = callees.get(&callee_tok).ok_or_else(|| {
                         ForgeError::runtime(
@@ -935,7 +1034,7 @@ fn lower_verified_body<S: BuildHasher>(
                         .branch_target()?
                         .ok_or_else(|| ForgeError::cil(731, "missing branch target for br"))?;
                     if target_offset <= decoded.offset {
-                        emit_safepoint(
+                        emit_safepoint_poll(
                             &mut ir_insts,
                             &mut safepoints,
                             block_id,
@@ -958,7 +1057,7 @@ fn lower_verified_body<S: BuildHasher>(
                         ForgeError::cil(731, "missing branch target for brfalse/brtrue")
                     })?;
                     if target_offset <= decoded.offset {
-                        emit_safepoint(
+                        emit_safepoint_poll(
                             &mut ir_insts,
                             &mut safepoints,
                             block_id,
@@ -1015,7 +1114,7 @@ fn lower_verified_body<S: BuildHasher>(
                         ForgeError::cil(731, "missing branch target for conditional branch")
                     })?;
                     if target_offset <= decoded.offset {
-                        emit_safepoint(
+                        emit_safepoint_poll(
                             &mut ir_insts,
                             &mut safepoints,
                             block_id,
@@ -1123,9 +1222,10 @@ fn lower_verified_body<S: BuildHasher>(
     Ok(LoweringOutcome::Lowered(ir_fn))
 }
 
-fn check_instruction_supported<S: BuildHasher>(
+fn check_instruction_supported<S: BuildHasher, S2: BuildHasher>(
     inst: Instruction,
     callees: &HashMap<MetadataToken, CalleeDescriptor, S>,
+    static_fields: &HashMap<MetadataToken, StaticFieldDescriptor, S2>,
 ) -> Option<String> {
     match inst {
         Instruction::Nop
@@ -1188,6 +1288,13 @@ fn check_instruction_supported<S: BuildHasher>(
                 Some(format!("unsupported call target {tok}"))
             }
         }
+        Instruction::LdSFld(tok) | Instruction::StSFld(tok) => {
+            if static_fields.contains_key(&tok) {
+                None
+            } else {
+                Some(format!("unsupported static field target {tok}"))
+            }
+        }
         other => Some(format!("unsupported CIL instruction `{other}`")),
     }
 }
@@ -1199,8 +1306,8 @@ enum TypeStepFlow {
     Return,
 }
 
-#[allow(clippy::too_many_lines)]
-fn simulate_type_step<S: BuildHasher>(
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+fn simulate_type_step<S: BuildHasher, S2: BuildHasher>(
     fn_name: &str,
     decoded: DecodedInstruction,
     stack: &mut Vec<IrType>,
@@ -1208,6 +1315,7 @@ fn simulate_type_step<S: BuildHasher>(
     locals: &[IrType],
     return_type: Option<IrType>,
     callees: &HashMap<MetadataToken, CalleeDescriptor, S>,
+    static_fields: &HashMap<MetadataToken, StaticFieldDescriptor, S2>,
 ) -> Result<TypeStepFlow> {
     let off = decoded.offset;
     match decoded.instruction {
@@ -1314,6 +1422,21 @@ fn simulate_type_step<S: BuildHasher>(
         Instruction::ConvI8 | Instruction::ConvI | Instruction::ConvU8 | Instruction::ConvU => {
             let _ = pop_ty(fn_name, off, stack, "conv64")?;
             stack.push(IrType::I64);
+            Ok(TypeStepFlow::Continue)
+        }
+        Instruction::LdSFld(tok) => {
+            let desc = static_fields.get(&tok).ok_or_else(|| {
+                ForgeError::runtime(730, format!("missing static field descriptor for {tok}"))
+            })?;
+            stack.push(desc.ty);
+            Ok(TypeStepFlow::Continue)
+        }
+        Instruction::StSFld(tok) => {
+            let desc = static_fields.get(&tok).ok_or_else(|| {
+                ForgeError::runtime(730, format!("missing static field descriptor for {tok}"))
+            })?;
+            let actual = pop_ty(fn_name, off, stack, "stsfld")?;
+            check_ty_eq(fn_name, off, desc.ty, actual, "stsfld")?;
             Ok(TypeStepFlow::Continue)
         }
         Instruction::Call(tok) => {
@@ -1455,6 +1578,28 @@ fn emit_safepoint(
         live_gc_slots: live_gc_slots.clone(),
     });
     ir_insts.push(IrInst::Safepoint { id, live_gc_slots });
+    Ok(())
+}
+
+fn emit_safepoint_poll(
+    ir_insts: &mut Vec<IrInst>,
+    safepoints: &mut Vec<SafepointMetadata>,
+    block: BlockId,
+    il_offset: usize,
+    gc_local_slots: &[u16],
+) -> Result<()> {
+    let id = SafepointId(
+        u32::try_from(safepoints.len())
+            .map_err(|_| ForgeError::runtime(737, "IR safepoint count exceeds u32::MAX"))?,
+    );
+    let live_gc_slots = gc_local_slots.to_vec();
+    safepoints.push(SafepointMetadata {
+        id,
+        block,
+        il_offset,
+        live_gc_slots: live_gc_slots.clone(),
+    });
+    ir_insts.push(IrInst::SafepointPoll { id, live_gc_slots });
     Ok(())
 }
 

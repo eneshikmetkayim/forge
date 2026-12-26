@@ -24,6 +24,10 @@ use forge_gc::{
     ArrayElementKind, GcCycleReport, GcHeap, GcRef, GcStats, HeapObject, ManagedValue,
     MethodHandle, TypeId,
 };
+use forge_jit::{
+    JitCodeCache, JitRuntimeContext, JitValue, MethodCacheKey, TierDecision, TieredConfig,
+    assembly_fingerprint,
+};
 use forge_metadata::{
     ElementType, ExceptionClause, LocalVarSig, Metadata, MetadataToken, MethodSig, MethodSpecSig,
     TableId,
@@ -74,6 +78,16 @@ struct ResolvedMethodTarget {
     method_args: Vec<ElementType>,
 }
 
+#[derive(Debug)]
+struct TieredAttachment<'a> {
+    cache: &'a mut JitCodeCache,
+    config: TieredConfig,
+    assembly_hash: u64,
+    assembly_len: usize,
+    used_tier1_in_run: bool,
+    all_tier1_unwinds_verified: bool,
+}
+
 /// Clean-room `ECMA-335` stack-based `CIL` reference interpreter operating over a parsed
 /// [`PeImage`], [`Metadata`], [`TypeTable`], [`StaticStorage`], [`GcHeap`], and `forge-eh`.
 #[derive(Debug)]
@@ -93,6 +107,7 @@ pub struct Interpreter<'a, H: HostIo> {
     method_targets: Vec<ResolvedMethodTarget>,
     method_target_cache: HashMap<ResolvedMethodTarget, MethodHandle>,
     pending_constrained: Option<MetadataToken>,
+    tiered: Option<TieredAttachment<'a>>,
 }
 
 impl<'a, H: HostIo> Interpreter<'a, H> {
@@ -149,7 +164,82 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
             method_targets: Vec::new(),
             method_target_cache: HashMap::new(),
             pending_constrained: None,
+            tiered: None,
         })
+    }
+
+    /// Creates a new [`Interpreter`] reusing caller-supplied [`GcHeap`] and [`StaticStorage`]
+    /// state (preserving static field mutations and `.cctor` initialization across calls).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the assembly's `TypeDef` metadata cannot be loaded into
+    /// a [`TypeTable`].
+    pub fn with_state(
+        pe: &'a PeImage<'a>,
+        metadata: &'a Metadata<'a>,
+        config: ExecutionConfig,
+        heap: GcHeap,
+        statics: StaticStorage,
+        host_io: H,
+    ) -> Result<Self> {
+        let types = TypeTable::from_metadata(metadata)?;
+        Ok(Self {
+            pe,
+            metadata,
+            config,
+            types,
+            statics,
+            heap,
+            monitors: MonitorTable::new(),
+            thread_id: ManagedThreadId::MAIN,
+            host_io,
+            interned_strings: HashMap::new(),
+            method_cache: HashMap::new(),
+            unwind_stack: Vec::new(),
+            method_targets: Vec::new(),
+            method_target_cache: HashMap::new(),
+            pending_constrained: None,
+            tiered: None,
+        })
+    }
+
+    /// Attaches a per-runtime [`JitCodeCache`] and [`TieredConfig`] so hot static methods
+    /// promote automatically from Tier 0 (`forge-interpreter`) to Tier 1 native Windows x64
+    /// JIT code while sharing `GcHeap` and `StaticStorage`.
+    #[must_use]
+    pub fn with_tiered_jit(
+        mut self,
+        cache: &'a mut JitCodeCache,
+        config: TieredConfig,
+        assembly_bytes: &[u8],
+    ) -> Self {
+        let (assembly_hash, assembly_len) = assembly_fingerprint(assembly_bytes);
+        self.tiered = Some(TieredAttachment {
+            cache,
+            config,
+            assembly_hash,
+            assembly_len,
+            used_tier1_in_run: false,
+            all_tier1_unwinds_verified: true,
+        });
+        self
+    }
+
+    /// Returns `true` if the most recent [`Self::execute_method`] invocation executed at
+    /// least one call natively on Tier 1 JIT code.
+    pub fn last_run_used_tier1_jit(&self) -> bool {
+        self.tiered
+            .as_ref()
+            .is_some_and(|tiered| tiered.used_tier1_in_run)
+    }
+
+    /// Returns `true` if Tier 1 JIT executed during the most recent [`Self::execute_method`]
+    /// invocation AND every executed Tier 1 module had its Windows SEH unwind entry verified.
+    pub fn last_run_unwind_verified(&self) -> bool {
+        self.tiered
+            .as_ref()
+            .is_some_and(|tiered| tiered.used_tier1_in_run && tiered.all_tier1_unwinds_verified)
     }
 
     /// Returns a shared reference to the interpreter's [`GcHeap`].
@@ -228,6 +318,11 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         method_token: MetadataToken,
         args: Vec<Value>,
     ) -> Result<MethodExecutionResult> {
+        if let Some(tiered) = self.tiered.as_mut() {
+            tiered.used_tier1_in_run = false;
+            tiered.all_tier1_unwinds_verified = true;
+        }
+
         if self.config.max_call_depth == 0 {
             return Err(ForgeError::runtime(
                 514,
@@ -236,6 +331,18 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
             .with_context(format!("token={method_token}")));
         }
 
+        if let Some(tiered_result) = self.try_execute_root_tiered(method_token, &args)? {
+            return Ok(tiered_result);
+        }
+
+        self.execute_method_tier0(method_token, args)
+    }
+
+    fn execute_method_tier0(
+        &mut self,
+        method_token: MetadataToken,
+        args: Vec<Value>,
+    ) -> Result<MethodExecutionResult> {
         let root_frame = self.prepare_frame(method_token, args)?;
         let mut call_stack = vec![root_frame];
 
@@ -320,6 +427,179 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                 }
             }
         }
+    }
+
+    fn run_cctor_synchronously(&mut self, owner_type: TypeId) -> Result<()> {
+        let Some(cctor_tok) = self.statics.needs_cctor(&self.types, owner_type) else {
+            return Ok(());
+        };
+        self.statics.mark_cctor_running(owner_type);
+        let result = self.execute_method_tier0(cctor_tok, Vec::new());
+        if result.is_ok() {
+            self.statics.mark_cctor_initialized(owner_type);
+        }
+        result.map(|_| ())
+    }
+
+    fn try_execute_root_tiered(
+        &mut self,
+        method_token: MetadataToken,
+        args: &[Value],
+    ) -> Result<Option<MethodExecutionResult>> {
+        let Some((assembly_hash, assembly_len, tiered_cfg)) = self
+            .tiered
+            .as_ref()
+            .map(|t| (t.assembly_hash, t.assembly_len, t.config))
+        else {
+            return Ok(None);
+        };
+
+        let (has_this, generic_count, is_cctor) = {
+            let compiled = self.ensure_compiled(method_token)?;
+            (
+                compiled.signature.has_this,
+                compiled.signature.generic_param_count,
+                compiled.name == ".cctor",
+            )
+        };
+        if is_cctor {
+            return Ok(None);
+        }
+
+        // Trigger the declaring type's `.cctor` on Tier 0 before profiling/promoting.
+        if !has_this && let Some(owner_type) = self.types.method_owner(method_token) {
+            self.run_cctor_synchronously(owner_type)?;
+        }
+
+        let key = MethodCacheKey::from_fingerprint(assembly_hash, assembly_len, method_token);
+        if has_this || generic_count > 0 {
+            if let Some(tiered) = self.tiered.as_mut() {
+                tiered.cache.mark_tier0_only(
+                    key,
+                    String::from("instance or generic method stays on Tier 0"),
+                );
+            }
+            return Ok(None);
+        }
+
+        let Some(jit_args) = convert_values_to_jit(args) else {
+            if let Some(tiered) = self.tiered.as_mut() {
+                tiered.cache.mark_tier0_only(
+                    key,
+                    String::from("arguments outside Tier 1 Win64 primitive/6-arg ABI"),
+                );
+            }
+            return Ok(None);
+        };
+
+        let decision = {
+            let Some(tiered) = self.tiered.as_mut() else {
+                return Ok(None);
+            };
+            tiered
+                .cache
+                .prepare_call(key, tiered_cfg, self.pe, self.metadata)?
+        };
+
+        if decision != TierDecision::ExecuteTier1 {
+            return Ok(None);
+        }
+
+        // Ensure every type whose method or static field is referenced by the compiled
+        // module has completed its `.cctor` before entering native Tier 1 code.
+        let required_owners = self.collect_uninitialized_cctor_owners_for_key(key)?;
+        for owner_type in required_owners {
+            self.run_cctor_synchronously(owner_type)?;
+        }
+
+        let field_descs = self.resolve_compiled_static_fields_for_key(key)?;
+        let external_roots: Vec<GcRef> = self.interned_strings.values().copied().collect();
+
+        let (invoke_res, safepoint_cycles, safepoint_reclaimed) = {
+            let Some(tiered) = self.tiered.as_mut() else {
+                return Ok(None);
+            };
+            let force_gc = tiered.cache.take_force_collect_on_next_safepoint();
+            let Some(compiled) = tiered.cache.get_compiled(key) else {
+                return Ok(None);
+            };
+            let mut ctx = JitRuntimeContext::new(
+                &mut self.heap,
+                &mut self.statics,
+                &field_descs,
+                &external_roots,
+            )
+            .with_force_collect_once(force_gc);
+            let res = compiled.invoke_with_context(&jit_args, &mut ctx);
+            (
+                res,
+                ctx.safepoint_gc_cycles(),
+                ctx.safepoint_reclaimed_objects(),
+            )
+        };
+
+        if let Some(tiered) = self.tiered.as_mut() {
+            let unwind_ok =
+                tiered
+                    .cache
+                    .record_tier1_invocation(key, safepoint_cycles, safepoint_reclaimed);
+            tiered.used_tier1_in_run = true;
+            tiered.all_tier1_unwinds_verified &= unwind_ok;
+        }
+        if safepoint_cycles > 0 {
+            let heap = &self.heap;
+            self.monitors.release_dead_objects(|r| heap.is_live(r));
+        }
+
+        let ret_val = invoke_res?;
+        Ok(Some(MethodExecutionResult {
+            return_value: ret_val.map(value_from_jit),
+            instructions_executed: 0,
+        }))
+    }
+
+    fn collect_uninitialized_cctor_owners_for_key(
+        &self,
+        key: MethodCacheKey,
+    ) -> Result<Vec<TypeId>> {
+        let Some(compiled) = self.tiered.as_ref().and_then(|t| t.cache.get_compiled(key)) else {
+            return Ok(Vec::new());
+        };
+        let mut needed = Vec::new();
+        for &m_tok in compiled.method_tokens() {
+            if let Some(owner) = self.types.method_owner(m_tok)
+                && self.statics.needs_cctor(&self.types, owner).is_some()
+                && !needed.contains(&owner)
+            {
+                needed.push(owner);
+            }
+        }
+        for sf in compiled.static_fields() {
+            let field = self.types.field_by_token(sf.token)?;
+            if self
+                .statics
+                .needs_cctor(&self.types, field.owner_type_id)
+                .is_some()
+                && !needed.contains(&field.owner_type_id)
+            {
+                needed.push(field.owner_type_id);
+            }
+        }
+        Ok(needed)
+    }
+
+    fn resolve_compiled_static_fields_for_key(
+        &self,
+        key: MethodCacheKey,
+    ) -> Result<Vec<FieldDescriptor>> {
+        let Some(compiled) = self.tiered.as_ref().and_then(|t| t.cache.get_compiled(key)) else {
+            return Ok(Vec::new());
+        };
+        let mut descs = Vec::with_capacity(compiled.static_fields().len());
+        for sf in compiled.static_fields() {
+            descs.push(self.types.field_by_token(sf.token)?.clone());
+        }
+        Ok(descs)
     }
 
     fn maybe_collect_garbage(
@@ -1731,6 +2011,7 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn invoke_method_def(
         &mut self,
         call_stack: &mut Vec<CallFrame>,
@@ -1740,9 +2021,13 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         method_args: Vec<ElementType>,
         offset: usize,
     ) -> Result<()> {
-        let (has_this, param_count) = {
+        let (has_this, param_count, is_cctor) = {
             let callee = self.ensure_compiled(token)?;
-            (callee.signature.has_this, callee.signature.params.len())
+            (
+                callee.signature.has_this,
+                callee.signature.params.len(),
+                callee.name == ".cctor",
+            )
         };
 
         if !has_this
@@ -1772,6 +2057,124 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
             }
         }
         args.reverse();
+
+        // Tiered hot-method promotion for non-generic static MethodDefs.
+        if !has_this
+            && !is_cctor
+            && type_args.is_empty()
+            && method_args.is_empty()
+            && let Some((assembly_hash, assembly_len, tiered_cfg)) = self
+                .tiered
+                .as_ref()
+                .map(|t| (t.assembly_hash, t.assembly_len, t.config))
+        {
+            let key = MethodCacheKey::from_fingerprint(assembly_hash, assembly_len, token);
+            if let Some(jit_args) = convert_values_to_jit(&args) {
+                let decision = {
+                    let Some(tiered) = self.tiered.as_mut() else {
+                        return Err(ForgeError::runtime(515, "tiered state vanished"));
+                    };
+                    tiered
+                        .cache
+                        .prepare_call(key, tiered_cfg, self.pe, self.metadata)?
+                };
+                if decision == TierDecision::ExecuteTier1 {
+                    let needed_cctors = self.collect_uninitialized_cctor_owners_for_key(key)?;
+                    if let Some(&owner_to_init) = needed_cctors.first() {
+                        // Restore caller's evaluation stack and run `.cctor` before entering Tier 1.
+                        {
+                            let caller = current_frame_mut(call_stack)?;
+                            for arg in args {
+                                caller.push(arg)?;
+                            }
+                        }
+                        let _ = self.trigger_cctor_if_needed(
+                            call_stack,
+                            caller_pc,
+                            owner_to_init,
+                            None,
+                        )?;
+                        return Ok(());
+                    }
+
+                    let field_descs = self.resolve_compiled_static_fields_for_key(key)?;
+                    let mut external_roots = Vec::new();
+                    for frame in call_stack.iter() {
+                        frame.collect_roots(&mut external_roots);
+                    }
+                    for plan in &self.unwind_stack {
+                        external_roots.push(plan.exception_ref);
+                    }
+                    external_roots.extend(self.interned_strings.values().copied());
+
+                    let (invoke_res, safepoint_cycles, safepoint_reclaimed) = {
+                        let Some(tiered) = self.tiered.as_mut() else {
+                            return Err(ForgeError::runtime(515, "tiered state vanished"));
+                        };
+                        let force_gc = tiered.cache.take_force_collect_on_next_safepoint();
+                        let Some(compiled) = tiered.cache.get_compiled(key) else {
+                            return Err(ForgeError::runtime(
+                                515,
+                                "missing cached Tier 1 module after ExecuteTier1 decision",
+                            ));
+                        };
+                        let mut ctx = JitRuntimeContext::new(
+                            &mut self.heap,
+                            &mut self.statics,
+                            &field_descs,
+                            &external_roots,
+                        )
+                        .with_force_collect_once(force_gc);
+                        let res = compiled.invoke_with_context(&jit_args, &mut ctx);
+                        (
+                            res,
+                            ctx.safepoint_gc_cycles(),
+                            ctx.safepoint_reclaimed_objects(),
+                        )
+                    };
+
+                    if let Some(tiered) = self.tiered.as_mut() {
+                        let unwind_ok = tiered.cache.record_tier1_invocation(
+                            key,
+                            safepoint_cycles,
+                            safepoint_reclaimed,
+                        );
+                        tiered.used_tier1_in_run = true;
+                        tiered.all_tier1_unwinds_verified &= unwind_ok;
+                    }
+                    if safepoint_cycles > 0 {
+                        let heap = &self.heap;
+                        self.monitors.release_dead_objects(|r| heap.is_live(r));
+                    }
+
+                    match invoke_res {
+                        Ok(Some(jit_val)) => {
+                            current_frame_mut(call_stack)?.push(value_from_jit(jit_val))?;
+                            return Ok(());
+                        }
+                        Ok(None) => return Ok(()),
+                        Err(err) if err.code().number() == 522 => {
+                            return self.throw_builtin(
+                                call_stack,
+                                BuiltInExceptionKind::DivideByZeroException,
+                            );
+                        }
+                        Err(err) if err.code().number() == 523 => {
+                            return self.throw_builtin(
+                                call_stack,
+                                BuiltInExceptionKind::OverflowException,
+                            );
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+            } else if let Some(tiered) = self.tiered.as_mut() {
+                tiered.cache.mark_tier0_only(
+                    key,
+                    String::from("arguments outside Tier 1 Win64 primitive/6-arg ABI"),
+                );
+            }
+        }
 
         let new_frame = self.prepare_frame_with_generics(token, args, type_args, method_args)?;
         call_stack.push(new_frame);
@@ -4133,4 +4536,28 @@ fn operand_type_error(inst: Instruction, lhs: Value, rhs: Value, offset: usize) 
         format!("incompatible stack operands ({lhs}, {rhs}) for `{inst}`"),
     )
     .with_context(format!("offset=0x{offset:04X}"))
+}
+
+fn convert_values_to_jit(args: &[Value]) -> Option<Vec<JitValue>> {
+    if args.len() > 6 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(args.len());
+    for arg in args {
+        match *arg {
+            Value::I32(v) => out.push(JitValue::I32(v)),
+            Value::I64(v) => out.push(JitValue::I64(v)),
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+const fn value_from_jit(val: JitValue) -> Value {
+    match val {
+        JitValue::I32(v) => Value::I32(v),
+        JitValue::I64(v) => Value::I64(v),
+        JitValue::GcRef(Some(r)) => Value::ObjectRef(r),
+        JitValue::GcRef(None) => Value::Null,
+    }
 }

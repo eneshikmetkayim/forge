@@ -1,32 +1,40 @@
 # FORGE
 
-> **Status:** `VS-001..VS-007`, **Phase 5A**, **Phase 5B**, **Phase 6A**, **Phase 9A**, and **Phase 9B** Verified.  
-> **Verified .NET 10 LTS Compatibility:** **L1 CLI = Substantial Core Subset Verified** *(not full L1)* | **L2 Modern .NET = Early CoreLib Subset Verified** *(not full L2)* | **L3–L4 = 0% (Not Started)**. See [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md).
+> **Status:** `VS-001..VS-007`, **Phase 5A**, **Phase 5B**, **Phase 6A**, **Phase 7A**, **Phase 7B**, **Phase 8A**, **Phase 8B**, **Phase 9A**, and **Phase 9B** Verified.  
+> **Verified .NET 10 LTS Compatibility:** **L1 CLI = Substantial Core Subset Verified** *(not full L1)* | **L2 Modern .NET = Early CoreLib Subset Verified** *(not full L2)* | **L3 = 0% (Not Started)** | **L4 = Early Native x64 Tiered JIT Subset Verified** *(not full L4)*. See [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md).
 
 **FORGE** (provisional codename) is a clean-room, Rust-implemented software platform and managed CLR execution stack targeting Windows 11 x64 (`x86_64-pc-windows-msvc`), verified against **.NET 10 LTS** and **ECMA-335 6th Edition**.
 
-> **Honest Scope Note:** `ForgeCLR` executes verified `.NET 10` (`net10.0`) assemblies purely in Rust via its reference CIL interpreter—supporting managed classes/inheritance/interfaces, 1D arrays, precise mark-sweep GC (`forge-gc`), two-pass managed exception handling (`forge-eh`), boxing/unboxing, delegates, closed generics, re-entrant `lock`/`Monitor` (`forge-threading`), and an early CoreLib subset (`forge-corelib`: `String`, `StringBuilder`, `List<T>`, `Monitor`, `Math`, `Environment`, `Console`, `Object`)—without loading Microsoft's `CoreCLR`. It does **not** yet implement OS multi-threaded scheduling, `Task`/`async`/`await`, `System.IO`, `System.Net`, `Span<T>`, P/Invoke, or native Windows x64 JIT compilation (scheduled for Phase 7A per ADR-005).
+> **Honest Scope Note:** `ForgeCLR` executes verified `.NET 10` (`net10.0`) assemblies purely in Rust via its reference CIL interpreter (Tier 0) and custom Windows x64 tiered native JIT (Tier 1, ADR-005, zero Cranelift)—supporting managed classes/inheritance/interfaces, 1D arrays, precise mark-sweep GC (`forge-gc`), two-pass managed exception handling (`forge-eh`), boxing/unboxing, delegates, closed generics, re-entrant `lock`/`Monitor` (`forge-threading`), an early CoreLib subset (`forge-corelib`: `String`, `StringBuilder`, `List<T>`, `Monitor`, `Math`, `Environment`, `Console`, `Object`), W^X native x64 codegen with `RtlAddFunctionTable` SEH, hot-method promotion (`ExecutionMode::TieredJit`), static field helpers, and live JIT-to-GC safepoint root preservation—without loading Microsoft's `CoreCLR`. It does **not** yet implement JIT heap allocation/write barriers, JIT-to-managed EH unwinding, Tier 2 optimizing JIT, OS multi-threaded scheduling, `Task`/`async`/`await`, `System.IO`, `System.Net`, `Span<T>`, or P/Invoke.
 
 ## Architectural Highlights
 
 - **Two Explicit Execution Planes:**
-  - **Rust-Native Plane** (`crates/`, `platforms/`, `frameworks/`, `desktop/`, `tools/`, `examples/native-window`, `examples/fluent-gallery`): deterministic Rust systems code, isolated Windows 11 platform layer via `windows-rs` (`0.101.x`), and a custom Direct2D / DirectWrite Fluent 2 desktop UI engine with Windows UIA accessibility (no WinUI 3, no `windows-reactor`).
-  - **Managed CLR Plane — ForgeCLR** (`runtime/`): clean-room ECMA-335 / `.NET 10 LTS` runtime starting interpreter-first (Phases 0–6 correctness reference) followed by a custom Windows x64 JIT backend in Phase 7A+ (custom IR, custom x64 machine code emitter, precise GC stack maps, Windows x64 SEH via `RtlAddFunctionTable`; no Cranelift).
+  - **Rust-Native Plane** (`crates/`, `platforms/`, `frameworks/`, `desktop/`, `tools/`, `examples/native-*`, `examples/fluent-gallery`): deterministic Rust systems code, isolated Windows 11 platform layer via `windows-rs` (`0.101.x`), Rust-native service/HTTP/web/OpenTelemetry frameworks (`Phase 8A/8B`), and a custom Direct2D / DirectWrite Fluent 2 desktop UI engine with Windows UIA accessibility (`Phase 9A/9B`; no WinUI 3, no `windows-reactor`).
+  - **Managed CLR Plane — ForgeCLR** (`runtime/`): clean-room ECMA-335 / `.NET 10 LTS` runtime combining a correctness-first Tier 0 CIL interpreter with a custom Windows x64 Tier 1 baseline & tiered JIT backend (`forge-ir`, `forge-jit`: custom SSA/CFG IR, custom x64 machine code emitter, strict W^X, precise GC stack maps & safepoint polls, Win64 runtime helper bridge, and Windows x64 SEH via `RtlAddFunctionTable`; no Cranelift).
 - **Strict Boundaries:** Explicit C ABI / COM ABI / P/Invoke interop only; Rust ownership is never substituted for CLR GC; Rust `panic!` is never used for CLR exceptions; core runtime never depends on desktop UI.
 
 ## Current Workspace Contents
 
-- **Foundation (`crates/`):**
+- **Foundation & Observability (`crates/` — Phases 1, 8A & 8B):**
   - [`crates/forge-foundation`](crates/forge-foundation) — `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]` shared error taxonomy (`ForgeError`, `ErrorDomain`, `ErrorCode`, `Result<T>`) and platform/runtime contracts.
+  - [`crates/forge-config`](crates/forge-config) — layered typed configuration loader (files, environment variables, in-memory overrides).
+  - [`crates/forge-logging`](crates/forge-logging) — structured logging built on `tracing` / `tracing-subscriber`.
+  - [`crates/forge-telemetry`](crates/forge-telemetry) — OpenTelemetry tracing and metrics integration (`opentelemetry` / `opentelemetry_sdk`).
 - **Windows 11 Native Platform (`platforms/`):**
-  - [`platforms/forge-win32`](platforms/forge-win32) — isolated `windows-rs` (`0.101.x`) Win32, COM, Direct2D, DirectWrite, clipboard/input, UIA, and Windows 11 OS/DPI/theme boundary layer.
-  - [`platforms/forge-windows`](platforms/forge-windows) — safe high-level Windows 11 application window, theme, and probe API.
+  - [`platforms/forge-win32`](platforms/forge-win32) — isolated `windows-rs` (`0.101.x`) Win32, COM, Direct2D, DirectWrite, clipboard/input, UIA, W^X virtual memory, `RtlAddFunctionTable` SEH, and Windows 11 OS/DPI/theme boundary layer.
+  - [`platforms/forge-windows`](platforms/forge-windows) — safe high-level Windows 11 application window, theme, probe, and W^X `ExecutableCodeBuffer` API.
+- **Rust-Native Application & Web Frameworks (`frameworks/` — Phases 8A & 8B):**
+  - [`frameworks/forge-di`](frameworks/forge-di) — typed dependency injection container with singleton, scoped, and transient lifetimes.
+  - [`frameworks/forge-hosting`](frameworks/forge-hosting) — async service host lifecycle (`tokio`) with graceful shutdown and health checks.
+  - [`frameworks/forge-http`](frameworks/forge-http) — HTTP/1.1 & HTTP/2 client/server primitives built on `hyper` and `tower`.
+  - [`frameworks/forge-web`](frameworks/forge-web) — ergonomic Rust-native web routing, middleware, JSON extraction, and telemetry integration.
 - **Custom Fluent 2 Desktop UI Plane (`desktop/` — Phases 9A & 9B):**
   - [`desktop/forge-ui-core`](desktop/forge-ui-core) — `#![forbid(unsafe_code)]` scene graph, layout engine, and interactive control state primitives.
   - [`desktop/forge-ui-fluent`](desktop/forge-ui-fluent) — Fluent 2 design tokens, typography, elevation, and interactive control themes.
   - [`desktop/forge-ui-accessibility`](desktop/forge-ui-accessibility) — Windows UI Automation (`UIA`) accessibility bridge.
   - [`desktop/forge-ui-d2d`](desktop/forge-ui-d2d) — custom Direct2D / DirectWrite renderer and host loop.
-- **Managed CLR Plane — ForgeCLR (`runtime/` — Phases 3–6A):**
+- **Managed CLR Plane — ForgeCLR (`runtime/` — Phases 3–7B):**
   - [`runtime/forge-pe`](runtime/forge-pe) — pure-Rust `PE32`/`PE32+`, `IMAGE_COR20_HEADER`, and `BSJB` metadata root parser.
   - [`runtime/forge-metadata`](runtime/forge-metadata) — `#~`/`#-` metadata table (including `InterfaceImpl`, `TypeSpec`, `GenericParam`, `MethodSpec`), heap (`#Strings`, `#US`, `#Blob`, `#GUID`), signature, and method body/EH section decoder.
   - [`runtime/forge-cil`](runtime/forge-cil) — verified `ECMA-335` Partition III `CIL` instruction decoder with structured errors.
@@ -35,15 +43,19 @@
   - [`runtime/forge-eh`](runtime/forge-eh) — `#![forbid(unsafe_code)]` two-pass `ECMA-335` I §12.4.2 managed exception handling state machine (`try`/`catch`/`finally`/`fault`/`rethrow`/`leave`).
   - [`runtime/forge-threading`](runtime/forge-threading) — `#![forbid(unsafe_code)]` managed `ManagedThreadId` and re-entrant `MonitorTable` for `System.Threading.Monitor` / C# `lock`.
   - [`runtime/forge-corelib`](runtime/forge-corelib) — `#![forbid(unsafe_code)]` modular CoreLib / BCL intrinsics (`String`, `StringBuilder`, `List<T>`, `Monitor`, `Math`, `Environment`, `Console`, `Object`).
-  - [`runtime/forge-interpreter`](runtime/forge-interpreter) — clean-room stack-based `CIL` reference interpreter integrating `forge-gc`, `forge-cts`, `forge-eh`, `forge-threading`, and `forge-corelib`.
-  - [`runtime/forge-clr`](runtime/forge-clr) — high-level independent `ForgeClrRuntime` execution facade (`VS-004`/`VS-005`).
+  - [`runtime/forge-ir`](runtime/forge-ir) — `#![forbid(unsafe_code)]` typed SSA/CFG IR, verified CIL-to-IR lowering, static field ops, and active GC safepoint poll metadata (Phase 7A/7B).
+  - [`runtime/forge-jit`](runtime/forge-jit) — custom Windows x64 baseline & tiered JIT compiler, x86-64 machine code encoder, PE32+ `UNWIND_INFO` SEH generator, strict W^X execution engine, per-runtime `JitCodeCache`, and audited `extern "win64"` `JitHelperTable` / `JitRuntimeContext` bridge (Phase 7A/7B, zero Cranelift).
+  - [`runtime/forge-interpreter`](runtime/forge-interpreter) — `#![forbid(unsafe_code)]` clean-room Tier 0 stack-based `CIL` reference interpreter with Tier 0 -> Tier 1 hot-method promotion integrating `forge-gc`, `forge-cts`, `forge-eh`, `forge-threading`, `forge-corelib`, and `forge-jit`.
+  - [`runtime/forge-clr`](runtime/forge-clr) — high-level independent `ForgeClrRuntime` execution facade supporting `InterpreterOnly`, `JitWithInterpreterFallback`, and `TieredJit(TieredConfig)`.
 - **Tools, Examples & Differential Verification (`tools/`, `examples/`, `tests/`):**
   - [`tools/forge-inspect`](tools/forge-inspect) — CLI to inspect managed `.NET 10` PE metadata and disassemble `CIL`.
   - [`tools/forge-run`](tools/forge-run) — standalone CLI to execute `.NET 10` `.dll` assemblies on `ForgeCLR` without Microsoft's `CoreCLR`.
   - [`examples/managed-hello`](examples/managed-hello) — C# `net10.0` console application executed identically on `.NET 10 LTS` and `ForgeCLR`.
   - [`examples/native-window`](examples/native-window) — Rust-native Windows 11 Direct2D/DirectWrite desktop window (`VS-006`).
   - [`examples/fluent-gallery`](examples/fluent-gallery) — Fluent 2 custom Direct2D/DirectWrite interactive control gallery with UIA accessibility (`Phase 9A/9B`).
-  - [`tests/differential`](tests/differential) — automated `.NET 10 LTS` vs `ForgeCLR` (`ForgeClrRuntime` + `forge-run` CLI) differential verification suite (21 tests across `Debug` and `Release`).
+  - [`examples/native-service`](examples/native-service) — Rust-native hosted background service demonstrating `forge-config`, `forge-logging`, `forge-di`, and `forge-hosting` (`Phase 8A`).
+  - [`examples/native-web`](examples/native-web) — Rust-native HTTP/web service demonstrating `forge-http`, `forge-web`, and `forge-telemetry` (`Phase 8B`).
+  - [`tests/differential`](tests/differential) — automated `.NET 10 LTS` vs `ForgeCLR` differential verification suite (21 interpreter + 7 3-way custom x64 JIT tests across `Debug` and `Release`).
 
 ## Prerequisites
 

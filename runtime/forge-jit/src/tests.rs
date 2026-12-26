@@ -50,6 +50,8 @@ fn verifies_x64_instruction_encoding_bytes() -> Result<()> {
     asm2.nop(); // 90
     asm2.bind_label(target)?;
     asm2.pop(Reg::R12); // 41 5C
+    asm2.call_reg(Reg::Rax); // FF D0
+    asm2.call_reg(Reg::R11); // 41 FF D3
     asm2.ret(); // C3
 
     let bytes2 = asm2.finish()?;
@@ -62,6 +64,8 @@ fn verifies_x64_instruction_encoding_bytes() -> Result<()> {
             0x0F, 0x84, 0x01, 0x00, 0x00, 0x00, // je +1
             0x90, // nop
             0x41, 0x5C, // pop r12
+            0xFF, 0xD0, // call rax
+            0x41, 0xFF, 0xD3, // call r11
             0xC3, // ret
         ]
     );
@@ -545,6 +549,7 @@ fn executes_recursive_fibonacci_and_5_arg_win64_call() -> Result<()> {
         functions: vec![caller, sum5],
         entry_index: 0,
         method_tokens: Vec::new(),
+        static_fields: Vec::new(),
     };
     let compiled_mod = engine.compile_ir_module(&module)?;
     assert!(compiled_mod.unwind_entry_verified());
@@ -555,5 +560,299 @@ fn executes_recursive_fibonacci_and_5_arg_win64_call() -> Result<()> {
     );
     assert_eq!(engine.stats().jit_compiled_methods, 3);
     assert_eq!(engine.stats().unwind_entries_verified, 3);
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn executes_static_field_load_store_helpers_with_win64_abi() -> Result<()> {
+    use forge_cts::{FieldDescriptor, StaticStorage, TypeDescriptor, TypeTable, VTable};
+    use forge_gc::{GcHeap, GcPolicy, ManagedValue, TypeId};
+    use forge_metadata::{ElementType, MetadataToken, TableId};
+
+    use crate::JitRuntimeContext;
+
+    let owner_id = TypeId::from_raw(TypeId::FIRST_USER_TYPE_ID);
+    let field0 = FieldDescriptor {
+        token: MetadataToken::for_table(TableId::Field, 1)?,
+        owner_type_id: owner_id,
+        name: String::from("Counter32"),
+        flags: 0x0010,
+        is_static: true,
+        slot_index: 0,
+        field_type: ElementType::I4,
+        default_value: ManagedValue::I32(10),
+    };
+    let field1 = FieldDescriptor {
+        token: MetadataToken::for_table(TableId::Field, 2)?,
+        owner_type_id: owner_id,
+        name: String::from("Total64"),
+        flags: 0x0010,
+        is_static: true,
+        slot_index: 1,
+        field_type: ElementType::I8,
+        default_value: ManagedValue::I64(1000),
+    };
+
+    let mut statics = StaticStorage::from_type_table(&TypeTable::builtin_only());
+    statics.ensure_type(&TypeDescriptor {
+        id: owner_id,
+        token: None,
+        namespace: String::from("Test"),
+        name: String::from("Statics"),
+        full_name: String::from("Test.Statics"),
+        flags: 0,
+        base_type: Some(TypeId::OBJECT),
+        external_base: None,
+        instance_fields: forge_cts::FieldLayout::new(),
+        static_fields: vec![field0.clone(), field1.clone()],
+        methods: Vec::new(),
+        vtable: VTable::system_object(),
+        interfaces: Vec::new(),
+        interface_dispatch: HashMap::new(),
+        cctor: None,
+        generic_def: None,
+        generic_type_args: Vec::new(),
+    });
+    let field_descs = [field0.clone(), field1.clone()];
+
+    // Function: Counter32 += arg0; Total64 += (long)Counter32; return Total64;
+    let func = IrFunction {
+        name: String::from("AdvanceStatics"),
+        params: vec![IrType::I32],
+        return_type: Some(IrType::I64),
+        locals: Vec::new(),
+        value_types: vec![
+            IrType::I32, // v0: arg0
+            IrType::I32, // v1: Counter32
+            IrType::I32, // v2: Counter32 + arg0
+            IrType::I64, // v3: Total64
+            IrType::I64, // v4: (i64)v2
+            IrType::I64, // v5: Total64 + v4
+        ],
+        blocks: vec![BasicBlock {
+            id: BlockId(0),
+            il_start_offset: 0,
+            instructions: vec![
+                IrInst::LoadArg {
+                    dst: ValueId(0),
+                    index: 0,
+                    ty: IrType::I32,
+                },
+                IrInst::LoadStaticI32 {
+                    dst: ValueId(1),
+                    field_slot: 0,
+                },
+                IrInst::Add {
+                    dst: ValueId(2),
+                    lhs: ValueId(1),
+                    rhs: ValueId(0),
+                    ty: IrType::I32,
+                },
+                IrInst::StoreStaticI32 {
+                    field_slot: 0,
+                    value: ValueId(2),
+                },
+                IrInst::LoadStaticI64 {
+                    dst: ValueId(3),
+                    field_slot: 1,
+                },
+                IrInst::ConvI8 {
+                    dst: ValueId(4),
+                    src: ValueId(2),
+                    src_ty: IrType::I32,
+                },
+                IrInst::Add {
+                    dst: ValueId(5),
+                    lhs: ValueId(3),
+                    rhs: ValueId(4),
+                    ty: IrType::I64,
+                },
+                IrInst::StoreStaticI64 {
+                    field_slot: 1,
+                    value: ValueId(5),
+                },
+            ],
+            terminator: Terminator::Ret(Some((ValueId(5), IrType::I64))),
+        }],
+        safepoints: Vec::new(),
+    };
+
+    let mut engine = JitExecutionEngine::new();
+    let compiled = engine.compile_ir_function(&func)?;
+    assert!(compiled.is_execute_read_only()?);
+    assert!(compiled.unwind_entry_verified());
+
+    // Calling without a JitRuntimeContext traps cleanly (never crashes/panics).
+    let no_ctx_err = compiled.invoke(&[JitValue::I32(5)]).err();
+    assert!(no_ctx_err.is_some());
+    if let Some(err) = no_ctx_err {
+        assert_eq!(err.domain(), ErrorDomain::Runtime);
+    }
+
+    let mut heap = GcHeap::new(GcPolicy::default());
+    {
+        let mut ctx = JitRuntimeContext::new(&mut heap, &mut statics, &field_descs, &[]);
+        // Call 1: Counter32 = 10 + 5 = 15, Total64 = 1000 + 15 = 1015
+        assert_eq!(
+            compiled.invoke_with_context(&[JitValue::I32(5)], &mut ctx)?,
+            Some(JitValue::I64(1015))
+        );
+        // Call 2: Counter32 = 15 + (-20) = -5, Total64 = 1015 + (-5) = 1010
+        assert_eq!(
+            compiled.invoke_with_context(&[JitValue::I32(-20)], &mut ctx)?,
+            Some(JitValue::I64(1010))
+        );
+    }
+
+    assert_eq!(statics.get_field(&field0)?, ManagedValue::I32(-5));
+    assert_eq!(statics.get_field(&field1)?, ManagedValue::I64(1010));
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn proves_live_gc_safepoint_preserves_jit_frame_roots_and_reclaims_cyclic_garbage() -> Result<()> {
+    use forge_cts::StaticStorage;
+    use forge_gc::{GcHeap, GcPolicy, ManagedValue, TypeId};
+
+    use crate::JitRuntimeContext;
+
+    // 1. Allocate live objects rooted ONLY inside the native x64 JIT stack frame's
+    //    safepoint slots, plus unreachable cyclic garbage (A <-> B) in the same GcHeap.
+    let mut heap = GcHeap::new(GcPolicy::new().with_collection_threshold(None));
+    let mut statics = StaticStorage::default();
+
+    let live_str = heap.alloc_string("ForgeJIT-Rooted-String")?;
+    let transitive_child = heap.alloc_string("ForgeJIT-Transitive-Child")?;
+    let live_instance = heap.alloc_instance(
+        TypeId::from_raw(100),
+        vec![
+            ManagedValue::I32(1337),
+            ManagedValue::Object(transitive_child),
+        ],
+    )?;
+
+    // Unreachable cyclic garbage A <-> B (not in statics, not in external_roots, not in JIT frame).
+    let cycle_a = heap.alloc_instance(TypeId::from_raw(101), vec![ManagedValue::Null])?;
+    let cycle_b =
+        heap.alloc_instance(TypeId::from_raw(101), vec![ManagedValue::Object(cycle_a)])?;
+    heap.set_field(cycle_a, 0, ManagedValue::Object(cycle_b))?;
+    assert_eq!(heap.stats().live_objects, 5);
+
+    // 2. Build a native x64 JIT function that holds `live_str` and `live_instance` in GC-tagged
+    //    local slots 0 and 1, hits `SafepointPoll { live_gc_slots: [0, 1] }`, and returns 42.
+    let func = IrFunction {
+        name: String::from("HoldRootsAcrossSafepoint"),
+        params: vec![IrType::GC_REF, IrType::GC_REF],
+        return_type: Some(IrType::I32),
+        locals: vec![IrType::GC_REF, IrType::GC_REF],
+        value_types: vec![
+            IrType::GC_REF, // v0: param 0 (live_str)
+            IrType::GC_REF, // v1: param 1 (live_instance)
+            IrType::I32,    // v2: return 42
+        ],
+        blocks: vec![BasicBlock {
+            id: BlockId(0),
+            il_start_offset: 0,
+            instructions: vec![
+                IrInst::LoadArg {
+                    dst: ValueId(0),
+                    index: 0,
+                    ty: IrType::GC_REF,
+                },
+                IrInst::StoreLocal {
+                    index: 0,
+                    value: ValueId(0),
+                    ty: IrType::GC_REF,
+                },
+                IrInst::LoadArg {
+                    dst: ValueId(1),
+                    index: 1,
+                    ty: IrType::GC_REF,
+                },
+                IrInst::StoreLocal {
+                    index: 1,
+                    value: ValueId(1),
+                    ty: IrType::GC_REF,
+                },
+                IrInst::SafepointPoll {
+                    id: SafepointId(0),
+                    live_gc_slots: vec![0, 1],
+                },
+                IrInst::ConstI32 {
+                    dst: ValueId(2),
+                    value: 42,
+                },
+            ],
+            terminator: Terminator::Ret(Some((ValueId(2), IrType::I32))),
+        }],
+        safepoints: vec![SafepointMetadata {
+            id: SafepointId(0),
+            block: BlockId(0),
+            il_offset: 8,
+            live_gc_slots: vec![0, 1],
+        }],
+    };
+
+    let mut engine = JitExecutionEngine::new();
+    let compiled = engine.compile_ir_function(&func)?;
+    assert!(compiled.is_execute_read_only()?);
+    assert!(compiled.unwind_entry_verified());
+
+    // Exact RBP offsets for locals 0 & 1 (after 2 params -> slots 2 and 3 -> -24, -32).
+    assert_eq!(compiled.stack_maps().len(), 1);
+    assert_eq!(compiled.stack_maps()[0].entries.len(), 1);
+    assert_eq!(
+        compiled.stack_maps()[0].entries[0].rbp_offsets,
+        vec![-24, -32]
+    );
+
+    // 3. Execute natively with EMPTY external_roots: the ONLY GC roots are inside the live
+    //    Windows x64 JIT stack frame passed across Win64 ABI to `helper_safepoint_poll`!
+    let (ret, polls, cycles, reclaimed) = {
+        let mut ctx =
+            JitRuntimeContext::new(&mut heap, &mut statics, &[], &[]).with_force_collect_once(true);
+        let ret = compiled.invoke_with_context(
+            &[
+                JitValue::GcRef(Some(live_str)),
+                JitValue::GcRef(Some(live_instance)),
+            ],
+            &mut ctx,
+        )?;
+        (
+            ret,
+            ctx.safepoint_polls(),
+            ctx.safepoint_gc_cycles(),
+            ctx.safepoint_reclaimed_objects(),
+        )
+    };
+
+    assert_eq!(ret, Some(JitValue::I32(42)));
+    assert_eq!(polls, 1);
+    assert_eq!(cycles, 1);
+    assert_eq!(reclaimed, 2);
+    assert_eq!(heap.stats().collections_run, 1);
+    assert_eq!(heap.stats().total_reclaimed, 2);
+    assert_eq!(heap.stats().live_objects, 3);
+
+    // 4. Every live object rooted from the JIT frame (plus its transitive child) survived intact!
+    assert!(heap.is_live(live_str));
+    assert_eq!(heap.get_string(live_str)?, "ForgeJIT-Rooted-String");
+    assert!(heap.is_live(live_instance));
+    assert_eq!(heap.get_field(live_instance, 0)?, ManagedValue::I32(1337));
+    assert_eq!(
+        heap.get_field(live_instance, 1)?,
+        ManagedValue::Object(transitive_child)
+    );
+    assert!(heap.is_live(transitive_child));
+    assert_eq!(
+        heap.get_string(transitive_child)?,
+        "ForgeJIT-Transitive-Child"
+    );
+
+    // 5. Unreachable cyclic garbage A <-> B was cleanly reclaimed!
+    assert!(!heap.is_live(cycle_a));
+    assert!(!heap.is_live(cycle_b));
     Ok(())
 }

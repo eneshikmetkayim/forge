@@ -557,6 +557,15 @@ impl Assembler {
         self.emit_rel32(target);
     }
 
+    /// Emits `call reg` (indirect 64-bit call through a general-purpose register, `FF /2`).
+    pub fn call_reg(&mut self, reg: Reg) {
+        if reg.is_ext() {
+            self.buf.push(0x41);
+        }
+        self.buf.push(0xFF);
+        self.buf.push(modrm(3, 2, reg.low3()));
+    }
+
     #[allow(clippy::fn_params_excessive_bools)]
     fn emit_rex(&mut self, w: bool, r: bool, x: bool, b: bool, force: bool) {
         if w || r || x || b || force {

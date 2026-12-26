@@ -17,7 +17,9 @@
 
 use std::error::Error;
 
-use forge_clr::{ExecutionConfig, ExecutionMode, ForgeClrRuntime, ManagedAssembly, Value};
+use forge_clr::{
+    ExecutionConfig, ExecutionMode, ForgeClrRuntime, ManagedAssembly, TieredConfig, Value,
+};
 use forge_differential::{BuildConfiguration, DifferentialRunner};
 use forge_foundation::ErrorDomain;
 
@@ -597,6 +599,217 @@ fn jit_diff_05_divide_by_zero_clean_error_parity() -> Result<(), Box<dyn Error>>
         assert!(jit.last_execution_used_jit());
         assert!(jit.last_unwind_entry_verified());
         assert_eq!(ok, Some(Value::I32(25)));
+    }
+
+    Ok(())
+}
+
+const JIT_TIERED_HOT_PROMOTION_PROGRAM_CS: &str = r#"using System;
+
+namespace JitDiffTieredPromotion
+{
+    public static class Program
+    {
+        public static int MixStep(int x, int y)
+        {
+            int a = (x * 31) ^ (y * 17);
+            int b = (a >> 3) + (x & 0xFF);
+            return b ^ (y << 2);
+        }
+
+        public static long SumRange(int start, int count)
+        {
+            long acc = 0L;
+            for (int i = 0; i < count; i++)
+            {
+                acc += (long)(start + i) * 3L;
+            }
+            return acc;
+        }
+
+        public static int Main()
+        {
+            int mixedAcc = 0;
+            long rangeAcc = 0L;
+            for (int i = 1; i <= 35; i++)
+            {
+                mixedAcc ^= MixStep(i * 7, i + 13);
+                rangeAcc += SumRange(i, (i % 9) + 3);
+            }
+            Console.WriteLine("Mixed=" + mixedAcc.ToString());
+            Console.WriteLine("Range=" + rangeAcc.ToString());
+            return (int)((rangeAcc ^ (long)mixedAcc) & 0x3F) + 1;
+        }
+    }
+}
+"#;
+
+const JIT_TIERED_STATIC_MUTATION_PROGRAM_CS: &str = r#"using System;
+
+namespace JitDiffTieredStatics
+{
+    public static class CounterState
+    {
+        public static int Counter = 10;
+        public static long Accumulator = 1000L;
+
+        public static long Advance(int step)
+        {
+            Counter = Counter + step;
+            Accumulator = Accumulator + ((long)Counter * 3L);
+            return Accumulator;
+        }
+
+        public static int ResetBonus(int divisor)
+        {
+            int bonus = Counter / divisor;
+            Counter = Counter - bonus;
+            return bonus;
+        }
+    }
+
+    public static class Program
+    {
+        public static int Main()
+        {
+            long lastAcc = 0L;
+            int bonusSum = 0;
+            for (int i = 1; i <= 32; i++)
+            {
+                lastAcc = CounterState.Advance((i % 5) + 1);
+                if (i == 3 || i == 4 || i == 16 || i == 32)
+                {
+                    // Tier 0 reads static fields immediately after Tier 0 and Tier 1 mutations!
+                    int curC = CounterState.Counter;
+                    long curA = CounterState.Accumulator;
+                    Console.WriteLine(
+                        "Step" + i.ToString()
+                        + ":C=" + curC.ToString()
+                        + ":A=" + curA.ToString()
+                    );
+                }
+                if ((i % 4) == 0)
+                {
+                    bonusSum += CounterState.ResetBonus(4);
+                }
+            }
+
+            int finalC = CounterState.Counter;
+            long finalA = CounterState.Accumulator;
+            Console.WriteLine("FinalCounter=" + finalC.ToString());
+            Console.WriteLine("FinalAccumulator=" + finalA.ToString());
+            Console.WriteLine("LastAcc=" + lastAcc.ToString());
+            Console.WriteLine("BonusSum=" + bonusSum.ToString());
+            return (int)((finalA ^ (long)finalC ^ (long)bonusSum) & 0x3F) + 1;
+        }
+    }
+}
+"#;
+
+#[test]
+fn jit_diff_06_tiered_hot_method_promotion_3way_debug_and_release() -> Result<(), Box<dyn Error>> {
+    let runner = DifferentialRunner::new().with_cli_verification(false);
+
+    for config in BuildConfiguration::all() {
+        let compiled = runner.compile_csharp_source(
+            "JitDiffTieredPromotion",
+            JIT_TIERED_HOT_PROMOTION_PROGRAM_CS,
+            config,
+        )?;
+        let assembly = ManagedAssembly::from_file(compiled.dll_path())?;
+
+        // 1. Microsoft .NET 10 LTS oracle
+        let dotnet = runner.run_dotnet(compiled.dll_path())?;
+        assert_eq!(dotnet.stderr, "", "unexpected dotnet stderr ({config})");
+
+        // 2. ForgeCLR Tier 0 Reference Interpreter
+        let mut interp = ForgeClrRuntime::with_config(ExecutionConfig::default())
+            .with_execution_mode(ExecutionMode::InterpreterOnly);
+        let interp_res = interp.execute_entry_point(&assembly)?;
+        assert!(!interp.last_execution_used_jit());
+
+        // 3. ForgeCLR Tiered Custom Windows x64 JIT (threshold = 4)
+        let mut tiered = ForgeClrRuntime::with_config(ExecutionConfig::default())
+            .with_execution_mode(ExecutionMode::TieredJit(TieredConfig::new(4)));
+        let tiered_res = tiered.execute_entry_point(&assembly)?;
+
+        // Exact 3-way parity across .NET 10, Tier 0 Interpreter, and Tiered x64 JIT!
+        assert_eq!(dotnet.exit_code, interp_res.exit_code, "config={config}");
+        assert_eq!(dotnet.exit_code, tiered_res.exit_code, "config={config}");
+        assert_eq!(dotnet.stdout, interp_res.stdout, "config={config}");
+        assert_eq!(dotnet.stdout, tiered_res.stdout, "config={config}");
+
+        // Verify hot-method promotion, cache hits, and Windows SEH registration.
+        let stats = tiered.tiered_stats();
+        assert!(
+            stats.promoted_methods >= 2,
+            "expected MixStep and SumRange promoted ({config}), got {stats:?}"
+        );
+        assert!(
+            stats.tier0_calls > 0,
+            "expected cold Tier 0 calls ({config})"
+        );
+        assert!(
+            stats.tier1_jit_calls >= 64,
+            "expected >= 64 Tier 1 JIT calls across 35x2 invocations ({config}), got {stats:?}"
+        );
+        assert!(
+            stats.jit_cache_hits >= 62,
+            "expected >= 62 JitCodeCache hits ({config}), got {stats:?}"
+        );
+        assert!(tiered.last_execution_used_jit());
+        assert!(
+            tiered.last_unwind_entry_verified(),
+            "expected RtlLookupFunctionEntry verification for all Tier 1 methods ({config})"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn jit_diff_07_static_field_mutation_across_tier0_and_tier1_3way_debug_and_release()
+-> Result<(), Box<dyn Error>> {
+    let runner = DifferentialRunner::new().with_cli_verification(false);
+
+    for config in BuildConfiguration::all() {
+        let compiled = runner.compile_csharp_source(
+            "JitDiffTieredStatics",
+            JIT_TIERED_STATIC_MUTATION_PROGRAM_CS,
+            config,
+        )?;
+        let assembly = ManagedAssembly::from_file(compiled.dll_path())?;
+
+        // 1. Microsoft .NET 10 LTS oracle
+        let dotnet = runner.run_dotnet(compiled.dll_path())?;
+        assert_eq!(dotnet.stderr, "", "unexpected dotnet stderr ({config})");
+
+        // 2. ForgeCLR Tier 0 Reference Interpreter
+        let mut interp = ForgeClrRuntime::with_config(ExecutionConfig::default())
+            .with_execution_mode(ExecutionMode::InterpreterOnly);
+        let interp_res = interp.execute_entry_point(&assembly)?;
+
+        // 3. ForgeCLR Tiered Custom Windows x64 JIT (threshold = 4)
+        let mut tiered = ForgeClrRuntime::with_config(ExecutionConfig::default())
+            .with_execution_mode(ExecutionMode::TieredJit(TieredConfig::new(4)));
+        let tiered_res = tiered.execute_entry_point(&assembly)?;
+
+        // 100% state coherence and stdout/exit-code parity across Tier 0 <-> Tier 1 <-> .NET 10!
+        assert_eq!(dotnet.exit_code, interp_res.exit_code, "config={config}");
+        assert_eq!(dotnet.exit_code, tiered_res.exit_code, "config={config}");
+        assert_eq!(dotnet.stdout, interp_res.stdout, "config={config}");
+        assert_eq!(dotnet.stdout, tiered_res.stdout, "config={config}");
+
+        let stats = tiered.tiered_stats();
+        assert!(
+            stats.promoted_methods >= 2,
+            "expected Advance and ResetBonus promoted ({config}), got {stats:?}"
+        );
+        assert!(stats.tier0_calls > 0);
+        assert!(stats.tier1_jit_calls > 0);
+        assert!(stats.jit_cache_hits > 0);
+        assert!(tiered.last_execution_used_jit());
+        assert!(tiered.last_unwind_entry_verified());
     }
 
     Ok(())

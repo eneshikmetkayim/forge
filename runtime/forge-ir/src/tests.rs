@@ -235,6 +235,7 @@ fn validates_multi_function_ir_module_and_rejects_bad_callee() -> Result<()> {
         functions: vec![caller, helper],
         entry_index: 0,
         method_tokens: Vec::new(),
+        static_fields: Vec::new(),
     };
     module.validate()?;
 
@@ -307,9 +308,115 @@ fn lowers_cil_loop_with_cfg_splitting_and_backedge_safepoint() -> Result<()> {
     assert_eq!(ir_fn.blocks[1].il_start_offset, 0x02);
     assert_eq!(ir_fn.blocks[2].il_start_offset, 0x06);
     assert_eq!(ir_fn.blocks[3].il_start_offset, 0x11);
-    // Loop back-edge at IL_000F must have emitted a safepoint!
+    // Loop back-edge at IL_000F must have emitted an active SafepointPoll!
     assert_eq!(ir_fn.safepoints.len(), 1);
     assert_eq!(ir_fn.safepoints[0].il_offset, 0x0F);
+    assert!(
+        ir_fn.blocks[2]
+            .instructions
+            .iter()
+            .any(|inst| matches!(inst, IrInst::SafepointPoll { .. }))
+    );
+    Ok(())
+}
+
+#[test]
+fn validates_static_field_load_store_and_safepoint_poll_ir() -> Result<()> {
+    use forge_metadata::{MetadataToken, TableId};
+
+    let tok_i32 = MetadataToken::for_table(TableId::Field, 1)?;
+    let tok_i64 = MetadataToken::for_table(TableId::Field, 2)?;
+    let func = IrFunction {
+        name: String::from("MutateStatics"),
+        params: vec![IrType::I32],
+        return_type: Some(IrType::I64),
+        locals: vec![IrType::GC_REF],
+        value_types: vec![
+            IrType::I32, // v0: old i32 static
+            IrType::I32, // v1: delta
+            IrType::I32, // v2: new i32 static
+            IrType::I64, // v3: old i64 static
+            IrType::I64, // v4: widened i32
+            IrType::I64, // v5: new i64 static
+        ],
+        blocks: vec![BasicBlock {
+            id: BlockId(0),
+            il_start_offset: 0,
+            instructions: vec![
+                IrInst::LoadStaticI32 {
+                    dst: ValueId(0),
+                    field_slot: 0,
+                },
+                IrInst::LoadArg {
+                    dst: ValueId(1),
+                    index: 0,
+                    ty: IrType::I32,
+                },
+                IrInst::Add {
+                    dst: ValueId(2),
+                    lhs: ValueId(0),
+                    rhs: ValueId(1),
+                    ty: IrType::I32,
+                },
+                IrInst::StoreStaticI32 {
+                    field_slot: 0,
+                    value: ValueId(2),
+                },
+                IrInst::SafepointPoll {
+                    id: SafepointId(0),
+                    live_gc_slots: vec![0],
+                },
+                IrInst::LoadStaticI64 {
+                    dst: ValueId(3),
+                    field_slot: 1,
+                },
+                IrInst::ConvI8 {
+                    dst: ValueId(4),
+                    src: ValueId(2),
+                    src_ty: IrType::I32,
+                },
+                IrInst::Add {
+                    dst: ValueId(5),
+                    lhs: ValueId(3),
+                    rhs: ValueId(4),
+                    ty: IrType::I64,
+                },
+                IrInst::StoreStaticI64 {
+                    field_slot: 1,
+                    value: ValueId(5),
+                },
+            ],
+            terminator: Terminator::Ret(Some((ValueId(5), IrType::I64))),
+        }],
+        safepoints: vec![SafepointMetadata {
+            id: SafepointId(0),
+            block: BlockId(0),
+            il_offset: 12,
+            live_gc_slots: vec![0],
+        }],
+    };
+
+    let module = IrModule {
+        functions: vec![func],
+        entry_index: 0,
+        method_tokens: Vec::new(),
+        static_fields: vec![
+            crate::StaticFieldRef {
+                token: tok_i32,
+                ty: IrType::I32,
+            },
+            crate::StaticFieldRef {
+                token: tok_i64,
+                ty: IrType::I64,
+            },
+        ],
+    };
+    module.validate()?;
+
+    // Mismatched static slot type must fail validation.
+    let mut bad_module = module;
+    bad_module.static_fields[0].ty = IrType::I64;
+    assert!(bad_module.validate().is_err());
     Ok(())
 }
 

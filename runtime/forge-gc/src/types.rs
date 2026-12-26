@@ -143,6 +143,25 @@ impl GcRef {
     pub const fn order_key(self) -> u64 {
         ((self.slot as u64) << 32) | (self.generation as u64)
     }
+
+    /// Encodes this handle into a non-zero 64-bit bit pattern (`(slot << 32) | generation`)
+    /// suitable for storage inside native JIT stack slots and safepoint root buffers.
+    pub const fn to_raw_u64(self) -> u64 {
+        self.order_key()
+    }
+
+    /// Decodes a 64-bit bit pattern produced by [`Self::to_raw_u64`] back into a [`GcRef`].
+    ///
+    /// Returns `None` if the generation component (low 32 bits) is zero (including `0`,
+    /// which represents a null managed reference).
+    pub const fn from_raw_u64(raw: u64) -> Option<Self> {
+        let generation = (raw & 0xFFFF_FFFF) as u32;
+        if generation == 0 {
+            return None;
+        }
+        let slot = (raw >> 32) as u32;
+        Some(Self { slot, generation })
+    }
 }
 
 impl fmt::Display for GcRef {

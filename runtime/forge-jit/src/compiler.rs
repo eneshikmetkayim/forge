@@ -1,12 +1,15 @@
 //! Baseline Windows x64 compiler translating validated `forge-ir` modules into native
 //! x86-64 machine code, PE32+ `UNWIND_INFO` descriptors, and precise GC stack maps.
 
+use core::mem::offset_of;
+
 use forge_foundation::{ForgeError, Result};
 use forge_ir::{
     CondBranchKind, IrFunction, IrInst, IrModule, IrType, SafepointId, Terminator, ValueId,
 };
 use forge_windows::{UnwindFunctionEntry, UnwindRegionSpec};
 
+use crate::trampoline::JitHelperTable;
 use crate::unwind::{UnwindInfoBuilder, UnwindOp};
 use crate::x64::{Assembler, Cond, Label, Reg};
 
@@ -14,6 +17,17 @@ use crate::x64::{Assembler, Cond, Label, Reg};
 pub(crate) const TRAP_DIVIDE_BY_ZERO: u32 = 1;
 /// Runtime trap code stored into the module's trap slot on signed `MIN / -1` overflow.
 pub(crate) const TRAP_ARITHMETIC_OVERFLOW: u32 = 2;
+/// Runtime trap code stored into the module's trap slot when a JIT runtime helper fails.
+pub(crate) const TRAP_HELPER_ERROR: u32 = 3;
+
+/// Runtime address bindings passed into the x64 compiler for traps, `JitRuntimeContext`,
+/// and the pinned [`JitHelperTable`].
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct RuntimeCodegenBindings {
+    pub trap_slot: usize,
+    pub ctx_slot: usize,
+    pub helper_table: usize,
+}
 
 /// Single GC safepoint mapping a native machine-code offset to `RBP`-relative stack slots
 /// holding live GC references.
@@ -65,6 +79,20 @@ pub struct CompiledCodeArtifact {
 /// Returns a [`ForgeError`] in [`forge_foundation::ErrorDomain::Runtime`] if IR validation,
 /// frame layout calculation, unwind encoding, or `rel32` relocation fails.
 pub fn compile_module(module: &IrModule, trap_slot_addr: usize) -> Result<CompiledCodeArtifact> {
+    compile_module_with_bindings(
+        module,
+        RuntimeCodegenBindings {
+            trap_slot: trap_slot_addr,
+            ctx_slot: 0,
+            helper_table: 0,
+        },
+    )
+}
+
+pub(crate) fn compile_module_with_bindings(
+    module: &IrModule,
+    bindings: RuntimeCodegenBindings,
+) -> Result<CompiledCodeArtifact> {
     module.validate()?;
 
     let mut asm = Assembler::new();
@@ -86,7 +114,7 @@ pub fn compile_module(module: &IrModule, trap_slot_addr: usize) -> Result<Compil
         asm.bind_label(fn_labels[fn_idx])?;
 
         let (unwind_info, entries) =
-            emit_function(&mut asm, func, &fn_labels, trap_slot_addr, begin_offset)?;
+            emit_function(&mut asm, func, &fn_labels, bindings, begin_offset)?;
         let end_offset = asm.offset();
 
         let begin_u32 = u32::try_from(begin_offset)
@@ -120,6 +148,8 @@ pub fn compile_module(module: &IrModule, trap_slot_addr: usize) -> Result<Compil
 struct FrameLayout {
     param_count: usize,
     local_count: usize,
+    value_count: usize,
+    max_safepoint_roots: usize,
     frame_size: u32,
 }
 
@@ -129,37 +159,56 @@ impl FrameLayout {
         let local_count = func.locals.len();
         let value_count = func.value_types.len();
 
+        let mut max_call_args: usize = 0;
+        let mut has_call = false;
+        let mut has_helper_call = false;
+        let mut max_safepoint_roots: usize = 0;
+        for block in &func.blocks {
+            for inst in &block.instructions {
+                match inst {
+                    IrInst::Call { args, .. } => {
+                        has_call = true;
+                        if args.len() > max_call_args {
+                            max_call_args = args.len();
+                        }
+                    }
+                    IrInst::LoadStaticI32 { .. }
+                    | IrInst::StoreStaticI32 { .. }
+                    | IrInst::LoadStaticI64 { .. }
+                    | IrInst::StoreStaticI64 { .. } => {
+                        has_helper_call = true;
+                    }
+                    IrInst::SafepointPoll { live_gc_slots, .. } => {
+                        has_helper_call = true;
+                        if live_gc_slots.len() > max_safepoint_roots {
+                            max_safepoint_roots = live_gc_slots.len();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
         let total_slots = param_count
             .checked_add(local_count)
             .and_then(|n| n.checked_add(value_count))
+            .and_then(|n| n.checked_add(max_safepoint_roots))
             .ok_or_else(|| ForgeError::runtime(771, "JIT stack frame slot count overflow"))?;
 
         let slot_bytes = total_slots
             .checked_mul(8)
             .ok_or_else(|| ForgeError::runtime(771, "JIT stack frame byte size overflow"))?;
 
-        let mut max_call_args: usize = 0;
-        let mut has_call = false;
-        for block in &func.blocks {
-            for inst in &block.instructions {
-                if let IrInst::Call { args, .. } = inst {
-                    has_call = true;
-                    if args.len() > max_call_args {
-                        max_call_args = args.len();
-                    }
-                }
-            }
-        }
-
         // Win64 ABI requires 32-byte shadow space plus 8 bytes per stack argument beyond 4.
-        let outgoing_bytes = if has_call {
+        let outgoing_bytes = if has_call || has_helper_call {
             let extra_stack_args = max_call_args.saturating_sub(4);
             32usize.saturating_add(extra_stack_args.saturating_mul(8))
         } else {
             0
         };
 
-        // Ensure non-zero 16-byte-aligned frame so `RSP % 16 == 0` after `push rbp; sub rsp, frame`.
+        // Ensure non-zero 16-byte-aligned frame so `RSP % 16 == 0` after
+        // `push r12; push r13; push rbp; sub rsp, frame`.
         let raw_size = slot_bytes.saturating_add(outgoing_bytes).max(16);
         let aligned = (raw_size + 15) & !15;
         let frame_size = u32::try_from(aligned)
@@ -168,6 +217,8 @@ impl FrameLayout {
         Ok(Self {
             param_count,
             local_count,
+            value_count,
+            max_safepoint_roots,
             frame_size,
         })
     }
@@ -184,6 +235,30 @@ impl FrameLayout {
         let v_idx = usize::try_from(val.0)
             .map_err(|_| ForgeError::runtime(773, "ValueId exceeds usize"))?;
         slot_disp(self.param_count + self.local_count + v_idx)
+    }
+
+    /// Returns the `RBP`-relative byte displacement of element `0` in the contiguous
+    /// ascending-address `[u64; max_safepoint_roots]` safepoint root spill buffer.
+    fn roots_buf_base_disp(&self) -> Result<i32> {
+        if self.max_safepoint_roots == 0 {
+            return Err(ForgeError::runtime(
+                773,
+                "safepoint roots buffer requested with zero capacity",
+            ));
+        }
+        let lowest_slot =
+            self.param_count + self.local_count + self.value_count + self.max_safepoint_roots - 1;
+        slot_disp(lowest_slot)
+    }
+
+    fn roots_buf_elem_disp(&self, elem_idx: usize) -> Result<i32> {
+        let base = self.roots_buf_base_disp()?;
+        let byte_off = elem_idx
+            .checked_mul(8)
+            .and_then(|b| i32::try_from(b).ok())
+            .ok_or_else(|| ForgeError::runtime(773, "safepoint root buffer offset overflow"))?;
+        base.checked_add(byte_off)
+            .ok_or_else(|| ForgeError::runtime(773, "safepoint root buffer displacement overflow"))
     }
 }
 
@@ -202,15 +277,35 @@ fn emit_function(
     asm: &mut Assembler,
     func: &IrFunction,
     fn_labels: &[Label],
-    trap_slot_addr: usize,
+    bindings: RuntimeCodegenBindings,
     fn_begin_offset: usize,
 ) -> Result<(Vec<u8>, Vec<GcStackMapEntry>)> {
     let layout = FrameLayout::compute(func)?;
+    let trap_slot_addr = bindings.trap_slot;
 
     // --- Windows x64 SEH-compliant Prologue ---
+    // Entry RSP ≡ 8 (mod 16). Pushing 3 non-volatile registers (R12, R13, RBP = 24 bytes)
+    // yields RSP ≡ 0 (mod 16); `sub rsp, frame_size` (multiple of 16) preserves 16-byte
+    // alignment at every call site while keeping RBP-relative local slots starting at -8.
     let mut unwind = UnwindInfoBuilder::new().with_frame_register(Reg::Rbp, 0)?;
 
-    // 1. push rbp (RSP becomes 16-byte aligned)
+    // 1. push r12 (holds active JitRuntimeContext pointer)
+    asm.push(Reg::R12);
+    let off_push_r12 = prolog_rel_u8(asm.offset() - fn_begin_offset)?;
+    unwind.push_op(UnwindOp::PushNonVol {
+        prolog_offset: off_push_r12,
+        reg: Reg::R12,
+    });
+
+    // 2. push r13 (holds pinned JitHelperTable address)
+    asm.push(Reg::R13);
+    let off_push_r13 = prolog_rel_u8(asm.offset() - fn_begin_offset)?;
+    unwind.push_op(UnwindOp::PushNonVol {
+        prolog_offset: off_push_r13,
+        reg: Reg::R13,
+    });
+
+    // 3. push rbp (RSP becomes 16-byte aligned)
     asm.push(Reg::Rbp);
     let off_push_rbp = prolog_rel_u8(asm.offset() - fn_begin_offset)?;
     unwind.push_op(UnwindOp::PushNonVol {
@@ -218,14 +313,14 @@ fn emit_function(
         reg: Reg::Rbp,
     });
 
-    // 2. mov rbp, rsp (establishes frame pointer)
+    // 4. mov rbp, rsp (establishes frame pointer)
     asm.mov_rr64(Reg::Rbp, Reg::Rsp);
     let off_set_fp = prolog_rel_u8(asm.offset() - fn_begin_offset)?;
     unwind.push_op(UnwindOp::SetFpReg {
         prolog_offset: off_set_fp,
     });
 
-    // 3. sub rsp, frame_size (frame_size is a non-zero multiple of 16 -> RSP stays 16-byte aligned)
+    // 5. sub rsp, frame_size (frame_size is a non-zero multiple of 16 -> RSP stays 16-byte aligned)
     let frame_i32 = i32::try_from(layout.frame_size)
         .map_err(|_| ForgeError::runtime(774, "frame size exceeds i32::MAX"))?;
     asm.sub_ri64(Reg::Rsp, frame_i32);
@@ -237,7 +332,7 @@ fn emit_function(
 
     let unwind_info = unwind.build(prolog_size)?;
 
-    // --- Home Win64 ABI incoming parameters (RCX, RDX, R8, R9, then [RBP+48+8*(i-4)]) ---
+    // --- Home Win64 ABI incoming parameters (RCX, RDX, R8, R9, then [RBP+64+8*(i-4)]) ---
     let win64_arg_regs = [Reg::Rcx, Reg::Rdx, Reg::R8, Reg::R9];
     for (idx, _) in func.params.iter().enumerate() {
         let idx_u16 = u16::try_from(idx)
@@ -246,13 +341,28 @@ fn emit_function(
         if let Some(&reg) = win64_arg_regs.get(idx) {
             asm.mov_mr64(Reg::Rbp, dst_disp, reg);
         } else {
-            // Caller stack arg #i (i >= 4): [RBP + 0] = saved RBP, [RBP + 8] = ret addr,
-            // [RBP + 16..48] = caller 32-byte shadow space, [RBP + 48 + 8*(i-4)] = arg #i.
-            let stack_off = i32::try_from(48usize + (idx - 4) * 8)
+            // Caller stack arg #i (i >= 4):
+            // [RBP + 0] = saved RBP, [RBP + 8] = saved R13, [RBP + 16] = saved R12,
+            // [RBP + 24] = ret addr, [RBP + 32..64] = caller 32-byte shadow space,
+            // [RBP + 64 + 8*(i-4)] = arg #i.
+            let stack_off = i32::try_from(64usize + (idx - 4) * 8)
                 .map_err(|_| ForgeError::runtime(775, "stack arg offset overflow"))?;
             asm.mov_rm64(Reg::Rax, Reg::Rbp, stack_off);
             asm.mov_mr64(Reg::Rbp, dst_disp, Reg::Rax);
         }
+    }
+
+    // --- Load active JitRuntimeContext (R12) and pinned JitHelperTable (R13) ---
+    if bindings.ctx_slot != 0 {
+        asm.mov_ri64(Reg::R12, (bindings.ctx_slot as u64).cast_signed());
+        asm.mov_rm64(Reg::R12, Reg::R12, 0);
+    } else {
+        asm.xor_rr32(Reg::R12, Reg::R12);
+    }
+    if bindings.helper_table != 0 {
+        asm.mov_ri64(Reg::R13, (bindings.helper_table as u64).cast_signed());
+    } else {
+        asm.xor_rr32(Reg::R13, Reg::R13);
     }
 
     // --- Zero-initialize all local variable slots (ECMA-335 initlocals semantics) ---
@@ -270,9 +380,18 @@ fn emit_function(
     let epilogue_label = asm.create_label();
     let trap_div_zero_label = asm.create_label();
     let trap_overflow_label = asm.create_label();
+    let trap_helper_fault_label = asm.create_label();
     let mut needs_div_zero_stub = false;
     let mut needs_overflow_stub = false;
+    let mut needs_helper_fault_stub = false;
     let mut safepoint_entries = Vec::new();
+
+    let helper_load_static_off = i32::try_from(offset_of!(JitHelperTable, load_static_i64))
+        .map_err(|_| ForgeError::runtime(777, "JitHelperTable offset overflow"))?;
+    let helper_store_static_off = i32::try_from(offset_of!(JitHelperTable, store_static_i64))
+        .map_err(|_| ForgeError::runtime(777, "JitHelperTable offset overflow"))?;
+    let helper_safepoint_off = i32::try_from(offset_of!(JitHelperTable, safepoint_poll))
+        .map_err(|_| ForgeError::runtime(777, "JitHelperTable offset overflow"))?;
 
     for (b_idx, block) in func.blocks.iter().enumerate() {
         asm.bind_label(block_labels[b_idx])?;
@@ -597,6 +716,62 @@ fn emit_function(
                         asm.mov_mr64(Reg::Rbp, layout.value_disp(*dst_val)?, Reg::Rax);
                     }
                 }
+                IrInst::LoadStaticI32 { dst, field_slot }
+                | IrInst::LoadStaticI64 { dst, field_slot } => {
+                    needs_helper_fault_stub = true;
+                    let is_i64 = matches!(inst, IrInst::LoadStaticI64 { .. });
+
+                    // Guard: runtime context and helper table must be bound.
+                    asm.test_rr64(Reg::R12, Reg::R12);
+                    asm.jcc(Cond::E, trap_helper_fault_label);
+                    asm.test_rr64(Reg::R13, Reg::R13);
+                    asm.jcc(Cond::E, trap_helper_fault_label);
+
+                    // Win64 ABI: RCX = ctx, EDX = field_slot (32-byte shadow space reserved).
+                    asm.mov_rr64(Reg::Rcx, Reg::R12);
+                    asm.mov_ri32(Reg::Rdx, field_slot.cast_signed());
+                    asm.mov_rm64(Reg::Rax, Reg::R13, helper_load_static_off);
+                    asm.call_reg(Reg::Rax);
+
+                    // Propagate any helper error recorded in trap_slot immediately.
+                    if trap_slot_addr != 0 {
+                        asm.mov_ri64(Reg::R11, (trap_slot_addr as u64).cast_signed());
+                        asm.mov_rm32(Reg::R10, Reg::R11, 0);
+                        asm.test_rr32(Reg::R10, Reg::R10);
+                        asm.jcc(Cond::Ne, epilogue_label);
+                    }
+
+                    if !is_i64 {
+                        // Zero-extend EAX -> RAX for clean 64-bit slot storage.
+                        asm.mov_rr32(Reg::Rax, Reg::Rax);
+                    }
+                    asm.mov_mr64(Reg::Rbp, layout.value_disp(*dst)?, Reg::Rax);
+                }
+                IrInst::StoreStaticI32 { field_slot, value }
+                | IrInst::StoreStaticI64 { field_slot, value } => {
+                    needs_helper_fault_stub = true;
+                    let is_i64 = matches!(inst, IrInst::StoreStaticI64 { .. });
+
+                    asm.test_rr64(Reg::R12, Reg::R12);
+                    asm.jcc(Cond::E, trap_helper_fault_label);
+                    asm.test_rr64(Reg::R13, Reg::R13);
+                    asm.jcc(Cond::E, trap_helper_fault_label);
+
+                    // Win64 ABI: RCX = ctx, EDX = field_slot, R8 = sign-extended i64 value.
+                    asm.mov_rr64(Reg::Rcx, Reg::R12);
+                    asm.mov_ri32(Reg::Rdx, field_slot.cast_signed());
+                    if is_i64 {
+                        asm.mov_rm64(Reg::R8, Reg::Rbp, layout.value_disp(*value)?);
+                    } else {
+                        asm.mov_rm32(Reg::R8, Reg::Rbp, layout.value_disp(*value)?);
+                        asm.movsxd(Reg::R8, Reg::R8);
+                    }
+                    asm.mov_rm64(Reg::Rax, Reg::R13, helper_store_static_off);
+                    asm.call_reg(Reg::Rax);
+
+                    asm.test_rr32(Reg::Rax, Reg::Rax);
+                    asm.jcc(Cond::Ne, trap_helper_fault_label);
+                }
                 IrInst::Safepoint { id, live_gc_slots } => {
                     let mut rbp_offsets = Vec::with_capacity(live_gc_slots.len());
                     for &slot in live_gc_slots {
@@ -607,6 +782,50 @@ fn emit_function(
                         safepoint_id: *id,
                         rbp_offsets,
                     });
+                }
+                IrInst::SafepointPoll { id, live_gc_slots } => {
+                    needs_helper_fault_stub = true;
+                    let mut rbp_offsets = Vec::with_capacity(live_gc_slots.len());
+                    for &slot in live_gc_slots {
+                        rbp_offsets.push(layout.local_disp(slot)?);
+                    }
+                    safepoint_entries.push(GcStackMapEntry {
+                        code_offset: asm.offset(),
+                        safepoint_id: *id,
+                        rbp_offsets,
+                    });
+
+                    // Skip active poll when executing standalone without a JitRuntimeContext.
+                    let skip_poll = asm.create_label();
+                    asm.test_rr64(Reg::R12, Reg::R12);
+                    asm.jcc(Cond::E, skip_poll);
+                    asm.test_rr64(Reg::R13, Reg::R13);
+                    asm.jcc(Cond::E, skip_poll);
+
+                    if live_gc_slots.is_empty() {
+                        asm.mov_rr64(Reg::Rcx, Reg::R12);
+                        asm.xor_rr32(Reg::Rdx, Reg::Rdx);
+                        asm.xor_rr32(Reg::R8, Reg::R8);
+                    } else {
+                        // Copy all live GC reference handles from their RBP-relative local slots
+                        // into the contiguous stack root spill buffer before calling the helper.
+                        for (idx, &slot) in live_gc_slots.iter().enumerate() {
+                            asm.mov_rm64(Reg::Rax, Reg::Rbp, layout.local_disp(slot)?);
+                            asm.mov_mr64(Reg::Rbp, layout.roots_buf_elem_disp(idx)?, Reg::Rax);
+                        }
+                        let root_count = u32::try_from(live_gc_slots.len()).map_err(|_| {
+                            ForgeError::runtime(778, "safepoint live_gc_slots exceeds u32::MAX")
+                        })?;
+                        asm.mov_rr64(Reg::Rcx, Reg::R12);
+                        asm.lea_rm64(Reg::Rdx, Reg::Rbp, layout.roots_buf_base_disp()?);
+                        asm.mov_ri32(Reg::R8, root_count.cast_signed());
+                    }
+
+                    asm.mov_rm64(Reg::Rax, Reg::R13, helper_safepoint_off);
+                    asm.call_reg(Reg::Rax);
+                    asm.test_rr32(Reg::Rax, Reg::Rax);
+                    asm.jcc(Cond::Ne, trap_helper_fault_label);
+                    asm.bind_label(skip_poll)?;
                 }
             }
         }
@@ -682,10 +901,12 @@ fn emit_function(
         }
     }
 
-    // --- Shared Epilogue (PE32+ SEH compliant: mov rsp, rbp; pop rbp; ret) ---
+    // --- Shared Epilogue (PE32+ SEH compliant: mov rsp, rbp; pop rbp; pop r13; pop r12; ret) ---
     asm.bind_label(epilogue_label)?;
     asm.mov_rr64(Reg::Rsp, Reg::Rbp);
     asm.pop(Reg::Rbp);
+    asm.pop(Reg::R13);
+    asm.pop(Reg::R12);
     asm.ret();
 
     // --- Clean Runtime Trap Stubs (never trigger OS hardware #DE) ---
@@ -703,6 +924,15 @@ fn emit_function(
         if trap_slot_addr != 0 {
             asm.mov_ri64(Reg::R11, (trap_slot_addr as u64).cast_signed());
             asm.mov_mi32(Reg::R11, 0, TRAP_ARITHMETIC_OVERFLOW.cast_signed());
+        }
+        asm.xor_rr32(Reg::Rax, Reg::Rax);
+        asm.jmp(epilogue_label);
+    }
+    if needs_helper_fault_stub {
+        asm.bind_label(trap_helper_fault_label)?;
+        if trap_slot_addr != 0 {
+            asm.mov_ri64(Reg::R11, (trap_slot_addr as u64).cast_signed());
+            asm.mov_mi32(Reg::R11, 0, TRAP_HELPER_ERROR.cast_signed());
         }
         asm.xor_rr32(Reg::Rax, Reg::Rax);
         asm.jmp(epilogue_label);

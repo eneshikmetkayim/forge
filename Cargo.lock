@@ -219,6 +219,7 @@ dependencies = [
  "forge-eh",
  "forge-foundation",
  "forge-gc",
+ "forge-jit",
  "forge-metadata",
  "forge-pe",
  "forge-threading",
@@ -239,7 +240,9 @@ name = "forge-jit"
 version = "0.1.0"
 dependencies = [
  "forge-cil",
+ "forge-cts",
  "forge-foundation",
+ "forge-gc",
  "forge-ir",
  "forge-metadata",
  "forge-pe",
