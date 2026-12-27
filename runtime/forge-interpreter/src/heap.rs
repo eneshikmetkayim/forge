@@ -33,6 +33,10 @@ pub enum Value {
     LocalRef(u16),
     /// Managed address of an argument slot in the current frame (`ldarga`).
     ArgRef(u16),
+    /// Managed address of a local variable slot in a specific call frame (`frame_idx`, `local_idx`).
+    FrameLocalRef(usize, u16),
+    /// Managed address of an argument slot in a specific call frame (`frame_idx`, `arg_idx`).
+    FrameArgRef(usize, u16),
     /// Managed address of an instance field slot on a heap object (`ldflda`).
     FieldRef(GcRef, usize),
     /// Managed address of a static field slot on a runtime type (`ldsflda`).
@@ -66,6 +70,10 @@ impl Value {
             CoreValue::ObjectRef(r) => Self::ObjectRef(r),
             CoreValue::ByRef(ByRefTarget::Local(idx)) => Self::LocalRef(idx),
             CoreValue::ByRef(ByRefTarget::Arg(idx)) => Self::ArgRef(idx),
+            CoreValue::ByRef(ByRefTarget::FrameLocal(frame, idx)) => {
+                Self::FrameLocalRef(frame, idx)
+            }
+            CoreValue::ByRef(ByRefTarget::FrameArg(frame, idx)) => Self::FrameArgRef(frame, idx),
             CoreValue::ByRef(ByRefTarget::Field(obj, slot)) => Self::FieldRef(obj, slot),
             CoreValue::ByRef(ByRefTarget::StaticField(ty, slot)) => Self::StaticFieldRef(ty, slot),
             CoreValue::ByRef(ByRefTarget::ArrayElem(arr, idx)) => Self::ArrayElemRef(arr, idx),
@@ -89,6 +97,12 @@ impl Value {
             Self::ObjectRef(r) => Ok(CoreValue::ObjectRef(r)),
             Self::LocalRef(idx) => Ok(CoreValue::ByRef(ByRefTarget::Local(idx))),
             Self::ArgRef(idx) => Ok(CoreValue::ByRef(ByRefTarget::Arg(idx))),
+            Self::FrameLocalRef(frame, idx) => {
+                Ok(CoreValue::ByRef(ByRefTarget::FrameLocal(frame, idx)))
+            }
+            Self::FrameArgRef(frame, idx) => {
+                Ok(CoreValue::ByRef(ByRefTarget::FrameArg(frame, idx)))
+            }
             Self::FieldRef(obj, slot) => Ok(CoreValue::ByRef(ByRefTarget::Field(obj, slot))),
             Self::StaticFieldRef(ty, slot) => {
                 Ok(CoreValue::ByRef(ByRefTarget::StaticField(ty, slot)))
@@ -262,6 +276,8 @@ impl Value {
             ) | (
                 Self::LocalRef(_)
                     | Self::ArgRef(_)
+                    | Self::FrameLocalRef(_, _)
+                    | Self::FrameArgRef(_, _)
                     | Self::FieldRef(_, _)
                     | Self::StaticFieldRef(_, _)
                     | Self::ArrayElemRef(_, _)
@@ -383,6 +399,8 @@ impl Value {
             | Self::MethodPtr(_)
             | Self::LocalRef(_)
             | Self::ArgRef(_)
+            | Self::FrameLocalRef(_, _)
+            | Self::FrameArgRef(_, _)
             | Self::FieldRef(_, _)
             | Self::StaticFieldRef(_, _)
             | Self::ArrayElemRef(_, _)
@@ -403,6 +421,8 @@ impl fmt::Display for Value {
             Self::MethodPtr(h) => write!(f, "ftn({h})"),
             Self::LocalRef(idx) => write!(f, "&loc({idx})"),
             Self::ArgRef(idx) => write!(f, "&arg({idx})"),
+            Self::FrameLocalRef(frame, idx) => write!(f, "&frame({frame}).loc({idx})"),
+            Self::FrameArgRef(frame, idx) => write!(f, "&frame({frame}).arg({idx})"),
             Self::FieldRef(obj, slot) => write!(f, "&field({obj}#{slot})"),
             Self::StaticFieldRef(ty, slot) => write!(f, "&sfield({ty}#{slot})"),
             Self::ArrayElemRef(arr, idx) => write!(f, "&elem({arr}[{idx}])"),

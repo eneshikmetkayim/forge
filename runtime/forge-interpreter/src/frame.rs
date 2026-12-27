@@ -22,6 +22,14 @@ pub enum FrameCompletion {
         /// Whether to append a platform newline after printing.
         newline: bool,
     },
+    /// Intercept the returned `System.String` (from virtual `ToString()`) and append it
+    /// (with optional alignment) to a `DefaultInterpolatedStringHandler`.
+    AppendToInterpolatedHandler {
+        /// Target `DefaultInterpolatedStringHandler` handle.
+        handler_ref: GcRef,
+        /// Optional composite alignment (`0` for none).
+        alignment: i32,
+    },
     /// Marshal the return value of a reflected invocation (`MethodBase.Invoke` or
     /// `PropertyInfo.GetValue`) into `System.Object` (boxing primitives or pushing `null`
     /// for `void`).
@@ -52,6 +60,7 @@ pub struct CallFrame {
     type_args: Vec<ElementType>,
     method_args: Vec<ElementType>,
     return_type: ElementType,
+    has_this: bool,
     resolved_clauses: Vec<ResolvedClause>,
     leave_stack: Vec<LeavePlan>,
     active_catches: Vec<ActiveCatch>,
@@ -79,6 +88,7 @@ impl CallFrame {
             type_args: Vec::new(),
             method_args: Vec::new(),
             return_type: ElementType::Void,
+            has_this: false,
             resolved_clauses: Vec::new(),
             leave_stack: Vec::new(),
             active_catches: Vec::new(),
@@ -100,6 +110,18 @@ impl CallFrame {
         self.return_type = return_type;
         self.resolved_clauses = resolved_clauses;
         self
+    }
+
+    /// Sets whether this frame represents an instance method (`has_this`).
+    #[must_use]
+    pub const fn with_has_this(mut self, has_this: bool) -> Self {
+        self.has_this = has_this;
+        self
+    }
+
+    /// Returns `true` if this frame represents an instance method (`arg 0` is `this`).
+    pub const fn has_this(&self) -> bool {
+        self.has_this
     }
 
     /// Sets the [`FrameCompletion`] action executed when this frame returns.
@@ -226,8 +248,12 @@ impl CallFrame {
         for catch in &self.active_catches {
             out.push(catch.exception_ref);
         }
-        if let FrameCompletion::LinqTask(ref task) = self.completion {
-            task.collect_roots(out);
+        match &self.completion {
+            FrameCompletion::LinqTask(task) => task.collect_roots(out),
+            FrameCompletion::AppendToInterpolatedHandler { handler_ref, .. } => {
+                out.push(*handler_ref);
+            }
+            _ => {}
         }
     }
 

@@ -9,12 +9,14 @@ use forge_metadata::{ElementType, MetadataToken, MethodSig};
 use forge_threading::{ManagedThreadId, MonitorTable};
 
 use crate::{
-    ByRefTarget, CoreLibContext, CoreLibHost, CoreLibOutcome, CoreValue, PLATFORM_NEWLINE,
-    compare_managed_values, dispatch_builder_of_t_instance, dispatch_builder_of_t_static,
-    dispatch_dictionary_method, dispatch_dictionary_newobj, dispatch_enumerable_range,
-    dispatch_instance_method, dispatch_list_method, dispatch_list_newobj, dispatch_newobj,
-    dispatch_span_instance, dispatch_span_newobj, dispatch_static_method,
-    dispatch_task_awaiter_instance, dispatch_task_generic_static, dispatch_task_of_t_instance,
+    ByRefTarget, CoreLibContext, CoreLibHost, CoreLibOutcome, CoreValue, ForgeDecimal,
+    MidpointRounding, PLATFORM_NEWLINE, UNIX_EPOCH_TICKS, compare_managed_values,
+    dispatch_builder_of_t_instance, dispatch_builder_of_t_static, dispatch_dictionary_method,
+    dispatch_dictionary_newobj, dispatch_enumerable_range, dispatch_instance_method,
+    dispatch_interpolated_append_generic, dispatch_list_method, dispatch_list_newobj,
+    dispatch_newobj, dispatch_nullable_instance, dispatch_span_instance, dispatch_span_newobj,
+    dispatch_static_method, dispatch_task_awaiter_instance, dispatch_task_generic_static,
+    dispatch_task_of_t_instance, format_datetime, format_guid, format_timespan,
 };
 
 struct TestHost {
@@ -45,7 +47,10 @@ impl CoreLibHost for TestHost {
 
     fn load_byref(&self, target: ByRefTarget) -> Result<CoreValue> {
         match target {
-            ByRefTarget::Local(idx) | ByRefTarget::Arg(idx) => self
+            ByRefTarget::Local(idx)
+            | ByRefTarget::Arg(idx)
+            | ByRefTarget::FrameLocal(_, idx)
+            | ByRefTarget::FrameArg(_, idx) => self
                 .locals
                 .get(usize::from(idx))
                 .copied()
@@ -62,7 +67,10 @@ impl CoreLibHost for TestHost {
 
     fn store_byref(&mut self, target: ByRefTarget, value: CoreValue) -> Result<()> {
         match target {
-            ByRefTarget::Local(idx) | ByRefTarget::Arg(idx) => {
+            ByRefTarget::Local(idx)
+            | ByRefTarget::Arg(idx)
+            | ByRefTarget::FrameLocal(_, idx)
+            | ByRefTarget::FrameArg(_, idx) => {
                 let slot = self
                     .locals
                     .get_mut(usize::from(idx))
@@ -1619,5 +1627,305 @@ fn span_slicing_aliasing_bounds_and_enumerable_helpers_work() -> Result<()> {
         compare_managed_values(ctx.heap, ManagedValue::Object(sa), ManagedValue::Object(sb))?,
         core::cmp::Ordering::Less
     );
+    Ok(())
+}
+
+#[test]
+fn decimal_exact_96bit_arithmetic_rounding_and_scale() -> Result<()> {
+    let parse_dec = |s: &str| {
+        ForgeDecimal::parse(s).map_err(|k| ForgeError::runtime(590, format!("parse {s}: {k:?}")))
+    };
+    let d01 = parse_dec("0.1")?;
+    let d02 = parse_dec("0.2")?;
+    let d03 = parse_dec("0.3")?;
+    let sum = d01
+        .checked_add(d02)
+        .ok_or_else(|| ForgeError::runtime(590, "0.1 + 0.2"))?;
+    assert_eq!(sum.cmp_exact(d03), core::cmp::Ordering::Equal);
+    assert_eq!(sum.format_invariant(), "0.3");
+
+    // Scale preservation: 0.10 + 0.20 == 0.30 (scale 2)
+    let scaled_a = parse_dec("0.10")?;
+    let scaled_b = parse_dec("0.20")?;
+    let scaled_sum = scaled_a
+        .checked_add(scaled_b)
+        .ok_or_else(|| ForgeError::runtime(590, "0.10 + 0.20"))?;
+    assert_eq!(scaled_sum.format_invariant(), "0.30");
+    assert_eq!(scaled_sum.cmp_exact(d03), core::cmp::Ordering::Equal);
+    assert_eq!(d01.hash_code(), scaled_a.hash_code());
+
+    // Division: 1/3 -> 28 digits, 2/3 rounds up, division by zero errors
+    let one = ForgeDecimal::ONE;
+    let two = ForgeDecimal::from_i32(2);
+    let three = ForgeDecimal::from_i32(3);
+    assert_eq!(
+        one.checked_div(three)
+            .map_err(|k| ForgeError::runtime(590, format!("1/3: {k:?}")))?
+            .format_invariant(),
+        "0.3333333333333333333333333333"
+    );
+    assert_eq!(
+        two.checked_div(three)
+            .map_err(|k| ForgeError::runtime(590, format!("2/3: {k:?}")))?
+            .format_invariant(),
+        "0.6666666666666666666666666667"
+    );
+    assert_eq!(
+        one.checked_div(ForgeDecimal::ZERO),
+        Err(BuiltInExceptionKind::DivideByZeroException)
+    );
+    assert_eq!(
+        one.checked_rem(ForgeDecimal::ZERO),
+        Err(BuiltInExceptionKind::DivideByZeroException)
+    );
+
+    // Overflow at 96-bit MaxValue
+    assert!(
+        ForgeDecimal::MAX_VALUE
+            .checked_add(ForgeDecimal::ONE)
+            .is_none()
+    );
+    assert!(
+        ForgeDecimal::MIN_VALUE
+            .checked_sub(ForgeDecimal::ONE)
+            .is_none()
+    );
+
+    // Banker's rounding (ToEven) vs AwayFromZero
+    assert_eq!(
+        parse_dec("2.5")?
+            .round(0, MidpointRounding::ToEven)
+            .map_err(|k| ForgeError::runtime(590, format!("round: {k:?}")))?
+            .format_invariant(),
+        "2"
+    );
+    assert_eq!(
+        parse_dec("3.5")?
+            .round(0, MidpointRounding::ToEven)
+            .map_err(|k| ForgeError::runtime(590, format!("round: {k:?}")))?
+            .format_invariant(),
+        "4"
+    );
+    assert_eq!(
+        parse_dec("2.5")?
+            .round(0, MidpointRounding::AwayFromZero)
+            .map_err(|k| ForgeError::runtime(590, format!("round: {k:?}")))?
+            .format_invariant(),
+        "3"
+    );
+    assert_eq!(parse_dec("-3.75")?.truncate().format_invariant(), "-3");
+    assert_eq!(
+        parse_dec("-3.1")?
+            .floor()
+            .ok_or_else(|| ForgeError::runtime(590, "floor"))?
+            .format_invariant(),
+        "-4"
+    );
+    assert_eq!(
+        parse_dec("3.1")?
+            .ceiling()
+            .ok_or_else(|| ForgeError::runtime(590, "ceiling"))?
+            .format_invariant(),
+        "4"
+    );
+    Ok(())
+}
+
+#[test]
+fn datetime_timespan_and_guid_corelib_semantics() -> Result<()> {
+    // Leap-year proleptic Gregorian checks
+    assert!(crate::datetime::is_leap_year(2000));
+    assert!(!crate::datetime::is_leap_year(1900));
+    assert!(crate::datetime::is_leap_year(2024));
+    assert!(!crate::datetime::is_leap_year(2100));
+    assert!(crate::datetime::is_leap_year(2400));
+
+    // Round-trip UnixEpoch & leap day via Howard Hinnant algorithm
+    assert_eq!(
+        crate::datetime::date_time_to_ticks(1970, 1, 1, 0, 0, 0, 0),
+        Some(UNIX_EPOCH_TICKS)
+    );
+    let leap_ticks = crate::datetime::date_time_to_ticks(2024, 2, 29, 14, 30, 45, 0)
+        .ok_or_else(|| ForgeError::runtime(590, "leap ticks"))?;
+    assert_eq!(
+        format_datetime(leap_ticks, 1, Some("O")),
+        "2024-02-29T14:30:45.0000000Z"
+    );
+    assert_eq!(
+        format_datetime(leap_ticks, 1, Some("yyyy-MM-dd HH:mm:ss")),
+        "2024-02-29 14:30:45"
+    );
+    assert_eq!(
+        crate::datetime::parse_datetime_iso8601("2024-02-29T14:30:45Z"),
+        Some((leap_ticks, 1))
+    );
+    assert_eq!(
+        crate::datetime::date_time_to_ticks(2023, 2, 29, 0, 0, 0, 0),
+        None
+    );
+
+    // TimeSpan formatting
+    assert_eq!(format_timespan(0), "00:00:00");
+    assert_eq!(
+        format_timespan(-90 * crate::datetime::TICKS_PER_SECOND),
+        "-00:01:30"
+    );
+    assert_eq!(
+        format_timespan(1_500 * crate::datetime::TICKS_PER_MILLISECOND),
+        "00:00:01.5000000"
+    );
+
+    // Guid RFC 4122 v4 generation, parsing, formatting
+    let g1 = crate::guid::new_guid_v4_bytes();
+    let g2 = crate::guid::new_guid_v4_bytes();
+    assert_ne!(g1, g2);
+    assert_eq!(g1[7] & 0xF0, 0x40);
+    assert_eq!(g1[8] & 0xC0, 0x80);
+
+    let known = crate::guid::parse_guid("6F9619FF-8B86-D011-B42D-00C04FC964FF")
+        .ok_or_else(|| ForgeError::runtime(590, "guid parse"))?;
+    assert_eq!(
+        format_guid(known, Some("D")),
+        Ok(String::from("6f9619ff-8b86-d011-b42d-00c04fc964ff"))
+    );
+    assert_eq!(
+        format_guid(known, Some("N")),
+        Ok(String::from("6f9619ff8b86d011b42d00c04fc964ff"))
+    );
+    assert_eq!(
+        format_guid(known, Some("B")),
+        Ok(String::from("{6f9619ff-8b86-d011-b42d-00c04fc964ff}"))
+    );
+    assert_eq!(known[0], 0xFF);
+    assert_eq!(known[3], 0x6F);
+    assert_eq!(known[8], 0xB4);
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn nullable_gc_tracing_and_interpolated_string_handler() -> Result<()> {
+    let mut heap = GcHeap::default();
+    let types = TypeTable::builtin_only();
+    let monitors = MonitorTable::new();
+    let mut host = TestHost::new(4);
+    let mut ctx = CoreLibContext {
+        heap: &mut heap,
+        types: &types,
+        monitors: &monitors,
+        thread_id: ManagedThreadId::MAIN,
+        host: &mut host,
+    };
+
+    // Nullable<int> null throws InvalidOperationException on Value and returns "" on ToString
+    let empty_null = ctx
+        .heap
+        .alloc_nullable(TypeId::NULLABLE_OF_T, false, ManagedValue::I32(0))?;
+    assert_eq!(
+        dispatch_nullable_instance(
+            &mut ctx,
+            TypeId::NULLABLE_OF_T,
+            &ElementType::I4,
+            "get_HasValue",
+            &sig(true, vec![], ElementType::Boolean),
+            CoreValue::ObjectRef(empty_null),
+            &[],
+        )?,
+        CoreLibOutcome::Returned(Some(CoreValue::I32(0)))
+    );
+    assert_eq!(
+        dispatch_nullable_instance(
+            &mut ctx,
+            TypeId::NULLABLE_OF_T,
+            &ElementType::I4,
+            "get_Value",
+            &sig(true, vec![], ElementType::I4),
+            CoreValue::ObjectRef(empty_null),
+            &[],
+        )?,
+        CoreLibOutcome::throw_with_message(
+            BuiltInExceptionKind::InvalidOperationException,
+            "Nullable object must have a value.",
+        )
+    );
+    let CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(empty_str))) =
+        dispatch_nullable_instance(
+            &mut ctx,
+            TypeId::NULLABLE_OF_T,
+            &ElementType::I4,
+            "ToString",
+            &sig(true, vec![], ElementType::String),
+            CoreValue::ObjectRef(empty_null),
+            &[],
+        )?
+    else {
+        return Err(ForgeError::runtime(
+            590,
+            "expected string from Nullable.ToString()",
+        ));
+    };
+    assert_eq!(ctx.heap.get_string(empty_str)?, "");
+
+    // GC tracing through Nullable<object> keeps inner object alive
+    let inner_str = ctx.heap.alloc_string("alive-inside-nullable")?;
+    let populated =
+        ctx.heap
+            .alloc_nullable(TypeId::NULLABLE_OF_T, true, ManagedValue::Object(inner_str))?;
+    let _ = ctx.heap.collect(&[populated])?;
+    assert!(ctx.heap.is_live(inner_str));
+
+    // DefaultInterpolatedStringHandler builds formatted & aligned output
+    let CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(handler_ref))) = dispatch_newobj(
+        &mut ctx,
+        "System.Runtime.CompilerServices",
+        "DefaultInterpolatedStringHandler",
+        &sig(
+            true,
+            vec![ElementType::I4, ElementType::I4],
+            ElementType::Void,
+        ),
+        &[CoreValue::I32(10), CoreValue::I32(2)],
+    )?
+    else {
+        return Err(ForgeError::runtime(590, "expected handler ref"));
+    };
+    let lit = ctx.heap.alloc_string("val=")?;
+    let _ = dispatch_instance_method(
+        &mut ctx,
+        "System.Runtime.CompilerServices",
+        "DefaultInterpolatedStringHandler",
+        "AppendLiteral",
+        &sig(true, vec![ElementType::String], ElementType::Void),
+        CoreValue::ObjectRef(handler_ref),
+        &[CoreValue::ObjectRef(lit)],
+    )?;
+    let fmt = ctx.heap.alloc_string("X4")?;
+    let _ = dispatch_interpolated_append_generic(
+        &mut ctx,
+        &ElementType::I4,
+        &sig(
+            true,
+            vec![ElementType::MVar(0), ElementType::String],
+            ElementType::Void,
+        ),
+        CoreValue::ObjectRef(handler_ref),
+        &[CoreValue::I32(255), CoreValue::ObjectRef(fmt)],
+    )?;
+    let CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(out_str))) = dispatch_instance_method(
+        &mut ctx,
+        "System.Runtime.CompilerServices",
+        "DefaultInterpolatedStringHandler",
+        "ToStringAndClear",
+        &sig(true, vec![], ElementType::String),
+        CoreValue::ObjectRef(handler_ref),
+        &[],
+    )?
+    else {
+        return Err(ForgeError::runtime(
+            590,
+            "expected string from ToStringAndClear",
+        ));
+    };
+    assert_eq!(ctx.heap.get_string(out_str)?, "val=00FF");
     Ok(())
 }

@@ -7,7 +7,7 @@ use forge_foundation::{ForgeError, Result};
 use forge_gc::TypeId;
 use forge_metadata::{ElementType, MethodSig};
 
-use crate::object::managed_values_equal;
+use crate::object::managed_values_equal_with_types;
 use crate::{CoreLibContext, CoreLibOutcome, CoreValue, collect_roots, require_arg};
 
 pub(crate) fn dispatch_ctor(
@@ -182,7 +182,7 @@ fn find_key_index(
 ) -> Result<Option<usize>> {
     let entries = ctx.heap.dictionary_entries(dict_ref)?;
     for (idx, &(k, _)) in entries.iter().enumerate() {
-        if managed_values_equal(ctx.heap, k, needle) {
+        if managed_values_equal_with_types(ctx.heap, ctx.types, k, needle) {
             return Ok(Some(idx));
         }
     }

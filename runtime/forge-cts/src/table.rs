@@ -810,7 +810,17 @@ impl TypeTable {
         method_args: &[ElementType],
     ) -> Result<ElementType> {
         match token.table() {
-            Some(TableId::TypeDef) => Ok(ElementType::Class(token)),
+            Some(TableId::TypeDef) => {
+                if let Some(&id) = self.by_token.get(&token)
+                    && self
+                        .get(id)
+                        .is_ok_and(|d| d.base_type == Some(TypeId::VALUE_TYPE))
+                {
+                    Ok(ElementType::ValueType(token))
+                } else {
+                    Ok(ElementType::Class(token))
+                }
+            }
             Some(TableId::TypeRef) => {
                 let tr = metadata.type_ref(token.row_index())?;
                 Ok(match (tr.type_namespace, tr.type_name) {
@@ -831,7 +841,17 @@ impl TypeTable {
                     ("System", "UIntPtr") => ElementType::UIntPtr,
                     ("System", "String") => ElementType::String,
                     ("System", "Object") => ElementType::Object,
-                    _ => ElementType::Class(token),
+                    (ns, name) => {
+                        if let Some(id) = builtin_type_id_by_name(ns, name)
+                            && self
+                                .get(id)
+                                .is_ok_and(|d| d.base_type == Some(TypeId::VALUE_TYPE))
+                        {
+                            ElementType::ValueType(token)
+                        } else {
+                            ElementType::Class(token)
+                        }
+                    }
                 })
             }
             Some(TableId::TypeSpec) => {
@@ -1590,6 +1610,14 @@ impl TypeTable {
                 "NotSupportedException",
                 0x0000_0001,
                 Some(TypeId::SYSTEM_EXCEPTION),
+                exception_fields.clone(),
+            ),
+            make_builtin(
+                TypeId::FORMAT_EXCEPTION,
+                "System",
+                "FormatException",
+                0x0000_0001,
+                Some(TypeId::SYSTEM_EXCEPTION),
                 exception_fields,
             ),
             make_builtin(
@@ -2155,6 +2183,102 @@ impl TypeTable {
                 Some(TypeId::VALUE_TYPE),
                 FieldLayout::new(),
             ),
+            make_builtin(
+                TypeId::NULLABLE_OF_T,
+                "System",
+                "Nullable`1",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::DECIMAL,
+                "System",
+                "Decimal",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::DATE_TIME,
+                "System",
+                "DateTime",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::TIME_SPAN,
+                "System",
+                "TimeSpan",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::GUID,
+                "System",
+                "Guid",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::DEFAULT_INTERPOLATED_STRING_HANDLER,
+                "System.Runtime.CompilerServices",
+                "DefaultInterpolatedStringHandler",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::EQUALITY_COMPARER_OF_T,
+                "System.Collections.Generic",
+                "EqualityComparer`1",
+                0x0000_0081,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::DAY_OF_WEEK,
+                "System",
+                "DayOfWeek",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::DATE_TIME_KIND,
+                "System",
+                "DateTimeKind",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::STRING_COMPARISON,
+                "System",
+                "StringComparison",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::STRING_SPLIT_OPTIONS,
+                "System",
+                "StringSplitOptions",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::MIDPOINT_ROUNDING,
+                "System",
+                "MidpointRounding",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
         ];
 
         for desc in builtins {
@@ -2201,6 +2325,7 @@ fn builtin_type_id_by_name(namespace: &str, name: &str) -> Option<TypeId> {
             Some(TypeId::TARGET_INVOCATION_EXCEPTION)
         }
         ("System", "NotSupportedException") => Some(TypeId::NOT_SUPPORTED_EXCEPTION),
+        ("System", "FormatException") => Some(TypeId::FORMAT_EXCEPTION),
         ("System", "IDisposable") => Some(TypeId::IDISPOSABLE),
         ("System.Collections", "IEnumerable") => Some(TypeId::IENUMERABLE),
         ("System.Collections", "IEnumerator") => Some(TypeId::IENUMERATOR),
@@ -2281,6 +2406,22 @@ fn builtin_type_id_by_name(namespace: &str, name: &str) -> Option<TypeId> {
         ("System", "UIntPtr") => Some(TypeId::UINT_PTR),
         ("System", "Single") => Some(TypeId::SINGLE),
         ("System", "Double") => Some(TypeId::DOUBLE),
+        ("System", "Nullable`1") => Some(TypeId::NULLABLE_OF_T),
+        ("System", "Decimal") => Some(TypeId::DECIMAL),
+        ("System", "DateTime") => Some(TypeId::DATE_TIME),
+        ("System", "TimeSpan") => Some(TypeId::TIME_SPAN),
+        ("System", "Guid") => Some(TypeId::GUID),
+        ("System.Runtime.CompilerServices", "DefaultInterpolatedStringHandler") => {
+            Some(TypeId::DEFAULT_INTERPOLATED_STRING_HANDLER)
+        }
+        ("System.Collections.Generic", "EqualityComparer`1") => {
+            Some(TypeId::EQUALITY_COMPARER_OF_T)
+        }
+        ("System", "DayOfWeek") => Some(TypeId::DAY_OF_WEEK),
+        ("System", "DateTimeKind") => Some(TypeId::DATE_TIME_KIND),
+        ("System", "StringComparison") => Some(TypeId::STRING_COMPARISON),
+        ("System", "StringSplitOptions") => Some(TypeId::STRING_SPLIT_OPTIONS),
+        ("System", "MidpointRounding") => Some(TypeId::MIDPOINT_ROUNDING),
         _ => None,
     }
 }

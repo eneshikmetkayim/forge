@@ -922,6 +922,191 @@ impl GcHeap {
         }
     }
 
+    /// Allocates a managed `System.Nullable<T>` value on the heap.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_nullable(
+        &mut self,
+        type_id: TypeId,
+        has_value: bool,
+        value: ManagedValue,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::Nullable {
+            type_id,
+            has_value,
+            value,
+        })
+    }
+
+    /// Reads `(type_id, has_value, value)` from the `System.Nullable<T>` referenced by `r`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or not a [`HeapObject::Nullable`].
+    pub fn get_nullable(&self, r: GcRef) -> Result<(TypeId, bool, ManagedValue)> {
+        match self.get(r)? {
+            HeapObject::Nullable {
+                type_id,
+                has_value,
+                value,
+            } => Ok((*type_id, *has_value, *value)),
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a System.Nullable<T>"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Allocates an exact 96-bit `System.Decimal` value on the heap.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_decimal(&mut self, lo: u32, mid: u32, hi: u32, flags: u32) -> Result<GcRef> {
+        self.alloc(HeapObject::Decimal { lo, mid, hi, flags })
+    }
+
+    /// Reads `(lo, mid, hi, flags)` from the `System.Decimal` referenced by `r`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or not a [`HeapObject::Decimal`].
+    pub fn get_decimal(&self, r: GcRef) -> Result<(u32, u32, u32, u32)> {
+        match self.get(r)? {
+            HeapObject::Decimal { lo, mid, hi, flags } => Ok((*lo, *mid, *hi, *flags)),
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a System.Decimal"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Allocates a `System.DateTime` value on the heap.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_datetime(&mut self, ticks: i64, kind: u8) -> Result<GcRef> {
+        self.alloc(HeapObject::DateTime { ticks, kind })
+    }
+
+    /// Reads `(ticks, kind)` from the `System.DateTime` referenced by `r`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or not a [`HeapObject::DateTime`].
+    pub fn get_datetime(&self, r: GcRef) -> Result<(i64, u8)> {
+        match self.get(r)? {
+            HeapObject::DateTime { ticks, kind } => Ok((*ticks, *kind)),
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a System.DateTime"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Allocates a `System.TimeSpan` value on the heap.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_timespan(&mut self, ticks: i64) -> Result<GcRef> {
+        self.alloc(HeapObject::TimeSpan { ticks })
+    }
+
+    /// Reads `ticks` from the `System.TimeSpan` referenced by `r`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or not a [`HeapObject::TimeSpan`].
+    pub fn get_timespan(&self, r: GcRef) -> Result<i64> {
+        match self.get(r)? {
+            HeapObject::TimeSpan { ticks } => Ok(*ticks),
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a System.TimeSpan"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Allocates a `System.Guid` value on the heap.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_guid(&mut self, bytes: [u8; 16]) -> Result<GcRef> {
+        self.alloc(HeapObject::Guid { bytes })
+    }
+
+    /// Reads the 16-byte `.NET` GUID layout from the `System.Guid` referenced by `r`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or not a [`HeapObject::Guid`].
+    pub fn get_guid(&self, r: GcRef) -> Result<[u8; 16]> {
+        match self.get(r)? {
+            HeapObject::Guid { bytes } => Ok(*bytes),
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a System.Guid"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Allocates a `System.Runtime.CompilerServices.DefaultInterpolatedStringHandler`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_interpolated_string_handler(&mut self, capacity: usize) -> Result<GcRef> {
+        self.alloc(HeapObject::InterpolatedStringHandler {
+            buffer: String::with_capacity(capacity.min(65_536)),
+        })
+    }
+
+    /// Returns shared access to the accumulated buffer of the
+    /// `DefaultInterpolatedStringHandler` referenced by `r`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or not an
+    /// [`HeapObject::InterpolatedStringHandler`].
+    pub fn interpolated_handler(&self, r: GcRef) -> Result<&str> {
+        match self.get(r)? {
+            HeapObject::InterpolatedStringHandler { buffer } => Ok(buffer.as_str()),
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a DefaultInterpolatedStringHandler"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Returns mutable access to the accumulated buffer of the
+    /// `DefaultInterpolatedStringHandler` referenced by `r`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or not an
+    /// [`HeapObject::InterpolatedStringHandler`].
+    pub fn interpolated_handler_mut(&mut self, r: GcRef) -> Result<&mut String> {
+        match self.get_mut(r)? {
+            HeapObject::InterpolatedStringHandler { buffer } => Ok(buffer),
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a DefaultInterpolatedStringHandler"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
     /// Reads `(type_id, target, method)` from a delegate object referenced by `r`.
     ///
     /// # Errors
@@ -1294,7 +1479,19 @@ impl GcHeap {
             | HeapObject::FieldInfo { .. }
             | HeapObject::PropertyInfo { .. }
             | HeapObject::HttpClient { .. }
-            | HeapObject::HttpResponseMessage { .. } => {}
+            | HeapObject::HttpResponseMessage { .. }
+            | HeapObject::Decimal { .. }
+            | HeapObject::DateTime { .. }
+            | HeapObject::TimeSpan { .. }
+            | HeapObject::Guid { .. }
+            | HeapObject::InterpolatedStringHandler { .. } => {}
+            HeapObject::Nullable {
+                has_value, value, ..
+            } => {
+                if *has_value && let ManagedValue::Object(child) = value {
+                    out.push(*child);
+                }
+            }
             HeapObject::Instance { fields, .. } => {
                 for val in fields {
                     if let ManagedValue::Object(child) = val {

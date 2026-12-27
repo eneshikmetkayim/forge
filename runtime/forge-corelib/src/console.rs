@@ -135,6 +135,15 @@ pub(crate) fn dispatch_static(
             write_text(ctx, ch.encode_utf8(&mut buf), newline)?;
             Ok(CoreLibOutcome::Returned(None))
         }
+        [ElementType::ValueType(_)] => {
+            // `System.Console::Write(decimal)` / `WriteLine(decimal)`
+            let arg = require_arg(args, 0)?;
+            if arg == CoreValue::Null {
+                write_text(ctx, "0", newline)?;
+                return Ok(CoreLibOutcome::Returned(None));
+            }
+            write_object(ctx, arg, newline)
+        }
         _ => Ok(CoreLibOutcome::NotHandled),
     }
 }

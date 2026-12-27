@@ -187,8 +187,34 @@ impl TypeId {
     pub const LINQ_SEQUENCE: Self = Self(89);
     /// Built-in runtime type identifier for internal deferred `System.Linq.Enumerable` enumerators.
     pub const LINQ_ENUMERATOR: Self = Self(90);
+    /// Built-in runtime type identifier for `System.FormatException`.
+    pub const FORMAT_EXCEPTION: Self = Self(91);
+    /// Built-in runtime type identifier for open generic `System.Nullable<T>`.
+    pub const NULLABLE_OF_T: Self = Self(92);
+    /// Built-in runtime type identifier for `System.Decimal`.
+    pub const DECIMAL: Self = Self(93);
+    /// Built-in runtime type identifier for `System.DateTime`.
+    pub const DATE_TIME: Self = Self(94);
+    /// Built-in runtime type identifier for `System.TimeSpan`.
+    pub const TIME_SPAN: Self = Self(95);
+    /// Built-in runtime type identifier for `System.Guid`.
+    pub const GUID: Self = Self(96);
+    /// Built-in runtime type identifier for `System.Runtime.CompilerServices.DefaultInterpolatedStringHandler`.
+    pub const DEFAULT_INTERPOLATED_STRING_HANDLER: Self = Self(97);
+    /// Built-in runtime type identifier for open generic `System.Collections.Generic.EqualityComparer<T>`.
+    pub const EQUALITY_COMPARER_OF_T: Self = Self(98);
+    /// Built-in runtime type identifier for `System.DayOfWeek`.
+    pub const DAY_OF_WEEK: Self = Self(99);
+    /// Built-in runtime type identifier for `System.DateTimeKind`.
+    pub const DATE_TIME_KIND: Self = Self(100);
+    /// Built-in runtime type identifier for `System.StringComparison`.
+    pub const STRING_COMPARISON: Self = Self(101);
+    /// Built-in runtime type identifier for `System.StringSplitOptions`.
+    pub const STRING_SPLIT_OPTIONS: Self = Self(102);
+    /// Built-in runtime type identifier for `System.MidpointRounding`.
+    pub const MIDPOINT_ROUNDING: Self = Self(103);
     /// First runtime type identifier allocated for user-defined assembly `TypeDef` rows.
-    pub const FIRST_USER_TYPE_ID: u32 = 91;
+    pub const FIRST_USER_TYPE_ID: u32 = 104;
 
     /// Constructs a [`TypeId`] from a raw non-zero numeric identifier.
     pub const fn from_raw(raw: u32) -> Self {
@@ -885,6 +911,48 @@ pub enum HeapObject {
         /// Deferred sequence descriptor.
         kind: LinqSequenceKind,
     },
+    /// Managed `System.Nullable<T>` value-type representation.
+    Nullable {
+        /// Closed `Nullable<T>` runtime [`TypeId`].
+        type_id: TypeId,
+        /// Whether this nullable holds a value (`HasValue`).
+        has_value: bool,
+        /// Contained value when `has_value` is `true` (precisely traced by GC).
+        value: ManagedValue,
+    },
+    /// Exact 96-bit base-10 `System.Decimal` value (`lo`, `mid`, `hi`, `flags`).
+    Decimal {
+        /// Low 32 bits of the 96-bit unsigned mantissa.
+        lo: u32,
+        /// Middle 32 bits of the 96-bit unsigned mantissa.
+        mid: u32,
+        /// High 32 bits of the 96-bit unsigned mantissa.
+        hi: u32,
+        /// Sign bit (`bit 31`) and base-10 scale `0..=28` (`bits 16..23`).
+        flags: u32,
+    },
+    /// Managed `System.DateTime` value (`ticks` since `0001-01-01T00:00:00` and `DateTimeKind`).
+    DateTime {
+        /// 100-nanosecond ticks in `0..=3_155_378_975_999_999_999`.
+        ticks: i64,
+        /// `System.DateTimeKind`: `0 = Unspecified`, `1 = Utc`, `2 = Local`.
+        kind: u8,
+    },
+    /// Managed `System.TimeSpan` value (`ticks` in 100-nanosecond intervals).
+    TimeSpan {
+        /// Signed 100-nanosecond tick count.
+        ticks: i64,
+    },
+    /// Managed `System.Guid` value stored in `.NET` 16-byte layout (`ToByteArray()` order).
+    Guid {
+        /// 16-byte `.NET` GUID representation.
+        bytes: [u8; 16],
+    },
+    /// Managed mutable `System.Runtime.CompilerServices.DefaultInterpolatedStringHandler`.
+    InterpolatedStringHandler {
+        /// Accumulated interpolated text buffer.
+        buffer: String,
+    },
 }
 
 impl HeapObject {
@@ -900,7 +968,8 @@ impl HeapObject {
             | Self::Task { type_id, .. }
             | Self::Span { type_id, .. }
             | Self::Enumerator { type_id, .. }
-            | Self::LinqSequence { type_id, .. } => *type_id,
+            | Self::LinqSequence { type_id, .. }
+            | Self::Nullable { type_id, .. } => *type_id,
             Self::Array { .. } => TypeId::ARRAY,
             Self::StringBuilder { .. } => TypeId::STRING_BUILDER,
             Self::RuntimeType { .. } => TypeId::TYPE,
@@ -909,6 +978,11 @@ impl HeapObject {
             Self::PropertyInfo { .. } => TypeId::PROPERTY_INFO,
             Self::HttpClient { .. } => TypeId::HTTP_CLIENT,
             Self::HttpResponseMessage { .. } => TypeId::HTTP_RESPONSE_MESSAGE,
+            Self::Decimal { .. } => TypeId::DECIMAL,
+            Self::DateTime { .. } => TypeId::DATE_TIME,
+            Self::TimeSpan { .. } => TypeId::TIME_SPAN,
+            Self::Guid { .. } => TypeId::GUID,
+            Self::InterpolatedStringHandler { .. } => TypeId::DEFAULT_INTERPOLATED_STRING_HANDLER,
         }
     }
 }

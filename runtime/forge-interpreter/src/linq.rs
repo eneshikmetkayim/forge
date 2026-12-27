@@ -58,6 +58,15 @@ pub enum TerminalState {
         /// Accumulated items.
         items: Vec<ManagedValue>,
     },
+    /// `string.Join<T>(separator, IEnumerable<T>)`.
+    StringJoin {
+        /// Separator string placed between formatted elements.
+        separator: String,
+        /// Element type `T`.
+        elem_type: ElementType,
+        /// Accumulated items.
+        items: Vec<ManagedValue>,
+    },
     /// `ToDictionary<TSource, TKey[, TElement]>(source, keySelector[, elemSelector])`.
     ToDictionary {
         /// Closed `Dictionary<TKey, TElement>` runtime [`TypeId`].
@@ -191,7 +200,9 @@ impl TerminalState {
     #[allow(clippy::too_many_lines)]
     fn collect_roots(&self, out: &mut Vec<GcRef>) {
         match self {
-            Self::ToList { items, .. } | Self::ToArray { items, .. } => {
+            Self::ToList { items, .. }
+            | Self::ToArray { items, .. }
+            | Self::StringJoin { items, .. } => {
                 for v in items {
                     if let ManagedValue::Object(r) = v {
                         out.push(*r);
@@ -800,6 +811,8 @@ pub(crate) const fn value_to_managed_generic(val: Value) -> ManagedValue {
         | Value::MethodPtr(_)
         | Value::LocalRef(_)
         | Value::ArgRef(_)
+        | Value::FrameLocalRef(_, _)
+        | Value::FrameArgRef(_, _)
         | Value::FieldRef(_, _)
         | Value::StaticFieldRef(_, _)
         | Value::ArrayElemRef(_, _)
@@ -827,6 +840,12 @@ pub(crate) fn coerce_managed_for_type(
 pub(crate) trait LinqDriverHost {
     /// Mutable access to the managed GC heap.
     fn heap_mut(&mut self) -> &mut forge_gc::GcHeap;
+    /// Formats a managed element to its `.NET` string representation for `string.Join<T>`.
+    fn format_managed_value(
+        &mut self,
+        value: ManagedValue,
+        elem_type: &ElementType,
+    ) -> Result<String>;
     /// Shared access to the managed GC heap.
     fn heap(&self) -> &forge_gc::GcHeap;
     /// Resolves (or instantiates) the closed `KeyValuePair<K, V>` `TypeId` for a closed
@@ -2799,6 +2818,9 @@ fn handle_terminal_item(
         }
         | TerminalState::ToArray {
             elem_type, items, ..
+        }
+        | TerminalState::StringJoin {
+            elem_type, items, ..
         } => {
             items.push(coerce_managed_for_type(item, elem_type)?);
             task.stack.push(LinqCont::TerminalStep { state, enum_ref });
@@ -3221,6 +3243,26 @@ fn finish_terminal_on_end(
                 task,
                 enum_ref,
                 Some(Value::ObjectRef(arr_ref)),
+            ))
+        }
+        TerminalState::StringJoin {
+            separator,
+            elem_type,
+            items,
+        } => {
+            let mut joined = String::new();
+            for (idx, item) in items.into_iter().enumerate() {
+                if idx > 0 {
+                    joined.push_str(&separator);
+                }
+                let text = host.format_managed_value(item, &elem_type)?;
+                joined.push_str(&text);
+            }
+            let str_ref = host.heap_mut().alloc_string(joined)?;
+            Ok(dispose_and_return(
+                task,
+                enum_ref,
+                Some(Value::ObjectRef(str_ref)),
             ))
         }
         TerminalState::ToDictionary {

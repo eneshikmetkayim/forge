@@ -3,9 +3,10 @@
 
 use forge_eh::BuiltInExceptionKind;
 use forge_foundation::{ForgeError, Result};
-use forge_gc::ManagedValue;
+use forge_gc::{ArrayElementKind, ManagedValue};
 use forge_metadata::{ElementType, MethodSig};
 
+use crate::interpolated::{format_composite_string, format_value_with_spec};
 use crate::object::format_core_value_to_string;
 use crate::{CoreLibContext, CoreLibOutcome, CoreValue, collect_roots, require_arg};
 
@@ -53,6 +54,236 @@ fn utf16_index_of_subslice(haystack: &[u16], needle: &[u16], start_index: usize)
         }
     }
     -1
+}
+
+/// Returns `true` for `StringComparison` ignore-case variants:
+/// `CurrentCultureIgnoreCase (1)`, `InvariantCultureIgnoreCase (3)`, `OrdinalIgnoreCase (5)`.
+const fn is_ignore_case(comparison: i32) -> bool {
+    matches!(comparison, 1 | 3 | 5)
+}
+
+fn validate_string_comparison(comparison: i32) -> bool {
+    (0..=5).contains(&comparison)
+}
+
+fn fold_utf16_unit(unit: u16) -> u16 {
+    if unit < 128 {
+        #[allow(clippy::cast_possible_truncation)]
+        return u16::from((unit as u8).to_ascii_uppercase());
+    }
+    if let Some(ch) = char::from_u32(u32::from(unit)) {
+        let mut up = ch.to_uppercase();
+        if let Some(first) = up.next()
+            && up.next().is_none()
+            && let Ok(u) = u16::try_from(u32::from(first))
+        {
+            return u;
+        }
+    }
+    unit
+}
+
+fn utf16_units_equal(a: &[u16], b: &[u16], ignore_case: bool) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    if !ignore_case {
+        return a == b;
+    }
+    a.iter()
+        .zip(b.iter())
+        .all(|(&x, &y)| fold_utf16_unit(x) == fold_utf16_unit(y))
+}
+
+fn utf16_index_of_cmp(
+    haystack: &[u16],
+    needle: &[u16],
+    start_index: usize,
+    ignore_case: bool,
+) -> i32 {
+    if !ignore_case {
+        return utf16_index_of_subslice(haystack, needle, start_index);
+    }
+    if needle.is_empty() {
+        return i32::try_from(start_index).unwrap_or(-1);
+    }
+    if start_index > haystack.len() || needle.len() > haystack.len() - start_index {
+        return -1;
+    }
+    for offset in start_index..=(haystack.len() - needle.len()) {
+        if utf16_units_equal(&haystack[offset..offset + needle.len()], needle, true) {
+            return i32::try_from(offset).unwrap_or(-1);
+        }
+    }
+    -1
+}
+
+fn utf16_last_index_of_cmp(
+    haystack: &[u16],
+    needle: &[u16],
+    start_index: usize,
+    ignore_case: bool,
+) -> i32 {
+    if haystack.is_empty() {
+        return if needle.is_empty() { 0 } else { -1 };
+    }
+    if needle.is_empty() {
+        return i32::try_from(start_index).unwrap_or(-1);
+    }
+    if needle.len() > haystack.len() {
+        return -1;
+    }
+    let max_start = start_index.min(haystack.len() - needle.len());
+    for pos in (0..=max_start).rev() {
+        if utf16_units_equal(&haystack[pos..pos + needle.len()], needle, ignore_case) {
+            return i32::try_from(pos).unwrap_or(-1);
+        }
+    }
+    -1
+}
+
+fn apply_split_options(parts: Vec<String>, options: i32) -> Vec<String> {
+    let remove_empty = (options & 1) != 0;
+    let trim_entries = (options & 2) != 0;
+    let mut out = Vec::with_capacity(parts.len());
+    for part in parts {
+        let item = if trim_entries {
+            part.trim().to_owned()
+        } else {
+            part
+        };
+        if remove_empty && item.is_empty() {
+            continue;
+        }
+        out.push(item);
+    }
+    out
+}
+
+fn alloc_string_array(
+    ctx: &mut CoreLibContext<'_>,
+    parts: Vec<String>,
+    roots: &[forge_gc::GcRef],
+) -> Result<CoreValue> {
+    ctx.maybe_gc(roots)?;
+    let mut elems = Vec::with_capacity(parts.len());
+    for part in parts {
+        let s = ctx.heap.alloc_string(part)?;
+        elems.push(ManagedValue::Object(s));
+    }
+    let arr = ctx
+        .heap
+        .alloc_array_with_elements(ArrayElementKind::String, elems)?;
+    Ok(CoreValue::ObjectRef(arr))
+}
+
+fn extract_char_array(ctx: &CoreLibContext<'_>, val: CoreValue) -> Result<Option<Vec<char>>> {
+    match val {
+        CoreValue::Null => Ok(None),
+        CoreValue::ObjectRef(arr_ref) => {
+            let (_, len) = ctx.heap.array_info(arr_ref)?;
+            let mut out = Vec::with_capacity(len);
+            for i in 0..len {
+                if let ManagedValue::I32(v) = ctx.heap.get_array_element(arr_ref, i)?.1 {
+                    let ch = char::from_u32(u32::from(u16::try_from(v & 0xFFFF).unwrap_or(0)))
+                        .unwrap_or(char::REPLACEMENT_CHARACTER);
+                    out.push(ch);
+                }
+            }
+            Ok(Some(out))
+        }
+        other => Err(ForgeError::runtime(
+            509,
+            format!("expected char[] or null, found {other}"),
+        )),
+    }
+}
+
+fn extract_string_array_opt(
+    ctx: &CoreLibContext<'_>,
+    val: CoreValue,
+) -> Result<Option<Vec<String>>> {
+    match val {
+        CoreValue::Null => Ok(None),
+        CoreValue::ObjectRef(arr_ref) => {
+            let (_, len) = ctx.heap.array_info(arr_ref)?;
+            let mut out = Vec::with_capacity(len);
+            for i in 0..len {
+                match ctx.heap.get_array_element(arr_ref, i)?.1 {
+                    ManagedValue::Null => out.push(String::new()),
+                    ManagedValue::Object(s) => out.push(ctx.heap.get_string(s)?.to_owned()),
+                    _ => {}
+                }
+            }
+            Ok(Some(out))
+        }
+        other => Err(ForgeError::runtime(
+            509,
+            format!("expected string[] or null, found {other}"),
+        )),
+    }
+}
+
+fn split_by_chars(source: &str, seps: Option<&[char]>, options: i32) -> Vec<String> {
+    let raw_parts: Vec<String> = match seps {
+        None | Some([]) => source
+            .split(char::is_whitespace)
+            .map(str::to_owned)
+            .collect(),
+        Some(chars) => source
+            .split(|c| chars.contains(&c))
+            .map(str::to_owned)
+            .collect(),
+    };
+    apply_split_options(raw_parts, options)
+}
+
+fn split_by_strings(source: &str, seps: &[String], options: i32) -> Vec<String> {
+    let active: Vec<&str> = seps
+        .iter()
+        .map(String::as_str)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if active.is_empty() {
+        return apply_split_options(vec![source.to_owned()], options);
+    }
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < source.len() {
+        let rest = &source[i..];
+        if let Some(matched) = active.iter().find(|&&sep| rest.starts_with(sep)) {
+            parts.push(source[start..i].to_owned());
+            i += matched.len();
+            start = i;
+        } else if let Some(ch) = rest.chars().next() {
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    parts.push(source[start..].to_owned());
+    apply_split_options(parts, options)
+}
+
+fn replace_ignore_case(source: &str, old_val: &str, new_val: &str) -> String {
+    let hay: Vec<u16> = source.encode_utf16().collect();
+    let needle: Vec<u16> = old_val.encode_utf16().collect();
+    let repl: Vec<u16> = new_val.encode_utf16().collect();
+    let mut out: Vec<u16> = Vec::with_capacity(hay.len());
+    let mut i = 0usize;
+    while i < hay.len() {
+        if i + needle.len() <= hay.len()
+            && utf16_units_equal(&hay[i..i + needle.len()], &needle, true)
+        {
+            out.extend_from_slice(&repl);
+            i += needle.len();
+        } else {
+            out.push(hay[i]);
+            i += 1;
+        }
+    }
+    String::from_utf16_lossy(&out)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -250,14 +481,14 @@ pub(crate) fn dispatch_instance(
             let id = ctx.heap.alloc_string(sub)?;
             Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(id))))
         }
-        ("ToUpperInvariant", [], ElementType::String) => {
+        ("ToUpperInvariant" | "ToUpper", [], ElementType::String) => {
             let upper = ctx.heap.get_string(this_ref)?.to_uppercase();
             let roots = collect_roots(Some(receiver), args);
             ctx.maybe_gc(&roots)?;
             let id = ctx.heap.alloc_string(upper)?;
             Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(id))))
         }
-        ("ToLowerInvariant", [], ElementType::String) => {
+        ("ToLowerInvariant" | "ToLower", [], ElementType::String) => {
             let lower = ctx.heap.get_string(this_ref)?.to_lowercase();
             let roots = collect_roots(Some(receiver), args);
             ctx.maybe_gc(&roots)?;
@@ -344,6 +575,506 @@ pub(crate) fn dispatch_instance(
                 .and_then(|pos| i32::try_from(start_idx + pos).ok())
                 .unwrap_or(-1);
             Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(idx))))
+        }
+        // --- StringComparison overloads ---
+        ("Equals", [ElementType::String, ElementType::ValueType(_)], ElementType::Boolean) => {
+            let cmp =
+                require_arg(args, 1)?.expect_i32("String::Equals(string, StringComparison)")?;
+            if !validate_string_comparison(cmp) {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentException,
+                ));
+            }
+            let eq = match require_arg(args, 0)? {
+                CoreValue::Null => false,
+                CoreValue::ObjectRef(other_ref) => {
+                    let a: Vec<u16> = ctx.heap.get_string(this_ref)?.encode_utf16().collect();
+                    let b: Vec<u16> = ctx.heap.get_string(other_ref)?.encode_utf16().collect();
+                    utf16_units_equal(&a, &b, is_ignore_case(cmp))
+                }
+                other => {
+                    return Err(ForgeError::runtime(
+                        509,
+                        format!("expected string or null for String::Equals, found {other}"),
+                    ));
+                }
+            };
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(i32::from(
+                eq,
+            )))))
+        }
+        ("StartsWith", [ElementType::String, ElementType::ValueType(_)], ElementType::Boolean) => {
+            let Some(prefix) = require_string_arg(
+                ctx,
+                require_arg(args, 0)?,
+                "String::StartsWith(string, cmp)",
+            )?
+            else {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentNullException,
+                ));
+            };
+            let cmp = require_arg(args, 1)?.expect_i32("String::StartsWith(string, cmp)")?;
+            if !validate_string_comparison(cmp) {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentException,
+                ));
+            }
+            let hay: Vec<u16> = ctx.heap.get_string(this_ref)?.encode_utf16().collect();
+            let pre: Vec<u16> = prefix.encode_utf16().collect();
+            let matched = hay.len() >= pre.len()
+                && utf16_units_equal(&hay[..pre.len()], &pre, is_ignore_case(cmp));
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(i32::from(
+                matched,
+            )))))
+        }
+        ("EndsWith", [ElementType::String, ElementType::ValueType(_)], ElementType::Boolean) => {
+            let Some(suffix) =
+                require_string_arg(ctx, require_arg(args, 0)?, "String::EndsWith(string, cmp)")?
+            else {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentNullException,
+                ));
+            };
+            let cmp = require_arg(args, 1)?.expect_i32("String::EndsWith(string, cmp)")?;
+            if !validate_string_comparison(cmp) {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentException,
+                ));
+            }
+            let hay: Vec<u16> = ctx.heap.get_string(this_ref)?.encode_utf16().collect();
+            let suf: Vec<u16> = suffix.encode_utf16().collect();
+            let matched = hay.len() >= suf.len()
+                && utf16_units_equal(&hay[hay.len() - suf.len()..], &suf, is_ignore_case(cmp));
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(i32::from(
+                matched,
+            )))))
+        }
+        ("Contains", [ElementType::String, ElementType::ValueType(_)], ElementType::Boolean) => {
+            let Some(needle) =
+                require_string_arg(ctx, require_arg(args, 0)?, "String::Contains(string, cmp)")?
+            else {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentNullException,
+                ));
+            };
+            let cmp = require_arg(args, 1)?.expect_i32("String::Contains(string, cmp)")?;
+            if !validate_string_comparison(cmp) {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentException,
+                ));
+            }
+            let hay: Vec<u16> = ctx.heap.get_string(this_ref)?.encode_utf16().collect();
+            let ndl: Vec<u16> = needle.encode_utf16().collect();
+            let found = utf16_index_of_cmp(&hay, &ndl, 0, is_ignore_case(cmp)) >= 0;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(i32::from(
+                found,
+            )))))
+        }
+        ("IndexOf", [ElementType::String, ElementType::ValueType(_)], ElementType::I4) => {
+            let Some(needle) =
+                require_string_arg(ctx, require_arg(args, 0)?, "String::IndexOf(string, cmp)")?
+            else {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentNullException,
+                ));
+            };
+            let cmp = require_arg(args, 1)?.expect_i32("String::IndexOf(string, cmp)")?;
+            if !validate_string_comparison(cmp) {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentException,
+                ));
+            }
+            let hay: Vec<u16> = ctx.heap.get_string(this_ref)?.encode_utf16().collect();
+            let ndl: Vec<u16> = needle.encode_utf16().collect();
+            let idx = utf16_index_of_cmp(&hay, &ndl, 0, is_ignore_case(cmp));
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(idx))))
+        }
+        (
+            "IndexOf",
+            [
+                ElementType::String,
+                ElementType::I4,
+                ElementType::ValueType(_),
+            ],
+            ElementType::I4,
+        ) => {
+            let Some(needle) = require_string_arg(
+                ctx,
+                require_arg(args, 0)?,
+                "String::IndexOf(string, int, cmp)",
+            )?
+            else {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentNullException,
+                ));
+            };
+            let start = require_arg(args, 1)?.expect_i32("String::IndexOf(string, int, cmp)")?;
+            let cmp = require_arg(args, 2)?.expect_i32("String::IndexOf(string, int, cmp)")?;
+            if !validate_string_comparison(cmp) {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentException,
+                ));
+            }
+            let hay: Vec<u16> = ctx.heap.get_string(this_ref)?.encode_utf16().collect();
+            let Ok(start_idx) = usize::try_from(start) else {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentOutOfRangeException,
+                ));
+            };
+            if start_idx > hay.len() {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentOutOfRangeException,
+                ));
+            }
+            let ndl: Vec<u16> = needle.encode_utf16().collect();
+            let idx = utf16_index_of_cmp(&hay, &ndl, start_idx, is_ignore_case(cmp));
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(idx))))
+        }
+        ("LastIndexOf", [ElementType::Char], ElementType::I4) => {
+            let ch_raw = require_arg(args, 0)?.expect_i32("String::LastIndexOf(char)")?;
+            let needle = u16::try_from(ch_raw & 0xFFFF).unwrap_or(0);
+            let hay: Vec<u16> = ctx.heap.get_string(this_ref)?.encode_utf16().collect();
+            let idx = hay
+                .iter()
+                .rposition(|&u| u == needle)
+                .and_then(|pos| i32::try_from(pos).ok())
+                .unwrap_or(-1);
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(idx))))
+        }
+        ("LastIndexOf", [ElementType::String], ElementType::I4) => {
+            let Some(needle) =
+                require_string_arg(ctx, require_arg(args, 0)?, "String::LastIndexOf(string)")?
+            else {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentNullException,
+                ));
+            };
+            let hay: Vec<u16> = ctx.heap.get_string(this_ref)?.encode_utf16().collect();
+            let ndl: Vec<u16> = needle.encode_utf16().collect();
+            let start = hay.len().saturating_sub(1);
+            let idx = utf16_last_index_of_cmp(&hay, &ndl, start, false);
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(idx))))
+        }
+        ("LastIndexOf", [ElementType::String, ElementType::ValueType(_)], ElementType::I4) => {
+            let Some(needle) = require_string_arg(
+                ctx,
+                require_arg(args, 0)?,
+                "String::LastIndexOf(string, cmp)",
+            )?
+            else {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentNullException,
+                ));
+            };
+            let cmp = require_arg(args, 1)?.expect_i32("String::LastIndexOf(string, cmp)")?;
+            if !validate_string_comparison(cmp) {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentException,
+                ));
+            }
+            let hay: Vec<u16> = ctx.heap.get_string(this_ref)?.encode_utf16().collect();
+            let ndl: Vec<u16> = needle.encode_utf16().collect();
+            let start = hay.len().saturating_sub(1);
+            let idx = utf16_last_index_of_cmp(&hay, &ndl, start, is_ignore_case(cmp));
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(idx))))
+        }
+        // --- Trim / TrimStart / TrimEnd ---
+        ("Trim", [ElementType::Char], ElementType::String) => {
+            let ch_raw = require_arg(args, 0)?.expect_i32("String::Trim(char)")?;
+            let ch = char::from_u32(u32::from(u16::try_from(ch_raw & 0xFFFF).unwrap_or(0)))
+                .unwrap_or(char::REPLACEMENT_CHARACTER);
+            let trimmed = ctx.heap.get_string(this_ref)?.trim_matches(ch).to_owned();
+            let roots = collect_roots(Some(receiver), args);
+            ctx.maybe_gc(&roots)?;
+            let id = ctx.heap.alloc_string(trimmed)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(id))))
+        }
+        ("Trim", [ElementType::SzArray(inner)], ElementType::String)
+            if **inner == ElementType::Char =>
+        {
+            let chars = extract_char_array(ctx, require_arg(args, 0)?)?;
+            let src = ctx.heap.get_string(this_ref)?;
+            let trimmed = match chars.as_deref() {
+                None | Some([]) => src.trim().to_owned(),
+                Some(cs) => src.trim_matches(|c| cs.contains(&c)).to_owned(),
+            };
+            let roots = collect_roots(Some(receiver), args);
+            ctx.maybe_gc(&roots)?;
+            let id = ctx.heap.alloc_string(trimmed)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(id))))
+        }
+        ("TrimStart", [], ElementType::String) => {
+            let trimmed = ctx.heap.get_string(this_ref)?.trim_start().to_owned();
+            let roots = collect_roots(Some(receiver), args);
+            ctx.maybe_gc(&roots)?;
+            let id = ctx.heap.alloc_string(trimmed)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(id))))
+        }
+        ("TrimStart", [ElementType::Char], ElementType::String) => {
+            let ch_raw = require_arg(args, 0)?.expect_i32("String::TrimStart(char)")?;
+            let ch = char::from_u32(u32::from(u16::try_from(ch_raw & 0xFFFF).unwrap_or(0)))
+                .unwrap_or(char::REPLACEMENT_CHARACTER);
+            let trimmed = ctx
+                .heap
+                .get_string(this_ref)?
+                .trim_start_matches(ch)
+                .to_owned();
+            let roots = collect_roots(Some(receiver), args);
+            ctx.maybe_gc(&roots)?;
+            let id = ctx.heap.alloc_string(trimmed)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(id))))
+        }
+        ("TrimStart", [ElementType::SzArray(inner)], ElementType::String)
+            if **inner == ElementType::Char =>
+        {
+            let chars = extract_char_array(ctx, require_arg(args, 0)?)?;
+            let src = ctx.heap.get_string(this_ref)?;
+            let trimmed = match chars.as_deref() {
+                None | Some([]) => src.trim_start().to_owned(),
+                Some(cs) => src.trim_start_matches(|c| cs.contains(&c)).to_owned(),
+            };
+            let roots = collect_roots(Some(receiver), args);
+            ctx.maybe_gc(&roots)?;
+            let id = ctx.heap.alloc_string(trimmed)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(id))))
+        }
+        ("TrimEnd", [], ElementType::String) => {
+            let trimmed = ctx.heap.get_string(this_ref)?.trim_end().to_owned();
+            let roots = collect_roots(Some(receiver), args);
+            ctx.maybe_gc(&roots)?;
+            let id = ctx.heap.alloc_string(trimmed)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(id))))
+        }
+        ("TrimEnd", [ElementType::Char], ElementType::String) => {
+            let ch_raw = require_arg(args, 0)?.expect_i32("String::TrimEnd(char)")?;
+            let ch = char::from_u32(u32::from(u16::try_from(ch_raw & 0xFFFF).unwrap_or(0)))
+                .unwrap_or(char::REPLACEMENT_CHARACTER);
+            let trimmed = ctx
+                .heap
+                .get_string(this_ref)?
+                .trim_end_matches(ch)
+                .to_owned();
+            let roots = collect_roots(Some(receiver), args);
+            ctx.maybe_gc(&roots)?;
+            let id = ctx.heap.alloc_string(trimmed)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(id))))
+        }
+        ("TrimEnd", [ElementType::SzArray(inner)], ElementType::String)
+            if **inner == ElementType::Char =>
+        {
+            let chars = extract_char_array(ctx, require_arg(args, 0)?)?;
+            let src = ctx.heap.get_string(this_ref)?;
+            let trimmed = match chars.as_deref() {
+                None | Some([]) => src.trim_end().to_owned(),
+                Some(cs) => src.trim_end_matches(|c| cs.contains(&c)).to_owned(),
+            };
+            let roots = collect_roots(Some(receiver), args);
+            ctx.maybe_gc(&roots)?;
+            let id = ctx.heap.alloc_string(trimmed)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(id))))
+        }
+        // --- Replace ---
+        ("Replace", [ElementType::Char, ElementType::Char], ElementType::String) => {
+            let old_c = char::from_u32(u32::from(
+                u16::try_from(require_arg(args, 0)?.expect_i32("Replace(char, char)")? & 0xFFFF)
+                    .unwrap_or(0),
+            ))
+            .unwrap_or(char::REPLACEMENT_CHARACTER);
+            let new_c = char::from_u32(u32::from(
+                u16::try_from(require_arg(args, 1)?.expect_i32("Replace(char, char)")? & 0xFFFF)
+                    .unwrap_or(0),
+            ))
+            .unwrap_or(char::REPLACEMENT_CHARACTER);
+            let replaced: String = ctx
+                .heap
+                .get_string(this_ref)?
+                .chars()
+                .map(|c| if c == old_c { new_c } else { c })
+                .collect();
+            let roots = collect_roots(Some(receiver), args);
+            ctx.maybe_gc(&roots)?;
+            let id = ctx.heap.alloc_string(replaced)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(id))))
+        }
+        ("Replace", [ElementType::String, ElementType::String], ElementType::String) => {
+            let Some(old_val) = require_string_arg(
+                ctx,
+                require_arg(args, 0)?,
+                "String::Replace(string, string)",
+            )?
+            else {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentNullException,
+                ));
+            };
+            if old_val.is_empty() {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentException,
+                ));
+            }
+            let new_val = extract_string_or_empty(ctx, require_arg(args, 1)?, "String::Replace")?;
+            let replaced = ctx
+                .heap
+                .get_string(this_ref)?
+                .replace(old_val.as_str(), new_val.as_str());
+            let roots = collect_roots(Some(receiver), args);
+            ctx.maybe_gc(&roots)?;
+            let id = ctx.heap.alloc_string(replaced)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(id))))
+        }
+        (
+            "Replace",
+            [
+                ElementType::String,
+                ElementType::String,
+                ElementType::ValueType(_),
+            ],
+            ElementType::String,
+        ) => {
+            let Some(old_val) = require_string_arg(
+                ctx,
+                require_arg(args, 0)?,
+                "String::Replace(string, string, cmp)",
+            )?
+            else {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentNullException,
+                ));
+            };
+            if old_val.is_empty() {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentException,
+                ));
+            }
+            let new_val = extract_string_or_empty(ctx, require_arg(args, 1)?, "String::Replace")?;
+            let cmp = require_arg(args, 2)?.expect_i32("String::Replace(string, string, cmp)")?;
+            if !validate_string_comparison(cmp) {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentException,
+                ));
+            }
+            let src = ctx.heap.get_string(this_ref)?.to_owned();
+            let replaced = if is_ignore_case(cmp) {
+                replace_ignore_case(&src, &old_val, &new_val)
+            } else {
+                src.replace(old_val.as_str(), new_val.as_str())
+            };
+            let roots = collect_roots(Some(receiver), args);
+            ctx.maybe_gc(&roots)?;
+            let id = ctx.heap.alloc_string(replaced)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(id))))
+        }
+        // --- Split ---
+        ("Split", [ElementType::Char, ElementType::ValueType(_)], ElementType::SzArray(_)) => {
+            let ch = char::from_u32(u32::from(
+                u16::try_from(require_arg(args, 0)?.expect_i32("Split(char, opts)")? & 0xFFFF)
+                    .unwrap_or(0),
+            ))
+            .unwrap_or(char::REPLACEMENT_CHARACTER);
+            let opts = require_arg(args, 1)?.expect_i32("Split(char, opts)")?;
+            let src = ctx.heap.get_string(this_ref)?.to_owned();
+            let parts = split_by_chars(&src, Some(&[ch]), opts);
+            let roots = collect_roots(Some(receiver), args);
+            let arr = alloc_string_array(ctx, parts, &roots)?;
+            Ok(CoreLibOutcome::Returned(Some(arr)))
+        }
+        ("Split", [ElementType::SzArray(inner)], ElementType::SzArray(_))
+            if **inner == ElementType::Char =>
+        {
+            let seps = extract_char_array(ctx, require_arg(args, 0)?)?;
+            let src = ctx.heap.get_string(this_ref)?.to_owned();
+            let parts = split_by_chars(&src, seps.as_deref(), 0);
+            let roots = collect_roots(Some(receiver), args);
+            let arr = alloc_string_array(ctx, parts, &roots)?;
+            Ok(CoreLibOutcome::Returned(Some(arr)))
+        }
+        (
+            "Split",
+            [ElementType::SzArray(inner), ElementType::ValueType(_)],
+            ElementType::SzArray(_),
+        ) if **inner == ElementType::Char => {
+            let seps = extract_char_array(ctx, require_arg(args, 0)?)?;
+            let opts = require_arg(args, 1)?.expect_i32("Split(char[], opts)")?;
+            let src = ctx.heap.get_string(this_ref)?.to_owned();
+            let parts = split_by_chars(&src, seps.as_deref(), opts);
+            let roots = collect_roots(Some(receiver), args);
+            let arr = alloc_string_array(ctx, parts, &roots)?;
+            Ok(CoreLibOutcome::Returned(Some(arr)))
+        }
+        ("Split", [ElementType::String, ElementType::ValueType(_)], ElementType::SzArray(_)) => {
+            let sep = extract_string_or_empty(ctx, require_arg(args, 0)?, "Split(string, opts)")?;
+            let opts = require_arg(args, 1)?.expect_i32("Split(string, opts)")?;
+            let src = ctx.heap.get_string(this_ref)?.to_owned();
+            let parts = split_by_strings(&src, &[sep], opts);
+            let roots = collect_roots(Some(receiver), args);
+            let arr = alloc_string_array(ctx, parts, &roots)?;
+            Ok(CoreLibOutcome::Returned(Some(arr)))
+        }
+        (
+            "Split",
+            [ElementType::SzArray(inner), ElementType::ValueType(_)],
+            ElementType::SzArray(_),
+        ) if **inner == ElementType::String => {
+            let seps = extract_string_array_opt(ctx, require_arg(args, 0)?)?.unwrap_or_default();
+            let opts = require_arg(args, 1)?.expect_i32("Split(string[], opts)")?;
+            let src = ctx.heap.get_string(this_ref)?.to_owned();
+            let parts = split_by_strings(&src, &seps, opts);
+            let roots = collect_roots(Some(receiver), args);
+            let arr = alloc_string_array(ctx, parts, &roots)?;
+            Ok(CoreLibOutcome::Returned(Some(arr)))
+        }
+        // --- PadLeft / PadRight / ToUpper / ToLower ---
+        ("PadLeft" | "PadRight", [ElementType::I4], ElementType::String) => {
+            let width = require_arg(args, 0)?.expect_i32("String::Pad*(int)")?;
+            let Ok(target_w) = usize::try_from(width) else {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentOutOfRangeException,
+                ));
+            };
+            let src = ctx.heap.get_string(this_ref)?.to_owned();
+            let cur_len = src.encode_utf16().count();
+            let res = if cur_len >= target_w {
+                src
+            } else {
+                let pad: String = core::iter::repeat_n(' ', target_w - cur_len).collect();
+                if method_name == "PadLeft" {
+                    format!("{pad}{src}")
+                } else {
+                    format!("{src}{pad}")
+                }
+            };
+            let roots = collect_roots(Some(receiver), args);
+            ctx.maybe_gc(&roots)?;
+            let id = ctx.heap.alloc_string(res)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(id))))
+        }
+        ("PadLeft" | "PadRight", [ElementType::I4, ElementType::Char], ElementType::String) => {
+            let width = require_arg(args, 0)?.expect_i32("String::Pad*(int, char)")?;
+            let Ok(target_w) = usize::try_from(width) else {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentOutOfRangeException,
+                ));
+            };
+            let ch_raw = require_arg(args, 1)?.expect_i32("String::Pad*(int, char)")?;
+            let ch = char::from_u32(u32::from(u16::try_from(ch_raw & 0xFFFF).unwrap_or(0)))
+                .unwrap_or(char::REPLACEMENT_CHARACTER);
+            let src = ctx.heap.get_string(this_ref)?.to_owned();
+            let cur_len = src.encode_utf16().count();
+            let res = if cur_len >= target_w {
+                src
+            } else {
+                let pad: String = core::iter::repeat_n(ch, target_w - cur_len).collect();
+                if method_name == "PadLeft" {
+                    format!("{pad}{src}")
+                } else {
+                    format!("{src}{pad}")
+                }
+            };
+            let roots = collect_roots(Some(receiver), args);
+            ctx.maybe_gc(&roots)?;
+            let id = ctx.heap.alloc_string(res)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(id))))
         }
         _ => Ok(CoreLibOutcome::NotHandled),
     }
@@ -506,6 +1237,222 @@ pub(crate) fn dispatch_static(
             ctx.maybe_gc(&roots)?;
             let id = ctx.heap.alloc_string(combined)?;
             Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(id))))
+        }
+        (
+            "Equals",
+            [
+                ElementType::String,
+                ElementType::String,
+                ElementType::ValueType(_),
+            ],
+            ElementType::Boolean,
+        ) => {
+            let cmp = require_arg(args, 2)?.expect_i32("String::Equals(string, string, cmp)")?;
+            if !validate_string_comparison(cmp) {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentException,
+                ));
+            }
+            let eq = match (require_arg(args, 0)?, require_arg(args, 1)?) {
+                (CoreValue::Null, CoreValue::Null) => true,
+                (CoreValue::ObjectRef(a), CoreValue::ObjectRef(b)) => {
+                    let ua: Vec<u16> = ctx.heap.get_string(a)?.encode_utf16().collect();
+                    let ub: Vec<u16> = ctx.heap.get_string(b)?.encode_utf16().collect();
+                    utf16_units_equal(&ua, &ub, is_ignore_case(cmp))
+                }
+                (CoreValue::Null, CoreValue::ObjectRef(_))
+                | (CoreValue::ObjectRef(_), CoreValue::Null) => false,
+                (a, b) => {
+                    return Err(ForgeError::runtime(
+                        509,
+                        format!("expected strings for String::Equals, found ({a}, {b})"),
+                    ));
+                }
+            };
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(i32::from(
+                eq,
+            )))))
+        }
+        ("Join", [ElementType::String, ElementType::SzArray(inner)], ElementType::String)
+            if matches!(**inner, ElementType::String | ElementType::Object) =>
+        {
+            let sep = extract_string_or_empty(ctx, require_arg(args, 0)?, "String::Join")?;
+            let CoreValue::ObjectRef(arr_ref) = require_arg(args, 1)? else {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentNullException,
+                ));
+            };
+            let (_, len) = ctx.heap.array_info(arr_ref)?;
+            let mut joined = String::new();
+            for idx in 0..len {
+                if idx > 0 {
+                    joined.push_str(&sep);
+                }
+                let (_, elem) = ctx.heap.get_array_element(arr_ref, idx)?;
+                let item_str =
+                    format_value_with_spec(ctx, CoreValue::from_managed(elem), None, None)?;
+                joined.push_str(&item_str);
+            }
+            let roots = collect_roots(None, args);
+            ctx.maybe_gc(&roots)?;
+            let id = ctx.heap.alloc_string(joined)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(id))))
+        }
+        ("Join", [ElementType::Char, ElementType::SzArray(inner)], ElementType::String)
+            if matches!(**inner, ElementType::String | ElementType::Object) =>
+        {
+            let ch_raw = require_arg(args, 0)?.expect_i32("String::Join(char, ...)")?;
+            let sep_ch = char::from_u32(u32::from(u16::try_from(ch_raw & 0xFFFF).unwrap_or(0)))
+                .unwrap_or(char::REPLACEMENT_CHARACTER);
+            let CoreValue::ObjectRef(arr_ref) = require_arg(args, 1)? else {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentNullException,
+                ));
+            };
+            let (_, len) = ctx.heap.array_info(arr_ref)?;
+            let mut joined = String::new();
+            for idx in 0..len {
+                if idx > 0 {
+                    joined.push(sep_ch);
+                }
+                let (_, elem) = ctx.heap.get_array_element(arr_ref, idx)?;
+                let item_str =
+                    format_value_with_spec(ctx, CoreValue::from_managed(elem), None, None)?;
+                joined.push_str(&item_str);
+            }
+            let roots = collect_roots(None, args);
+            ctx.maybe_gc(&roots)?;
+            let id = ctx.heap.alloc_string(joined)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(id))))
+        }
+        // --- string.Format ---
+        (
+            "Format",
+            [ElementType::String, ElementType::Object]
+            | [
+                ElementType::String,
+                ElementType::Object,
+                ElementType::Object,
+            ]
+            | [
+                ElementType::String,
+                ElementType::Object,
+                ElementType::Object,
+                ElementType::Object,
+            ],
+            ElementType::String,
+        ) => {
+            let CoreValue::ObjectRef(fmt_ref) = require_arg(args, 0)? else {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentNullException,
+                ));
+            };
+            let fmt = ctx.heap.get_string(fmt_ref)?.to_owned();
+            let fmt_args = &args[1..];
+            match format_composite_string(ctx, &fmt, fmt_args)? {
+                Ok(text) => {
+                    let roots = collect_roots(None, args);
+                    ctx.maybe_gc(&roots)?;
+                    let id = ctx.heap.alloc_string(text)?;
+                    Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(id))))
+                }
+                Err(kind) => Ok(CoreLibOutcome::throw(kind)),
+            }
+        }
+        ("Format", [ElementType::String, ElementType::SzArray(inner)], ElementType::String)
+            if **inner == ElementType::Object =>
+        {
+            let CoreValue::ObjectRef(fmt_ref) = require_arg(args, 0)? else {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentNullException,
+                ));
+            };
+            let CoreValue::ObjectRef(arr_ref) = require_arg(args, 1)? else {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentNullException,
+                ));
+            };
+            let fmt = ctx.heap.get_string(fmt_ref)?.to_owned();
+            let (_, len) = ctx.heap.array_info(arr_ref)?;
+            let mut fmt_args = Vec::with_capacity(len);
+            for i in 0..len {
+                let (_, elem) = ctx.heap.get_array_element(arr_ref, i)?;
+                fmt_args.push(CoreValue::from_managed(elem));
+            }
+            match format_composite_string(ctx, &fmt, &fmt_args)? {
+                Ok(text) => {
+                    let roots = collect_roots(None, args);
+                    ctx.maybe_gc(&roots)?;
+                    let id = ctx.heap.alloc_string(text)?;
+                    Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(id))))
+                }
+                Err(kind) => Ok(CoreLibOutcome::throw(kind)),
+            }
+        }
+        (
+            "Format",
+            [_, ElementType::String, ElementType::Object]
+            | [
+                _,
+                ElementType::String,
+                ElementType::Object,
+                ElementType::Object,
+            ]
+            | [
+                _,
+                ElementType::String,
+                ElementType::Object,
+                ElementType::Object,
+                ElementType::Object,
+            ],
+            ElementType::String,
+        ) => {
+            let CoreValue::ObjectRef(fmt_ref) = require_arg(args, 1)? else {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentNullException,
+                ));
+            };
+            let fmt = ctx.heap.get_string(fmt_ref)?.to_owned();
+            let fmt_args = &args[2..];
+            match format_composite_string(ctx, &fmt, fmt_args)? {
+                Ok(text) => {
+                    let roots = collect_roots(None, args);
+                    ctx.maybe_gc(&roots)?;
+                    let id = ctx.heap.alloc_string(text)?;
+                    Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(id))))
+                }
+                Err(kind) => Ok(CoreLibOutcome::throw(kind)),
+            }
+        }
+        ("Format", [_, ElementType::String, ElementType::SzArray(inner)], ElementType::String)
+            if **inner == ElementType::Object =>
+        {
+            let CoreValue::ObjectRef(fmt_ref) = require_arg(args, 1)? else {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentNullException,
+                ));
+            };
+            let CoreValue::ObjectRef(arr_ref) = require_arg(args, 2)? else {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentNullException,
+                ));
+            };
+            let fmt = ctx.heap.get_string(fmt_ref)?.to_owned();
+            let (_, len) = ctx.heap.array_info(arr_ref)?;
+            let mut fmt_args = Vec::with_capacity(len);
+            for i in 0..len {
+                let (_, elem) = ctx.heap.get_array_element(arr_ref, i)?;
+                fmt_args.push(CoreValue::from_managed(elem));
+            }
+            match format_composite_string(ctx, &fmt, &fmt_args)? {
+                Ok(text) => {
+                    let roots = collect_roots(None, args);
+                    ctx.maybe_gc(&roots)?;
+                    let id = ctx.heap.alloc_string(text)?;
+                    Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(id))))
+                }
+                Err(kind) => Ok(CoreLibOutcome::throw(kind)),
+            }
         }
         _ => Ok(CoreLibOutcome::NotHandled),
     }

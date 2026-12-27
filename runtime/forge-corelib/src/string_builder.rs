@@ -146,9 +146,49 @@ pub(crate) fn dispatch_instance(
             ctx.heap.string_builder_mut(sb_ref)?.push_str(text);
             Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(sb_ref))))
         }
-        ("Append", [ElementType::Object], ElementType::Class(_)) => {
+        ("Append", [ElementType::Object | ElementType::ValueType(_)], ElementType::Class(_)) => {
             let text = format_core_value_to_string(ctx, require_arg(args, 0)?)?;
             ctx.heap.string_builder_mut(sb_ref)?.push_str(&text);
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(sb_ref))))
+        }
+        ("set_Length", [ElementType::I4], ElementType::Void) => {
+            let new_len_i32 = require_arg(args, 0)?.expect_i32("StringBuilder::set_Length")?;
+            let Ok(new_len) = usize::try_from(new_len_i32) else {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentOutOfRangeException,
+                ));
+            };
+            let mut units: Vec<u16> = ctx.heap.string_builder(sb_ref)?.encode_utf16().collect();
+            if new_len < units.len() {
+                units.truncate(new_len);
+            } else if new_len > units.len() {
+                units.resize(new_len, 0);
+            }
+            let updated = String::from_utf16_lossy(&units);
+            *ctx.heap.string_builder_mut(sb_ref)? = updated;
+            Ok(CoreLibOutcome::Returned(None))
+        }
+        ("Remove", [ElementType::I4, ElementType::I4], ElementType::Class(_)) => {
+            let start = require_arg(args, 0)?.expect_i32("StringBuilder::Remove")?;
+            let len = require_arg(args, 1)?.expect_i32("StringBuilder::Remove")?;
+            let (Ok(start_u), Ok(len_u)) = (usize::try_from(start), usize::try_from(len)) else {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentOutOfRangeException,
+                ));
+            };
+            let mut units: Vec<u16> = ctx.heap.string_builder(sb_ref)?.encode_utf16().collect();
+            let Some(end_u) = start_u.checked_add(len_u) else {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentOutOfRangeException,
+                ));
+            };
+            if end_u > units.len() {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentOutOfRangeException,
+                ));
+            }
+            units.drain(start_u..end_u);
+            *ctx.heap.string_builder_mut(sb_ref)? = String::from_utf16_lossy(&units);
             Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(sb_ref))))
         }
         ("AppendLine", [], ElementType::Class(_)) => {

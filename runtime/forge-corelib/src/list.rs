@@ -5,7 +5,7 @@ use forge_foundation::{ForgeError, Result};
 use forge_gc::{ArrayElementKind, TypeId};
 use forge_metadata::{ElementType, MethodSig};
 
-use crate::object::managed_values_equal;
+use crate::object::managed_values_equal_with_types;
 use crate::{CoreLibContext, CoreLibOutcome, CoreValue, collect_roots, require_arg};
 
 pub(crate) fn dispatch_ctor(
@@ -115,7 +115,7 @@ pub(crate) fn dispatch_instance(
             };
             let mut found = false;
             for item in snapshot {
-                if managed_values_equal(ctx.heap, item, needle) {
+                if managed_values_equal_with_types(ctx.heap, ctx.types, item, needle) {
                     found = true;
                     break;
                 }
