@@ -11,12 +11,13 @@ use core::fmt;
 use forge_cts::TypeTable;
 use forge_eh::BuiltInExceptionKind;
 use forge_foundation::{ForgeError, Result};
-use forge_gc::{ArrayElementKind, GcHeap, GcRef, HeapObject, ManagedValue, TypeId};
-use forge_metadata::{ElementType, Metadata};
+use forge_gc::{ArrayElementKind, GcHeap, GcRef, HeapObject, JsonDomNode, ManagedValue, TypeId};
+use forge_metadata::{ElementType, Metadata, MethodSig};
 use forge_reflection::ReflectionRegistry;
 use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 
-use crate::{CoreLibContext, CoreLibOutcome, CoreValue};
+use crate::decimal::ForgeDecimal;
+use crate::{CoreLibContext, CoreLibOutcome, CoreValue, collect_roots, require_arg};
 
 /// Order-preserving JSON AST decoded via `serde_json`'s strict RFC-8259 parser.
 #[derive(Debug, Clone)]
@@ -983,5 +984,1248 @@ fn element_type_to_array_kind(
             546,
             format!("unsupported JSON array element type {other:?}"),
         )),
+    }
+}
+
+// ============================================================================
+// Pure-Safe RFC 8259 DOM Parser (`System.Text.Json.JsonDocument` / `JsonElement`)
+// ============================================================================
+
+struct DomParser<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+    nodes: Vec<JsonDomNode>,
+}
+
+impl<'a> DomParser<'a> {
+    fn new(src: &'a str) -> Self {
+        Self {
+            src,
+            bytes: src.as_bytes(),
+            pos: 0,
+            nodes: Vec::new(),
+        }
+    }
+
+    fn parse_document(mut self) -> core::result::Result<(Vec<JsonDomNode>, usize), String> {
+        self.skip_ws();
+        let root = self.parse_value(0)?;
+        self.skip_ws();
+        if self.pos != self.bytes.len() {
+            return Err(format!(
+                "Unexpected trailing token at byte offset {}.",
+                self.pos
+            ));
+        }
+        Ok((self.nodes, root))
+    }
+
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len()
+            && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\r' | b'\n')
+        {
+            self.pos += 1;
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn parse_value(&mut self, depth: usize) -> core::result::Result<usize, String> {
+        if depth > MAX_JSON_DEPTH {
+            return Err(String::from("Maximum JSON depth exceeded."));
+        }
+        self.skip_ws();
+        let Some(b) = self.peek() else {
+            return Err(String::from("Unexpected end of JSON input."));
+        };
+        match b {
+            b'{' => self.parse_object(depth + 1),
+            b'[' => self.parse_array(depth + 1),
+            b'"' => {
+                let start = self.pos;
+                let value = self.parse_string_raw()?;
+                let raw = self.src[start..self.pos].to_owned();
+                let idx = self.nodes.len();
+                self.nodes.push(JsonDomNode::String { value, raw });
+                Ok(idx)
+            }
+            b't' => {
+                self.expect_literal(b"true")?;
+                let idx = self.nodes.len();
+                self.nodes.push(JsonDomNode::True);
+                Ok(idx)
+            }
+            b'f' => {
+                self.expect_literal(b"false")?;
+                let idx = self.nodes.len();
+                self.nodes.push(JsonDomNode::False);
+                Ok(idx)
+            }
+            b'n' => {
+                self.expect_literal(b"null")?;
+                let idx = self.nodes.len();
+                self.nodes.push(JsonDomNode::Null);
+                Ok(idx)
+            }
+            b'-' | b'0'..=b'9' => self.parse_number(),
+            other => Err(format!(
+                "Unexpected character 0x{other:02X} at byte offset {}.",
+                self.pos
+            )),
+        }
+    }
+
+    fn expect_literal(&mut self, lit: &[u8]) -> core::result::Result<(), String> {
+        if self.bytes.get(self.pos..self.pos + lit.len()) == Some(lit) {
+            self.pos += lit.len();
+            Ok(())
+        } else {
+            Err(format!("Invalid JSON token at byte offset {}.", self.pos))
+        }
+    }
+
+    fn parse_object(&mut self, depth: usize) -> core::result::Result<usize, String> {
+        let start = self.pos;
+        self.pos += 1; // consume '{'
+        let mut properties = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            let raw = self.src[start..self.pos].to_owned();
+            let idx = self.nodes.len();
+            self.nodes.push(JsonDomNode::Object { properties, raw });
+            return Ok(idx);
+        }
+        loop {
+            self.skip_ws();
+            if self.peek() != Some(b'"') {
+                return Err(format!(
+                    "Expected property name string at byte offset {}.",
+                    self.pos
+                ));
+            }
+            let name = self.parse_string_raw()?;
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return Err(format!("Expected ':' at byte offset {}.", self.pos));
+            }
+            self.pos += 1;
+            let val_idx = self.parse_value(depth)?;
+            properties.push((name, val_idx));
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                }
+                Some(b'}') => {
+                    self.pos += 1;
+                    break;
+                }
+                _ => {
+                    return Err(format!(
+                        "Expected ',' or '}}' in JSON object at byte offset {}.",
+                        self.pos
+                    ));
+                }
+            }
+        }
+        let raw = self.src[start..self.pos].to_owned();
+        let idx = self.nodes.len();
+        self.nodes.push(JsonDomNode::Object { properties, raw });
+        Ok(idx)
+    }
+
+    fn parse_array(&mut self, depth: usize) -> core::result::Result<usize, String> {
+        let start = self.pos;
+        self.pos += 1; // consume '['
+        let mut elements = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            let raw = self.src[start..self.pos].to_owned();
+            let idx = self.nodes.len();
+            self.nodes.push(JsonDomNode::Array { elements, raw });
+            return Ok(idx);
+        }
+        loop {
+            let elem_idx = self.parse_value(depth)?;
+            elements.push(elem_idx);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                }
+                Some(b']') => {
+                    self.pos += 1;
+                    break;
+                }
+                _ => {
+                    return Err(format!(
+                        "Expected ',' or ']' in JSON array at byte offset {}.",
+                        self.pos
+                    ));
+                }
+            }
+        }
+        let raw = self.src[start..self.pos].to_owned();
+        let idx = self.nodes.len();
+        self.nodes.push(JsonDomNode::Array { elements, raw });
+        Ok(idx)
+    }
+
+    fn parse_string_raw(&mut self) -> core::result::Result<String, String> {
+        if self.peek() != Some(b'"') {
+            return Err(format!("Expected '\"' at byte offset {}.", self.pos));
+        }
+        self.pos += 1;
+        let mut out = String::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            match b {
+                b'"' => {
+                    self.pos += 1;
+                    return Ok(out);
+                }
+                b'\\' => {
+                    self.pos += 1;
+                    let Some(esc) = self.peek() else {
+                        return Err(String::from("Unterminated escape sequence in JSON string."));
+                    };
+                    self.pos += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{0008}'),
+                        b'f' => out.push('\u{000C}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let code = self.parse_hex4()?;
+                            if (0xD800..=0xDBFF).contains(&code) {
+                                // High surrogate must be followed by `\uXXXX` low surrogate.
+                                if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
+                                    return Err(String::from(
+                                        "Invalid unpaired high surrogate in JSON string.",
+                                    ));
+                                }
+                                self.pos += 2;
+                                let low = self.parse_hex4()?;
+                                if !(0xDC00..=0xDFFF).contains(&low) {
+                                    return Err(String::from(
+                                        "Invalid low surrogate in JSON string.",
+                                    ));
+                                }
+                                let cp = 0x10000
+                                    + ((u32::from(code) - 0xD800) << 10)
+                                    + (u32::from(low) - 0xDC00);
+                                let ch = char::from_u32(cp)
+                                    .ok_or_else(|| String::from("Invalid Unicode scalar value."))?;
+                                out.push(ch);
+                            } else if (0xDC00..=0xDFFF).contains(&code) {
+                                return Err(String::from(
+                                    "Unexpected unpaired low surrogate in JSON string.",
+                                ));
+                            } else {
+                                let ch = char::from_u32(u32::from(code))
+                                    .ok_or_else(|| String::from("Invalid Unicode escape."))?;
+                                out.push(ch);
+                            }
+                        }
+                        _ => {
+                            return Err(format!(
+                                "Invalid JSON escape character at byte offset {}.",
+                                self.pos
+                            ));
+                        }
+                    }
+                }
+                0x00..=0x1F => {
+                    return Err(format!(
+                        "Unescaped control character 0x{b:02X} in JSON string at byte offset {}.",
+                        self.pos
+                    ));
+                }
+                _ => {
+                    let ch = self.src[self.pos..]
+                        .chars()
+                        .next()
+                        .ok_or_else(|| String::from("Invalid UTF-8 in JSON string."))?;
+                    out.push(ch);
+                    self.pos += ch.len_utf8();
+                }
+            }
+        }
+        Err(String::from("Unterminated JSON string."))
+    }
+
+    fn parse_hex4(&mut self) -> core::result::Result<u16, String> {
+        let Some(slice) = self.bytes.get(self.pos..self.pos + 4) else {
+            return Err(String::from("Truncated \\uXXXX escape in JSON string."));
+        };
+        let mut val = 0u16;
+        for &b in slice {
+            let nibble = match b {
+                b'0'..=b'9' => u16::from(b - b'0'),
+                b'a'..=b'f' => u16::from(b - b'a' + 10),
+                b'A'..=b'F' => u16::from(b - b'A' + 10),
+                _ => return Err(String::from("Invalid hex digit in \\uXXXX escape.")),
+            };
+            val = (val << 4) | nibble;
+        }
+        self.pos += 4;
+        Ok(val)
+    }
+
+    fn parse_number(&mut self) -> core::result::Result<usize, String> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        match self.peek() {
+            Some(b'0') => {
+                self.pos += 1;
+                if matches!(self.peek(), Some(b'0'..=b'9')) {
+                    return Err(format!(
+                        "Leading zeros are not allowed in JSON numbers at byte offset {}.",
+                        self.pos
+                    ));
+                }
+            }
+            Some(b'1'..=b'9') => {
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            _ => {
+                return Err(format!("Invalid JSON number at byte offset {}.", self.pos));
+            }
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err(format!(
+                    "Expected fractional digit in JSON number at byte offset {}.",
+                    self.pos
+                ));
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err(format!(
+                    "Expected exponent digit in JSON number at byte offset {}.",
+                    self.pos
+                ));
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        let raw = self.src[start..self.pos].to_owned();
+        let idx = self.nodes.len();
+        self.nodes.push(JsonDomNode::Number { raw });
+        Ok(idx)
+    }
+}
+
+/// Parses a JSON string into a `(nodes, root_index)` DOM arena using strict RFC 8259 rules.
+pub(crate) fn parse_json_dom(
+    json: &str,
+) -> core::result::Result<(Vec<JsonDomNode>, usize), String> {
+    DomParser::new(json).parse_document()
+}
+
+/// Returns the `.NET` `System.Text.Json.JsonValueKind` numeric value for `node`.
+const fn dom_node_value_kind(node: &JsonDomNode) -> i32 {
+    match node {
+        JsonDomNode::Undefined => 0,
+        JsonDomNode::Object { .. } => 1,
+        JsonDomNode::Array { .. } => 2,
+        JsonDomNode::String { .. } => 3,
+        JsonDomNode::Number { .. } => 4,
+        JsonDomNode::True => 5,
+        JsonDomNode::False => 6,
+        JsonDomNode::Null => 7,
+    }
+}
+
+fn dom_node_raw_text(node: &JsonDomNode) -> &str {
+    match node {
+        JsonDomNode::Undefined => "",
+        JsonDomNode::Null => "null",
+        JsonDomNode::True => "true",
+        JsonDomNode::False => "false",
+        JsonDomNode::Number { raw }
+        | JsonDomNode::String { raw, .. }
+        | JsonDomNode::Array { raw, .. }
+        | JsonDomNode::Object { raw, .. } => raw.as_str(),
+    }
+}
+
+pub(crate) fn format_json_element_to_string(
+    heap: &GcHeap,
+    doc: Option<GcRef>,
+    node_index: usize,
+) -> String {
+    let Some(doc_ref) = doc else {
+        return String::new();
+    };
+    let Ok(HeapObject::JsonDocument {
+        nodes, disposed, ..
+    }) = heap.get(doc_ref)
+    else {
+        return String::new();
+    };
+    if *disposed {
+        return String::new();
+    }
+    match nodes.get(node_index) {
+        None | Some(JsonDomNode::Undefined | JsonDomNode::Null) => String::new(),
+        Some(JsonDomNode::True) => String::from("True"),
+        Some(JsonDomNode::False) => String::from("False"),
+        Some(JsonDomNode::String { value, .. }) => value.clone(),
+        Some(
+            JsonDomNode::Number { raw }
+            | JsonDomNode::Array { raw, .. }
+            | JsonDomNode::Object { raw, .. },
+        ) => raw.clone(),
+    }
+}
+
+fn resolve_json_element_node<'a>(
+    ctx: &'a CoreLibContext<'_>,
+    receiver: CoreValue,
+) -> Result<core::result::Result<(Option<GcRef>, &'a JsonDomNode), CoreLibOutcome>> {
+    let resolved = match receiver {
+        CoreValue::ByRef(target) => ctx.load_byref(target)?,
+        other => other,
+    };
+    let (doc_opt, node_index) = match resolved {
+        CoreValue::Null => (None, 0),
+        CoreValue::ObjectRef(r) => match ctx.heap.get(r)? {
+            HeapObject::JsonElement { doc, node_index } => (*doc, *node_index),
+            other => {
+                return Err(ForgeError::runtime(
+                    506,
+                    format!(
+                        "expected System.Text.Json.JsonElement, found {}",
+                        other.runtime_type_id()
+                    ),
+                ));
+            }
+        },
+        other => {
+            return Err(ForgeError::runtime(
+                509,
+                format!("expected System.Text.Json.JsonElement, found {other}"),
+            ));
+        }
+    };
+
+    let Some(doc_ref) = doc_opt else {
+        return Ok(Ok((None, &JsonDomNode::Undefined)));
+    };
+    match ctx.heap.get(doc_ref)? {
+        HeapObject::JsonDocument {
+            nodes, disposed, ..
+        } => {
+            if *disposed {
+                return Ok(Err(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ObjectDisposedException,
+                )));
+            }
+            let node = nodes.get(node_index).unwrap_or(&JsonDomNode::Undefined);
+            Ok(Ok((Some(doc_ref), node)))
+        }
+        other => Err(ForgeError::runtime(
+            506,
+            format!(
+                "expected owning JsonDocument, found {}",
+                other.runtime_type_id()
+            ),
+        )),
+    }
+}
+
+// ============================================================================
+// CoreLib Dispatch: JsonDocument, JsonElement, JsonProperty, Enumerators
+// ============================================================================
+
+pub(crate) fn dispatch_json_document_static(
+    ctx: &mut CoreLibContext<'_>,
+    method_name: &str,
+    sig: &MethodSig,
+    args: &[CoreValue],
+) -> Result<CoreLibOutcome> {
+    let roots = collect_roots(None, args);
+    match (method_name, sig.params.as_slice()) {
+        ("Parse", [ElementType::String] | [ElementType::String, _]) => {
+            let CoreValue::ObjectRef(str_ref) = require_arg(args, 0)? else {
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::ArgumentNullException,
+                    "Value cannot be null. (Parameter 'json')",
+                ));
+            };
+            let json_text = ctx.heap.get_string(str_ref)?.to_owned();
+            match parse_json_dom(&json_text) {
+                Ok((nodes, root)) => {
+                    ctx.maybe_gc(&roots)?;
+                    let doc_ref = ctx.heap.alloc_json_document(nodes, root)?;
+                    Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
+                        doc_ref,
+                    ))))
+                }
+                Err(msg) => Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::JsonException,
+                    msg,
+                )),
+            }
+        }
+        _ => Ok(CoreLibOutcome::NotHandled),
+    }
+}
+
+pub(crate) fn dispatch_json_document_instance(
+    ctx: &mut CoreLibContext<'_>,
+    method_name: &str,
+    sig: &MethodSig,
+    receiver: CoreValue,
+    args: &[CoreValue],
+) -> Result<CoreLibOutcome> {
+    let CoreValue::ObjectRef(doc_ref) = receiver else {
+        if receiver == CoreValue::Null {
+            return Ok(CoreLibOutcome::throw(
+                BuiltInExceptionKind::NullReferenceException,
+            ));
+        }
+        return Err(ForgeError::runtime(
+            509,
+            format!("JsonDocument::{method_name} requires object receiver, found {receiver}"),
+        ));
+    };
+    let roots = collect_roots(Some(receiver), args);
+    match (method_name, sig.params.as_slice()) {
+        ("get_RootElement", []) => {
+            let root = match ctx.heap.get(doc_ref)? {
+                HeapObject::JsonDocument { root, disposed, .. } => {
+                    if *disposed {
+                        return Ok(CoreLibOutcome::throw(
+                            BuiltInExceptionKind::ObjectDisposedException,
+                        ));
+                    }
+                    *root
+                }
+                other => {
+                    return Err(ForgeError::runtime(
+                        506,
+                        format!("expected JsonDocument, found {}", other.runtime_type_id()),
+                    ));
+                }
+            };
+            ctx.maybe_gc(&roots)?;
+            let elem_ref = ctx.heap.alloc_json_element(Some(doc_ref), root)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
+                elem_ref,
+            ))))
+        }
+        ("Dispose", []) => {
+            if let HeapObject::JsonDocument { disposed, .. } = ctx.heap.get_mut(doc_ref)? {
+                *disposed = true;
+            }
+            Ok(CoreLibOutcome::Returned(None))
+        }
+        _ => Ok(CoreLibOutcome::NotHandled),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn dispatch_json_element_instance(
+    ctx: &mut CoreLibContext<'_>,
+    method_name: &str,
+    sig: &MethodSig,
+    receiver: CoreValue,
+    args: &[CoreValue],
+) -> Result<CoreLibOutcome> {
+    let roots = collect_roots(Some(receiver), args);
+    let (doc_opt, node_cloned) = match resolve_json_element_node(ctx, receiver)? {
+        Ok((d, n)) => (d, n.clone()),
+        Err(thrown) => return Ok(thrown),
+    };
+
+    match (method_name, sig.params.as_slice()) {
+        ("get_ValueKind", []) => Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(
+            dom_node_value_kind(&node_cloned),
+        )))),
+        ("GetProperty", [ElementType::String]) => {
+            let CoreValue::ObjectRef(name_ref) = require_arg(args, 0)? else {
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::ArgumentNullException,
+                    "Value cannot be null. (Parameter 'propertyName')",
+                ));
+            };
+            let prop_name = ctx.heap.get_string(name_ref)?.to_owned();
+            let JsonDomNode::Object { properties, .. } = &node_cloned else {
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::InvalidOperationException,
+                    "The requested operation requires an element of type 'Object'.",
+                ));
+            };
+            let Some(&(_, val_idx)) = properties.iter().rev().find(|(k, _)| k == &prop_name) else {
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::KeyNotFoundException,
+                    format!("The given key '{prop_name}' was not present in the JSON object."),
+                ));
+            };
+            ctx.maybe_gc(&roots)?;
+            let elem_ref = ctx.heap.alloc_json_element(doc_opt, val_idx)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
+                elem_ref,
+            ))))
+        }
+        ("TryGetProperty", [ElementType::String, ElementType::ByRef(_)]) => {
+            let CoreValue::ObjectRef(name_ref) = require_arg(args, 0)? else {
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::ArgumentNullException,
+                    "Value cannot be null. (Parameter 'propertyName')",
+                ));
+            };
+            let out_target =
+                require_arg(args, 1)?.expect_byref("JsonElement.TryGetProperty out")?;
+            let prop_name = ctx.heap.get_string(name_ref)?.to_owned();
+            let JsonDomNode::Object { properties, .. } = &node_cloned else {
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::InvalidOperationException,
+                    "The requested operation requires an element of type 'Object'.",
+                ));
+            };
+            if let Some(&(_, val_idx)) = properties.iter().rev().find(|(k, _)| k == &prop_name) {
+                ctx.maybe_gc(&roots)?;
+                let elem_ref = ctx.heap.alloc_json_element(doc_opt, val_idx)?;
+                ctx.store_byref(out_target, CoreValue::ObjectRef(elem_ref))?;
+                Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(1))))
+            } else {
+                ctx.maybe_gc(&roots)?;
+                let undef_ref = ctx.heap.alloc_json_element(None, 0)?;
+                ctx.store_byref(out_target, CoreValue::ObjectRef(undef_ref))?;
+                Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(0))))
+            }
+        }
+        ("GetString", []) => match &node_cloned {
+            JsonDomNode::Null => Ok(CoreLibOutcome::Returned(Some(CoreValue::Null))),
+            JsonDomNode::String { value, .. } => {
+                ctx.maybe_gc(&roots)?;
+                let s = ctx.heap.alloc_string(value.as_str())?;
+                Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(s))))
+            }
+            _ => Ok(CoreLibOutcome::throw_with_message(
+                BuiltInExceptionKind::InvalidOperationException,
+                "The requested operation requires an element of type 'String'.",
+            )),
+        },
+        ("GetInt32", []) => match &node_cloned {
+            JsonDomNode::Number { raw } => match raw.parse::<i32>() {
+                Ok(v) => Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(v)))),
+                Err(_) => Ok(CoreLibOutcome::throw(BuiltInExceptionKind::FormatException)),
+            },
+            _ => Ok(CoreLibOutcome::throw_with_message(
+                BuiltInExceptionKind::InvalidOperationException,
+                "The requested operation requires an element of type 'Number'.",
+            )),
+        },
+        ("TryGetInt32", [ElementType::ByRef(_)]) => {
+            let out_target = require_arg(args, 0)?.expect_byref("JsonElement.TryGetInt32 out")?;
+            match &node_cloned {
+                JsonDomNode::Number { raw } => {
+                    if let Ok(v) = raw.parse::<i32>() {
+                        ctx.store_byref(out_target, CoreValue::I32(v))?;
+                        Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(1))))
+                    } else {
+                        ctx.store_byref(out_target, CoreValue::I32(0))?;
+                        Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(0))))
+                    }
+                }
+                _ => Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::InvalidOperationException,
+                    "The requested operation requires an element of type 'Number'.",
+                )),
+            }
+        }
+        ("GetUInt32", []) => match &node_cloned {
+            JsonDomNode::Number { raw } => match raw.parse::<u32>() {
+                Ok(v) => Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(
+                    v.cast_signed(),
+                )))),
+                Err(_) => Ok(CoreLibOutcome::throw(BuiltInExceptionKind::FormatException)),
+            },
+            _ => Ok(CoreLibOutcome::throw_with_message(
+                BuiltInExceptionKind::InvalidOperationException,
+                "The requested operation requires an element of type 'Number'.",
+            )),
+        },
+        ("GetInt64", []) => match &node_cloned {
+            JsonDomNode::Number { raw } => match raw.parse::<i64>() {
+                Ok(v) => Ok(CoreLibOutcome::Returned(Some(CoreValue::I64(v)))),
+                Err(_) => Ok(CoreLibOutcome::throw(BuiltInExceptionKind::FormatException)),
+            },
+            _ => Ok(CoreLibOutcome::throw_with_message(
+                BuiltInExceptionKind::InvalidOperationException,
+                "The requested operation requires an element of type 'Number'.",
+            )),
+        },
+        ("TryGetInt64", [ElementType::ByRef(_)]) => {
+            let out_target = require_arg(args, 0)?.expect_byref("JsonElement.TryGetInt64 out")?;
+            match &node_cloned {
+                JsonDomNode::Number { raw } => {
+                    if let Ok(v) = raw.parse::<i64>() {
+                        ctx.store_byref(out_target, CoreValue::I64(v))?;
+                        Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(1))))
+                    } else {
+                        ctx.store_byref(out_target, CoreValue::I64(0))?;
+                        Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(0))))
+                    }
+                }
+                _ => Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::InvalidOperationException,
+                    "The requested operation requires an element of type 'Number'.",
+                )),
+            }
+        }
+        ("GetUInt64", []) => match &node_cloned {
+            JsonDomNode::Number { raw } => match raw.parse::<u64>() {
+                Ok(v) => Ok(CoreLibOutcome::Returned(Some(CoreValue::I64(
+                    v.cast_signed(),
+                )))),
+                Err(_) => Ok(CoreLibOutcome::throw(BuiltInExceptionKind::FormatException)),
+            },
+            _ => Ok(CoreLibOutcome::throw_with_message(
+                BuiltInExceptionKind::InvalidOperationException,
+                "The requested operation requires an element of type 'Number'.",
+            )),
+        },
+        ("GetDouble", []) => match &node_cloned {
+            JsonDomNode::Number { raw } => match raw.parse::<f64>() {
+                Ok(v) if v.is_finite() => {
+                    Ok(CoreLibOutcome::Returned(Some(CoreValue::from_f64(v))))
+                }
+                _ => Ok(CoreLibOutcome::throw(BuiltInExceptionKind::FormatException)),
+            },
+            _ => Ok(CoreLibOutcome::throw_with_message(
+                BuiltInExceptionKind::InvalidOperationException,
+                "The requested operation requires an element of type 'Number'.",
+            )),
+        },
+        ("TryGetDouble", [ElementType::ByRef(_)]) => {
+            let out_target = require_arg(args, 0)?.expect_byref("JsonElement.TryGetDouble out")?;
+            match &node_cloned {
+                JsonDomNode::Number { raw } => match raw.parse::<f64>() {
+                    Ok(v) if v.is_finite() => {
+                        ctx.store_byref(out_target, CoreValue::from_f64(v))?;
+                        Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(1))))
+                    }
+                    _ => {
+                        ctx.store_byref(out_target, CoreValue::from_f64(0.0))?;
+                        Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(0))))
+                    }
+                },
+                _ => Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::InvalidOperationException,
+                    "The requested operation requires an element of type 'Number'.",
+                )),
+            }
+        }
+        ("GetSingle", []) => match &node_cloned {
+            JsonDomNode::Number { raw } => match raw.parse::<f32>() {
+                Ok(v) if v.is_finite() => {
+                    Ok(CoreLibOutcome::Returned(Some(CoreValue::from_f32(v))))
+                }
+                _ => Ok(CoreLibOutcome::throw(BuiltInExceptionKind::FormatException)),
+            },
+            _ => Ok(CoreLibOutcome::throw_with_message(
+                BuiltInExceptionKind::InvalidOperationException,
+                "The requested operation requires an element of type 'Number'.",
+            )),
+        },
+        ("GetDecimal", []) => match &node_cloned {
+            JsonDomNode::Number { raw } => match ForgeDecimal::parse(raw) {
+                Ok(d) => {
+                    ctx.maybe_gc(&roots)?;
+                    let (lo, mid, hi, flags) = d.to_raw();
+                    let r = ctx.heap.alloc_decimal(lo, mid, hi, flags)?;
+                    Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(r))))
+                }
+                Err(kind) => Ok(CoreLibOutcome::throw(kind)),
+            },
+            _ => Ok(CoreLibOutcome::throw_with_message(
+                BuiltInExceptionKind::InvalidOperationException,
+                "The requested operation requires an element of type 'Number'.",
+            )),
+        },
+        ("GetBoolean", []) => match &node_cloned {
+            JsonDomNode::True => Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(1)))),
+            JsonDomNode::False => Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(0)))),
+            _ => Ok(CoreLibOutcome::throw_with_message(
+                BuiltInExceptionKind::InvalidOperationException,
+                "The requested operation requires an element of type 'True' or 'False'.",
+            )),
+        },
+        ("GetArrayLength", []) => match &node_cloned {
+            JsonDomNode::Array { elements, .. } => {
+                let len = i32::try_from(elements.len())
+                    .map_err(|_| ForgeError::runtime(541, "JSON array length exceeds int32"))?;
+                Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(len))))
+            }
+            _ => Ok(CoreLibOutcome::throw_with_message(
+                BuiltInExceptionKind::InvalidOperationException,
+                "The requested operation requires an element of type 'Array'.",
+            )),
+        },
+        ("get_Item", [ElementType::I4]) => {
+            let idx_raw = require_arg(args, 0)?.expect_i32("JsonElement.get_Item(int)")?;
+            let JsonDomNode::Array { elements, .. } = &node_cloned else {
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::InvalidOperationException,
+                    "The requested operation requires an element of type 'Array'.",
+                ));
+            };
+            let Ok(idx) = usize::try_from(idx_raw) else {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::IndexOutOfRangeException,
+                ));
+            };
+            let Some(&elem_node_idx) = elements.get(idx) else {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::IndexOutOfRangeException,
+                ));
+            };
+            ctx.maybe_gc(&roots)?;
+            let elem_ref = ctx.heap.alloc_json_element(doc_opt, elem_node_idx)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
+                elem_ref,
+            ))))
+        }
+        ("EnumerateArray", []) => {
+            let JsonDomNode::Array { elements, .. } = &node_cloned else {
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::InvalidOperationException,
+                    "The requested operation requires an element of type 'Array'.",
+                ));
+            };
+            ctx.maybe_gc(&roots)?;
+            let enum_ref = ctx
+                .heap
+                .alloc_json_array_enumerator(doc_opt, elements.clone())?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
+                enum_ref,
+            ))))
+        }
+        ("EnumerateObject", []) => {
+            let JsonDomNode::Object { properties, .. } = &node_cloned else {
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::InvalidOperationException,
+                    "The requested operation requires an element of type 'Object'.",
+                ));
+            };
+            ctx.maybe_gc(&roots)?;
+            let enum_ref = ctx
+                .heap
+                .alloc_json_object_enumerator(doc_opt, properties.clone())?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
+                enum_ref,
+            ))))
+        }
+        ("GetRawText", []) => {
+            if matches!(node_cloned, JsonDomNode::Undefined) {
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::InvalidOperationException,
+                    "Cannot get raw text from an undefined JsonElement.",
+                ));
+            }
+            let raw = dom_node_raw_text(&node_cloned).to_owned();
+            ctx.maybe_gc(&roots)?;
+            let s = ctx.heap.alloc_string(raw)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(s))))
+        }
+        ("ValueEquals", [ElementType::String]) => {
+            let rhs = match require_arg(args, 0)? {
+                CoreValue::Null => None,
+                CoreValue::ObjectRef(s) => Some(ctx.heap.get_string(s)?.to_owned()),
+                other => {
+                    return Err(ForgeError::runtime(
+                        509,
+                        format!("JsonElement.ValueEquals expected string, found {other}"),
+                    ));
+                }
+            };
+            let eq = match (&node_cloned, rhs) {
+                (JsonDomNode::Null, None) => true,
+                (JsonDomNode::String { value, .. }, Some(r)) => value == &r,
+                (JsonDomNode::String { .. }, None) => false,
+                _ => {
+                    return Ok(CoreLibOutcome::throw_with_message(
+                        BuiltInExceptionKind::InvalidOperationException,
+                        "The requested operation requires an element of type 'String'.",
+                    ));
+                }
+            };
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(i32::from(
+                eq,
+            )))))
+        }
+        ("Clone", []) => {
+            let resolved = match receiver {
+                CoreValue::ByRef(target) => ctx.load_byref(target)?,
+                other => other,
+            };
+            if let CoreValue::ObjectRef(r) = resolved {
+                let (d, idx) = match ctx.heap.get(r)? {
+                    HeapObject::JsonElement { doc, node_index } => (*doc, *node_index),
+                    _ => (None, 0),
+                };
+                ctx.maybe_gc(&roots)?;
+                let copy = ctx.heap.alloc_json_element(d, idx)?;
+                Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(copy))))
+            } else {
+                ctx.maybe_gc(&roots)?;
+                let copy = ctx.heap.alloc_json_element(None, 0)?;
+                Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(copy))))
+            }
+        }
+        ("ToString", []) => {
+            let text = match &node_cloned {
+                JsonDomNode::Undefined | JsonDomNode::Null => String::new(),
+                JsonDomNode::True => String::from("True"),
+                JsonDomNode::False => String::from("False"),
+                JsonDomNode::String { value, .. } => value.clone(),
+                JsonDomNode::Number { raw }
+                | JsonDomNode::Array { raw, .. }
+                | JsonDomNode::Object { raw, .. } => raw.clone(),
+            };
+            ctx.maybe_gc(&roots)?;
+            let s = ctx.heap.alloc_string(text)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(s))))
+        }
+        _ => Ok(CoreLibOutcome::NotHandled),
+    }
+}
+
+pub(crate) fn dispatch_json_property_instance(
+    ctx: &mut CoreLibContext<'_>,
+    method_name: &str,
+    sig: &MethodSig,
+    receiver: CoreValue,
+    args: &[CoreValue],
+) -> Result<CoreLibOutcome> {
+    let resolved = match receiver {
+        CoreValue::ByRef(target) => ctx.load_byref(target)?,
+        other => other,
+    };
+    let roots = collect_roots(Some(receiver), args);
+    let (doc_opt, name, value_index) = match resolved {
+        CoreValue::Null => (None, String::new(), 0),
+        CoreValue::ObjectRef(r) => match ctx.heap.get(r)? {
+            HeapObject::JsonProperty {
+                doc,
+                name,
+                value_index,
+            } => (*doc, name.clone(), *value_index),
+            other => {
+                return Err(ForgeError::runtime(
+                    506,
+                    format!(
+                        "expected System.Text.Json.JsonProperty, found {}",
+                        other.runtime_type_id()
+                    ),
+                ));
+            }
+        },
+        other => {
+            return Err(ForgeError::runtime(
+                509,
+                format!("expected JsonProperty, found {other}"),
+            ));
+        }
+    };
+
+    match (method_name, sig.params.as_slice()) {
+        ("get_Name", []) => {
+            ctx.maybe_gc(&roots)?;
+            let s = ctx.heap.alloc_string(name)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(s))))
+        }
+        ("get_Value", []) => {
+            ctx.maybe_gc(&roots)?;
+            let elem = ctx.heap.alloc_json_element(doc_opt, value_index)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(elem))))
+        }
+        ("NameEquals", [ElementType::String]) => {
+            let rhs = match require_arg(args, 0)? {
+                CoreValue::Null => None,
+                CoreValue::ObjectRef(s) => Some(ctx.heap.get_string(s)?.to_owned()),
+                other => {
+                    return Err(ForgeError::runtime(
+                        509,
+                        format!("JsonProperty.NameEquals expected string, found {other}"),
+                    ));
+                }
+            };
+            let eq = rhs.is_some_and(|r| r == name);
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(i32::from(
+                eq,
+            )))))
+        }
+        ("ToString", []) => {
+            let raw_val = doc_opt
+                .and_then(|d| ctx.heap.get(d).ok())
+                .and_then(|obj| match obj {
+                    HeapObject::JsonDocument {
+                        nodes, disposed, ..
+                    } if !disposed => nodes.get(value_index).map(dom_node_raw_text),
+                    _ => None,
+                })
+                .unwrap_or("")
+                .to_owned();
+            let text = format!("\"{name}\":{raw_val}");
+            ctx.maybe_gc(&roots)?;
+            let s = ctx.heap.alloc_string(text)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(s))))
+        }
+        _ => Ok(CoreLibOutcome::NotHandled),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn dispatch_json_array_enumerator_instance(
+    ctx: &mut CoreLibContext<'_>,
+    method_name: &str,
+    sig: &MethodSig,
+    receiver: CoreValue,
+) -> Result<CoreLibOutcome> {
+    let resolved = match receiver {
+        CoreValue::ByRef(target) => ctx.load_byref(target)?,
+        other => other,
+    };
+    let roots = collect_roots(Some(receiver), &[]);
+    let CoreValue::ObjectRef(enum_ref) = resolved else {
+        if resolved == CoreValue::Null {
+            return match method_name {
+                "MoveNext" => Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(0)))),
+                "Dispose" | "Reset" => Ok(CoreLibOutcome::Returned(None)),
+                "GetEnumerator" => {
+                    let e = ctx.heap.alloc_json_array_enumerator(None, Vec::new())?;
+                    Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(e))))
+                }
+                "get_Current" => {
+                    let e = ctx.heap.alloc_json_element(None, 0)?;
+                    Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(e))))
+                }
+                _ => Ok(CoreLibOutcome::NotHandled),
+            };
+        }
+        return Err(ForgeError::runtime(
+            509,
+            format!("JsonElement.ArrayEnumerator::{method_name} expected enumerator"),
+        ));
+    };
+
+    match (method_name, sig.params.len()) {
+        ("GetEnumerator", 0) => {
+            let (doc, elements) = match ctx.heap.get(enum_ref)? {
+                HeapObject::JsonArrayEnumerator { doc, elements, .. } => (*doc, elements.clone()),
+                other => {
+                    return Err(ForgeError::runtime(
+                        506,
+                        format!(
+                            "expected JsonArrayEnumerator, found {}",
+                            other.runtime_type_id()
+                        ),
+                    ));
+                }
+            };
+            ctx.maybe_gc(&roots)?;
+            let copy = ctx.heap.alloc_json_array_enumerator(doc, elements)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(copy))))
+        }
+        ("MoveNext", 0) => match ctx.heap.get_mut(enum_ref)? {
+            HeapObject::JsonArrayEnumerator {
+                elements, cursor, ..
+            } => {
+                let next = *cursor + 1;
+                let len_i = isize::try_from(elements.len()).unwrap_or(isize::MAX);
+                if next < len_i {
+                    *cursor = next;
+                    Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(1))))
+                } else {
+                    *cursor = len_i;
+                    Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(0))))
+                }
+            }
+            other => Err(ForgeError::runtime(
+                506,
+                format!(
+                    "expected JsonArrayEnumerator, found {}",
+                    other.runtime_type_id()
+                ),
+            )),
+        },
+        ("get_Current", 0) => {
+            let (doc, node_opt) = match ctx.heap.get(enum_ref)? {
+                HeapObject::JsonArrayEnumerator {
+                    doc,
+                    elements,
+                    cursor,
+                } => {
+                    let idx = usize::try_from(*cursor).ok();
+                    (*doc, idx.and_then(|i| elements.get(i).copied()))
+                }
+                other => {
+                    return Err(ForgeError::runtime(
+                        506,
+                        format!(
+                            "expected JsonArrayEnumerator, found {}",
+                            other.runtime_type_id()
+                        ),
+                    ));
+                }
+            };
+            ctx.maybe_gc(&roots)?;
+            let elem = match node_opt {
+                Some(idx) => ctx.heap.alloc_json_element(doc, idx)?,
+                None => ctx.heap.alloc_json_element(None, 0)?,
+            };
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(elem))))
+        }
+        ("Reset", 0) => {
+            if let HeapObject::JsonArrayEnumerator { cursor, .. } = ctx.heap.get_mut(enum_ref)? {
+                *cursor = -1;
+            }
+            Ok(CoreLibOutcome::Returned(None))
+        }
+        ("Dispose", 0) => Ok(CoreLibOutcome::Returned(None)),
+        _ => Ok(CoreLibOutcome::NotHandled),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn dispatch_json_object_enumerator_instance(
+    ctx: &mut CoreLibContext<'_>,
+    method_name: &str,
+    sig: &MethodSig,
+    receiver: CoreValue,
+) -> Result<CoreLibOutcome> {
+    let resolved = match receiver {
+        CoreValue::ByRef(target) => ctx.load_byref(target)?,
+        other => other,
+    };
+    let roots = collect_roots(Some(receiver), &[]);
+    let CoreValue::ObjectRef(enum_ref) = resolved else {
+        if resolved == CoreValue::Null {
+            return match method_name {
+                "MoveNext" => Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(0)))),
+                "Dispose" | "Reset" => Ok(CoreLibOutcome::Returned(None)),
+                "GetEnumerator" => {
+                    let e = ctx.heap.alloc_json_object_enumerator(None, Vec::new())?;
+                    Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(e))))
+                }
+                "get_Current" => {
+                    let p = ctx.heap.alloc_json_property(None, String::new(), 0)?;
+                    Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(p))))
+                }
+                _ => Ok(CoreLibOutcome::NotHandled),
+            };
+        }
+        return Err(ForgeError::runtime(
+            509,
+            format!("JsonElement.ObjectEnumerator::{method_name} expected enumerator"),
+        ));
+    };
+
+    match (method_name, sig.params.len()) {
+        ("GetEnumerator", 0) => {
+            let (doc, properties) = match ctx.heap.get(enum_ref)? {
+                HeapObject::JsonObjectEnumerator {
+                    doc, properties, ..
+                } => (*doc, properties.clone()),
+                other => {
+                    return Err(ForgeError::runtime(
+                        506,
+                        format!(
+                            "expected JsonObjectEnumerator, found {}",
+                            other.runtime_type_id()
+                        ),
+                    ));
+                }
+            };
+            ctx.maybe_gc(&roots)?;
+            let copy = ctx.heap.alloc_json_object_enumerator(doc, properties)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(copy))))
+        }
+        ("MoveNext", 0) => match ctx.heap.get_mut(enum_ref)? {
+            HeapObject::JsonObjectEnumerator {
+                properties, cursor, ..
+            } => {
+                let next = *cursor + 1;
+                let len_i = isize::try_from(properties.len()).unwrap_or(isize::MAX);
+                if next < len_i {
+                    *cursor = next;
+                    Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(1))))
+                } else {
+                    *cursor = len_i;
+                    Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(0))))
+                }
+            }
+            other => Err(ForgeError::runtime(
+                506,
+                format!(
+                    "expected JsonObjectEnumerator, found {}",
+                    other.runtime_type_id()
+                ),
+            )),
+        },
+        ("get_Current", 0) => {
+            let (doc, entry_opt) = match ctx.heap.get(enum_ref)? {
+                HeapObject::JsonObjectEnumerator {
+                    doc,
+                    properties,
+                    cursor,
+                } => {
+                    let idx = usize::try_from(*cursor).ok();
+                    (*doc, idx.and_then(|i| properties.get(i).cloned()))
+                }
+                other => {
+                    return Err(ForgeError::runtime(
+                        506,
+                        format!(
+                            "expected JsonObjectEnumerator, found {}",
+                            other.runtime_type_id()
+                        ),
+                    ));
+                }
+            };
+            ctx.maybe_gc(&roots)?;
+            let prop = match entry_opt {
+                Some((name, val_idx)) => ctx.heap.alloc_json_property(doc, name, val_idx)?,
+                None => ctx.heap.alloc_json_property(None, String::new(), 0)?,
+            };
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(prop))))
+        }
+        ("Reset", 0) => {
+            if let HeapObject::JsonObjectEnumerator { cursor, .. } = ctx.heap.get_mut(enum_ref)? {
+                *cursor = -1;
+            }
+            Ok(CoreLibOutcome::Returned(None))
+        }
+        ("Dispose", 0) => Ok(CoreLibOutcome::Returned(None)),
+        _ => Ok(CoreLibOutcome::NotHandled),
     }
 }

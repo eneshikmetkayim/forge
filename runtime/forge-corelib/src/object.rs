@@ -5,19 +5,27 @@ use forge_foundation::{ForgeError, Result};
 use forge_gc::{ArrayElementKind, GcHeap, GcRef, HeapObject, ManagedValue, TypeId};
 use forge_metadata::{ElementType, MethodSig};
 
+use crate::bigint::ForgeBigInt;
 use crate::datetime::{format_datetime, format_timespan};
 use crate::decimal::ForgeDecimal;
 use crate::float::{format_f32_invariant, format_f64_invariant};
 use crate::guid::{format_guid, hash_guid};
 use crate::interpolated::format_enum_by_type_id;
+use crate::json::format_json_element_to_string;
 use crate::nullable::format_nullable_inner;
 use crate::span::format_span_to_string;
 use crate::{CoreLibContext, CoreLibOutcome, CoreValue, require_arg};
 
 /// Formats a boxed primitive [`ManagedValue`] according to `.NET 10` `ToString()` conventions.
 pub fn format_boxed_value(type_id: TypeId, value: ManagedValue) -> String {
-    if matches!(type_id, TypeId::DAY_OF_WEEK | TypeId::DATE_TIME_KIND)
-        && let ManagedValue::I32(v) = value
+    if matches!(
+        type_id,
+        TypeId::DAY_OF_WEEK
+            | TypeId::DATE_TIME_KIND
+            | TypeId::JSON_VALUE_KIND
+            | TypeId::COMPRESSION_MODE
+            | TypeId::COMPRESSION_LEVEL
+    ) && let ManagedValue::I32(v) = value
     {
         return format_enum_by_type_id(type_id, v);
     }
@@ -118,6 +126,33 @@ pub fn default_object_to_string(ctx: &mut CoreLibContext<'_>, receiver: GcRef) -
         HeapObject::Decimal { lo, mid, hi, flags } => {
             ForgeDecimal::from_raw(*lo, *mid, *hi, *flags).format_invariant()
         }
+        HeapObject::BigInteger { sign, limbs } => {
+            ForgeBigInt::from_parts(*sign, limbs.clone()).to_decimal_string()
+        }
+        HeapObject::JsonDocument { .. } => String::from("System.Text.Json.JsonDocument"),
+        HeapObject::JsonElement { doc, node_index } => {
+            format_json_element_to_string(ctx.heap, *doc, *node_index)
+        }
+        HeapObject::JsonArrayEnumerator { .. } => {
+            String::from("System.Text.Json.JsonElement+ArrayEnumerator")
+        }
+        HeapObject::JsonObjectEnumerator { .. } => {
+            String::from("System.Text.Json.JsonElement+ObjectEnumerator")
+        }
+        HeapObject::Sha256 { .. } => String::from("System.Security.Cryptography.SHA256"),
+        HeapObject::HmacSha256 { .. } => String::from("System.Security.Cryptography.HMACSHA256"),
+        HeapObject::RandomNumberGenerator { .. } => {
+            String::from("System.Security.Cryptography.RandomNumberGenerator")
+        }
+        HeapObject::Random { .. } => String::from("System.Random"),
+        HeapObject::CompressionStream { kind, .. } => match kind {
+            forge_gc::CompressionStreamKind::GZip => {
+                String::from("System.IO.Compression.GZipStream")
+            }
+            forge_gc::CompressionStreamKind::Deflate => {
+                String::from("System.IO.Compression.DeflateStream")
+            }
+        },
         HeapObject::DateTime { ticks, kind } => format_datetime(*ticks, *kind, None),
         HeapObject::TimeSpan { ticks } => format_timespan(*ticks),
         HeapObject::Guid { bytes } => format_guid(*bytes, None).unwrap_or_default(),
@@ -141,7 +176,8 @@ pub fn default_object_to_string(ctx: &mut CoreLibContext<'_>, receiver: GcRef) -
             }
         }
         HeapObject::RuntimeType { full_name, .. } => full_name.clone(),
-        HeapObject::MethodInfo { name, .. }
+        HeapObject::JsonProperty { name, .. }
+        | HeapObject::MethodInfo { name, .. }
         | HeapObject::FieldInfo { name, .. }
         | HeapObject::PropertyInfo { name, .. } => name.clone(),
         HeapObject::HttpClient { .. } => String::from("System.Net.Http.HttpClient"),
@@ -286,6 +322,16 @@ fn managed_values_equal_impl(
                         == core::cmp::Ordering::Equal
                 }
                 (
+                    Ok(HeapObject::BigInteger {
+                        sign: s1,
+                        limbs: l1,
+                    }),
+                    Ok(HeapObject::BigInteger {
+                        sign: s2,
+                        limbs: l2,
+                    }),
+                ) => s1 == s2 && l1 == l2,
+                (
                     Ok(HeapObject::DateTime { ticks: t1, .. }),
                     Ok(HeapObject::DateTime { ticks: t2, .. }),
                 )
@@ -393,6 +439,9 @@ fn managed_value_hash_code_depth(
             }
             Ok(HeapObject::Decimal { lo, mid, hi, flags }) => {
                 ForgeDecimal::from_raw(*lo, *mid, *hi, *flags).hash_code()
+            }
+            Ok(HeapObject::BigInteger { sign, limbs }) => {
+                ForgeBigInt::from_parts(*sign, limbs.clone()).hash_code()
             }
             Ok(HeapObject::DateTime { ticks, .. } | HeapObject::TimeSpan { ticks }) => {
                 (*ticks as i32) ^ ((*ticks >> 32) as i32)

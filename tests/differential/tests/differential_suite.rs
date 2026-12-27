@@ -594,7 +594,7 @@ namespace DiffDivByZero
 #[test]
 fn diff_06b_negative_unsupported_bcl_and_reflection_honest_failure() -> Result<(), Box<dyn Error>> {
     let unsupported_bcl_cs = r#"using System;
-using System.Numerics;
+using System.Xml.Linq;
 
 namespace DiffUnsupportedBcl
 {
@@ -602,8 +602,8 @@ namespace DiffUnsupportedBcl
     {
         public static int Main()
         {
-            BigInteger n = BigInteger.Parse("123456789012345678901234567890");
-            Console.WriteLine(n.ToString());
+            XDocument doc = XDocument.Parse("<a/>");
+            Console.WriteLine(doc.Root != null);
             return 0;
         }
     }
@@ -630,20 +630,20 @@ namespace DiffUnsupportedReflection
     let runner = DifferentialRunner::new();
 
     for config in BuildConfiguration::all() {
-        // Case 1: System.Numerics.BigInteger.Parse — succeeds on .NET 10,
-        // explicitly rejected by ForgeCLR (Regex.IsMatch was implemented in Phase 15C).
+        // Case 1: System.Xml.Linq.XDocument.Parse — succeeds on .NET 10,
+        // explicitly rejected by ForgeCLR (BigInteger was implemented in Phase 17B).
         let bcl_compiled =
             runner.compile_csharp_source("DiffUnsupportedBcl", unsupported_bcl_cs, config)?;
         let dotnet_bcl = runner.run_dotnet(bcl_compiled.dll_path())?;
         assert_eq!(
             dotnet_bcl.exit_code, 0,
-            ".NET 10 should execute BigInteger.Parse cleanly ({config})"
+            ".NET 10 should execute XDocument.Parse cleanly ({config})"
         );
 
         let forge_bcl_err = runner.run_forge_in_process(bcl_compiled.dll_path()).err();
         assert!(
             forge_bcl_err.is_some(),
-            "ForgeCLR must explicitly reject BigInteger.Parse ({config})"
+            "ForgeCLR must explicitly reject XDocument.Parse ({config})"
         );
         if let Some(err) = forge_bcl_err {
             assert!(

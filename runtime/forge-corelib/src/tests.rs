@@ -2359,3 +2359,242 @@ fn phase16a_task_canceled_value_task_and_cancellation_token_unit_tests() -> Resu
     );
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn phase17b_biginteger_unit_tests() -> Result<()> {
+    use crate::ForgeBigInt;
+
+    let map_ex = |e: BuiltInExceptionKind| ForgeError::runtime(599, format!("unexpected {e:?}"));
+
+    // 1. Parse / format & 256-bit+ arithmetic
+    let lhs =
+        ForgeBigInt::parse("12345678901234567890123456789012345678901234567890").map_err(map_ex)?;
+    let rhs =
+        ForgeBigInt::parse("98765432109876543210987654321098765432109876543210").map_err(map_ex)?;
+    assert_eq!(
+        lhs.add(&rhs).to_decimal_string(),
+        "111111111011111111101111111110111111111011111111100"
+    );
+    assert_eq!(
+        lhs.sub(&rhs).to_decimal_string(),
+        "-86419753208641975320864197532086419753208641975320"
+    );
+    let prod = lhs.mul(&rhs);
+    let (quot, rem) = prod.div_rem(&lhs).map_err(map_ex)?;
+    assert_eq!(quot, rhs);
+    assert!(rem.is_zero());
+
+    // 2. Knuth Algorithm D multi-limb division with negative operands
+    let big_neg = ForgeBigInt::parse("-340282366920938463463374607431768211457").map_err(map_ex)?;
+    let divisor = ForgeBigInt::parse("1000000000000000000000003").map_err(map_ex)?;
+    let (quot2, rem2) = big_neg.div_rem(&divisor).map_err(map_ex)?;
+    assert_eq!(quot2.mul(&divisor).add(&rem2), big_neg);
+    assert_eq!(quot2.sign, -1);
+    assert_eq!(rem2.sign, -1);
+    assert_eq!(
+        big_neg.div(&ForgeBigInt::zero()),
+        Err(BuiltInExceptionKind::DivideByZeroException)
+    );
+
+    // 3. Pow, ModPow (RSA-style), and GCD
+    let pow2_256 = ForgeBigInt::from_i32(2).pow(256).map_err(map_ex)?;
+    assert_eq!(
+        pow2_256.to_decimal_string(),
+        "115792089237316195423570985008687907853269984665640564039457584007913129639936"
+    );
+    assert!(pow2_256.is_power_of_two());
+    assert_eq!(
+        ForgeBigInt::from_i32(2).pow(-1),
+        Err(BuiltInExceptionKind::ArgumentOutOfRangeException)
+    );
+
+    // RSA round-trip: p = 1000000007, q = 1000000009, e = 65537
+    let prime_p = ForgeBigInt::from_i64(1_000_000_007);
+    let prime_q = ForgeBigInt::from_i64(1_000_000_009);
+    let modulus = prime_p.mul(&prime_q);
+    let phi = prime_p
+        .sub(&ForgeBigInt::one())
+        .mul(&prime_q.sub(&ForgeBigInt::one()));
+    let pub_exp = ForgeBigInt::from_i64(65_537);
+    assert_eq!(pub_exp.gcd(&phi), ForgeBigInt::one());
+    // Modular inverse via Euler/Fermat check: m^(phi) mod n == 1 for gcd(m, n) == 1
+    let msg = ForgeBigInt::from_i64(42_424_242);
+    assert_eq!(
+        msg.mod_pow(&phi, &modulus).map_err(map_ex)?,
+        ForgeBigInt::one()
+    );
+    assert_eq!(
+        msg.mod_pow(&ForgeBigInt::zero(), &ForgeBigInt::one())
+            .map_err(map_ex)?,
+        ForgeBigInt::zero()
+    );
+
+    // 4. Two's-complement ToByteArray round-trips across sign boundaries
+    for &val in &[
+        0i64,
+        1,
+        127,
+        128,
+        255,
+        256,
+        32767,
+        32768,
+        -1,
+        -127,
+        -128,
+        -129,
+        -255,
+        -256,
+        -32768,
+        -32769,
+        i64::MAX,
+        i64::MIN,
+    ] {
+        let bi = ForgeBigInt::from_i64(val);
+        let bytes = bi.to_signed_bytes_le();
+        let rt = ForgeBigInt::from_signed_bytes_le(&bytes);
+        assert_eq!(rt, bi, "ToByteArray round-trip failed for {val}: {bytes:?}");
+    }
+    assert_eq!(ForgeBigInt::zero().to_signed_bytes_le(), vec![0x00]);
+    assert_eq!(
+        ForgeBigInt::from_i32(128).to_signed_bytes_le(),
+        vec![0x80, 0x00]
+    );
+    assert_eq!(ForgeBigInt::from_i32(-1).to_signed_bytes_le(), vec![0xFF]);
+    assert_eq!(ForgeBigInt::from_i32(-128).to_signed_bytes_le(), vec![0x80]);
+    assert_eq!(
+        ForgeBigInt::from_i32(-129).to_signed_bytes_le(),
+        vec![0x7F, 0xFF]
+    );
+
+    // 5. Bitwise ops including negative arithmetic right shift
+    assert_eq!(ForgeBigInt::from_i32(-1).shr(1), ForgeBigInt::from_i32(-1));
+    assert_eq!(ForgeBigInt::from_i32(-3).shr(1), ForgeBigInt::from_i32(-2));
+    assert_eq!(ForgeBigInt::from_i32(-4).shr(1), ForgeBigInt::from_i32(-2));
+    assert_eq!(ForgeBigInt::from_i32(-3).shl(2), ForgeBigInt::from_i32(-12));
+    assert_eq!(
+        ForgeBigInt::from_i32(-5).bitand(&ForgeBigInt::from_i32(3)),
+        ForgeBigInt::from_i32(3)
+    );
+    assert_eq!(
+        ForgeBigInt::from_i32(-5).bitor(&ForgeBigInt::from_i32(3)),
+        ForgeBigInt::from_i32(-5)
+    );
+    assert_eq!(
+        ForgeBigInt::from_i32(-5).bitxor(&ForgeBigInt::from_i32(3)),
+        ForgeBigInt::from_i32(-8)
+    );
+    assert!(ForgeBigInt::parse("not-a-number").is_err());
+    Ok(())
+}
+
+#[test]
+fn phase17b_sha256_hmac_and_fixed_time_equals_vectors() {
+    use crate::encoding::encode_hex_upper;
+    use crate::{fixed_time_equals, hmac_sha256, sha256};
+
+    // NIST FIPS 180-4 SHA-256 test vectors
+    assert_eq!(
+        encode_hex_upper(&sha256(b"")),
+        "E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855"
+    );
+    assert_eq!(
+        encode_hex_upper(&sha256(b"abc")),
+        "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD"
+    );
+    assert_eq!(
+        encode_hex_upper(&sha256(
+            b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+        )),
+        "248D6A61D20638B8E5C026930C3E6039A33CE45964FF2167F6ECEDD419DB06C1"
+    );
+
+    // RFC 4231 HMAC-SHA256 Test Case 1 & Test Case 2 & Test Case 6 (key > 64 bytes)
+    let key1 = [0x0Bu8; 20];
+    assert_eq!(
+        encode_hex_upper(&hmac_sha256(&key1, b"Hi There")),
+        "B0344C61D8DB38535CA8AFCEAF0BF12B881DC200C9833DA726E9376C2E32CFF7"
+    );
+    assert_eq!(
+        encode_hex_upper(&hmac_sha256(b"Jefe", b"what do ya want for nothing?")),
+        "5BDCC146BF60754E6A042426089575C75A003F089D2739839DEC58B964EC3843"
+    );
+    let key6 = [0xAAu8; 131];
+    assert_eq!(
+        encode_hex_upper(&hmac_sha256(
+            &key6,
+            b"Test Using Larger Than Block-Size Key - Hash Key First"
+        )),
+        "60E431591EE0B67F0D8A26AACBF5B77F8E0BC6213728C5140546040F0EE37F54"
+    );
+
+    // CryptographicOperations.FixedTimeEquals
+    assert!(fixed_time_equals(b"secret-tag", b"secret-tag"));
+    assert!(!fixed_time_equals(b"secret-tag", b"secret-tah"));
+    assert!(!fixed_time_equals(b"short", b"longer"));
+}
+
+#[test]
+fn phase17b_rfc1951_deflate_and_rfc1952_gzip_unit_tests() -> Result<()> {
+    use crate::encoding::decode_base64;
+    use crate::{crc32, deflate_raw, gzip_compress, gzip_decompress, inflate_raw};
+
+    let map_str = |e: String| ForgeError::runtime(599, e);
+
+    // IEEE 802.3 CRC-32 standard check value
+    assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+
+    // Empty round-trip
+    let empty_def = deflate_raw(b"");
+    assert_eq!(empty_def, vec![0x03, 0x00]);
+    assert_eq!(inflate_raw(&empty_def).map_err(map_str)?, b"");
+    let empty_gz = gzip_compress(b"");
+    assert_eq!(gzip_decompress(&empty_gz).map_err(map_str)?, b"");
+
+    // Repetitive + multi-byte UTF-8 Turkish text round-trip and actual compression
+    let payload = "FORGE Kayım! Türkçe UTF-8 sıkıştırma testi. ".repeat(40);
+    let def = deflate_raw(payload.as_bytes());
+    assert!(
+        def.len() < payload.len() / 4,
+        "LZ77+FixedHuffman should compress repetitive payload tightly: {} vs {}",
+        def.len(),
+        payload.len()
+    );
+    assert_eq!(inflate_raw(&def).map_err(map_str)?, payload.as_bytes());
+
+    let gz = gzip_compress(payload.as_bytes());
+    assert_eq!(gzip_decompress(&gz).map_err(map_str)?, payload.as_bytes());
+
+    // Stored block (BTYPE=0) decompression check: BFINAL=1, BTYPE=00, LEN=5, NLEN=!5, "hello"
+    let stored = [0x01, 0x05, 0x00, 0xFA, 0xFF, b'h', b'e', b'l', b'l', b'o'];
+    assert_eq!(inflate_raw(&stored).map_err(map_str)?, b"hello");
+
+    // Real .NET 10 dynamic Huffman (BTYPE=2) GZip Base64 payload!
+    let dotnet_dynamic_b64 = "H4sIAAAAAAAEAK3WXUoDMRDA8avkAguZybfQF8EP8EHxAsvYpjawuy12W1zx8Cru5AKZt0Dg/zS/ZO6fXx/u1MuBzllBuFW7ZaKxbNXjZb8faVLX/FH2ZUtzOU7qRMtwpN2NKnMeO91dabjkje7m/DlvaDgdqH/LM/XvNI7U7/Lwe86ncxmOU//1d/FESxl7DWis8yEm9f2fgjVlQnsL11aw7S2ztgCgPWY5ZmN7zHEsuvaYX2OI2B4LHHOpPRY5lnx7LPGUGSMwsrrOrAQAFmC1AAFgA9YKIABWYKOAAmAGDgQYADtwTsABMASXBCAAS/AoIAGYgvcCFIAtBC1gAXV9cwUsIFsIQeI7YAsRBCwgW4hOwAKyhRgFLCBbSChgAdlC8gIWsP4KAi2WYARYYYUgoMroui8IqDLsAJyAKoN1YxBQZUxdGSTWLHaAXkCVcXVpaFD1Ax3Nm6QZCwAA";
+    let dotnet_bytes = decode_base64(dotnet_dynamic_b64)
+        .ok_or_else(|| ForgeError::runtime(599, "invalid base64"))?;
+    assert_eq!(
+        (dotnet_bytes[10] >> 1) & 3,
+        2,
+        "must be dynamic Huffman BTYPE=2"
+    );
+    let decoded = gzip_decompress(&dotnet_bytes).map_err(map_str)?;
+    let decoded_str = std::str::from_utf8(&decoded)
+        .map_err(|e| ForgeError::runtime(599, format!("invalid utf8: {e}")))?;
+    assert!(decoded_str.starts_with("FORGE Phase 17B dynamic Huffman verification payload: "));
+    assert_eq!(decoded.len(), 2841);
+
+    // Corrupt CRC32 and corrupt magic header must error cleanly
+    let mut bad_crc = gz.clone();
+    let last = bad_crc.len() - 5;
+    bad_crc[last] ^= 0xFF;
+    assert!(gzip_decompress(&bad_crc).is_err());
+
+    let bad_magic = [
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E,
+        0x0F, 0x10, 0x11,
+    ];
+    assert!(gzip_decompress(&bad_magic).is_err());
+    Ok(())
+}

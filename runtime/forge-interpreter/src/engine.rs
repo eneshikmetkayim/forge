@@ -9,15 +9,15 @@ use std::time::Duration;
 
 use forge_cil::{CilDecoder, DecodedInstruction, Instruction};
 use forge_corelib::{
-    ByRefTarget, CoreLibContext, CoreLibHost, CoreLibOutcome, CoreValue, ForgeDecimal,
+    ByRefTarget, CoreLibContext, CoreLibHost, CoreLibOutcome, CoreValue, ForgeBigInt, ForgeDecimal,
     HashSetBulkOp, MAX_DATETIME_TICKS, MIN_DATETIME_TICKS, STOPWATCH_FREQUENCY, UNIX_EPOCH_TICKS,
     apply_alignment, default_object_to_string as corelib_default_to_string,
     dispatch_builder_of_t_instance, dispatch_builder_of_t_static,
     dispatch_builtin_enumerator_instance, dispatch_collection_get_enumerator,
-    dispatch_concurrent_dict_get_enumerator, dispatch_concurrent_dict_keys_or_values,
-    dispatch_concurrent_dict_method, dispatch_concurrent_dict_newobj,
-    dispatch_dictionary_get_enumerator, dispatch_dictionary_keys_or_values,
-    dispatch_dictionary_method, dispatch_dictionary_newobj,
+    dispatch_compression_stream_newobj, dispatch_concurrent_dict_get_enumerator,
+    dispatch_concurrent_dict_keys_or_values, dispatch_concurrent_dict_method,
+    dispatch_concurrent_dict_newobj, dispatch_dictionary_get_enumerator,
+    dispatch_dictionary_keys_or_values, dispatch_dictionary_method, dispatch_dictionary_newobj,
     dispatch_dictionary_projection_collection, dispatch_enumerable_empty,
     dispatch_enumerable_range, dispatch_enumerable_repeat, dispatch_equality_comparer,
     dispatch_hash_set_method, dispatch_hash_set_newobj, dispatch_http_client_instance,
@@ -45,8 +45,9 @@ use forge_eh::{
 };
 use forge_foundation::{ForgeError, Result};
 use forge_gc::{
-    ArrayElementKind, EnumeratorKind, GcCycleReport, GcHeap, GcRef, GcStats, HeapObject,
-    LinqEnumeratorState, LinqSequenceKind, ManagedValue, MethodHandle, TaskState, TypeId,
+    ArrayElementKind, CompressionStreamKind, EnumeratorKind, GcCycleReport, GcHeap, GcRef, GcStats,
+    HeapObject, LinqEnumeratorState, LinqSequenceKind, ManagedValue, MethodHandle, TaskState,
+    TypeId,
 };
 use forge_interop::{
     PInvokeArg, PInvokeCharSet as InteropCharSet, PInvokeDispatcher, PInvokeError,
@@ -2408,6 +2409,33 @@ impl<'a, 'b> StepExec<'a, 'b> {
                         {
                             return Ok(());
                         }
+                        if member_ref.name == ".ctor"
+                            && tr.type_namespace == "System.IO.Compression"
+                            && matches!(tr.type_name, "GZipStream" | "DeflateStream")
+                        {
+                            let kind = if tr.type_name == "GZipStream" {
+                                CompressionStreamKind::GZip
+                            } else {
+                                CompressionStreamKind::Deflate
+                            };
+                            let is_level = matches!(
+                                sig.params.get(1),
+                                Some(ElementType::ValueType(tok))
+                                    if matches!(
+                                        self.state.types.resolve_type_token(*tok, self.metadata),
+                                        Ok(TypeId::COMPRESSION_LEVEL)
+                                    )
+                            );
+                            let core_args = try_pop_core_args(call_stack, sig.params.len())?;
+                            let outcome = self.run_corelib(call_stack, |ctx| {
+                                dispatch_compression_stream_newobj(
+                                    ctx, kind, is_level, &sig, &core_args,
+                                )
+                            })?;
+                            if self.apply_corelib_outcome(call_stack, outcome)? {
+                                return Ok(());
+                            }
+                        }
                         if member_ref.name == ".ctor" {
                             let core_args = try_pop_core_args(call_stack, sig.params.len())?;
                             let outcome = self.run_corelib(call_stack, |ctx| {
@@ -4393,6 +4421,14 @@ impl<'a, 'b> StepExec<'a, 'b> {
                         })?;
                         self.apply_corelib_outcome(call_stack, outcome)
                     }
+                    ("System", "Array", "Empty") => {
+                        let elem_ty = method_args.first().cloned().unwrap_or(ElementType::Object);
+                        let elem_kind = self.element_type_to_array_kind(&elem_ty)?;
+                        self.maybe_collect_garbage(call_stack, &[])?;
+                        let empty_arr = self.state.heap.alloc_array(elem_kind, 0)?;
+                        current_frame_mut(call_stack)?.push(Value::ObjectRef(empty_arr))?;
+                        Ok(true)
+                    }
                     ("System.Linq", "Enumerable", _) => {
                         let sig = MethodSig::parse(member_ref.signature)?;
                         self.execute_linq_method(
@@ -5299,6 +5335,8 @@ impl<'a, 'b> StepExec<'a, 'b> {
                     | TypeId::READONLY_SPAN_OF_T
                     | TypeId::SPAN_ENUMERATOR
                     | TypeId::READONLY_SPAN_ENUMERATOR
+                    | TypeId::JSON_ARRAY_ENUMERATOR
+                    | TypeId::JSON_OBJECT_ENUMERATOR
             ) {
                 Ok(Value::Null)
             } else {
@@ -6481,10 +6519,22 @@ impl<'a, 'b> StepExec<'a, 'b> {
         }
 
         let type_ref = self.metadata.type_ref(member_ref.class.row_index())?;
-        let full_type = if type_ref.type_namespace.is_empty() {
-            type_ref.type_name.to_owned()
+        let nested_qual = if type_ref.resolution_scope.table() == Some(TableId::TypeRef) {
+            Some(forge_cts::resolve_type_ref_qualified_name(
+                self.metadata,
+                member_ref.class,
+            )?)
         } else {
-            format!("{}.{}", type_ref.type_namespace, type_ref.type_name)
+            None
+        };
+        let (tr_namespace, tr_name): (&str, &str) = match nested_qual.as_ref() {
+            Some((ns, name)) => (ns.as_str(), name.as_str()),
+            None => (type_ref.type_namespace, type_ref.type_name),
+        };
+        let full_type = if tr_namespace.is_empty() {
+            tr_name.to_owned()
+        } else {
+            format!("{tr_namespace}.{tr_name}")
         };
 
         // Instance MemberRef intrinsics (`System.Object`, `System.String`, `System.Exception`,
@@ -7058,8 +7108,8 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 let outcome = self.run_corelib(call_stack, |ctx| {
                     dispatch_instance_method(
                         ctx,
-                        type_ref.type_namespace,
-                        type_ref.type_name,
+                        tr_namespace,
+                        tr_name,
                         member_ref.name,
                         &sig,
                         receiver,
@@ -8407,6 +8457,9 @@ impl<'a, 'b> StepExec<'a, 'b> {
                     | TypeId::STRING_COMPARISON
                     | TypeId::STRING_SPLIT_OPTIONS
                     | TypeId::MIDPOINT_ROUNDING
+                    | TypeId::JSON_VALUE_KIND
+                    | TypeId::COMPRESSION_MODE
+                    | TypeId::COMPRESSION_LEVEL
             )
         {
             return Some(ty_id);
@@ -8425,6 +8478,11 @@ impl<'a, 'b> StepExec<'a, 'b> {
                             | TypeId::TIME_SPAN
                             | TypeId::GUID
                             | TypeId::DEFAULT_INTERPOLATED_STRING_HANDLER
+                            | TypeId::BIG_INTEGER
+                            | TypeId::JSON_ELEMENT
+                            | TypeId::JSON_PROPERTY
+                            | TypeId::JSON_ARRAY_ENUMERATOR
+                            | TypeId::JSON_OBJECT_ENUMERATOR
                     ) {
                         return true;
                     }
@@ -8522,6 +8580,38 @@ impl<'a, 'b> StepExec<'a, 'b> {
                             let r = self.state.heap.alloc_guid([0u8; 16])?;
                             return Ok(Value::ObjectRef(r));
                         }
+                        TypeId::BIG_INTEGER => {
+                            let r = self.state.heap.alloc_bigint(0, Vec::new())?;
+                            return Ok(Value::ObjectRef(r));
+                        }
+                        TypeId::JSON_ELEMENT => {
+                            let r = self.state.heap.alloc_json_element(None, 0)?;
+                            return Ok(Value::ObjectRef(r));
+                        }
+                        TypeId::JSON_PROPERTY => {
+                            let r = self
+                                .state
+                                .heap
+                                .alloc_json_property(None, String::new(), 0)?;
+                            return Ok(Value::ObjectRef(r));
+                        }
+                        TypeId::JSON_ARRAY_ENUMERATOR => {
+                            let r = self
+                                .state
+                                .heap
+                                .alloc_json_array_enumerator(None, Vec::new())?;
+                            return Ok(Value::ObjectRef(r));
+                        }
+                        TypeId::JSON_OBJECT_ENUMERATOR => {
+                            let r = self
+                                .state
+                                .heap
+                                .alloc_json_object_enumerator(None, Vec::new())?;
+                            return Ok(Value::ObjectRef(r));
+                        }
+                        TypeId::JSON_DOCUMENT_OPTIONS => {
+                            return Ok(Value::Null);
+                        }
                         TypeId::DEFAULT_INTERPOLATED_STRING_HANDLER => {
                             let r = self.state.heap.alloc_interpolated_string_handler(0)?;
                             return Ok(Value::ObjectRef(r));
@@ -8552,7 +8642,10 @@ impl<'a, 'b> StepExec<'a, 'b> {
                         | TypeId::STRING_SPLIT_OPTIONS
                         | TypeId::MIDPOINT_ROUNDING
                         | TypeId::BOUNDED_CHANNEL_FULL_MODE
-                        | TypeId::TASK_CREATION_OPTIONS => {
+                        | TypeId::TASK_CREATION_OPTIONS
+                        | TypeId::JSON_VALUE_KIND
+                        | TypeId::COMPRESSION_MODE
+                        | TypeId::COMPRESSION_LEVEL => {
                             return Ok(Value::I32(0));
                         }
                         _ if tok.table() == Some(TableId::TypeDef)
@@ -10284,12 +10377,46 @@ impl<'a, 'b> StepExec<'a, 'b> {
         match (iface_def, method_name) {
             (TypeId::IDISPOSABLE, "Dispose") => match self.state.heap.get(recv_ref)? {
                 HeapObject::MemoryStream { .. }
+                | HeapObject::CompressionStream { .. }
                 | HeapObject::StreamWriter { .. }
                 | HeapObject::StreamReader { .. } => {
                     let outcome = self.run_corelib(call_stack, |ctx| {
                         dispose_managed_stream_object(ctx, recv_ref)
                     })?;
                     let _ = self.apply_corelib_outcome(call_stack, outcome)?;
+                    Ok(true)
+                }
+                HeapObject::JsonDocument { .. } => {
+                    if let HeapObject::JsonDocument { disposed, .. } =
+                        self.state.heap.get_mut(recv_ref)?
+                    {
+                        *disposed = true;
+                    }
+                    Ok(true)
+                }
+                HeapObject::Sha256 { .. } => {
+                    if let HeapObject::Sha256 { disposed } = self.state.heap.get_mut(recv_ref)? {
+                        *disposed = true;
+                    }
+                    Ok(true)
+                }
+                HeapObject::HmacSha256 { .. } => {
+                    if let HeapObject::HmacSha256 { key, disposed } =
+                        self.state.heap.get_mut(recv_ref)?
+                    {
+                        for b in key.iter_mut() {
+                            *b = 0;
+                        }
+                        *disposed = true;
+                    }
+                    Ok(true)
+                }
+                HeapObject::RandomNumberGenerator { .. } => {
+                    if let HeapObject::RandomNumberGenerator { disposed } =
+                        self.state.heap.get_mut(recv_ref)?
+                    {
+                        *disposed = true;
+                    }
                     Ok(true)
                 }
                 HeapObject::CancellationTokenSource { .. } => {
@@ -11621,6 +11748,9 @@ impl LinqDriverHost for EngineLinqHost<'_, '_> {
                 HeapObject::String(s) => Ok(s),
                 HeapObject::Decimal { lo, mid, hi, flags } => {
                     Ok(ForgeDecimal::from_raw(lo, mid, hi, flags).format_invariant())
+                }
+                HeapObject::BigInteger { sign, limbs } => {
+                    Ok(ForgeBigInt::from_parts(sign, limbs).to_decimal_string())
                 }
                 HeapObject::DateTime { ticks, kind } => Ok(format_datetime(ticks, kind, None)),
                 HeapObject::TimeSpan { ticks } => Ok(format_timespan(ticks)),

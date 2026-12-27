@@ -41,8 +41,11 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+mod bigint;
 mod collections;
+mod compression;
 mod console;
+mod crypto;
 mod datetime;
 mod decimal;
 mod dictionary;
@@ -82,6 +85,7 @@ use forge_gc::{ArrayElementKind, GcHeap, GcRef, ManagedValue, TypeId};
 use forge_metadata::{ElementType, MetadataToken, MethodSig};
 use forge_threading::{ManagedThreadId, MonitorTable};
 
+pub use bigint::ForgeBigInt;
 pub use collections::{
     HashSetBulkOp, apply_hash_set_bulk_op, dispatch_concurrent_dict_get_enumerator,
     dispatch_concurrent_dict_keys_or_values, dispatch_concurrent_dict_method,
@@ -89,6 +93,11 @@ pub use collections::{
     dispatch_queue_method, dispatch_queue_newobj, dispatch_stack_method, dispatch_stack_newobj,
     find_concurrent_dict_key,
 };
+pub use compression::{
+    crc32, deflate_raw, dispatch_compression_stream_newobj, gzip_compress, gzip_decompress,
+    inflate_raw,
+};
+pub use crypto::{fixed_time_equals, hmac_sha256, sha256};
 pub use datetime::{
     MAX_DATETIME_TICKS, MIN_DATETIME_TICKS, UNIX_EPOCH_TICKS, format_datetime, format_timespan,
 };
@@ -672,6 +681,24 @@ pub fn dispatch_newobj(
     args: &[CoreValue],
 ) -> Result<CoreLibOutcome> {
     match (namespace, type_name) {
+        ("System", "String") => match sig.params.as_slice() {
+            [ElementType::Char, ElementType::I4] => {
+                let ch_raw = require_arg(args, 0)?.expect_i32("String..ctor(char, int)")?;
+                let count = require_arg(args, 1)?.expect_i32("String..ctor(char, int)")?;
+                let Ok(cnt) = usize::try_from(count) else {
+                    return Ok(CoreLibOutcome::throw(
+                        BuiltInExceptionKind::ArgumentOutOfRangeException,
+                    ));
+                };
+                let ch = char::from_u32(u32::from(u16::try_from(ch_raw & 0xFFFF).unwrap_or(0)))
+                    .unwrap_or(char::REPLACEMENT_CHARACTER);
+                let text: String = core::iter::repeat_n(ch, cnt).collect();
+                ctx.maybe_gc(&[])?;
+                let s = ctx.heap.alloc_string(text)?;
+                Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(s))))
+            }
+            _ => Ok(CoreLibOutcome::NotHandled),
+        },
         ("System.Text", "StringBuilder") => string_builder::dispatch_ctor(ctx, sig, args),
         ("System.Net.Http", "HttpClient") => http::dispatch_http_client_ctor(ctx, sig, args),
         ("System", "Decimal") => decimal::dispatch_ctor(ctx, sig, args),
@@ -690,6 +717,25 @@ pub fn dispatch_newobj(
             task::dispatch_cancellation_token_ctor(ctx, sig, args)
         }
         ("System.Threading.Tasks", "ValueTask") => task::dispatch_value_task_ctor(ctx, sig, args),
+        ("System.Numerics", "BigInteger") => bigint::dispatch_ctor(ctx, sig, args),
+        ("System.Security.Cryptography", "HMACSHA256") => {
+            crypto::dispatch_hmac_sha256_ctor(ctx, sig, args)
+        }
+        ("System", "Random") => crypto::dispatch_random_ctor(ctx, sig, args),
+        ("System.IO.Compression", "GZipStream") => dispatch_compression_stream_newobj(
+            ctx,
+            forge_gc::CompressionStreamKind::GZip,
+            false,
+            sig,
+            args,
+        ),
+        ("System.IO.Compression", "DeflateStream") => dispatch_compression_stream_newobj(
+            ctx,
+            forge_gc::CompressionStreamKind::Deflate,
+            false,
+            sig,
+            args,
+        ),
         _ => Ok(CoreLibOutcome::NotHandled),
     }
 }
@@ -818,6 +864,7 @@ pub fn dispatch_instance_method(
                     if matches!(
                         ctx.heap.get(r)?,
                         forge_gc::HeapObject::MemoryStream { .. }
+                            | forge_gc::HeapObject::CompressionStream { .. }
                             | forge_gc::HeapObject::StreamWriter { .. }
                             | forge_gc::HeapObject::StreamReader { .. }
                     ) =>
@@ -825,9 +872,32 @@ pub fn dispatch_instance_method(
                     dispose_managed_stream_object(ctx, r)
                 }
                 CoreValue::ObjectRef(r)
+                    if matches!(ctx.heap.get(r)?, forge_gc::HeapObject::JsonDocument { .. }) =>
+                {
+                    if let forge_gc::HeapObject::JsonDocument { disposed, .. } =
+                        ctx.heap.get_mut(r)?
+                    {
+                        *disposed = true;
+                    }
+                    Ok(CoreLibOutcome::Returned(None))
+                }
+                CoreValue::ObjectRef(r)
                     if matches!(
                         ctx.heap.get(r)?,
-                        forge_gc::HeapObject::HttpClient { .. }
+                        forge_gc::HeapObject::Sha256 { .. }
+                            | forge_gc::HeapObject::HmacSha256 { .. }
+                            | forge_gc::HeapObject::RandomNumberGenerator { .. }
+                    ) =>
+                {
+                    crypto::dispose_crypto_object(ctx, r)?;
+                    Ok(CoreLibOutcome::Returned(None))
+                }
+                CoreValue::ObjectRef(r)
+                    if matches!(
+                        ctx.heap.get(r)?,
+                        forge_gc::HeapObject::JsonArrayEnumerator { .. }
+                            | forge_gc::HeapObject::JsonObjectEnumerator { .. }
+                            | forge_gc::HeapObject::HttpClient { .. }
                             | forge_gc::HeapObject::HttpResponseMessage { .. }
                             | forge_gc::HeapObject::Instance {
                                 type_id: TypeId::HTTP_CONTENT,
@@ -857,9 +927,67 @@ pub fn dispatch_instance_method(
         ("System.Text", "Encoding" | "UTF8Encoding" | "ASCIIEncoding") => {
             encoding::dispatch_encoding_instance(ctx, method_name, sig, receiver, args)
         }
-        ("System.IO", "MemoryStream" | "Stream") => {
+        ("System.IO", "MemoryStream" | "Stream")
+        | ("System.IO.Compression", "GZipStream" | "DeflateStream") => {
             streams::dispatch_memory_stream_instance(ctx, method_name, sig, receiver, args)
         }
+        ("System.Numerics", "BigInteger") => {
+            bigint::dispatch_instance(ctx, method_name, sig, receiver, args)
+        }
+        ("System.Text.Json", "JsonDocument") => {
+            json::dispatch_json_document_instance(ctx, method_name, sig, receiver, args)
+        }
+        ("System.Text.Json", "JsonElement") => {
+            json::dispatch_json_element_instance(ctx, method_name, sig, receiver, args)
+        }
+        ("System.Text.Json", "JsonProperty") => {
+            json::dispatch_json_property_instance(ctx, method_name, sig, receiver, args)
+        }
+        ("System.Text.Json", "JsonElement+ArrayEnumerator") => {
+            json::dispatch_json_array_enumerator_instance(ctx, method_name, sig, receiver)
+        }
+        ("System.Text.Json", "JsonElement+ObjectEnumerator") => {
+            json::dispatch_json_object_enumerator_instance(ctx, method_name, sig, receiver)
+        }
+        (
+            "System.Security.Cryptography",
+            "SHA256" | "HMACSHA256" | "HMAC" | "KeyedHashAlgorithm" | "HashAlgorithm",
+        ) => crypto::dispatch_hash_algorithm_instance(ctx, method_name, sig, receiver, args),
+        ("System.Security.Cryptography", "RandomNumberGenerator") => {
+            crypto::dispatch_rng_instance(ctx, method_name, sig, receiver, args)
+        }
+        ("System", "Random") => {
+            crypto::dispatch_random_instance(ctx, method_name, sig, receiver, args)
+        }
+        ("System", "Array") if method_name == "Clone" && sig.params.is_empty() => match receiver {
+            CoreValue::Null => Ok(CoreLibOutcome::throw(
+                BuiltInExceptionKind::NullReferenceException,
+            )),
+            CoreValue::ObjectRef(arr_ref) => {
+                let (kind, cloned_elems) = match ctx.heap.get(arr_ref)? {
+                    forge_gc::HeapObject::Array {
+                        element_kind,
+                        elements,
+                    } => (*element_kind, elements.clone()),
+                    other => {
+                        return Err(ForgeError::runtime(
+                            506,
+                            format!(
+                                "System.Array::Clone expected array, found {}",
+                                other.runtime_type_id()
+                            ),
+                        ));
+                    }
+                };
+                ctx.maybe_gc(&[arr_ref])?;
+                let copy = ctx.heap.alloc_array_with_elements(kind, cloned_elems)?;
+                Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(copy))))
+            }
+            other => Err(ForgeError::runtime(
+                509,
+                format!("System.Array::Clone expected array ref, found {other}"),
+            )),
+        },
         ("System.IO", "StreamWriter" | "TextWriter") => {
             streams::dispatch_stream_writer_instance(ctx, method_name, sig, receiver, args)
         }
@@ -936,6 +1064,7 @@ pub fn dispatch_instance_method(
 /// # Errors
 ///
 /// Returns a [`ForgeError`] if argument types mismatch or host/heap operations fail.
+#[allow(clippy::too_many_lines)]
 pub fn dispatch_static_method(
     ctx: &mut CoreLibContext<'_>,
     namespace: &str,
@@ -1030,6 +1159,23 @@ pub fn dispatch_static_method(
         ("System.Text.RegularExpressions", "Match") => {
             regex::dispatch_match_static(ctx, method_name, sig)
         }
+        ("System.Numerics", "BigInteger") => bigint::dispatch_static(ctx, method_name, sig, args),
+        ("System.Text.Json", "JsonDocument") => {
+            json::dispatch_json_document_static(ctx, method_name, sig, args)
+        }
+        ("System.Security.Cryptography", "SHA256") => {
+            crypto::dispatch_sha256_static(ctx, method_name, sig, args)
+        }
+        ("System.Security.Cryptography", "HMACSHA256") => {
+            crypto::dispatch_hmac_sha256_static(ctx, method_name, sig, args)
+        }
+        ("System.Security.Cryptography", "CryptographicOperations") => {
+            crypto::dispatch_crypto_ops_static(ctx, method_name, sig, args)
+        }
+        ("System.Security.Cryptography", "RandomNumberGenerator") => {
+            crypto::dispatch_rng_static(ctx, method_name, sig, args)
+        }
+        ("System", "Random") => crypto::dispatch_random_static(ctx, method_name, sig, args),
         _ => Ok(CoreLibOutcome::NotHandled),
     }
 }

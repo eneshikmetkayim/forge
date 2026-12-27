@@ -7,9 +7,10 @@ use std::time::Instant;
 use forge_foundation::{ForgeError, Result};
 
 use crate::types::{
-    ArrayElementKind, EncodingKind, EnumeratorKind, GcRef, HeapObject, LinqEnumeratorState,
-    LinqSequenceKind, ManagedValue, MethodHandle, RegexGroupData, SpanBacking, StreamWriterTarget,
-    TaskState, TypeId,
+    ArrayElementKind, CompressionModeKind, CompressionStreamKind, EncodingKind, EnumeratorKind,
+    GcRef, HeapObject, JsonDomNode, LinqEnumeratorState, LinqSequenceKind, ManagedValue,
+    MethodHandle, RandomStateKind, RegexGroupData, SpanBacking, StreamWriterTarget, TaskState,
+    TypeId,
 };
 
 /// Default maximum number of live objects allowed in [`GcHeap`].
@@ -1758,6 +1759,168 @@ impl GcHeap {
         })
     }
 
+    /// Allocates a managed `System.Numerics.BigInteger` value on the heap.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_bigint(&mut self, sign: i8, limbs: Vec<u32>) -> Result<GcRef> {
+        self.alloc(HeapObject::BigInteger { sign, limbs })
+    }
+
+    /// Reads `(sign, limbs)` from the `System.Numerics.BigInteger` referenced by `r`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or not a [`HeapObject::BigInteger`].
+    pub fn get_bigint(&self, r: GcRef) -> Result<(i8, &[u32])> {
+        match self.get(r)? {
+            HeapObject::BigInteger { sign, limbs } => Ok((*sign, limbs.as_slice())),
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a System.Numerics.BigInteger"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Allocates a managed `System.Text.Json.JsonDocument`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_json_document(&mut self, nodes: Vec<JsonDomNode>, root: usize) -> Result<GcRef> {
+        self.alloc(HeapObject::JsonDocument {
+            nodes,
+            root,
+            disposed: false,
+        })
+    }
+
+    /// Allocates a managed `System.Text.Json.JsonElement`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_json_element(&mut self, doc: Option<GcRef>, node_index: usize) -> Result<GcRef> {
+        self.alloc(HeapObject::JsonElement { doc, node_index })
+    }
+
+    /// Allocates a managed `System.Text.Json.JsonProperty`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_json_property(
+        &mut self,
+        doc: Option<GcRef>,
+        name: String,
+        value_index: usize,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::JsonProperty {
+            doc,
+            name,
+            value_index,
+        })
+    }
+
+    /// Allocates a managed `System.Text.Json.JsonElement+ArrayEnumerator`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_json_array_enumerator(
+        &mut self,
+        doc: Option<GcRef>,
+        elements: Vec<usize>,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::JsonArrayEnumerator {
+            doc,
+            elements,
+            cursor: -1,
+        })
+    }
+
+    /// Allocates a managed `System.Text.Json.JsonElement+ObjectEnumerator`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_json_object_enumerator(
+        &mut self,
+        doc: Option<GcRef>,
+        properties: Vec<(String, usize)>,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::JsonObjectEnumerator {
+            doc,
+            properties,
+            cursor: -1,
+        })
+    }
+
+    /// Allocates a managed `System.Security.Cryptography.SHA256` instance.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_sha256(&mut self) -> Result<GcRef> {
+        self.alloc(HeapObject::Sha256 { disposed: false })
+    }
+
+    /// Allocates a managed `System.Security.Cryptography.HMACSHA256` instance.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_hmac_sha256(&mut self, key: Vec<u8>) -> Result<GcRef> {
+        self.alloc(HeapObject::HmacSha256 {
+            key,
+            disposed: false,
+        })
+    }
+
+    /// Allocates a managed `System.Security.Cryptography.RandomNumberGenerator` instance.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_rng(&mut self) -> Result<GcRef> {
+        self.alloc(HeapObject::RandomNumberGenerator { disposed: false })
+    }
+
+    /// Allocates a managed `System.Random` instance.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_random(&mut self, kind: RandomStateKind) -> Result<GcRef> {
+        self.alloc(HeapObject::Random { kind })
+    }
+
+    /// Allocates a managed `System.IO.Compression.GZipStream` or `DeflateStream`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_compression_stream(
+        &mut self,
+        kind: CompressionStreamKind,
+        mode: CompressionModeKind,
+        base_stream: GcRef,
+        leave_open: bool,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::CompressionStream {
+            kind,
+            mode,
+            base_stream,
+            leave_open,
+            write_buffer: Vec::new(),
+            decoded_buffer: None,
+            read_pos: 0,
+            closed: false,
+        })
+    }
+
     /// Allocates a managed `System.IO.StreamWriter`.
     ///
     /// # Errors
@@ -2271,7 +2434,24 @@ impl GcHeap {
             | HeapObject::Regex { .. }
             | HeapObject::RegexMatch { .. }
             | HeapObject::RegexGroup { .. }
-            | HeapObject::RegexGroupCollection { .. } => {}
+            | HeapObject::RegexGroupCollection { .. }
+            | HeapObject::BigInteger { .. }
+            | HeapObject::JsonDocument { .. }
+            | HeapObject::Sha256 { .. }
+            | HeapObject::HmacSha256 { .. }
+            | HeapObject::RandomNumberGenerator { .. }
+            | HeapObject::Random { .. } => {}
+            HeapObject::JsonElement { doc, .. }
+            | HeapObject::JsonProperty { doc, .. }
+            | HeapObject::JsonArrayEnumerator { doc, .. }
+            | HeapObject::JsonObjectEnumerator { doc, .. } => {
+                if let Some(d) = doc {
+                    out.push(*d);
+                }
+            }
+            HeapObject::CompressionStream { base_stream, .. } => {
+                out.push(*base_stream);
+            }
             HeapObject::StreamWriter { target, .. } => {
                 if let StreamWriterTarget::MemoryStream { stream, .. } = target {
                     out.push(*stream);
