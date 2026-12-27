@@ -6,7 +6,7 @@ This file defines mandatory engineering, architectural, and workflow rules for a
 
 All work MUST respect the accepted Architecture Decision Records in `architecture/DECISIONS.md`:
 
-- **ADR-001 (Repository & GitHub):** Local `G:\Repos\forge` (ReFS Dev Drive), GitHub `eneshikmetkayim/forge` (Private).
+- **ADR-001 (Repository & GitHub):** Local `G:\Repos\forge` (ReFS Dev Drive), GitHub `eneshikmetkayim/forge` (currently Public; visibility transition recorded by ADR-006).
 - **ADR-002 (License):** Dual **MIT / Apache-2.0** (`LICENSE`, `LICENSE-MIT`, `LICENSE-APACHE`).
 - **ADR-003 (Reference Runtime & First Vertical Slice):** Target reference runtime is **`.NET 10 LTS`** with **ECMA-335 6th Edition** as the normative specification. Vertical slices `VS-001..VS-007` are verified via automated differential testing against `.NET 10 LTS`.
 - **ADR-004 (Windows 11 Native & Desktop UI Backend):** Use `windows-rs` (`0.101.x`) for Win32, COM, Direct2D, DirectWrite, DXGI, and Windows Composition. For the Phase 9 desktop UI framework, build a **custom Direct2D / DirectWrite rendering & Fluent 2 engine**. **DO NOT** introduce WinUI 3 or `windows-reactor`.
@@ -21,7 +21,7 @@ All work MUST respect the accepted Architecture Decision Records in `architectur
 5. **No Runtime-to-UI Coupling:** Core runtime crates (`runtime/`) MUST NOT depend on desktop UI crates (`desktop/`).
 6. **Acyclic 6-Layer Crate Graph:** Dependencies across the 6 workspace layers (`crates` → `platforms` → `runtime` / `frameworks` → `desktop` / `tools`) MUST remain a strict DAG with zero circular dependencies. See `architecture/diagrams/crate-dependency-graph.md`.
 7. **No Speculative Placeholder Crates:** Do NOT create empty or stub crates for future phases. Only add crates required by the active vertical slice.
-8. **Honest Compatibility Reporting:** Never claim unimplemented .NET features or compatibility levels as completed. Current verified compatibility across L1–L4 is **0% (not yet started)** until backed by passing automated tests.
+8. **Honest Compatibility Reporting:** Never claim unimplemented .NET features or compatibility levels as completed. Use `docs/COMPATIBILITY.md` as the canonical compatibility matrix. L1 and L2 have verified, explicitly partial subsets; neither level is fully compatible. L3 is not started (0%). L4 remains 0% for full-level compatibility, although specific custom Tier 1/Tier 2 JIT subsets are verified. Only automated differential tests against the pinned `.NET 10 LTS` reference count as compatibility evidence.
 
 ## 3. Crate Boundaries & Safety Rules
 
