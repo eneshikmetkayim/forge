@@ -1,6 +1,6 @@
 # FORGE Project Vision
 
-**FORGE is an open-source effort to build a Windows developer platform with Rust at its foundation.**
+**FORGE is a source-available effort to build a Windows developer platform with Rust at its foundation.**
 
 The project brings together native Windows desktop development, Rust application and service frameworks, an independently implemented managed runtime, and the tools that support the development lifecycle.
 
