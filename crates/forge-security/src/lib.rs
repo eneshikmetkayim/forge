@@ -58,6 +58,7 @@ pub mod kdf;
 pub mod password;
 pub mod seal;
 pub mod secret;
+pub mod totp;
 
 use forge_foundation::{ErrorCode, ErrorDomain};
 
@@ -78,6 +79,12 @@ pub use seal::{
     SEAL_VERSION_V1, SealBox,
 };
 pub use secret::{REDACTED_PLACEHOLDER, SecretBytes, SecretString, ct_eq_bytes};
+pub use totp::{
+    DEFAULT_TOTP_PERIOD_SECS, DEFAULT_TOTP_SKEW_STEPS, MAX_OTP_DIGITS, MAX_RECOVERY_CODE_COUNT,
+    MIN_OTP_DIGITS, MIN_RECOVERY_SEED_LEN, OtpAlgorithm, ProvisioningUri, RecoveryCodeSet,
+    TotpAuthenticator, TotpConfig, TotpReplayGuard, decode_base32, encode_base32,
+    encode_base32_nopad,
+};
 pub use zeroize::Zeroizing;
 
 /// Error code for an invalid cryptographic key length or initialization failure.
@@ -97,3 +104,18 @@ pub const ERR_SECURITY_INVALID_PASSWORD_HASH: ErrorCode =
 /// Error code when authenticated decryption fails tag, version, or integrity verification.
 pub const ERR_SECURITY_AUTHENTICATION_FAILED: ErrorCode =
     ErrorCode::new(ErrorDomain::Foundation, 1004);
+
+/// Error code for malformed or non-canonical RFC 4648 Base32 input.
+pub const ERR_SECURITY_INVALID_BASE32: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 1005);
+
+/// Error code for invalid HOTP/TOTP configuration parameters.
+pub const ERR_SECURITY_INVALID_OTP_CONFIG: ErrorCode =
+    ErrorCode::new(ErrorDomain::Foundation, 1006);
+
+/// Error code for malformed `otpauth://` provisioning URI input.
+pub const ERR_SECURITY_INVALID_PROVISIONING_URI: ErrorCode =
+    ErrorCode::new(ErrorDomain::Foundation, 1007);
+
+/// Error code for invalid MFA recovery code generation or salt parameters.
+pub const ERR_SECURITY_INVALID_RECOVERY_CODE_PARAMS: ErrorCode =
+    ErrorCode::new(ErrorDomain::Foundation, 1008);

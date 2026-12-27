@@ -51,15 +51,18 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod abac;
 pub mod api_key;
 pub mod base64url;
 pub mod clock;
 pub mod jwt;
 pub mod keyring;
 pub mod policy;
+pub mod session;
 
 use forge_foundation::{ErrorCode, ErrorDomain};
 
+pub use abac::{AbacEngine, AbacPolicy, AuthzDecision, AuthzRequest, Condition, PolicyEffect};
 pub use api_key::{API_KEY_HEADER, ApiKeyRecord, ApiKeyRegistry, AuthPrincipal};
 pub use base64url::{decode_base64url, encode_base64url};
 pub use clock::{AuthClock, ManualAuthClock, SystemAuthClock};
@@ -71,6 +74,9 @@ pub use keyring::{Hs256KeyRing, KeyRingJwtValidator};
 pub use policy::{
     AuthPolicy, AuthRejection, WWW_AUTHENTICATE_BEARER, authorize_authorization_header,
     authorize_request,
+};
+pub use session::{
+    IssuedRefreshToken, RefreshTokenStore, ReuseBreachEvent, RotatedRefreshToken, SessionConfig,
 };
 
 /// Error code for an invalid or empty HS256 signing key.
@@ -87,6 +93,20 @@ pub const ERR_AUTH_UNAUTHORIZED: ErrorCode = ErrorCode::new(ErrorDomain::Foundat
 
 /// Error code for HTTP `403 Forbidden` authorization failures.
 pub const ERR_AUTH_FORBIDDEN: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 1204);
+
+/// Error code emitted when an already-rotated refresh token is replayed,
+/// triggering automatic revocation of the entire token family.
+pub const ERR_AUTH_TOKEN_REUSE_DETECTED: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 1205);
+
+/// Error code for invalid refresh-token [`SessionConfig`] parameters.
+pub const ERR_AUTH_INVALID_SESSION_CONFIG: ErrorCode =
+    ErrorCode::new(ErrorDomain::Foundation, 1206);
+
+/// Error code for unknown, expired, or revoked refresh tokens.
+pub const ERR_AUTH_REFRESH_TOKEN_INVALID: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 1207);
+
+/// Error code when refresh-token rotation requests scopes exceeding parent scopes.
+pub const ERR_AUTH_SCOPE_ESCALATION: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 1208);
 
 #[cfg(test)]
 mod tests {

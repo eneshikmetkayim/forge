@@ -53,6 +53,8 @@
 mod de;
 /// Thread-safe live-reloading options monitor (`OptionsMonitor<T>`).
 pub mod options;
+/// Layered configuration profiles, secret-key redaction, and secret-safe diffs.
+pub mod profile;
 
 use core::fmt;
 use core::str::FromStr;
@@ -66,6 +68,11 @@ use serde_json::Value;
 
 use crate::de::{ConfigNode, deserialize_node};
 pub use crate::options::{ERR_OPTIONS_VALIDATION, OptionsMonitor, OptionsSubscription};
+pub use crate::profile::{
+    ConfigDiffEntry, ConfigDiffKind, ConfigProfile, DEFAULT_SECRET_PATTERNS, LAYER_DEFAULT,
+    LAYER_ENV, LAYER_OVERRIDE, LAYER_PROFILE, LayeredConfig, RedactedEntry, RedactedSnapshot,
+    SecretKeyPolicy, diff_layers,
+};
 
 /// Replacement string used for redacted sensitive configuration values.
 pub const REDACTED_VALUE: &str = "[REDACTED]";
@@ -414,7 +421,7 @@ impl fmt::Debug for ConfigRoot {
     }
 }
 
-fn normalize_key(key: &str) -> String {
+pub(crate) fn normalize_key(key: &str) -> String {
     key.trim()
         .trim_matches(':')
         .split(':')
@@ -424,7 +431,7 @@ fn normalize_key(key: &str) -> String {
         .join(":")
 }
 
-fn clean_canonical_key(key: &str) -> String {
+pub(crate) fn clean_canonical_key(key: &str) -> String {
     key.trim()
         .trim_matches(':')
         .split(':')
