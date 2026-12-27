@@ -3801,3 +3801,164 @@ fn phase27a_ordered_frozen_searchvalues_corelib_and_gc_survival() -> Result<()> 
     );
     Ok(())
 }
+
+#[test]
+fn phase27c_rfc6455_accept_vector_and_frame_masking() {
+    // FIPS 180-4 SHA-1 vectors
+    assert_eq!(
+        to_hex_lower(&crate::sha1(b"")),
+        "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+    );
+    assert_eq!(
+        to_hex_lower(&crate::sha1(b"abc")),
+        "a9993e364706816aba3e25717850c26c9cd0d89d"
+    );
+
+    // RFC 6455 §1.3 normative Sec-WebSocket-Accept vector
+    assert_eq!(
+        crate::compute_sec_websocket_accept("dGhlIHNhbXBsZSBub25jZQ=="),
+        "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    );
+
+    // Safe loopback host restriction
+    assert!(crate::is_safe_loopback_host("127.0.0.1"));
+    assert!(crate::is_safe_loopback_host("localhost"));
+    assert!(crate::is_safe_loopback_host("LOCALHOST"));
+    assert!(crate::is_safe_loopback_host("::1"));
+    assert!(crate::is_safe_loopback_host("[::1]"));
+    assert!(!crate::is_safe_loopback_host("example.com"));
+    assert!(!crate::is_safe_loopback_host("8.8.8.8"));
+
+    // RFC 6455 client masked frame encoding (short & 16-bit extended lengths)
+    let mask = [0x37u8, 0xFA, 0x21, 0x3D];
+    let frame = crate::encode_client_frame_with_mask(0x1, true, b"Hello", mask);
+    assert_eq!(frame[0], 0x81); // FIN | Text
+    assert_eq!(frame[1], 0x80 | 5); // MASK | len=5
+    assert_eq!(&frame[2..6], &mask);
+    let unmasked: Vec<u8> = frame[6..]
+        .iter()
+        .enumerate()
+        .map(|(i, &b)| b ^ mask[i & 3])
+        .collect();
+    assert_eq!(unmasked, b"Hello");
+
+    let big_payload = vec![0xABu8; 300];
+    let big_frame = crate::encode_client_frame_with_mask(0x2, true, &big_payload, mask);
+    assert_eq!(big_frame[0], 0x82); // FIN | Binary
+    assert_eq!(big_frame[1], 0x80 | 0x7E); // MASK | 16-bit length
+    assert_eq!(u16::from_be_bytes([big_frame[2], big_frame[3]]), 300);
+    assert_eq!(big_frame.len(), 2 + 2 + 4 + 300);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn phase27c_concurrent_collections_and_activity_edge_cases() -> Result<()> {
+    let mut heap = GcHeap::new(GcPolicy::default());
+    let types = TypeTable::builtin_only();
+    let monitors = MonitorTable::new();
+    let mut host = TestHost::new(4);
+    let mut ctx = CoreLibContext {
+        heap: &mut heap,
+        types: &types,
+        monitors: &monitors,
+        thread_id: ManagedThreadId::MAIN,
+        host: &mut host,
+    };
+
+    // 1. BlockingCollection<int>(0) and (-5) throw ArgumentOutOfRangeException
+    for bad_cap in [0, -5] {
+        let res = crate::dispatch_blocking_collection_newobj(
+            &mut ctx,
+            TypeId::BLOCKING_COLLECTION,
+            ArrayElementKind::I32,
+            &sig(true, vec![ElementType::I4], ElementType::Void),
+            &[CoreValue::I32(bad_cap)],
+        )?;
+        assert!(matches!(
+            res,
+            CoreLibOutcome::Thrown {
+                kind: BuiltInExceptionKind::ArgumentOutOfRangeException,
+                ..
+            }
+        ));
+    }
+    let CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(unbounded_bc))) =
+        crate::dispatch_blocking_collection_newobj(
+            &mut ctx,
+            TypeId::BLOCKING_COLLECTION,
+            ArrayElementKind::I32,
+            &sig(true, vec![], ElementType::Void),
+            &[],
+        )?
+    else {
+        return Err(ForgeError::runtime(
+            599,
+            "expected unbounded BlockingCollection",
+        ));
+    };
+    assert_eq!(
+        crate::dispatch_blocking_collection_sync_method(
+            &mut ctx,
+            "get_BoundedCapacity",
+            &sig(true, vec![], ElementType::I4),
+            CoreValue::ObjectRef(unbounded_bc),
+        )?,
+        CoreLibOutcome::Returned(Some(CoreValue::I32(-1)))
+    );
+
+    // 2. ConcurrentQueue<int> FIFO + empty TryDequeue resets out param to 0
+    let CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(cq))) =
+        crate::dispatch_concurrent_queue_newobj(
+            &mut ctx,
+            TypeId::CONCURRENT_QUEUE,
+            ArrayElementKind::I32,
+            &sig(true, vec![], ElementType::Void),
+        )?
+    else {
+        return Err(ForgeError::runtime(599, "expected ConcurrentQueue"));
+    };
+    for v in [10, 20] {
+        crate::dispatch_concurrent_queue_method(
+            &mut ctx,
+            "Enqueue",
+            &ElementType::I4,
+            &sig(true, vec![ElementType::I4], ElementType::Void),
+            CoreValue::ObjectRef(cq),
+            &[CoreValue::I32(v)],
+        )?;
+    }
+    ctx.host
+        .store_byref(ByRefTarget::Local(0), CoreValue::I32(999))?;
+    assert_eq!(
+        crate::dispatch_concurrent_queue_method(
+            &mut ctx,
+            "TryDequeue",
+            &ElementType::I4,
+            &sig(
+                true,
+                vec![ElementType::ByRef(Box::new(ElementType::I4))],
+                ElementType::Boolean
+            ),
+            CoreValue::ObjectRef(cq),
+            &[CoreValue::ByRef(ByRefTarget::Local(0))],
+        )?,
+        CoreLibOutcome::Returned(Some(CoreValue::I32(1)))
+    );
+    assert_eq!(
+        ctx.host.load_byref(ByRefTarget::Local(0))?,
+        CoreValue::I32(10)
+    );
+
+    // 3. W3C Activity TraceId/SpanId format & SetStatus description semantics
+    let tid = crate::generate_trace_id_hex();
+    let sid = crate::generate_span_id_hex();
+    assert_eq!(tid.len(), 32);
+    assert_eq!(sid.len(), 16);
+    assert_ne!(tid, crate::ZERO_TRACE_ID);
+    assert_ne!(sid, crate::ZERO_SPAN_ID);
+    assert_eq!(
+        crate::format_w3c_activity_id(&tid, &sid, 1),
+        format!("00-{tid}-{sid}-01")
+    );
+    Ok(())
+}

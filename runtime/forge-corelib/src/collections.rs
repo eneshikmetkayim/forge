@@ -1311,6 +1311,469 @@ pub fn dispatch_priority_queue_method(
     }
 }
 
+// ============================================================================
+// System.Collections.Concurrent.ConcurrentQueue<T> (Phase 27C)
+// ============================================================================
+
+/// Dispatches `newobj` targeting `System.Collections.Concurrent.ConcurrentQueue<T>` (0-arg).
+///
+/// # Errors
+///
+/// Returns a [`ForgeError`] if heap allocation fails.
+pub fn dispatch_concurrent_queue_newobj(
+    ctx: &mut CoreLibContext<'_>,
+    queue_type_id: TypeId,
+    elem_kind: ArrayElementKind,
+    sig: &MethodSig,
+) -> Result<CoreLibOutcome> {
+    if !sig.params.is_empty() {
+        return Ok(CoreLibOutcome::NotHandled);
+    }
+    ctx.maybe_gc(&[])?;
+    let q_ref = ctx.heap.alloc_concurrent_queue(
+        queue_type_id,
+        elem_kind,
+        std::collections::VecDeque::new(),
+    )?;
+    Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(q_ref))))
+}
+
+/// Dispatches instance methods on `System.Collections.Concurrent.ConcurrentQueue<T>`.
+///
+/// # Errors
+///
+/// Returns a [`ForgeError`] if receiver/argument types mismatch or heap access fails.
+#[allow(clippy::too_many_lines)]
+pub fn dispatch_concurrent_queue_method(
+    ctx: &mut CoreLibContext<'_>,
+    method_name: &str,
+    elem_type: &ElementType,
+    sig: &MethodSig,
+    receiver: CoreValue,
+    args: &[CoreValue],
+) -> Result<CoreLibOutcome> {
+    let CoreValue::ObjectRef(q_ref) = receiver else {
+        if receiver == CoreValue::Null {
+            return Ok(CoreLibOutcome::throw(
+                BuiltInExceptionKind::NullReferenceException,
+            ));
+        }
+        return Err(ForgeError::runtime(
+            509,
+            format!("ConcurrentQueue<T>::{method_name} requires object receiver, found {receiver}"),
+        ));
+    };
+
+    match (method_name, sig.params.len()) {
+        ("Enqueue", 1) => {
+            let item = require_arg(args, 0)?.into_managed(elem_type)?;
+            if let forge_gc::HeapObject::ConcurrentQueue { items, .. } = ctx.heap.get_mut(q_ref)? {
+                items.push_back(item);
+                Ok(CoreLibOutcome::Returned(None))
+            } else {
+                Err(ForgeError::runtime(506, "expected ConcurrentQueue<T>"))
+            }
+        }
+        ("TryDequeue", 1) => {
+            let out_target =
+                require_arg(args, 0)?.expect_byref("ConcurrentQueue<T>::TryDequeue(out T)")?;
+            let popped = if let forge_gc::HeapObject::ConcurrentQueue { items, .. } =
+                ctx.heap.get_mut(q_ref)?
+            {
+                items.pop_front()
+            } else {
+                return Err(ForgeError::runtime(506, "expected ConcurrentQueue<T>"));
+            };
+            if let Some(val) = popped {
+                ctx.store_byref(out_target, CoreValue::from_managed(val))?;
+                Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(1))))
+            } else {
+                let def = default_value_for_element_type(elem_type);
+                ctx.store_byref(out_target, CoreValue::from_managed(def))?;
+                Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(0))))
+            }
+        }
+        ("TryPeek", 1) => {
+            let out_target =
+                require_arg(args, 0)?.expect_byref("ConcurrentQueue<T>::TryPeek(out T)")?;
+            let peeked =
+                if let forge_gc::HeapObject::ConcurrentQueue { items, .. } = ctx.heap.get(q_ref)? {
+                    items.front().copied()
+                } else {
+                    return Err(ForgeError::runtime(506, "expected ConcurrentQueue<T>"));
+                };
+            if let Some(val) = peeked {
+                ctx.store_byref(out_target, CoreValue::from_managed(val))?;
+                Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(1))))
+            } else {
+                let def = default_value_for_element_type(elem_type);
+                ctx.store_byref(out_target, CoreValue::from_managed(def))?;
+                Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(0))))
+            }
+        }
+        ("get_Count", 0) => {
+            let count =
+                if let forge_gc::HeapObject::ConcurrentQueue { items, .. } = ctx.heap.get(q_ref)? {
+                    items.len()
+                } else {
+                    return Err(ForgeError::runtime(506, "expected ConcurrentQueue<T>"));
+                };
+            let count_i32 = i32::try_from(count)
+                .map_err(|_| ForgeError::runtime(541, "ConcurrentQueue<T> count exceeds int32"))?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(count_i32))))
+        }
+        ("get_IsEmpty", 0) => {
+            let empty =
+                if let forge_gc::HeapObject::ConcurrentQueue { items, .. } = ctx.heap.get(q_ref)? {
+                    items.is_empty()
+                } else {
+                    return Err(ForgeError::runtime(506, "expected ConcurrentQueue<T>"));
+                };
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(i32::from(
+                empty,
+            )))))
+        }
+        ("Clear", 0) => {
+            if let forge_gc::HeapObject::ConcurrentQueue { items, .. } = ctx.heap.get_mut(q_ref)? {
+                items.clear();
+                Ok(CoreLibOutcome::Returned(None))
+            } else {
+                Err(ForgeError::runtime(506, "expected ConcurrentQueue<T>"))
+            }
+        }
+        ("ToArray", 0) => {
+            let (kind, snapshot): (ArrayElementKind, Vec<ManagedValue>) =
+                if let forge_gc::HeapObject::ConcurrentQueue {
+                    element_kind,
+                    items,
+                    ..
+                } = ctx.heap.get(q_ref)?
+                {
+                    (*element_kind, items.iter().copied().collect())
+                } else {
+                    return Err(ForgeError::runtime(506, "expected ConcurrentQueue<T>"));
+                };
+            ctx.maybe_gc(&[q_ref])?;
+            let arr = ctx.heap.alloc_array_with_elements(kind, snapshot)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(arr))))
+        }
+        ("GetEnumerator", 0) => {
+            let snapshot: Vec<ManagedValue> =
+                if let forge_gc::HeapObject::ConcurrentQueue { items, .. } = ctx.heap.get(q_ref)? {
+                    items.iter().copied().collect()
+                } else {
+                    return Err(ForgeError::runtime(506, "expected ConcurrentQueue<T>"));
+                };
+            let def = default_value_for_element_type(elem_type);
+            ctx.maybe_gc(&[q_ref])?;
+            let e_ref = ctx.heap.alloc_enumerator(
+                TypeId::IENUMERATOR_OF_T,
+                EnumeratorKind::Snapshot {
+                    items: snapshot,
+                    index: 0,
+                    current: def,
+                },
+            )?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(e_ref))))
+        }
+        _ => Ok(CoreLibOutcome::NotHandled),
+    }
+}
+
+// ============================================================================
+// System.Collections.Concurrent.ConcurrentBag<T> (Phase 27C)
+// ============================================================================
+
+/// Dispatches `newobj` targeting `System.Collections.Concurrent.ConcurrentBag<T>` (0-arg).
+///
+/// # Errors
+///
+/// Returns a [`ForgeError`] if heap allocation fails.
+pub fn dispatch_concurrent_bag_newobj(
+    ctx: &mut CoreLibContext<'_>,
+    bag_type_id: TypeId,
+    elem_kind: ArrayElementKind,
+    sig: &MethodSig,
+) -> Result<CoreLibOutcome> {
+    if !sig.params.is_empty() {
+        return Ok(CoreLibOutcome::NotHandled);
+    }
+    ctx.maybe_gc(&[])?;
+    let b_ref = ctx
+        .heap
+        .alloc_concurrent_bag(bag_type_id, elem_kind, Vec::new())?;
+    Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(b_ref))))
+}
+
+/// Dispatches instance methods on `System.Collections.Concurrent.ConcurrentBag<T>`.
+///
+/// # Errors
+///
+/// Returns a [`ForgeError`] if receiver/argument types mismatch or heap access fails.
+#[allow(clippy::too_many_lines)]
+pub fn dispatch_concurrent_bag_method(
+    ctx: &mut CoreLibContext<'_>,
+    method_name: &str,
+    elem_type: &ElementType,
+    sig: &MethodSig,
+    receiver: CoreValue,
+    args: &[CoreValue],
+) -> Result<CoreLibOutcome> {
+    let CoreValue::ObjectRef(b_ref) = receiver else {
+        if receiver == CoreValue::Null {
+            return Ok(CoreLibOutcome::throw(
+                BuiltInExceptionKind::NullReferenceException,
+            ));
+        }
+        return Err(ForgeError::runtime(
+            509,
+            format!("ConcurrentBag<T>::{method_name} requires object receiver, found {receiver}"),
+        ));
+    };
+
+    match (method_name, sig.params.len()) {
+        ("Add", 1) => {
+            let item = require_arg(args, 0)?.into_managed(elem_type)?;
+            if let forge_gc::HeapObject::ConcurrentBag { items, .. } = ctx.heap.get_mut(b_ref)? {
+                items.push(item);
+                Ok(CoreLibOutcome::Returned(None))
+            } else {
+                Err(ForgeError::runtime(506, "expected ConcurrentBag<T>"))
+            }
+        }
+        ("TryTake", 1) => {
+            let out_target =
+                require_arg(args, 0)?.expect_byref("ConcurrentBag<T>::TryTake(out T)")?;
+            let popped = if let forge_gc::HeapObject::ConcurrentBag { items, .. } =
+                ctx.heap.get_mut(b_ref)?
+            {
+                items.pop()
+            } else {
+                return Err(ForgeError::runtime(506, "expected ConcurrentBag<T>"));
+            };
+            if let Some(val) = popped {
+                ctx.store_byref(out_target, CoreValue::from_managed(val))?;
+                Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(1))))
+            } else {
+                let def = default_value_for_element_type(elem_type);
+                ctx.store_byref(out_target, CoreValue::from_managed(def))?;
+                Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(0))))
+            }
+        }
+        ("TryPeek", 1) => {
+            let out_target =
+                require_arg(args, 0)?.expect_byref("ConcurrentBag<T>::TryPeek(out T)")?;
+            let peeked =
+                if let forge_gc::HeapObject::ConcurrentBag { items, .. } = ctx.heap.get(b_ref)? {
+                    items.last().copied()
+                } else {
+                    return Err(ForgeError::runtime(506, "expected ConcurrentBag<T>"));
+                };
+            if let Some(val) = peeked {
+                ctx.store_byref(out_target, CoreValue::from_managed(val))?;
+                Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(1))))
+            } else {
+                let def = default_value_for_element_type(elem_type);
+                ctx.store_byref(out_target, CoreValue::from_managed(def))?;
+                Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(0))))
+            }
+        }
+        ("get_Count", 0) => {
+            let count =
+                if let forge_gc::HeapObject::ConcurrentBag { items, .. } = ctx.heap.get(b_ref)? {
+                    items.len()
+                } else {
+                    return Err(ForgeError::runtime(506, "expected ConcurrentBag<T>"));
+                };
+            let count_i32 = i32::try_from(count)
+                .map_err(|_| ForgeError::runtime(541, "ConcurrentBag<T> count exceeds int32"))?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(count_i32))))
+        }
+        ("get_IsEmpty", 0) => {
+            let empty =
+                if let forge_gc::HeapObject::ConcurrentBag { items, .. } = ctx.heap.get(b_ref)? {
+                    items.is_empty()
+                } else {
+                    return Err(ForgeError::runtime(506, "expected ConcurrentBag<T>"));
+                };
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(i32::from(
+                empty,
+            )))))
+        }
+        ("Clear", 0) => {
+            if let forge_gc::HeapObject::ConcurrentBag { items, .. } = ctx.heap.get_mut(b_ref)? {
+                items.clear();
+                Ok(CoreLibOutcome::Returned(None))
+            } else {
+                Err(ForgeError::runtime(506, "expected ConcurrentBag<T>"))
+            }
+        }
+        ("ToArray", 0) => {
+            let (kind, snapshot): (ArrayElementKind, Vec<ManagedValue>) =
+                if let forge_gc::HeapObject::ConcurrentBag {
+                    element_kind,
+                    items,
+                    ..
+                } = ctx.heap.get(b_ref)?
+                {
+                    let mut rev = items.clone();
+                    rev.reverse();
+                    (*element_kind, rev)
+                } else {
+                    return Err(ForgeError::runtime(506, "expected ConcurrentBag<T>"));
+                };
+            ctx.maybe_gc(&[b_ref])?;
+            let arr = ctx.heap.alloc_array_with_elements(kind, snapshot)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(arr))))
+        }
+        ("GetEnumerator", 0) => {
+            let snapshot: Vec<ManagedValue> =
+                if let forge_gc::HeapObject::ConcurrentBag { items, .. } = ctx.heap.get(b_ref)? {
+                    let mut rev = items.clone();
+                    rev.reverse();
+                    rev
+                } else {
+                    return Err(ForgeError::runtime(506, "expected ConcurrentBag<T>"));
+                };
+            let def = default_value_for_element_type(elem_type);
+            ctx.maybe_gc(&[b_ref])?;
+            let e_ref = ctx.heap.alloc_enumerator(
+                TypeId::IENUMERATOR_OF_T,
+                EnumeratorKind::Snapshot {
+                    items: snapshot,
+                    index: 0,
+                    current: def,
+                },
+            )?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(e_ref))))
+        }
+        _ => Ok(CoreLibOutcome::NotHandled),
+    }
+}
+
+// ============================================================================
+// System.Collections.Concurrent.BlockingCollection<T> (Phase 27C)
+// ============================================================================
+
+/// Dispatches `newobj` targeting `System.Collections.Concurrent.BlockingCollection<T>`
+/// (`()` and `(int boundedCapacity)`).
+///
+/// # Errors
+///
+/// Returns a [`ForgeError`] if argument types mismatch or heap allocation fails.
+pub fn dispatch_blocking_collection_newobj(
+    ctx: &mut CoreLibContext<'_>,
+    bc_type_id: TypeId,
+    elem_kind: ArrayElementKind,
+    sig: &MethodSig,
+    args: &[CoreValue],
+) -> Result<CoreLibOutcome> {
+    let roots = collect_roots(None, args);
+    match sig.params.as_slice() {
+        [] => {
+            ctx.maybe_gc(&roots)?;
+            let bc = ctx
+                .heap
+                .alloc_blocking_collection(bc_type_id, elem_kind, -1)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(bc))))
+        }
+        [ElementType::I4] => {
+            let cap = require_arg(args, 0)?.expect_i32("BlockingCollection<T>..ctor(int)")?;
+            if cap <= 0 {
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::ArgumentOutOfRangeException,
+                    "The boundedCapacity argument must be positive.",
+                ));
+            }
+            ctx.maybe_gc(&roots)?;
+            let bc = ctx
+                .heap
+                .alloc_blocking_collection(bc_type_id, elem_kind, cap)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(bc))))
+        }
+        _ => Ok(CoreLibOutcome::NotHandled),
+    }
+}
+
+/// Dispatches non-blocking property getters on `BlockingCollection<T>` (`BoundedCapacity`,
+/// `Count`, `IsAddingCompleted`, `IsCompleted`, `ToArray`).
+///
+/// # Errors
+///
+/// Returns a [`ForgeError`] if receiver is invalid or heap access fails.
+pub fn dispatch_blocking_collection_sync_method(
+    ctx: &mut CoreLibContext<'_>,
+    method_name: &str,
+    sig: &MethodSig,
+    receiver: CoreValue,
+) -> Result<CoreLibOutcome> {
+    let CoreValue::ObjectRef(bc_ref) = receiver else {
+        if receiver == CoreValue::Null {
+            return Ok(CoreLibOutcome::throw(
+                BuiltInExceptionKind::NullReferenceException,
+            ));
+        }
+        return Err(ForgeError::runtime(
+            509,
+            format!(
+                "BlockingCollection<T>::{method_name} requires object receiver, found {receiver}"
+            ),
+        ));
+    };
+    let (bounded_capacity, count, adding_completed, disposed, elem_kind) =
+        match ctx.heap.get(bc_ref)? {
+            forge_gc::HeapObject::BlockingCollection {
+                bounded_capacity,
+                items,
+                adding_completed,
+                disposed,
+                element_kind,
+                ..
+            } => (
+                *bounded_capacity,
+                items.len(),
+                *adding_completed,
+                *disposed,
+                *element_kind,
+            ),
+            _ => return Err(ForgeError::runtime(506, "expected BlockingCollection<T>")),
+        };
+    if disposed {
+        return Ok(CoreLibOutcome::throw(
+            BuiltInExceptionKind::ObjectDisposedException,
+        ));
+    }
+    match (method_name, sig.params.len()) {
+        ("get_BoundedCapacity", 0) => Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(
+            bounded_capacity,
+        )))),
+        ("get_Count", 0) => {
+            let count_i32 = i32::try_from(count).map_err(|_| {
+                ForgeError::runtime(541, "BlockingCollection<T> count exceeds int32")
+            })?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(count_i32))))
+        }
+        ("get_IsAddingCompleted", 0) => Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(
+            i32::from(adding_completed),
+        )))),
+        ("get_IsCompleted", 0) => Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(i32::from(
+            adding_completed && count == 0,
+        ))))),
+        ("ToArray", 0) => {
+            let snapshot: Vec<ManagedValue> = match ctx.heap.get(bc_ref)? {
+                forge_gc::HeapObject::BlockingCollection { items, .. } => {
+                    items.iter().copied().collect()
+                }
+                _ => return Err(ForgeError::runtime(506, "expected BlockingCollection<T>")),
+            };
+            ctx.maybe_gc(&[bc_ref])?;
+            let arr = ctx.heap.alloc_array_with_elements(elem_kind, snapshot)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(arr))))
+        }
+        _ => Ok(CoreLibOutcome::NotHandled),
+    }
+}
+
 #[cfg(test)]
 mod priority_queue_tests {
     use forge_gc::{GcHeap, GcPolicy, ManagedValue};

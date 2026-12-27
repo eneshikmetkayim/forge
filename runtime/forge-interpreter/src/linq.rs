@@ -100,6 +100,28 @@ pub enum TerminalState {
         /// Accumulated items.
         items: Vec<ManagedValue>,
     },
+    /// `new ConcurrentQueue<T>(IEnumerable<T>)`.
+    ToConcurrentQueue {
+        /// Closed `ConcurrentQueue<T>` runtime [`TypeId`].
+        queue_type_id: TypeId,
+        /// Element type `T`.
+        elem_type: ElementType,
+        /// Element kind for `HeapObject::ConcurrentQueue`.
+        elem_kind: ArrayElementKind,
+        /// Accumulated items.
+        items: Vec<ManagedValue>,
+    },
+    /// `new ConcurrentBag<T>(IEnumerable<T>)`.
+    ToConcurrentBag {
+        /// Closed `ConcurrentBag<T>` runtime [`TypeId`].
+        bag_type_id: TypeId,
+        /// Element type `T`.
+        elem_type: ElementType,
+        /// Element kind for `HeapObject::ConcurrentBag`.
+        elem_kind: ArrayElementKind,
+        /// Accumulated items.
+        items: Vec<ManagedValue>,
+    },
     /// `HashSet<T>.UnionWith` / `IntersectWith` / `ExceptWith` / `IsSubsetOf` / `SetEquals`.
     HashSetOp {
         /// Target `HashSet<T>` receiver handle.
@@ -419,6 +441,8 @@ impl TerminalState {
             | Self::ToImmutableList { items, .. }
             | Self::ToQueue { items, .. }
             | Self::ToStack { items, .. }
+            | Self::ToConcurrentQueue { items, .. }
+            | Self::ToConcurrentBag { items, .. }
             | Self::ToLinkedList { items, .. }
             | Self::StringJoin { items, .. } => {
                 for v in items {
@@ -1587,6 +1611,56 @@ fn start_get_enumerator_step(
                 Value::ObjectRef(enum_ref),
             ))));
         }
+        HeapObject::ConcurrentQueue { items, .. }
+        | HeapObject::BlockingCollection { items, .. } => {
+            let snapshot: Vec<ManagedValue> = items.iter().copied().collect();
+            let enum_ref = host.heap_mut().alloc_enumerator(
+                TypeId::LINQ_ENUMERATOR,
+                EnumeratorKind::Snapshot {
+                    items: snapshot,
+                    index: 0,
+                    current: ManagedValue::Null,
+                },
+            )?;
+            return Ok(StepProgress::Signal(LinqSignal::CallReturn(Some(
+                Value::ObjectRef(enum_ref),
+            ))));
+        }
+        HeapObject::ConcurrentBag { items, .. } => {
+            let mut snapshot = items.clone();
+            snapshot.reverse();
+            let enum_ref = host.heap_mut().alloc_enumerator(
+                TypeId::LINQ_ENUMERATOR,
+                EnumeratorKind::Snapshot {
+                    items: snapshot,
+                    index: 0,
+                    current: ManagedValue::Null,
+                },
+            )?;
+            return Ok(StepProgress::Signal(LinqSignal::CallReturn(Some(
+                Value::ObjectRef(enum_ref),
+            ))));
+        }
+        HeapObject::BlockingCollectionConsumingEnumerable {
+            bc_ref,
+            cts_ref,
+            always_canceled,
+            ..
+        } => {
+            let (bc_r, cts_r, always_c) = (*bc_ref, *cts_ref, *always_canceled);
+            let enum_ref = host.heap_mut().alloc_enumerator(
+                TypeId::BLOCKING_COLLECTION_CONSUMING_ENUMERATOR,
+                EnumeratorKind::BlockingCollectionConsuming {
+                    bc_ref: bc_r,
+                    cts_ref: cts_r,
+                    always_canceled: always_c,
+                    current: ManagedValue::Null,
+                },
+            )?;
+            return Ok(StepProgress::Signal(LinqSignal::CallReturn(Some(
+                Value::ObjectRef(enum_ref),
+            ))));
+        }
         HeapObject::Dictionary { type_id, .. }
         | HeapObject::SortedDictionary { type_id, .. }
         | HeapObject::OrderedDictionary { type_id, .. }
@@ -2652,6 +2726,22 @@ fn start_pull_next_step(
                 Ok(StepProgress::Recurse(DriveStart::GetEnumerator(source)))
             }
         },
+        EnumeratorKind::BlockingCollectionConsuming { bc_ref, .. } => {
+            let next_item = match host.heap_mut().get_mut(bc_ref)? {
+                HeapObject::BlockingCollection { items, .. } => items.pop_front(),
+                _ => None,
+            };
+            if let Some(val) = next_item {
+                if let (_, EnumeratorKind::BlockingCollectionConsuming { current, .. }) =
+                    host.heap_mut().enumerator_mut(enum_ref)?
+                {
+                    *current = val;
+                }
+                Ok(StepProgress::Signal(LinqSignal::NextItem(Some(val))))
+            } else {
+                Ok(StepProgress::Signal(LinqSignal::NextItem(None)))
+            }
+        }
     }
 }
 
@@ -5177,6 +5267,12 @@ fn handle_terminal_item(
         | TerminalState::ToStack {
             elem_type, items, ..
         }
+        | TerminalState::ToConcurrentQueue {
+            elem_type, items, ..
+        }
+        | TerminalState::ToConcurrentBag {
+            elem_type, items, ..
+        }
         | TerminalState::HashSetOp {
             elem_type, items, ..
         }
@@ -5897,6 +5993,38 @@ fn finish_terminal_on_end(
                 task,
                 enum_ref,
                 Some(Value::ObjectRef(s_ref)),
+            ))
+        }
+        TerminalState::ToConcurrentQueue {
+            queue_type_id,
+            elem_kind,
+            items,
+            ..
+        } => {
+            let q_ref = host.heap_mut().alloc_concurrent_queue(
+                queue_type_id,
+                elem_kind,
+                items.into_iter().collect(),
+            )?;
+            Ok(dispose_and_return(
+                task,
+                enum_ref,
+                Some(Value::ObjectRef(q_ref)),
+            ))
+        }
+        TerminalState::ToConcurrentBag {
+            bag_type_id,
+            elem_kind,
+            items,
+            ..
+        } => {
+            let b_ref = host
+                .heap_mut()
+                .alloc_concurrent_bag(bag_type_id, elem_kind, items)?;
+            Ok(dispose_and_return(
+                task,
+                enum_ref,
+                Some(Value::ObjectRef(b_ref)),
             ))
         }
         TerminalState::HashSetOp {

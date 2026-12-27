@@ -31,6 +31,13 @@ pub fn format_boxed_value(type_id: TypeId, value: ManagedValue) -> String {
             | TypeId::JSON_VALUE_KIND
             | TypeId::COMPRESSION_MODE
             | TypeId::COMPRESSION_LEVEL
+            | TypeId::ACTIVITY_KIND
+            | TypeId::ACTIVITY_STATUS_CODE
+            | TypeId::ACTIVITY_SAMPLING_RESULT
+            | TypeId::ACTIVITY_TRACE_FLAGS
+            | TypeId::WEB_SOCKET_STATE
+            | TypeId::WEB_SOCKET_MESSAGE_TYPE
+            | TypeId::WEB_SOCKET_CLOSE_STATUS
     ) && let ManagedValue::I32(v) = value
     {
         return format_enum_by_type_id(type_id, v);
@@ -72,7 +79,10 @@ pub fn default_object_to_string(ctx: &mut CoreLibContext<'_>, receiver: GcRef) -
         }
         HeapObject::Instance { type_id, fields } => {
             let desc = ctx.types.get(*type_id)?;
-            if desc.generic_def == Some(TypeId::KEY_VALUE_PAIR) && fields.len() == 2 {
+            if (desc.generic_def == Some(TypeId::KEY_VALUE_PAIR)
+                || *type_id == TypeId::KEY_VALUE_PAIR)
+                && fields.len() == 2
+            {
                 let k = fields[0];
                 let v = fields[1];
                 let ks = format_core_value_to_string(ctx, CoreValue::from_managed(k))?;
@@ -339,6 +349,17 @@ pub fn default_object_to_string(ctx: &mut CoreLibContext<'_>, receiver: GcRef) -
             String::from("System.Threading.CancellationTokenRegistration")
         }
         HeapObject::SemaphoreSlim { .. } => String::from("System.Threading.SemaphoreSlim"),
+        HeapObject::PeriodicTimer { .. } => String::from("System.Threading.PeriodicTimer"),
+        HeapObject::ActivitySource { .. } => String::from("System.Diagnostics.ActivitySource"),
+        HeapObject::ActivityListener { .. } => String::from("System.Diagnostics.ActivityListener"),
+        HeapObject::Activity { .. } => String::from("System.Diagnostics.Activity"),
+        HeapObject::ActivityEvent { .. } => String::from("System.Diagnostics.ActivityEvent"),
+        HeapObject::ActivityTraceId { hex } | HeapObject::ActivitySpanId { hex } => hex.clone(),
+        HeapObject::ActivityContext { .. } => String::from("System.Diagnostics.ActivityContext"),
+        HeapObject::ClientWebSocket { .. } => String::from("System.Net.WebSockets.ClientWebSocket"),
+        HeapObject::WebSocketReceiveResult { .. } => {
+            String::from("System.Net.WebSockets.WebSocketReceiveResult")
+        }
         HeapObject::TaskCompletionSource { type_id, .. }
         | HeapObject::Channel { type_id, .. }
         | HeapObject::ChannelReader { type_id, .. }
@@ -346,7 +367,12 @@ pub fn default_object_to_string(ctx: &mut CoreLibContext<'_>, receiver: GcRef) -
         | HeapObject::OrderedDictionary { type_id, .. }
         | HeapObject::FrozenDictionary { type_id, .. }
         | HeapObject::FrozenSet { type_id, .. }
-        | HeapObject::SearchValues { type_id, .. } => ctx
+        | HeapObject::SearchValues { type_id, .. }
+        | HeapObject::ActivityCreationOptions { type_id, .. }
+        | HeapObject::ConcurrentQueue { type_id, .. }
+        | HeapObject::ConcurrentBag { type_id, .. }
+        | HeapObject::BlockingCollection { type_id, .. }
+        | HeapObject::BlockingCollectionConsumingEnumerable { type_id, .. } => ctx
             .types
             .get(*type_id)
             .map_or("System.Object", |d| d.full_name.as_str())
@@ -603,6 +629,28 @@ fn managed_values_equal_impl(
                     Ok(HeapObject::ImmutableArray { backing: b1, .. }),
                     Ok(HeapObject::ImmutableArray { backing: b2, .. }),
                 ) => b1 == b2,
+                (
+                    Ok(HeapObject::ActivityTraceId { hex: h1 }),
+                    Ok(HeapObject::ActivityTraceId { hex: h2 }),
+                )
+                | (
+                    Ok(HeapObject::ActivitySpanId { hex: h1 }),
+                    Ok(HeapObject::ActivitySpanId { hex: h2 }),
+                ) => h1 == h2,
+                (
+                    Ok(HeapObject::ActivityContext {
+                        trace_id: t1,
+                        span_id: s1,
+                        trace_flags: f1,
+                        is_remote: r1,
+                    }),
+                    Ok(HeapObject::ActivityContext {
+                        trace_id: t2,
+                        span_id: s2,
+                        trace_flags: f2,
+                        is_remote: r2,
+                    }),
+                ) => t1 == t2 && s1 == s2 && f1 == f2 && r1 == r2,
                 (
                     Ok(HeapObject::Instance {
                         type_id: t1,

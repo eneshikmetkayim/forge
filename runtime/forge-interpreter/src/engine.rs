@@ -14,14 +14,17 @@ use forge_corelib::{
     MAX_TIMEONLY_TICKS, MIN_DATEONLY_DAY_NUMBER, MIN_DATETIME_TICKS, MIN_TIMEONLY_TICKS,
     STOPWATCH_FREQUENCY, SortedSetBulkOp, UNIX_EPOCH_TICKS, apply_alignment,
     compare_managed_values_with_comparer, default_object_to_string as corelib_default_to_string,
-    dispatch_array_pool_instance, dispatch_array_segment_instance, dispatch_array_segment_newobj,
-    dispatch_array_segment_static, dispatch_builder_of_t_instance, dispatch_builder_of_t_static,
-    dispatch_builtin_enumerator_instance, dispatch_collection_get_enumerator,
-    dispatch_comparer_instance, dispatch_comparer_static, dispatch_compression_stream_newobj,
-    dispatch_concurrent_dict_get_enumerator, dispatch_concurrent_dict_keys_or_values,
-    dispatch_concurrent_dict_method, dispatch_concurrent_dict_newobj,
-    dispatch_dictionary_get_enumerator, dispatch_dictionary_keys_or_values,
-    dispatch_dictionary_method, dispatch_dictionary_newobj,
+    dispatch_activity_creation_options_instance, dispatch_array_pool_instance,
+    dispatch_array_segment_instance, dispatch_array_segment_newobj, dispatch_array_segment_static,
+    dispatch_blocking_collection_newobj, dispatch_builder_of_t_instance,
+    dispatch_builder_of_t_static, dispatch_builtin_enumerator_instance,
+    dispatch_collection_get_enumerator, dispatch_comparer_instance, dispatch_comparer_static,
+    dispatch_compression_stream_newobj, dispatch_concurrent_bag_method,
+    dispatch_concurrent_bag_newobj, dispatch_concurrent_dict_get_enumerator,
+    dispatch_concurrent_dict_keys_or_values, dispatch_concurrent_dict_method,
+    dispatch_concurrent_dict_newobj, dispatch_concurrent_queue_method,
+    dispatch_concurrent_queue_newobj, dispatch_dictionary_get_enumerator,
+    dispatch_dictionary_keys_or_values, dispatch_dictionary_method, dispatch_dictionary_newobj,
     dispatch_dictionary_projection_collection, dispatch_enum_generic_static,
     dispatch_enumerable_empty, dispatch_enumerable_range, dispatch_enumerable_repeat,
     dispatch_equality_comparer, dispatch_frozen_dict_method, dispatch_frozen_dict_static,
@@ -98,11 +101,13 @@ use crate::linq::{
 };
 use crate::threading::{
     BlockingAction, ParallelWorkKind, PendingContinuation, SignalEpoch, ThreadCompletion,
-    ThreadRegistry, lock_unpoisoned,
+    ThreadRegistry, WsAsyncOp, lock_unpoisoned,
 };
 
 #[path = "async_runtime.rs"]
 mod async_runtime;
+#[path = "p27c_runtime.rs"]
+mod p27c_runtime;
 #[path = "sockets_reflection.rs"]
 mod sockets_reflection;
 
@@ -183,6 +188,8 @@ struct SharedRuntimeState {
     pinned_worker_roots: HashMap<ManagedThreadId, Vec<GcRef>>,
     uncaught_thread_exceptions: Vec<GcRef>,
     pending_stdout: Vec<String>,
+    activity_listeners: Vec<GcRef>,
+    current_activities: HashMap<ManagedThreadId, Option<GcRef>>,
 }
 
 impl SharedRuntimeState {
@@ -212,6 +219,8 @@ impl SharedRuntimeState {
             pinned_worker_roots: HashMap::new(),
             uncaught_thread_exceptions: Vec::new(),
             pending_stdout: Vec::new(),
+            activity_listeners: Vec::new(),
+            current_activities: HashMap::new(),
         }
     }
 
@@ -242,6 +251,10 @@ impl SharedRuntimeState {
         for (&task_ref, waiters) in &self.when_any_waiters {
             out.push(task_ref);
             out.extend(waiters.iter().copied());
+        }
+        out.extend(self.activity_listeners.iter().copied());
+        for act in self.current_activities.values().flatten() {
+            out.push(*act);
         }
     }
 
@@ -1265,6 +1278,22 @@ where
                 } => {
                     self.spawn_tcp_connect_async(worker_tid, client_ref, host, port, task_ref);
                 }
+                StepOutcome::SpawnPeriodicTimerWait {
+                    worker_tid,
+                    timer_ref,
+                    task_ref,
+                    cts_ref,
+                } => {
+                    self.spawn_periodic_timer_wait(worker_tid, timer_ref, task_ref, cts_ref);
+                }
+                StepOutcome::SpawnWsOp {
+                    worker_tid,
+                    ws_ref,
+                    task_ref,
+                    op,
+                } => {
+                    self.spawn_ws_op(worker_tid, ws_ref, task_ref, op);
+                }
             }
         }
     }
@@ -1590,6 +1619,33 @@ where
                 root_owner_tid,
                 host_io,
             ),
+            BlockingAction::BlockingCollectionAdd {
+                bc_ref,
+                item,
+                cts_ref,
+                timeout_ms,
+                returns_bool,
+            } => self.perform_blocking_collection_add(
+                bc_ref,
+                item,
+                cts_ref,
+                timeout_ms,
+                returns_bool,
+            ),
+            BlockingAction::BlockingCollectionTake {
+                bc_ref,
+                elem_type,
+                cts_ref,
+                timeout_ms,
+                out_target,
+            } => self.perform_blocking_collection_take(
+                bc_ref, &elem_type, cts_ref, timeout_ms, out_target,
+            ),
+            BlockingAction::BlockingCollectionConsumingMoveNext {
+                enum_ref,
+                bc_ref,
+                cts_ref,
+            } => self.perform_blocking_collection_consuming_move_next(enum_ref, bc_ref, cts_ref),
         }
     }
 
@@ -2938,6 +2994,13 @@ impl<'a, 'b> StepExec<'a, 'b> {
                             return Ok(());
                         }
                         if member_ref.name == ".ctor"
+                            && tr.type_namespace == "System.Threading"
+                            && tr.type_name == "PeriodicTimer"
+                            && self.try_dispatch_periodic_timer_newobj(call_stack, &sig)?
+                        {
+                            return Ok(());
+                        }
+                        if member_ref.name == ".ctor"
                             && self.try_dispatch_async_newobj(
                                 call_stack,
                                 tr.type_namespace,
@@ -3290,6 +3353,131 @@ impl<'a, 'b> StepExec<'a, 'b> {
                                 dispatch_concurrent_dict_newobj(
                                     ctx,
                                     owner_type_id,
+                                    &sig,
+                                    &core_args,
+                                )
+                            })?;
+                            if self.apply_corelib_outcome(call_stack, outcome)? {
+                                return Ok(());
+                            }
+                        }
+
+                        if self.state.types.get(owner_type_id)?.generic_def
+                            == Some(TypeId::CONCURRENT_QUEUE)
+                            && member_ref.name == ".ctor"
+                        {
+                            let elem_ty = self
+                                .state
+                                .types
+                                .get(owner_type_id)?
+                                .generic_type_args
+                                .first()
+                                .cloned()
+                                .unwrap_or(ElementType::Object);
+                            let elem_kind = self.element_type_to_array_kind(&elem_ty)?;
+                            if matches!(sig.params.as_slice(), [ElementType::GenericInst { .. }]) {
+                                let seq_val = current_frame_mut(call_stack)?.pop()?;
+                                let Value::ObjectRef(seq_ref) = seq_val else {
+                                    return self.throw_builtin_with_message(
+                                        call_stack,
+                                        BuiltInExceptionKind::ArgumentNullException,
+                                        Some("Value cannot be null. (Parameter 'collection')"),
+                                    );
+                                };
+                                let task = LinqTask::with_root(LinqCont::TerminalStart {
+                                    state: TerminalState::ToConcurrentQueue {
+                                        queue_type_id: owner_type_id,
+                                        elem_type: elem_ty,
+                                        elem_kind,
+                                        items: Vec::new(),
+                                    },
+                                });
+                                let _ = self.drive_linq_continuation(
+                                    call_stack,
+                                    task,
+                                    DriveStart::GetEnumerator(seq_ref),
+                                )?;
+                                return Ok(());
+                            }
+                            let _ = pop_core_args(call_stack, sig.params.len())?;
+                            let outcome = self.run_corelib(call_stack, |ctx| {
+                                dispatch_concurrent_queue_newobj(
+                                    ctx,
+                                    owner_type_id,
+                                    elem_kind,
+                                    &sig,
+                                )
+                            })?;
+                            if self.apply_corelib_outcome(call_stack, outcome)? {
+                                return Ok(());
+                            }
+                        }
+
+                        if self.state.types.get(owner_type_id)?.generic_def
+                            == Some(TypeId::CONCURRENT_BAG)
+                            && member_ref.name == ".ctor"
+                        {
+                            let elem_ty = self
+                                .state
+                                .types
+                                .get(owner_type_id)?
+                                .generic_type_args
+                                .first()
+                                .cloned()
+                                .unwrap_or(ElementType::Object);
+                            let elem_kind = self.element_type_to_array_kind(&elem_ty)?;
+                            if matches!(sig.params.as_slice(), [ElementType::GenericInst { .. }]) {
+                                let seq_val = current_frame_mut(call_stack)?.pop()?;
+                                let Value::ObjectRef(seq_ref) = seq_val else {
+                                    return self.throw_builtin_with_message(
+                                        call_stack,
+                                        BuiltInExceptionKind::ArgumentNullException,
+                                        Some("Value cannot be null. (Parameter 'collection')"),
+                                    );
+                                };
+                                let task = LinqTask::with_root(LinqCont::TerminalStart {
+                                    state: TerminalState::ToConcurrentBag {
+                                        bag_type_id: owner_type_id,
+                                        elem_type: elem_ty,
+                                        elem_kind,
+                                        items: Vec::new(),
+                                    },
+                                });
+                                let _ = self.drive_linq_continuation(
+                                    call_stack,
+                                    task,
+                                    DriveStart::GetEnumerator(seq_ref),
+                                )?;
+                                return Ok(());
+                            }
+                            let _ = pop_core_args(call_stack, sig.params.len())?;
+                            let outcome = self.run_corelib(call_stack, |ctx| {
+                                dispatch_concurrent_bag_newobj(ctx, owner_type_id, elem_kind, &sig)
+                            })?;
+                            if self.apply_corelib_outcome(call_stack, outcome)? {
+                                return Ok(());
+                            }
+                        }
+
+                        if self.state.types.get(owner_type_id)?.generic_def
+                            == Some(TypeId::BLOCKING_COLLECTION)
+                            && member_ref.name == ".ctor"
+                        {
+                            let elem_ty = self
+                                .state
+                                .types
+                                .get(owner_type_id)?
+                                .generic_type_args
+                                .first()
+                                .cloned()
+                                .unwrap_or(ElementType::Object);
+                            let elem_kind = self.element_type_to_array_kind(&elem_ty)?;
+                            let core_args = pop_core_args(call_stack, sig.params.len())?;
+                            let outcome = self.run_corelib(call_stack, |ctx| {
+                                dispatch_blocking_collection_newobj(
+                                    ctx,
+                                    owner_type_id,
+                                    elem_kind,
                                     &sig,
                                     &core_args,
                                 )
@@ -7704,6 +7892,9 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 }
                 return Ok(StepOutcome::Returned(Some(out_val)));
             }
+            FrameCompletion::ActivityDispatch(task) => {
+                return self.advance_activity_dispatch(call_stack, *task, return_value);
+            }
             FrameCompletion::Normal => {}
         }
 
@@ -8313,6 +8504,95 @@ impl<'a, 'b> StepExec<'a, 'b> {
                         &sig,
                         receiver,
                         &core_args,
+                    )
+                })?;
+                if self.apply_corelib_outcome(call_stack, outcome)? {
+                    return Ok(());
+                }
+            }
+
+            if self.state.types.get(owner_type_id)?.generic_def == Some(TypeId::CONCURRENT_QUEUE) {
+                let elem_ty = self
+                    .state
+                    .types
+                    .get(owner_type_id)?
+                    .generic_type_args
+                    .first()
+                    .cloned()
+                    .unwrap_or(ElementType::Object);
+                let (receiver, core_args) =
+                    pop_core_receiver_and_args(call_stack, sig.params.len())?;
+                let outcome = self.run_corelib(call_stack, |ctx| {
+                    dispatch_concurrent_queue_method(
+                        ctx,
+                        member_ref.name,
+                        &elem_ty,
+                        &sig,
+                        receiver,
+                        &core_args,
+                    )
+                })?;
+                if self.apply_corelib_outcome(call_stack, outcome)? {
+                    return Ok(());
+                }
+            }
+
+            if self.state.types.get(owner_type_id)?.generic_def == Some(TypeId::CONCURRENT_BAG) {
+                let elem_ty = self
+                    .state
+                    .types
+                    .get(owner_type_id)?
+                    .generic_type_args
+                    .first()
+                    .cloned()
+                    .unwrap_or(ElementType::Object);
+                let (receiver, core_args) =
+                    pop_core_receiver_and_args(call_stack, sig.params.len())?;
+                let outcome = self.run_corelib(call_stack, |ctx| {
+                    dispatch_concurrent_bag_method(
+                        ctx,
+                        member_ref.name,
+                        &elem_ty,
+                        &sig,
+                        receiver,
+                        &core_args,
+                    )
+                })?;
+                if self.apply_corelib_outcome(call_stack, outcome)? {
+                    return Ok(());
+                }
+            }
+
+            if self.state.types.get(owner_type_id)?.generic_def == Some(TypeId::BLOCKING_COLLECTION)
+            {
+                let elem_ty = self
+                    .state
+                    .types
+                    .get(owner_type_id)?
+                    .generic_type_args
+                    .first()
+                    .cloned()
+                    .unwrap_or(ElementType::Object);
+                if self.execute_blocking_collection_method(
+                    call_stack,
+                    member_ref.name,
+                    &elem_ty,
+                    &sig,
+                )? {
+                    return Ok(());
+                }
+            }
+
+            if self.state.types.get(owner_type_id)?.generic_def
+                == Some(TypeId::ACTIVITY_CREATION_OPTIONS)
+            {
+                let (receiver, _) = pop_core_receiver_and_args(call_stack, sig.params.len())?;
+                let outcome = self.run_corelib(call_stack, |ctx| {
+                    dispatch_activity_creation_options_instance(
+                        ctx,
+                        member_ref.name,
+                        &sig,
+                        receiver,
                     )
                 })?;
                 if self.apply_corelib_outcome(call_stack, outcome)? {
@@ -11003,6 +11283,35 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 return Ok(());
             }
 
+            if type_ref.type_namespace == "System.Threading"
+                && type_ref.type_name == "PeriodicTimer"
+                && self.try_dispatch_periodic_timer_instance(call_stack, member_ref.name, &sig)?
+            {
+                return Ok(());
+            }
+
+            if type_ref.type_namespace == "System.Diagnostics"
+                && matches!(
+                    type_ref.type_name,
+                    "ActivitySource" | "Activity" | "ActivityListener"
+                )
+                && self.try_dispatch_diagnostics_instance(
+                    call_stack,
+                    type_ref.type_name,
+                    member_ref.name,
+                    &sig,
+                )?
+            {
+                return Ok(());
+            }
+
+            if type_ref.type_namespace == "System.Net.WebSockets"
+                && matches!(type_ref.type_name, "ClientWebSocket" | "WebSocket")
+                && self.try_dispatch_client_websocket_instance(call_stack, member_ref.name, &sig)?
+            {
+                return Ok(());
+            }
+
             // Delegate remaining CoreLib instance intrinsics (`System.String`,
             // `System.Text.StringBuilder`, `Task`, `TaskAwaiter`, primitive `.ToString()`)
             // to `forge-corelib`, intercepting blocking `Task.Wait` / `TaskAwaiter.GetResult`
@@ -11108,6 +11417,18 @@ impl<'a, 'b> StepExec<'a, 'b> {
             if type_ref.type_namespace == "System.Threading"
                 && type_ref.type_name == "CancellationTokenSource"
                 && self.try_dispatch_cts_static(call_stack, member_ref.name, &sig, offset)?
+            {
+                return Ok(());
+            }
+
+            if type_ref.type_namespace == "System.Diagnostics"
+                && matches!(type_ref.type_name, "ActivitySource" | "Activity")
+                && self.try_dispatch_diagnostics_static(
+                    call_stack,
+                    type_ref.type_name,
+                    member_ref.name,
+                    &sig,
+                )?
             {
                 return Ok(());
             }
@@ -14772,14 +15093,17 @@ impl<'a, 'b> StepExec<'a, 'b> {
                     | HeapObject::Stack { items, .. }
                     | HeapObject::ImmutableArrayBuilder { items, .. }
                     | HeapObject::ImmutableList { items, .. }
-                    | HeapObject::ImmutableListBuilder { items, .. } => items.len(),
+                    | HeapObject::ImmutableListBuilder { items, .. }
+                    | HeapObject::ConcurrentBag { items, .. } => items.len(),
                     HeapObject::LinkedList { count, .. }
                     | HeapObject::ArraySegment { count, .. } => *count,
                     HeapObject::ImmutableArray { backing, .. } => match *backing {
                         Some(arr_ref) => self.state.heap.array_info(arr_ref)?.1,
                         None => 0,
                     },
-                    HeapObject::Queue { items, .. } => items.len(),
+                    HeapObject::Queue { items, .. }
+                    | HeapObject::ConcurrentQueue { items, .. }
+                    | HeapObject::BlockingCollection { items, .. } => items.len(),
                     HeapObject::Array { elements, .. } => elements.len(),
                     HeapObject::Dictionary { entries, .. }
                     | HeapObject::SortedDictionary { entries, .. }
@@ -15848,7 +16172,8 @@ impl<'a, 'b> StepExec<'a, 'b> {
             HeapObject::List { items, .. }
             | HeapObject::HashSet { items, .. }
             | HeapObject::SortedSet { items, .. }
-            | HeapObject::ImmutableList { items, .. } => Ok(items.clone()),
+            | HeapObject::ImmutableList { items, .. }
+            | HeapObject::ConcurrentBag { items, .. } => Ok(items.clone()),
             HeapObject::LinkedList { head, .. } => {
                 let mut out = Vec::new();
                 let mut cur = *head;
@@ -15863,7 +16188,9 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 }
                 Ok(out)
             }
-            HeapObject::Queue { items, .. } => Ok(items.iter().copied().collect()),
+            HeapObject::Queue { items, .. }
+            | HeapObject::ConcurrentQueue { items, .. }
+            | HeapObject::BlockingCollection { items, .. } => Ok(items.iter().copied().collect()),
             HeapObject::Stack { items, .. } => Ok(items.iter().rev().copied().collect()),
             HeapObject::ImmutableArray { backing, .. } => {
                 if let Some(arr) = backing {
@@ -16552,6 +16879,34 @@ impl<'a, 'b> StepExec<'a, 'b> {
                     self.threads.notify_semaphore(recv_ref);
                     Ok(true)
                 }
+                HeapObject::PeriodicTimer { .. } => {
+                    self.dispose_periodic_timer_locked(recv_ref)?;
+                    Ok(true)
+                }
+                HeapObject::ActivitySource { .. } => {
+                    if let HeapObject::ActivitySource { disposed, .. } =
+                        self.state.heap.get_mut(recv_ref)?
+                    {
+                        *disposed = true;
+                    }
+                    Ok(true)
+                }
+                HeapObject::ActivityListener { .. } => {
+                    self.dispose_activity_listener_locked(recv_ref)?;
+                    Ok(true)
+                }
+                HeapObject::Activity { .. } => {
+                    let _ = self.start_activity_stop_pipeline(call_stack, recv_ref)?;
+                    Ok(true)
+                }
+                HeapObject::ClientWebSocket { .. } => {
+                    self.dispose_client_websocket_locked(recv_ref)?;
+                    Ok(true)
+                }
+                HeapObject::BlockingCollection { .. } => {
+                    self.dispose_blocking_collection_locked(recv_ref)?;
+                    Ok(true)
+                }
                 HeapObject::HttpClient { .. }
                 | HeapObject::HttpResponseMessage { .. }
                 | HeapObject::Instance {
@@ -16625,6 +16980,8 @@ impl<'a, 'b> StepExec<'a, 'b> {
                             DriveStart::PullNext(recv_ref),
                         )?;
                         Ok(true)
+                    } else if matches!(kind, EnumeratorKind::BlockingCollectionConsuming { .. }) {
+                        self.execute_blocking_collection_consuming_move_next(call_stack, recv_ref)
                     } else {
                         let outcome = self.run_corelib(call_stack, |ctx| {
                             dispatch_builtin_enumerator_instance(
@@ -18471,6 +18828,18 @@ enum StepOutcome {
         host: String,
         port: u16,
         task_ref: GcRef,
+    },
+    SpawnPeriodicTimerWait {
+        worker_tid: ManagedThreadId,
+        timer_ref: GcRef,
+        task_ref: GcRef,
+        cts_ref: Option<GcRef>,
+    },
+    SpawnWsOp {
+        worker_tid: ManagedThreadId,
+        ws_ref: GcRef,
+        task_ref: GcRef,
+        op: WsAsyncOp,
     },
 }
 

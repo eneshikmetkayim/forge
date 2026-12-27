@@ -445,7 +445,7 @@ where
         }
     }
 
-    fn throw_builtin_under_lock(
+    pub(super) fn throw_builtin_under_lock(
         &mut self,
         kind: BuiltInExceptionKind,
         message: Option<&str>,

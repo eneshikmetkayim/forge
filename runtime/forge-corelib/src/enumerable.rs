@@ -434,6 +434,11 @@ pub fn dispatch_builtin_enumerator_instance(
     if matches!(kind_ref, EnumeratorKind::LinqOperator(_)) {
         return Ok(CoreLibOutcome::NotHandled);
     }
+    if matches!(kind_ref, EnumeratorKind::BlockingCollectionConsuming { .. })
+        && method_name == "MoveNext"
+    {
+        return Ok(CoreLibOutcome::NotHandled);
+    }
 
     match (method_name, sig.params.len()) {
         ("Dispose", 0) => Ok(CoreLibOutcome::Returned(None)),
@@ -477,7 +482,10 @@ pub fn dispatch_builtin_enumerator_instance(
                             }
                         }
                         HeapObject::Array { elements, .. } => elements.get(index),
-                        HeapObject::Queue { items, .. } => items.get(index).copied(),
+                        HeapObject::Queue { items, .. }
+                        | HeapObject::ConcurrentQueue { items, .. }
+                        | HeapObject::BlockingCollection { items, .. } => items.get(index).copied(),
+                        HeapObject::ConcurrentBag { items, .. } => items.get(index).copied(),
                         HeapObject::Stack { items, .. } => {
                             if index < items.len() {
                                 Some(items[items.len() - 1 - index])
@@ -721,7 +729,9 @@ pub fn dispatch_builtin_enumerator_instance(
                         Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(0))))
                     }
                 }
-                EnumeratorKind::Span { .. } | EnumeratorKind::LinqOperator(_) => {
+                EnumeratorKind::Span { .. }
+                | EnumeratorKind::LinqOperator(_)
+                | EnumeratorKind::BlockingCollectionConsuming { .. } => {
                     Ok(CoreLibOutcome::NotHandled)
                 }
             }
@@ -736,7 +746,8 @@ pub fn dispatch_builtin_enumerator_instance(
                 | EnumeratorKind::Repeat { current, .. }
                 | EnumeratorKind::Snapshot { current, .. }
                 | EnumeratorKind::SnapshotKvp { current, .. }
-                | EnumeratorKind::LinkedList { current, .. } => *current,
+                | EnumeratorKind::LinkedList { current, .. }
+                | EnumeratorKind::BlockingCollectionConsuming { current, .. } => *current,
                 EnumeratorKind::Empty => ManagedValue::Null,
                 EnumeratorKind::Span { .. } | EnumeratorKind::LinqOperator(_) => {
                     return Ok(CoreLibOutcome::NotHandled);
