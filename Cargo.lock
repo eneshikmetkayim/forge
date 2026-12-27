@@ -181,6 +181,7 @@ version = "0.1.0"
 dependencies = [
  "forge-cil",
  "forge-cts",
+ "forge-eh",
  "forge-foundation",
  "forge-gc",
  "forge-interpreter",
@@ -188,6 +189,7 @@ dependencies = [
  "forge-jit",
  "forge-metadata",
  "forge-pe",
+ "forge-windows",
 ]
 
 [[package]]

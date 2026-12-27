@@ -664,8 +664,29 @@ impl IrFunction {
 
             for inst in &block.instructions {
                 match inst {
-                    IrInst::ConstI32 { dst, .. } | IrInst::ConstI64 { dst, .. } => {
-                        check_val(*dst, "const")?;
+                    IrInst::ConstI32 { dst, .. } => {
+                        check_val(*dst, "const_i32")?;
+                        if self.value_types[dst.0 as usize].is_gc_ref() {
+                            return Err(ForgeError::runtime(
+                                701,
+                                format!(
+                                    "IR function `{}` ConstI32 dst {dst} cannot have is_gc_ref=true",
+                                    self.name
+                                ),
+                            ));
+                        }
+                    }
+                    IrInst::ConstI64 { dst, .. } => {
+                        check_val(*dst, "const_i64")?;
+                        if self.value_types[dst.0 as usize].is_gc_ref() {
+                            return Err(ForgeError::runtime(
+                                701,
+                                format!(
+                                    "IR function `{}` ConstI64 dst {dst} cannot have is_gc_ref=true",
+                                    self.name
+                                ),
+                            ));
+                        }
                     }
                     IrInst::ConstNull { dst } => {
                         check_val(*dst, "const_null")?;
@@ -679,9 +700,9 @@ impl IrFunction {
                             ));
                         }
                     }
-                    IrInst::LoadArg { dst, index, .. } => {
+                    IrInst::LoadArg { dst, index, ty } => {
                         check_val(*dst, "load_arg")?;
-                        if usize::from(*index) >= self.params.len() {
+                        let Some(&param_ty) = self.params.get(usize::from(*index)) else {
                             return Err(ForgeError::runtime(
                                 704,
                                 format!(
@@ -689,11 +710,20 @@ impl IrFunction {
                                     self.name
                                 ),
                             ));
+                        };
+                        if param_ty != *ty || self.value_types[dst.0 as usize] != *ty {
+                            return Err(ForgeError::runtime(
+                                704,
+                                format!(
+                                    "IR function `{}` LoadArg {index} type mismatch: param={param_ty}, inst={ty}, dst={}",
+                                    self.name, self.value_types[dst.0 as usize]
+                                ),
+                            ));
                         }
                     }
-                    IrInst::StoreArg { index, value, .. } => {
+                    IrInst::StoreArg { index, value, ty } => {
                         check_val(*value, "store_arg")?;
-                        if usize::from(*index) >= self.params.len() {
+                        let Some(&param_ty) = self.params.get(usize::from(*index)) else {
                             return Err(ForgeError::runtime(
                                 704,
                                 format!(
@@ -701,11 +731,20 @@ impl IrFunction {
                                     self.name
                                 ),
                             ));
+                        };
+                        if param_ty != *ty || self.value_types[value.0 as usize] != *ty {
+                            return Err(ForgeError::runtime(
+                                704,
+                                format!(
+                                    "IR function `{}` StoreArg {index} type mismatch: param={param_ty}, inst={ty}, val={}",
+                                    self.name, self.value_types[value.0 as usize]
+                                ),
+                            ));
                         }
                     }
-                    IrInst::LoadLocal { dst, index, .. } => {
+                    IrInst::LoadLocal { dst, index, ty } => {
                         check_val(*dst, "load_local")?;
-                        if usize::from(*index) >= self.locals.len() {
+                        let Some(&local_ty) = self.locals.get(usize::from(*index)) else {
                             return Err(ForgeError::runtime(
                                 705,
                                 format!(
@@ -713,11 +752,20 @@ impl IrFunction {
                                     self.name
                                 ),
                             ));
+                        };
+                        if local_ty != *ty || self.value_types[dst.0 as usize] != *ty {
+                            return Err(ForgeError::runtime(
+                                705,
+                                format!(
+                                    "IR function `{}` LoadLocal {index} type mismatch: local={local_ty}, inst={ty}, dst={}",
+                                    self.name, self.value_types[dst.0 as usize]
+                                ),
+                            ));
                         }
                     }
-                    IrInst::StoreLocal { index, value, .. } => {
+                    IrInst::StoreLocal { index, value, ty } => {
                         check_val(*value, "store_local")?;
-                        if usize::from(*index) >= self.locals.len() {
+                        let Some(&local_ty) = self.locals.get(usize::from(*index)) else {
                             return Err(ForgeError::runtime(
                                 705,
                                 format!(
@@ -725,42 +773,156 @@ impl IrFunction {
                                     self.name
                                 ),
                             ));
+                        };
+                        if local_ty != *ty || self.value_types[value.0 as usize] != *ty {
+                            return Err(ForgeError::runtime(
+                                705,
+                                format!(
+                                    "IR function `{}` StoreLocal {index} type mismatch: local={local_ty}, inst={ty}, val={}",
+                                    self.name, self.value_types[value.0 as usize]
+                                ),
+                            ));
                         }
                     }
-                    IrInst::Add { dst, lhs, rhs, .. }
-                    | IrInst::Sub { dst, lhs, rhs, .. }
-                    | IrInst::Mul { dst, lhs, rhs, .. }
-                    | IrInst::Div { dst, lhs, rhs, .. }
-                    | IrInst::DivUn { dst, lhs, rhs, .. }
-                    | IrInst::Rem { dst, lhs, rhs, .. }
-                    | IrInst::RemUn { dst, lhs, rhs, .. }
-                    | IrInst::And { dst, lhs, rhs, .. }
-                    | IrInst::Or { dst, lhs, rhs, .. }
-                    | IrInst::Xor { dst, lhs, rhs, .. }
-                    | IrInst::Shl { dst, lhs, rhs, .. }
-                    | IrInst::Shr { dst, lhs, rhs, .. }
-                    | IrInst::ShrUn { dst, lhs, rhs, .. }
-                    | IrInst::Ceq { dst, lhs, rhs, .. }
-                    | IrInst::Cgt { dst, lhs, rhs, .. }
-                    | IrInst::CgtUn { dst, lhs, rhs, .. }
-                    | IrInst::Clt { dst, lhs, rhs, .. }
-                    | IrInst::CltUn { dst, lhs, rhs, .. } => {
+                    IrInst::Add { dst, lhs, rhs, ty }
+                    | IrInst::Sub { dst, lhs, rhs, ty }
+                    | IrInst::Mul { dst, lhs, rhs, ty }
+                    | IrInst::Div { dst, lhs, rhs, ty }
+                    | IrInst::DivUn { dst, lhs, rhs, ty }
+                    | IrInst::Rem { dst, lhs, rhs, ty }
+                    | IrInst::RemUn { dst, lhs, rhs, ty }
+                    | IrInst::And { dst, lhs, rhs, ty }
+                    | IrInst::Or { dst, lhs, rhs, ty }
+                    | IrInst::Xor { dst, lhs, rhs, ty } => {
                         check_val(*dst, "binary_dst")?;
                         check_val(*lhs, "binary_lhs")?;
                         check_val(*rhs, "binary_rhs")?;
+                        if ty.is_gc_ref()
+                            || self.value_types[dst.0 as usize].is_gc_ref()
+                            || self.value_types[lhs.0 as usize].is_gc_ref()
+                            || self.value_types[rhs.0 as usize].is_gc_ref()
+                        {
+                            return Err(ForgeError::runtime(
+                                701,
+                                format!(
+                                    "IR function `{}` integer binary op cannot operate on GC reference",
+                                    self.name
+                                ),
+                            ));
+                        }
                     }
-                    IrInst::Neg { dst, src, .. }
-                    | IrInst::Not { dst, src, .. }
-                    | IrInst::ConvI1 { dst, src, .. }
-                    | IrInst::ConvI2 { dst, src, .. }
-                    | IrInst::ConvI4 { dst, src, .. }
-                    | IrInst::ConvI8 { dst, src, .. }
-                    | IrInst::ConvU1 { dst, src, .. }
-                    | IrInst::ConvU2 { dst, src, .. }
-                    | IrInst::ConvU4 { dst, src, .. }
-                    | IrInst::ConvU8 { dst, src, .. } => {
+                    IrInst::Shl { dst, lhs, rhs, ty }
+                    | IrInst::Shr { dst, lhs, rhs, ty }
+                    | IrInst::ShrUn { dst, lhs, rhs, ty } => {
+                        check_val(*dst, "shift_dst")?;
+                        check_val(*lhs, "shift_lhs")?;
+                        check_val(*rhs, "shift_rhs")?;
+                        if ty.is_gc_ref()
+                            || self.value_types[dst.0 as usize].is_gc_ref()
+                            || self.value_types[lhs.0 as usize].is_gc_ref()
+                            || self.value_types[rhs.0 as usize].is_gc_ref()
+                        {
+                            return Err(ForgeError::runtime(
+                                701,
+                                format!(
+                                    "IR function `{}` shift op cannot operate on GC reference",
+                                    self.name
+                                ),
+                            ));
+                        }
+                    }
+                    IrInst::Ceq {
+                        dst,
+                        lhs,
+                        rhs,
+                        operand_ty,
+                    }
+                    | IrInst::Cgt {
+                        dst,
+                        lhs,
+                        rhs,
+                        operand_ty,
+                    }
+                    | IrInst::CgtUn {
+                        dst,
+                        lhs,
+                        rhs,
+                        operand_ty,
+                    }
+                    | IrInst::Clt {
+                        dst,
+                        lhs,
+                        rhs,
+                        operand_ty,
+                    }
+                    | IrInst::CltUn {
+                        dst,
+                        lhs,
+                        rhs,
+                        operand_ty,
+                    } => {
+                        check_val(*dst, "cmp_dst")?;
+                        check_val(*lhs, "cmp_lhs")?;
+                        check_val(*rhs, "cmp_rhs")?;
+                        if self.value_types[dst.0 as usize].is_gc_ref() {
+                            return Err(ForgeError::runtime(
+                                701,
+                                format!(
+                                    "IR function `{}` comparison dst {dst} cannot be a GC reference",
+                                    self.name
+                                ),
+                            ));
+                        }
+                        if operand_ty.is_gc_ref()
+                            && !matches!(inst, IrInst::Ceq { .. } | IrInst::CgtUn { .. })
+                        {
+                            return Err(ForgeError::runtime(
+                                701,
+                                format!(
+                                    "IR function `{}` ordered comparison cannot operate on GC reference",
+                                    self.name
+                                ),
+                            ));
+                        }
+                    }
+                    IrInst::Neg { dst, src, ty } | IrInst::Not { dst, src, ty } => {
                         check_val(*dst, "unary_dst")?;
                         check_val(*src, "unary_src")?;
+                        if ty.is_gc_ref()
+                            || self.value_types[dst.0 as usize].is_gc_ref()
+                            || self.value_types[src.0 as usize].is_gc_ref()
+                        {
+                            return Err(ForgeError::runtime(
+                                701,
+                                format!(
+                                    "IR function `{}` unary integer op cannot operate on GC reference",
+                                    self.name
+                                ),
+                            ));
+                        }
+                    }
+                    IrInst::ConvI1 { dst, src, src_ty }
+                    | IrInst::ConvI2 { dst, src, src_ty }
+                    | IrInst::ConvI4 { dst, src, src_ty }
+                    | IrInst::ConvI8 { dst, src, src_ty }
+                    | IrInst::ConvU1 { dst, src, src_ty }
+                    | IrInst::ConvU2 { dst, src, src_ty }
+                    | IrInst::ConvU4 { dst, src, src_ty }
+                    | IrInst::ConvU8 { dst, src, src_ty } => {
+                        check_val(*dst, "conv_dst")?;
+                        check_val(*src, "conv_src")?;
+                        if src_ty.is_gc_ref()
+                            || self.value_types[src.0 as usize].is_gc_ref()
+                            || self.value_types[dst.0 as usize].is_gc_ref()
+                        {
+                            return Err(ForgeError::runtime(
+                                701,
+                                format!(
+                                    "IR function `{}` integer conversion cannot operate on GC reference",
+                                    self.name
+                                ),
+                            ));
+                        }
                     }
                     IrInst::Call { dst, args, .. } => {
                         if let Some(d) = dst {
@@ -788,15 +950,44 @@ impl IrFunction {
                                 ),
                             ));
                         }
+                        if self.value_types[length.0 as usize].is_gc_ref() {
+                            return Err(ForgeError::runtime(
+                                701,
+                                format!(
+                                    "IR function `{}` AllocArrayI32 length {length} cannot be a GC reference",
+                                    self.name
+                                ),
+                            ));
+                        }
                     }
                     IrInst::LoadArrayLen { dst, array } => {
                         check_val(*dst, "load_array_len_dst")?;
                         check_val(*array, "load_array_len_arr")?;
+                        if !self.value_types[array.0 as usize].is_gc_ref() {
+                            return Err(ForgeError::runtime(
+                                701,
+                                format!(
+                                    "IR function `{}` LoadArrayLen receiver {array} must have is_gc_ref=true",
+                                    self.name
+                                ),
+                            ));
+                        }
                     }
                     IrInst::LoadArrayElemI32 { dst, array, index } => {
                         check_val(*dst, "load_array_elem_dst")?;
                         check_val(*array, "load_array_elem_arr")?;
                         check_val(*index, "load_array_elem_idx")?;
+                        if !self.value_types[array.0 as usize].is_gc_ref()
+                            || self.value_types[index.0 as usize].is_gc_ref()
+                        {
+                            return Err(ForgeError::runtime(
+                                701,
+                                format!(
+                                    "IR function `{}` LoadArrayElemI32 requires GC_REF array and integer index",
+                                    self.name
+                                ),
+                            ));
+                        }
                     }
                     IrInst::StoreArrayElemI32 {
                         array,
@@ -806,6 +997,18 @@ impl IrFunction {
                         check_val(*array, "store_array_elem_arr")?;
                         check_val(*index, "store_array_elem_idx")?;
                         check_val(*value, "store_array_elem_val")?;
+                        if !self.value_types[array.0 as usize].is_gc_ref()
+                            || self.value_types[index.0 as usize].is_gc_ref()
+                            || self.value_types[value.0 as usize].is_gc_ref()
+                        {
+                            return Err(ForgeError::runtime(
+                                701,
+                                format!(
+                                    "IR function `{}` StoreArrayElemI32 requires GC_REF array and integer index/value",
+                                    self.name
+                                ),
+                            ));
+                        }
                     }
                     IrInst::AllocInstance { dst, .. } => {
                         check_val(*dst, "alloc_instance_dst")?;
@@ -822,19 +1025,43 @@ impl IrFunction {
                     IrInst::LoadFieldI32 { dst, object, .. } => {
                         check_val(*dst, "load_field_i32_dst")?;
                         check_val(*object, "load_field_i32_obj")?;
+                        if !self.value_types[object.0 as usize].is_gc_ref()
+                            || self.value_types[dst.0 as usize].is_gc_ref()
+                        {
+                            return Err(ForgeError::runtime(
+                                701,
+                                format!(
+                                    "IR function `{}` LoadFieldI32 requires GC_REF receiver and integer dst",
+                                    self.name
+                                ),
+                            ));
+                        }
                     }
                     IrInst::StoreFieldI32 { object, value, .. } => {
                         check_val(*object, "store_field_i32_obj")?;
                         check_val(*value, "store_field_i32_val")?;
+                        if !self.value_types[object.0 as usize].is_gc_ref()
+                            || self.value_types[value.0 as usize].is_gc_ref()
+                        {
+                            return Err(ForgeError::runtime(
+                                701,
+                                format!(
+                                    "IR function `{}` StoreFieldI32 requires GC_REF receiver and integer value",
+                                    self.name
+                                ),
+                            ));
+                        }
                     }
                     IrInst::LoadFieldRef { dst, object, .. } => {
                         check_val(*dst, "load_field_ref_dst")?;
                         check_val(*object, "load_field_ref_obj")?;
-                        if !self.value_types[dst.0 as usize].is_gc_ref() {
+                        if !self.value_types[object.0 as usize].is_gc_ref()
+                            || !self.value_types[dst.0 as usize].is_gc_ref()
+                        {
                             return Err(ForgeError::runtime(
                                 701,
                                 format!(
-                                    "IR function `{}` LoadFieldRef dst {dst} must have is_gc_ref=true",
+                                    "IR function `{}` LoadFieldRef requires GC_REF receiver and GC_REF dst",
                                     self.name
                                 ),
                             ));
@@ -843,6 +1070,17 @@ impl IrFunction {
                     IrInst::StoreFieldRef { object, value, .. } => {
                         check_val(*object, "store_field_ref_obj")?;
                         check_val(*value, "store_field_ref_val")?;
+                        if !self.value_types[object.0 as usize].is_gc_ref()
+                            || !self.value_types[value.0 as usize].is_gc_ref()
+                        {
+                            return Err(ForgeError::runtime(
+                                701,
+                                format!(
+                                    "IR function `{}` StoreFieldRef requires GC_REF receiver and GC_REF value",
+                                    self.name
+                                ),
+                            ));
+                        }
                     }
                     IrInst::Safepoint { id, live_gc_slots }
                     | IrInst::SafepointPoll { id, live_gc_slots } => {
@@ -996,6 +1234,20 @@ impl IrModule {
                                     callee.params.len()
                                 ),
                             ));
+                        }
+                        for (arg_idx, (&arg_val, &expected_ty)) in
+                            args.iter().zip(callee.params.iter()).enumerate()
+                        {
+                            let actual_ty = func.value_types[arg_val.0 as usize];
+                            if actual_ty != expected_ty {
+                                return Err(ForgeError::runtime(
+                                    711,
+                                    format!(
+                                        "IR call from `{}` to `{}` arg #{arg_idx} type mismatch: expected {expected_ty}, got {actual_ty}",
+                                        func.name, callee.name
+                                    ),
+                                ));
+                            }
                         }
                         if callee.return_type != *return_type {
                             return Err(ForgeError::runtime(
