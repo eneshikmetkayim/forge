@@ -2,7 +2,7 @@
 //! and producing Windows UI Automation snapshots.
 
 use forge_foundation::{ErrorCode, ForgeError, Result};
-use forge_ui_core::{AccessibilityTree, AccessibleNode, AccessibleRole, NodeId};
+use forge_ui_core::{AccessibilityTree, AccessibleNode, AccessibleRole, LiveRegion, NodeId};
 use forge_windows::{
     UiaControlKind, UiaFragmentRecord, UiaSnapshot, uia_clients_are_listening, uia_control_type_id,
 };
@@ -12,23 +12,39 @@ use serde::{Deserialize, Serialize};
 pub const fn role_to_uia_control_kind(role: AccessibleRole) -> UiaControlKind {
     match role {
         AccessibleRole::Window => UiaControlKind::Window,
-        AccessibleRole::Group => UiaControlKind::Group,
-        AccessibleRole::Button => UiaControlKind::Button,
-        AccessibleRole::Text => UiaControlKind::Text,
+        AccessibleRole::Group | AccessibleRole::Navigation | AccessibleRole::Alert => {
+            UiaControlKind::Group
+        }
+        AccessibleRole::Button | AccessibleRole::ColumnHeader | AccessibleRole::ComboBox => {
+            UiaControlKind::Button
+        }
+        AccessibleRole::Text | AccessibleRole::TableCell => UiaControlKind::Text,
         AccessibleRole::TextInput => UiaControlKind::Edit,
         AccessibleRole::CheckBox => UiaControlKind::CheckBox,
         AccessibleRole::ToggleSwitch => UiaControlKind::ToggleSwitch,
         AccessibleRole::ProgressBar => UiaControlKind::ProgressBar,
         AccessibleRole::ScrollArea => UiaControlKind::ScrollArea,
         AccessibleRole::Dialog => UiaControlKind::Dialog,
-        AccessibleRole::List => UiaControlKind::List,
-        AccessibleRole::ListItem => UiaControlKind::ListItem,
+        AccessibleRole::List | AccessibleRole::Table => UiaControlKind::List,
+        AccessibleRole::ListItem | AccessibleRole::NavigationItem | AccessibleRole::TableRow => {
+            UiaControlKind::ListItem
+        }
     }
 }
 
 /// Maps an OS-independent [`AccessibleRole`] to its native Windows `UIA_*ControlTypeId` value.
 pub const fn role_to_uia_control_type_id(role: AccessibleRole) -> i32 {
-    uia_control_type_id(role_to_uia_control_kind(role))
+    match role {
+        AccessibleRole::ComboBox => 50003,     // UIA_ComboBoxControlTypeId
+        AccessibleRole::Table => 50028,        // UIA_DataGridControlTypeId
+        AccessibleRole::TableRow => 50029,     // UIA_DataItemControlTypeId
+        AccessibleRole::ColumnHeader => 50035, // UIA_HeaderItemControlTypeId
+        AccessibleRole::TableCell => 50020,    // UIA_TextControlTypeId
+        AccessibleRole::Navigation => 50033,   // UIA_PaneControlTypeId
+        AccessibleRole::NavigationItem => 50007, // UIA_ListItemControlTypeId
+        AccessibleRole::Alert => 50026,        // UIA_GroupControlTypeId (with LiveSetting)
+        _ => uia_control_type_id(role_to_uia_control_kind(role)),
+    }
 }
 
 /// Live accessibility change announcement emitted by [`AccessibilitySession::update_tree`].
@@ -75,7 +91,8 @@ pub enum AccessibilityEvent {
         /// Previously active dialog title/name.
         name: String,
     },
-    /// Selection changed on a [`AccessibleRole::ListItem`] fragment.
+    /// Selection changed on a [`AccessibleRole::ListItem`], [`AccessibleRole::NavigationItem`],
+    /// or [`AccessibleRole::TableRow`] fragment.
     SelectionChanged {
         /// Selected item node identifier.
         node_id: NodeId,
@@ -85,6 +102,29 @@ pub enum AccessibilityEvent {
         position_in_set: Option<usize>,
         /// Total logical size of the list, if known.
         size_of_set: Option<usize>,
+    },
+    /// Expand/collapse state changed on a [`AccessibleRole::ComboBox`] or
+    /// [`AccessibleRole::Navigation`] control.
+    ExpandedChanged {
+        /// Node identifier whose expand/collapse state changed.
+        node_id: NodeId,
+        /// Semantic role (`ComboBox` or `Navigation`).
+        role: AccessibleRole,
+        /// Accessible name of the control.
+        name: String,
+        /// New expanded state (`true` = Expanded, `false` = Collapsed).
+        expanded: bool,
+    },
+    /// A live-region [`AccessibleRole::Alert`] (`InfoBar` or `ToastHost` entry) appeared or updated.
+    LiveRegionAnnouncement {
+        /// Alert node identifier.
+        node_id: NodeId,
+        /// Alert heading/name.
+        name: String,
+        /// Optional alert message payload.
+        message: Option<String>,
+        /// Live-region politeness (`Polite` or `Assertive`).
+        live_region: LiveRegion,
     },
 }
 
@@ -336,10 +376,32 @@ const fn is_interactive_role(role: AccessibleRole) -> bool {
             | AccessibleRole::Dialog
             | AccessibleRole::List
             | AccessibleRole::ListItem
+            | AccessibleRole::NavigationItem
+            | AccessibleRole::Table
+            | AccessibleRole::ColumnHeader
+            | AccessibleRole::TableRow
+            | AccessibleRole::ComboBox
+            | AccessibleRole::Alert
     )
 }
 
 fn diff_trees(
+    prev: &AccessibilityTree,
+    next: &AccessibilityTree,
+    out: &mut Vec<AccessibilityEvent>,
+) {
+    diff_focus(prev, next, out);
+    for next_node in &next.nodes {
+        if let Some(prev_node) = find_matching_node(prev, next_node) {
+            diff_matched_node(prev_node, next_node, out);
+        } else {
+            diff_added_node(next_node, out);
+        }
+    }
+    diff_dialogs(prev, next, out);
+}
+
+fn diff_focus(
     prev: &AccessibilityTree,
     next: &AccessibilityTree,
     out: &mut Vec<AccessibilityEvent>,
@@ -358,49 +420,94 @@ fn diff_trees(
             name: next_focus.map(|n| n.name.clone()),
         });
     }
+}
 
-    for next_node in &next.nodes {
-        if let Some(prev_node) = find_matching_node(prev, next_node) {
-            if prev_node.checked != next_node.checked
-                && let Some(checked) = next_node.checked
-            {
-                out.push(AccessibilityEvent::CheckedChanged {
-                    node_id: next_node.id,
-                    role: next_node.role,
-                    name: next_node.name.clone(),
-                    checked,
-                });
-            }
-            if prev_node.value != next_node.value
-                && matches!(
-                    next_node.role,
-                    AccessibleRole::TextInput | AccessibleRole::ProgressBar
-                )
-            {
-                out.push(AccessibilityEvent::ValueChanged {
-                    node_id: next_node.id,
-                    name: next_node.name.clone(),
-                    value: next_node.value.clone(),
-                });
-            }
-            if prev_node.selected != next_node.selected && next_node.selected == Some(true) {
-                out.push(AccessibilityEvent::SelectionChanged {
-                    node_id: next_node.id,
-                    name: next_node.name.clone(),
-                    position_in_set: next_node.position_in_set,
-                    size_of_set: next_node.size_of_set,
-                });
-            }
-        } else if next_node.role == AccessibleRole::ListItem && next_node.selected == Some(true) {
-            out.push(AccessibilityEvent::SelectionChanged {
-                node_id: next_node.id,
-                name: next_node.name.clone(),
-                position_in_set: next_node.position_in_set,
-                size_of_set: next_node.size_of_set,
-            });
-        }
+fn diff_matched_node(
+    prev_node: &AccessibleNode,
+    next_node: &AccessibleNode,
+    out: &mut Vec<AccessibilityEvent>,
+) {
+    if prev_node.checked != next_node.checked
+        && let Some(checked) = next_node.checked
+    {
+        out.push(AccessibilityEvent::CheckedChanged {
+            node_id: next_node.id,
+            role: next_node.role,
+            name: next_node.name.clone(),
+            checked,
+        });
     }
+    if prev_node.value != next_node.value
+        && matches!(
+            next_node.role,
+            AccessibleRole::TextInput | AccessibleRole::ProgressBar | AccessibleRole::ComboBox
+        )
+    {
+        out.push(AccessibilityEvent::ValueChanged {
+            node_id: next_node.id,
+            name: next_node.name.clone(),
+            value: next_node.value.clone(),
+        });
+    }
+    if prev_node.expanded != next_node.expanded
+        && let Some(expanded) = next_node.expanded
+    {
+        out.push(AccessibilityEvent::ExpandedChanged {
+            node_id: next_node.id,
+            role: next_node.role,
+            name: next_node.name.clone(),
+            expanded,
+        });
+    }
+    if prev_node.selected != next_node.selected && next_node.selected == Some(true) {
+        out.push(AccessibilityEvent::SelectionChanged {
+            node_id: next_node.id,
+            name: next_node.name.clone(),
+            position_in_set: next_node.position_in_set,
+            size_of_set: next_node.size_of_set,
+        });
+    }
+    if next_node.role == AccessibleRole::Alert
+        && next_node.live_region != LiveRegion::Off
+        && prev_node.value != next_node.value
+    {
+        out.push(AccessibilityEvent::LiveRegionAnnouncement {
+            node_id: next_node.id,
+            name: next_node.name.clone(),
+            message: next_node.value.clone(),
+            live_region: next_node.live_region,
+        });
+    }
+}
 
+fn diff_added_node(next_node: &AccessibleNode, out: &mut Vec<AccessibilityEvent>) {
+    if matches!(
+        next_node.role,
+        AccessibleRole::ListItem | AccessibleRole::NavigationItem | AccessibleRole::TableRow
+    ) && next_node.selected == Some(true)
+    {
+        out.push(AccessibilityEvent::SelectionChanged {
+            node_id: next_node.id,
+            name: next_node.name.clone(),
+            position_in_set: next_node.position_in_set,
+            size_of_set: next_node.size_of_set,
+        });
+    }
+    if next_node.role == AccessibleRole::Alert && next_node.live_region != LiveRegion::Off {
+        out.push(AccessibilityEvent::LiveRegionAnnouncement {
+            node_id: next_node.id,
+            name: next_node.name.clone(),
+            message: next_node.value.clone(),
+            live_region: next_node.live_region,
+        });
+    }
+}
+
+fn diff_dialogs(
+    prev: &AccessibilityTree,
+    next: &AccessibilityTree,
+    out: &mut Vec<AccessibilityEvent>,
+) {
     let prev_dialogs = prev.nodes_by_role(AccessibleRole::Dialog);
     let next_dialogs = next.nodes_by_role(AccessibleRole::Dialog);
     for dialog in &next_dialogs {
@@ -457,70 +564,45 @@ mod tests {
             children.push(dialog_id);
         }
 
-        let mut nodes = vec![
-            AccessibleNode {
-                id: root_id,
-                parent: None,
-                role: AccessibleRole::Window,
-                name: String::from("FORGE Gallery"),
-                value: None,
-                bounds: Rect::new(0.0, 0.0, 960.0, 700.0),
-                enabled: true,
-                focused: false,
-                checked: None,
-                selected: None,
-                position_in_set: None,
-                size_of_set: None,
-                children,
-            },
-            AccessibleNode {
-                id: input_id,
-                parent: Some(root_id),
-                role: AccessibleRole::TextInput,
-                name: String::from("Message"),
-                value: Some(text_value.to_owned()),
-                bounds: Rect::new(24.0, 80.0, 320.0, 36.0),
-                enabled: true,
-                focused: focused_input,
-                checked: None,
-                selected: None,
-                position_in_set: None,
-                size_of_set: None,
-                children: Vec::new(),
-            },
-            AccessibleNode {
-                id: check_id,
-                parent: Some(root_id),
-                role: AccessibleRole::CheckBox,
-                name: String::from("Show Banner"),
-                value: None,
-                bounds: Rect::new(24.0, 130.0, 160.0, 30.0),
-                enabled: true,
-                focused: false,
-                checked: Some(checked),
-                selected: None,
-                position_in_set: None,
-                size_of_set: None,
-                children: Vec::new(),
-            },
-        ];
+        let mut root_node = AccessibleNode::new(
+            root_id,
+            AccessibleRole::Window,
+            "FORGE Gallery",
+            Rect::new(0.0, 0.0, 960.0, 700.0),
+        );
+        root_node.children = children;
+
+        let mut input_node = AccessibleNode::new(
+            input_id,
+            AccessibleRole::TextInput,
+            "Message",
+            Rect::new(24.0, 80.0, 320.0, 36.0),
+        );
+        input_node.parent = Some(root_id);
+        input_node.value = Some(text_value.to_owned());
+        input_node.focused = focused_input;
+
+        let mut check_node = AccessibleNode::new(
+            check_id,
+            AccessibleRole::CheckBox,
+            "Show Banner",
+            Rect::new(24.0, 130.0, 160.0, 30.0),
+        );
+        check_node.parent = Some(root_id);
+        check_node.checked = Some(checked);
+
+        let mut nodes = vec![root_node, input_node, check_node];
 
         if with_dialog {
-            nodes.push(AccessibleNode {
-                id: dialog_id,
-                parent: Some(root_id),
-                role: AccessibleRole::Dialog,
-                name: String::from("Confirm"),
-                value: Some(String::from("Save changes?")),
-                bounds: Rect::new(240.0, 200.0, 420.0, 200.0),
-                enabled: true,
-                focused: false,
-                checked: None,
-                selected: None,
-                position_in_set: None,
-                size_of_set: None,
-                children: Vec::new(),
-            });
+            let mut dlg = AccessibleNode::new(
+                dialog_id,
+                AccessibleRole::Dialog,
+                "Confirm",
+                Rect::new(240.0, 200.0, 420.0, 200.0),
+            );
+            dlg.parent = Some(root_id);
+            dlg.value = Some(String::from("Save changes?"));
+            nodes.push(dlg);
         }
 
         AccessibilityTree::new(root_id, nodes)
@@ -610,6 +692,96 @@ mod tests {
             role_to_uia_control_type_id(AccessibleRole::ScrollArea),
             50033
         );
+        assert_eq!(role_to_uia_control_type_id(AccessibleRole::ComboBox), 50003);
+        assert_eq!(role_to_uia_control_type_id(AccessibleRole::Table), 50028);
+        assert_eq!(role_to_uia_control_type_id(AccessibleRole::TableRow), 50029);
+        assert_eq!(
+            role_to_uia_control_type_id(AccessibleRole::ColumnHeader),
+            50035
+        );
+        assert_eq!(
+            role_to_uia_control_type_id(AccessibleRole::Navigation),
+            50033
+        );
+        assert_eq!(
+            role_to_uia_control_type_id(AccessibleRole::NavigationItem),
+            50007
+        );
+        assert_eq!(role_to_uia_control_type_id(AccessibleRole::Alert), 50026);
         let _listening = AccessibilitySession::uia_clients_listening();
+    }
+
+    #[test]
+    fn session_emits_expanded_and_live_region_alert_events() {
+        let mut session = AccessibilitySession::new("FORGE Phase 14B");
+        let root_id = NodeId::new(0);
+        let combo_id = NodeId::new(1);
+        let alert_id = NodeId::new(2);
+
+        let mut root1 = AccessibleNode::new(
+            root_id,
+            AccessibleRole::Window,
+            "FORGE Phase 14B",
+            Rect::new(0.0, 0.0, 800.0, 600.0),
+        );
+        root1.children = vec![combo_id];
+        let mut combo1 = AccessibleNode::new(
+            combo_id,
+            AccessibleRole::ComboBox,
+            "Theme Preset",
+            Rect::new(20.0, 20.0, 200.0, 36.0),
+        );
+        combo1.parent = Some(root_id);
+        combo1.expanded = Some(false);
+        combo1.value = Some(String::from("Mica"));
+        let _ = session.update_tree(AccessibilityTree::new(root_id, vec![root1, combo1]));
+
+        let mut root2 = AccessibleNode::new(
+            root_id,
+            AccessibleRole::Window,
+            "FORGE Phase 14B",
+            Rect::new(0.0, 0.0, 800.0, 600.0),
+        );
+        root2.children = vec![combo_id, alert_id];
+        let mut combo2 = AccessibleNode::new(
+            combo_id,
+            AccessibleRole::ComboBox,
+            "Theme Preset",
+            Rect::new(20.0, 20.0, 200.0, 36.0),
+        );
+        combo2.parent = Some(root_id);
+        combo2.expanded = Some(true);
+        combo2.value = Some(String::from("Acrylic"));
+        let mut alert = AccessibleNode::new(
+            alert_id,
+            AccessibleRole::Alert,
+            "Saved",
+            Rect::new(20.0, 70.0, 320.0, 48.0),
+        );
+        alert.parent = Some(root_id);
+        alert.value = Some(String::from("Configuration applied"));
+        alert.live_region = LiveRegion::Polite;
+
+        let events =
+            session.update_tree(AccessibilityTree::new(root_id, vec![root2, combo2, alert]));
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            AccessibilityEvent::ExpandedChanged {
+                role: AccessibleRole::ComboBox,
+                expanded: true,
+                ..
+            }
+        )));
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            AccessibilityEvent::ValueChanged { value: Some(v), .. } if v == "Acrylic"
+        )));
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            AccessibilityEvent::LiveRegionAnnouncement {
+                live_region: LiveRegion::Polite,
+                ..
+            }
+        )));
     }
 }

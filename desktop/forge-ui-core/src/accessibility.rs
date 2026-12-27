@@ -9,6 +9,19 @@ use serde::{Deserialize, Serialize};
 use crate::geometry::{Point, Rect};
 use crate::layout::NodeId;
 
+/// Politeness level for assistive-technology live-region announcements (UIA `LiveSetting`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LiveRegion {
+    /// No live-region announcements (`LiveSetting::Off`).
+    #[default]
+    Off,
+    /// Announce updates politely when the assistive technology is idle (`LiveSetting::Polite`).
+    Polite,
+    /// Interrupt current speech immediately for critical alerts (`LiveSetting::Assertive`).
+    Assertive,
+}
+
 /// Semantic accessibility control role exposed to assistive technologies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -37,6 +50,22 @@ pub enum AccessibleRole {
     List,
     /// Individual list item fragment within a [`Self::List`].
     ListItem,
+    /// Navigation pane container (e.g., Fluent 2 `NavigationView` pane).
+    Navigation,
+    /// Selectable destination item within a [`Self::Navigation`] container.
+    NavigationItem,
+    /// Multi-column table or virtualized `DataGrid` container.
+    Table,
+    /// Sortable column header within a [`Self::Table`].
+    ColumnHeader,
+    /// Materialized data row within a [`Self::Table`].
+    TableRow,
+    /// Individual data cell within a [`Self::TableRow`].
+    TableCell,
+    /// Expandable single-selection dropdown (`ComboBox`).
+    ComboBox,
+    /// Live-region status banner or toast alert (`InfoBar` / `ToastHost`).
+    Alert,
 }
 
 /// A single node in an OS-independent [`AccessibilityTree`].
@@ -60,14 +89,59 @@ pub struct AccessibleNode {
     pub focused: bool,
     /// Optional binary toggle/check state (`CheckBox`, `ToggleSwitch`).
     pub checked: Option<bool>,
-    /// Optional selection state (`ListItem`).
+    /// Optional selection state (`ListItem`, `NavigationItem`, `TableRow`).
     pub selected: Option<bool>,
+    /// Optional expand/collapse state (`ComboBox`, `Navigation` pane).
+    #[serde(default)]
+    pub expanded: Option<bool>,
+    /// Live-region announcement politeness (`InfoBar`, `ToastHost`, `Alert`).
+    #[serde(default)]
+    pub live_region: LiveRegion,
     /// Optional 1-based position within a logical collection (`UIA PositionInSet`).
     pub position_in_set: Option<usize>,
     /// Optional total logical size of the enclosing collection (`UIA SizeOfSet`).
     pub size_of_set: Option<usize>,
+    /// Optional 1-based logical row index for [`AccessibleRole::TableRow`] / [`AccessibleRole::TableCell`].
+    #[serde(default)]
+    pub row_index: Option<usize>,
+    /// Optional 1-based logical column index for [`AccessibleRole::ColumnHeader`] / [`AccessibleRole::TableCell`].
+    #[serde(default)]
+    pub col_index: Option<usize>,
+    /// Optional total logical row count for [`AccessibleRole::Table`].
+    #[serde(default)]
+    pub row_count: Option<usize>,
+    /// Optional total logical column count for [`AccessibleRole::Table`].
+    #[serde(default)]
+    pub col_count: Option<usize>,
     /// Ordered child [`NodeId`]s in visual/semantic hierarchy order.
     pub children: Vec<NodeId>,
+}
+
+impl AccessibleNode {
+    /// Creates an enabled [`AccessibleNode`] with default optional metadata fields.
+    pub fn new(id: NodeId, role: AccessibleRole, name: impl Into<String>, bounds: Rect) -> Self {
+        Self {
+            id,
+            parent: None,
+            role,
+            name: name.into(),
+            value: None,
+            bounds,
+            enabled: true,
+            focused: false,
+            checked: None,
+            selected: None,
+            expanded: None,
+            live_region: LiveRegion::Off,
+            position_in_set: None,
+            size_of_set: None,
+            row_index: None,
+            col_index: None,
+            row_count: None,
+            col_count: None,
+            children: Vec::new(),
+        }
+    }
 }
 
 /// Complete retained accessibility snapshot synchronized with a rendered UI frame.
@@ -380,21 +454,10 @@ mod tests {
         bounds: Rect,
         children: Vec<NodeId>,
     ) -> AccessibleNode {
-        AccessibleNode {
-            id,
-            parent,
-            role,
-            name: name.to_owned(),
-            value: None,
-            bounds,
-            enabled: true,
-            focused: false,
-            checked: None,
-            selected: None,
-            position_in_set: None,
-            size_of_set: None,
-            children,
-        }
+        let mut node = AccessibleNode::new(id, role, name, bounds);
+        node.parent = parent;
+        node.children = children;
+        node
     }
 
     #[test]

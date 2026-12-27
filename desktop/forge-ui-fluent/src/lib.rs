@@ -29,11 +29,35 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod combo_box;
+pub mod content_dialog;
+pub mod data_grid;
+pub mod info_bar;
+pub mod nav_view;
 pub mod scene;
+mod scene_controls;
 pub mod theme;
 pub mod widget;
 
-pub use scene::{BuiltScene, ListViewMetrics, ScrollViewMetrics, build_scene};
+pub use combo_box::{COMBO_TYPE_AHEAD_RESET_MS, ComboBoxState};
+pub use content_dialog::{
+    CONTENT_DIALOG_CLOSE_MS, CONTENT_DIALOG_MIN_SCALE, CONTENT_DIALOG_OPEN_MS,
+    ContentDialogDefaultButton, ContentDialogResult, ContentDialogState,
+};
+pub use data_grid::{
+    DATA_GRID_H_SCROLL_STEP, DATA_GRID_HEADER_HEIGHT, DataGridColumn, DataGridRow,
+    DataGridRowProvider, DataGridSort, DataGridState, SortDirection,
+};
+pub use info_bar::{InfoBarAction, InfoBarSeverity, ToastEntry, ToastHostState};
+pub use nav_view::{
+    NAV_BREAKPOINT_COMPACT, NAV_BREAKPOINT_EXPANDED, NAV_HEADER_HEIGHT_MINIMAL,
+    NAV_PANE_WIDTH_COMPACT, NAV_PANE_WIDTH_EXPANDED, NavigationItem, NavigationPaneMode,
+    NavigationViewState,
+};
+pub use scene::{
+    BuiltScene, ComboBoxMetrics, DataGridMetrics, ListViewMetrics, NavigationViewMetrics,
+    ScrollViewMetrics, build_scene,
+};
 pub use theme::{
     FluentCornerRadius, FluentSpacing, FluentTheme, FontWeight, TextStyle, TextStyleMetrics,
     ThemeMode,

@@ -86,6 +86,8 @@ pub const fn translate_key(key: Win32Key, win_modifiers: Win32Modifiers) -> Opti
         Win32Key::Space => Some(KeyEvent::Space),
         Win32Key::Escape => Some(KeyEvent::Escape),
         Win32Key::CharKey(letter) => KeyEvent::from_ctrl_shortcut(letter, mods),
+        Win32Key::Other(0x21) => Some(KeyEvent::PageUp(mods)),
+        Win32Key::Other(0x22) => Some(KeyEvent::PageDown(mods)),
         Win32Key::Other(_) => None,
     }
 }

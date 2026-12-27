@@ -65,6 +65,34 @@ fn fluent_gallery_smoke_test_exits_zero_and_verifies_phase_9c_mica_animation_and
         "stdout:\n{stdout}"
     );
     assert!(
+        stdout.contains("FORGE Phase 14B Advanced Fluent Controls Smoke Test: PASS"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("datagrid_total_rows=25000"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("datagrid_sort_after_click=ascending"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("combobox_selected=Acrylic Translucent"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("content_dialog_focus_trapped=true"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("toast_auto_dismiss_expired=true"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("nav_back_restored=true"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
         stdout.contains("resized_client=1040x740"),
         "stdout:\n{stdout}"
     );

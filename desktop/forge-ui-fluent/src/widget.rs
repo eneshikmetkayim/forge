@@ -9,6 +9,14 @@ use forge_ui_core::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::combo_box::ComboBoxState;
+use crate::content_dialog::{ContentDialogDefaultButton, ContentDialogState};
+use crate::data_grid::{
+    DATA_GRID_HEADER_HEIGHT, DataGridColumn, DataGridRow, DataGridRowProvider, DataGridSort,
+    DataGridState,
+};
+use crate::info_bar::{InfoBarAction, InfoBarSeverity, ToastEntry, ToastHostState};
+use crate::nav_view::{NavigationItem, NavigationViewState};
 use crate::scene::{BuiltScene, build_scene};
 use crate::theme::{FluentSpacing, FluentTheme, TextStyle};
 
@@ -524,6 +532,142 @@ pub enum Widget {
         /// Optional stable lookup/scroll/selection key.
         key: Option<String>,
     },
+    /// Responsive Fluent 2 `NavigationView` shell with collapsible left navigation pane
+    /// (`Expanded` / `Compact` / `Minimal`), back navigation, active indicator pill, and
+    /// content host slot.
+    NavigationView {
+        /// Pane header title displayed in `Expanded` and `Minimal` modes.
+        title: String,
+        /// Ordered navigation destination items.
+        items: Vec<NavigationItem>,
+        /// Index of the currently selected destination.
+        selected_index: usize,
+        /// Index of the keyboard-highlighted destination.
+        focused_index: usize,
+        /// Optional manual pane open/collapse override (`None` = responsive breakpoints).
+        pane_open_override: Option<bool>,
+        /// Whether the back button is enabled (`!back_stack.is_empty()`).
+        can_go_back: bool,
+        /// Hosted active page widget displayed alongside the navigation pane.
+        content: Box<Self>,
+        /// Optional stable key (defaults to `"navigation_view"`).
+        key: Option<String>,
+    },
+    /// O(visible) virtualized multi-column sortable Fluent 2 `DataGrid` handling 25,000+ rows.
+    DataGrid {
+        /// Column schema definitions.
+        columns: Vec<DataGridColumn>,
+        /// Total logical number of rows in the dataset.
+        total_rows: usize,
+        /// Fixed height of each row in DIPs.
+        row_height: f32,
+        /// Fixed height of the column header bar in DIPs.
+        header_height: f32,
+        /// Visible viewport height in DIPs.
+        viewport_height: f32,
+        /// Extra buffer rows materialized above and below the visible window.
+        overscan: usize,
+        /// Vertical scroll offset in DIPs.
+        scroll_offset_y: f32,
+        /// Horizontal scroll offset in DIPs.
+        scroll_offset_x: f32,
+        /// Selected visual row index, if any.
+        selected_row: Option<usize>,
+        /// Hovered visual row index, if any.
+        hovered_row: Option<usize>,
+        /// Active column sort indicator, if any.
+        sort: Option<DataGridSort>,
+        /// Optional visual-to-logical row index permutation when sorted.
+        row_order: Option<Vec<usize>>,
+        /// Lazy O(1) row provider invoked strictly for materialized rows in `start..end`.
+        row_provider: DataGridRowProvider,
+        /// Whether the grid accepts pointer and keyboard interaction.
+        enabled: bool,
+        /// Width sizing behavior.
+        width: Length,
+        /// Height sizing behavior.
+        height: Length,
+        /// Optional stable key (defaults to `"data_grid"`).
+        key: Option<String>,
+    },
+    /// Fluent 2 `ComboBox` with closed trigger button, elevated dropdown overlay list,
+    /// keyboard + type-ahead selection, and UIA `ExpandCollapse` state.
+    ComboBox {
+        /// Accessible and semantic control label.
+        label: String,
+        /// Placeholder shown when no item is selected.
+        placeholder: String,
+        /// Selectable option labels.
+        items: Vec<String>,
+        /// Committed selected option index, if any.
+        selected_index: Option<usize>,
+        /// Highlighted option index while expanded.
+        highlighted_index: Option<usize>,
+        /// Whether the dropdown overlay list is open.
+        expanded: bool,
+        /// Whether the control accepts interaction.
+        enabled: bool,
+        /// Width sizing behavior.
+        width: Length,
+        /// Optional stable key (defaults to `"combo_box"`).
+        key: Option<String>,
+    },
+    /// Fluent 2 modal `ContentDialog` with translucent scrim, centered fade+scale surface,
+    /// primary/secondary/close buttons, and strict keyboard focus trap.
+    ContentDialog {
+        /// Dialog heading text.
+        title: String,
+        /// Dialog explanatory body copy.
+        body: String,
+        /// Optional primary button label.
+        primary_label: Option<String>,
+        /// Optional primary button action key.
+        primary_key: Option<String>,
+        /// Optional secondary button label.
+        secondary_label: Option<String>,
+        /// Optional secondary button action key.
+        secondary_key: Option<String>,
+        /// Optional close button label.
+        close_label: Option<String>,
+        /// Optional close button action key.
+        close_key: Option<String>,
+        /// Whether `Escape` dismissal is permitted.
+        closable: bool,
+        /// Default button receiving Accent styling and `Enter` activation semantics.
+        default_button: ContentDialogDefaultButton,
+        /// Normalized fade+scale animation progress (`0.0..=1.0`).
+        animation_progress: f32,
+        /// Optional stable key for the dialog overlay.
+        key: Option<String>,
+    },
+    /// Fluent 2 inline `InfoBar` status banner with semantic severity, optional action button,
+    /// optional dismiss button, and UIA live-region `Alert` metadata.
+    InfoBar {
+        /// Concise banner heading and accessible name.
+        title: String,
+        /// Detailed banner body message.
+        message: String,
+        /// Fluent 2 severity variant (`Informational`, `Success`, `Warning`, `Error`).
+        severity: InfoBarSeverity,
+        /// Whether the banner shows a dismiss (`✕`) button.
+        closable: bool,
+        /// Action key emitted when the dismiss button is clicked.
+        dismiss_key: Option<String>,
+        /// Optional inline action button.
+        action: Option<InfoBarAction>,
+        /// Whether the banner is currently open/visible.
+        open: bool,
+        /// Optional stable key.
+        key: Option<String>,
+    },
+    /// Elevated Fluent 2 `ToastHost` overlay stacking active [`ToastEntry`] banners with
+    /// deterministic auto-dismiss countdown bars and UIA live-region `Alert` metadata.
+    ToastHost {
+        /// Active toast entries to display.
+        entries: Vec<ToastEntry>,
+        /// Stable host key used to namespace dismiss button keys (`"{key}::dismiss::{id}"`).
+        key: Option<String>,
+    },
     /// Flexible empty spacer consuming remaining axis space.
     Spacer {
         /// Width sizing behavior.
@@ -764,6 +908,117 @@ impl Widget {
         }
     }
 
+    /// Creates a responsive Fluent 2 [`Widget::NavigationView`] configured from a
+    /// [`NavigationViewState`] wrapping `content`.
+    pub fn navigation_view(
+        title: impl Into<String>,
+        state: &NavigationViewState,
+        content: Self,
+    ) -> Self {
+        Self::NavigationView {
+            title: title.into(),
+            items: state.items.clone(),
+            selected_index: state.selected_index,
+            focused_index: state.focused_index,
+            pane_open_override: state.pane_open_override,
+            can_go_back: state.can_go_back(),
+            content: Box::new(content),
+            key: None,
+        }
+    }
+
+    /// Creates an enabled O(visible) virtualized [`Widget::DataGrid`] configured from a
+    /// [`DataGridState`] and a lazy row provider closure.
+    pub fn data_grid_from_state<F>(state: &DataGridState, row_provider: F) -> Self
+    where
+        F: Fn(usize) -> DataGridRow + Send + Sync + 'static,
+    {
+        let safe_view_h = state.viewport_height.max(DATA_GRID_HEADER_HEIGHT + 32.0);
+        Self::DataGrid {
+            columns: state.columns.clone(),
+            total_rows: state.total_rows,
+            row_height: state.row_height.max(1.0),
+            header_height: state.header_height.max(24.0),
+            viewport_height: safe_view_h,
+            overscan: state.overscan,
+            scroll_offset_y: state.scroll_offset_y,
+            scroll_offset_x: state.scroll_offset_x,
+            selected_row: state.selected_row,
+            hovered_row: state.hovered_row,
+            sort: state.sort,
+            row_order: state.row_order.clone(),
+            row_provider: DataGridRowProvider::new(row_provider),
+            enabled: true,
+            width: Length::Fill,
+            height: Length::Fixed(safe_view_h),
+            key: None,
+        }
+    }
+
+    /// Creates a Fluent 2 [`Widget::ComboBox`] configured from a [`ComboBoxState`].
+    pub fn combo_box_from_state(state: &ComboBoxState) -> Self {
+        Self::ComboBox {
+            label: state.label.clone(),
+            placeholder: state.placeholder.clone(),
+            items: state.items.clone(),
+            selected_index: state.selected_index,
+            highlighted_index: state.highlighted_index,
+            expanded: state.expanded,
+            enabled: state.enabled,
+            width: Length::Fixed(240.0),
+            key: None,
+        }
+    }
+
+    /// Creates a Fluent 2 modal [`Widget::ContentDialog`] synchronized with a
+    /// [`ContentDialogState`].
+    pub fn content_dialog_from_state(
+        title: impl Into<String>,
+        body: impl Into<String>,
+        state: &ContentDialogState,
+    ) -> Self {
+        Self::ContentDialog {
+            title: title.into(),
+            body: body.into(),
+            primary_label: None,
+            primary_key: None,
+            secondary_label: None,
+            secondary_key: None,
+            close_label: None,
+            close_key: None,
+            closable: state.closable,
+            default_button: state.default_button,
+            animation_progress: state.opacity(),
+            key: None,
+        }
+    }
+
+    /// Creates an inline Fluent 2 [`Widget::InfoBar`] with the requested [`InfoBarSeverity`].
+    pub fn info_bar(
+        title: impl Into<String>,
+        message: impl Into<String>,
+        severity: InfoBarSeverity,
+    ) -> Self {
+        Self::InfoBar {
+            title: title.into(),
+            message: message.into(),
+            severity,
+            closable: true,
+            dismiss_key: None,
+            action: None,
+            open: true,
+            key: None,
+        }
+    }
+
+    /// Creates an overlay [`Widget::ToastHost`] mirroring active notifications in `state`.
+    pub fn toast_host(state: &ToastHostState) -> Self {
+        Self::ToastHost {
+            entries: state.entries().to_vec(),
+            key: None,
+        }
+    }
+
     /// Creates a flexible [`Widget::Spacer`].
     pub const fn spacer() -> Self {
         Self::Spacer {
@@ -827,6 +1082,8 @@ impl Widget {
             | Self::TextBox { width, .. }
             | Self::ProgressBar { width, .. }
             | Self::ListView { width, .. }
+            | Self::DataGrid { width, .. }
+            | Self::ComboBox { width, .. }
             | Self::Spacer { width, .. } => {
                 *width = value;
             }
@@ -844,6 +1101,7 @@ impl Widget {
             | Self::ScrollView { height, .. }
             | Self::Card { height, .. }
             | Self::ListView { height, .. }
+            | Self::DataGrid { height, .. }
             | Self::Spacer { height, .. } => {
                 *height = value;
             }
@@ -891,7 +1149,9 @@ impl Widget {
             | Self::TextBox { enabled, .. }
             | Self::ToggleSwitch { enabled, .. }
             | Self::CheckBox { enabled, .. }
-            | Self::ListView { enabled, .. } => {
+            | Self::ListView { enabled, .. }
+            | Self::DataGrid { enabled, .. }
+            | Self::ComboBox { enabled, .. } => {
                 *enabled = value;
             }
             _ => {}
@@ -918,21 +1178,108 @@ impl Widget {
         self
     }
 
-    /// Adds a secondary standard action button to a [`Widget::ModalDialog`].
+    /// Sets the primary action button on a [`Widget::ContentDialog`].
+    #[must_use]
+    pub fn primary_action(
+        mut self,
+        label: impl Into<String>,
+        action_key: impl Into<String>,
+    ) -> Self {
+        if let Self::ContentDialog {
+            primary_label,
+            primary_key,
+            ..
+        } = &mut self
+        {
+            *primary_label = Some(label.into());
+            *primary_key = Some(action_key.into());
+        }
+        self
+    }
+
+    /// Adds a secondary standard action button to a [`Widget::ModalDialog`] or
+    /// [`Widget::ContentDialog`].
     #[must_use]
     pub fn secondary_action(
         mut self,
         label: impl Into<String>,
         action_key: impl Into<String>,
     ) -> Self {
-        if let Self::ModalDialog {
-            secondary_label,
-            secondary_key,
+        match &mut self {
+            Self::ModalDialog {
+                secondary_label,
+                secondary_key,
+                ..
+            }
+            | Self::ContentDialog {
+                secondary_label,
+                secondary_key,
+                ..
+            } => {
+                *secondary_label = Some(label.into());
+                *secondary_key = Some(action_key.into());
+            }
+            _ => {}
+        }
+        self
+    }
+
+    /// Sets the close button on a [`Widget::ContentDialog`].
+    #[must_use]
+    pub fn close_action(mut self, label: impl Into<String>, action_key: impl Into<String>) -> Self {
+        if let Self::ContentDialog {
+            close_label,
+            close_key,
             ..
         } = &mut self
         {
-            *secondary_label = Some(label.into());
-            *secondary_key = Some(action_key.into());
+            *close_label = Some(label.into());
+            *close_key = Some(action_key.into());
+        }
+        self
+    }
+
+    /// Sets the dismiss button key and closability on a [`Widget::InfoBar`].
+    #[must_use]
+    pub fn dismiss_action(mut self, action_key: impl Into<String>) -> Self {
+        if let Self::InfoBar {
+            closable,
+            dismiss_key,
+            ..
+        } = &mut self
+        {
+            *closable = true;
+            *dismiss_key = Some(action_key.into());
+        }
+        self
+    }
+
+    /// Sets whether a [`Widget::InfoBar`] displays a dismiss button.
+    #[must_use]
+    pub fn closable(mut self, value: bool) -> Self {
+        match &mut self {
+            Self::InfoBar { closable, .. } | Self::ContentDialog { closable, .. } => {
+                *closable = value;
+            }
+            _ => {}
+        }
+        self
+    }
+
+    /// Sets whether a [`Widget::InfoBar`] is open/visible.
+    #[must_use]
+    pub fn open(mut self, value: bool) -> Self {
+        if let Self::InfoBar { open, .. } = &mut self {
+            *open = value;
+        }
+        self
+    }
+
+    /// Attaches an optional inline action button to a [`Widget::InfoBar`].
+    #[must_use]
+    pub fn info_action(mut self, label: impl Into<String>, action_key: impl Into<String>) -> Self {
+        if let Self::InfoBar { action, .. } = &mut self {
+            *action = Some(InfoBarAction::new(label, action_key));
         }
         self
     }
@@ -985,7 +1332,13 @@ impl Widget {
             | Self::CheckBox { key, .. }
             | Self::ScrollView { key, .. }
             | Self::ModalDialog { key, .. }
-            | Self::ListView { key, .. } => {
+            | Self::ListView { key, .. }
+            | Self::NavigationView { key, .. }
+            | Self::DataGrid { key, .. }
+            | Self::ComboBox { key, .. }
+            | Self::ContentDialog { key, .. }
+            | Self::InfoBar { key, .. }
+            | Self::ToastHost { key, .. } => {
                 *key = Some(value.into());
             }
             _ => {}

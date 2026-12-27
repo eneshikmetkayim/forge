@@ -349,6 +349,8 @@ impl TextEditState {
             KeyEvent::Paste => self.paste(clipboard),
             KeyEvent::Up(_)
             | KeyEvent::Down(_)
+            | KeyEvent::PageUp(_)
+            | KeyEvent::PageDown(_)
             | KeyEvent::Tab
             | KeyEvent::BackTab
             | KeyEvent::Enter

@@ -16,21 +16,12 @@
 //! let mut session = AccessibilitySession::new("FORGE Demo");
 //! let tree = AccessibilityTree::new(
 //!     NodeId::new(0),
-//!     vec![AccessibleNode {
-//!         id: NodeId::new(0),
-//!         parent: None,
-//!         role: AccessibleRole::Window,
-//!         name: String::from("FORGE Demo"),
-//!         value: None,
-//!         bounds: Rect::new(0.0, 0.0, 800.0, 600.0),
-//!         enabled: true,
-//!         focused: false,
-//!         checked: None,
-//!         selected: None,
-//!         position_in_set: None,
-//!         size_of_set: None,
-//!         children: Vec::new(),
-//!     }],
+//!     vec![AccessibleNode::new(
+//!         NodeId::new(0),
+//!         AccessibleRole::Window,
+//!         "FORGE Demo",
+//!         Rect::new(0.0, 0.0, 800.0, 600.0),
+//!     )],
 //! );
 //! let _events = session.update_tree(tree);
 //! assert!(session.inspect().valid);

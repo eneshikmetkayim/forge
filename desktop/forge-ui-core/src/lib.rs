@@ -47,7 +47,7 @@ pub mod layout;
 pub mod scroll;
 pub mod text_edit;
 
-pub use accessibility::{AccessibilityTree, AccessibleNode, AccessibleRole};
+pub use accessibility::{AccessibilityTree, AccessibleNode, AccessibleRole, LiveRegion};
 pub use animation::{AnimationClock, AnimationTimeline, Easing, ScalarTween};
 pub use draw::{DisplayList, DrawCommand, TextAlign, TextStyleId};
 pub use geometry::{Color, CornerRadius, Edges, Point, Rect, Size};

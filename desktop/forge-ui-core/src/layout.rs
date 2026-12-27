@@ -98,6 +98,9 @@ pub enum InteractionMode {
     },
     /// Node participates in hit-testing, focus traversal, and receives character/text-editing keys.
     TextInput,
+    /// Node participates in hit-testing, focus traversal, and receives type-ahead character keys
+    /// (such as a Fluent 2 `ComboBox`).
+    TypeAhead,
     /// Node blocks pointer hits beneath it without hovering, focusing, or activating.
     Disabled,
 }
@@ -133,6 +136,8 @@ pub struct LayoutStyle {
     pub scroll_offset_y: f32,
     /// Hit-testing and focus participation mode.
     pub interaction: InteractionMode,
+    /// Whether this node participates in an active modal keyboard focus trap.
+    pub focus_trap: bool,
     /// Explicit z-order layer for hit-testing (higher values sit on top).
     pub z_index: i32,
 }
@@ -160,6 +165,7 @@ impl LayoutStyle {
             clip_children,
             scroll_offset_y: 0.0,
             interaction: InteractionMode::None,
+            focus_trap: false,
             z_index: 0,
         }
     }
@@ -285,6 +291,13 @@ impl LayoutStyle {
     #[must_use]
     pub const fn with_interaction(mut self, interaction: InteractionMode) -> Self {
         self.interaction = interaction;
+        self
+    }
+
+    /// Marks whether this node belongs to an active modal keyboard focus trap.
+    #[must_use]
+    pub const fn with_focus_trap(mut self, focus_trap: bool) -> Self {
+        self.focus_trap = focus_trap;
         self
     }
 
@@ -812,45 +825,7 @@ fn arrange_node(
         z_index: style.z_index,
     });
 
-    match style.interaction {
-        InteractionMode::None => {}
-        InteractionMode::Enabled { focusable } => {
-            output.interactive_nodes.push(InteractiveNode {
-                id: node_id,
-                rect: border_rect,
-                clip: inherited_clip,
-                enabled: true,
-                focusable,
-                accepts_text: false,
-                z_index: style.z_index,
-                order,
-            });
-        }
-        InteractionMode::TextInput => {
-            output.interactive_nodes.push(InteractiveNode {
-                id: node_id,
-                rect: border_rect,
-                clip: inherited_clip,
-                enabled: true,
-                focusable: true,
-                accepts_text: true,
-                z_index: style.z_index,
-                order,
-            });
-        }
-        InteractionMode::Disabled => {
-            output.interactive_nodes.push(InteractiveNode {
-                id: node_id,
-                rect: border_rect,
-                clip: inherited_clip,
-                enabled: false,
-                focusable: false,
-                accepts_text: false,
-                z_index: style.z_index,
-                order,
-            });
-        }
-    }
+    push_interactive_node(node_id, style, border_rect, inherited_clip, order, output);
 
     let child_clip = if style.clip_children {
         match inherited_clip {
@@ -890,6 +865,36 @@ fn arrange_node(
         }
         LayoutKind::Spacer | LayoutKind::Leaf | LayoutKind::Text { .. } => {}
     }
+}
+
+fn push_interactive_node(
+    node_id: NodeId,
+    style: &LayoutStyle,
+    border_rect: Rect,
+    inherited_clip: Option<Rect>,
+    order: usize,
+    output: &mut ComputedLayout,
+) {
+    let flags = match style.interaction {
+        InteractionMode::None => return,
+        InteractionMode::Enabled { focusable } => (true, focusable, false, false, style.focus_trap),
+        InteractionMode::TextInput => (true, true, true, false, style.focus_trap),
+        InteractionMode::TypeAhead => (true, true, false, true, style.focus_trap),
+        InteractionMode::Disabled => (false, false, false, false, false),
+    };
+    let (enabled, focusable, accepts_text, accepts_type_ahead, focus_trap) = flags;
+    output.interactive_nodes.push(InteractiveNode {
+        id: node_id,
+        rect: border_rect,
+        clip: inherited_clip,
+        enabled,
+        focusable,
+        accepts_text,
+        accepts_type_ahead,
+        focus_trap,
+        z_index: style.z_index,
+        order,
+    });
 }
 
 fn arrange_vstack(

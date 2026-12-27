@@ -1,39 +1,42 @@
-//! **FORGE Phase 9C** — Windows 11 Native Fluent 2 Mica Backdrop, Deterministic Animation
-//! Engine, O(visible) 10,000-Row Virtualized `ListView` & UIA Child-Fragment Gallery
-//! (`forge-fluent-gallery`).
+//! **FORGE Phase 14B** — Windows 11 Native Fluent 2 Application Shell & Advanced Controls
+//! Gallery (`forge-fluent-gallery`).
 //!
 //! Demonstrates FORGE's custom `Direct2D` / `DirectWrite` rendering engine, Windows 11
 //! `BackdropMaterial::Mica` with graceful solid fallback, deterministic `AnimationTimeline`
-//! motion curves, O(visible) 10,000-row virtualized `ListView`, Fluent 2 interactive
-//! controls (`TextBox`, `ScrollView`, `ToggleSwitch`, `CheckBox`, `ModalDialog`, `Button`,
-//! `ProgressBar`), Win32 clipboard/keyboard integration, and expanded Windows UI Automation
-//! child-fragment tree (ADR-004) built 100% with `#![forbid(unsafe_code)]` crates.
+//! motion curves, responsive `NavigationView` with back-stack history, O(visible) 25,000-row
+//! sortable virtualized `DataGrid`, 10,000-row virtualized `ListView`, `ComboBox` with
+//! type-ahead filtering, modal `ContentDialog` with strict focus trapping and fade+scale
+//! transitions, `InfoBar` / `ToastHost` with deterministic auto-dismiss timers, and Windows
+//! UI Automation child-fragment tree (ADR-004) built 100% with `#![forbid(unsafe_code)]` crates.
 //!
 //! # Usage
 //!
 //! - `forge-fluent-gallery` — Opens the interactive Windows 11 Fluent 2 gallery window.
-//! - `forge-fluent-gallery --smoke-test` — Deterministically verifies Mica backdrop status,
-//!   animation stepping (`0ms -> 100ms -> 300ms`), 10,000-row virtualized `ListView`
-//!   O(visible) UIA child-fragment bounds (`<= 25`), row click & keyboard navigation,
-//!   `AccessibilityTree::verify_tree_integrity()`, and all Phase 9A/9B checks, exiting `0`.
+//! - `forge-fluent-gallery --smoke-test` — Deterministically verifies all Phase 9A/9B/9C and
+//!   Phase 14B controls (`NavigationView`, 25k `DataGrid`, `ComboBox`, `ContentDialog` focus
+//!   trap, `InfoBar`/`ToastHost`, Mica backdrop, animations, 10k `ListView`, UIA tree
+//!   integrity), exiting `0`.
 //! - `forge-fluent-gallery --theme light|dark` — Overrides the initial Fluent 2 theme.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+use core::cmp::Ordering;
 use std::env;
 use std::process::ExitCode;
 
 use forge_foundation::{ErrorCode, ForgeError, Result};
 use forge_ui_accessibility::AccessibilityEvent;
 use forge_ui_core::{
-    AccessibleRole, Clipboard, CrossAlign, Easing, Edges, KeyEvent, Length, Modifiers, Point,
-    ScrollState, TextEditState, UiEvent,
+    AccessibleRole, Clipboard, CrossAlign, Easing, Edges, KeyEvent, Length, LiveRegion, Modifiers,
+    Point, ScrollState, TextAlign, TextEditState, UiEvent,
 };
 use forge_ui_d2d::{AppContext, FluentApp, FluentWindow, FluentWindowConfig, ViewContext};
 use forge_ui_fluent::{
-    BadgeTone, ButtonVariant, FluentSpacing, ListViewState, TextStyle, TextTone, ThemeMode,
-    VirtualItem, Widget,
+    BadgeTone, ButtonVariant, ComboBoxState, ContentDialogDefaultButton, ContentDialogResult,
+    ContentDialogState, DataGridColumn, DataGridRow, DataGridState, FluentSpacing, InfoBarAction,
+    InfoBarSeverity, ListViewState, NavigationItem, NavigationViewState, SortDirection, TextStyle,
+    TextTone, ThemeMode, ToastHostState, VirtualItem, Widget,
 };
 use forge_windows::{BackdropMaterial, UiaControlKind, WindowVisibility};
 
@@ -41,8 +44,12 @@ const COUNTER_GOAL: u32 = 10;
 const VIRTUAL_LIST_ROWS: usize = 10_000;
 const VIRTUAL_ROW_HEIGHT: f32 = 32.0;
 const VIRTUAL_LIST_VIEWPORT_HEIGHT: f32 = 256.0;
+const DATA_GRID_ROWS: usize = 25_000;
+const DATA_GRID_ROW_HEIGHT: f32 = 32.0;
+const DATA_GRID_VIEWPORT_HEIGHT: f32 = 360.0;
 const ANIM_DURATION_MS: f32 = 240.0;
 
+const KEY_NAV: &str = "gallery_nav";
 const KEY_SCROLL: &str = "gallery_scroll";
 const KEY_TEXT_BOX: &str = "gallery_textbox";
 const KEY_THEME_TOGGLE: &str = "theme_toggle_switch";
@@ -51,11 +58,28 @@ const KEY_OPEN_DIALOG: &str = "open_modal_dialog";
 const KEY_DIALOG_CONFIRM: &str = "modal_confirm";
 const KEY_DIALOG_DISMISS: &str = "modal_dismiss";
 const KEY_LIST_VIEW: &str = "gallery_virtual_list";
+const KEY_DATA_GRID: &str = "gallery_data_grid";
+const KEY_COMBO_BOX: &str = "gallery_combo_box";
+const KEY_OPEN_CONTENT_DIALOG: &str = "open_content_dialog";
+const KEY_CONTENT_PRIMARY: &str = "content_dialog_primary";
+const KEY_CONTENT_SECONDARY: &str = "content_dialog_secondary";
+const KEY_CONTENT_CLOSE: &str = "content_dialog_close";
+const KEY_INFO_BAR: &str = "gallery_info_bar";
+const KEY_INFO_DISMISS: &str = "gallery_info_bar_dismiss";
+const KEY_INFO_ACTION: &str = "gallery_info_bar_action";
+const KEY_TOAST_HOST: &str = "gallery_toast_host";
+const ACTION_PUSH_TOAST_INFO: &str = "push_toast_info";
+const ACTION_PUSH_TOAST_ERROR: &str = "push_toast_error";
+const ACTION_BACKDROP_MICA: &str = "backdrop_mica";
+const ACTION_BACKDROP_ACRYLIC: &str = "backdrop_acrylic";
 const ACTION_INCREMENT: &str = "increment";
 const ACTION_RESET: &str = "reset";
 
 const ANIM_THEME_THUMB: &str = "theme_toggle_thumb";
 const ANIM_PROGRESS: &str = "counter_progress";
+
+const REGIONS: [&str; 4] = ["us-east", "eu-west", "ap-south", "us-west"];
+const TIERS: [&str; 3] = ["Standard", "Critical", "Edge"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AppMode {
@@ -71,7 +95,9 @@ struct CliOptions {
 }
 
 #[derive(Debug)]
+#[allow(clippy::struct_excessive_bools)]
 struct FluentGalleryApp {
+    nav: NavigationViewState,
     counter: u32,
     text_input: TextEditState,
     show_banner: bool,
@@ -79,11 +105,25 @@ struct FluentGalleryApp {
     modal_confirmed_count: u32,
     scroll: ScrollState,
     list: ListViewState,
+    data_grid: DataGridState,
+    combo: ComboBoxState,
+    content_dialog: ContentDialogState,
+    info_bar_open: bool,
+    info_bar_action_clicks: u32,
+    toasts: ToastHostState,
     theme_dark: bool,
+    last_viewport_width: f32,
 }
 
 impl FluentGalleryApp {
     fn new(initial_dark: bool) -> Self {
+        let nav = NavigationViewState::new(vec![
+            NavigationItem::new("controls", "Controls", "⊞"),
+            NavigationItem::new("datagrid", "DataGrid", "▦").badge("25k"),
+            NavigationItem::new("overlays", "Overlays & Alerts", "◫"),
+            NavigationItem::new("theme", "Theme & Mica", "◐"),
+        ]);
+
         let mut list = ListViewState::new(
             VIRTUAL_LIST_ROWS,
             VIRTUAL_ROW_HEIGHT,
@@ -91,7 +131,42 @@ impl FluentGalleryApp {
         );
         list.overscan = 2;
         list.selected_index = Some(0);
+
+        let columns = vec![
+            DataGridColumn::new("id", "Row ID", 96.0),
+            DataGridColumn::new("service", "Service", 210.0),
+            DataGridColumn::new("region", "Region", 120.0),
+            DataGridColumn::new("tier", "Tier", 110.0),
+            DataGridColumn::new("latency", "Latency (ms)", 130.0).align(TextAlign::End),
+        ];
+        let mut data_grid = DataGridState::new(
+            columns,
+            DATA_GRID_ROWS,
+            DATA_GRID_ROW_HEIGHT,
+            640.0,
+            DATA_GRID_VIEWPORT_HEIGHT,
+        );
+        data_grid.overscan = 2;
+        data_grid.selected_row = Some(0);
+
+        let combo = ComboBoxState::new(
+            "Rendering Preset",
+            "Choose preset...",
+            vec![
+                String::from("Mica Default"),
+                String::from("Mica Alt"),
+                String::from("Acrylic Translucent"),
+                String::from("High Contrast Solid"),
+            ],
+        )
+        .with_selected(Some(0));
+
+        let content_dialog = ContentDialogState::new()
+            .with_closable(true)
+            .with_default_button(ContentDialogDefaultButton::Primary);
+
         Self {
+            nav,
             counter: 0,
             text_input: TextEditState::new(),
             show_banner: false,
@@ -99,7 +174,14 @@ impl FluentGalleryApp {
             modal_confirmed_count: 0,
             scroll: ScrollState::default(),
             list,
+            data_grid,
+            combo,
+            content_dialog,
+            info_bar_open: true,
+            info_bar_action_clicks: 0,
+            toasts: ToastHostState::new(),
             theme_dark: initial_dark,
+            last_viewport_width: 960.0,
         }
     }
 
@@ -107,6 +189,27 @@ impl FluentGalleryApp {
         let clamped = u16::try_from(self.counter.min(COUNTER_GOAL)).unwrap_or(10);
         let goal = u16::try_from(COUNTER_GOAL).unwrap_or(10);
         f32::from(clamped) / f32::from(goal)
+    }
+
+    fn data_grid_row(logical_idx: usize) -> DataGridRow {
+        let latency_tenths = u16::try_from((logical_idx * 37) % 1_200).unwrap_or(0);
+        DataGridRow::new([
+            format!("#{:05}", logical_idx + 1),
+            format!("forge-service-{:05}", logical_idx + 1),
+            String::from(REGIONS[logical_idx % REGIONS.len()]),
+            String::from(TIERS[logical_idx % TIERS.len()]),
+            format!("{:.1}", f64::from(latency_tenths) * 0.1),
+        ])
+    }
+
+    fn compare_grid_rows(a: usize, b: usize, col_idx: usize) -> Ordering {
+        match col_idx {
+            0 | 1 => a.cmp(&b),
+            2 => REGIONS[a % REGIONS.len()].cmp(REGIONS[b % REGIONS.len()]),
+            3 => TIERS[a % TIERS.len()].cmp(TIERS[b % TIERS.len()]),
+            4 => ((a * 37) % 1_200).cmp(&((b * 37) % 1_200)),
+            _ => Ordering::Equal,
+        }
     }
 
     fn build_header(ctx: &ViewContext<'_>) -> Widget {
@@ -128,7 +231,7 @@ impl FluentGalleryApp {
             Widget::column(vec![
                 Widget::text("FORGE Fluent 2 Gallery", TextStyle::Title),
                 Widget::text(
-                    "Phase 9C · Mica Backdrop + Deterministic Animation + 10k Virtualized ListView (ADR-004)",
+                    "Phase 14B · NavigationView + 25k DataGrid + ComboBox + ContentDialog + InfoBar/ToastHost",
                     TextStyle::Body,
                 )
                 .tone(TextTone::Secondary),
@@ -258,7 +361,12 @@ impl FluentGalleryApp {
                 ),
                 Widget::spacer(),
                 Widget::badge(
-                    format!("Visible {}..{} ({} materialized)", visible.start + 1, visible.end, visible.len()),
+                    format!(
+                        "Visible {}..{} ({} materialized)",
+                        visible.start + 1,
+                        visible.end,
+                        visible.len()
+                    ),
                     BadgeTone::Accent,
                 ),
                 Widget::badge(selected_label, BadgeTone::Success),
@@ -271,12 +379,164 @@ impl FluentGalleryApp {
             .tone(TextTone::Secondary),
             Widget::list_view_from_state(&self.list, |idx| {
                 VirtualItem::new(format!("Row #{}", idx + 1))
-                    .subtitle(format!("Virtualized Fluent item {} of {VIRTUAL_LIST_ROWS}", idx + 1))
+                    .subtitle(format!(
+                        "Virtualized Fluent item {} of {VIRTUAL_LIST_ROWS}",
+                        idx + 1
+                    ))
                     .badge(format!("#{:05}", idx + 1))
             })
             .key(KEY_LIST_VIEW),
         ])
         .gap(FluentSpacing::SM)
+    }
+
+    fn build_data_grid_page(&self, ctx: &ViewContext<'_>) -> Widget {
+        let visible = self.data_grid.visible_range();
+        let sort_label = self.data_grid.sort.map_or_else(
+            || String::from("Sort: Natural"),
+            |s| {
+                let col_name = self
+                    .data_grid
+                    .columns
+                    .get(s.column_index)
+                    .map_or("Col", |c| c.title.as_str());
+                format!("Sort: {col_name} ({})", s.direction.as_str())
+            },
+        );
+        let selected_label = self.data_grid.selected_row.map_or_else(
+            || String::from("Selected: None"),
+            |r| format!("Row #{} / {DATA_GRID_ROWS}", r + 1),
+        );
+
+        Widget::scroll_view(
+            self.scroll,
+            vec![
+                Self::build_header(ctx),
+                Widget::divider(),
+                Widget::card(vec![
+                    Widget::row(vec![
+                        Widget::text(
+                            "O(visible) Virtualized DataGrid (25,000 Rows)",
+                            TextStyle::Subtitle,
+                        ),
+                        Widget::spacer(),
+                        Widget::badge(
+                            format!("Materialized {} rows", visible.len()),
+                            BadgeTone::Accent,
+                        ),
+                        Widget::badge(sort_label, BadgeTone::Neutral),
+                        Widget::badge(selected_label, BadgeTone::Success),
+                    ])
+                    .gap(FluentSpacing::SM),
+                    Widget::text(
+                        "Click any column header to cycle Ascending / Descending / None, scroll horizontally/vertically, or use Up/Down/PageUp/PageDown/Home/End.",
+                        TextStyle::Caption,
+                    )
+                    .tone(TextTone::Secondary),
+                    Widget::data_grid_from_state(&self.data_grid, Self::data_grid_row)
+                        .key(KEY_DATA_GRID),
+                ])
+                .gap(FluentSpacing::SM),
+            ],
+        )
+        .padding(Edges::all(FluentSpacing::XL))
+        .gap(FluentSpacing::LG)
+        .key(KEY_SCROLL)
+    }
+
+    fn build_overlays_page(&self, ctx: &ViewContext<'_>) -> Widget {
+        let selected_preset = self.combo.selected_text().unwrap_or("None");
+        let last_dialog_res = self
+            .content_dialog
+            .last_result
+            .map_or_else(|| String::from("None"), |r| format!("{r:?}"));
+
+        Widget::scroll_view(
+            self.scroll,
+            vec![
+                Self::build_header(ctx),
+                Widget::divider(),
+                Widget::card(vec![
+                    Widget::row(vec![
+                        Widget::text("Fluent 2 ComboBox & Type-Ahead", TextStyle::Subtitle),
+                        Widget::spacer(),
+                        Widget::badge(format!("Selected: {selected_preset}"), BadgeTone::Accent),
+                    ]),
+                    Widget::text(
+                        "Press Alt+Down/Space/Enter to open, type letters for prefix filtering, Up/Down to navigate, Escape to cancel.",
+                        TextStyle::Caption,
+                    )
+                    .tone(TextTone::Secondary),
+                    Widget::row(vec![
+                        Widget::combo_box_from_state(&self.combo).key(KEY_COMBO_BOX),
+                        Widget::spacer(),
+                        Widget::button("Open ContentDialog", ButtonVariant::Accent)
+                            .key(KEY_OPEN_CONTENT_DIALOG),
+                    ])
+                    .gap(FluentSpacing::MD),
+                    Widget::text(
+                        format!(
+                            "ContentDialog last result: {last_dialog_res} · Primary count: {}",
+                            self.content_dialog.primary_count
+                        ),
+                        TextStyle::Caption,
+                    )
+                    .tone(TextTone::Secondary),
+                ])
+                .gap(FluentSpacing::MD),
+                Widget::card(vec![
+                    Widget::row(vec![
+                        Widget::text("InfoBar Severity Variants & ToastHost", TextStyle::Subtitle),
+                        Widget::spacer(),
+                        Widget::badge(
+                            format!("Active Toasts: {}", self.toasts.len()),
+                            BadgeTone::Success,
+                        ),
+                    ]),
+                    Widget::info_bar(
+                        "Informational Update",
+                        "FORGE Phase 14B pure-safe Fluent 2 controls active.",
+                        InfoBarSeverity::Informational,
+                    )
+                    .info_action("Inspect", KEY_INFO_ACTION)
+                    .dismiss_action(KEY_INFO_DISMISS)
+                    .open(self.info_bar_open)
+                    .key(KEY_INFO_BAR),
+                    Widget::info_bar(
+                        "Success",
+                        "All 25,000 DataGrid rows verified in O(visible) time.",
+                        InfoBarSeverity::Success,
+                    )
+                    .closable(false)
+                    .key("info_success"),
+                    Widget::info_bar(
+                        "Warning",
+                        "Viewport widths below 641 DIPs collapse NavigationView to Minimal.",
+                        InfoBarSeverity::Warning,
+                    )
+                    .closable(false)
+                    .key("info_warning"),
+                    Widget::info_bar(
+                        "Error Alert",
+                        "Assertive UIA live-region alert demonstration.",
+                        InfoBarSeverity::Error,
+                    )
+                    .closable(false)
+                    .key("info_error"),
+                    Widget::row(vec![
+                        Widget::button("Push Auto-Dismiss Toast (2s)", ButtonVariant::Standard)
+                            .key(ACTION_PUSH_TOAST_INFO),
+                        Widget::button("Push Error Toast", ButtonVariant::Standard)
+                            .key(ACTION_PUSH_TOAST_ERROR),
+                    ])
+                    .gap(FluentSpacing::SM),
+                ])
+                .gap(FluentSpacing::SM),
+            ],
+        )
+        .padding(Edges::all(FluentSpacing::XL))
+        .gap(FluentSpacing::LG)
+        .key(KEY_SCROLL)
     }
 
     fn build_typography_card() -> Widget {
@@ -331,11 +591,41 @@ impl FluentGalleryApp {
         ])
         .gap(FluentSpacing::SM)
     }
-}
 
-impl FluentApp for FluentGalleryApp {
-    fn view(&self, ctx: &ViewContext<'_>) -> Widget {
-        let content = Widget::scroll_view(
+    fn build_theme_page(&self, ctx: &ViewContext<'_>) -> Widget {
+        Widget::scroll_view(
+            self.scroll,
+            vec![
+                Self::build_header(ctx),
+                Widget::divider(),
+                Widget::card(vec![
+                    Widget::text(
+                        "Windows 11 Theme & DWM Backdrop Preview",
+                        TextStyle::Subtitle,
+                    ),
+                    Widget::row(vec![
+                        Widget::button("Apply Mica Backdrop", ButtonVariant::Accent)
+                            .key(ACTION_BACKDROP_MICA),
+                        Widget::button("Apply Acrylic Backdrop", ButtonVariant::Standard)
+                            .key(ACTION_BACKDROP_ACRYLIC),
+                        Widget::toggle_switch("Dark Theme", ctx.theme.is_dark())
+                            .on_off_labels("Dark", "Light")
+                            .key(KEY_THEME_TOGGLE),
+                    ])
+                    .gap(FluentSpacing::MD),
+                ])
+                .gap(FluentSpacing::SM),
+                Self::build_typography_card(),
+                self.build_status_card(ctx),
+            ],
+        )
+        .padding(Edges::all(FluentSpacing::XL))
+        .gap(FluentSpacing::LG)
+        .key(KEY_SCROLL)
+    }
+
+    fn build_controls_page(&self, ctx: &ViewContext<'_>) -> Widget {
+        Widget::scroll_view(
             self.scroll,
             vec![
                 Self::build_header(ctx),
@@ -349,11 +639,43 @@ impl FluentApp for FluentGalleryApp {
         )
         .padding(Edges::all(FluentSpacing::XL))
         .gap(FluentSpacing::LG)
-        .key(KEY_SCROLL);
+        .key(KEY_SCROLL)
+    }
 
-        if self.modal_open {
-            Widget::overlay(vec![
-                content,
+    fn active_page_widget(&self, ctx: &ViewContext<'_>) -> Widget {
+        match self.nav.selected_id().unwrap_or("controls") {
+            "datagrid" => self.build_data_grid_page(ctx),
+            "overlays" => self.build_overlays_page(ctx),
+            "theme" => self.build_theme_page(ctx),
+            _ => self.build_controls_page(ctx),
+        }
+    }
+}
+
+impl FluentApp for FluentGalleryApp {
+    fn view(&self, ctx: &ViewContext<'_>) -> Widget {
+        let shell = Widget::navigation_view("FORGE Shell", &self.nav, self.active_page_widget(ctx))
+            .key(KEY_NAV);
+
+        let mut layers = vec![shell];
+        if !self.toasts.is_empty() {
+            layers.push(Widget::toast_host(&self.toasts).key(KEY_TOAST_HOST));
+        }
+
+        if self.content_dialog.is_visible() {
+            layers.push(
+                Widget::content_dialog_from_state(
+                    "FORGE ContentDialog",
+                    "Modal dialog with strict Tab/Shift+Tab keyboard focus trap, scrim blocking, and deterministic fade+scale motion.",
+                    &self.content_dialog,
+                )
+                .primary_action("Apply", KEY_CONTENT_PRIMARY)
+                .secondary_action("Save Draft", KEY_CONTENT_SECONDARY)
+                .close_action("Close", KEY_CONTENT_CLOSE)
+                .key("gallery_content_dialog"),
+            );
+        } else if self.modal_open {
+            layers.push(
                 Widget::modal_dialog(
                     "FORGE Fluent 2 Dialog",
                     "This modal dialog runs over the custom Direct2D engine with backdrop scrim, focus trapping, and UIA Dialog role.",
@@ -362,13 +684,28 @@ impl FluentApp for FluentGalleryApp {
                 )
                 .secondary_action("Dismiss", KEY_DIALOG_DISMISS)
                 .key("gallery_modal"),
-            ])
+            );
+        }
+
+        if layers.len() == 1 {
+            layers.remove(0)
         } else {
-            content
+            Widget::overlay(layers)
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn on_action(&mut self, action: &str, ctx: &mut AppContext) {
+        if self
+            .nav
+            .handle_action(KEY_NAV, action, self.last_viewport_width)
+        {
+            self.scroll.set_offset(0.0);
+            return;
+        }
+        if self.toasts.handle_dismiss_action(KEY_TOAST_HOST, action) {
+            return;
+        }
         match action {
             ACTION_INCREMENT => {
                 let prev = self.progress();
@@ -417,6 +754,52 @@ impl FluentApp for FluentGalleryApp {
             KEY_DIALOG_DISMISS => {
                 self.modal_open = false;
             }
+            KEY_COMBO_BOX => {
+                let _ = self.combo.toggle();
+            }
+            KEY_OPEN_CONTENT_DIALOG => {
+                self.content_dialog.open();
+            }
+            KEY_CONTENT_PRIMARY => {
+                self.content_dialog.close(ContentDialogResult::Primary);
+            }
+            KEY_CONTENT_SECONDARY => {
+                self.content_dialog.close(ContentDialogResult::Secondary);
+            }
+            KEY_CONTENT_CLOSE => {
+                self.content_dialog.close(ContentDialogResult::Close);
+            }
+            KEY_INFO_DISMISS => {
+                self.info_bar_open = false;
+            }
+            KEY_INFO_ACTION => {
+                self.info_bar_action_clicks = self.info_bar_action_clicks.saturating_add(1);
+                let _ = self.toasts.push(
+                    "Diagnostics Ready",
+                    "Inspected InfoBar action.",
+                    InfoBarSeverity::Success,
+                    Some(2000.0),
+                );
+            }
+            ACTION_PUSH_TOAST_INFO => {
+                let _ = self.toasts.push_with_action(
+                    "Snapshot Saved",
+                    "Workspace state captured cleanly.",
+                    InfoBarSeverity::Success,
+                    Some(2000.0),
+                    Some(InfoBarAction::new("Undo", "toast_undo")),
+                );
+            }
+            ACTION_PUSH_TOAST_ERROR => {
+                let _ = self.toasts.push(
+                    "Alert Raised",
+                    "Assertive live-region notification triggered.",
+                    InfoBarSeverity::Error,
+                    None,
+                );
+            }
+            ACTION_BACKDROP_MICA => ctx.set_backdrop(BackdropMaterial::Mica),
+            ACTION_BACKDROP_ACRYLIC => ctx.set_backdrop(BackdropMaterial::Acrylic),
             _ => {}
         }
     }
@@ -445,6 +828,10 @@ impl FluentApp for FluentGalleryApp {
         if scroll_key == KEY_LIST_VIEW {
             let before = self.list.scroll_offset_y;
             let after = self.list.scroll_by(delta_y);
+            (after - before).abs() > f32::EPSILON
+        } else if scroll_key == KEY_DATA_GRID {
+            let before = self.data_grid.scroll_offset_y;
+            let after = self.data_grid.scroll_by_y(delta_y);
             (after - before).abs() > f32::EPSILON
         } else if scroll_key == KEY_SCROLL {
             self.scroll
@@ -476,21 +863,108 @@ impl FluentApp for FluentGalleryApp {
         }
     }
 
-    fn on_navigation_key(&mut self, key: &str, event: KeyEvent, _ctx: &mut AppContext) -> bool {
-        if key == KEY_LIST_VIEW {
-            self.list.handle_key(event)
+    fn on_data_grid_header_click(
+        &mut self,
+        grid_key: &str,
+        column_index: usize,
+        _ctx: &mut AppContext,
+    ) -> bool {
+        if grid_key == KEY_DATA_GRID {
+            let _ = self
+                .data_grid
+                .toggle_sort_stable(column_index, Self::compare_grid_rows);
+            true
         } else {
             false
         }
     }
 
+    fn on_data_grid_select(
+        &mut self,
+        grid_key: &str,
+        row_index: usize,
+        _ctx: &mut AppContext,
+    ) -> bool {
+        if grid_key == KEY_DATA_GRID {
+            let changed = self.data_grid.select_row(Some(row_index));
+            self.data_grid.ensure_visible(row_index);
+            changed
+        } else {
+            false
+        }
+    }
+
+    fn on_data_grid_hover(&mut self, grid_key: &str, row_index: Option<usize>) -> bool {
+        if grid_key == KEY_DATA_GRID && self.data_grid.hovered_row != row_index {
+            self.data_grid.hovered_row = row_index;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn on_combo_select(&mut self, combo_key: &str, index: usize, _ctx: &mut AppContext) -> bool {
+        if combo_key == KEY_COMBO_BOX {
+            self.combo.select(index)
+        } else {
+            false
+        }
+    }
+
+    fn on_navigation_key(&mut self, key: &str, event: KeyEvent, _ctx: &mut AppContext) -> bool {
+        if key == KEY_LIST_VIEW {
+            self.list.handle_key(event)
+        } else if key == KEY_DATA_GRID {
+            self.data_grid.handle_key(event)
+        } else if key == KEY_COMBO_BOX {
+            self.combo.handle_key(event)
+        } else if key.starts_with(KEY_NAV) {
+            self.nav.handle_key(event)
+        } else {
+            false
+        }
+    }
+
+    fn on_global_key(&mut self, event: KeyEvent, _ctx: &mut AppContext) -> bool {
+        if let KeyEvent::Left(mods) = event
+            && mods.alt
+            && !self.content_dialog.is_open()
+            && !self.modal_open
+        {
+            return self.nav.go_back();
+        }
+        false
+    }
+
     fn on_escape(&mut self, _ctx: &mut AppContext) -> bool {
+        if self.content_dialog.handle_escape().is_some() {
+            return true;
+        }
+        if self.combo.close() {
+            return true;
+        }
         if self.modal_open {
             self.modal_open = false;
             true
         } else {
             false
         }
+    }
+
+    fn on_tick(&mut self, dt_ms: f32, _ctx: &mut AppContext) -> bool {
+        let mut changed = false;
+        if self.content_dialog.is_visible() {
+            let before = self.content_dialog.opacity();
+            let after = self.content_dialog.advance(dt_ms);
+            if (after - before).abs() > f32::EPSILON {
+                changed = true;
+            }
+        }
+        self.combo.tick(dt_ms);
+        if !self.toasts.advance(dt_ms).is_empty() {
+            changed = true;
+        }
+        changed
     }
 
     fn on_theme_changed(&mut self, mode: ThemeMode) {
@@ -548,12 +1022,12 @@ fn parse_theme_mode(value: &str) -> Result<ThemeMode> {
 }
 
 fn print_usage() {
-    println!("FORGE Fluent 2 Gallery (Phase 9C)");
+    println!("FORGE Fluent 2 Gallery (Phase 14B)");
     println!("Usage: forge-fluent-gallery [OPTIONS]");
     println!();
     println!("Options:");
     println!(
-        "  --smoke-test          Verify Phase 9C Mica backdrop, animations, 10k ListView, UIA, and Direct2D rendering"
+        "  --smoke-test          Verify Phase 9C + Phase 14B NavigationView, 25k DataGrid, ComboBox, ContentDialog, InfoBar/ToastHost, Mica, UIA, and Direct2D rendering"
     );
     println!("  --theme <light|dark>  Override the initial Windows system theme");
     println!("  -h, --help            Display this help message");
@@ -575,6 +1049,8 @@ fn verify_initial_accessibility(window: &FluentWindow<FluentGalleryApp>) -> Resu
     window.accessibility().verify_tree_integrity()?;
     let report = window.accessibility().inspect();
     let required_roles = [
+        AccessibleRole::Navigation,
+        AccessibleRole::NavigationItem,
         AccessibleRole::Button,
         AccessibleRole::TextInput,
         AccessibleRole::ToggleSwitch,
@@ -677,7 +1153,6 @@ fn verify_modal_and_increment(
         ));
     }
 
-    // Deterministically step ProgressBar animation: 0ms -> 100ms -> 300ms.
     let _ = window.advance_animations(0.0)?;
     let p0 = window.animations().value_or(ANIM_PROGRESS, -1.0);
     let _ = window.advance_animations(100.0)?;
@@ -709,21 +1184,19 @@ struct VirtualListCheckReport {
     selected_size_of_set: usize,
 }
 
+#[allow(clippy::too_many_lines)]
 fn verify_virtualized_list_10k(
     window: &mut FluentWindow<FluentGalleryApp>,
 ) -> Result<VirtualListCheckReport> {
-    // Scroll the outer ScrollView down so the 10,000-row ListView card sits cleanly in viewport.
     let list_initial_rect = require_rect(window, KEY_LIST_VIEW)?;
     let target_outer_scroll = (list_initial_rect.y - 40.0).max(0.0);
     window.app_mut().scroll.set_offset(target_outer_scroll);
-    // Scroll the 10,000-row ListView deep into the list (row 5,000).
     window
         .app_mut()
         .list
         .set_scroll_offset(5_000.0 * VIRTUAL_ROW_HEIGHT);
     let _ = window.render_frame()?;
 
-    // Also exercise mouse wheel scrolling directly over the ListView.
     let list_rect = require_rect(window, KEY_LIST_VIEW)?;
     let list_wheel_scrolled = window.simulate_wheel(list_rect.center(), 64.0)?;
     if !list_wheel_scrolled {
@@ -733,7 +1206,6 @@ fn verify_virtualized_list_10k(
         ));
     }
 
-    // Verify O(visible) bounded materialization of ListItem UIA child fragments (<= 25 out of 10,000).
     let list_items = window
         .accessibility()
         .fragments_by_role(AccessibleRole::ListItem);
@@ -747,7 +1219,13 @@ fn verify_virtualized_list_10k(
         ));
     }
     let uia_snap = window.accessibility().to_uia_snapshot();
-    let uia_list_item_fragments = uia_snap.count_by_kind(UiaControlKind::ListItem);
+    // Note: NavigationView items also map to UiaControlKind::ListItem in UiaSnapshot;
+    // verify the accessibility tree's exact ListItem fragment count is bounded.
+    let uia_list_item_fragments = uia_snap
+        .fragments
+        .iter()
+        .filter(|f| f.kind == UiaControlKind::ListItem && f.size_of_set == Some(VIRTUAL_LIST_ROWS))
+        .count();
     if uia_list_item_fragments != materialized_items {
         return Err(ForgeError::new(
             ErrorCode::INTERNAL_INVARIANT,
@@ -757,7 +1235,6 @@ fn verify_virtualized_list_10k(
         ));
     }
 
-    // Click a visible row inside the ListView (2 rows below the top of the list viewport).
     let click_point = Point::new(list_rect.x + 60.0, list_rect.y + VIRTUAL_ROW_HEIGHT * 2.5);
     let _ = window.simulate_pointer_click(click_point)?;
     let selected_row_after_click = window.app().list.selected_index.ok_or_else(|| {
@@ -773,7 +1250,6 @@ fn verify_virtualized_list_10k(
         ));
     }
 
-    // Press Down key while ListView holds keyboard focus -> moves selection by +1.
     let _ = window.simulate_key(KeyEvent::Down(Modifiers::NONE))?;
     let selected_row_after_down = window.app().list.selected_index.ok_or_else(|| {
         ForgeError::new(
@@ -792,7 +1268,6 @@ fn verify_virtualized_list_10k(
         ));
     }
 
-    // Verify full tree integrity (parent<->child symmetry, zero cycles) and set-position metadata.
     window.accessibility().verify_tree_integrity()?;
     let selected_fragment = window
         .accessibility()
@@ -824,6 +1299,170 @@ fn verify_virtualized_list_10k(
         selected_row_after_down,
         selected_position_in_set: pos,
         selected_size_of_set: size,
+    })
+}
+
+struct Phase14bCheckReport {
+    datagrid_materialized_rows: usize,
+    datagrid_sort_after_click: SortDirection,
+    combo_selected: String,
+    content_dialog_focus_trapped: bool,
+    toast_expired_deterministically: bool,
+    nav_back_restored: bool,
+}
+
+#[allow(clippy::too_many_lines)]
+fn verify_phase_14b_advanced_controls(
+    window: &mut FluentWindow<FluentGalleryApp>,
+) -> Result<Phase14bCheckReport> {
+    // 1. Navigate to DataGrid (25k) page via NavigationView item click.
+    let nav_grid_rect = require_rect(window, &format!("{KEY_NAV}::item::1"))?;
+    let _ = window.simulate_pointer_click(nav_grid_rect.center())?;
+    if window.app().nav.selected_id() != Some("datagrid") {
+        return Err(ForgeError::new(
+            ErrorCode::INTERNAL_INVARIANT,
+            "NavigationView click did not switch to 'datagrid' page",
+        ));
+    }
+
+    // Deep-scroll 25,000-row DataGrid, verify O(visible) TableRow count (<= 25) & header sort.
+    window
+        .app_mut()
+        .data_grid
+        .set_scroll_y(12_500.0 * DATA_GRID_ROW_HEIGHT);
+    let _ = window.render_frame()?;
+    window.accessibility().verify_tree_integrity()?;
+    let datagrid_materialized_rows = window
+        .accessibility()
+        .fragments_by_role(AccessibleRole::TableRow)
+        .len();
+    if datagrid_materialized_rows == 0 || datagrid_materialized_rows > 25 {
+        return Err(ForgeError::new(
+            ErrorCode::INTERNAL_INVARIANT,
+            format!(
+                "expected 1..=25 materialized DataGrid TableRow nodes out of {DATA_GRID_ROWS}, got {datagrid_materialized_rows}"
+            ),
+        ));
+    }
+
+    let hdr_pt = window
+        .last_scene()
+        .and_then(|s| s.data_grid_by_key(KEY_DATA_GRID))
+        .and_then(|m| m.header_cell_rect(2))
+        .map(forge_ui_core::Rect::center)
+        .ok_or_else(|| {
+            ForgeError::new(
+                ErrorCode::INTERNAL_INVARIANT,
+                "expected DataGrid column 2 header rect",
+            )
+        })?;
+    let _ = window.simulate_pointer_click(hdr_pt)?;
+    let datagrid_sort_after_click = window.app().data_grid.column_sort_direction(2);
+    if datagrid_sort_after_click != SortDirection::Ascending {
+        return Err(ForgeError::new(
+            ErrorCode::INTERNAL_INVARIANT,
+            format!(
+                "expected Ascending sort after header click, got {datagrid_sort_after_click:?}"
+            ),
+        ));
+    }
+
+    // 2. Navigate to Overlays & Alerts page (item::2) -> verify ComboBox, ContentDialog focus trap, InfoBar/ToastHost.
+    let nav_overlays_rect = require_rect(window, &format!("{KEY_NAV}::item::2"))?;
+    let _ = window.simulate_pointer_click(nav_overlays_rect.center())?;
+    window.accessibility().verify_tree_integrity()?;
+
+    // Open ComboBox, type-ahead 'a' -> "Acrylic Translucent", Enter to commit.
+    let combo_rect = require_rect(window, KEY_COMBO_BOX)?;
+    let _ = window.simulate_pointer_click(combo_rect.center())?;
+    let _ = window.simulate_key(KeyEvent::Char('a'))?;
+    let _ = window.simulate_key(KeyEvent::Enter)?;
+    let combo_selected = window.app().combo.selected_text().unwrap_or("").to_owned();
+    if combo_selected != "Acrylic Translucent" {
+        return Err(ForgeError::new(
+            ErrorCode::INTERNAL_INVARIANT,
+            format!("expected ComboBox 'Acrylic Translucent', got '{combo_selected}'"),
+        ));
+    }
+
+    // Open ContentDialog -> advance fade+scale animation -> verify Tab focus trap never escapes.
+    let open_cd_rect = require_rect(window, KEY_OPEN_CONTENT_DIALOG)?;
+    let _ = window.simulate_pointer_click(open_cd_rect.center())?;
+    let _ = window.advance_animations(200.0)?;
+    let dialog_btn_ids = [
+        window
+            .last_scene()
+            .and_then(|s| s.node_by_key(KEY_CONTENT_PRIMARY)),
+        window
+            .last_scene()
+            .and_then(|s| s.node_by_key(KEY_CONTENT_SECONDARY)),
+        window
+            .last_scene()
+            .and_then(|s| s.node_by_key(KEY_CONTENT_CLOSE)),
+    ];
+    let mut content_dialog_focus_trapped = true;
+    for _ in 0..5 {
+        let _ = window.simulate_key(KeyEvent::Tab)?;
+        if !dialog_btn_ids.contains(&window.input_state().focused()) {
+            content_dialog_focus_trapped = false;
+        }
+    }
+    if !content_dialog_focus_trapped {
+        return Err(ForgeError::new(
+            ErrorCode::INTERNAL_INVARIANT,
+            "ContentDialog Tab cycle escaped the modal focus trap",
+        ));
+    }
+    let _ = window.simulate_key(KeyEvent::Escape)?;
+    let _ = window.advance_animations(200.0)?;
+    if window.app().content_dialog.is_visible() {
+        return Err(ForgeError::new(
+            ErrorCode::INTERNAL_INVARIANT,
+            "ContentDialog did not dismiss and fade out after Escape",
+        ));
+    }
+
+    // Push auto-dismiss toast (2000ms) -> verify UIA Alert -> advance 2100ms -> expires deterministically.
+    let toast_btn_rect = require_rect(window, ACTION_PUSH_TOAST_INFO)?;
+    let _ = window.simulate_pointer_click(toast_btn_rect.center())?;
+    let alerts_live = window
+        .accessibility()
+        .fragments_by_role(AccessibleRole::Alert)
+        .iter()
+        .any(|n| n.name == "Snapshot Saved" && n.live_region == LiveRegion::Polite);
+    if !alerts_live {
+        return Err(ForgeError::new(
+            ErrorCode::INTERNAL_INVARIANT,
+            "ToastHost did not publish UIA Alert live-region node",
+        ));
+    }
+    let _ = window.advance_animations(2100.0)?;
+    let toast_expired_deterministically = window.app().toasts.is_empty();
+    if !toast_expired_deterministically {
+        return Err(ForgeError::new(
+            ErrorCode::INTERNAL_INVARIANT,
+            "ToastHost auto-dismiss toast did not expire after 2100ms",
+        ));
+    }
+
+    // 3. Alt+Left pops NavigationView back stack (overlays -> datagrid -> controls).
+    let _ = window.simulate_key(KeyEvent::Left(Modifiers::ALT))?;
+    let _ = window.simulate_key(KeyEvent::Left(Modifiers::ALT))?;
+    let nav_back_restored = window.app().nav.selected_id() == Some("controls");
+    if !nav_back_restored {
+        return Err(ForgeError::new(
+            ErrorCode::INTERNAL_INVARIANT,
+            "Alt+Left did not restore NavigationView back stack to 'controls'",
+        ));
+    }
+
+    Ok(Phase14bCheckReport {
+        datagrid_materialized_rows,
+        datagrid_sort_after_click,
+        combo_selected,
+        content_dialog_focus_trapped,
+        toast_expired_deterministically,
+        nav_back_restored,
     })
 }
 
@@ -878,6 +1517,7 @@ struct SmokeReport<'a> {
     scroll_offset_after: f32,
     counter_before: u32,
     list_report: &'a VirtualListCheckReport,
+    p14b_report: &'a Phase14bCheckReport,
 }
 
 fn print_smoke_report(r: &SmokeReport<'_>) {
@@ -886,6 +1526,7 @@ fn print_smoke_report(r: &SmokeReport<'_>) {
     let (prog_t0, prog_t100, prog_t300) = r.prog_steps;
 
     println!("FORGE Phase 9C Fluent Gallery Smoke Test: PASS");
+    println!("FORGE Phase 14B Advanced Fluent Controls Smoke Test: PASS");
     println!("os_version={}", env.version());
     println!("windows_11={}", env.is_windows_11());
     println!("window_dpi={}", r.dpi.dpi());
@@ -942,6 +1583,25 @@ fn print_smoke_report(r: &SmokeReport<'_>) {
         "listview_set_position={}/{}",
         r.list_report.selected_position_in_set, r.list_report.selected_size_of_set
     );
+    println!("datagrid_total_rows={DATA_GRID_ROWS}");
+    println!(
+        "datagrid_materialized_rows={}",
+        r.p14b_report.datagrid_materialized_rows
+    );
+    println!(
+        "datagrid_sort_after_click={}",
+        r.p14b_report.datagrid_sort_after_click.as_str()
+    );
+    println!("combobox_selected={}", r.p14b_report.combo_selected);
+    println!(
+        "content_dialog_focus_trapped={}",
+        r.p14b_report.content_dialog_focus_trapped
+    );
+    println!(
+        "toast_auto_dismiss_expired={}",
+        r.p14b_report.toast_expired_deterministically
+    );
+    println!("nav_back_restored={}", r.p14b_report.nav_back_restored);
     println!("resized_client={}x{}", r.resized.width, r.resized.height);
     println!("frames_rendered={}", r.final_frame.frames_rendered);
 }
@@ -951,7 +1611,6 @@ fn run_smoke_test(mut window: FluentWindow<FluentGalleryApp>) -> Result<()> {
     let counter_before = window.app().counter;
     let initial_frame = window.render_frame()?;
 
-    // 1. Verify Windows 11 Mica backdrop request / graceful fallback status.
     let backdrop = window.backdrop_status();
     if backdrop.requested != BackdropMaterial::Mica || backdrop.applied == backdrop.fallback_solid {
         return Err(ForgeError::new(
@@ -960,17 +1619,11 @@ fn run_smoke_test(mut window: FluentWindow<FluentGalleryApp>) -> Result<()> {
         ));
     }
 
-    // 2. Verify AccessibilityTree roles, bounds & verify_tree_integrity().
     let a11y_nodes = verify_initial_accessibility(&window)?;
-
-    // 3. Click & type into TextBox + Backspace + MockClipboard copy/paste.
     let final_text = verify_textbox_and_clipboard(&mut window)?;
-
-    // 4. Click ToggleSwitch (dark -> light + DWM titlebar sync) and step deterministic thumb tween.
     let (theme_after, thumb_t0, thumb_t100, thumb_t300) =
         verify_toggle_and_thumb_animation(&mut window, initial_theme)?;
 
-    // 5. CheckBox (false -> true).
     let check_rect = require_rect(&window, KEY_BANNER_CHECK)?;
     let _ = window.simulate_pointer_click(check_rect.center())?;
     if !window.app().show_banner {
@@ -980,8 +1633,7 @@ fn run_smoke_test(mut window: FluentWindow<FluentGalleryApp>) -> Result<()> {
         ));
     }
 
-    // 6. Scroll outer ScrollView via mouse wheel and verify offset_y > 0.
-    let scrolled = window.simulate_wheel(Point::new(300.0, 200.0), 96.0)?;
+    let scrolled = window.simulate_wheel(Point::new(360.0, 200.0), 96.0)?;
     let scroll_offset_after = window.app().scroll.offset_y;
     if !scrolled || scroll_offset_after <= 0.0 {
         return Err(ForgeError::new(
@@ -992,11 +1644,9 @@ fn run_smoke_test(mut window: FluentWindow<FluentGalleryApp>) -> Result<()> {
         ));
     }
 
-    // 7. Open & confirm ModalDialog, click Increment (0 -> 1), and verify ProgressBar tween.
     let prog_steps = verify_modal_and_increment(&mut window, counter_before)?;
-
-    // 8. Deep scroll 10,000-row virtualized ListView, verify O(visible) UIA fragments & selection.
     let list_report = verify_virtualized_list_10k(&mut window)?;
+    let p14b_report = verify_phase_14b_advanced_controls(&mut window)?;
 
     let checked_announcements = window
         .accessibility()
@@ -1006,6 +1656,7 @@ fn run_smoke_test(mut window: FluentWindow<FluentGalleryApp>) -> Result<()> {
         .count();
 
     let resized = window.resize(1040, 740)?;
+    window.app_mut().last_viewport_width = window.dip_size().width;
     let final_frame = window.render_frame()?;
     let dpi = window.window_dpi()?;
 
@@ -1026,6 +1677,7 @@ fn run_smoke_test(mut window: FluentWindow<FluentGalleryApp>) -> Result<()> {
         scroll_offset_after,
         counter_before,
         list_report: &list_report,
+        p14b_report: &p14b_report,
     });
 
     drop(window);
@@ -1049,7 +1701,7 @@ fn run_app(options: CliOptions) -> Result<()> {
         }
     };
 
-    let mut config = FluentWindowConfig::new("FORGE — Fluent 2 Gallery (Phase 9C)")
+    let mut config = FluentWindowConfig::new("FORGE — Fluent 2 Gallery (Phase 14B)")
         .size(960, 620)
         .visibility(visibility)
         .backdrop(BackdropMaterial::Mica)
@@ -1070,7 +1722,7 @@ fn run_app(options: CliOptions) -> Result<()> {
     match options.mode {
         AppMode::SmokeTest => run_smoke_test(window),
         AppMode::Interactive => {
-            println!("FORGE Phase 9C Fluent 2 Gallery");
+            println!("FORGE Phase 14B Fluent 2 Gallery");
             println!("environment={}", window.environment());
             println!("theme={}", window.theme().mode);
             println!("backdrop={:?}", window.backdrop_status());
@@ -1092,6 +1744,10 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    use forge_ui_core::{AnimationTimeline, EstimatedTextMeasurer, InputState, Size};
+    use forge_ui_fluent::{FluentTheme, NavigationPaneMode, build_scene};
+    use forge_windows::{BackdropStatus, DpiInfo, PlatformProbe};
+
     use super::*;
 
     #[test]
@@ -1120,5 +1776,58 @@ mod tests {
             .into_iter(),
         );
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn headless_gallery_builds_all_navigation_pages_with_valid_scene_and_uia() -> Result<()> {
+        let env = PlatformProbe::inspect()?;
+        let dpi = DpiInfo::try_from_dpi(96)?;
+        let theme = FluentTheme::dark();
+        let animations = AnimationTimeline::new();
+        let input = InputState::new();
+        let backdrop = BackdropStatus {
+            requested: BackdropMaterial::Mica,
+            applied: false,
+            fallback_solid: true,
+        };
+        let mut app = FluentGalleryApp::new(true);
+
+        let page_ids = ["controls", "datagrid", "overlays", "theme"];
+        for (idx, page_id) in page_ids.iter().enumerate() {
+            let _ = app.nav.select_index(idx);
+            assert_eq!(app.nav.selected_id(), Some(*page_id));
+
+            let viewport = Size::new(1120.0, 720.0);
+            let ctx = ViewContext {
+                environment: &env,
+                theme: &theme,
+                dpi,
+                viewport,
+                frames_rendered: 1,
+                accessibility_node_count: 0,
+                backdrop,
+                animations: &animations,
+            };
+            let widget = app.view(&ctx);
+            let scene = build_scene(&widget, viewport, &theme, &input, &EstimatedTextMeasurer);
+            scene.accessibility.verify_tree_integrity()?;
+            assert!(scene.accessibility.has_role(AccessibleRole::Navigation));
+            assert!(scene.commands.len() > 1);
+
+            if *page_id == "datagrid" {
+                let rows = scene.accessibility.nodes_by_role(AccessibleRole::TableRow);
+                assert!(!rows.is_empty() && rows.len() <= 20);
+                assert!(scene.accessibility.has_role(AccessibleRole::Table));
+                assert!(scene.accessibility.has_role(AccessibleRole::ColumnHeader));
+            }
+            if *page_id == "overlays" {
+                assert!(scene.accessibility.has_role(AccessibleRole::ComboBox));
+                assert!(scene.accessibility.has_role(AccessibleRole::Alert));
+            }
+            if let Some(m) = scene.navigation_view_by_key(KEY_NAV) {
+                assert_eq!(m.mode, NavigationPaneMode::Expanded);
+            }
+        }
+        Ok(())
     }
 }
