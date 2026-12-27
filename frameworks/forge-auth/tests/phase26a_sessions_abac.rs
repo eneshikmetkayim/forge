@@ -3,12 +3,15 @@
 
 #![forbid(unsafe_code)]
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use forge_auth::{
     AbacEngine, AbacPolicy, AuthRejection, AuthzRequest, Condition, ERR_AUTH_REFRESH_TOKEN_INVALID,
     ERR_AUTH_SCOPE_ESCALATION, ERR_AUTH_TOKEN_REUSE_DETECTED, PolicyEffect, RefreshTokenStore,
-    SessionConfig,
+    SessionConfig, decode_base64url,
 };
-use forge_foundation::Result;
+use forge_foundation::{ERR_OS_ENTROPY_FAILED, EntropySource, ForgeError, OsEntropySource, Result};
 
 #[test]
 fn refresh_token_family_rotation_downscoping_and_escalation_rejection() -> Result<()> {
@@ -331,4 +334,116 @@ fn abac_engine_explicit_deny_overrides_allow_regardless_of_order() {
             Some("allow-owner-same-tenant")
         );
     }
+}
+
+#[test]
+fn refresh_tokens_decode_to_at_least_256_bits_of_random_material() -> Result<()> {
+    let store = RefreshTokenStore::new(SessionConfig {
+        idle_ttl_secs: 600,
+        absolute_ttl_secs: 3_600,
+        max_sessions_per_subject: 5,
+    })?;
+
+    let t0 = 1_750_000_000_u64;
+    let tok0 = store.issue_family("alice", ["read"], t0)?;
+    let tok1 = store.rotate(tok0.expose_token(), None, t0 + 10)?;
+    let tok2 = store.issue_family("alice", ["read"], t0 + 20)?;
+
+    let mut decoded_tokens = Vec::new();
+    for raw in [
+        tok0.expose_token(),
+        tok1.expose_token(),
+        tok2.expose_token(),
+    ] {
+        let b64 = raw.strip_prefix("fgrt_").unwrap_or(raw);
+        let decoded = decode_base64url(b64)?;
+        assert!(
+            decoded.len() >= 32,
+            "expected >= 32 bytes (256 bits) of random material, got {}",
+            decoded.len()
+        );
+        assert_eq!(decoded.len(), 32);
+        assert_ne!(decoded.as_slice(), &[0_u8; 32]);
+        decoded_tokens.push(decoded);
+    }
+
+    assert_ne!(decoded_tokens[0], decoded_tokens[1]);
+    assert_ne!(decoded_tokens[0], decoded_tokens[2]);
+    assert_ne!(decoded_tokens[1], decoded_tokens[2]);
+    Ok(())
+}
+
+#[test]
+fn refresh_token_store_fails_closed_on_entropy_error_without_corrupting_family() -> Result<()> {
+    struct SwitchableEntropySource {
+        should_fail: AtomicBool,
+    }
+
+    impl EntropySource for SwitchableEntropySource {
+        fn fill_bytes(&self, dest: &mut [u8]) -> Result<()> {
+            if self.should_fail.load(Ordering::SeqCst) {
+                return Err(ForgeError::new(
+                    ERR_OS_ENTROPY_FAILED,
+                    "injected OS CSPRNG failure for refresh token test",
+                )
+                .with_context(format!("requested {} byte(s)", dest.len())));
+            }
+            OsEntropySource.fill_bytes(dest)
+        }
+    }
+
+    let entropy = Arc::new(SwitchableEntropySource {
+        should_fail: AtomicBool::new(true),
+    });
+    let store = RefreshTokenStore::new(SessionConfig {
+        idle_ttl_secs: 600,
+        absolute_ttl_secs: 3_600,
+        max_sessions_per_subject: 1,
+    })?
+    .with_entropy_source(Arc::clone(&entropy));
+
+    let t0 = 1_750_000_000_u64;
+
+    // 1. issue_family fails closed when OS CSPRNG fails
+    let failed_issue = store.issue_family("alice", ["read", "write"], t0);
+    assert!(failed_issue.is_err());
+    if let Err(err) = failed_issue {
+        assert_eq!(err.code(), ERR_OS_ENTROPY_FAILED);
+    }
+    assert_eq!(store.active_family_count("alice", t0), 0);
+    assert_eq!(store.breach_events().len(), 0);
+
+    // 2. Enable entropy and issue a valid family
+    entropy.should_fail.store(false, Ordering::SeqCst);
+    let issued = store.issue_family("alice", ["read", "write"], t0)?;
+    assert_eq!(store.active_family_count("alice", t0), 1);
+    assert!(store.is_family_active(issued.family_id(), t0));
+
+    // 3. Disable entropy: a second issue_family fails closed WITHOUT evicting existing family
+    entropy.should_fail.store(true, Ordering::SeqCst);
+    let failed_second_issue = store.issue_family("alice", ["read"], t0 + 10);
+    assert!(failed_second_issue.is_err());
+    if let Err(err) = failed_second_issue {
+        assert_eq!(err.code(), ERR_OS_ENTROPY_FAILED);
+    }
+    assert_eq!(store.active_family_count("alice", t0 + 10), 1);
+    assert!(store.is_family_active(issued.family_id(), t0 + 10));
+
+    // 4. With entropy failing, rotate fails closed WITHOUT mutating or corrupting the active family
+    let failed_rotate = store.rotate(issued.expose_token(), Some(&["read".to_owned()]), t0 + 20);
+    assert!(failed_rotate.is_err());
+    if let Err(err) = failed_rotate {
+        assert_eq!(err.code(), ERR_OS_ENTROPY_FAILED);
+    }
+    assert!(store.is_family_active(issued.family_id(), t0 + 20));
+    assert_eq!(store.breach_events().len(), 0);
+
+    // 5. Re-enable entropy: presenting the original active token still rotates cleanly!
+    entropy.should_fail.store(false, Ordering::SeqCst);
+    let rotated = store.rotate(issued.expose_token(), Some(&["read".to_owned()]), t0 + 30)?;
+    assert_eq!(rotated.family_id(), issued.family_id());
+    assert_eq!(rotated.generation(), 1);
+    assert_eq!(rotated.scopes(), &["read".to_owned()]);
+    assert_eq!(store.breach_events().len(), 0);
+    Ok(())
 }

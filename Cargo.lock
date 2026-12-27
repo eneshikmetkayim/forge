@@ -284,6 +284,7 @@ dependencies = [
 name = "forge-foundation"
 version = "0.1.0"
 dependencies = [
+ "getrandom",
  "serde",
  "serde_json",
  "thiserror",

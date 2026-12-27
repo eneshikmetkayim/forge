@@ -13,11 +13,12 @@
 
 ## 2. Active Direct Workspace Dependencies (`[workspace.dependencies]`)
 
-All **20** direct external crates declared in root [`Cargo.toml`](../Cargo.toml) are permissively licensed (zero copyleft/GPL/AGPL dependencies) and retain their original upstream licenses independently of FORGE's `PolyForm-Noncommercial-1.0.0` license.
+All **21** direct external crates declared in root [`Cargo.toml`](../Cargo.toml) are permissively licensed (zero copyleft/GPL/AGPL dependencies) and retain their original upstream licenses independently of FORGE's `PolyForm-Noncommercial-1.0.0` license.
 
 | Crate | Declared Spec | Resolved Version (`Cargo.lock`) | License | Consuming Workspace Layer(s) | Purpose |
 |---|---|---|---|---|---|
 | `bytes` | `1.12` | `1.12.2` | `MIT` | `frameworks/forge-http` | Zero-copy byte buffers for Rust-native HTTP/1.1 & HTTP/2 payloads. |
+| `getrandom` | `0.3` | `0.3.4` | `MIT OR Apache-2.0` | `crates/forge-foundation` | Operating-system CSPRNG entropy provider (`ProcessPrng` / `BCryptGenRandom` on Windows x64) with fail-closed error propagation. |
 | `hmac` | `0.13` (`zeroize`) | `0.13.0` | `MIT OR Apache-2.0` | `crates/forge-security` | Audited RustCrypto RFC 4231 HMAC-SHA256 signing & HS256 JWT verification. |
 | `http` | `1.6` | `1.6.0` | `MIT OR Apache-2.0` | `frameworks/forge-http` | Typed HTTP request, response, method, status, and header primitives. |
 | `http-body-util` | `0.1` | `0.1.5` | `MIT` | `frameworks/forge-http` | Composable streaming body utilities for `hyper` `1.x`. |

@@ -4,7 +4,7 @@
 
 #![forbid(unsafe_code)]
 
-use forge_foundation::Result;
+use forge_foundation::{ERR_OS_ENTROPY_FAILED, EntropySource, ForgeError, Result};
 use forge_security::{
     ERR_SECURITY_INVALID_BASE32, ERR_SECURITY_INVALID_OTP_CONFIG,
     ERR_SECURITY_INVALID_PROVISIONING_URI, ERR_SECURITY_INVALID_RECOVERY_CODE_PARAMS, OtpAlgorithm,
@@ -332,4 +332,53 @@ fn recovery_code_set_one_time_burn_and_redacted_debug() -> Result<()> {
         assert_eq!(e.code(), ERR_SECURITY_INVALID_RECOVERY_CODE_PARAMS);
     }
     Ok(())
+}
+
+#[test]
+fn recovery_code_generate_uses_os_entropy_hashes_and_burns_once() -> Result<()> {
+    let (mut set_a, codes_a) = RecoveryCodeSet::generate(4)?;
+    let (set_b, codes_b) = RecoveryCodeSet::generate(4)?;
+    assert_eq!(codes_a.len(), 4);
+    assert_eq!(codes_b.len(), 4);
+
+    // Distinct OS CSPRNG seeds must produce distinct code sets.
+    assert_ne!(codes_a[0].expose_secret(), codes_b[0].expose_secret());
+
+    // Salted hashes only — Debug output must never leak plaintext recovery codes.
+    let dbg_a = format!("{set_a:?}");
+    let dbg_b = format!("{set_b:?}");
+    assert!(dbg_a.contains(REDACTED_PLACEHOLDER));
+    assert!(dbg_b.contains(REDACTED_PLACEHOLDER));
+    for code in codes_a.iter().chain(codes_b.iter()) {
+        assert!(!dbg_a.contains(code.expose_secret()));
+        assert!(!dbg_b.contains(code.expose_secret()));
+    }
+
+    // One-time burn and replay rejection preserved.
+    assert!(set_a.redeem(codes_a[0].expose_secret()));
+    assert!(!set_a.redeem(codes_a[0].expose_secret()));
+    assert_eq!(set_a.remaining_count(), 3);
+    assert_eq!(set_a.used_count(), 1);
+    Ok(())
+}
+
+#[test]
+fn recovery_code_generate_with_failing_entropy_fails_closed() {
+    struct FailingEntropySource;
+
+    impl EntropySource for FailingEntropySource {
+        fn fill_bytes(&self, dest: &mut [u8]) -> Result<()> {
+            Err(ForgeError::new(
+                ERR_OS_ENTROPY_FAILED,
+                "injected OS CSPRNG failure for recovery code test",
+            )
+            .with_context(format!("requested {} byte(s)", dest.len())))
+        }
+    }
+
+    let res = RecoveryCodeSet::generate_with_entropy(6, &FailingEntropySource);
+    assert!(res.is_err());
+    if let Err(err) = res {
+        assert_eq!(err.code(), ERR_OS_ENTROPY_FAILED);
+    }
 }
