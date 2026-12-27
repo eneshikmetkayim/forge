@@ -30,7 +30,7 @@ fn forge_bench_smoke_json_and_table_verify_tier0_vs_tier1_parity() -> Result<(),
     assert!(report.smoke_mode);
     assert_eq!(report.filter, None);
     assert_eq!(report.measured_iterations, SMOKE_ITERATIONS);
-    assert_eq!(report.kernels.len(), 7);
+    assert_eq!(report.kernels.len(), 9);
 
     let expected_names = [
         "fib_iter",
@@ -40,6 +40,8 @@ fn forge_bench_smoke_json_and_table_verify_tier0_vs_tier1_parity() -> Result<(),
         "horner_poly_f64",
         "harmonic_sum_f64",
         "newton_sqrt_f64",
+        "array_dot_f64",
+        "sqrt_inlined_norm_f64",
     ];
     for (kernel, expected_name) in report.kernels.iter().zip(expected_names.iter()) {
         assert_eq!(kernel.name, *expected_name);
@@ -141,7 +143,30 @@ fn forge_bench_smoke_json_and_table_verify_tier0_vs_tier1_parity() -> Result<(),
         gcd_kernel.jit_compiled_methods
     );
 
-    // Verify --filter f64 runs only the 3 IEEE-754 f64 SSE2 kernels cleanly.
+    // Verify sqrt_inlined_norm_f64 compiled both SqrtInlinedNormF64 and LeafNormStep,
+    // and that Tier 2 performed Phase 16D small-leaf inlining + LICM.
+    let norm_kernel = report
+        .kernels
+        .iter()
+        .find(|k| k.name == "sqrt_inlined_norm_f64")
+        .ok_or("missing sqrt_inlined_norm_f64 kernel")?;
+    assert!(
+        norm_kernel.jit_compiled_methods >= 2,
+        "expected SqrtInlinedNormF64 + LeafNormStep compiled, got {}",
+        norm_kernel.jit_compiled_methods
+    );
+    assert!(
+        norm_kernel.tier2_functions_inlined >= 1,
+        "expected Tier 2 small-leaf inlining on sqrt_inlined_norm_f64, got {}",
+        norm_kernel.tier2_functions_inlined
+    );
+    assert!(
+        norm_kernel.tier2_loop_invariants_hoisted >= 1,
+        "expected Tier 2 LICM on sqrt_inlined_norm_f64, got {}",
+        norm_kernel.tier2_loop_invariants_hoisted
+    );
+
+    // Verify --filter f64 runs only the 5 IEEE-754 f64 SSE2 kernels cleanly.
     let filtered_out = Command::new(bin)
         .args(["--smoke", "--filter", "f64", "--json"])
         .output()?;
@@ -159,7 +184,13 @@ fn forge_bench_smoke_json_and_table_verify_tier0_vs_tier1_parity() -> Result<(),
         .collect();
     assert_eq!(
         filtered_names,
-        vec!["horner_poly_f64", "harmonic_sum_f64", "newton_sqrt_f64"]
+        vec![
+            "horner_poly_f64",
+            "harmonic_sum_f64",
+            "newton_sqrt_f64",
+            "array_dot_f64",
+            "sqrt_inlined_norm_f64",
+        ]
     );
 
     // Verify unmatched --filter returns a clean tooling error.
@@ -169,7 +200,7 @@ fn forge_bench_smoke_json_and_table_verify_tier0_vs_tier1_parity() -> Result<(),
     assert!(!unmatched_out.status.success());
     assert!(String::from_utf8_lossy(&unmatched_out.stderr).contains("FORGE-TOOL-"));
 
-    // Verify Markdown/text table mode succeeds cleanly for all 7 kernels.
+    // Verify Markdown/text table mode succeeds cleanly for all 9 kernels.
     let text_out = Command::new(bin).args(["--smoke"]).output()?;
     assert!(
         text_out.status.success(),

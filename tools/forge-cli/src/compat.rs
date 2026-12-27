@@ -58,7 +58,7 @@ pub fn build_compat_report() -> CompatReport {
             "Full System.Net TLS/HTTPS, DNS, and raw sockets (only loopback HTTP/1.1 HttpClient is verified)",
         ),
         String::from(
-            "Remaining BCL & async/numerics gaps (CancellationToken, System.Threading.Channels.Channel<T>, System.Numerics.BigInteger, arbitrary user ref structs, custom IEqualityComparer<T> LINQ GroupBy/Join, PLINQ)",
+            "Remaining BCL & numerics/compression gaps (System.Numerics.BigInteger, System.Text.Json.JsonDocument, System.IO.Compression.GZipStream, arbitrary user ref structs, custom IEqualityComparer<T> LINQ GroupBy/Join, PLINQ)",
         ),
         String::from("Reflection.Emit / dynamic code generation"),
         String::from("COM ABI interop & Windows Runtime (WinRT) projections"),
@@ -187,7 +187,10 @@ fn l2_capabilities() -> Vec<String> {
             "System.Threading.Thread (real OS threads, Start/Join/Sleep), Monitor/lock (re-entrant & cross-thread Wait/Pulse), and Interlocked atomics",
         ),
         String::from(
-            "System.Threading.Tasks.Task / Task<T> real C# async/await state machines, Task.Run, and Task.WhenAll",
+            "System.Threading.Tasks.Task / Task<T> / ValueTask<T> real C# async/await state machines, TaskCompletionSource<T>, Task.Run, Task.Delay, Task.WhenAll, and Task.WhenAny",
+        ),
+        String::from(
+            "System.Threading.CancellationTokenSource / CancellationToken (CreateLinkedTokenSource, Register, ThrowIfCancellationRequested, OperationCanceledException), SemaphoreSlim (Wait/WaitAsync/Release, SemaphoreFullException), and bounded/unbounded System.Threading.Channels.Channel<T> (ChannelClosedException)",
         ),
         String::from(
             "Win64 [DllImport] P/Invoke via forge-interop (with DllNotFoundException / EntryPointNotFoundException)",
@@ -204,7 +207,10 @@ fn l4_capabilities() -> Vec<String> {
             "Strict W^X executable code sealing (PAGE_READWRITE -> PAGE_EXECUTE_READ) & PE32+ RtlAddFunctionTable SEH unwind registration (including UWOP_PUSH_NONVOL and UWOP_SAVE_XMM128)",
         ),
         String::from(
-            "Scalar Windows x64 SSE2 floating-point (`float`/`double`) Tier 1 & Tier 2 JIT codegen, XMM register allocation, and Win64 entry-adapter thunk marshaling",
+            "Scalar Windows x64 SSE2 floating-point (`float`/`double`) & `float[]`/`double[]` SSE2 array Tier 1 & Tier 2 JIT codegen, XMM register allocation, and Win64 entry-adapter thunk marshaling",
+        ),
+        String::from(
+            "Phase 16D native Windows x64 SSE2 Math/MathF intrinsics (Sqrt SQRTSD/SQRTSS, branchless Abs, Min/Max with bit-exact NaN/-0.0/+/-Inf parity) plus Tier 2 small-leaf function inlining, LICM, and integer strength reduction",
         ),
         String::from(
             "Tiered Tier 0 -> Tier 1 & Tier 2 hot-method promotion (JitCodeCache, forge run --tiered / --tier2), static field helpers, and live JIT-to-GC safepoint root preservation",
@@ -294,6 +300,13 @@ mod tests {
             "HttpClient",
             "System.Threading.Thread",
             "Task.WhenAll",
+            "Task.WhenAny",
+            "Task.Delay",
+            "ValueTask<T>",
+            "TaskCompletionSource<T>",
+            "CancellationTokenSource",
+            "SemaphoreSlim",
+            "Channel<T>",
             "[DllImport]",
         ] {
             assert!(
@@ -335,6 +348,11 @@ mod tests {
             "RtlAddFunctionTable",
             "UWOP_SAVE_XMM128",
             "SSE2",
+            "double[]",
+            "SQRTSD",
+            "small-leaf function inlining",
+            "LICM",
+            "strength reduction",
             "write barriers",
         ] {
             assert!(
@@ -350,9 +368,9 @@ mod tests {
             "COM ABI",
             "SIMD",
             "EventPipe",
-            "CancellationToken",
-            "Channel<T>",
             "BigInteger",
+            "JsonDocument",
+            "GZipStream",
             "ARM64",
         ] {
             assert!(
@@ -360,6 +378,11 @@ mod tests {
                 "missing unsupported area `{needle}`"
             );
         }
+        assert!(!contains_any(
+            &report.unsupported_areas,
+            "CancellationToken"
+        ));
+        assert!(!contains_any(&report.unsupported_areas, "Channel<T>"));
         assert!(!contains_any(&report.unsupported_areas, "floating-point"));
         assert!(!contains_any(&report.unsupported_areas, "System.Decimal"));
         assert!(!contains_any(&report.unsupported_areas, "Nullable<T>"));

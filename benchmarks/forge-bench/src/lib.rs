@@ -34,10 +34,10 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use forge_clr::ManagedAssembly;
+use forge_clr::{GcHeap, GcPolicy, ManagedAssembly, StaticStorage, TypeTable};
 use forge_foundation::{ForgeError, PlatformTarget, Result};
 use forge_interpreter::{BufferedHostIo, ExecutionConfig, Interpreter, Value};
-use forge_jit::{JitEngine, JitValue, OptLevel};
+use forge_jit::{JitEngine, JitFaultKind, JitRuntimeContext, JitValue, OptLevel};
 use forge_metadata::Metadata;
 use forge_pe::PeImage;
 use serde::{Deserialize, Serialize};
@@ -76,7 +76,7 @@ pub struct BenchOptions {
     pub warmup: usize,
     /// Number of timed measurement iterations per kernel.
     pub iterations: usize,
-    /// Optional case-sensitive substring filter matching kernel names (runs all 7 kernels when `None`).
+    /// Optional case-sensitive substring filter matching kernel names (runs all 9 kernels when `None`).
     pub filter: Option<String>,
     /// When `true`, uses compact workload inputs suitable for fast CI verification.
     pub smoke: bool,
@@ -110,7 +110,7 @@ pub fn render_help() -> String {
          Options:\n\
            --warmup <n>          Untimed warmup iterations per kernel (default: 3; smoke: 1)\n\
            --iterations <n>      Timed iterations per kernel (default: 25; smoke: 3)\n\
-           --filter <substring>  Run only kernels whose name contains <substring> (default: all 7 kernels)\n\
+           --filter <substring>  Run only kernels whose name contains <substring> (default: all 9 kernels)\n\
            --smoke               Use compact inputs and low iteration counts for fast CI checks\n\
            --json                Emit deterministic machine-readable JSON output\n\
            -h, --help            Display this help message\n",
@@ -257,7 +257,8 @@ pub struct BenchmarkEnvironment {
 #[allow(clippy::struct_excessive_bools)]
 pub struct KernelBenchmarkResult {
     /// Canonical kernel identifier (`fib_iter`, `prime_count`, `gcd_batch`, `sum_loop`,
-    /// `horner_poly_f64`, `harmonic_sum_f64`, `newton_sqrt_f64`).
+    /// `horner_poly_f64`, `harmonic_sum_f64`, `newton_sqrt_f64`, `array_dot_f64`,
+    /// `sqrt_inlined_norm_f64`).
     pub name: String,
     /// Return value representation kind (`"i64"` or `"f64"`).
     pub value_kind: String,
@@ -319,6 +320,12 @@ pub struct KernelBenchmarkResult {
     pub tier2_registers_allocated: usize,
     /// Total SSA IR optimizations applied by `forge-ir` before Tier 2 codegen.
     pub tier2_opt_total: usize,
+    /// Small pure leaf functions inlined into callers by Tier 2 `forge-ir`.
+    #[serde(default)]
+    pub tier2_functions_inlined: usize,
+    /// Pure loop-invariant expressions hoisted into loop preheaders by Tier 2 `forge-ir`.
+    #[serde(default)]
+    pub tier2_loop_invariants_hoisted: usize,
     /// Median Tier 0 interpreter execution latency in microseconds.
     pub tier0_median_us: f64,
     /// 95th-percentile Tier 0 interpreter execution latency in microseconds.
@@ -536,6 +543,48 @@ const KERNELS_CS: &str = r"namespace ForgeBenchKernels
             }
             return total;
         }
+
+        public static double ArrayDotF64(int length, int repeats)
+        {
+            double[] a = new double[length];
+            double[] b = new double[length];
+            for (int i = 0; i < a.Length; i++)
+            {
+                a[i] = ((double)(i + 1) * 0.75) - 2.5;
+                b[i] = ((double)(length - i) * 0.125) + 1.0;
+            }
+            double total = 0.0;
+            for (int r = 0; r < repeats; r++)
+            {
+                double acc = 0.0;
+                for (int i = 0; i < a.Length; i++)
+                {
+                    acc = acc + (a[i] * b[i]);
+                }
+                total = total + (acc * 0.001);
+            }
+            return total;
+        }
+
+        public static double LeafNormStep(double x, double y)
+        {
+            double ax = System.Math.Abs(x);
+            double ay = System.Math.Abs(y);
+            return System.Math.Sqrt((ax * ax) + (ay * ay));
+        }
+
+        public static double SqrtInlinedNormF64(double scale, double bias, int count)
+        {
+            double total = 0.0;
+            for (int i = 1; i <= count; i++)
+            {
+                double invScale = System.Math.Sqrt(System.Math.Abs(scale)) + (bias * 1.25);
+                double x = ((double)i * 0.25) - 10.0;
+                double y = (((double)(i & 15)) * 0.5) + 1.0;
+                total = total + (LeafNormStep(x, y) * invScale);
+            }
+            return total;
+        }
     }
 }
 ";
@@ -588,6 +637,7 @@ struct KernelSpec {
     name: &'static str,
     method_name: &'static str,
     return_kind: KernelReturnKind,
+    needs_gc_context: bool,
     description: &'static str,
     input_summary: String,
     interp_args: Vec<Value>,
@@ -607,6 +657,7 @@ fn int_kernel_specs(smoke: bool) -> Vec<KernelSpec> {
                 name: "fib_iter",
                 method_name: "FibIter",
                 return_kind: KernelReturnKind::Int,
+                needs_gc_context: false,
                 description: "Iterative 64-bit Fibonacci loop (integer arithmetic + branches)",
                 input_summary: String::from("n=90, repeats=10"),
                 interp_args: vec![Value::I32(90), Value::I32(10)],
@@ -616,6 +667,7 @@ fn int_kernel_specs(smoke: bool) -> Vec<KernelSpec> {
                 name: "prime_count",
                 method_name: "PrimeCount",
                 return_kind: KernelReturnKind::Int,
+                needs_gc_context: false,
                 description: "Trial-division prime counter up to N (nested loops + rem)",
                 input_summary: String::from("limit=200"),
                 interp_args: vec![Value::I32(200)],
@@ -625,6 +677,7 @@ fn int_kernel_specs(smoke: bool) -> Vec<KernelSpec> {
                 name: "gcd_batch",
                 method_name: "GcdBatch",
                 return_kind: KernelReturnKind::Int,
+                needs_gc_context: false,
                 description: "Repeated recursive Euclidean GCD calls (Win64 call ABI)",
                 input_summary: String::from("count=40"),
                 interp_args: vec![Value::I32(40)],
@@ -634,6 +687,7 @@ fn int_kernel_specs(smoke: bool) -> Vec<KernelSpec> {
                 name: "sum_loop",
                 method_name: "SumLoop",
                 return_kind: KernelReturnKind::Int,
+                needs_gc_context: false,
                 description: "Tight i64 arithmetic accumulation loop",
                 input_summary: String::from("n=500"),
                 interp_args: vec![Value::I32(500)],
@@ -646,6 +700,7 @@ fn int_kernel_specs(smoke: bool) -> Vec<KernelSpec> {
                 name: "fib_iter",
                 method_name: "FibIter",
                 return_kind: KernelReturnKind::Int,
+                needs_gc_context: false,
                 description: "Iterative 64-bit Fibonacci loop (integer arithmetic + branches)",
                 input_summary: String::from("n=90, repeats=400"),
                 interp_args: vec![Value::I32(90), Value::I32(400)],
@@ -655,6 +710,7 @@ fn int_kernel_specs(smoke: bool) -> Vec<KernelSpec> {
                 name: "prime_count",
                 method_name: "PrimeCount",
                 return_kind: KernelReturnKind::Int,
+                needs_gc_context: false,
                 description: "Trial-division prime counter up to N (nested loops + rem)",
                 input_summary: String::from("limit=4000"),
                 interp_args: vec![Value::I32(4_000)],
@@ -664,6 +720,7 @@ fn int_kernel_specs(smoke: bool) -> Vec<KernelSpec> {
                 name: "gcd_batch",
                 method_name: "GcdBatch",
                 return_kind: KernelReturnKind::Int,
+                needs_gc_context: false,
                 description: "Repeated recursive Euclidean GCD calls (Win64 call ABI)",
                 input_summary: String::from("count=2000"),
                 interp_args: vec![Value::I32(2_000)],
@@ -673,6 +730,7 @@ fn int_kernel_specs(smoke: bool) -> Vec<KernelSpec> {
                 name: "sum_loop",
                 method_name: "SumLoop",
                 return_kind: KernelReturnKind::Int,
+                needs_gc_context: false,
                 description: "Tight i64 arithmetic accumulation loop",
                 input_summary: String::from("n=50000"),
                 interp_args: vec![Value::I32(50_000)],
@@ -683,16 +741,17 @@ fn int_kernel_specs(smoke: bool) -> Vec<KernelSpec> {
 }
 
 fn f64_kernel_specs(smoke: bool) -> Vec<KernelSpec> {
-    let (horner_repeats, harmonic_n, newton_count) = if smoke {
-        (200, 200, 40)
+    let (horner_repeats, harmonic_n, newton_count, dot_len, dot_repeats, norm_count) = if smoke {
+        (200, 200, 40, 64, 4, 100)
     } else {
-        (20_000, 25_000, 4_000)
+        (20_000, 25_000, 4_000, 512, 40, 15_000)
     };
     vec![
         KernelSpec {
             name: "horner_poly_f64",
             method_name: "HornerPolyF64",
             return_kind: KernelReturnKind::F64,
+            needs_gc_context: false,
             description: "IEEE-754 f64 Horner polynomial chain (mulsd/addsd/subsd SSE2)",
             input_summary: format!("x=1.05, repeats={horner_repeats}"),
             interp_args: vec![Value::F64(1.05_f64.to_bits()), Value::I32(horner_repeats)],
@@ -702,6 +761,7 @@ fn f64_kernel_specs(smoke: bool) -> Vec<KernelSpec> {
             name: "harmonic_sum_f64",
             method_name: "HarmonicSumF64",
             return_kind: KernelReturnKind::F64,
+            needs_gc_context: false,
             description: "IEEE-754 f64 alternating harmonic series (divsd/addsd/cvtsi2sd SSE2)",
             input_summary: format!("n={harmonic_n}"),
             interp_args: vec![Value::I32(harmonic_n)],
@@ -711,10 +771,39 @@ fn f64_kernel_specs(smoke: bool) -> Vec<KernelSpec> {
             name: "newton_sqrt_f64",
             method_name: "NewtonSqrtF64",
             return_kind: KernelReturnKind::F64,
+            needs_gc_context: false,
             description: "IEEE-754 f64 Newton-Raphson sqrt convergence loop (divsd/subsd/ucomisd SSE2)",
             input_summary: format!("count={newton_count}"),
             interp_args: vec![Value::I32(newton_count)],
             jit_args: vec![JitValue::I32(newton_count)],
+        },
+        KernelSpec {
+            name: "array_dot_f64",
+            method_name: "ArrayDotF64",
+            return_kind: KernelReturnKind::F64,
+            needs_gc_context: true,
+            description: "Phase 16D double[] SSE2 array allocation, population & dot-product loop (newarr/stelem.r8/ldelem.r8)",
+            input_summary: format!("len={dot_len}, rep={dot_repeats}"),
+            interp_args: vec![Value::I32(dot_len), Value::I32(dot_repeats)],
+            jit_args: vec![JitValue::I32(dot_len), JitValue::I32(dot_repeats)],
+        },
+        KernelSpec {
+            name: "sqrt_inlined_norm_f64",
+            method_name: "SqrtInlinedNormF64",
+            return_kind: KernelReturnKind::F64,
+            needs_gc_context: false,
+            description: "Phase 16D Tier 2 inlined leaf norm + LICM + native SSE2 Math.Sqrt (SQRTSD) & Math.Abs",
+            input_summary: format!("count={norm_count}"),
+            interp_args: vec![
+                Value::F64((-16.0_f64).to_bits()),
+                Value::F64(1.5_f64.to_bits()),
+                Value::I32(norm_count),
+            ],
+            jit_args: vec![
+                JitValue::from_f64(-16.0),
+                JitValue::from_f64(1.5),
+                JitValue::I32(norm_count),
+            ],
         },
     ]
 }
@@ -799,6 +888,7 @@ pub fn run_benchmarks(options: BenchOptions) -> Result<BenchmarkReport> {
     let assembly = compile_kernels_assembly(temp.path())?;
     let pe = PeImage::parse(assembly.bytes())?;
     let metadata = Metadata::from_pe(&pe)?;
+    let types = TypeTable::from_metadata(&metadata)?;
 
     let exec_config = ExecutionConfig::new()
         .with_max_steps(BENCH_MAX_STEPS)
@@ -813,6 +903,7 @@ pub fn run_benchmarks(options: BenchOptions) -> Result<BenchmarkReport> {
             &assembly,
             &pe,
             &metadata,
+            &types,
             &mut interp,
             spec,
             &options,
@@ -831,11 +922,12 @@ pub fn run_benchmarks(options: BenchOptions) -> Result<BenchmarkReport> {
     })
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn benchmark_single_kernel(
     assembly: &ManagedAssembly,
     pe: &PeImage<'_>,
     metadata: &Metadata<'_>,
+    types: &TypeTable,
     interp: &mut Interpreter<'_, BufferedHostIo>,
     spec: &KernelSpec,
     options: &BenchOptions,
@@ -893,13 +985,13 @@ fn benchmark_single_kernel(
     )?;
 
     let tier1_verify = extract_jit_output(
-        compiled_t1.invoke(&spec.jit_args)?,
+        invoke_jit_once(&compiled_t1, spec, types, true, "Tier 1")?,
         spec.return_kind,
         spec.name,
         "Tier 1",
     )?;
     let tier2_verify = extract_jit_output(
-        compiled_t2.invoke(&spec.jit_args)?,
+        invoke_jit_once(&compiled_t2, spec, types, true, "Tier 2")?,
         spec.return_kind,
         spec.name,
         "Tier 2",
@@ -920,6 +1012,7 @@ fn benchmark_single_kernel(
         &compiled_t1,
         &compiled_t2,
         token,
+        types,
         spec,
         options.warmup,
         tier0_verify,
@@ -937,20 +1030,18 @@ fn benchmark_single_kernel(
     )?;
     let tier1_samples = measure_jit(
         &compiled_t1,
-        &spec.jit_args,
+        types,
+        spec,
         options.iterations,
         tier1_verify,
-        spec.return_kind,
-        spec.name,
         "Tier 1",
     )?;
     let tier2_samples = measure_jit(
         &compiled_t2,
-        &spec.jit_args,
+        types,
+        spec,
         options.iterations,
         tier2_verify,
-        spec.return_kind,
-        spec.name,
         "Tier 2",
     )?;
 
@@ -1006,6 +1097,8 @@ fn benchmark_single_kernel(
         tier2_code_size_bytes: report_t2.code_size_bytes,
         tier2_registers_allocated: report_t2.registers_allocated,
         tier2_opt_total: report_t2.opt_stats.total_optimizations(),
+        tier2_functions_inlined: report_t2.opt_stats.functions_inlined,
+        tier2_loop_invariants_hoisted: report_t2.opt_stats.loop_invariants_hoisted,
         tier0_median_us,
         tier0_p95_us,
         tier1_median_us,
@@ -1018,11 +1111,45 @@ fn benchmark_single_kernel(
     })
 }
 
+fn invoke_jit_once(
+    compiled: &forge_jit::CompiledModule,
+    spec: &KernelSpec,
+    types: &TypeTable,
+    force_gc_once: bool,
+    tier_label: &str,
+) -> Result<Option<JitValue>> {
+    if !spec.needs_gc_context {
+        return compiled.invoke(&spec.jit_args);
+    }
+    let mut heap = GcHeap::new(GcPolicy::new().with_collection_threshold(None));
+    let mut statics = StaticStorage::default();
+    let mut ctx = JitRuntimeContext::new(&mut heap, &mut statics, &[], &[])
+        .with_type_table(types)
+        .with_force_collect_once(force_gc_once);
+    let outcome = compiled.invoke_with_context(&spec.jit_args, &mut ctx)?;
+    if ctx.fault() != JitFaultKind::None {
+        return Err(ForgeError::runtime(
+            839,
+            format!(
+                "{tier_label} raised managed fault {:?} on kernel `{}`",
+                ctx.fault(),
+                spec.name
+            ),
+        ));
+    }
+    if let Some(err) = ctx.take_error() {
+        return Err(err);
+    }
+    Ok(outcome)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn warmup_kernel(
     interp: &mut Interpreter<'_, BufferedHostIo>,
     compiled_t1: &forge_jit::CompiledModule,
     compiled_t2: &forge_jit::CompiledModule,
     token: forge_metadata::MetadataToken,
+    types: &TypeTable,
     spec: &KernelSpec,
     warmup: usize,
     expected: KernelOutput,
@@ -1036,13 +1163,13 @@ fn warmup_kernel(
             spec.name,
         )?;
         let w1 = extract_jit_output(
-            compiled_t1.invoke(&spec.jit_args)?,
+            invoke_jit_once(compiled_t1, spec, types, false, "Tier 1")?,
             spec.return_kind,
             spec.name,
             "Tier 1",
         )?;
         let w2 = extract_jit_output(
-            compiled_t2.invoke(&spec.jit_args)?,
+            invoke_jit_once(compiled_t2, spec, types, false, "Tier 2")?,
             spec.return_kind,
             spec.name,
             "Tier 2",
@@ -1116,23 +1243,50 @@ fn measure_tier0(
 
 fn measure_jit(
     compiled: &forge_jit::CompiledModule,
-    args: &[JitValue],
+    types: &TypeTable,
+    spec: &KernelSpec,
     iterations: usize,
     expected: KernelOutput,
-    return_kind: KernelReturnKind,
-    kernel_name: &str,
     tier_label: &str,
 ) -> Result<Vec<f64>> {
     let mut samples = Vec::with_capacity(iterations);
+    let mut heap = GcHeap::new(GcPolicy::new().with_collection_threshold(None));
+    let mut statics = StaticStorage::default();
     for _ in 0..iterations {
-        let start = Instant::now();
-        let outcome = compiled.invoke(args)?;
-        let elapsed_us = duration_to_us(start.elapsed());
-        let val = extract_jit_output(outcome, return_kind, kernel_name, tier_label)?;
+        let (elapsed_us, outcome) = if spec.needs_gc_context {
+            let mut ctx =
+                JitRuntimeContext::new(&mut heap, &mut statics, &[], &[]).with_type_table(types);
+            let start = Instant::now();
+            let outcome = compiled.invoke_with_context(&spec.jit_args, &mut ctx)?;
+            let elapsed_us = duration_to_us(start.elapsed());
+            if ctx.fault() != JitFaultKind::None {
+                return Err(ForgeError::runtime(
+                    839,
+                    format!(
+                        "{tier_label} raised managed fault {:?} during timing for kernel `{}`",
+                        ctx.fault(),
+                        spec.name
+                    ),
+                ));
+            }
+            if let Some(err) = ctx.take_error() {
+                return Err(err);
+            }
+            (elapsed_us, outcome)
+        } else {
+            let start = Instant::now();
+            let outcome = compiled.invoke(&spec.jit_args)?;
+            let elapsed_us = duration_to_us(start.elapsed());
+            (elapsed_us, outcome)
+        };
+        let val = extract_jit_output(outcome, spec.return_kind, spec.name, tier_label)?;
         if black_box(val) != expected {
             return Err(ForgeError::runtime(
                 837,
-                format!("{tier_label} result drifted during timing for kernel `{kernel_name}`"),
+                format!(
+                    "{tier_label} result drifted during timing for kernel `{}`",
+                    spec.name
+                ),
             ));
         }
         samples.push(elapsed_us);
@@ -1168,17 +1322,17 @@ pub fn format_markdown_table(report: &BenchmarkReport) -> String {
     let _ = writeln!(out);
     let _ = writeln!(
         out,
-        "| Kernel           | Type | Inputs                | Tier 0 Med (us) | Tier 1 Med (us) | Tier 2 Med (us) | Tier 2 P95 (us) |   T2/T0 | T2/T1 | Code B (T1->T2) | Regs | Parity | W^X | SEH |"
+        "| Kernel                | Type | Inputs                | Tier 0 Med (us) | Tier 1 Med (us) | Tier 2 Med (us) | Tier 2 P95 (us) |   T2/T0 | T2/T1 | Code B (T1->T2) | Regs | Parity | W^X | SEH |"
     );
     let _ = writeln!(
         out,
-        "|------------------|------|-----------------------|----------------:|----------------:|----------------:|----------------:|--------:|------:|----------------:|-----:|:------:|:---:|:---:|"
+        "|-----------------------|------|-----------------------|----------------:|----------------:|----------------:|----------------:|--------:|------:|----------------:|-----:|:------:|:---:|:---:|"
     );
     for k in &report.kernels {
         let code_col = format!("{}->{}", k.tier1_code_size_bytes, k.tier2_code_size_bytes);
         let _ = writeln!(
             out,
-            "| {:<16} | {:<4} | {:<21} | {:>15.3} | {:>15.3} | {:>15.3} | {:>15.3} | {:>6.1}x | {:>4.2}x | {:>15} | {:>4} | {:^6} | {:^3} | {:^3} |",
+            "| {:<21} | {:<4} | {:<21} | {:>15.3} | {:>15.3} | {:>15.3} | {:>15.3} | {:>6.1}x | {:>4.2}x | {:>15} | {:>4} | {:^6} | {:^3} | {:^3} |",
             k.name,
             k.value_kind,
             k.input_summary,
