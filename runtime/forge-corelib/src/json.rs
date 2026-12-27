@@ -127,6 +127,8 @@ pub fn dispatch_json_serialize(
             }
         }
         CoreValue::I64(v) => ManagedValue::I64(v),
+        CoreValue::F32(bits) => ManagedValue::F32(bits),
+        CoreValue::F64(bits) => ManagedValue::F64(bits),
         other @ CoreValue::ByRef(_) => {
             return Err(ForgeError::runtime(
                 509,
@@ -365,6 +367,28 @@ fn serialize_managed_value(
         }
         (_, ManagedValue::I64(v)) => {
             out.push_str(&v.to_string());
+            Ok(Ok(()))
+        }
+        (_, ManagedValue::F32(bits)) => {
+            let v = f32::from_bits(bits);
+            if !v.is_finite() {
+                return Ok(Err(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::JsonException,
+                    "JSON serialization does not allow non-finite Single values.",
+                )));
+            }
+            out.push_str(&crate::float::format_f32_invariant(v));
+            Ok(Ok(()))
+        }
+        (_, ManagedValue::F64(bits)) => {
+            let v = f64::from_bits(bits);
+            if !v.is_finite() {
+                return Ok(Err(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::JsonException,
+                    "JSON serialization does not allow non-finite Double values.",
+                )));
+            }
+            out.push_str(&crate::float::format_f64_invariant(v));
             Ok(Ok(()))
         }
         (_, ManagedValue::Object(r)) => {
@@ -911,6 +935,8 @@ const fn element_type_for_builtin_primitive(type_id: TypeId) -> ElementType {
         TypeId::UINT64 => ElementType::U8,
         TypeId::INT_PTR => ElementType::IntPtr,
         TypeId::UINT_PTR => ElementType::UIntPtr,
+        TypeId::SINGLE => ElementType::R4,
+        TypeId::DOUBLE => ElementType::R8,
         _ => ElementType::Object,
     }
 }
@@ -920,6 +946,8 @@ const fn element_type_for_array_kind(kind: ArrayElementKind) -> ElementType {
         ArrayElementKind::Bool => ElementType::Boolean,
         ArrayElementKind::I32 => ElementType::I4,
         ArrayElementKind::I64 => ElementType::I8,
+        ArrayElementKind::F32 => ElementType::R4,
+        ArrayElementKind::F64 => ElementType::R8,
         ArrayElementKind::String => ElementType::String,
         ArrayElementKind::Object(_) => ElementType::Object,
     }
@@ -942,6 +970,8 @@ fn element_type_to_array_kind(
         ElementType::I8 | ElementType::U8 | ElementType::IntPtr | ElementType::UIntPtr => {
             Ok(ArrayElementKind::I64)
         }
+        ElementType::R4 => Ok(ArrayElementKind::F32),
+        ElementType::R8 => Ok(ArrayElementKind::F64),
         ElementType::String => Ok(ArrayElementKind::String),
         ElementType::Object => Ok(ArrayElementKind::Object(TypeId::OBJECT)),
         ElementType::SzArray(_) => Ok(ArrayElementKind::Object(TypeId::ARRAY)),

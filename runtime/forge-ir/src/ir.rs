@@ -47,6 +47,20 @@ pub enum IrInst {
         /// Constant value.
         value: i64,
     },
+    /// Materialize a 32-bit IEEE-754 floating-point constant stored as raw bits.
+    ConstF32 {
+        /// Destination `F32` SSA value.
+        dst: ValueId,
+        /// IEEE-754 single-precision bit pattern.
+        bits: u32,
+    },
+    /// Materialize a 64-bit IEEE-754 floating-point constant stored as raw bits.
+    ConstF64 {
+        /// Destination `F64` SSA value.
+        dst: ValueId,
+        /// IEEE-754 double-precision bit pattern.
+        bits: u64,
+    },
     /// Materialize a null managed GC reference (`0`, `IrType::GC_REF`).
     ConstNull {
         /// Destination GC-tracked SSA value.
@@ -165,13 +179,31 @@ pub enum IrInst {
         /// Operand and result type (`I32` or `I64`).
         ty: IrType,
     },
-    /// Two's-complement wrapping negation (`neg`).
+    /// Two's-complement wrapping negation or IEEE-754 floating-point sign negation (`neg`).
     Neg {
         /// Destination SSA value.
         dst: ValueId,
         /// Source operand.
         src: ValueId,
-        /// Operand and result type (`I32` or `I64`).
+        /// Operand and result type (`I32`, `I64`, `F32`, or `F64`).
+        ty: IrType,
+    },
+    /// IEEE-754 scalar square root (`System.Math::Sqrt` / `System.MathF::Sqrt`, SSE2 `sqrtsd`/`sqrtss`).
+    Sqrt {
+        /// Destination `F32` or `F64` SSA value.
+        dst: ValueId,
+        /// Source operand.
+        src: ValueId,
+        /// Floating-point operand and result type (`F32` or `F64`).
+        ty: IrType,
+    },
+    /// IEEE-754 scalar absolute value (`System.Math::Abs` / `System.MathF::Abs`, clears sign bit).
+    FAbs {
+        /// Destination `F32` or `F64` SSA value.
+        dst: ValueId,
+        /// Source operand.
+        src: ValueId,
+        /// Floating-point operand and result type (`F32` or `F64`).
         ty: IrType,
     },
     /// Bitwise AND (`and`).
@@ -376,6 +408,33 @@ pub enum IrInst {
         /// Source operand type.
         src_ty: IrType,
     },
+    /// Convert signed integer or float to IEEE-754 `F32` (`conv.r4`).
+    ConvR4 {
+        /// Destination `F32` SSA value.
+        dst: ValueId,
+        /// Source operand.
+        src: ValueId,
+        /// Source operand type (`I32`, `I64`, `F32`, or `F64`).
+        src_ty: IrType,
+    },
+    /// Convert signed integer or float to IEEE-754 `F64` (`conv.r8`).
+    ConvR8 {
+        /// Destination `F64` SSA value.
+        dst: ValueId,
+        /// Source operand.
+        src: ValueId,
+        /// Source operand type (`I32`, `I64`, `F32`, or `F64`).
+        src_ty: IrType,
+    },
+    /// Convert unsigned integer (`I32` or `I64`) to IEEE-754 `F64` (`conv.r.un`).
+    ConvRUn {
+        /// Destination `F64` SSA value.
+        dst: ValueId,
+        /// Source operand.
+        src: ValueId,
+        /// Source operand type (`I32` or `I64`).
+        src_ty: IrType,
+    },
     /// Direct intra-module native call to function `callee_index` in [`IrModule::functions`].
     Call {
         /// Optional destination SSA value (`None` for `void` callees).
@@ -415,6 +474,34 @@ pub enum IrInst {
         /// Source `I64` SSA value.
         value: ValueId,
     },
+    /// Load a 32-bit float managed static field from `StaticStorage` via the JIT helper.
+    LoadStaticF32 {
+        /// Destination `F32` SSA value.
+        dst: ValueId,
+        /// Dense static field slot index within [`IrModule::static_fields`].
+        field_slot: u32,
+    },
+    /// Store a 32-bit float into a managed static field in `StaticStorage` via the JIT helper.
+    StoreStaticF32 {
+        /// Dense static field slot index within [`IrModule::static_fields`].
+        field_slot: u32,
+        /// Source `F32` SSA value.
+        value: ValueId,
+    },
+    /// Load a 64-bit double managed static field from `StaticStorage` via the JIT helper.
+    LoadStaticF64 {
+        /// Destination `F64` SSA value.
+        dst: ValueId,
+        /// Dense static field slot index within [`IrModule::static_fields`].
+        field_slot: u32,
+    },
+    /// Store a 64-bit double into a managed static field in `StaticStorage` via the JIT helper.
+    StoreStaticF64 {
+        /// Dense static field slot index within [`IrModule::static_fields`].
+        field_slot: u32,
+        /// Source `F64` SSA value.
+        value: ValueId,
+    },
     /// Allocate a zero-based 1D managed `int[]` array in `GcHeap` via the JIT allocation
     /// helper (passing all live JIT frame `GcRef` roots for GC safety).
     AllocArrayI32 {
@@ -422,6 +509,20 @@ pub enum IrInst {
         dst: ValueId,
         /// Requested element count (`IrType::I32`); negative values fault with
         /// [`crate::JitFaultKind::NegativeArrayLength`].
+        length: ValueId,
+    },
+    /// Allocate a zero-based 1D managed `float[]` array in `GcHeap` via the JIT helper.
+    AllocArrayF32 {
+        /// Destination GC-tracked SSA value (`IrType::GC_REF`).
+        dst: ValueId,
+        /// Requested element count (`IrType::I32`).
+        length: ValueId,
+    },
+    /// Allocate a zero-based 1D managed `double[]` array in `GcHeap` via the JIT helper.
+    AllocArrayF64 {
+        /// Destination GC-tracked SSA value (`IrType::GC_REF`).
+        dst: ValueId,
+        /// Requested element count (`IrType::I32`).
         length: ValueId,
     },
     /// Load the element length of a 1D managed array (`ldlen`); null references fault with
@@ -452,6 +553,42 @@ pub enum IrInst {
         /// Value to store (`IrType::I32`).
         value: ValueId,
     },
+    /// Load a 32-bit float element from a 1D `float[]` array (`ldelem.r4`).
+    LoadArrayElemF32 {
+        /// Destination `F32` SSA value.
+        dst: ValueId,
+        /// Managed `float[]` array reference (`IrType::GC_REF`).
+        array: ValueId,
+        /// Zero-based element index (`IrType::I32`).
+        index: ValueId,
+    },
+    /// Store a 32-bit float element into a 1D `float[]` array (`stelem.r4`).
+    StoreArrayElemF32 {
+        /// Managed `float[]` array reference (`IrType::GC_REF`).
+        array: ValueId,
+        /// Zero-based element index (`IrType::I32`).
+        index: ValueId,
+        /// Value to store (`IrType::F32`).
+        value: ValueId,
+    },
+    /// Load a 64-bit double element from a 1D `double[]` array (`ldelem.r8`).
+    LoadArrayElemF64 {
+        /// Destination `F64` SSA value.
+        dst: ValueId,
+        /// Managed `double[]` array reference (`IrType::GC_REF`).
+        array: ValueId,
+        /// Zero-based element index (`IrType::I32`).
+        index: ValueId,
+    },
+    /// Store a 64-bit double element into a 1D `double[]` array (`stelem.r8`).
+    StoreArrayElemF64 {
+        /// Managed `double[]` array reference (`IrType::GC_REF`).
+        array: ValueId,
+        /// Zero-based element index (`IrType::I32`).
+        index: ValueId,
+        /// Value to store (`IrType::F64`).
+        value: ValueId,
+    },
     /// Allocate a managed class instance (`HeapObject::Instance`) in `GcHeap` via the JIT
     /// allocation helper (passing all live JIT frame `GcRef` roots for GC safety).
     AllocInstance {
@@ -480,6 +617,42 @@ pub enum IrInst {
         /// Zero-based instance field slot index.
         field_slot: u32,
         /// Value to store (`IrType::I32`).
+        value: ValueId,
+    },
+    /// Load a 32-bit float instance field from a managed object (`ldfld`).
+    LoadFieldF32 {
+        /// Destination `F32` SSA value.
+        dst: ValueId,
+        /// Managed object instance reference (`IrType::GC_REF`).
+        object: ValueId,
+        /// Zero-based instance field slot index.
+        field_slot: u32,
+    },
+    /// Store a 32-bit float instance field on a managed object (`stfld`).
+    StoreFieldF32 {
+        /// Managed object instance reference (`IrType::GC_REF`).
+        object: ValueId,
+        /// Zero-based instance field slot index.
+        field_slot: u32,
+        /// Value to store (`IrType::F32`).
+        value: ValueId,
+    },
+    /// Load a 64-bit double instance field from a managed object (`ldfld`).
+    LoadFieldF64 {
+        /// Destination `F64` SSA value.
+        dst: ValueId,
+        /// Managed object instance reference (`IrType::GC_REF`).
+        object: ValueId,
+        /// Zero-based instance field slot index.
+        field_slot: u32,
+    },
+    /// Store a 64-bit double instance field on a managed object (`stfld`).
+    StoreFieldF64 {
+        /// Managed object instance reference (`IrType::GC_REF`).
+        object: ValueId,
+        /// Zero-based instance field slot index.
+        field_slot: u32,
+        /// Value to store (`IrType::F64`).
         value: ValueId,
     },
     /// Load a managed reference instance field from a managed object (`ldfld`); null
@@ -678,12 +851,38 @@ impl IrFunction {
                     }
                     IrInst::ConstI64 { dst, .. } => {
                         check_val(*dst, "const_i64")?;
-                        if self.value_types[dst.0 as usize].is_gc_ref() {
+                        if self.value_types[dst.0 as usize].is_gc_ref()
+                            || self.value_types[dst.0 as usize].is_float()
+                        {
                             return Err(ForgeError::runtime(
                                 701,
                                 format!(
-                                    "IR function `{}` ConstI64 dst {dst} cannot have is_gc_ref=true",
+                                    "IR function `{}` ConstI64 dst {dst} must have integer type",
                                     self.name
+                                ),
+                            ));
+                        }
+                    }
+                    IrInst::ConstF32 { dst, .. } => {
+                        check_val(*dst, "const_f32")?;
+                        if self.value_types[dst.0 as usize] != IrType::F32 {
+                            return Err(ForgeError::runtime(
+                                701,
+                                format!(
+                                    "IR function `{}` ConstF32 dst {dst} must have type f32, got {}",
+                                    self.name, self.value_types[dst.0 as usize]
+                                ),
+                            ));
+                        }
+                    }
+                    IrInst::ConstF64 { dst, .. } => {
+                        check_val(*dst, "const_f64")?;
+                        if self.value_types[dst.0 as usize] != IrType::F64 {
+                            return Err(ForgeError::runtime(
+                                701,
+                                format!(
+                                    "IR function `{}` ConstF64 dst {dst} must have type f64, got {}",
+                                    self.name, self.value_types[dst.0 as usize]
                                 ),
                             ));
                         }
@@ -788,8 +987,31 @@ impl IrFunction {
                     | IrInst::Sub { dst, lhs, rhs, ty }
                     | IrInst::Mul { dst, lhs, rhs, ty }
                     | IrInst::Div { dst, lhs, rhs, ty }
-                    | IrInst::DivUn { dst, lhs, rhs, ty }
-                    | IrInst::Rem { dst, lhs, rhs, ty }
+                    | IrInst::Rem { dst, lhs, rhs, ty } => {
+                        check_val(*dst, "binary_dst")?;
+                        check_val(*lhs, "binary_lhs")?;
+                        check_val(*rhs, "binary_rhs")?;
+                        let d_ty = self.value_types[dst.0 as usize];
+                        let l_ty = self.value_types[lhs.0 as usize];
+                        let r_ty = self.value_types[rhs.0 as usize];
+                        if ty.is_gc_ref()
+                            || d_ty.is_gc_ref()
+                            || l_ty.is_gc_ref()
+                            || r_ty.is_gc_ref()
+                            || (ty.is_float() && (d_ty != *ty || l_ty != *ty || r_ty != *ty))
+                            || (!ty.is_float()
+                                && (d_ty.is_float() || l_ty.is_float() || r_ty.is_float()))
+                        {
+                            return Err(ForgeError::runtime(
+                                701,
+                                format!(
+                                    "IR function `{}` arithmetic binary op type violation (ty={ty}, dst={d_ty}, lhs={l_ty}, rhs={r_ty})",
+                                    self.name
+                                ),
+                            ));
+                        }
+                    }
+                    IrInst::DivUn { dst, lhs, rhs, ty }
                     | IrInst::RemUn { dst, lhs, rhs, ty }
                     | IrInst::And { dst, lhs, rhs, ty }
                     | IrInst::Or { dst, lhs, rhs, ty }
@@ -797,15 +1019,15 @@ impl IrFunction {
                         check_val(*dst, "binary_dst")?;
                         check_val(*lhs, "binary_lhs")?;
                         check_val(*rhs, "binary_rhs")?;
-                        if ty.is_gc_ref()
-                            || self.value_types[dst.0 as usize].is_gc_ref()
-                            || self.value_types[lhs.0 as usize].is_gc_ref()
-                            || self.value_types[rhs.0 as usize].is_gc_ref()
+                        if !ty.is_int()
+                            || !self.value_types[dst.0 as usize].is_int()
+                            || !self.value_types[lhs.0 as usize].is_int()
+                            || !self.value_types[rhs.0 as usize].is_int()
                         {
                             return Err(ForgeError::runtime(
                                 701,
                                 format!(
-                                    "IR function `{}` integer binary op cannot operate on GC reference",
+                                    "IR function `{}` integer-only binary op cannot operate on GC reference or float",
                                     self.name
                                 ),
                             ));
@@ -817,15 +1039,15 @@ impl IrFunction {
                         check_val(*dst, "shift_dst")?;
                         check_val(*lhs, "shift_lhs")?;
                         check_val(*rhs, "shift_rhs")?;
-                        if ty.is_gc_ref()
-                            || self.value_types[dst.0 as usize].is_gc_ref()
-                            || self.value_types[lhs.0 as usize].is_gc_ref()
-                            || self.value_types[rhs.0 as usize].is_gc_ref()
+                        if !ty.is_int()
+                            || !self.value_types[dst.0 as usize].is_int()
+                            || !self.value_types[lhs.0 as usize].is_int()
+                            || !self.value_types[rhs.0 as usize].is_int()
                         {
                             return Err(ForgeError::runtime(
                                 701,
                                 format!(
-                                    "IR function `{}` shift op cannot operate on GC reference",
+                                    "IR function `{}` shift op requires integer operands",
                                     self.name
                                 ),
                             ));
@@ -885,17 +1107,53 @@ impl IrFunction {
                             ));
                         }
                     }
-                    IrInst::Neg { dst, src, ty } | IrInst::Not { dst, src, ty } => {
+                    IrInst::Neg { dst, src, ty } => {
                         check_val(*dst, "unary_dst")?;
                         check_val(*src, "unary_src")?;
+                        let d_ty = self.value_types[dst.0 as usize];
+                        let s_ty = self.value_types[src.0 as usize];
                         if ty.is_gc_ref()
-                            || self.value_types[dst.0 as usize].is_gc_ref()
-                            || self.value_types[src.0 as usize].is_gc_ref()
+                            || d_ty.is_gc_ref()
+                            || s_ty.is_gc_ref()
+                            || (ty.is_float() && (d_ty != *ty || s_ty != *ty))
+                            || (!ty.is_float() && (d_ty.is_float() || s_ty.is_float()))
                         {
                             return Err(ForgeError::runtime(
                                 701,
                                 format!(
-                                    "IR function `{}` unary integer op cannot operate on GC reference",
+                                    "IR function `{}` neg op type violation (ty={ty}, dst={d_ty}, src={s_ty})",
+                                    self.name
+                                ),
+                            ));
+                        }
+                    }
+                    IrInst::Not { dst, src, ty } => {
+                        check_val(*dst, "unary_dst")?;
+                        check_val(*src, "unary_src")?;
+                        if !ty.is_int()
+                            || !self.value_types[dst.0 as usize].is_int()
+                            || !self.value_types[src.0 as usize].is_int()
+                        {
+                            return Err(ForgeError::runtime(
+                                701,
+                                format!(
+                                    "IR function `{}` bitwise not requires integer operands",
+                                    self.name
+                                ),
+                            ));
+                        }
+                    }
+                    IrInst::Sqrt { dst, src, ty } | IrInst::FAbs { dst, src, ty } => {
+                        check_val(*dst, "float_unary_dst")?;
+                        check_val(*src, "float_unary_src")?;
+                        if !ty.is_float()
+                            || self.value_types[dst.0 as usize] != *ty
+                            || self.value_types[src.0 as usize] != *ty
+                        {
+                            return Err(ForgeError::runtime(
+                                701,
+                                format!(
+                                    "IR function `{}` float unary op requires matching F32/F64 types",
                                     self.name
                                 ),
                             ));
@@ -913,12 +1171,60 @@ impl IrFunction {
                         check_val(*src, "conv_src")?;
                         if src_ty.is_gc_ref()
                             || self.value_types[src.0 as usize].is_gc_ref()
-                            || self.value_types[dst.0 as usize].is_gc_ref()
+                            || !self.value_types[dst.0 as usize].is_int()
                         {
                             return Err(ForgeError::runtime(
                                 701,
                                 format!(
                                     "IR function `{}` integer conversion cannot operate on GC reference",
+                                    self.name
+                                ),
+                            ));
+                        }
+                    }
+                    IrInst::ConvR4 { dst, src, src_ty } => {
+                        check_val(*dst, "conv_r4_dst")?;
+                        check_val(*src, "conv_r4_src")?;
+                        if src_ty.is_gc_ref()
+                            || self.value_types[src.0 as usize].is_gc_ref()
+                            || self.value_types[dst.0 as usize] != IrType::F32
+                        {
+                            return Err(ForgeError::runtime(
+                                701,
+                                format!(
+                                    "IR function `{}` ConvR4 requires non-GC source and F32 dst",
+                                    self.name
+                                ),
+                            ));
+                        }
+                    }
+                    IrInst::ConvR8 { dst, src, src_ty } => {
+                        check_val(*dst, "conv_r8_dst")?;
+                        check_val(*src, "conv_r8_src")?;
+                        if src_ty.is_gc_ref()
+                            || self.value_types[src.0 as usize].is_gc_ref()
+                            || self.value_types[dst.0 as usize] != IrType::F64
+                        {
+                            return Err(ForgeError::runtime(
+                                701,
+                                format!(
+                                    "IR function `{}` ConvR8 requires non-GC source and F64 dst",
+                                    self.name
+                                ),
+                            ));
+                        }
+                    }
+                    IrInst::ConvRUn { dst, src, src_ty } => {
+                        check_val(*dst, "conv_r_un_dst")?;
+                        check_val(*src, "conv_r_un_src")?;
+                        if !src_ty.is_int()
+                            || !self.value_types[src.0 as usize].is_int()
+                            || self.value_types[dst.0 as usize] != IrType::F64
+                        {
+                            return Err(ForgeError::runtime(
+                                701,
+                                format!(
+                                    "IR function `{}` ConvRUn requires integer source and F64 dst",
                                     self.name
                                 ),
                             ));
@@ -938,23 +1244,73 @@ impl IrFunction {
                     IrInst::StoreStaticI32 { value, .. } | IrInst::StoreStaticI64 { value, .. } => {
                         check_val(*value, "store_static")?;
                     }
-                    IrInst::AllocArrayI32 { dst, length } => {
+                    IrInst::LoadStaticF32 { dst, .. } => {
+                        check_val(*dst, "load_static_f32")?;
+                        if self.value_types[dst.0 as usize] != IrType::F32 {
+                            return Err(ForgeError::runtime(
+                                701,
+                                format!(
+                                    "IR function `{}` LoadStaticF32 dst must be f32",
+                                    self.name
+                                ),
+                            ));
+                        }
+                    }
+                    IrInst::StoreStaticF32 { value, .. } => {
+                        check_val(*value, "store_static_f32")?;
+                        if self.value_types[value.0 as usize] != IrType::F32 {
+                            return Err(ForgeError::runtime(
+                                701,
+                                format!(
+                                    "IR function `{}` StoreStaticF32 value must be f32",
+                                    self.name
+                                ),
+                            ));
+                        }
+                    }
+                    IrInst::LoadStaticF64 { dst, .. } => {
+                        check_val(*dst, "load_static_f64")?;
+                        if self.value_types[dst.0 as usize] != IrType::F64 {
+                            return Err(ForgeError::runtime(
+                                701,
+                                format!(
+                                    "IR function `{}` LoadStaticF64 dst must be f64",
+                                    self.name
+                                ),
+                            ));
+                        }
+                    }
+                    IrInst::StoreStaticF64 { value, .. } => {
+                        check_val(*value, "store_static_f64")?;
+                        if self.value_types[value.0 as usize] != IrType::F64 {
+                            return Err(ForgeError::runtime(
+                                701,
+                                format!(
+                                    "IR function `{}` StoreStaticF64 value must be f64",
+                                    self.name
+                                ),
+                            ));
+                        }
+                    }
+                    IrInst::AllocArrayI32 { dst, length }
+                    | IrInst::AllocArrayF32 { dst, length }
+                    | IrInst::AllocArrayF64 { dst, length } => {
                         check_val(*dst, "alloc_array_dst")?;
                         check_val(*length, "alloc_array_len")?;
                         if !self.value_types[dst.0 as usize].is_gc_ref() {
                             return Err(ForgeError::runtime(
                                 701,
                                 format!(
-                                    "IR function `{}` AllocArrayI32 dst {dst} must have is_gc_ref=true",
+                                    "IR function `{}` AllocArray dst {dst} must have is_gc_ref=true",
                                     self.name
                                 ),
                             ));
                         }
-                        if self.value_types[length.0 as usize].is_gc_ref() {
+                        if !self.value_types[length.0 as usize].is_int() {
                             return Err(ForgeError::runtime(
                                 701,
                                 format!(
-                                    "IR function `{}` AllocArrayI32 length {length} cannot be a GC reference",
+                                    "IR function `{}` AllocArray length {length} must be integer",
                                     self.name
                                 ),
                             ));
@@ -1010,6 +1366,82 @@ impl IrFunction {
                             ));
                         }
                     }
+                    IrInst::LoadArrayElemF32 { dst, array, index } => {
+                        check_val(*dst, "load_array_elem_f32_dst")?;
+                        check_val(*array, "load_array_elem_f32_arr")?;
+                        check_val(*index, "load_array_elem_f32_idx")?;
+                        if !self.value_types[array.0 as usize].is_gc_ref()
+                            || !self.value_types[index.0 as usize].is_int()
+                            || self.value_types[dst.0 as usize] != IrType::F32
+                        {
+                            return Err(ForgeError::runtime(
+                                701,
+                                format!(
+                                    "IR function `{}` LoadArrayElemF32 requires GC_REF array, int index, and f32 dst",
+                                    self.name
+                                ),
+                            ));
+                        }
+                    }
+                    IrInst::StoreArrayElemF32 {
+                        array,
+                        index,
+                        value,
+                    } => {
+                        check_val(*array, "store_array_elem_f32_arr")?;
+                        check_val(*index, "store_array_elem_f32_idx")?;
+                        check_val(*value, "store_array_elem_f32_val")?;
+                        if !self.value_types[array.0 as usize].is_gc_ref()
+                            || !self.value_types[index.0 as usize].is_int()
+                            || self.value_types[value.0 as usize] != IrType::F32
+                        {
+                            return Err(ForgeError::runtime(
+                                701,
+                                format!(
+                                    "IR function `{}` StoreArrayElemF32 requires GC_REF array, int index, and f32 value",
+                                    self.name
+                                ),
+                            ));
+                        }
+                    }
+                    IrInst::LoadArrayElemF64 { dst, array, index } => {
+                        check_val(*dst, "load_array_elem_f64_dst")?;
+                        check_val(*array, "load_array_elem_f64_arr")?;
+                        check_val(*index, "load_array_elem_f64_idx")?;
+                        if !self.value_types[array.0 as usize].is_gc_ref()
+                            || !self.value_types[index.0 as usize].is_int()
+                            || self.value_types[dst.0 as usize] != IrType::F64
+                        {
+                            return Err(ForgeError::runtime(
+                                701,
+                                format!(
+                                    "IR function `{}` LoadArrayElemF64 requires GC_REF array, int index, and f64 dst",
+                                    self.name
+                                ),
+                            ));
+                        }
+                    }
+                    IrInst::StoreArrayElemF64 {
+                        array,
+                        index,
+                        value,
+                    } => {
+                        check_val(*array, "store_array_elem_f64_arr")?;
+                        check_val(*index, "store_array_elem_f64_idx")?;
+                        check_val(*value, "store_array_elem_f64_val")?;
+                        if !self.value_types[array.0 as usize].is_gc_ref()
+                            || !self.value_types[index.0 as usize].is_int()
+                            || self.value_types[value.0 as usize] != IrType::F64
+                        {
+                            return Err(ForgeError::runtime(
+                                701,
+                                format!(
+                                    "IR function `{}` StoreArrayElemF64 requires GC_REF array, int index, and f64 value",
+                                    self.name
+                                ),
+                            ));
+                        }
+                    }
                     IrInst::AllocInstance { dst, .. } => {
                         check_val(*dst, "alloc_instance_dst")?;
                         if !self.value_types[dst.0 as usize].is_gc_ref() {
@@ -1047,6 +1479,66 @@ impl IrFunction {
                                 701,
                                 format!(
                                     "IR function `{}` StoreFieldI32 requires GC_REF receiver and integer value",
+                                    self.name
+                                ),
+                            ));
+                        }
+                    }
+                    IrInst::LoadFieldF32 { dst, object, .. } => {
+                        check_val(*dst, "load_field_f32_dst")?;
+                        check_val(*object, "load_field_f32_obj")?;
+                        if !self.value_types[object.0 as usize].is_gc_ref()
+                            || self.value_types[dst.0 as usize] != IrType::F32
+                        {
+                            return Err(ForgeError::runtime(
+                                701,
+                                format!(
+                                    "IR function `{}` LoadFieldF32 requires GC_REF receiver and f32 dst",
+                                    self.name
+                                ),
+                            ));
+                        }
+                    }
+                    IrInst::StoreFieldF32 { object, value, .. } => {
+                        check_val(*object, "store_field_f32_obj")?;
+                        check_val(*value, "store_field_f32_val")?;
+                        if !self.value_types[object.0 as usize].is_gc_ref()
+                            || self.value_types[value.0 as usize] != IrType::F32
+                        {
+                            return Err(ForgeError::runtime(
+                                701,
+                                format!(
+                                    "IR function `{}` StoreFieldF32 requires GC_REF receiver and f32 value",
+                                    self.name
+                                ),
+                            ));
+                        }
+                    }
+                    IrInst::LoadFieldF64 { dst, object, .. } => {
+                        check_val(*dst, "load_field_f64_dst")?;
+                        check_val(*object, "load_field_f64_obj")?;
+                        if !self.value_types[object.0 as usize].is_gc_ref()
+                            || self.value_types[dst.0 as usize] != IrType::F64
+                        {
+                            return Err(ForgeError::runtime(
+                                701,
+                                format!(
+                                    "IR function `{}` LoadFieldF64 requires GC_REF receiver and f64 dst",
+                                    self.name
+                                ),
+                            ));
+                        }
+                    }
+                    IrInst::StoreFieldF64 { object, value, .. } => {
+                        check_val(*object, "store_field_f64_obj")?;
+                        check_val(*value, "store_field_f64_val")?;
+                        if !self.value_types[object.0 as usize].is_gc_ref()
+                            || self.value_types[value.0 as usize] != IrType::F64
+                        {
+                            return Err(ForgeError::runtime(
+                                701,
+                                format!(
+                                    "IR function `{}` StoreFieldF64 requires GC_REF receiver and f64 value",
                                     self.name
                                 ),
                             ));
@@ -1195,6 +1687,7 @@ impl IrModule {
     ///
     /// Returns a [`ForgeError`] in [`forge_foundation::ErrorDomain::Runtime`] if any
     /// function or call target fails validation.
+    #[allow(clippy::too_many_lines)]
     pub fn validate(&self) -> Result<()> {
         if self.functions.is_empty() || self.entry_index >= self.functions.len() {
             return Err(ForgeError::runtime(
@@ -1276,6 +1769,24 @@ impl IrModule {
                                     &self.static_fields,
                                     *field_slot,
                                     IrType::I64,
+                                )?;
+                            }
+                            IrInst::LoadStaticF32 { field_slot, .. }
+                            | IrInst::StoreStaticF32 { field_slot, .. } => {
+                                validate_static_slot(
+                                    &func.name,
+                                    &self.static_fields,
+                                    *field_slot,
+                                    IrType::F32,
+                                )?;
+                            }
+                            IrInst::LoadStaticF64 { field_slot, .. }
+                            | IrInst::StoreStaticF64 { field_slot, .. } => {
+                                validate_static_slot(
+                                    &func.name,
+                                    &self.static_fields,
+                                    *field_slot,
+                                    IrType::F64,
                                 )?;
                             }
                             _ => {}

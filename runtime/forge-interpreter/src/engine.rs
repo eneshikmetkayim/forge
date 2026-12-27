@@ -1756,6 +1756,14 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 let frame = current_frame_mut(call_stack)?;
                 frame.push(Value::I64(v))?;
             }
+            Instruction::LdcR4(bits) => {
+                let frame = current_frame_mut(call_stack)?;
+                frame.push(Value::F32(bits))?;
+            }
+            Instruction::LdcR8(bits) => {
+                let frame = current_frame_mut(call_stack)?;
+                frame.push(Value::F64(bits))?;
+            }
             Instruction::LdStr(token) => {
                 let gc_ref = self.resolve_user_string(call_stack, token)?;
                 let frame = current_frame_mut(call_stack)?;
@@ -1797,6 +1805,8 @@ impl<'a, 'b> StepExec<'a, 'b> {
             | Instruction::LdIndU4
             | Instruction::LdIndI8
             | Instruction::LdIndI
+            | Instruction::LdIndR4
+            | Instruction::LdIndR8
             | Instruction::LdIndRef => {
                 self.execute_ldind(call_stack, inst, offset)?;
             }
@@ -1805,6 +1815,8 @@ impl<'a, 'b> StepExec<'a, 'b> {
             | Instruction::StIndI2
             | Instruction::StIndI4
             | Instruction::StIndI8
+            | Instruction::StIndR4
+            | Instruction::StIndR8
             | Instruction::StIndI => {
                 self.execute_stind(call_stack, inst, offset)?;
             }
@@ -1847,10 +1859,12 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 let result = match val {
                     Value::I32(v) => Value::I32(v.wrapping_neg()),
                     Value::I64(v) => Value::I64(v.wrapping_neg()),
+                    Value::F32(bits) => Value::from_f32(-f32::from_bits(bits)),
+                    Value::F64(bits) => Value::from_f64(-f64::from_bits(bits)),
                     other => {
                         return Err(ForgeError::runtime(
                             521,
-                            format!("neg requires int32 or int64 operand, found {other}"),
+                            format!("neg requires numeric operand, found {other}"),
                         )
                         .with_context(format!("offset=0x{offset:04X}")));
                     }
@@ -1888,6 +1902,9 @@ impl<'a, 'b> StepExec<'a, 'b> {
             | Instruction::ConvI2
             | Instruction::ConvI4
             | Instruction::ConvI8
+            | Instruction::ConvR4
+            | Instruction::ConvR8
+            | Instruction::ConvRUn
             | Instruction::ConvU1
             | Instruction::ConvU2
             | Instruction::ConvU4
@@ -2032,6 +2049,8 @@ impl<'a, 'b> StepExec<'a, 'b> {
             | Instruction::LdElemU4
             | Instruction::LdElemI8
             | Instruction::LdElemI
+            | Instruction::LdElemR4
+            | Instruction::LdElemR8
             | Instruction::LdElemRef => {
                 self.execute_ldelem(call_stack, inst, offset)?;
             }
@@ -2040,6 +2059,8 @@ impl<'a, 'b> StepExec<'a, 'b> {
             | Instruction::StElemI2
             | Instruction::StElemI4
             | Instruction::StElemI8
+            | Instruction::StElemR4
+            | Instruction::StElemR8
             | Instruction::StElemRef => {
                 self.execute_stelem(call_stack, inst, offset)?;
             }
@@ -2706,6 +2727,8 @@ impl<'a, 'b> StepExec<'a, 'b> {
                     ArrayElementKind::Bool => ElementType::Boolean,
                     ArrayElementKind::I32 => ElementType::I4,
                     ArrayElementKind::I64 => ElementType::I8,
+                    ArrayElementKind::F32 => ElementType::R4,
+                    ArrayElementKind::F64 => ElementType::R8,
                     ArrayElementKind::String => ElementType::String,
                     ArrayElementKind::Object(_) => ElementType::Object,
                 };
@@ -3181,6 +3204,8 @@ impl<'a, 'b> StepExec<'a, 'b> {
             (Instruction::LdElemI4 | Instruction::LdElemU4, ManagedValue::I32(v)) => Value::I32(v),
             (Instruction::LdElemI8 | Instruction::LdElemI, ManagedValue::I64(v)) => Value::I64(v),
             (Instruction::LdElemI, ManagedValue::I32(v)) => Value::I64(i64::from(v)),
+            (Instruction::LdElemR4, ManagedValue::F32(bits)) => Value::F32(bits),
+            (Instruction::LdElemR8, ManagedValue::F64(bits)) => Value::F64(bits),
             (Instruction::LdElemRef, ManagedValue::Null) if elem_kind.is_reference() => Value::Null,
             (Instruction::LdElemRef, ManagedValue::Object(r)) if elem_kind.is_reference() => {
                 Value::ObjectRef(r)
@@ -3292,6 +3317,28 @@ impl<'a, 'b> StepExec<'a, 'b> {
                     .with_context(format!("offset=0x{offset:04X}")));
                 }
                 ManagedValue::I64(raw)
+            }
+            Instruction::StElemR4 => {
+                let raw = val.expect_f32("stelem.r4")?;
+                if elem_kind != ArrayElementKind::F32 {
+                    return Err(ForgeError::runtime(
+                        509,
+                        format!("stelem.r4 incompatible with array kind {elem_kind:?}"),
+                    )
+                    .with_context(format!("offset=0x{offset:04X}")));
+                }
+                ManagedValue::from_f32(raw)
+            }
+            Instruction::StElemR8 => {
+                let raw = val.expect_f64("stelem.r8")?;
+                if elem_kind != ArrayElementKind::F64 {
+                    return Err(ForgeError::runtime(
+                        509,
+                        format!("stelem.r8 incompatible with array kind {elem_kind:?}"),
+                    )
+                    .with_context(format!("offset=0x{offset:04X}")));
+                }
+                ManagedValue::from_f64(raw)
             }
             Instruction::StElemRef => {
                 let expected_type = match elem_kind {
@@ -5478,6 +5525,37 @@ impl<'a, 'b> StepExec<'a, 'b> {
                             )?;
                         }
                     }
+                    ArrayElementKind::F32 => {
+                        for idx in 0..len {
+                            let start = idx * 4;
+                            let bytes = raw_data.get(start..start + 4).ok_or_else(|| {
+                                ForgeError::runtime(541, "truncated FieldRVA float32 array data")
+                            })?;
+                            let bits = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                            self.state.heap.set_array_element(
+                                arr_ref,
+                                idx,
+                                ManagedValue::F32(bits),
+                            )?;
+                        }
+                    }
+                    ArrayElementKind::F64 => {
+                        for idx in 0..len {
+                            let start = idx * 8;
+                            let bytes = raw_data.get(start..start + 8).ok_or_else(|| {
+                                ForgeError::runtime(541, "truncated FieldRVA float64 array data")
+                            })?;
+                            let bits = u64::from_le_bytes([
+                                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5],
+                                bytes[6], bytes[7],
+                            ]);
+                            self.state.heap.set_array_element(
+                                arr_ref,
+                                idx,
+                                ManagedValue::F64(bits),
+                            )?;
+                        }
+                    }
                     other => {
                         return Err(ForgeError::runtime(
                             531,
@@ -7150,6 +7228,8 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 Value::I32(loaded.expect_i32("ldind.i4")?)
             }
             Instruction::LdIndI8 => Value::I64(loaded.expect_i64("ldind.i8")?),
+            Instruction::LdIndR4 => Value::from_f32(loaded.expect_f32("ldind.r4")?),
+            Instruction::LdIndR8 => Value::from_f64(loaded.expect_f64("ldind.r8")?),
             Instruction::LdIndI => match loaded {
                 Value::I64(v) => Value::I64(v),
                 Value::I32(v) => Value::I64(i64::from(v)),
@@ -7198,6 +7278,8 @@ impl<'a, 'b> StepExec<'a, 'b> {
             Instruction::StIndI2 => Value::I32(val.expect_i32("stind.i2")? & 0xFFFF),
             Instruction::StIndI4 => Value::I32(val.expect_i32("stind.i4")?),
             Instruction::StIndI8 => Value::I64(val.expect_i64("stind.i8")?),
+            Instruction::StIndR4 => Value::from_f32(val.expect_f32("stind.r4")?),
+            Instruction::StIndR8 => Value::from_f64(val.expect_f64("stind.r8")?),
             Instruction::StIndI => match val {
                 Value::I64(v) => Value::I64(v),
                 Value::I32(v) => Value::I64(i64::from(v)),
@@ -7286,6 +7368,8 @@ fn element_type_to_array_kind_in_table(
         ElementType::I8 | ElementType::U8 | ElementType::IntPtr | ElementType::UIntPtr => {
             Ok(ArrayElementKind::I64)
         }
+        ElementType::R4 => Ok(ArrayElementKind::F32),
+        ElementType::R8 => Ok(ArrayElementKind::F64),
         ElementType::String => Ok(ArrayElementKind::String),
         ElementType::Object => Ok(ArrayElementKind::Object(TypeId::OBJECT)),
         ElementType::SzArray(_) => Ok(ArrayElementKind::Object(TypeId::ARRAY)),
@@ -7501,6 +7585,8 @@ const fn primitive_box_type_id(elem: &ElementType) -> Option<TypeId> {
         ElementType::U4 => Some(TypeId::UINT32),
         ElementType::I8 => Some(TypeId::INT64),
         ElementType::U8 => Some(TypeId::UINT64),
+        ElementType::R4 => Some(TypeId::SINGLE),
+        ElementType::R8 => Some(TypeId::DOUBLE),
         ElementType::IntPtr => Some(TypeId::INT_PTR),
         ElementType::UIntPtr => Some(TypeId::UINT_PTR),
         _ => None,
@@ -7733,6 +7819,18 @@ fn eval_binary_arithmetic(
         Instruction::Add => match (lhs, rhs) {
             (Value::I32(a), Value::I32(b)) => Ok(Value::I32(a.wrapping_add(b))),
             (Value::I64(a), Value::I64(b)) => Ok(Value::I64(a.wrapping_add(b))),
+            (Value::F32(a), Value::F32(b)) => {
+                Ok(Value::from_f32(f32::from_bits(a) + f32::from_bits(b)))
+            }
+            (Value::F64(a), Value::F64(b)) => {
+                Ok(Value::from_f64(f64::from_bits(a) + f64::from_bits(b)))
+            }
+            (Value::F32(a), Value::F64(b)) => Ok(Value::from_f64(
+                f64::from(f32::from_bits(a)) + f64::from_bits(b),
+            )),
+            (Value::F64(a), Value::F32(b)) => Ok(Value::from_f64(
+                f64::from_bits(a) + f64::from(f32::from_bits(b)),
+            )),
             _ => Err(ArithError::Fatal(operand_type_error(
                 inst, lhs, rhs, offset,
             ))),
@@ -7740,6 +7838,18 @@ fn eval_binary_arithmetic(
         Instruction::Sub => match (lhs, rhs) {
             (Value::I32(a), Value::I32(b)) => Ok(Value::I32(a.wrapping_sub(b))),
             (Value::I64(a), Value::I64(b)) => Ok(Value::I64(a.wrapping_sub(b))),
+            (Value::F32(a), Value::F32(b)) => {
+                Ok(Value::from_f32(f32::from_bits(a) - f32::from_bits(b)))
+            }
+            (Value::F64(a), Value::F64(b)) => {
+                Ok(Value::from_f64(f64::from_bits(a) - f64::from_bits(b)))
+            }
+            (Value::F32(a), Value::F64(b)) => Ok(Value::from_f64(
+                f64::from(f32::from_bits(a)) - f64::from_bits(b),
+            )),
+            (Value::F64(a), Value::F32(b)) => Ok(Value::from_f64(
+                f64::from_bits(a) - f64::from(f32::from_bits(b)),
+            )),
             _ => Err(ArithError::Fatal(operand_type_error(
                 inst, lhs, rhs, offset,
             ))),
@@ -7747,6 +7857,18 @@ fn eval_binary_arithmetic(
         Instruction::Mul => match (lhs, rhs) {
             (Value::I32(a), Value::I32(b)) => Ok(Value::I32(a.wrapping_mul(b))),
             (Value::I64(a), Value::I64(b)) => Ok(Value::I64(a.wrapping_mul(b))),
+            (Value::F32(a), Value::F32(b)) => {
+                Ok(Value::from_f32(f32::from_bits(a) * f32::from_bits(b)))
+            }
+            (Value::F64(a), Value::F64(b)) => {
+                Ok(Value::from_f64(f64::from_bits(a) * f64::from_bits(b)))
+            }
+            (Value::F32(a), Value::F64(b)) => Ok(Value::from_f64(
+                f64::from(f32::from_bits(a)) * f64::from_bits(b),
+            )),
+            (Value::F64(a), Value::F32(b)) => Ok(Value::from_f64(
+                f64::from_bits(a) * f64::from(f32::from_bits(b)),
+            )),
             _ => Err(ArithError::Fatal(operand_type_error(
                 inst, lhs, rhs, offset,
             ))),
@@ -7764,6 +7886,18 @@ fn eval_binary_arithmetic(
             (Value::I64(a), Value::I64(b)) => {
                 a.checked_div(b).map(Value::I64).ok_or(ArithError::Overflow)
             }
+            (Value::F32(a), Value::F32(b)) => {
+                Ok(Value::from_f32(f32::from_bits(a) / f32::from_bits(b)))
+            }
+            (Value::F64(a), Value::F64(b)) => {
+                Ok(Value::from_f64(f64::from_bits(a) / f64::from_bits(b)))
+            }
+            (Value::F32(a), Value::F64(b)) => Ok(Value::from_f64(
+                f64::from(f32::from_bits(a)) / f64::from_bits(b),
+            )),
+            (Value::F64(a), Value::F32(b)) => Ok(Value::from_f64(
+                f64::from_bits(a) / f64::from(f32::from_bits(b)),
+            )),
             _ => Err(ArithError::Fatal(operand_type_error(
                 inst, lhs, rhs, offset,
             ))),
@@ -7799,6 +7933,18 @@ fn eval_binary_arithmetic(
             (Value::I64(a), Value::I64(b)) => {
                 a.checked_rem(b).map(Value::I64).ok_or(ArithError::Overflow)
             }
+            (Value::F32(a), Value::F32(b)) => {
+                Ok(Value::from_f32(f32::from_bits(a) % f32::from_bits(b)))
+            }
+            (Value::F64(a), Value::F64(b)) => {
+                Ok(Value::from_f64(f64::from_bits(a) % f64::from_bits(b)))
+            }
+            (Value::F32(a), Value::F64(b)) => Ok(Value::from_f64(
+                f64::from(f32::from_bits(a)) % f64::from_bits(b),
+            )),
+            (Value::F64(a), Value::F32(b)) => Ok(Value::from_f64(
+                f64::from_bits(a) % f64::from(f32::from_bits(b)),
+            )),
             _ => Err(ArithError::Fatal(operand_type_error(
                 inst, lhs, rhs, offset,
             ))),
@@ -7888,7 +8034,31 @@ fn eval_binary_arithmetic(
     }
 }
 
+fn extract_float_pair(lhs: Value, rhs: Value) -> Option<(f64, f64)> {
+    match (lhs, rhs) {
+        (Value::F32(a), Value::F32(b)) => {
+            Some((f64::from(f32::from_bits(a)), f64::from(f32::from_bits(b))))
+        }
+        (Value::F64(a), Value::F64(b)) => Some((f64::from_bits(a), f64::from_bits(b))),
+        (Value::F32(a), Value::F64(b)) => Some((f64::from(f32::from_bits(a)), f64::from_bits(b))),
+        (Value::F64(a), Value::F32(b)) => Some((f64::from_bits(a), f64::from(f32::from_bits(b)))),
+        _ => None,
+    }
+}
+
+#[allow(clippy::float_cmp)]
 fn eval_comparison(inst: Instruction, lhs: Value, rhs: Value, offset: usize) -> Result<bool> {
+    if let Some((a, b)) = extract_float_pair(lhs, rhs) {
+        let unordered = a.is_nan() || b.is_nan();
+        return match inst {
+            Instruction::Ceq => Ok(!unordered && a == b),
+            Instruction::Cgt => Ok(!unordered && a > b),
+            Instruction::CgtUn => Ok(unordered || a > b),
+            Instruction::Clt => Ok(!unordered && a < b),
+            Instruction::CltUn => Ok(unordered || a < b),
+            _ => Err(operand_type_error(inst, lhs, rhs, offset)),
+        };
+    }
     match inst {
         Instruction::Ceq => eval_equality(lhs, rhs, inst, offset),
         Instruction::Cgt => match (lhs, rhs) {
@@ -7919,7 +8089,24 @@ fn eval_comparison(inst: Instruction, lhs: Value, rhs: Value, offset: usize) -> 
     }
 }
 
+#[allow(clippy::float_cmp)]
 fn eval_branch_condition(inst: Instruction, lhs: Value, rhs: Value, offset: usize) -> Result<bool> {
+    if let Some((a, b)) = extract_float_pair(lhs, rhs) {
+        let unordered = a.is_nan() || b.is_nan();
+        return match inst {
+            Instruction::Beq(_) => Ok(!unordered && a == b),
+            Instruction::BneUn(_) => Ok(unordered || a != b),
+            Instruction::Bge(_) => Ok(!unordered && a >= b),
+            Instruction::Bgt(_) => Ok(!unordered && a > b),
+            Instruction::Ble(_) => Ok(!unordered && a <= b),
+            Instruction::Blt(_) => Ok(!unordered && a < b),
+            Instruction::BgeUn(_) => Ok(unordered || a >= b),
+            Instruction::BgtUn(_) => Ok(unordered || a > b),
+            Instruction::BleUn(_) => Ok(unordered || a <= b),
+            Instruction::BltUn(_) => Ok(unordered || a < b),
+            _ => Err(operand_type_error(inst, lhs, rhs, offset)),
+        };
+    }
     match inst {
         Instruction::Beq(_) => eval_equality(lhs, rhs, inst, offset),
         Instruction::BneUn(_) => Ok(!eval_equality(lhs, rhs, inst, offset)?),
@@ -7967,7 +8154,11 @@ fn eval_branch_condition(inst: Instruction, lhs: Value, rhs: Value, offset: usiz
     }
 }
 
+#[allow(clippy::float_cmp)]
 fn eval_equality(lhs: Value, rhs: Value, inst: Instruction, offset: usize) -> Result<bool> {
+    if let Some((a, b)) = extract_float_pair(lhs, rhs) {
+        return Ok(!a.is_nan() && !b.is_nan() && a == b);
+    }
     match (lhs, rhs) {
         (Value::I32(a), Value::I32(b)) => Ok(a == b),
         (Value::I64(a), Value::I64(b)) => Ok(a == b),
@@ -7978,8 +8169,65 @@ fn eval_equality(lhs: Value, rhs: Value, inst: Instruction, offset: usize) -> Re
     }
 }
 
+/// Converts an `f64` to `i32` matching x64 SSE2 `cvttsd2si eax, xmm` / `.NET 10` x64 semantics.
+#[allow(clippy::cast_possible_truncation)]
+fn f64_to_i32_x64(v: f64) -> i32 {
+    if v.is_nan() || v >= 2_147_483_648.0 || v < -2_147_483_648.0 {
+        i32::MIN
+    } else {
+        v as i32
+    }
+}
+
+/// Converts an `f64` to `i64` matching x64 SSE2 `cvttsd2si rax, xmm` / `.NET 10` x64 semantics.
+#[allow(clippy::cast_possible_truncation)]
+fn f64_to_i64_x64(v: f64) -> i64 {
+    if v.is_nan() || v >= 9_223_372_036_854_775_808.0 || v < -9_223_372_036_854_775_808.0 {
+        i64::MIN
+    } else {
+        v as i64
+    }
+}
+
+/// Converts an `f64` to `u32` (bit-cast to `i32`) matching `.NET 10` x64 `conv.u4`.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn f64_to_u32_x64(v: f64) -> i32 {
+    if v.is_nan() || !(0.0..4_294_967_296.0).contains(&v) {
+        truncate_i64_to_i32(f64_to_i64_x64(v))
+    } else {
+        (v as u32).cast_signed()
+    }
+}
+
+/// Converts an `f64` to `u64` (bit-cast to `i64`) matching `.NET 10` x64 `conv.u8`.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn f64_to_u64_x64(v: f64) -> i64 {
+    if v.is_nan() || !(0.0..18_446_744_073_709_551_616.0).contains(&v) {
+        f64_to_i64_x64(v)
+    } else {
+        (v as u64).cast_signed()
+    }
+}
+
+#[allow(
+    clippy::too_many_lines,
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss
+)]
 fn eval_conversion(inst: Instruction, value: Value, offset: usize) -> Result<Value> {
     match (inst, value) {
+        (Instruction::ConvR4, Value::I32(v)) => Ok(Value::from_f32(v as f32)),
+        (Instruction::ConvR4, Value::I64(v)) => Ok(Value::from_f32(v as f32)),
+        (Instruction::ConvR4, Value::F32(bits)) => Ok(Value::F32(bits)),
+        (Instruction::ConvR4, Value::F64(bits)) => Ok(Value::from_f32(f64::from_bits(bits) as f32)),
+        (Instruction::ConvR8, Value::I32(v)) => Ok(Value::from_f64(f64::from(v))),
+        (Instruction::ConvR8, Value::I64(v)) => Ok(Value::from_f64(v as f64)),
+        (Instruction::ConvR8 | Instruction::ConvRUn, Value::F32(bits)) => {
+            Ok(Value::from_f64(f64::from(f32::from_bits(bits))))
+        }
+        (Instruction::ConvR8 | Instruction::ConvRUn, Value::F64(bits)) => Ok(Value::F64(bits)),
+        (Instruction::ConvRUn, Value::I32(v)) => Ok(Value::from_f64(f64::from(v.cast_unsigned()))),
+        (Instruction::ConvRUn, Value::I64(v)) => Ok(Value::from_f64(v.cast_unsigned() as f64)),
         (Instruction::ConvI1, Value::I32(v)) => {
             let b = v.to_le_bytes()[0];
             Ok(Value::I32(i32::from(i8::from_le_bytes([b]))))
@@ -7988,8 +8236,22 @@ fn eval_conversion(inst: Instruction, value: Value, offset: usize) -> Result<Val
             let b = v.to_le_bytes()[0];
             Ok(Value::I32(i32::from(i8::from_le_bytes([b]))))
         }
+        (Instruction::ConvI1, Value::F32(bits)) => {
+            let b = f64_to_i32_x64(f64::from(f32::from_bits(bits))).to_le_bytes()[0];
+            Ok(Value::I32(i32::from(i8::from_le_bytes([b]))))
+        }
+        (Instruction::ConvI1, Value::F64(bits)) => {
+            let b = f64_to_i32_x64(f64::from_bits(bits)).to_le_bytes()[0];
+            Ok(Value::I32(i32::from(i8::from_le_bytes([b]))))
+        }
         (Instruction::ConvU1, Value::I32(v)) => Ok(Value::I32(v & 0xFF)),
         (Instruction::ConvU1, Value::I64(v)) => Ok(Value::I32(truncate_i64_to_i32(v) & 0xFF)),
+        (Instruction::ConvU1, Value::F32(bits)) => Ok(Value::I32(
+            f64_to_u32_x64(f64::from(f32::from_bits(bits))) & 0xFF,
+        )),
+        (Instruction::ConvU1, Value::F64(bits)) => {
+            Ok(Value::I32(f64_to_u32_x64(f64::from_bits(bits)) & 0xFF))
+        }
         (Instruction::ConvI2, Value::I32(v)) => {
             let b = v.to_le_bytes();
             Ok(Value::I32(i32::from(i16::from_le_bytes([b[0], b[1]]))))
@@ -7998,11 +8260,37 @@ fn eval_conversion(inst: Instruction, value: Value, offset: usize) -> Result<Val
             let b = v.to_le_bytes();
             Ok(Value::I32(i32::from(i16::from_le_bytes([b[0], b[1]]))))
         }
+        (Instruction::ConvI2, Value::F32(bits)) => {
+            let b = f64_to_i32_x64(f64::from(f32::from_bits(bits))).to_le_bytes();
+            Ok(Value::I32(i32::from(i16::from_le_bytes([b[0], b[1]]))))
+        }
+        (Instruction::ConvI2, Value::F64(bits)) => {
+            let b = f64_to_i32_x64(f64::from_bits(bits)).to_le_bytes();
+            Ok(Value::I32(i32::from(i16::from_le_bytes([b[0], b[1]]))))
+        }
         (Instruction::ConvU2, Value::I32(v)) => Ok(Value::I32(v & 0xFFFF)),
         (Instruction::ConvU2, Value::I64(v)) => Ok(Value::I32(truncate_i64_to_i32(v) & 0xFFFF)),
+        (Instruction::ConvU2, Value::F32(bits)) => Ok(Value::I32(
+            f64_to_u32_x64(f64::from(f32::from_bits(bits))) & 0xFFFF,
+        )),
+        (Instruction::ConvU2, Value::F64(bits)) => {
+            Ok(Value::I32(f64_to_u32_x64(f64::from_bits(bits)) & 0xFFFF))
+        }
         (Instruction::ConvI4 | Instruction::ConvU4, Value::I32(v)) => Ok(Value::I32(v)),
         (Instruction::ConvI4 | Instruction::ConvU4, Value::I64(v)) => {
             Ok(Value::I32(truncate_i64_to_i32(v)))
+        }
+        (Instruction::ConvI4, Value::F32(bits)) => {
+            Ok(Value::I32(f64_to_i32_x64(f64::from(f32::from_bits(bits)))))
+        }
+        (Instruction::ConvI4, Value::F64(bits)) => {
+            Ok(Value::I32(f64_to_i32_x64(f64::from_bits(bits))))
+        }
+        (Instruction::ConvU4, Value::F32(bits)) => {
+            Ok(Value::I32(f64_to_u32_x64(f64::from(f32::from_bits(bits)))))
+        }
+        (Instruction::ConvU4, Value::F64(bits)) => {
+            Ok(Value::I32(f64_to_u32_x64(f64::from_bits(bits))))
         }
         // ECMA-335 Table III.8: conv.i8 / conv.i sign-extend int32 -> int64.
         (Instruction::ConvI8 | Instruction::ConvI, Value::I32(v)) => Ok(Value::I64(i64::from(v))),
@@ -8010,9 +8298,21 @@ fn eval_conversion(inst: Instruction, value: Value, offset: usize) -> Result<Val
             Instruction::ConvI8 | Instruction::ConvU8 | Instruction::ConvI | Instruction::ConvU,
             Value::I64(v),
         ) => Ok(Value::I64(v)),
+        (Instruction::ConvI8 | Instruction::ConvI, Value::F32(bits)) => {
+            Ok(Value::I64(f64_to_i64_x64(f64::from(f32::from_bits(bits)))))
+        }
+        (Instruction::ConvI8 | Instruction::ConvI, Value::F64(bits)) => {
+            Ok(Value::I64(f64_to_i64_x64(f64::from_bits(bits))))
+        }
         // ECMA-335 Table III.8: conv.u8 / conv.u zero-extend int32 -> uint64 (pushed as int64 bits).
         (Instruction::ConvU8 | Instruction::ConvU, Value::I32(v)) => {
             Ok(Value::I64(u64::from(v.cast_unsigned()).cast_signed()))
+        }
+        (Instruction::ConvU8 | Instruction::ConvU, Value::F32(bits)) => {
+            Ok(Value::I64(f64_to_u64_x64(f64::from(f32::from_bits(bits)))))
+        }
+        (Instruction::ConvU8 | Instruction::ConvU, Value::F64(bits)) => {
+            Ok(Value::I64(f64_to_u64_x64(f64::from_bits(bits))))
         }
         _ => Err(ForgeError::runtime(
             524,
@@ -8039,6 +8339,8 @@ fn convert_values_to_jit(args: &[Value]) -> Option<Vec<JitValue>> {
         match *arg {
             Value::I32(v) => out.push(JitValue::I32(v)),
             Value::I64(v) => out.push(JitValue::I64(v)),
+            Value::F32(bits) => out.push(JitValue::F32(bits)),
+            Value::F64(bits) => out.push(JitValue::F64(bits)),
             Value::ObjectRef(r) => out.push(JitValue::GcRef(Some(r))),
             Value::Null => out.push(JitValue::GcRef(None)),
             _ => return None,
@@ -8051,6 +8353,8 @@ const fn value_from_jit(val: JitValue) -> Value {
     match val {
         JitValue::I32(v) => Value::I32(v),
         JitValue::I64(v) => Value::I64(v),
+        JitValue::F32(bits) => Value::F32(bits),
+        JitValue::F64(bits) => Value::F64(bits),
         JitValue::GcRef(Some(r)) => Value::ObjectRef(r),
         JitValue::GcRef(None) => Value::Null,
     }

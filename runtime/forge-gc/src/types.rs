@@ -133,8 +133,12 @@ impl TypeId {
     pub const FUNC_1: Self = Self(62);
     /// Built-in runtime type identifier for `System.Action` (and `System.Threading.ThreadStart`).
     pub const ACTION: Self = Self(63);
+    /// Built-in runtime type identifier for `System.Single` (`float` / `r4`).
+    pub const SINGLE: Self = Self(64);
+    /// Built-in runtime type identifier for `System.Double` (`double` / `r8`).
+    pub const DOUBLE: Self = Self(65);
     /// First runtime type identifier allocated for user-defined assembly `TypeDef` rows.
-    pub const FIRST_USER_TYPE_ID: u32 = 64;
+    pub const FIRST_USER_TYPE_ID: u32 = 66;
 
     /// Constructs a [`TypeId`] from a raw non-zero numeric identifier.
     pub const fn from_raw(raw: u32) -> Self {
@@ -243,6 +247,10 @@ pub enum ManagedValue {
     I32(i32),
     /// 64-bit integer value (`int64`, `uint64`, `nint`, `nuint`).
     I64(i64),
+    /// 32-bit IEEE-754 single-precision float (`System.Single`), stored as raw bits.
+    F32(u32),
+    /// 64-bit IEEE-754 double-precision float (`System.Double`), stored as raw bits.
+    F64(u64),
     /// Managed boolean value (`System.Boolean`).
     Bool(bool),
     /// Non-null managed object reference into [`crate::GcHeap`].
@@ -250,11 +258,42 @@ pub enum ManagedValue {
 }
 
 impl ManagedValue {
+    /// Constructs a [`ManagedValue::F32`] from an IEEE-754 `f32`.
+    pub const fn from_f32(v: f32) -> Self {
+        Self::F32(v.to_bits())
+    }
+
+    /// Constructs a [`ManagedValue::F64`] from an IEEE-754 `f64`.
+    pub const fn from_f64(v: f64) -> Self {
+        Self::F64(v.to_bits())
+    }
+
+    /// Returns the `f32` value if this value is [`ManagedValue::F32`].
+    pub const fn as_f32(self) -> Option<f32> {
+        match self {
+            Self::F32(bits) => Some(f32::from_bits(bits)),
+            _ => None,
+        }
+    }
+
+    /// Returns the `f64` value if this value is [`ManagedValue::F64`].
+    pub const fn as_f64(self) -> Option<f64> {
+        match self {
+            Self::F64(bits) => Some(f64::from_bits(bits)),
+            _ => None,
+        }
+    }
+
     /// Returns the referenced [`GcRef`] if this value is [`ManagedValue::Object`].
     pub const fn as_gc_ref(self) -> Option<GcRef> {
         match self {
             Self::Object(r) => Some(r),
-            Self::Null | Self::I32(_) | Self::I64(_) | Self::Bool(_) => None,
+            Self::Null
+            | Self::I32(_)
+            | Self::I64(_)
+            | Self::F32(_)
+            | Self::F64(_)
+            | Self::Bool(_) => None,
         }
     }
 
@@ -269,6 +308,8 @@ impl ManagedValue {
             Self::Null => false,
             Self::I32(v) => v != 0,
             Self::I64(v) => v != 0,
+            Self::F32(bits) => (bits & 0x7FFF_FFFF) != 0,
+            Self::F64(bits) => (bits & 0x7FFF_FFFF_FFFF_FFFF) != 0,
             Self::Bool(b) => b,
             Self::Object(_) => true,
         }
@@ -281,6 +322,8 @@ impl fmt::Display for ManagedValue {
             Self::Null => f.write_str("null"),
             Self::I32(v) => write!(f, "i32({v})"),
             Self::I64(v) => write!(f, "i64({v})"),
+            Self::F32(bits) => write!(f, "f32({})", f32::from_bits(*bits)),
+            Self::F64(bits) => write!(f, "f64({})", f64::from_bits(*bits)),
             Self::Bool(b) => write!(f, "bool({b})"),
             Self::Object(r) => write!(f, "obj({r})"),
         }
@@ -296,6 +339,10 @@ pub enum ArrayElementKind {
     I32,
     /// 64-bit integer element (`long[]`, `ulong[]`, `nint[]`, `nuint[]`).
     I64,
+    /// 32-bit IEEE-754 floating-point element (`float[]`).
+    F32,
+    /// 64-bit IEEE-754 floating-point element (`double[]`).
+    F64,
     /// `System.String` element (`string[]`).
     String,
     /// Reference class/object element (`object[]`, `MyClass[]`), carrying declared [`TypeId`].
@@ -309,6 +356,8 @@ impl ArrayElementKind {
             Self::Bool => ManagedValue::Bool(false),
             Self::I32 => ManagedValue::I32(0),
             Self::I64 => ManagedValue::I64(0),
+            Self::F32 => ManagedValue::F32(0),
+            Self::F64 => ManagedValue::F64(0),
             Self::String | Self::Object(_) => ManagedValue::Null,
         }
     }

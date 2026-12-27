@@ -625,6 +625,8 @@ fn convert_to_jit_args(args: &[Value]) -> Option<Vec<JitValue>> {
         match *arg {
             Value::I32(v) => out.push(JitValue::I32(v)),
             Value::I64(v) => out.push(JitValue::I64(v)),
+            Value::F32(bits) => out.push(JitValue::F32(bits)),
+            Value::F64(bits) => out.push(JitValue::F64(bits)),
             Value::ObjectRef(r) => out.push(JitValue::GcRef(Some(r))),
             Value::Null => out.push(JitValue::GcRef(None)),
             _ => return None,
@@ -637,6 +639,8 @@ const fn value_from_jit(val: JitValue) -> Value {
     match val {
         JitValue::I32(v) => Value::I32(v),
         JitValue::I64(v) => Value::I64(v),
+        JitValue::F32(bits) => Value::F32(bits),
+        JitValue::F64(bits) => Value::F64(bits),
         JitValue::GcRef(Some(r)) => Value::ObjectRef(r),
         JitValue::GcRef(None) => Value::Null,
     }

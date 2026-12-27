@@ -515,6 +515,8 @@ fn unmarshal_reflected_arg(
             | ElementType::U4
             | ElementType::I8
             | ElementType::U8
+            | ElementType::R4
+            | ElementType::R8
             | ElementType::IntPtr
             | ElementType::UIntPtr
     );
@@ -534,6 +536,8 @@ fn unmarshal_reflected_arg(
                 ElementType::I8 | ElementType::U8 | ElementType::IntPtr | ElementType::UIntPtr => {
                     CoreValue::I64(0)
                 }
+                ElementType::R4 => CoreValue::F32(0),
+                ElementType::R8 => CoreValue::F64(0),
                 _ => CoreValue::I32(0),
             }),
             other => Ok(CoreValue::from_managed(other)),

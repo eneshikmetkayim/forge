@@ -635,6 +635,8 @@ impl TypeTable {
                     ("System", "UInt32") => ElementType::U4,
                     ("System", "Int64") => ElementType::I8,
                     ("System", "UInt64") => ElementType::U8,
+                    ("System", "Single") => ElementType::R4,
+                    ("System", "Double") => ElementType::R8,
                     ("System", "IntPtr") => ElementType::IntPtr,
                     ("System", "UIntPtr") => ElementType::UIntPtr,
                     ("System", "String") => ElementType::String,
@@ -708,6 +710,8 @@ impl TypeTable {
             ElementType::U4 => Ok(TypeId::UINT32),
             ElementType::I8 => Ok(TypeId::INT64),
             ElementType::U8 => Ok(TypeId::UINT64),
+            ElementType::R4 => Ok(TypeId::SINGLE),
+            ElementType::R8 => Ok(TypeId::DOUBLE),
             ElementType::IntPtr => Ok(TypeId::INT_PTR),
             ElementType::UIntPtr => Ok(TypeId::UINT_PTR),
             ElementType::String => Ok(TypeId::STRING),
@@ -1654,6 +1658,22 @@ impl TypeTable {
                 Some(TypeId::VALUE_TYPE),
                 FieldLayout::new(),
             ),
+            make_builtin(
+                TypeId::SINGLE,
+                "System",
+                "Single",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::DOUBLE,
+                "System",
+                "Double",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
         ];
 
         for desc in builtins {
@@ -1742,6 +1762,8 @@ fn builtin_type_id_by_name(namespace: &str, name: &str) -> Option<TypeId> {
         ("System", "UInt64") => Some(TypeId::UINT64),
         ("System", "IntPtr") => Some(TypeId::INT_PTR),
         ("System", "UIntPtr") => Some(TypeId::UINT_PTR),
+        ("System", "Single") => Some(TypeId::SINGLE),
+        ("System", "Double") => Some(TypeId::DOUBLE),
         _ => None,
     }
 }
@@ -1773,6 +1795,8 @@ fn format_element_type_name(
         ElementType::U4 => String::from("System.UInt32"),
         ElementType::I8 => String::from("System.Int64"),
         ElementType::U8 => String::from("System.UInt64"),
+        ElementType::R4 => String::from("System.Single"),
+        ElementType::R8 => String::from("System.Double"),
         ElementType::IntPtr => String::from("System.IntPtr"),
         ElementType::UIntPtr => String::from("System.UIntPtr"),
         ElementType::String => String::from("System.String"),

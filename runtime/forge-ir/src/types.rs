@@ -16,6 +16,10 @@ pub enum IrType {
     I32,
     /// 64-bit integer value (covers `i64`, `u64`, `nint`, `nuint`).
     I64,
+    /// 32-bit IEEE-754 single-precision floating-point value (`float` / `r4`).
+    F32,
+    /// 64-bit IEEE-754 double-precision floating-point value (`double` / `r8`).
+    F64,
     /// 64-bit pointer value, tagged with whether it tracks a managed GC object reference.
     Ptr {
         /// `true` if this slot holds a precise GC root reference tracked in safepoint maps.
@@ -34,22 +38,32 @@ impl IrType {
         matches!(self, Self::Ptr { is_gc_ref: true })
     }
 
-    /// Returns `true` if this type occupies 64 bits in registers and stack slots.
-    pub const fn is_64_bit(self) -> bool {
-        matches!(self, Self::I64 | Self::Ptr { .. })
+    /// Returns `true` if this type represents an IEEE-754 floating-point value (`F32` or `F64`).
+    pub const fn is_float(self) -> bool {
+        matches!(self, Self::F32 | Self::F64)
     }
 
-    /// Returns the storage size in bytes (4 for `I32`, 8 for `I64`/`Ptr`).
+    /// Returns `true` if this type represents a scalar integer value (`I32` or `I64`).
+    pub const fn is_int(self) -> bool {
+        matches!(self, Self::I32 | Self::I64)
+    }
+
+    /// Returns `true` if this type occupies 64 bits in registers and stack slots.
+    pub const fn is_64_bit(self) -> bool {
+        matches!(self, Self::I64 | Self::F64 | Self::Ptr { .. })
+    }
+
+    /// Returns the storage size in bytes (4 for `I32`/`F32`, 8 for `I64`/`F64`/`Ptr`).
     pub const fn byte_size(self) -> usize {
         match self {
-            Self::I32 => 4,
-            Self::I64 | Self::Ptr { .. } => 8,
+            Self::I32 | Self::F32 => 4,
+            Self::I64 | Self::F64 | Self::Ptr { .. } => 8,
         }
     }
 
     /// Maps a JIT-supported `ECMA-335` [`ElementType`] into an [`IrType`], returning
     /// `None` for types outside the active JIT subset (e.g., `String`, `string[]`,
-    /// floating-point, `ValueType`, `ByRef`, `GenericInst`, or `Void`).
+    /// `ValueType`, `ByRef`, `GenericInst`, or `Void`).
     pub fn from_element_type(elem: &ElementType) -> Option<Self> {
         match elem {
             ElementType::Boolean
@@ -63,8 +77,14 @@ impl IrType {
             ElementType::I8 | ElementType::U8 | ElementType::IntPtr | ElementType::UIntPtr => {
                 Some(Self::I64)
             }
+            ElementType::R4 => Some(Self::F32),
+            ElementType::R8 => Some(Self::F64),
             ElementType::Object | ElementType::Class(_) => Some(Self::GC_REF),
-            ElementType::SzArray(inner) if **inner == ElementType::I4 => Some(Self::GC_REF),
+            ElementType::SzArray(inner)
+                if matches!(**inner, ElementType::I4 | ElementType::R4 | ElementType::R8) =>
+            {
+                Some(Self::GC_REF)
+            }
             _ => None,
         }
     }
@@ -75,6 +95,8 @@ impl fmt::Display for IrType {
         match self {
             Self::I32 => f.write_str("i32"),
             Self::I64 => f.write_str("i64"),
+            Self::F32 => f.write_str("f32"),
+            Self::F64 => f.write_str("f64"),
             Self::Ptr { is_gc_ref: true } => f.write_str("ptr<gc>"),
             Self::Ptr { is_gc_ref: false } => f.write_str("ptr<raw>"),
         }

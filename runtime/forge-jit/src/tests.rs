@@ -1923,3 +1923,459 @@ fn shadow_root_stack_preserves_outer_frame_roots_across_sparse_inner_calls() -> 
     }
     Ok(())
 }
+
+#[test]
+fn verifies_sse2_x64_encodings_and_uwop_save_xmm128() -> Result<()> {
+    use crate::x64::Xmm;
+
+    let mut asm = Assembler::new();
+    asm.addsd(Xmm::Xmm0, Xmm::Xmm1); // F2 0F 58 C1
+    asm.subss(Xmm::Xmm2, Xmm::Xmm3); // F3 0F 5C D3
+    asm.mulsd(Xmm::Xmm6, Xmm::Xmm7); // F2 0F 59 F7
+    asm.divsd(Xmm::Xmm8, Xmm::Xmm9); // F2 45 0F 5E C1
+    asm.sqrtsd(Xmm::Xmm0, Xmm::Xmm6); // F2 0F 51 C6
+    asm.ucomisd(Xmm::Xmm0, Xmm::Xmm1); // 66 0F 2E C1
+    asm.movaps_mr(Reg::Rsp, 32, Xmm::Xmm6); // 0F 29 74 24 20
+    asm.movaps_rm(Xmm::Xmm6, Reg::Rsp, 32); // 0F 28 74 24 20
+    asm.ret();
+
+    let bytes = asm.finish()?;
+    assert_eq!(
+        bytes,
+        vec![
+            0xF2, 0x0F, 0x58, 0xC1, // addsd xmm0, xmm1
+            0xF3, 0x0F, 0x5C, 0xD3, // subss xmm2, xmm3
+            0xF2, 0x0F, 0x59, 0xF7, // mulsd xmm6, xmm7
+            0xF2, 0x45, 0x0F, 0x5E, 0xC1, // divsd xmm8, xmm9
+            0xF2, 0x0F, 0x51, 0xC6, // sqrtsd xmm0, xmm6
+            0x66, 0x0F, 0x2E, 0xC1, // ucomisd xmm0, xmm1
+            0x0F, 0x29, 0x74, 0x24, 0x20, // movaps [rsp+32], xmm6
+            0x0F, 0x28, 0x74, 0x24, 0x20, // movaps xmm6, [rsp+32]
+            0xC3, // ret
+        ]
+    );
+
+    // Verify PE32+ UWOP_SAVE_XMM128 (op = 8, 2 slots: code + offset/16).
+    let mut b = UnwindInfoBuilder::new();
+    b.push_op(UnwindOp::PushNonVol {
+        prolog_offset: 1,
+        reg: Reg::Rbp,
+    });
+    b.push_op(UnwindOp::AllocStack {
+        prolog_offset: 5,
+        size: 64,
+    });
+    b.push_op(UnwindOp::SaveXmm128 {
+        prolog_offset: 10,
+        xmm: Xmm::Xmm6,
+        offset: 32,
+    });
+    let unwind_bytes = b.build(10)?;
+    // CountOfCodes = 4 (2 for SaveXmm128 + 1 for AllocStack + 1 for PushNonVol).
+    assert_eq!(unwind_bytes[2], 4);
+    // First code in descending order: SaveXmm128 at off=10, op=8 | (6<<4) = 0x68, scaled=32/16=2
+    assert_eq!(unwind_bytes[4..8], [10, 0x68, 2, 0]);
+    assert_eq!(unwind_bytes.len() % 4, 0);
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn executes_tier1_and_tier2_sse2_float_double_nan_frem_and_arrays() -> Result<()> {
+    use forge_cts::StaticStorage;
+    use forge_gc::{GcHeap, GcPolicy};
+
+    use crate::{JitRuntimeContext, OptLevel};
+
+    // Hot double loop: allocates double[n], fills a[i] = sqrt(abs(x + i)), sums + rem(sum, y).
+    let func = IrFunction {
+        name: String::from("HotFloatLoop"),
+        params: vec![IrType::I32, IrType::F64, IrType::F64],
+        return_type: Some(IrType::F64),
+        locals: vec![IrType::GC_REF, IrType::I32, IrType::F64],
+        value_types: vec![
+            IrType::I32,    // v0: n
+            IrType::GC_REF, // v1: arr
+            IrType::I32,    // v2: 0
+            IrType::F64,    // v3: 0.0
+            IrType::I32,    // v4: i
+            IrType::I32,    // v5: n (header)
+            IrType::F64,    // v6: (double)i
+            IrType::F64,    // v7: x
+            IrType::F64,    // v8: x + i
+            IrType::F64,    // v9: abs(x + i)
+            IrType::F64,    // v10: sqrt(abs(x + i))
+            IrType::GC_REF, // v11: arr
+            IrType::F64,    // v12: loaded elem
+            IrType::F64,    // v13: acc
+            IrType::F64,    // v14: acc + elem
+            IrType::I32,    // v15: 1
+            IrType::I32,    // v16: i + 1
+            IrType::F64,    // v17: final acc
+            IrType::F64,    // v18: y
+            IrType::F64,    // v19: rem(acc, y)
+        ],
+        blocks: vec![
+            BasicBlock {
+                id: BlockId(0),
+                il_start_offset: 0,
+                instructions: vec![
+                    IrInst::LoadArg {
+                        dst: ValueId(0),
+                        index: 0,
+                        ty: IrType::I32,
+                    },
+                    IrInst::AllocArrayF64 {
+                        dst: ValueId(1),
+                        length: ValueId(0),
+                    },
+                    IrInst::StoreLocal {
+                        index: 0,
+                        value: ValueId(1),
+                        ty: IrType::GC_REF,
+                    },
+                    IrInst::ConstI32 {
+                        dst: ValueId(2),
+                        value: 0,
+                    },
+                    IrInst::StoreLocal {
+                        index: 1,
+                        value: ValueId(2),
+                        ty: IrType::I32,
+                    },
+                    IrInst::ConstF64 {
+                        dst: ValueId(3),
+                        bits: 0.0f64.to_bits(),
+                    },
+                    IrInst::StoreLocal {
+                        index: 2,
+                        value: ValueId(3),
+                        ty: IrType::F64,
+                    },
+                ],
+                terminator: Terminator::Br { target: BlockId(1) },
+            },
+            BasicBlock {
+                id: BlockId(1),
+                il_start_offset: 10,
+                instructions: vec![
+                    IrInst::LoadLocal {
+                        dst: ValueId(4),
+                        index: 1,
+                        ty: IrType::I32,
+                    },
+                    IrInst::LoadArg {
+                        dst: ValueId(5),
+                        index: 0,
+                        ty: IrType::I32,
+                    },
+                ],
+                terminator: Terminator::CondBr {
+                    kind: CondBranchKind::Bge,
+                    lhs: ValueId(4),
+                    rhs: ValueId(5),
+                    operand_ty: IrType::I32,
+                    target: BlockId(3),
+                    fallthrough: BlockId(2),
+                },
+            },
+            BasicBlock {
+                id: BlockId(2),
+                il_start_offset: 20,
+                instructions: vec![
+                    IrInst::ConvR8 {
+                        dst: ValueId(6),
+                        src: ValueId(4),
+                        src_ty: IrType::I32,
+                    },
+                    IrInst::LoadArg {
+                        dst: ValueId(7),
+                        index: 1,
+                        ty: IrType::F64,
+                    },
+                    IrInst::Add {
+                        dst: ValueId(8),
+                        lhs: ValueId(7),
+                        rhs: ValueId(6),
+                        ty: IrType::F64,
+                    },
+                    IrInst::FAbs {
+                        dst: ValueId(9),
+                        src: ValueId(8),
+                        ty: IrType::F64,
+                    },
+                    IrInst::Sqrt {
+                        dst: ValueId(10),
+                        src: ValueId(9),
+                        ty: IrType::F64,
+                    },
+                    IrInst::LoadLocal {
+                        dst: ValueId(11),
+                        index: 0,
+                        ty: IrType::GC_REF,
+                    },
+                    IrInst::StoreArrayElemF64 {
+                        array: ValueId(11),
+                        index: ValueId(4),
+                        value: ValueId(10),
+                    },
+                    IrInst::LoadArrayElemF64 {
+                        dst: ValueId(12),
+                        array: ValueId(11),
+                        index: ValueId(4),
+                    },
+                    IrInst::LoadLocal {
+                        dst: ValueId(13),
+                        index: 2,
+                        ty: IrType::F64,
+                    },
+                    IrInst::Add {
+                        dst: ValueId(14),
+                        lhs: ValueId(13),
+                        rhs: ValueId(12),
+                        ty: IrType::F64,
+                    },
+                    IrInst::StoreLocal {
+                        index: 2,
+                        value: ValueId(14),
+                        ty: IrType::F64,
+                    },
+                    IrInst::ConstI32 {
+                        dst: ValueId(15),
+                        value: 1,
+                    },
+                    IrInst::Add {
+                        dst: ValueId(16),
+                        lhs: ValueId(4),
+                        rhs: ValueId(15),
+                        ty: IrType::I32,
+                    },
+                    IrInst::StoreLocal {
+                        index: 1,
+                        value: ValueId(16),
+                        ty: IrType::I32,
+                    },
+                    IrInst::SafepointPoll {
+                        id: SafepointId(0),
+                        live_gc_slots: vec![0],
+                    },
+                ],
+                terminator: Terminator::Br { target: BlockId(1) },
+            },
+            BasicBlock {
+                id: BlockId(3),
+                il_start_offset: 40,
+                instructions: vec![
+                    IrInst::LoadLocal {
+                        dst: ValueId(17),
+                        index: 2,
+                        ty: IrType::F64,
+                    },
+                    IrInst::LoadArg {
+                        dst: ValueId(18),
+                        index: 2,
+                        ty: IrType::F64,
+                    },
+                    IrInst::Rem {
+                        dst: ValueId(19),
+                        lhs: ValueId(17),
+                        rhs: ValueId(18),
+                        ty: IrType::F64,
+                    },
+                ],
+                terminator: Terminator::Ret(Some((ValueId(19), IrType::F64))),
+            },
+        ],
+        safepoints: vec![SafepointMetadata {
+            id: SafepointId(0),
+            block: BlockId(2),
+            il_offset: 38,
+            live_gc_slots: vec![0],
+        }],
+    };
+
+    let module = IrModule {
+        functions: vec![func],
+        entry_index: 0,
+        method_tokens: Vec::new(),
+        static_fields: Vec::new(),
+    };
+
+    let mut expected = 0.0f64;
+    for i in 0..16 {
+        expected += (-3.25f64 + f64::from(i)).abs().sqrt();
+    }
+    expected %= 2.5f64;
+
+    for level in [OptLevel::Tier1Baseline, OptLevel::Tier2Optimizing] {
+        let mut engine = JitExecutionEngine::new();
+        let (compiled, report) = engine.compile_ir_module_with_level(&module, level)?;
+        assert!(compiled.is_execute_read_only()?);
+        assert!(report.unwind_entry_verified);
+        if level == OptLevel::Tier2Optimizing {
+            assert!(
+                report.registers_allocated > 0,
+                "Tier 2 must allocate registers on hot float loop"
+            );
+        }
+
+        let mut heap = GcHeap::new(GcPolicy::new().with_collection_threshold(Some(1)));
+        let mut statics = StaticStorage::default();
+        let mut ctx =
+            JitRuntimeContext::new(&mut heap, &mut statics, &[], &[]).with_force_collect_once(true);
+        let ret = compiled.invoke_with_context(
+            &[
+                JitValue::I32(16),
+                JitValue::from_f64(-3.25),
+                JitValue::from_f64(2.5),
+            ],
+            &mut ctx,
+        )?;
+        assert_eq!(ret, Some(JitValue::from_f64(expected)), "level={level:?}");
+    }
+
+    // Verify NaN ordered vs unordered comparison semantics in both Tier 1 and Tier 2.
+    let nan_cmp_fn = IrFunction {
+        name: String::from("NanCompareBits"),
+        params: vec![IrType::F64, IrType::F64],
+        return_type: Some(IrType::I32),
+        locals: Vec::new(),
+        value_types: vec![
+            IrType::F64, // v0: a
+            IrType::F64, // v1: b
+            IrType::I32, // v2: ceq
+            IrType::I32, // v3: clt
+            IrType::I32, // v4: clt.un
+            IrType::I32, // v5: cgt
+            IrType::I32, // v6: cgt.un
+            IrType::I32, // v7..v14: bitmask combine
+            IrType::I32,
+            IrType::I32,
+            IrType::I32,
+            IrType::I32,
+            IrType::I32,
+            IrType::I32,
+            IrType::I32,
+        ],
+        blocks: vec![BasicBlock {
+            id: BlockId(0),
+            il_start_offset: 0,
+            instructions: vec![
+                IrInst::LoadArg {
+                    dst: ValueId(0),
+                    index: 0,
+                    ty: IrType::F64,
+                },
+                IrInst::LoadArg {
+                    dst: ValueId(1),
+                    index: 1,
+                    ty: IrType::F64,
+                },
+                IrInst::Ceq {
+                    dst: ValueId(2),
+                    lhs: ValueId(0),
+                    rhs: ValueId(1),
+                    operand_ty: IrType::F64,
+                },
+                IrInst::Clt {
+                    dst: ValueId(3),
+                    lhs: ValueId(0),
+                    rhs: ValueId(1),
+                    operand_ty: IrType::F64,
+                },
+                IrInst::CltUn {
+                    dst: ValueId(4),
+                    lhs: ValueId(0),
+                    rhs: ValueId(1),
+                    operand_ty: IrType::F64,
+                },
+                IrInst::Cgt {
+                    dst: ValueId(5),
+                    lhs: ValueId(0),
+                    rhs: ValueId(1),
+                    operand_ty: IrType::F64,
+                },
+                IrInst::CgtUn {
+                    dst: ValueId(6),
+                    lhs: ValueId(0),
+                    rhs: ValueId(1),
+                    operand_ty: IrType::F64,
+                },
+                IrInst::ConstI32 {
+                    dst: ValueId(7),
+                    value: 1,
+                },
+                IrInst::Shl {
+                    dst: ValueId(8),
+                    lhs: ValueId(3),
+                    rhs: ValueId(7),
+                    ty: IrType::I32,
+                },
+                IrInst::Or {
+                    dst: ValueId(9),
+                    lhs: ValueId(2),
+                    rhs: ValueId(8),
+                    ty: IrType::I32,
+                },
+                IrInst::ConstI32 {
+                    dst: ValueId(10),
+                    value: 2,
+                },
+                IrInst::Shl {
+                    dst: ValueId(11),
+                    lhs: ValueId(4),
+                    rhs: ValueId(10),
+                    ty: IrType::I32,
+                },
+                IrInst::Or {
+                    dst: ValueId(12),
+                    lhs: ValueId(9),
+                    rhs: ValueId(11),
+                    ty: IrType::I32,
+                },
+                IrInst::ConstI32 {
+                    dst: ValueId(13),
+                    value: 4,
+                },
+                IrInst::Shl {
+                    dst: ValueId(14),
+                    lhs: ValueId(6),
+                    rhs: ValueId(13),
+                    ty: IrType::I32,
+                },
+            ],
+            terminator: Terminator::Ret(Some((ValueId(12), IrType::I32))),
+        }],
+        safepoints: Vec::new(),
+    };
+    let nan_mod = IrModule {
+        functions: vec![nan_cmp_fn],
+        entry_index: 0,
+        method_tokens: Vec::new(),
+        static_fields: Vec::new(),
+    };
+    for level in [OptLevel::Tier1Baseline, OptLevel::Tier2Optimizing] {
+        let mut engine = JitExecutionEngine::new();
+        let (compiled, report) = engine.compile_ir_module_with_level(&nan_mod, level)?;
+        assert!(report.unwind_entry_verified);
+        // NaN vs 1.0: ceq=0, clt=0, clt.un=1 => 0b100 = 4!
+        assert_eq!(
+            compiled.invoke(&[JitValue::from_f64(f64::NAN), JitValue::from_f64(1.0)])?,
+            Some(JitValue::I32(4)),
+            "NaN ordered/unordered mismatch at {level:?}"
+        );
+        // -0.0 vs +0.0: ceq=1, clt=0, clt.un=0 => 0b001 = 1!
+        assert_eq!(
+            compiled.invoke(&[JitValue::from_f64(-0.0), JitValue::from_f64(0.0)])?,
+            Some(JitValue::I32(1)),
+            "-0.0 == +0.0 mismatch at {level:?}"
+        );
+        // 1.0 vs 2.0: ceq=0, clt=1, clt.un=1 => 0b110 = 6!
+        assert_eq!(
+            compiled.invoke(&[JitValue::from_f64(1.0), JitValue::from_f64(2.0)])?,
+            Some(JitValue::I32(6)),
+            "1.0 < 2.0 mismatch at {level:?}"
+        );
+    }
+    Ok(())
+}

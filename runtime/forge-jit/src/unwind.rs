@@ -6,7 +6,7 @@
 
 use forge_foundation::{ForgeError, Result};
 
-use crate::x64::Reg;
+use crate::x64::{Reg, Xmm};
 
 /// `UWOP_PUSH_NONVOL` (`0`): push a non-volatile integer register.
 const UWOP_PUSH_NONVOL: u8 = 0;
@@ -16,6 +16,8 @@ const UWOP_ALLOC_LARGE: u8 = 1;
 const UWOP_ALLOC_SMALL: u8 = 2;
 /// `UWOP_SET_FPREG` (`3`): establish the frame pointer register from `RSP`.
 const UWOP_SET_FPREG: u8 = 3;
+/// `UWOP_SAVE_XMM128` (`8`): save a non-volatile 128-bit XMM register at a 16-byte-scaled offset.
+const UWOP_SAVE_XMM128: u8 = 8;
 
 /// Single prologue unwind operation recorded for PE32+ x64 `UNWIND_INFO` encoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +42,16 @@ pub enum UnwindOp {
         /// Allocation size in bytes (non-zero multiple of 8).
         size: u32,
     },
+    /// Non-volatile 128-bit XMM register save (`movaps [rsp + offset], xmmN`) completing at
+    /// `prolog_offset` (`offset` must be a 16-byte-aligned displacement from `RSP`).
+    SaveXmm128 {
+        /// Byte offset immediately after the `movaps` instruction in the prologue.
+        prolog_offset: u8,
+        /// Non-volatile XMM register saved (`Xmm6..=Xmm15`).
+        xmm: Xmm,
+        /// 16-byte-aligned byte offset from `RSP`.
+        offset: u32,
+    },
 }
 
 impl UnwindOp {
@@ -47,7 +59,8 @@ impl UnwindOp {
         match self {
             Self::PushNonVol { prolog_offset, .. }
             | Self::SetFpReg { prolog_offset }
-            | Self::AllocStack { prolog_offset, .. } => prolog_offset,
+            | Self::AllocStack { prolog_offset, .. }
+            | Self::SaveXmm128 { prolog_offset, .. } => prolog_offset,
         }
     }
 }
@@ -159,6 +172,26 @@ impl UnwindInfoBuilder {
                         slots.push(u16::from_le_bytes([raw_bytes[0], raw_bytes[1]]));
                         slots.push(u16::from_le_bytes([raw_bytes[2], raw_bytes[3]]));
                     }
+                }
+                UnwindOp::SaveXmm128 {
+                    prolog_offset,
+                    xmm,
+                    offset,
+                } => {
+                    if !offset.is_multiple_of(16) {
+                        return Err(ForgeError::runtime(
+                            752,
+                            format!(
+                                "x64 UWOP_SAVE_XMM128 offset ({offset}) must be a multiple of 16"
+                            ),
+                        ));
+                    }
+                    let scaled = u16::try_from(offset / 16).map_err(|_| {
+                        ForgeError::runtime(752, "UWOP_SAVE_XMM128 scaled offset exceeds u16::MAX")
+                    })?;
+                    let op_byte = (xmm.code() << 4) | UWOP_SAVE_XMM128;
+                    slots.push(u16::from_le_bytes([prolog_offset, op_byte]));
+                    slots.push(scaled);
                 }
             }
         }

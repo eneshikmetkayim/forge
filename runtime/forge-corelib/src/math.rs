@@ -1,4 +1,4 @@
-//! `System.Math` integer intrinsics (`Abs`, `Min`, `Max`, `Clamp` for `int` and `long`).
+//! `System.Math` and `System.MathF` integer and IEEE-754 floating-point intrinsics.
 
 use forge_eh::BuiltInExceptionKind;
 use forge_foundation::Result;
@@ -6,6 +6,75 @@ use forge_metadata::{ElementType, MethodSig};
 
 use crate::{CoreLibContext, CoreLibOutcome, CoreValue, require_arg};
 
+/// `.NET 10` `Math.Min(double, double)` semantics: propagates `NaN` and orders `-0.0 < +0.0`.
+fn dotnet_min_f64(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        return f64::NAN;
+    }
+    if a == 0.0 && b == 0.0 {
+        return if a.is_sign_negative() { a } else { b };
+    }
+    if a < b { a } else { b }
+}
+
+/// `.NET 10` `Math.Max(double, double)` semantics: propagates `NaN` and orders `+0.0 > -0.0`.
+fn dotnet_max_f64(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        return f64::NAN;
+    }
+    if a == 0.0 && b == 0.0 {
+        return if a.is_sign_positive() { a } else { b };
+    }
+    if a > b { a } else { b }
+}
+
+/// `.NET 10` `Math.Min(float, float)` / `MathF.Min` semantics.
+fn dotnet_min_f32(a: f32, b: f32) -> f32 {
+    if a.is_nan() || b.is_nan() {
+        return f32::NAN;
+    }
+    if a == 0.0 && b == 0.0 {
+        return if a.is_sign_negative() { a } else { b };
+    }
+    if a < b { a } else { b }
+}
+
+/// `.NET 10` `Math.Max(float, float)` / `MathF.Max` semantics.
+fn dotnet_max_f32(a: f32, b: f32) -> f32 {
+    if a.is_nan() || b.is_nan() {
+        return f32::NAN;
+    }
+    if a == 0.0 && b == 0.0 {
+        return if a.is_sign_positive() { a } else { b };
+    }
+    if a > b { a } else { b }
+}
+
+/// `.NET 10` `Math.Pow(double, double)` with IEEE-754 / .NET `NaN` propagation parity.
+#[allow(clippy::float_cmp)]
+fn dotnet_pow_f64(x: f64, y: f64) -> f64 {
+    if x.is_nan() || y.is_nan() {
+        return f64::NAN;
+    }
+    if (x == 1.0 || x == -1.0) && y.is_infinite() {
+        return f64::NAN;
+    }
+    x.powf(y)
+}
+
+/// `.NET 10` `MathF.Pow(float, float)` with IEEE-754 / .NET `NaN` propagation parity.
+#[allow(clippy::float_cmp)]
+fn dotnet_pow_f32(x: f32, y: f32) -> f32 {
+    if x.is_nan() || y.is_nan() {
+        return f32::NAN;
+    }
+    if (x == 1.0 || x == -1.0) && y.is_infinite() {
+        return f32::NAN;
+    }
+    x.powf(y)
+}
+
+#[allow(clippy::too_many_lines)]
 pub(crate) fn dispatch_static(
     _ctx: &mut CoreLibContext<'_>,
     method_name: &str,
@@ -13,6 +82,7 @@ pub(crate) fn dispatch_static(
     args: &[CoreValue],
 ) -> Result<CoreLibOutcome> {
     match (method_name, sig.params.as_slice(), &sig.return_type) {
+        // --- Integer overloads ---
         ("Abs", [ElementType::I4], ElementType::I4) => {
             let v = require_arg(args, 0)?.expect_i32("System.Math::Abs(int)")?;
             match v.checked_abs() {
@@ -76,6 +146,223 @@ pub(crate) fn dispatch_static(
             Ok(CoreLibOutcome::Returned(Some(CoreValue::I64(
                 value.clamp(min, max),
             ))))
+        }
+
+        // --- IEEE-754 double (R8) overloads ---
+        ("Abs", [ElementType::R8], ElementType::R8) => {
+            let v = require_arg(args, 0)?.expect_f64("System.Math::Abs(double)")?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::from_f64(v.abs()))))
+        }
+        ("Min", [ElementType::R8, ElementType::R8], ElementType::R8) => {
+            let a = require_arg(args, 0)?.expect_f64("System.Math::Min(double, double)")?;
+            let b = require_arg(args, 1)?.expect_f64("System.Math::Min(double, double)")?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::from_f64(
+                dotnet_min_f64(a, b),
+            ))))
+        }
+        ("Max", [ElementType::R8, ElementType::R8], ElementType::R8) => {
+            let a = require_arg(args, 0)?.expect_f64("System.Math::Max(double, double)")?;
+            let b = require_arg(args, 1)?.expect_f64("System.Math::Max(double, double)")?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::from_f64(
+                dotnet_max_f64(a, b),
+            ))))
+        }
+        ("Floor", [ElementType::R8], ElementType::R8) => {
+            let v = require_arg(args, 0)?.expect_f64("System.Math::Floor(double)")?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::from_f64(
+                v.floor(),
+            ))))
+        }
+        ("Ceiling", [ElementType::R8], ElementType::R8) => {
+            let v = require_arg(args, 0)?.expect_f64("System.Math::Ceiling(double)")?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::from_f64(
+                v.ceil(),
+            ))))
+        }
+        ("Round", [ElementType::R8], ElementType::R8) => {
+            let v = require_arg(args, 0)?.expect_f64("System.Math::Round(double)")?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::from_f64(
+                v.round_ties_even(),
+            ))))
+        }
+        ("Truncate", [ElementType::R8], ElementType::R8) => {
+            let v = require_arg(args, 0)?.expect_f64("System.Math::Truncate(double)")?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::from_f64(
+                v.trunc(),
+            ))))
+        }
+        ("Sqrt", [ElementType::R8], ElementType::R8) => {
+            let v = require_arg(args, 0)?.expect_f64("System.Math::Sqrt(double)")?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::from_f64(
+                v.sqrt(),
+            ))))
+        }
+        ("Pow", [ElementType::R8, ElementType::R8], ElementType::R8) => {
+            let x = require_arg(args, 0)?.expect_f64("System.Math::Pow(double, double)")?;
+            let y = require_arg(args, 1)?.expect_f64("System.Math::Pow(double, double)")?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::from_f64(
+                dotnet_pow_f64(x, y),
+            ))))
+        }
+        ("Sin", [ElementType::R8], ElementType::R8) => {
+            let v = require_arg(args, 0)?.expect_f64("System.Math::Sin(double)")?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::from_f64(v.sin()))))
+        }
+        ("Cos", [ElementType::R8], ElementType::R8) => {
+            let v = require_arg(args, 0)?.expect_f64("System.Math::Cos(double)")?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::from_f64(v.cos()))))
+        }
+        ("Log", [ElementType::R8], ElementType::R8) => {
+            let v = require_arg(args, 0)?.expect_f64("System.Math::Log(double)")?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::from_f64(v.ln()))))
+        }
+        ("Exp", [ElementType::R8], ElementType::R8) => {
+            let v = require_arg(args, 0)?.expect_f64("System.Math::Exp(double)")?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::from_f64(v.exp()))))
+        }
+        ("Clamp", [ElementType::R8, ElementType::R8, ElementType::R8], ElementType::R8) => {
+            let value =
+                require_arg(args, 0)?.expect_f64("System.Math::Clamp(double, double, double)")?;
+            let min =
+                require_arg(args, 1)?.expect_f64("System.Math::Clamp(double, double, double)")?;
+            let max =
+                require_arg(args, 2)?.expect_f64("System.Math::Clamp(double, double, double)")?;
+            if min > max {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentException,
+                ));
+            }
+            let res = if value < min {
+                min
+            } else if value > max {
+                max
+            } else {
+                value
+            };
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::from_f64(res))))
+        }
+
+        // --- IEEE-754 float (R4) overloads on System.Math ---
+        ("Abs", [ElementType::R4], ElementType::R4) => {
+            let v = require_arg(args, 0)?.expect_f32("System.Math::Abs(float)")?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::from_f32(v.abs()))))
+        }
+        ("Min", [ElementType::R4, ElementType::R4], ElementType::R4) => {
+            let a = require_arg(args, 0)?.expect_f32("System.Math::Min(float, float)")?;
+            let b = require_arg(args, 1)?.expect_f32("System.Math::Min(float, float)")?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::from_f32(
+                dotnet_min_f32(a, b),
+            ))))
+        }
+        ("Max", [ElementType::R4, ElementType::R4], ElementType::R4) => {
+            let a = require_arg(args, 0)?.expect_f32("System.Math::Max(float, float)")?;
+            let b = require_arg(args, 1)?.expect_f32("System.Math::Max(float, float)")?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::from_f32(
+                dotnet_max_f32(a, b),
+            ))))
+        }
+        ("Clamp", [ElementType::R4, ElementType::R4, ElementType::R4], ElementType::R4) => {
+            let value =
+                require_arg(args, 0)?.expect_f32("System.Math::Clamp(float, float, float)")?;
+            let min =
+                require_arg(args, 1)?.expect_f32("System.Math::Clamp(float, float, float)")?;
+            let max =
+                require_arg(args, 2)?.expect_f32("System.Math::Clamp(float, float, float)")?;
+            if min > max {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentException,
+                ));
+            }
+            let res = if value < min {
+                min
+            } else if value > max {
+                max
+            } else {
+                value
+            };
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::from_f32(res))))
+        }
+        _ => Ok(CoreLibOutcome::NotHandled),
+    }
+}
+
+pub(crate) fn dispatch_mathf_static(
+    _ctx: &mut CoreLibContext<'_>,
+    method_name: &str,
+    sig: &MethodSig,
+    args: &[CoreValue],
+) -> Result<CoreLibOutcome> {
+    match (method_name, sig.params.as_slice(), &sig.return_type) {
+        ("Abs", [ElementType::R4], ElementType::R4) => {
+            let v = require_arg(args, 0)?.expect_f32("System.MathF::Abs(float)")?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::from_f32(v.abs()))))
+        }
+        ("Min", [ElementType::R4, ElementType::R4], ElementType::R4) => {
+            let a = require_arg(args, 0)?.expect_f32("System.MathF::Min(float, float)")?;
+            let b = require_arg(args, 1)?.expect_f32("System.MathF::Min(float, float)")?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::from_f32(
+                dotnet_min_f32(a, b),
+            ))))
+        }
+        ("Max", [ElementType::R4, ElementType::R4], ElementType::R4) => {
+            let a = require_arg(args, 0)?.expect_f32("System.MathF::Max(float, float)")?;
+            let b = require_arg(args, 1)?.expect_f32("System.MathF::Max(float, float)")?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::from_f32(
+                dotnet_max_f32(a, b),
+            ))))
+        }
+        ("Floor", [ElementType::R4], ElementType::R4) => {
+            let v = require_arg(args, 0)?.expect_f32("System.MathF::Floor(float)")?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::from_f32(
+                v.floor(),
+            ))))
+        }
+        ("Ceiling", [ElementType::R4], ElementType::R4) => {
+            let v = require_arg(args, 0)?.expect_f32("System.MathF::Ceiling(float)")?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::from_f32(
+                v.ceil(),
+            ))))
+        }
+        ("Round", [ElementType::R4], ElementType::R4) => {
+            let v = require_arg(args, 0)?.expect_f32("System.MathF::Round(float)")?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::from_f32(
+                v.round_ties_even(),
+            ))))
+        }
+        ("Truncate", [ElementType::R4], ElementType::R4) => {
+            let v = require_arg(args, 0)?.expect_f32("System.MathF::Truncate(float)")?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::from_f32(
+                v.trunc(),
+            ))))
+        }
+        ("Sqrt", [ElementType::R4], ElementType::R4) => {
+            let v = require_arg(args, 0)?.expect_f32("System.MathF::Sqrt(float)")?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::from_f32(
+                v.sqrt(),
+            ))))
+        }
+        ("Pow", [ElementType::R4, ElementType::R4], ElementType::R4) => {
+            let x = require_arg(args, 0)?.expect_f32("System.MathF::Pow(float, float)")?;
+            let y = require_arg(args, 1)?.expect_f32("System.MathF::Pow(float, float)")?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::from_f32(
+                dotnet_pow_f32(x, y),
+            ))))
+        }
+        ("Sin", [ElementType::R4], ElementType::R4) => {
+            let v = require_arg(args, 0)?.expect_f32("System.MathF::Sin(float)")?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::from_f32(v.sin()))))
+        }
+        ("Cos", [ElementType::R4], ElementType::R4) => {
+            let v = require_arg(args, 0)?.expect_f32("System.MathF::Cos(float)")?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::from_f32(v.cos()))))
+        }
+        ("Log", [ElementType::R4], ElementType::R4) => {
+            let v = require_arg(args, 0)?.expect_f32("System.MathF::Log(float)")?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::from_f32(v.ln()))))
+        }
+        ("Exp", [ElementType::R4], ElementType::R4) => {
+            let v = require_arg(args, 0)?.expect_f32("System.MathF::Exp(float)")?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::from_f32(v.exp()))))
         }
         _ => Ok(CoreLibOutcome::NotHandled),
     }

@@ -27,7 +27,7 @@ const TYPE_ATTR_INTERFACE: u32 = 0x0000_0020;
 /// Built-in runtime `TypeId` of `System.Object` (matches `forge_gc::TypeId::OBJECT`).
 const TYPE_ID_OBJECT: u32 = 1;
 /// First user-defined runtime `TypeId` (matches `forge_gc::TypeId::FIRST_USER_TYPE_ID`).
-const FIRST_USER_TYPE_ID: u32 = 64;
+const FIRST_USER_TYPE_ID: u32 = 66;
 
 /// Result of attempting to lower a `CIL` method or call-graph into `forge-ir`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,13 +100,29 @@ pub struct InstanceFieldDescriptor {
     pub ty: IrType,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MathIntrinsicKind {
+    SqrtF64,
+    SqrtF32,
+    AbsF64,
+    AbsF32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JitArrayElemKind {
+    I32,
+    F32,
+    F64,
+}
+
 struct LoweringTables<'a> {
     callees: &'a HashMap<MetadataToken, CalleeDescriptor>,
     static_fields: &'a HashMap<MetadataToken, StaticFieldDescriptor>,
     ctors: &'a HashMap<MetadataToken, CtorDescriptor>,
     instance_fields: &'a HashMap<MetadataToken, InstanceFieldDescriptor>,
     noop_object_ctors: &'a HashSet<MetadataToken>,
-    int32_array_tokens: &'a HashSet<MetadataToken>,
+    array_elem_tokens: &'a HashMap<MetadataToken, JitArrayElemKind>,
+    math_intrinsics: &'a HashMap<MetadataToken, MathIntrinsicKind>,
 }
 
 /// Lowers a single decoded `CIL` method into a validated [`IrFunction`].
@@ -131,14 +147,16 @@ pub fn lower_cil_method(
     let empty_ctors = HashMap::new();
     let empty_fields = HashMap::new();
     let empty_noops = HashSet::new();
-    let empty_arr_toks = HashSet::new();
+    let empty_arr_toks = HashMap::new();
+    let empty_math = HashMap::new();
     let tables = LoweringTables {
         callees: &empty_callees,
         static_fields: &empty_statics,
         ctors: &empty_ctors,
         instance_fields: &empty_fields,
         noop_object_ctors: &empty_noops,
-        int32_array_tokens: &empty_arr_toks,
+        array_elem_tokens: &empty_arr_toks,
+        math_intrinsics: &empty_math,
     };
     lower_cil_method_with_tables(
         metadata,
@@ -187,7 +205,8 @@ pub fn lower_assembly_method_group(
     let mut ctor_map: HashMap<MetadataToken, CtorDescriptor> = HashMap::new();
     let mut instance_field_map: HashMap<MetadataToken, InstanceFieldDescriptor> = HashMap::new();
     let mut noop_object_ctors: HashSet<MetadataToken> = HashSet::new();
-    let mut int32_array_tokens: HashSet<MetadataToken> = HashSet::new();
+    let mut array_elem_tokens: HashMap<MetadataToken, JitArrayElemKind> = HashMap::new();
+    let mut math_intrinsics: HashMap<MetadataToken, MathIntrinsicKind> = HashMap::new();
     let mut queue: VecDeque<MetadataToken> = VecDeque::new();
     let mut decoded_cache: HashMap<
         MetadataToken,
@@ -248,6 +267,10 @@ pub fn lower_assembly_method_group(
                         noop_object_ctors.insert(callee_tok);
                         continue;
                     }
+                    if let Some(intrinsic) = resolve_math_intrinsic(metadata, callee_tok)? {
+                        math_intrinsics.insert(callee_tok, intrinsic);
+                        continue;
+                    }
                     if callee_tok.table() != Some(TableId::MethodDef) {
                         return Ok(unsupported(format!(
                             "method `{}` calls external or generic target {callee_tok}",
@@ -266,13 +289,13 @@ pub fn lower_assembly_method_group(
                     }
                 }
                 Instruction::NewArr(elem_tok) => {
-                    if !is_system_int32_token(metadata, elem_tok)? {
+                    let Some(arr_kind) = resolve_jit_array_elem_token(metadata, elem_tok)? else {
                         return Ok(unsupported(format!(
-                            "method `{}` allocates non-Int32 array {elem_tok}",
+                            "method `{}` allocates unsupported array element {elem_tok}",
                             method_def.name
                         )));
-                    }
-                    int32_array_tokens.insert(elem_tok);
+                    };
+                    array_elem_tokens.insert(elem_tok, arr_kind);
                 }
                 Instruction::NewObj(ctor_tok) => {
                     if let Entry::Vacant(vacant) = ctor_map.entry(ctor_tok) {
@@ -373,7 +396,7 @@ pub fn lower_assembly_method_group(
                             )));
                         }
                         let field_sig = FieldSig::parse(field_row.signature)?;
-                        let Some(ty @ (IrType::I32 | IrType::I64)) =
+                        let Some(ty @ (IrType::I32 | IrType::I64 | IrType::F32 | IrType::F64)) =
                             IrType::from_element_type(&field_sig.field_type)
                         else {
                             return Ok(unsupported(format!(
@@ -422,7 +445,8 @@ pub fn lower_assembly_method_group(
         ctors: &ctor_map,
         instance_fields: &instance_field_map,
         noop_object_ctors: &noop_object_ctors,
-        int32_array_tokens: &int32_array_tokens,
+        array_elem_tokens: &array_elem_tokens,
+        math_intrinsics: &math_intrinsics,
     };
 
     let mut functions = Vec::with_capacity(ordered_tokens.len());
@@ -589,8 +613,15 @@ impl AssemblyLayoutMap {
                     | ElementType::U2
                     | ElementType::I4
                     | ElementType::U4 => Some(IrType::I32),
+                    ElementType::R4 => Some(IrType::F32),
+                    ElementType::R8 => Some(IrType::F64),
                     ElementType::Object | ElementType::Class(_) => Some(IrType::GC_REF),
-                    ElementType::SzArray(inner) if **inner == ElementType::I4 => {
+                    ElementType::SzArray(inner)
+                        if matches!(
+                            **inner,
+                            ElementType::I4 | ElementType::R4 | ElementType::R8
+                        ) =>
+                    {
                         Some(IrType::GC_REF)
                     }
                     _ => None,
@@ -640,18 +671,70 @@ impl AssemblyLayoutMap {
     }
 }
 
-fn is_system_int32_token(metadata: &Metadata<'_>, token: MetadataToken) -> Result<bool> {
-    match token.table() {
+fn resolve_jit_array_elem_token(
+    metadata: &Metadata<'_>,
+    token: MetadataToken,
+) -> Result<Option<JitArrayElemKind>> {
+    let (ns, name) = match token.table() {
         Some(TableId::TypeRef) => {
             let tr = metadata.type_ref(token.row_index())?;
-            Ok(tr.type_namespace == "System" && tr.type_name == "Int32")
+            (tr.type_namespace, tr.type_name)
         }
         Some(TableId::TypeDef) => {
             let td = metadata.type_def(token.row_index())?;
-            Ok(td.type_namespace == "System" && td.type_name == "Int32")
+            (td.type_namespace, td.type_name)
         }
-        _ => Ok(false),
+        _ => return Ok(None),
+    };
+    Ok(match (ns, name) {
+        ("System", "Int32") => Some(JitArrayElemKind::I32),
+        ("System", "Single") => Some(JitArrayElemKind::F32),
+        ("System", "Double") => Some(JitArrayElemKind::F64),
+        _ => None,
+    })
+}
+
+fn resolve_math_intrinsic(
+    metadata: &Metadata<'_>,
+    token: MetadataToken,
+) -> Result<Option<MathIntrinsicKind>> {
+    if token.table() != Some(TableId::MemberRef) {
+        return Ok(None);
     }
+    let mr = metadata.member_ref(token.row_index())?;
+    let (ns, type_name) = match mr.class.table() {
+        Some(TableId::TypeRef) => {
+            let tr = metadata.type_ref(mr.class.row_index())?;
+            (tr.type_namespace, tr.type_name)
+        }
+        Some(TableId::TypeDef) => {
+            let td = metadata.type_def(mr.class.row_index())?;
+            (td.type_namespace, td.type_name)
+        }
+        _ => return Ok(None),
+    };
+    if ns != "System" || (type_name != "Math" && type_name != "MathF") {
+        return Ok(None);
+    }
+    let sig = MethodSig::parse(mr.signature)?;
+    if sig.has_this || sig.generic_param_count > 0 {
+        return Ok(None);
+    }
+    Ok(
+        match (type_name, mr.name, sig.params.as_slice(), &sig.return_type) {
+            ("Math", "Sqrt", [ElementType::R8], ElementType::R8) => {
+                Some(MathIntrinsicKind::SqrtF64)
+            }
+            ("MathF", "Sqrt", [ElementType::R4], ElementType::R4) => {
+                Some(MathIntrinsicKind::SqrtF32)
+            }
+            ("Math", "Abs", [ElementType::R8], ElementType::R8) => Some(MathIntrinsicKind::AbsF64),
+            ("Math" | "MathF", "Abs", [ElementType::R4], ElementType::R4) => {
+                Some(MathIntrinsicKind::AbsF32)
+            }
+            _ => None,
+        },
+    )
 }
 
 fn is_system_object_ctor(metadata: &Metadata<'_>, token: MetadataToken) -> Result<bool> {
@@ -798,14 +881,16 @@ pub fn lower_cil_instructions<S: BuildHasher>(
     let empty_ctors = HashMap::new();
     let empty_fields = HashMap::new();
     let empty_noops = HashSet::new();
-    let empty_arr_toks = HashSet::new();
+    let empty_arr_toks = HashMap::new();
+    let empty_math = HashMap::new();
     let tables = LoweringTables {
         callees: &callees_owned,
         static_fields: &empty_statics,
         ctors: &empty_ctors,
         instance_fields: &empty_fields,
         noop_object_ctors: &empty_noops,
-        int32_array_tokens: &empty_arr_toks,
+        array_elem_tokens: &empty_arr_toks,
+        math_intrinsics: &empty_math,
     };
     lower_verified_body(
         fn_name.to_owned(),
@@ -1137,6 +1222,16 @@ fn lower_verified_body(
                     ir_insts.push(IrInst::ConstI64 { dst, value: v });
                     sym_stack.push((dst, IrType::I64));
                 }
+                Instruction::LdcR4(bits) => {
+                    let dst = alloc_value(&mut value_types, IrType::F32)?;
+                    ir_insts.push(IrInst::ConstF32 { dst, bits });
+                    sym_stack.push((dst, IrType::F32));
+                }
+                Instruction::LdcR8(bits) => {
+                    let dst = alloc_value(&mut value_types, IrType::F64)?;
+                    ir_insts.push(IrInst::ConstF64 { dst, bits });
+                    sym_stack.push((dst, IrType::F64));
+                }
                 Instruction::LdNull => {
                     let dst = alloc_value(&mut value_types, IrType::GC_REF)?;
                     ir_insts.push(IrInst::ConstNull { dst });
@@ -1327,6 +1422,24 @@ fn lower_verified_body(
                     ir_insts.push(ir);
                     sym_stack.push((dst, IrType::I64));
                 }
+                Instruction::ConvR4 => {
+                    let (src, src_ty) = pop_val(&fn_name, decoded.offset, &mut sym_stack)?;
+                    let dst = alloc_value(&mut value_types, IrType::F32)?;
+                    ir_insts.push(IrInst::ConvR4 { dst, src, src_ty });
+                    sym_stack.push((dst, IrType::F32));
+                }
+                Instruction::ConvR8 => {
+                    let (src, src_ty) = pop_val(&fn_name, decoded.offset, &mut sym_stack)?;
+                    let dst = alloc_value(&mut value_types, IrType::F64)?;
+                    ir_insts.push(IrInst::ConvR8 { dst, src, src_ty });
+                    sym_stack.push((dst, IrType::F64));
+                }
+                Instruction::ConvRUn => {
+                    let (src, src_ty) = pop_val(&fn_name, decoded.offset, &mut sym_stack)?;
+                    let dst = alloc_value(&mut value_types, IrType::F64)?;
+                    ir_insts.push(IrInst::ConvRUn { dst, src, src_ty });
+                    sym_stack.push((dst, IrType::F64));
+                }
                 Instruction::LdSFld(field_tok) => {
                     let desc = tables.static_fields.get(&field_tok).ok_or_else(|| {
                         ForgeError::runtime(
@@ -1341,6 +1454,14 @@ fn lower_verified_body(
                             field_slot: desc.field_slot,
                         }),
                         IrType::I64 => ir_insts.push(IrInst::LoadStaticI64 {
+                            dst,
+                            field_slot: desc.field_slot,
+                        }),
+                        IrType::F32 => ir_insts.push(IrInst::LoadStaticF32 {
+                            dst,
+                            field_slot: desc.field_slot,
+                        }),
+                        IrType::F64 => ir_insts.push(IrInst::LoadStaticF64 {
                             dst,
                             field_slot: desc.field_slot,
                         }),
@@ -1369,6 +1490,14 @@ fn lower_verified_body(
                             field_slot: desc.field_slot,
                             value: val,
                         }),
+                        IrType::F32 => ir_insts.push(IrInst::StoreStaticF32 {
+                            field_slot: desc.field_slot,
+                            value: val,
+                        }),
+                        IrType::F64 => ir_insts.push(IrInst::StoreStaticF64 {
+                            field_slot: desc.field_slot,
+                            value: val,
+                        }),
                         IrType::Ptr { .. } => {
                             return Ok(unsupported(format!(
                                 "static field {field_tok} pointer store is outside JIT subset"
@@ -1376,7 +1505,17 @@ fn lower_verified_body(
                         }
                     }
                 }
-                Instruction::NewArr(_) => {
+                Instruction::NewArr(elem_tok) => {
+                    let elem_kind = tables
+                        .array_elem_tokens
+                        .get(&elem_tok)
+                        .copied()
+                        .ok_or_else(|| {
+                            ForgeError::runtime(
+                                730,
+                                format!("missing array element kind for token {elem_tok}"),
+                            )
+                        })?;
                     let (mut len_val, len_ty) = pop_val(&fn_name, decoded.offset, &mut sym_stack)?;
                     if len_ty != IrType::I32 {
                         let conv_dst = alloc_value(&mut value_types, IrType::I32)?;
@@ -1395,10 +1534,20 @@ fn lower_verified_body(
                         &gc_local_slots,
                     )?;
                     let dst = alloc_value(&mut value_types, IrType::GC_REF)?;
-                    ir_insts.push(IrInst::AllocArrayI32 {
-                        dst,
-                        length: len_val,
-                    });
+                    match elem_kind {
+                        JitArrayElemKind::I32 => ir_insts.push(IrInst::AllocArrayI32 {
+                            dst,
+                            length: len_val,
+                        }),
+                        JitArrayElemKind::F32 => ir_insts.push(IrInst::AllocArrayF32 {
+                            dst,
+                            length: len_val,
+                        }),
+                        JitArrayElemKind::F64 => ir_insts.push(IrInst::AllocArrayF64 {
+                            dst,
+                            length: len_val,
+                        }),
+                    }
                     sym_stack.push((dst, IrType::GC_REF));
                 }
                 Instruction::LdLen => {
@@ -1410,7 +1559,7 @@ fn lower_verified_body(
                     });
                     sym_stack.push((dst, IrType::I32));
                 }
-                Instruction::LdElemI4 => {
+                Instruction::LdElemI4 | Instruction::LdElemR4 | Instruction::LdElemR8 => {
                     let (mut idx_val, idx_ty) = pop_val(&fn_name, decoded.offset, &mut sym_stack)?;
                     let (arr_val, _) = pop_val(&fn_name, decoded.offset, &mut sym_stack)?;
                     if idx_ty != IrType::I32 {
@@ -1422,15 +1571,34 @@ fn lower_verified_body(
                         });
                         idx_val = conv_dst;
                     }
-                    let dst = alloc_value(&mut value_types, IrType::I32)?;
-                    ir_insts.push(IrInst::LoadArrayElemI32 {
-                        dst,
-                        array: arr_val,
-                        index: idx_val,
-                    });
-                    sym_stack.push((dst, IrType::I32));
+                    let elem_ty = match decoded.instruction {
+                        Instruction::LdElemI4 => IrType::I32,
+                        Instruction::LdElemR4 => IrType::F32,
+                        Instruction::LdElemR8 => IrType::F64,
+                        _ => unreachable!(),
+                    };
+                    let dst = alloc_value(&mut value_types, elem_ty)?;
+                    match decoded.instruction {
+                        Instruction::LdElemI4 => ir_insts.push(IrInst::LoadArrayElemI32 {
+                            dst,
+                            array: arr_val,
+                            index: idx_val,
+                        }),
+                        Instruction::LdElemR4 => ir_insts.push(IrInst::LoadArrayElemF32 {
+                            dst,
+                            array: arr_val,
+                            index: idx_val,
+                        }),
+                        Instruction::LdElemR8 => ir_insts.push(IrInst::LoadArrayElemF64 {
+                            dst,
+                            array: arr_val,
+                            index: idx_val,
+                        }),
+                        _ => unreachable!(),
+                    }
+                    sym_stack.push((dst, elem_ty));
                 }
-                Instruction::StElemI4 => {
+                Instruction::StElemI4 | Instruction::StElemR4 | Instruction::StElemR8 => {
                     let (val, _) = pop_val(&fn_name, decoded.offset, &mut sym_stack)?;
                     let (mut idx_val, idx_ty) = pop_val(&fn_name, decoded.offset, &mut sym_stack)?;
                     let (arr_val, _) = pop_val(&fn_name, decoded.offset, &mut sym_stack)?;
@@ -1443,11 +1611,24 @@ fn lower_verified_body(
                         });
                         idx_val = conv_dst;
                     }
-                    ir_insts.push(IrInst::StoreArrayElemI32 {
-                        array: arr_val,
-                        index: idx_val,
-                        value: val,
-                    });
+                    match decoded.instruction {
+                        Instruction::StElemI4 => ir_insts.push(IrInst::StoreArrayElemI32 {
+                            array: arr_val,
+                            index: idx_val,
+                            value: val,
+                        }),
+                        Instruction::StElemR4 => ir_insts.push(IrInst::StoreArrayElemF32 {
+                            array: arr_val,
+                            index: idx_val,
+                            value: val,
+                        }),
+                        Instruction::StElemR8 => ir_insts.push(IrInst::StoreArrayElemF64 {
+                            array: arr_val,
+                            index: idx_val,
+                            value: val,
+                        }),
+                        _ => unreachable!(),
+                    }
                 }
                 Instruction::NewObj(ctor_tok) => {
                     let desc = tables.ctors.get(&ctor_tok).ok_or_else(|| {
@@ -1512,6 +1693,16 @@ fn lower_verified_body(
                             object: obj_val,
                             field_slot: desc.field_slot,
                         }),
+                        IrType::F32 => ir_insts.push(IrInst::LoadFieldF32 {
+                            dst,
+                            object: obj_val,
+                            field_slot: desc.field_slot,
+                        }),
+                        IrType::F64 => ir_insts.push(IrInst::LoadFieldF64 {
+                            dst,
+                            object: obj_val,
+                            field_slot: desc.field_slot,
+                        }),
                         IrType::Ptr { is_gc_ref: true } => ir_insts.push(IrInst::LoadFieldRef {
                             dst,
                             object: obj_val,
@@ -1540,6 +1731,16 @@ fn lower_verified_body(
                             field_slot: desc.field_slot,
                             value: val,
                         }),
+                        IrType::F32 => ir_insts.push(IrInst::StoreFieldF32 {
+                            object: obj_val,
+                            field_slot: desc.field_slot,
+                            value: val,
+                        }),
+                        IrType::F64 => ir_insts.push(IrInst::StoreFieldF64 {
+                            object: obj_val,
+                            field_slot: desc.field_slot,
+                            value: val,
+                        }),
                         IrType::Ptr { is_gc_ref: true } => ir_insts.push(IrInst::StoreFieldRef {
                             object: obj_val,
                             field_slot: desc.field_slot,
@@ -1556,6 +1757,23 @@ fn lower_verified_body(
                     if tables.noop_object_ctors.contains(&callee_tok) {
                         // `System.Object::.ctor()` is an empty no-op taking `this`.
                         let _ = pop_val(&fn_name, decoded.offset, &mut sym_stack)?;
+                        continue;
+                    }
+                    if let Some(&intrinsic) = tables.math_intrinsics.get(&callee_tok) {
+                        let (src, _) = pop_val(&fn_name, decoded.offset, &mut sym_stack)?;
+                        let (ty, is_sqrt) = match intrinsic {
+                            MathIntrinsicKind::SqrtF64 => (IrType::F64, true),
+                            MathIntrinsicKind::SqrtF32 => (IrType::F32, true),
+                            MathIntrinsicKind::AbsF64 => (IrType::F64, false),
+                            MathIntrinsicKind::AbsF32 => (IrType::F32, false),
+                        };
+                        let dst = alloc_value(&mut value_types, ty)?;
+                        if is_sqrt {
+                            ir_insts.push(IrInst::Sqrt { dst, src, ty });
+                        } else {
+                            ir_insts.push(IrInst::FAbs { dst, src, ty });
+                        }
+                        sym_stack.push((dst, ty));
                         continue;
                     }
                     let desc = tables.callees.get(&callee_tok).ok_or_else(|| {
@@ -1788,6 +2006,7 @@ fn lower_verified_body(
     Ok(LoweringOutcome::Lowered(ir_fn))
 }
 
+#[allow(clippy::too_many_lines)]
 fn check_instruction_supported(inst: Instruction, tables: &LoweringTables<'_>) -> Option<String> {
     match inst {
         Instruction::Nop
@@ -1795,6 +2014,8 @@ fn check_instruction_supported(inst: Instruction, tables: &LoweringTables<'_>) -
         | Instruction::Pop
         | Instruction::LdcI4(_)
         | Instruction::LdcI8(_)
+        | Instruction::LdcR4(_)
+        | Instruction::LdcR8(_)
         | Instruction::LdNull
         | Instruction::LdArg(_)
         | Instruction::StArg(_)
@@ -1802,7 +2023,11 @@ fn check_instruction_supported(inst: Instruction, tables: &LoweringTables<'_>) -
         | Instruction::StLoc(_)
         | Instruction::LdLen
         | Instruction::LdElemI4
+        | Instruction::LdElemR4
+        | Instruction::LdElemR8
         | Instruction::StElemI4
+        | Instruction::StElemR4
+        | Instruction::StElemR8
         | Instruction::Add
         | Instruction::Sub
         | Instruction::Mul
@@ -1827,6 +2052,9 @@ fn check_instruction_supported(inst: Instruction, tables: &LoweringTables<'_>) -
         | Instruction::ConvI2
         | Instruction::ConvI4
         | Instruction::ConvI8
+        | Instruction::ConvR4
+        | Instruction::ConvR8
+        | Instruction::ConvRUn
         | Instruction::ConvU1
         | Instruction::ConvU2
         | Instruction::ConvU4
@@ -1848,14 +2076,17 @@ fn check_instruction_supported(inst: Instruction, tables: &LoweringTables<'_>) -
         | Instruction::BneUn(_)
         | Instruction::Ret => None,
         Instruction::Call(tok) => {
-            if tables.callees.contains_key(&tok) || tables.noop_object_ctors.contains(&tok) {
+            if tables.callees.contains_key(&tok)
+                || tables.noop_object_ctors.contains(&tok)
+                || tables.math_intrinsics.contains_key(&tok)
+            {
                 None
             } else {
                 Some(format!("unsupported call target {tok}"))
             }
         }
         Instruction::NewArr(tok) => {
-            if tables.int32_array_tokens.contains(&tok) {
+            if tables.array_elem_tokens.contains_key(&tok) {
                 None
             } else {
                 Some(format!("unsupported newarr target {tok}"))
@@ -1927,6 +2158,14 @@ fn simulate_type_step(
             stack.push(IrType::I64);
             Ok(TypeStepFlow::Continue)
         }
+        Instruction::LdcR4(_) => {
+            stack.push(IrType::F32);
+            Ok(TypeStepFlow::Continue)
+        }
+        Instruction::LdcR8(_) => {
+            stack.push(IrType::F64);
+            Ok(TypeStepFlow::Continue)
+        }
         Instruction::LdNull => {
             stack.push(IrType::GC_REF);
             Ok(TypeStepFlow::Continue)
@@ -1965,8 +2204,15 @@ fn simulate_type_step(
         | Instruction::Sub
         | Instruction::Mul
         | Instruction::Div
-        | Instruction::DivUn
-        | Instruction::Rem
+        | Instruction::Rem => {
+            let rhs = pop_ty(fn_name, off, stack, "binary")?;
+            let lhs = pop_ty(fn_name, off, stack, "binary")?;
+            check_ty_eq(fn_name, off, lhs, rhs, "binary")?;
+            check_numeric_ty(fn_name, off, lhs, "binary")?;
+            stack.push(lhs);
+            Ok(TypeStepFlow::Continue)
+        }
+        Instruction::DivUn
         | Instruction::RemUn
         | Instruction::And
         | Instruction::Or
@@ -1986,9 +2232,15 @@ fn simulate_type_step(
             stack.push(lhs);
             Ok(TypeStepFlow::Continue)
         }
-        Instruction::Neg | Instruction::Not => {
-            let src = pop_ty(fn_name, off, stack, "unary")?;
-            check_integer_ty(fn_name, off, src, "unary")?;
+        Instruction::Neg => {
+            let src = pop_ty(fn_name, off, stack, "neg")?;
+            check_numeric_ty(fn_name, off, src, "neg")?;
+            stack.push(src);
+            Ok(TypeStepFlow::Continue)
+        }
+        Instruction::Not => {
+            let src = pop_ty(fn_name, off, stack, "not")?;
+            check_integer_ty(fn_name, off, src, "not")?;
             stack.push(src);
             Ok(TypeStepFlow::Continue)
         }
@@ -2021,14 +2273,32 @@ fn simulate_type_step(
         | Instruction::ConvU2
         | Instruction::ConvU4 => {
             let src = pop_ty(fn_name, off, stack, "conv32")?;
-            check_integer_ty(fn_name, off, src, "conv32")?;
+            check_numeric_ty(fn_name, off, src, "conv32")?;
             stack.push(IrType::I32);
             Ok(TypeStepFlow::Continue)
         }
         Instruction::ConvI8 | Instruction::ConvI | Instruction::ConvU8 | Instruction::ConvU => {
             let src = pop_ty(fn_name, off, stack, "conv64")?;
-            check_integer_ty(fn_name, off, src, "conv64")?;
+            check_numeric_ty(fn_name, off, src, "conv64")?;
             stack.push(IrType::I64);
+            Ok(TypeStepFlow::Continue)
+        }
+        Instruction::ConvR4 => {
+            let src = pop_ty(fn_name, off, stack, "conv.r4")?;
+            check_numeric_ty(fn_name, off, src, "conv.r4")?;
+            stack.push(IrType::F32);
+            Ok(TypeStepFlow::Continue)
+        }
+        Instruction::ConvR8 => {
+            let src = pop_ty(fn_name, off, stack, "conv.r8")?;
+            check_numeric_ty(fn_name, off, src, "conv.r8")?;
+            stack.push(IrType::F64);
+            Ok(TypeStepFlow::Continue)
+        }
+        Instruction::ConvRUn => {
+            let src = pop_ty(fn_name, off, stack, "conv.r.un")?;
+            check_integer_ty(fn_name, off, src, "conv.r.un")?;
+            stack.push(IrType::F64);
             Ok(TypeStepFlow::Continue)
         }
         Instruction::LdSFld(tok) => {
@@ -2065,35 +2335,47 @@ fn simulate_type_step(
             stack.push(IrType::I32);
             Ok(TypeStepFlow::Continue)
         }
-        Instruction::LdElemI4 => {
-            let idx_ty = pop_ty(fn_name, off, stack, "ldelem.i4 index")?;
+        Instruction::LdElemI4 | Instruction::LdElemR4 | Instruction::LdElemR8 => {
+            let idx_ty = pop_ty(fn_name, off, stack, "ldelem index")?;
             if !matches!(idx_ty, IrType::I32 | IrType::I64) {
                 return Err(ForgeError::cil(
                     739,
                     format!(
-                        "method `{fn_name}` ldelem.i4 index at IL_{off:04X} expected i32/i64, got {idx_ty}"
+                        "method `{fn_name}` ldelem index at IL_{off:04X} expected i32/i64, got {idx_ty}"
                     ),
                 ));
             }
-            let arr_ty = pop_ty(fn_name, off, stack, "ldelem.i4 array")?;
-            check_ty_eq(fn_name, off, IrType::GC_REF, arr_ty, "ldelem.i4 array")?;
-            stack.push(IrType::I32);
+            let arr_ty = pop_ty(fn_name, off, stack, "ldelem array")?;
+            check_ty_eq(fn_name, off, IrType::GC_REF, arr_ty, "ldelem array")?;
+            let elem_ty = match decoded.instruction {
+                Instruction::LdElemI4 => IrType::I32,
+                Instruction::LdElemR4 => IrType::F32,
+                Instruction::LdElemR8 => IrType::F64,
+                _ => unreachable!(),
+            };
+            stack.push(elem_ty);
             Ok(TypeStepFlow::Continue)
         }
-        Instruction::StElemI4 => {
-            let val_ty = pop_ty(fn_name, off, stack, "stelem.i4 value")?;
-            check_ty_eq(fn_name, off, IrType::I32, val_ty, "stelem.i4 value")?;
-            let idx_ty = pop_ty(fn_name, off, stack, "stelem.i4 index")?;
+        Instruction::StElemI4 | Instruction::StElemR4 | Instruction::StElemR8 => {
+            let expected_val = match decoded.instruction {
+                Instruction::StElemI4 => IrType::I32,
+                Instruction::StElemR4 => IrType::F32,
+                Instruction::StElemR8 => IrType::F64,
+                _ => unreachable!(),
+            };
+            let val_ty = pop_ty(fn_name, off, stack, "stelem value")?;
+            check_ty_eq(fn_name, off, expected_val, val_ty, "stelem value")?;
+            let idx_ty = pop_ty(fn_name, off, stack, "stelem index")?;
             if !matches!(idx_ty, IrType::I32 | IrType::I64) {
                 return Err(ForgeError::cil(
                     739,
                     format!(
-                        "method `{fn_name}` stelem.i4 index at IL_{off:04X} expected i32/i64, got {idx_ty}"
+                        "method `{fn_name}` stelem index at IL_{off:04X} expected i32/i64, got {idx_ty}"
                     ),
                 ));
             }
-            let arr_ty = pop_ty(fn_name, off, stack, "stelem.i4 array")?;
-            check_ty_eq(fn_name, off, IrType::GC_REF, arr_ty, "stelem.i4 array")?;
+            let arr_ty = pop_ty(fn_name, off, stack, "stelem array")?;
+            check_ty_eq(fn_name, off, IrType::GC_REF, arr_ty, "stelem array")?;
             Ok(TypeStepFlow::Continue)
         }
         Instruction::NewObj(tok) => {
@@ -2130,6 +2412,16 @@ fn simulate_type_step(
             if tables.noop_object_ctors.contains(&tok) {
                 let this_ty = pop_ty(fn_name, off, stack, "object .ctor")?;
                 check_ty_eq(fn_name, off, IrType::GC_REF, this_ty, "object .ctor")?;
+                return Ok(TypeStepFlow::Continue);
+            }
+            if let Some(&intrinsic) = tables.math_intrinsics.get(&tok) {
+                let expected = match intrinsic {
+                    MathIntrinsicKind::SqrtF64 | MathIntrinsicKind::AbsF64 => IrType::F64,
+                    MathIntrinsicKind::SqrtF32 | MathIntrinsicKind::AbsF32 => IrType::F32,
+                };
+                let actual = pop_ty(fn_name, off, stack, "math intrinsic")?;
+                check_ty_eq(fn_name, off, expected, actual, "math intrinsic")?;
+                stack.push(expected);
                 return Ok(TypeStepFlow::Continue);
             }
             let desc = tables.callees.get(&tok).ok_or_else(|| {
@@ -2370,6 +2662,21 @@ fn check_integer_ty(fn_name: &str, offset: usize, actual: IrType, op: &str) -> R
             739,
             format!(
                 "method `{fn_name}` type violation at IL_{offset:04X} ({op}): expected integer (i32/i64), got {actual}"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn check_numeric_ty(fn_name: &str, offset: usize, actual: IrType, op: &str) -> Result<()> {
+    if !matches!(
+        actual,
+        IrType::I32 | IrType::I64 | IrType::F32 | IrType::F64
+    ) {
+        return Err(ForgeError::cil(
+            739,
+            format!(
+                "method `{fn_name}` type violation at IL_{offset:04X} ({op}): expected numeric (i32/i64/f32/f64), got {actual}"
             ),
         ));
     }
