@@ -58,7 +58,7 @@ pub fn build_compat_report() -> CompatReport {
             "Full System.Net TLS/HTTPS, DNS, UDP, and non-loopback network sockets (loopback HTTP/1.1 HttpClient and loopback TCP TcpListener/TcpClient/NetworkStream are verified)",
         ),
         String::from(
-            "Remaining BCL & runtime gaps (LinkedList<T>, SortedDictionary<K,V>, arbitrary user ref structs, custom IEqualityComparer<T> LINQ GroupBy/Join, PLINQ, EH filter clauses)",
+            "Remaining BCL & runtime gaps (arbitrary user ref structs, custom IEqualityComparer<T> LINQ GroupBy/Join, PLINQ, EH filter clauses)",
         ),
         String::from("Reflection.Emit / dynamic code generation"),
         String::from("COM ABI interop & Windows Runtime (WinRT) projections"),
@@ -94,7 +94,7 @@ fn build_tier_report(info: &WorkspaceInfo, level: CompatibilityLevel) -> Compati
             l1_capabilities(),
         ),
         CompatibilityLevel::L2ModernDotNet => (
-            "Broad CoreLib, Multi-Assembly/Enum/Comparer, Index/Range/Memory/Immutable, XML/JSON/PriorityQueue, Value Types/Calendar, Collections/Streams/Regex, Numerics/BitOps/Crypto/GZip, LINQ/Span, Async/Parallel, Reflection, Multi-Threading & Loopback HTTP/TCP Subset Verified",
+            "Broad CoreLib, Multi-Assembly/Enum/Comparer, Index/Range/Memory/Immutable, ZipArchive/Sorted/LinkedList/Lazy, XML/JSON/PriorityQueue, Value Types/Calendar, Collections/Streams/Regex, System.Numerics/BitOps/FIPS Crypto/KDF/GZip, LINQ/Span, Async/Parallel, Reflection, Multi-Threading & Loopback HTTP/TCP Subset Verified",
             None,
             l2_capabilities(),
         ),
@@ -145,7 +145,7 @@ fn l1_capabilities() -> Vec<String> {
             "Multi-assembly sibling user .dll resolution and cross-assembly type/method/field execution (forge-clr, forge-cts)",
         ),
         String::from(
-            "Custom Windows x64 Tier 1 baseline & Tier 2 optimizing JIT (forge-ir SSA passes incl. dominator CSE & sound inductive BCE + forge-jit GPR/SSE2 XMM register allocation, inline bounds-checked primitive arrays, BitOperations x64 rol/ror/bsf/bsr & L1-cached safepoint poll, W^X, PE32+ SEH including UWOP_SAVE_XMM128, JIT GC allocation/write barriers & JIT-to-managed EH unwinding)",
+            "Custom Windows x64 Tier 1 baseline & Tier 2 optimizing JIT (forge-ir SSA passes incl. dominator CSE & sound inductive BCE + forge-jit GPR/SSE2 XMM register allocation, inline bounds-checked primitive arrays, BitOperations x64 rol/ror/bsf/bsr, guarded Math.Clamp, pure-SSE2 Floor/Ceiling/Truncate, Sign, DivRem & L1-cached safepoint poll, W^X, PE32+ SEH including UWOP_SAVE_XMM128, JIT GC allocation/write barriers & JIT-to-managed EH unwinding)",
         ),
     ]
 }
@@ -162,16 +162,16 @@ fn l2_capabilities() -> Vec<String> {
             "Multi-assembly sibling user .dll resolution (Assembly.GetExecutingAssembly(), Type.Assembly), symbolic System.Enum ([Flags], ToString, Parse/TryParse, GetNames, IsDefined), and StringComparer.Ordinal / OrdinalIgnoreCase",
         ),
         String::from(
-            "Exact 96-bit base-10 System.Decimal (ToEven/AwayFromZero rounding, scale preservation), System.Numerics.BigInteger (256-bit+ arithmetic, Pow, ModPow, GreatestCommonDivisor, DivRem, bitwise shifts, ToByteArray), System.Numerics.BitOperations (PopCount, LeadingZeroCount, TrailingZeroCount, RotateLeft/Right, Log2, IsPow2), System.DateTime, System.DateOnly, System.TimeOnly, System.DateTimeOffset, System.TimeSpan, System.Guid, and System.Nullable<T>",
+            "Exact 96-bit base-10 System.Decimal (ToEven/AwayFromZero rounding, scale preservation), System.Numerics (BigInteger, BitOperations, Complex, Vector2, Vector3, Vector4, Matrix4x4, Quaternion), System.DateTime, System.DateOnly, System.TimeOnly, System.DateTimeOffset, System.TimeSpan, System.Guid, System.Nullable<T>, and thread-safe System.Lazy<T>",
         ),
         String::from(
-            "System.Collections.Generic (List<T>, Dictionary<K,V>, HashSet<T> set algebra, Queue<T>, Stack<T>, PriorityQueue<TElement, TPriority>), System.Collections.Immutable (ImmutableArray<T>, ImmutableList<T>, ImmutableDictionary<K, V> with builders & LINQ materializers), and thread-safe CAS System.Collections.Concurrent.ConcurrentDictionary<K,V>",
+            "System.Collections.Generic (List<T>, Dictionary<K,V>, HashSet<T> set algebra, Queue<T>, Stack<T>, PriorityQueue<TElement, TPriority>, SortedDictionary<K,V>, SortedSet<T>, LinkedList<T>/LinkedListNode<T>), System.Collections.Immutable (ImmutableArray<T>, ImmutableList<T>, ImmutableDictionary<K, V> with builders & LINQ materializers), and thread-safe CAS System.Collections.Concurrent.ConcurrentDictionary<K,V>",
         ),
         String::from(
-            "System.Text.Encoding (UTF8/ASCII), System.Convert (Base64/Hex + primitive conversions), System.IO.Path / File / Directory / FileStream / MemoryStream / StreamReader / StreamWriter / BinaryReader / BinaryWriter, RFC 1951/1952 System.IO.Compression.GZipStream & DeflateStream, and pure-safe bounded System.Text.RegularExpressions.Regex (IsMatch, Match/NextMatch/Matches, groups, Replace, Split, IgnoreCase/Multiline)",
+            "System.Text.Encoding (UTF8/ASCII), System.Convert (Base64/Hex + primitive conversions), System.IO.Path / File / Directory / FileStream / MemoryStream / StreamReader / StreamWriter / BinaryReader / BinaryWriter, RFC 1951/1952 System.IO.Compression.GZipStream & DeflateStream, pure-safe PKWARE System.IO.Compression.ZipArchive / ZipArchiveEntry / ZipFile (bidirectional .NET 10 byte interop), and pure-safe bounded System.Text.RegularExpressions.Regex (IsMatch, Match/NextMatch/Matches, groups, Replace, Split, IgnoreCase/Multiline)",
         ),
         String::from(
-            "System.Security.Cryptography (SHA256, HMACSHA256, CryptographicOperations.FixedTimeEquals, RandomNumberGenerator) and System.Random (Next, NextDouble, NextBytes)",
+            "System.Security.Cryptography (pure-safe FIPS SHA256, SHA384, SHA512, HMACSHA256, HMACSHA384, HMACSHA512, HashAlgorithmName, Rfc2898DeriveBytes.Pbkdf2, HKDF, CryptographicOperations.FixedTimeEquals, RandomNumberGenerator) and System.Random (Next, NextDouble, NextBytes)",
         ),
         String::from(
             "IEnumerable<T> / IEnumerator<T> / IDisposable & foreach (arrays, List<T>, Dictionary<K,V>, HashSet<T>, Queue<T>, Stack<T>, ConcurrentDictionary<K,V>, string, and real Roslyn yield return / yield break iterator state machines with try/finally disposal)",
@@ -183,7 +183,7 @@ fn l2_capabilities() -> Vec<String> {
             "Pure-safe GC-rooted System.Span<T>, System.ReadOnlySpan<T>, System.MemoryExtensions (AsSpan, Slice, IndexOf, Contains, SequenceEqual, CopyTo, Fill, Clear, bounds-checked indexing), System.Index / System.Range (^1, 1..^2, RuntimeHelpers.GetSubArray<T>), GC-traced System.Memory<T> / System.ReadOnlyMemory<T> / System.ArraySegment<T>, and System.Buffers.ArrayPool<T>.Shared (Rent/Return)",
         ),
         String::from(
-            "System.Math / System.MathF (Abs, Min, Max, Clamp, Sqrt, Pow, Floor, Ceiling, Round, Truncate, Sin/Cos/Tan/Exp/Log), System.Single/Double (IsNaN, IsInfinity), System.BitConverter, System.Diagnostics.Stopwatch, and System.Environment (NewLine, CurrentManagedThreadId, ProcessorCount, TickCount64, GetEnvironmentVariable)",
+            "System.Math / System.MathF (Abs, Min, Max, Clamp, Sign, DivRem, Sqrt, Pow, Floor, Ceiling, Round, Truncate, Sin/Cos/Tan/Exp/Log), System.Single/Double (IsNaN, IsInfinity), System.BitConverter, System.Diagnostics.Stopwatch, and System.Environment (NewLine, CurrentManagedThreadId, ProcessorCount, TickCount64, GetEnvironmentVariable)",
         ),
         String::from(
             "Pure-safe XML 1.0 System.Xml.Linq (XDocument, XElement, XAttribute, XmlException), System.Text.Json.JsonSerializer with JsonSerializerOptions (CamelCase, WriteIndented, PropertyNameCaseInsensitive), [JsonPropertyName]/[JsonIgnore], Utf8JsonWriter, and JsonDocument / JsonElement DOM (Parse, RootElement, ValueKind, GetProperty, TryGetProperty, EnumerateArray, EnumerateObject, GetRawText, Dispose)",
@@ -228,6 +228,9 @@ fn l4_capabilities() -> Vec<String> {
         ),
         String::from(
             "Phase 21C/23C Tier 2 dominator-scoped CSE, sound inductive loop Bounds-Check Elimination (BCE) across double[] & long[], and System.Numerics.BitOperations native x64 rol/ror/bsf/bsr lowering",
+        ),
+        String::from(
+            "Phase 25C Tier 1 & Tier 2 Windows x64 JIT Math.Clamp (guarded min > max with ArgumentException unwind), pure-SSE2 Floor/Ceiling/Truncate, Sign, and DivRem lowering",
         ),
         String::from(
             "Tiered Tier 0 -> Tier 1 & Tier 2 hot-method promotion (JitCodeCache, forge run --tiered / --tier2), static field helpers, and live JIT-to-GC safepoint root preservation",
@@ -278,8 +281,15 @@ mod tests {
         "StringComparer.Ordinal",
         "DefaultInterpolatedStringHandler",
         "System.Decimal",
-        "System.Numerics.BigInteger",
-        "System.Numerics.BitOperations",
+        "System.Numerics",
+        "BigInteger",
+        "BitOperations",
+        "Complex",
+        "Vector2",
+        "Vector3",
+        "Vector4",
+        "Matrix4x4",
+        "Quaternion",
         "System.DateTime",
         "System.DateOnly",
         "System.TimeOnly",
@@ -287,11 +297,15 @@ mod tests {
         "System.TimeSpan",
         "System.Guid",
         "System.Nullable<T>",
+        "System.Lazy<T>",
         "Dictionary<K,V>",
         "HashSet<T>",
         "Queue<T>",
         "Stack<T>",
         "PriorityQueue<TElement, TPriority>",
+        "SortedDictionary<K,V>",
+        "SortedSet<T>",
+        "LinkedList<T>",
         "ImmutableArray<T>",
         "ImmutableList<T>",
         "ImmutableDictionary<K, V>",
@@ -305,8 +319,18 @@ mod tests {
         "BinaryWriter",
         "GZipStream",
         "DeflateStream",
+        "ZipArchive",
+        "ZipArchiveEntry",
+        "ZipFile",
         "SHA256",
+        "SHA384",
+        "SHA512",
         "HMACSHA256",
+        "HMACSHA384",
+        "HMACSHA512",
+        "HashAlgorithmName",
+        "Rfc2898DeriveBytes.Pbkdf2",
+        "HKDF",
         "FixedTimeEquals",
         "RandomNumberGenerator",
         "System.Random",
@@ -361,10 +385,11 @@ mod tests {
             "CoreLib",
             "Multi-Assembly/Enum/Comparer",
             "Index/Range/Memory/Immutable",
+            "ZipArchive/Sorted/LinkedList/Lazy",
             "XML/JSON/PriorityQueue",
             "Value Types/Calendar",
             "Collections/Streams/Regex",
-            "Numerics/BitOps/Crypto/GZip",
+            "System.Numerics/BitOps/FIPS Crypto/KDF/GZip",
             "LINQ/Span",
             "Async/Parallel",
             "Reflection",
@@ -390,7 +415,6 @@ mod tests {
             "SIMD",
             "EventPipe",
             "TLS/HTTPS",
-            "LinkedList<T>",
             "PLINQ",
             "ARM64",
         ] {
@@ -400,6 +424,16 @@ mod tests {
             );
         }
         for implemented in [
+            "ZipArchive",
+            "SortedDictionary<K,V>",
+            "SortedSet<T>",
+            "LinkedList<T>",
+            "System.Lazy<T>",
+            "System.Numerics.Complex",
+            "SHA384",
+            "SHA512",
+            "Rfc2898DeriveBytes",
+            "HKDF",
             "System.Index",
             "Memory<T>",
             "ImmutableArray<T>",
@@ -472,6 +506,9 @@ mod tests {
             "dominator-scoped CSE",
             "Bounds-Check Elimination (BCE)",
             "BitOperations",
+            "Math.Clamp",
+            "Floor/Ceiling/Truncate",
+            "DivRem",
             "write barriers",
         ] {
             assert!(
