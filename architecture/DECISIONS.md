@@ -85,6 +85,19 @@ This document records confirmed architectural decisions for **FORGE** and tracks
 
 ---
 
+## ADR-006 — Public GitHub Repository Visibility
+
+- **Context:** ADR-001 originally selected private GitHub hosting during FORGE's foundational phase. The repository's live GitHub configuration is now verified as **Public** on the `main` branch.
+- **Problem:** How should the accepted historical private-hosting decision be reconciled with the repository's current public visibility without rewriting an accepted ADR?
+- **Decision:** Record the visibility transition as a superseding decision. The GitHub repository `eneshikmetkayim/forge` is **Public** as verified on 2026-12-27. ADR-001 remains unchanged as the historical decision and is superseded by this ADR **only for the GitHub visibility attribute**. Its single-monorepo layout and local ReFS Dev Drive path decision are not changed.
+- **Rationale:** The repository is already publicly accessible, and documenting the actual state avoids misleading contributors and automation. Reverting visibility is not required to preserve ADR history.
+- **Consequences:** Contributors must treat repository contents, issues, pull requests, commit metadata, and published artifacts as public information. No secrets, credentials, private customer data, or sensitive operational data may be committed. Public compatibility and performance claims must continue to follow the evidence policy in `docs/COMPATIBILITY.md` and benchmark documentation.
+- **Decision owner:** Repository Owner (`eneshikmetkayim`)
+- **Status:** Accepted by repository owner delegation for Phase 13 documentation reconciliation (2026-12-27).
+- **Supersedes:** ADR-001 visibility choice only; all other ADR-001 decisions remain in force.
+
+---
+
 ## Risk Register (`R-01..R-08`)
 
 | ID | Risk | Severity | Likelihood | Mitigation Strategy |
