@@ -121,11 +121,12 @@ impl ForgeClrRuntime {
     /// Creates a new [`ForgeClrRuntime`] with custom [`ExecutionConfig`] guardrails and
     /// a caller-supplied [`HostIo`] sink.
     pub fn with_host_io(config: ExecutionConfig, host_io: impl HostIo + 'static) -> Self {
+        let gc_policy = config.gc_policy();
         Self {
             config,
             execution_mode: ExecutionMode::InterpreterOnly,
             host_io: Box::new(host_io),
-            heap: GcHeap::new(config.gc_policy()),
+            heap: GcHeap::new(gc_policy),
             statics: StaticStorage::default(),
             statics_assembly_fp: None,
             jit: JitExecutionEngine::new(),
@@ -529,10 +530,14 @@ impl ForgeClrRuntime {
         if is_single_assembly && let ExecutionMode::TieredJit(tiered_cfg) = self.execution_mode {
             interp = interp.with_tiered_jit(&mut self.jit_cache, tiered_cfg, assembly.bytes());
         }
-        let outcome = interp.execute_method(entry_token, args)?;
+        let exec_res = interp.execute_method(entry_token, args);
         let used_jit = interp.last_run_used_tier1_jit();
         let unwind_ok = interp.last_run_unwind_verified();
         let (final_heap, statics, tee) = interp.into_parts();
+        self.heap = final_heap;
+        self.statics = statics;
+        self.statics_assembly_fp = Some(assembly_fingerprint(assembly.bytes()));
+        let outcome = exec_res?;
 
         let exit_code = if expects_i32_exit {
             match outcome.return_value {
@@ -551,9 +556,6 @@ impl ForgeClrRuntime {
             0
         };
 
-        self.heap = final_heap;
-        self.statics = statics;
-        self.statics_assembly_fp = Some(assembly_fingerprint(assembly.bytes()));
         self.last_instructions_executed = outcome.instructions_executed;
         if matches!(self.execution_mode, ExecutionMode::TieredJit(_)) {
             self.last_execution_used_jit = used_jit;
@@ -626,7 +628,9 @@ impl ForgeClrRuntime {
         }
 
         let mut ctx = JitRuntimeContext::new(&mut heap, &mut statics, &field_descs, &[])
-            .with_type_table(&types);
+            .with_type_table(&types)
+            .with_max_array_elements(self.config.resources.max_array_elements)
+            .with_step_budget(self.config.max_steps, self.config.max_steps);
         let res = compiled.invoke_with_context(jit_args, &mut ctx);
         self.heap = heap;
         self.statics = statics;

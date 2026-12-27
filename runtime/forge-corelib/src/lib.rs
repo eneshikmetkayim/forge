@@ -176,6 +176,10 @@ pub use modern_collections::{
     dispatch_ordered_dict_projection_collection, dispatch_search_values_instance,
     dispatch_search_values_static, populate_ordered_dictionary,
 };
+pub use net::{
+    connect_validated_loopback_addrs, connect_validated_loopback_tcp,
+    resolve_validated_loopback_addrs, validate_loopback_ip, validate_resolved_loopback_addrs,
+};
 pub use nullable::{
     dispatch_equality_comparer, dispatch_nullable_helper_generic, dispatch_nullable_instance,
     dispatch_nullable_newobj, dispatch_nullable_static, is_null_nullable,
@@ -613,6 +617,27 @@ impl CoreLibOutcome {
     }
 }
 
+/// Configurable allocation guardrails enforced by `forge-corelib` intrinsics (`OD-03`, `F-06`, `F-12`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CoreLibResourceLimits {
+    /// Maximum element count permitted for any single managed array allocation (default: 4,194,304).
+    pub max_array_elements: usize,
+    /// Maximum byte size permitted for temporary scratch allocations (default: 16 MiB).
+    pub max_temp_alloc_bytes: usize,
+    /// Maximum byte output length permitted for cryptographic RNG/KDF operations (default: 1 MiB).
+    pub max_crypto_output_bytes: usize,
+}
+
+impl Default for CoreLibResourceLimits {
+    fn default() -> Self {
+        Self {
+            max_array_elements: 4_194_304,
+            max_temp_alloc_bytes: 16 * 1024 * 1024,
+            max_crypto_output_bytes: 1024 * 1024,
+        }
+    }
+}
+
 /// Host callback interface provided by `forge-interpreter` when invoking `CoreLib` intrinsics.
 pub trait CoreLibHost {
     /// Writes `text` to managed standard output without appending a newline.
@@ -686,6 +711,11 @@ pub trait CoreLibHost {
     fn calling_assembly_index(&self) -> usize {
         0
     }
+
+    /// Returns the active resource allocation limits enforced by `CoreLib` intrinsics.
+    fn resource_limits(&self) -> CoreLibResourceLimits {
+        CoreLibResourceLimits::default()
+    }
 }
 
 /// Mutable execution context passed to `CoreLib` intrinsic handlers.
@@ -705,6 +735,10 @@ pub struct CoreLibContext<'a> {
 impl CoreLibContext<'_> {
     pub(crate) fn maybe_gc(&mut self, extra_roots: &[GcRef]) -> Result<()> {
         self.host.maybe_collect_garbage(self.heap, extra_roots)
+    }
+
+    pub(crate) fn resource_limits(&self) -> CoreLibResourceLimits {
+        self.host.resource_limits()
     }
 
     /// Reads the current [`CoreValue`] stored at `target` (local, argument, or instance field).

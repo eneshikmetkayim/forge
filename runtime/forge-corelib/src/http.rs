@@ -3,7 +3,7 @@
 //! for deterministic HTTP/1.1 loopback communication.
 
 use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use forge_eh::{BuiltInExceptionKind, allocate_exception};
@@ -11,6 +11,7 @@ use forge_foundation::{ForgeError, Result};
 use forge_gc::{HeapObject, ManagedValue, TaskState, TypeId};
 use forge_metadata::{ElementType, MethodSig};
 
+use crate::net::{connect_validated_loopback_addrs, resolve_validated_loopback_addrs};
 use crate::{CoreLibContext, CoreLibOutcome, CoreValue, collect_roots, require_arg};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -19,7 +20,7 @@ const MAX_HTTP_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ParsedHttpUrl {
-    addr: SocketAddr,
+    addrs: Vec<SocketAddr>,
     host_header: String,
     path_and_query: String,
 }
@@ -50,34 +51,44 @@ fn parse_http_url(raw: &str) -> core::result::Result<ParsedHttpUrl, String> {
         return Err(format!("Missing host in HTTP URL: '{trimmed}'"));
     }
 
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((h, p_str)) => {
-            let port = p_str
+    let (host, port, host_for_header) = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some(close_idx) = after_open.find(']') else {
+            return Err(format!("Malformed IPv6 host in HTTP URL: '{trimmed}'"));
+        };
+        let ipv6_host = &after_open[..close_idx];
+        let tail = &after_open[close_idx + 1..];
+        let port = if tail.is_empty() {
+            80u16
+        } else if let Some(p_str) = tail.strip_prefix(':') {
+            p_str
                 .parse::<u16>()
-                .map_err(|_| format!("Invalid port '{p_str}' in HTTP URL: '{trimmed}'"))?;
-            (h, port)
+                .map_err(|_| format!("Invalid port '{p_str}' in HTTP URL: '{trimmed}'"))?
+        } else {
+            return Err(format!("Malformed authority in HTTP URL: '{trimmed}'"));
+        };
+        (ipv6_host, port, format!("[{ipv6_host}]"))
+    } else {
+        match authority.rsplit_once(':') {
+            Some((h, p_str)) => {
+                let port = p_str
+                    .parse::<u16>()
+                    .map_err(|_| format!("Invalid port '{p_str}' in HTTP URL: '{trimmed}'"))?;
+                (h, port, h.to_owned())
+            }
+            None => (authority, 80u16, authority.to_owned()),
         }
-        None => (authority, 80u16),
     };
 
-    let ip: IpAddr = if host.eq_ignore_ascii_case("localhost") {
-        IpAddr::V4(Ipv4Addr::LOCALHOST)
-    } else if let Ok(parsed_ip) = host.parse::<IpAddr>() {
-        parsed_ip
-    } else {
-        return Err(format!(
-            "Unsupported host '{host}' in HTTP URL (expected 127.0.0.1 or localhost)"
-        ));
-    };
+    let addrs = resolve_validated_loopback_addrs(host, port)?;
 
     let host_header = if port == 80 {
-        host.to_owned()
+        host_for_header
     } else {
-        format!("{host}:{port}")
+        format!("{host_for_header}:{port}")
     };
 
     Ok(ParsedHttpUrl {
-        addr: SocketAddr::new(ip, port),
+        addrs,
         host_header,
         path_and_query,
     })
@@ -86,8 +97,7 @@ fn parse_http_url(raw: &str) -> core::result::Result<ParsedHttpUrl, String> {
 fn perform_http_get(url: &str) -> core::result::Result<(i32, String), String> {
     let parsed = parse_http_url(url)?;
 
-    let mut stream = TcpStream::connect_timeout(&parsed.addr, CONNECT_TIMEOUT)
-        .map_err(|err| format!("Failed connecting to {}: {err}", parsed.addr))?;
+    let mut stream = connect_validated_loopback_addrs(&parsed.addrs, Some(CONNECT_TIMEOUT))?;
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
 

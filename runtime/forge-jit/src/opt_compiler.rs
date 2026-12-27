@@ -21,10 +21,10 @@ use forge_windows::{UnwindFunctionEntry, UnwindRegionSpec};
 use crate::compiler::{
     CompiledCodeArtifact, FloatCmpKind, GcStackMap, GcStackMapEntry, OptLevel,
     RuntimeCodegenBindings, TRAP_ARGUMENT, TRAP_ARITHMETIC_OVERFLOW, TRAP_DIVIDE_BY_ZERO,
-    TRAP_HELPER_ERROR, TRAP_INDEX_OUT_OF_RANGE, TRAP_NULL_REFERENCE, emit_bit_log2,
-    emit_clamp_int_regs, emit_entry_thunk_if_needed, emit_float_abs, emit_float_cmp_setcc,
-    emit_float_cond_br, emit_float_minmax, emit_float_neg, emit_float_round, emit_float_to_i32,
-    emit_float_to_i64, emit_float_to_u32, emit_float_to_u64, emit_int_sign,
+    TRAP_HELPER_ERROR, TRAP_INDEX_OUT_OF_RANGE, TRAP_NULL_REFERENCE, TRAP_STEP_BUDGET_EXHAUSTED,
+    emit_bit_log2, emit_clamp_int_regs, emit_entry_thunk_if_needed, emit_float_abs,
+    emit_float_cmp_setcc, emit_float_cond_br, emit_float_minmax, emit_float_neg, emit_float_round,
+    emit_float_to_i32, emit_float_to_i64, emit_float_to_u32, emit_float_to_u64, emit_int_sign,
     emit_leading_zero_count, emit_load_xmm_slot, emit_popcount, emit_store_xmm_slot,
     emit_trailing_zero_count, emit_u64_to_f64,
 };
@@ -401,9 +401,6 @@ fn slot_disp(zero_based_slot: usize) -> Result<i32> {
 }
 
 fn function_needs_runtime_ctx(func: &IrFunction) -> bool {
-    let has_gc = func.params.iter().any(|t| t.is_gc_ref())
-        || func.locals.iter().any(|t| t.is_gc_ref())
-        || func.value_types.iter().any(|t| t.is_gc_ref());
     for block in &func.blocks {
         for inst in &block.instructions {
             match inst {
@@ -442,8 +439,8 @@ fn function_needs_runtime_ctx(func: &IrFunction) -> bool {
                 | IrInst::StoreFieldF64 { .. }
                 | IrInst::LoadFieldRef { .. }
                 | IrInst::StoreFieldRef { .. }
-                | IrInst::SafepointPoll { .. } => return true,
-                IrInst::Call { .. } if has_gc => return true,
+                | IrInst::SafepointPoll { .. }
+                | IrInst::Call { .. } => return true,
                 _ => {}
             }
         }
@@ -1112,14 +1109,47 @@ fn emit_function_tier2(
     let trap_index_oob_label = asm.create_label();
     let trap_argument_label = asm.create_label();
     let trap_helper_fault_label = asm.create_label();
+    let trap_budget_label = asm.create_label();
     let mut needs_div_zero_stub = false;
     let mut needs_overflow_stub = false;
     let mut needs_null_ref_stub = false;
     let mut needs_index_oob_stub = false;
     let mut needs_argument_stub = false;
     let mut needs_helper_fault_stub = false;
+    let mut needs_budget_stub = false;
     let mut null_or_oob_stubs: BTreeMap<u8, (Reg, Label)> = BTreeMap::new();
     let mut safepoint_entries = Vec::new();
+
+    // Charge 1 step on Tier 2 function entry when unified `max_steps` budget is active (`F-05`).
+    if needs_runtime_ctx && bindings.ctx_slot != 0 {
+        needs_budget_stub = true;
+        let skip_entry_budget = asm.create_label();
+        if let Some(ctx_r) = plan.ctx_reg {
+            asm.test_rr64(ctx_r, ctx_r);
+            asm.jcc(Cond::E, skip_entry_budget);
+            asm.mov_rm32(Reg::Rax, ctx_r, 4);
+            asm.test_rr32(Reg::Rax, Reg::Rax);
+            asm.jcc(Cond::E, skip_entry_budget);
+            asm.mov_rm64(Reg::Rax, ctx_r, 8);
+            asm.sub_ri64(Reg::Rax, 1);
+            asm.mov_mr64(ctx_r, 8, Reg::Rax);
+            asm.cmp_ri64(Reg::Rax, 0);
+            asm.jcc(Cond::L, trap_budget_label);
+        } else if let Some(disp) = layout.ctx_disp {
+            asm.mov_rm64(Reg::Rcx, Reg::Rbp, disp);
+            asm.test_rr64(Reg::Rcx, Reg::Rcx);
+            asm.jcc(Cond::E, skip_entry_budget);
+            asm.mov_rm32(Reg::Rax, Reg::Rcx, 4);
+            asm.test_rr32(Reg::Rax, Reg::Rax);
+            asm.jcc(Cond::E, skip_entry_budget);
+            asm.mov_rm64(Reg::Rax, Reg::Rcx, 8);
+            asm.sub_ri64(Reg::Rax, 1);
+            asm.mov_mr64(Reg::Rcx, 8, Reg::Rax);
+            asm.cmp_ri64(Reg::Rax, 0);
+            asm.jcc(Cond::L, trap_budget_label);
+        }
+        asm.bind_label(skip_entry_budget)?;
+    }
 
     let helper_load_static_off = helper_offset(offset_of!(JitHelperTable, load_static_i64))?;
     let helper_store_static_off = helper_offset(offset_of!(JitHelperTable, store_static_i64))?;
@@ -3322,6 +3352,7 @@ fn emit_function_tier2(
                     });
 
                     if bindings.ctx_slot != 0 && bindings.helper_table != 0 {
+                        needs_budget_stub = true;
                         let all_live_roots = collect_live_gc_disps(
                             func,
                             &layout,
@@ -3332,17 +3363,38 @@ fn emit_function_tier2(
 
                         let skip_poll = emitter.asm.create_label();
                         if let Some(ctx_r) = plan.ctx_reg {
-                            // Fast path: skip if ctx unbound OR ActiveHelperContext::gc_poll_needed == 0.
                             emitter.asm.test_rr64(ctx_r, ctx_r);
                             emitter.asm.jcc(Cond::E, skip_poll);
+                            // Unified step budget decrement on every Tier 2 loop back-edge (`F-05`).
+                            let skip_budget = emitter.asm.create_label();
+                            emitter.asm.mov_rm32(Reg::Rax, ctx_r, 4);
+                            emitter.asm.test_rr32(Reg::Rax, Reg::Rax);
+                            emitter.asm.jcc(Cond::E, skip_budget);
+                            emitter.asm.mov_rm64(Reg::Rax, ctx_r, 8);
+                            emitter.asm.sub_ri64(Reg::Rax, 1);
+                            emitter.asm.mov_mr64(ctx_r, 8, Reg::Rax);
+                            emitter.asm.cmp_ri64(Reg::Rax, 0);
+                            emitter.asm.jcc(Cond::L, trap_budget_label);
+                            emitter.asm.bind_label(skip_budget)?;
+                            // Fast path: skip FFI GC poll if ActiveHelperContext::gc_poll_needed == 0.
                             emitter.asm.mov_rm32(Reg::Rax, ctx_r, 0);
                             emitter.asm.test_rr32(Reg::Rax, Reg::Rax);
                             emitter.asm.jcc(Cond::E, skip_poll);
                         } else if let Some(disp) = layout.ctx_disp {
-                            emitter.asm.mov_rm64(Reg::Rax, Reg::Rbp, disp);
-                            emitter.asm.test_rr64(Reg::Rax, Reg::Rax);
+                            emitter.asm.mov_rm64(Reg::Rcx, Reg::Rbp, disp);
+                            emitter.asm.test_rr64(Reg::Rcx, Reg::Rcx);
                             emitter.asm.jcc(Cond::E, skip_poll);
-                            emitter.asm.mov_rm32(Reg::Rax, Reg::Rax, 0);
+                            let skip_budget = emitter.asm.create_label();
+                            emitter.asm.mov_rm32(Reg::Rax, Reg::Rcx, 4);
+                            emitter.asm.test_rr32(Reg::Rax, Reg::Rax);
+                            emitter.asm.jcc(Cond::E, skip_budget);
+                            emitter.asm.mov_rm64(Reg::Rax, Reg::Rcx, 8);
+                            emitter.asm.sub_ri64(Reg::Rax, 1);
+                            emitter.asm.mov_mr64(Reg::Rcx, 8, Reg::Rax);
+                            emitter.asm.cmp_ri64(Reg::Rax, 0);
+                            emitter.asm.jcc(Cond::L, trap_budget_label);
+                            emitter.asm.bind_label(skip_budget)?;
+                            emitter.asm.mov_rm32(Reg::Rax, Reg::Rcx, 0);
                             emitter.asm.test_rr32(Reg::Rax, Reg::Rax);
                             emitter.asm.jcc(Cond::E, skip_poll);
                         }
@@ -3567,6 +3619,19 @@ fn emit_function_tier2(
             emitter
                 .asm
                 .mov_mi32(Reg::Rcx, 0, TRAP_HELPER_ERROR.cast_signed());
+        }
+        emitter.asm.xor_rr32(Reg::Rax, Reg::Rax);
+        emitter.asm.jmp(epilogue_label);
+    }
+    if needs_budget_stub {
+        emitter.asm.bind_label(trap_budget_label)?;
+        if trap_slot_addr != 0 {
+            emitter
+                .asm
+                .mov_ri64(Reg::Rcx, (trap_slot_addr as u64).cast_signed());
+            emitter
+                .asm
+                .mov_mi32(Reg::Rcx, 0, TRAP_STEP_BUDGET_EXHAUSTED.cast_signed());
         }
         emitter.asm.xor_rr32(Reg::Rax, Reg::Rax);
         emitter.asm.jmp(epilogue_label);

@@ -73,7 +73,9 @@
 //!         assert_eq!(plan.pending_handlers.len(), 1);
 //!         assert_eq!(plan.pending_handlers[0].handler_offset, 10);
 //!     }
-//!     ThrowResolution::Unhandled { .. } => unreachable!(),
+//!     ThrowResolution::Unhandled { .. } | ThrowResolution::UnsupportedFilter { .. } => {
+//!         unreachable!()
+//!     }
 //! }
 //! # Ok(())
 //! # }
