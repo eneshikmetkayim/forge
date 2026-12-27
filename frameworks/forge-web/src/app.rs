@@ -19,13 +19,16 @@ use forge_http::{
     TelemetryLayer,
 };
 use forge_logging::LogConfig;
-use forge_telemetry::{TelemetryConfig, TelemetryProvider};
+use forge_telemetry::{PrometheusRegistry, TelemetryConfig, TelemetryProvider};
 use tower::{Layer, Service, ServiceBuilder};
 
 use crate::context::RequestContext;
 use crate::etag::ETagMiddleware;
 use crate::health::{
     HEALTH_LIVE_PATH, HEALTH_READY_PATH, HealthCheck, HealthRegistry, evaluate_health_report,
+};
+use crate::observability::{
+    DEFAULT_METRICS_PATH, ObservabilityMiddleware, ObservabilityState, prometheus_metrics_response,
 };
 use crate::router::{
     CompiledRouter, RouteMatch, Router, method_not_allowed_response, not_found_response,
@@ -63,6 +66,10 @@ pub struct WebAppBuilder {
     body_limit_middleware: Option<BodyLimitMiddleware>,
     rate_limiter_middleware: Option<RateLimiterMiddleware>,
     etag_middleware: Option<ETagMiddleware>,
+    observability_state: Option<ObservabilityState>,
+    observability_middleware: Option<ObservabilityMiddleware>,
+    prometheus_registry: Option<Arc<PrometheusRegistry>>,
+    metrics_endpoint: Option<String>,
     static_mounts: Vec<StaticFilesMount>,
     request_id_prefix: Option<String>,
     drain_timeout: Option<Duration>,
@@ -329,6 +336,53 @@ impl WebAppBuilder {
         self
     }
 
+    /// Enables W3C Trace Context auto-instrumentation via
+    /// [`ObservabilityMiddleware`] and mounts the Prometheus exposition endpoint
+    /// at `state.config().metrics_path` (default `"/metrics"`).
+    #[must_use]
+    pub fn with_observability(mut self, state: ObservabilityState) -> Self {
+        let default_path = state.config().metrics_path.clone();
+        self.prometheus_registry = Some(Arc::clone(state.registry()));
+        if self.metrics_endpoint.is_none() {
+            self.metrics_endpoint = Some(default_path);
+        }
+        self.observability_middleware = Some(ObservabilityMiddleware::new(state.clone()));
+        self.observability_state = Some(state);
+        self
+    }
+
+    /// Attaches an [`ObservabilityMiddleware`] without automatically mounting
+    /// the `/metrics` HTTP endpoint unless [`Self::mount_metrics_endpoint`] is
+    /// also called.
+    #[must_use]
+    pub fn with_observability_middleware(mut self, middleware: ObservabilityMiddleware) -> Self {
+        self.prometheus_registry = Some(Arc::clone(middleware.state().registry()));
+        self.observability_state = Some(middleware.state().clone());
+        self.observability_middleware = Some(middleware);
+        self
+    }
+
+    /// Registers a [`PrometheusRegistry`] and mounts the Prometheus exposition
+    /// endpoint (defaulting to `"/metrics"` unless overridden via
+    /// [`Self::mount_metrics_endpoint`]).
+    #[must_use]
+    pub fn with_prometheus_metrics(mut self, registry: Arc<PrometheusRegistry>) -> Self {
+        self.prometheus_registry = Some(registry);
+        if self.metrics_endpoint.is_none() {
+            self.metrics_endpoint = Some(DEFAULT_METRICS_PATH.to_owned());
+        }
+        self
+    }
+
+    /// Mounts the built-in `GET` Prometheus exposition endpoint at `path`
+    /// (for example `"/metrics"`), returning `200 OK` with
+    /// `Content-Type: text/plain; version=0.0.4; charset=utf-8`.
+    #[must_use]
+    pub fn mount_metrics_endpoint(mut self, path: impl Into<String>) -> Self {
+        self.metrics_endpoint = Some(path.into());
+        self
+    }
+
     /// Mounts a path-traversal-hardened static file directory at `mount_prefix`
     /// (for example `"/static"` or `"/"`). Explicit API routes registered on
     /// the router always take precedence over static file mounts.
@@ -369,6 +423,7 @@ impl WebAppBuilder {
     ///
     /// Propagates configuration, logging, telemetry, DI registration, or route
     /// validation errors as structured [`ForgeError`] values.
+    #[allow(clippy::too_many_lines)]
     pub fn build(mut self) -> Result<WebApp> {
         let mut cfg_builder = ConfigBuilder::new();
         for callback in self.config_callbacks {
@@ -406,6 +461,30 @@ impl WebAppBuilder {
         service_collection.add_singleton_instance::<TelemetryProvider>(Arc::new(telemetry.clone()));
         service_collection
             .add_singleton_instance::<ShutdownToken>(Arc::new(shutdown_token.clone()));
+
+        let mut observability_state = self.observability_state;
+        let mut observability_middleware = self.observability_middleware;
+
+        if let Some(metrics_path) = &self.metrics_endpoint
+            && let Some(state) = observability_state.as_mut()
+            && state.config().metrics_path != *metrics_path
+        {
+            let updated = state.with_metrics_path(metrics_path.clone());
+            *state = updated.clone();
+            if observability_middleware.is_some() {
+                observability_middleware = Some(ObservabilityMiddleware::new(updated));
+            }
+        }
+
+        if let Some(state) = &observability_state {
+            service_collection
+                .add_singleton_instance::<ObservabilityState>(Arc::new(state.clone()));
+            service_collection
+                .add_singleton_instance::<PrometheusRegistry>(Arc::clone(state.registry()));
+            service_collection.add_singleton_instance(Arc::clone(state.span_exporter()));
+        } else if let Some(registry) = &self.prometheus_registry {
+            service_collection.add_singleton_instance::<PrometheusRegistry>(Arc::clone(registry));
+        }
 
         for callback in self.service_callbacks {
             callback(&mut service_collection, &config)?;
@@ -455,6 +534,21 @@ impl WebAppBuilder {
             });
         }
 
+        if let Some(metrics_path) = self.metrics_endpoint {
+            let registry = self
+                .prometheus_registry
+                .or_else(|| {
+                    observability_state
+                        .as_ref()
+                        .map(|s| Arc::clone(s.registry()))
+                })
+                .unwrap_or_else(|| Arc::new(PrometheusRegistry::new()));
+            self.router = self.router.get(metrics_path, move |_ctx| {
+                let registry = Arc::clone(&registry);
+                async move { Ok(prometheus_metrics_response(&registry)) }
+            });
+        }
+
         let compiled_router = self.router.compile()?;
 
         Ok(WebApp {
@@ -467,6 +561,8 @@ impl WebAppBuilder {
             body_limit_middleware: self.body_limit_middleware,
             rate_limiter_middleware: self.rate_limiter_middleware,
             etag_middleware: self.etag_middleware,
+            observability_state,
+            observability_middleware,
             static_mounts: self.static_mounts,
             request_id_prefix: self.request_id_prefix,
             drain_timeout: self.drain_timeout,
@@ -499,6 +595,8 @@ pub struct WebApp {
     body_limit_middleware: Option<BodyLimitMiddleware>,
     rate_limiter_middleware: Option<RateLimiterMiddleware>,
     etag_middleware: Option<ETagMiddleware>,
+    observability_state: Option<ObservabilityState>,
+    observability_middleware: Option<ObservabilityMiddleware>,
     static_mounts: Vec<StaticFilesMount>,
     request_id_prefix: Option<String>,
     drain_timeout: Option<Duration>,
@@ -518,6 +616,11 @@ impl WebApp {
     /// Returns the [`TelemetryProvider`] attached to this web application.
     pub const fn telemetry(&self) -> &TelemetryProvider {
         &self.telemetry
+    }
+
+    /// Returns the [`ObservabilityState`] attached to this web application, if configured.
+    pub const fn observability(&self) -> Option<&ObservabilityState> {
+        self.observability_state.as_ref()
     }
 
     /// Returns the cooperative [`ShutdownToken`] controlling this web application.
@@ -557,6 +660,7 @@ impl WebApp {
                 router: self.router,
             })
             .layer(TelemetryLayer::new(self.telemetry.clone()))
+            .layer(OptionalLayer::new(self.observability_middleware))
             .layer(OptionalLayer::new(self.cors_middleware))
             .layer(OptionalLayer::new(self.body_limit_middleware))
             .layer(OptionalLayer::new(self.rate_limiter_middleware))
@@ -573,6 +677,7 @@ impl WebApp {
             config: self.config,
             services: self.services,
             telemetry: self.telemetry,
+            observability_state: self.observability_state,
         })
     }
 
@@ -614,6 +719,7 @@ pub struct RunningWebApp {
     config: Arc<ConfigRoot>,
     services: ServiceProvider,
     telemetry: TelemetryProvider,
+    observability_state: Option<ObservabilityState>,
 }
 
 impl RunningWebApp {
@@ -640,6 +746,12 @@ impl RunningWebApp {
     /// Returns the [`TelemetryProvider`] collecting traces and metrics.
     pub const fn telemetry(&self) -> &TelemetryProvider {
         &self.telemetry
+    }
+
+    /// Returns the [`ObservabilityState`] collecting Prometheus metrics and
+    /// W3C-linked spans, if configured.
+    pub const fn observability(&self) -> Option<&ObservabilityState> {
+        self.observability_state.as_ref()
     }
 
     /// Cancels the [`ShutdownToken`] and awaits graceful draining of all active

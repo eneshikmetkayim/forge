@@ -55,6 +55,7 @@
 
 pub mod batch;
 pub mod concurrency;
+pub mod ddl;
 pub mod health;
 pub mod identifier;
 pub mod migration;
@@ -67,6 +68,11 @@ use forge_foundation::{ErrorCode, ErrorDomain};
 pub use batch::{BatchExecutor, BatchOperation, BatchReport, execute_batch_in_tx};
 pub use concurrency::{
     OptimisticStore, RowVersion, VersionedRecord, build_optimistic_update, update_with_version,
+};
+pub use ddl::{
+    AlterTableAddColumn, ColumnDef as DdlColumnDef, ColumnType as DdlColumnType,
+    CreateIndexBuilder, CreateTableBuilder, DefaultValue, DropTableBuilder, ForeignKeyDef,
+    IntoIdentifier, MAX_DECIMAL_PRECISION, ReferentialAction,
 };
 pub use health::{DatabaseHealthProbe, DatabaseHealthReport, DatabaseHealthStatus};
 pub use identifier::{Identifier, MAX_IDENTIFIER_LEN};
@@ -119,3 +125,6 @@ pub const ERR_DATA_HEALTH_CHECK_FAILED: ErrorCode = ErrorCode::new(ErrorDomain::
 
 /// Error code when an optimistic concurrency check detects a stale [`RowVersion`].
 pub const ERR_DATA_CONCURRENCY_CONFLICT: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 1111);
+
+/// Error code for a structurally invalid SQL DDL schema builder specification.
+pub const ERR_DATA_INVALID_DDL: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 1112);

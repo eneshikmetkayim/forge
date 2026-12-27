@@ -60,6 +60,7 @@ pub mod app;
 pub mod context;
 pub mod etag;
 pub mod health;
+pub mod observability;
 pub mod router;
 pub mod static_files;
 pub mod validation;
@@ -81,6 +82,12 @@ pub use forge_http::{
 pub use health::{
     HEALTH_LIVE_PATH, HEALTH_READY_PATH, HealthCheck, HealthCheckFuture, HealthCheckResult,
     HealthRegistry, HealthReport, HealthStatus,
+};
+pub use observability::{
+    CONTENT_TYPE_PROMETHEUS_TEXT, DEFAULT_HTTP_DURATION_MS_BUCKETS, DEFAULT_METRICS_PATH,
+    METRIC_HTTP_REQUEST_DURATION_MS, METRIC_HTTP_REQUESTS_TOTAL, ObservabilityConfig,
+    ObservabilityMiddleware, ObservabilityService, ObservabilityState, TRACEPARENT_HEADER,
+    prometheus_metrics_response,
 };
 pub use router::{BoxHandler, Router, WebFuture};
 pub use static_files::{
