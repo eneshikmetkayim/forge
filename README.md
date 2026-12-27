@@ -137,4 +137,4 @@ cargo run --bin forge-native-web -- --smoke-test
 
 FORGE is source-available under the PolyForm Noncommercial License 1.0.0. You can use, study, modify, and share FORGE and FORGE-based work for noncommercial purposes. Commercial use is not permitted, including selling, monetizing, or offering FORGE or a product built on FORGE as a paid application, service, hosted platform, or commercial component.
 
-This is not an OSI-approved open-source license because it restricts commercial use. See [Licensing](docs/LICENSING.md) for practical examples and the historical license transition. The full terms are in [LICENSE](LICENSE).
+This is not an OSI-approved open-source license because it restricts commercial use. Earlier versions already distributed under MIT / Apache-2.0 retain the permissions granted at the time; this change does not revoke those rights. See [Licensing](docs/LICENSING.md) for details. The full terms are in [LICENSE](LICENSE).
