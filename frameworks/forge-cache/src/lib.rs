@@ -43,11 +43,24 @@
 
 pub mod cache;
 pub mod clock;
+pub mod singleflight;
+pub mod snapshot;
 
 use forge_foundation::{ErrorCode, ErrorDomain};
 
 pub use cache::{CacheConfig, CacheStats, MemoryCache};
 pub use clock::{Clock, ManualClock, MonotonicTime, SystemClock};
+pub use singleflight::{SingleflightGroup, SingleflightStats};
+pub use snapshot::{SNAPSHOT_MAGIC, SNAPSHOT_VERSION, SnapshotCodec, SnapshotSummary, ieee_crc32};
+
+/// Canonical alias for [`MemoryCache`] in FORGE applications.
+pub type ForgeCache<K, V, C = SystemClock> = MemoryCache<K, V, C>;
 
 /// Error code for invalid [`CacheConfig`] parameters (e.g., `max_entries == 0`).
 pub const ERR_CACHE_INVALID_CONFIG: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 800);
+/// Error code returned to coalesced [`SingleflightGroup`] waiters when the leader panics.
+pub const ERR_CACHE_SINGLEFLIGHT_PANICKED: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 801);
+/// Error code returned when a binary cache snapshot fails magic, version, bounds, or CRC32 verification.
+pub const ERR_CACHE_SNAPSHOT_CORRUPT: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 802);
+/// Error code returned when persisting or reading a cache snapshot file fails due to I/O.
+pub const ERR_CACHE_SNAPSHOT_IO: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 803);
