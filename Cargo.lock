@@ -212,8 +212,11 @@ dependencies = [
  "forge-metadata",
  "forge-reflection",
  "forge-threading",
+ "hmac",
  "serde",
  "serde_json",
+ "sha2",
+ "zeroize",
 ]
 
 [[package]]

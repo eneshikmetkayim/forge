@@ -5172,3 +5172,651 @@ fn security_audit_f17_sha_hmac_pbkdf2_hkdf_block_boundary_vectors() {
         Err(BuiltInExceptionKind::ArgumentOutOfRangeException)
     );
 }
+
+struct FailingEntropySource;
+
+impl forge_foundation::EntropySource for FailingEntropySource {
+    fn fill_bytes(&self, dest: &mut [u8]) -> Result<()> {
+        Err(ForgeError::new(
+            forge_foundation::ERR_OS_ENTROPY_FAILED,
+            "injected OS CSPRNG failure for fail-closed test",
+        )
+        .with_context(format!("requested {} byte(s)", dest.len())))
+    }
+}
+
+struct FailingEntropyHost {
+    inner: TestHost,
+}
+
+impl FailingEntropyHost {
+    fn new() -> Self {
+        Self {
+            inner: TestHost::new(0),
+        }
+    }
+}
+
+impl CoreLibHost for FailingEntropyHost {
+    fn write_stdout(&mut self, text: &str) -> Result<()> {
+        self.inner.write_stdout(text)
+    }
+
+    fn write_stdout_line(&mut self, text: &str) -> Result<()> {
+        self.inner.write_stdout_line(text)
+    }
+
+    fn load_byref(&self, target: ByRefTarget) -> Result<CoreValue> {
+        self.inner.load_byref(target)
+    }
+
+    fn store_byref(&mut self, target: ByRefTarget, value: CoreValue) -> Result<()> {
+        self.inner.store_byref(target, value)
+    }
+
+    fn maybe_collect_garbage(&mut self, heap: &mut GcHeap, extra_roots: &[GcRef]) -> Result<()> {
+        self.inner.maybe_collect_garbage(heap, extra_roots)
+    }
+
+    fn entropy_source(&self) -> &dyn forge_foundation::EntropySource {
+        &FailingEntropySource
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn security_audit_f14_os_csprng_all_overloads_and_fail_closed() -> Result<()> {
+    // 1. Verify no weak RandomState / SystemTime / counter fallback remains in crypto.rs
+    let crypto_src = include_str!("crypto.rs");
+    for forbidden in [
+        "RandomState::new",
+        "SystemTime",
+        "ENTROPY_COUNTER",
+        "RNG_COUNTER",
+    ] {
+        assert!(
+            !crypto_src.contains(forbidden),
+            "cryptographic RNG module must not contain fallback symbol `{forbidden}`"
+        );
+    }
+
+    // 2. Direct OS CSPRNG fills across 0, 1, 16, 32, 64, 128, and boundary sizes
+    for len in [0usize, 1, 16, 32, 64, 128, 1024] {
+        let mut buf = vec![0u8; len];
+        crate::fill_secure_random_bytes(&mut buf)?;
+        if len >= 16 {
+            assert!(
+                buf.iter().any(|&b| b != 0),
+                "OS CSPRNG returned all zeros for len={len}"
+            );
+        }
+    }
+    let mut r1 = [0u8; 32];
+    let mut r2 = [0u8; 32];
+    crate::fill_secure_random_bytes(&mut r1)?;
+    crate::fill_secure_random_bytes(&mut r2)?;
+    assert_ne!(r1, r2);
+
+    // 3. Direct fail-closed entropy source injection
+    let mut empty = [];
+    crate::fill_secure_random_bytes_with_entropy(&mut empty, &FailingEntropySource)?;
+    for len in [1usize, 16, 32, 64] {
+        let mut sentinel = vec![0xCCu8; len];
+        let err =
+            crate::fill_secure_random_bytes_with_entropy(&mut sentinel, &FailingEntropySource)
+                .err();
+        let Some(err) = err else {
+            return Err(ForgeError::runtime(
+                590,
+                format!("expected fail-closed error for len={len}"),
+            ));
+        };
+        assert_eq!(err.code(), forge_foundation::ERR_OS_ENTROPY_FAILED);
+        assert!(
+            sentinel.iter().all(|&b| b == 0xCC),
+            "buffer must remain untouched on entropy failure"
+        );
+    }
+
+    // 4. Managed RandomNumberGenerator static & instance overloads via OS CSPRNG
+    let mut heap = GcHeap::new(GcPolicy::default());
+    let types = TypeTable::builtin_only();
+    let monitors = MonitorTable::new();
+    let mut host = TestHost::new(0);
+    let mut ctx = CoreLibContext {
+        heap: &mut heap,
+        types: &types,
+        monitors: &monitors,
+        thread_id: ManagedThreadId::MAIN,
+        host: &mut host,
+    };
+
+    let get_bytes_int_sig = sig(
+        false,
+        vec![ElementType::I4],
+        ElementType::SzArray(Box::new(ElementType::U1)),
+    );
+    for len in [0i32, 1, 16, 32, 64] {
+        let out = dispatch_static_method(
+            &mut ctx,
+            "System.Security.Cryptography",
+            "RandomNumberGenerator",
+            "GetBytes",
+            &get_bytes_int_sig,
+            &[CoreValue::I32(len)],
+        )?;
+        let CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(arr_ref))) = out else {
+            return Err(ForgeError::runtime(590, "expected byte[] from GetBytes"));
+        };
+        let (_, actual_len) = ctx.heap.array_info(arr_ref)?;
+        assert_eq!(actual_len, usize::try_from(len).unwrap_or(0));
+    }
+
+    let span_sig_static = sig(
+        false,
+        vec![ElementType::GenericInst {
+            is_value_type: true,
+            generic_type: MetadataToken::from_raw(0),
+            type_args: vec![ElementType::U1],
+        }],
+        ElementType::Void,
+    );
+    let fill_arr = ctx.heap.alloc_array(ArrayElementKind::U8, 64)?;
+    let fill_span = ctx.heap.alloc_span(
+        TypeId::SPAN_OF_T,
+        false,
+        ArrayElementKind::U8,
+        forge_gc::SpanBacking::Array(fill_arr),
+        0,
+        64,
+    )?;
+    let out = dispatch_static_method(
+        &mut ctx,
+        "System.Security.Cryptography",
+        "RandomNumberGenerator",
+        "Fill",
+        &span_sig_static,
+        &[CoreValue::ObjectRef(fill_span)],
+    )?;
+    assert_eq!(out, CoreLibOutcome::Returned(None));
+
+    // GetInt32(int) and GetInt32(int, int)
+    let get_int32_1_sig = sig(false, vec![ElementType::I4], ElementType::I4);
+    let get_int32_2_sig = sig(
+        false,
+        vec![ElementType::I4, ElementType::I4],
+        ElementType::I4,
+    );
+    assert_eq!(
+        dispatch_static_method(
+            &mut ctx,
+            "System.Security.Cryptography",
+            "RandomNumberGenerator",
+            "GetInt32",
+            &get_int32_1_sig,
+            &[CoreValue::I32(1)],
+        )?,
+        CoreLibOutcome::Returned(Some(CoreValue::I32(0)))
+    );
+    assert!(matches!(
+        dispatch_static_method(
+            &mut ctx,
+            "System.Security.Cryptography",
+            "RandomNumberGenerator",
+            "GetInt32",
+            &get_int32_1_sig,
+            &[CoreValue::I32(0)],
+        )?,
+        CoreLibOutcome::Thrown {
+            kind: BuiltInExceptionKind::ArgumentOutOfRangeException,
+            ..
+        }
+    ));
+    for _ in 0..32 {
+        let CoreLibOutcome::Returned(Some(CoreValue::I32(v))) = dispatch_static_method(
+            &mut ctx,
+            "System.Security.Cryptography",
+            "RandomNumberGenerator",
+            "GetInt32",
+            &get_int32_1_sig,
+            &[CoreValue::I32(100)],
+        )?
+        else {
+            return Err(ForgeError::runtime(590, "expected i32 from GetInt32(int)"));
+        };
+        assert!((0..100).contains(&v));
+
+        let CoreLibOutcome::Returned(Some(CoreValue::I32(v2))) = dispatch_static_method(
+            &mut ctx,
+            "System.Security.Cryptography",
+            "RandomNumberGenerator",
+            "GetInt32",
+            &get_int32_2_sig,
+            &[CoreValue::I32(-25), CoreValue::I32(25)],
+        )?
+        else {
+            return Err(ForgeError::runtime(
+                590,
+                "expected i32 from GetInt32(int, int)",
+            ));
+        };
+        assert!((-25..25).contains(&v2));
+    }
+    assert!(matches!(
+        dispatch_static_method(
+            &mut ctx,
+            "System.Security.Cryptography",
+            "RandomNumberGenerator",
+            "GetInt32",
+            &get_int32_2_sig,
+            &[CoreValue::I32(10), CoreValue::I32(10)],
+        )?,
+        CoreLibOutcome::Thrown {
+            kind: BuiltInExceptionKind::ArgumentException,
+            ..
+        }
+    ));
+
+    // Create() + instance GetBytes(byte[]), GetBytes(byte[], int, int), GetBytes(Span<byte>)
+    let create_sig = sig(false, vec![], ElementType::Object);
+    let CoreLibOutcome::Returned(Some(rng_val)) = dispatch_static_method(
+        &mut ctx,
+        "System.Security.Cryptography",
+        "RandomNumberGenerator",
+        "Create",
+        &create_sig,
+        &[],
+    )?
+    else {
+        return Err(ForgeError::runtime(590, "expected RNG instance"));
+    };
+
+    let inst_arr_sig = sig(
+        true,
+        vec![ElementType::SzArray(Box::new(ElementType::U1))],
+        ElementType::Void,
+    );
+    let inst_slice_sig = sig(
+        true,
+        vec![
+            ElementType::SzArray(Box::new(ElementType::U1)),
+            ElementType::I4,
+            ElementType::I4,
+        ],
+        ElementType::Void,
+    );
+    let inst_span_sig = sig(
+        true,
+        vec![ElementType::GenericInst {
+            is_value_type: true,
+            generic_type: MetadataToken::from_raw(0),
+            type_args: vec![ElementType::U1],
+        }],
+        ElementType::Void,
+    );
+    let b1 = ctx.heap.alloc_array(ArrayElementKind::U8, 32)?;
+    assert_eq!(
+        dispatch_instance_method(
+            &mut ctx,
+            "System.Security.Cryptography",
+            "RandomNumberGenerator",
+            "GetBytes",
+            &inst_arr_sig,
+            rng_val,
+            &[CoreValue::ObjectRef(b1)],
+        )?,
+        CoreLibOutcome::Returned(None)
+    );
+    let b2 = ctx.heap.alloc_array(ArrayElementKind::U8, 32)?;
+    assert_eq!(
+        dispatch_instance_method(
+            &mut ctx,
+            "System.Security.Cryptography",
+            "RandomNumberGenerator",
+            "GetBytes",
+            &inst_slice_sig,
+            rng_val,
+            &[
+                CoreValue::ObjectRef(b2),
+                CoreValue::I32(4),
+                CoreValue::I32(16)
+            ],
+        )?,
+        CoreLibOutcome::Returned(None)
+    );
+    let s2 = ctx.heap.alloc_span(
+        TypeId::SPAN_OF_T,
+        false,
+        ArrayElementKind::U8,
+        forge_gc::SpanBacking::Array(b2),
+        0,
+        32,
+    )?;
+    assert_eq!(
+        dispatch_instance_method(
+            &mut ctx,
+            "System.Security.Cryptography",
+            "RandomNumberGenerator",
+            "GetBytes",
+            &inst_span_sig,
+            rng_val,
+            &[CoreValue::ObjectRef(s2)],
+        )?,
+        CoreLibOutcome::Returned(None)
+    );
+
+    // 5. Fail-closed verification across EVERY managed RandomNumberGenerator & default HMACSHA* path
+    let mut failing_host = FailingEntropyHost::new();
+    let mut fail_ctx = CoreLibContext {
+        heap: &mut heap,
+        types: &types,
+        monitors: &monitors,
+        thread_id: ManagedThreadId::MAIN,
+        host: &mut failing_host,
+    };
+
+    let err = dispatch_static_method(
+        &mut fail_ctx,
+        "System.Security.Cryptography",
+        "RandomNumberGenerator",
+        "GetBytes",
+        &get_bytes_int_sig,
+        &[CoreValue::I32(32)],
+    )
+    .err();
+    assert_eq!(
+        err.map(|e| e.code()),
+        Some(forge_foundation::ERR_OS_ENTROPY_FAILED)
+    );
+
+    let untouched_arr = fail_ctx.heap.alloc_array_with_storage(
+        ArrayElementKind::U8,
+        forge_gc::ArrayStorage::U8(vec![0xA5u8; 32]),
+    )?;
+    let untouched_span = fail_ctx.heap.alloc_span(
+        TypeId::SPAN_OF_T,
+        false,
+        ArrayElementKind::U8,
+        forge_gc::SpanBacking::Array(untouched_arr),
+        0,
+        32,
+    )?;
+    let err = dispatch_static_method(
+        &mut fail_ctx,
+        "System.Security.Cryptography",
+        "RandomNumberGenerator",
+        "Fill",
+        &span_sig_static,
+        &[CoreValue::ObjectRef(untouched_span)],
+    )
+    .err();
+    assert_eq!(
+        err.map(|e| e.code()),
+        Some(forge_foundation::ERR_OS_ENTROPY_FAILED)
+    );
+    for i in 0..32 {
+        let (_, mv) = fail_ctx.heap.get_array_element(untouched_arr, i)?;
+        assert_eq!(mv, ManagedValue::I32(0xA5));
+    }
+
+    let err = dispatch_static_method(
+        &mut fail_ctx,
+        "System.Security.Cryptography",
+        "RandomNumberGenerator",
+        "GetInt32",
+        &get_int32_1_sig,
+        &[CoreValue::I32(100)],
+    )
+    .err();
+    assert_eq!(
+        err.map(|e| e.code()),
+        Some(forge_foundation::ERR_OS_ENTROPY_FAILED)
+    );
+
+    let err = dispatch_static_method(
+        &mut fail_ctx,
+        "System.Security.Cryptography",
+        "RandomNumberGenerator",
+        "GetInt32",
+        &get_int32_2_sig,
+        &[CoreValue::I32(-10), CoreValue::I32(10)],
+    )
+    .err();
+    assert_eq!(
+        err.map(|e| e.code()),
+        Some(forge_foundation::ERR_OS_ENTROPY_FAILED)
+    );
+
+    let err = dispatch_instance_method(
+        &mut fail_ctx,
+        "System.Security.Cryptography",
+        "RandomNumberGenerator",
+        "GetBytes",
+        &inst_arr_sig,
+        rng_val,
+        &[CoreValue::ObjectRef(untouched_arr)],
+    )
+    .err();
+    assert_eq!(
+        err.map(|e| e.code()),
+        Some(forge_foundation::ERR_OS_ENTROPY_FAILED)
+    );
+
+    let err = dispatch_instance_method(
+        &mut fail_ctx,
+        "System.Security.Cryptography",
+        "RandomNumberGenerator",
+        "GetBytes",
+        &inst_slice_sig,
+        rng_val,
+        &[
+            CoreValue::ObjectRef(untouched_arr),
+            CoreValue::I32(4),
+            CoreValue::I32(16),
+        ],
+    )
+    .err();
+    assert_eq!(
+        err.map(|e| e.code()),
+        Some(forge_foundation::ERR_OS_ENTROPY_FAILED)
+    );
+
+    let err = dispatch_instance_method(
+        &mut fail_ctx,
+        "System.Security.Cryptography",
+        "RandomNumberGenerator",
+        "GetBytes",
+        &inst_span_sig,
+        rng_val,
+        &[CoreValue::ObjectRef(untouched_span)],
+    )
+    .err();
+    assert_eq!(
+        err.map(|e| e.code()),
+        Some(forge_foundation::ERR_OS_ENTROPY_FAILED)
+    );
+
+    let empty_ctor_sig = sig(true, vec![], ElementType::Void);
+    for hmac_type in ["HMACSHA256", "HMACSHA384", "HMACSHA512"] {
+        let err = dispatch_newobj(
+            &mut fail_ctx,
+            "System.Security.Cryptography",
+            hmac_type,
+            &empty_ctor_sig,
+            &[],
+        )
+        .err();
+        assert_eq!(
+            err.map(|e| e.code()),
+            Some(forge_foundation::ERR_OS_ENTROPY_FAILED),
+            "{hmac_type}() default ctor must fail closed on OS CSPRNG error"
+        );
+    }
+
+    // Seeded non-cryptographic System.Random(int) stays strictly separate and deterministic
+    let seeded_ctor_sig = sig(true, vec![ElementType::I4], ElementType::Void);
+    let seeded = dispatch_newobj(
+        &mut fail_ctx,
+        "System",
+        "Random",
+        &seeded_ctor_sig,
+        &[CoreValue::I32(42)],
+    )?;
+    assert!(matches!(
+        seeded,
+        CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(_)))
+    ));
+    Ok(())
+}
+
+#[test]
+fn security_audit_f18_hmac_dispose_zeroizes_key_and_preserves_outputs() -> Result<()> {
+    let mut heap = GcHeap::new(GcPolicy::default());
+    let types = TypeTable::builtin_only();
+    let monitors = MonitorTable::new();
+    let mut host = TestHost::new(0);
+    let mut ctx = CoreLibContext {
+        heap: &mut heap,
+        types: &types,
+        monitors: &monitors,
+        thread_id: ManagedThreadId::MAIN,
+        host: &mut host,
+    };
+
+    let key_bytes = vec![0x5Au8; 64];
+    let key_arr = ctx
+        .heap
+        .alloc_array_with_storage(ArrayElementKind::U8, forge_gc::ArrayStorage::U8(key_bytes))?;
+    let ctor_sig = sig(
+        true,
+        vec![ElementType::SzArray(Box::new(ElementType::U1))],
+        ElementType::Void,
+    );
+    let dispose_sig = sig(true, vec![], ElementType::Void);
+
+    for hmac_type in ["HMACSHA256", "HMACSHA384", "HMACSHA512"] {
+        let CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(h_ref))) = dispatch_newobj(
+            &mut ctx,
+            "System.Security.Cryptography",
+            hmac_type,
+            &ctor_sig,
+            &[CoreValue::ObjectRef(key_arr)],
+        )?
+        else {
+            return Err(ForgeError::runtime(590, "expected HMAC object"));
+        };
+        assert_eq!(
+            dispatch_instance_method(
+                &mut ctx,
+                "System.Security.Cryptography",
+                hmac_type,
+                "Dispose",
+                &dispose_sig,
+                CoreValue::ObjectRef(h_ref),
+                &[],
+            )?,
+            CoreLibOutcome::Returned(None)
+        );
+        match ctx.heap.get(h_ref)? {
+            forge_gc::HeapObject::HmacSha256 { key, disposed }
+            | forge_gc::HeapObject::HmacSha384 { key, disposed }
+            | forge_gc::HeapObject::HmacSha512 { key, disposed } => {
+                assert!(*disposed, "{hmac_type} should be marked disposed");
+                assert!(
+                    key.iter().all(|&b| b == 0),
+                    "{hmac_type} key buffer should be zeroized on Dispose"
+                );
+            }
+            _ => return Err(ForgeError::runtime(590, "unexpected heap object")),
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn security_audit_f17_independent_rustcrypto_crosscheck() {
+    use hmac::{Hmac, KeyInit, Mac};
+    use sha2::{Digest, Sha256, Sha384, Sha512};
+
+    let msg_lengths: &[usize] = &[
+        0, 1, 31, 32, 55, 56, 63, 64, 65, 111, 112, 127, 128, 129, 256, 1000,
+    ];
+    let key_lengths: &[usize] = &[0, 1, 32, 63, 64, 65, 127, 128, 129, 200];
+
+    let make_pattern = |len: usize, seed: u8| -> Vec<u8> {
+        (0..len)
+            .map(|i| {
+                #[allow(clippy::cast_possible_truncation)]
+                let idx = (i as u8).wrapping_mul(31).wrapping_add(seed);
+                idx ^ seed.rotate_left(3)
+            })
+            .collect()
+    };
+
+    // 1. Cross-check SHA-256, SHA-384, SHA-512 across all block boundaries
+    for &len in msg_lengths {
+        let msg = make_pattern(len, 0x3A);
+
+        let ref256: [u8; 32] = Sha256::digest(&msg).into();
+        assert_eq!(
+            crate::sha256(&msg),
+            ref256,
+            "SHA-256 mismatch vs RustCrypto sha2 at len={len}"
+        );
+
+        let ref384: [u8; 48] = Sha384::digest(&msg).into();
+        assert_eq!(
+            crate::sha384(&msg),
+            ref384,
+            "SHA-384 mismatch vs RustCrypto sha2 at len={len}"
+        );
+
+        let ref512: [u8; 64] = Sha512::digest(&msg).into();
+        assert_eq!(
+            crate::sha512(&msg),
+            ref512,
+            "SHA-512 mismatch vs RustCrypto sha2 at len={len}"
+        );
+    }
+
+    // 2. Cross-check HMAC-SHA256, HMAC-SHA384, HMAC-SHA512 across all key & message boundaries
+    for &klen in key_lengths {
+        let key = make_pattern(klen, 0x7D);
+        for &mlen in msg_lengths {
+            let msg = make_pattern(mlen, 0xC5);
+
+            let Ok(mut ref_h256) = Hmac::<Sha256>::new_from_slice(&key) else {
+                unreachable!("HMAC-SHA256 accepts any key length");
+            };
+            ref_h256.update(&msg);
+            let expected256: [u8; 32] = ref_h256.finalize().into_bytes().into();
+            assert_eq!(
+                crate::hmac_sha256(&key, &msg),
+                expected256,
+                "HMAC-SHA256 mismatch vs RustCrypto hmac at klen={klen}, mlen={mlen}"
+            );
+
+            let Ok(mut ref_h384) = Hmac::<Sha384>::new_from_slice(&key) else {
+                unreachable!("HMAC-SHA384 accepts any key length");
+            };
+            ref_h384.update(&msg);
+            let expected384: [u8; 48] = ref_h384.finalize().into_bytes().into();
+            assert_eq!(
+                crate::hmac_sha384(&key, &msg),
+                expected384,
+                "HMAC-SHA384 mismatch vs RustCrypto hmac at klen={klen}, mlen={mlen}"
+            );
+
+            let Ok(mut ref_h512) = Hmac::<Sha512>::new_from_slice(&key) else {
+                unreachable!("HMAC-SHA512 accepts any key length");
+            };
+            ref_h512.update(&msg);
+            let expected512: [u8; 64] = ref_h512.finalize().into_bytes().into();
+            assert_eq!(
+                crate::hmac_sha512(&key, &msg),
+                expected512,
+                "HMAC-SHA512 mismatch vs RustCrypto hmac at klen={klen}, mlen={mlen}"
+            );
+        }
+    }
+}

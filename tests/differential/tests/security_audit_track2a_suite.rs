@@ -861,3 +861,120 @@ fn f13_pbkdf2_zero_and_negative_output_length_matches_dotnet10() -> Result<()> {
     }
     Ok(())
 }
+
+const F14_RNG_AND_RANDOM_SEPARATION_CS: &str = r#"using System;
+using System.Security.Cryptography;
+
+namespace AuditTrack2BF14
+{
+    public static class Program
+    {
+        public static int Main()
+        {
+            int mask = 0;
+
+            // 1. Static GetBytes across boundary lengths
+            byte[] b0 = RandomNumberGenerator.GetBytes(0);
+            byte[] b1 = RandomNumberGenerator.GetBytes(1);
+            byte[] b16 = RandomNumberGenerator.GetBytes(16);
+            byte[] b32a = RandomNumberGenerator.GetBytes(32);
+            byte[] b32b = RandomNumberGenerator.GetBytes(32);
+            byte[] b64 = RandomNumberGenerator.GetBytes(64);
+            if (b0.Length == 0 && b1.Length == 1 && b16.Length == 16 && b32a.Length == 32 && b64.Length == 64)
+            {
+                mask |= 1 << 0;
+            }
+            bool diff = false;
+            for (int i = 0; i < 32; i++)
+            {
+                if (b32a[i] != b32b[i]) { diff = true; break; }
+            }
+            if (diff) mask |= 1 << 1;
+
+            // 2. Fill(Span<byte>)
+            byte[] fillBuf = new byte[32];
+            RandomNumberGenerator.Fill(fillBuf.AsSpan());
+            bool anyNonZero = false;
+            for (int i = 0; i < fillBuf.Length; i++)
+            {
+                if (fillBuf[i] != 0) { anyNonZero = true; break; }
+            }
+            if (anyNonZero) mask |= 1 << 2;
+
+            // 3. GetInt32(int) and GetInt32(int, int) bounds + exceptions
+            bool int32Ok = RandomNumberGenerator.GetInt32(1) == 0 && RandomNumberGenerator.GetInt32(7, 8) == 7;
+            for (int i = 0; i < 16; i++)
+            {
+                int v1 = RandomNumberGenerator.GetInt32(50);
+                int v2 = RandomNumberGenerator.GetInt32(-20, 20);
+                if (v1 < 0 || v1 >= 50 || v2 < -20 || v2 >= 20) int32Ok = false;
+            }
+            if (int32Ok) mask |= 1 << 3;
+
+            try { _ = RandomNumberGenerator.GetInt32(0); }
+            catch (ArgumentOutOfRangeException) { mask |= 1 << 4; }
+
+            try { _ = RandomNumberGenerator.GetInt32(5, 5); }
+            catch (ArgumentException) { mask |= 1 << 5; }
+
+            // 4. Instance Create(), GetBytes overloads, and using Dispose()
+            byte[] inst1 = new byte[32];
+            byte[] inst2 = new byte[24];
+            byte[] inst3 = new byte[16];
+            using (var rng = RandomNumberGenerator.Create())
+            {
+                rng.GetBytes(inst1);
+                rng.GetBytes(inst2, 4, 16);
+                rng.GetBytes(inst3.AsSpan());
+            }
+            bool sliceUntouched = inst2[0] == 0 && inst2[1] == 0 && inst2[2] == 0 && inst2[3] == 0
+                && inst2[20] == 0 && inst2[21] == 0 && inst2[22] == 0 && inst2[23] == 0;
+            bool sliceFilled = false;
+            for (int i = 4; i < 20; i++)
+            {
+                if (inst2[i] != 0) { sliceFilled = true; break; }
+            }
+            if (sliceUntouched && sliceFilled) mask |= 1 << 6;
+
+            // 5. Default HMACSHA256/384/512 key generation uses OS CSPRNG
+            using var h256 = new HMACSHA256();
+            using var h384 = new HMACSHA384();
+            using var h512 = new HMACSHA512();
+            if (h256.Key.Length == 64 && h384.Key.Length == 128 && h512.Key.Length == 128)
+            {
+                mask |= 1 << 7;
+            }
+
+            // 6. Deterministic System.Random(seed) stays distinct from cryptographic RNG
+            var rA = new Random(1337);
+            var rB = new Random(1337);
+            if (rA.Next(1000) == rB.Next(1000) && rA.Next(1000) == rB.Next(1000))
+            {
+                mask |= 1 << 8;
+            }
+
+            Console.WriteLine("f14_mask=" + mask);
+            return mask == ((1 << 9) - 1) ? 0 : 1;
+        }
+    }
+}
+"#;
+
+#[test]
+fn f14_managed_rng_overloads_and_random_separation_matches_dotnet10() -> Result<()> {
+    let runner = DifferentialRunner::new();
+    for config in BuildConfiguration::all() {
+        let outcome = runner.compare_csharp_source(
+            "AuditF14Rng",
+            F14_RNG_AND_RANDOM_SEPARATION_CS,
+            config,
+        )?;
+        assert!(
+            outcome.matched,
+            "F-14 RNG differential mismatch ({config:?}): dotnet={:?}, forge={:?}",
+            outcome.dotnet_stdout, outcome.forge_stdout
+        );
+        assert_eq!(outcome.forge_stdout.trim(), "f14_mask=511");
+    }
+    Ok(())
+}

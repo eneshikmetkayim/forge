@@ -124,9 +124,9 @@ pub use compression::{
     inflate_raw,
 };
 pub use crypto::{
-    CryptoHashKind, dispatch_random_generic_instance, fixed_time_equals, hkdf_derive_key,
-    hkdf_expand, hkdf_extract, hmac_sha256, hmac_sha384, hmac_sha512, pbkdf2, sha256, sha384,
-    sha512,
+    CryptoHashKind, dispatch_random_generic_instance, fill_secure_random_bytes,
+    fill_secure_random_bytes_with_entropy, fixed_time_equals, hkdf_derive_key, hkdf_expand,
+    hkdf_extract, hmac_sha256, hmac_sha384, hmac_sha512, pbkdf2, sha256, sha384, sha512,
 };
 pub use datetime::{
     MAX_DATETIME_TICKS, MIN_DATETIME_TICKS, UNIX_EPOCH_TICKS, format_datetime, format_timespan,
@@ -716,6 +716,15 @@ pub trait CoreLibHost {
     fn resource_limits(&self) -> CoreLibResourceLimits {
         CoreLibResourceLimits::default()
     }
+
+    /// Returns the active operating-system CSPRNG entropy provider used by cryptographic
+    /// `CoreLib` intrinsics (`RandomNumberGenerator`, default `HMACSHA*` key generation).
+    ///
+    /// Defaults to [`forge_foundation::OsEntropySource`]; custom implementations are
+    /// intended for fail-closed error-propagation tests.
+    fn entropy_source(&self) -> &dyn forge_foundation::EntropySource {
+        &forge_foundation::OsEntropySource
+    }
 }
 
 /// Mutable execution context passed to `CoreLib` intrinsic handlers.
@@ -739,6 +748,10 @@ impl CoreLibContext<'_> {
 
     pub(crate) fn resource_limits(&self) -> CoreLibResourceLimits {
         self.host.resource_limits()
+    }
+
+    pub(crate) fn entropy_source(&self) -> &dyn forge_foundation::EntropySource {
+        self.host.entropy_source()
     }
 
     /// Reads the current [`CoreValue`] stored at `target` (local, argument, or instance field).
