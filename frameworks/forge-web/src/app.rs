@@ -23,6 +23,7 @@ use forge_telemetry::{TelemetryConfig, TelemetryProvider};
 use tower::{Layer, Service, ServiceBuilder};
 
 use crate::context::RequestContext;
+use crate::etag::ETagMiddleware;
 use crate::health::{
     HEALTH_LIVE_PATH, HEALTH_READY_PATH, HealthCheck, HealthRegistry, evaluate_health_report,
 };
@@ -52,6 +53,7 @@ pub struct WebAppBuilder {
     cors_middleware: Option<CorsMiddleware>,
     body_limit_middleware: Option<BodyLimitMiddleware>,
     rate_limiter_middleware: Option<RateLimiterMiddleware>,
+    etag_middleware: Option<ETagMiddleware>,
     request_id_prefix: Option<String>,
     drain_timeout: Option<Duration>,
 }
@@ -185,6 +187,16 @@ impl WebAppBuilder {
         self.route(Method::DELETE, pattern, handler)
     }
 
+    /// Registers a `HEAD` route handler for `pattern`.
+    #[must_use]
+    pub fn head<F, Fut>(self, pattern: impl Into<String>, handler: F) -> Self
+    where
+        F: Fn(RequestContext) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<HttpResponse>> + Send + 'static,
+    {
+        self.route(Method::HEAD, pattern, handler)
+    }
+
     /// Registers a [`HealthCheck`] implementation evaluated by the health
     /// endpoint configured via [`Self::add_health_endpoint`] and readiness
     /// probes configured via [`Self::add_health_probes`] / [`Self::add_readiness_endpoint`].
@@ -288,6 +300,22 @@ impl WebAppBuilder {
     #[must_use]
     pub fn with_rate_limiter(mut self, middleware: RateLimiterMiddleware) -> Self {
         self.rate_limiter_middleware = Some(middleware);
+        self
+    }
+
+    /// Attaches an [`ETagMiddleware`] automatically computing strong (`weak = false`)
+    /// or weak (`weak = true`) `ETag` headers and returning `304 Not Modified` on
+    /// matching `GET`/`HEAD` `If-None-Match` requests.
+    #[must_use]
+    pub const fn with_etag(mut self, weak: bool) -> Self {
+        self.etag_middleware = Some(ETagMiddleware::new(weak));
+        self
+    }
+
+    /// Attaches a pre-constructed [`ETagMiddleware`].
+    #[must_use]
+    pub const fn with_etag_middleware(mut self, middleware: ETagMiddleware) -> Self {
+        self.etag_middleware = Some(middleware);
         self
     }
 
@@ -412,6 +440,7 @@ impl WebAppBuilder {
             cors_middleware: self.cors_middleware,
             body_limit_middleware: self.body_limit_middleware,
             rate_limiter_middleware: self.rate_limiter_middleware,
+            etag_middleware: self.etag_middleware,
             request_id_prefix: self.request_id_prefix,
             drain_timeout: self.drain_timeout,
         })
@@ -442,6 +471,7 @@ pub struct WebApp {
     cors_middleware: Option<CorsMiddleware>,
     body_limit_middleware: Option<BodyLimitMiddleware>,
     rate_limiter_middleware: Option<RateLimiterMiddleware>,
+    etag_middleware: Option<ETagMiddleware>,
     request_id_prefix: Option<String>,
     drain_timeout: Option<Duration>,
 }
@@ -501,6 +531,7 @@ impl WebApp {
             .layer(OptionalLayer::new(self.cors_middleware))
             .layer(OptionalLayer::new(self.body_limit_middleware))
             .layer(OptionalLayer::new(self.rate_limiter_middleware))
+            .layer(OptionalLayer::new(self.etag_middleware))
             .service(router_service);
 
         let handle = server.spawn(service, self.shutdown_token.clone());
@@ -985,6 +1016,109 @@ mod tests {
                 .iter()
                 .any(|s| s.name == "GET /api/fail" && s.status_error.is_some())
         );
+        telemetry.shutdown()?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn web_app_serves_422_validation_problem_details_and_304_etag_caching() -> Result<()> {
+        use crate::{CONTENT_TYPE_PROBLEM_JSON, ValidationProblemDetails};
+
+        #[derive(Deserialize)]
+        struct RegisterRequest {
+            email: String,
+            age: u32,
+        }
+
+        let app = WebAppBuilder::new()
+            .with_in_memory_telemetry()
+            .with_etag(false)
+            .post("/api/register", |ctx: RequestContext| async move {
+                let body: RegisterRequest = ctx.json()?;
+                let mut problem = ValidationProblemDetails::new("Request validation failed")
+                    .with_instance(ctx.path());
+                if body.email.trim().is_empty() || !body.email.contains('@') {
+                    problem.add_field_error("email", "must be a valid email address");
+                }
+                if body.age < 18 {
+                    problem.add_field_error("age", "must be at least 18");
+                }
+                if !problem.is_empty() {
+                    return problem.into_response();
+                }
+                HttpResponse::json(StatusCode::CREATED, &serde_json::json!({ "ok": true }))
+            })
+            .get("/api/catalog", |_ctx: RequestContext| async {
+                let resp = HttpResponse::json(
+                    StatusCode::OK,
+                    &serde_json::json!({ "version": 1, "items": ["forge", "clr"] }),
+                )?;
+                resp.try_with_header("cache-control", "public, max-age=120")
+            })
+            .build()?;
+
+        let running = app.bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
+        let addr = running.addr();
+
+        // 1. 422 ValidationProblemDetails over real loopback HTTP
+        let invalid_req = HttpRequest::post_json(
+            "/api/register",
+            &serde_json::json!({ "email": "", "age": 14 }),
+        )?;
+        let invalid_resp = send_http1_request(addr, invalid_req).await?;
+        assert_eq!(invalid_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            invalid_resp.header("content-type"),
+            Some(CONTENT_TYPE_PROBLEM_JSON)
+        );
+        let details: ValidationProblemDetails = invalid_resp.json_body()?;
+        assert_eq!(details.status, 422);
+        assert_eq!(details.title, "Request validation failed");
+        assert_eq!(details.instance.as_deref(), Some("/api/register"));
+        assert_eq!(
+            details.errors.get("email"),
+            Some(&vec!["must be a valid email address".to_owned()])
+        );
+        assert_eq!(
+            details.errors.get("age"),
+            Some(&vec!["must be at least 18".to_owned()])
+        );
+
+        // 2. Unconditional GET -> 200 OK with deterministic ETag + Cache-Control
+        let first_get = send_http1_request(addr, HttpRequest::get("/api/catalog")?).await?;
+        assert_eq!(first_get.status(), StatusCode::OK);
+        assert_eq!(
+            first_get.header("cache-control"),
+            Some("public, max-age=120")
+        );
+        let etag = first_get
+            .header("etag")
+            .ok_or_else(|| ForgeError::foundation(795, "missing ETag header"))?
+            .to_owned();
+        assert!(etag.starts_with('"') && etag.ends_with('"'));
+        let payload: serde_json::Value = first_get.json_body()?;
+        assert_eq!(payload["version"], 1);
+
+        // 3. Conditional GET with matching weak ETag in comma-separated list -> 304 Not Modified
+        let cond_header = format!("\"stale-tag\", W/{etag}");
+        let cond_req =
+            HttpRequest::get("/api/catalog")?.try_with_header("if-none-match", &cond_header)?;
+        let not_mod = send_http1_request(addr, cond_req).await?;
+        assert_eq!(not_mod.status(), StatusCode::NOT_MODIFIED);
+        assert!(not_mod.body().is_empty());
+        assert_eq!(not_mod.header("etag"), Some(etag.as_str()));
+        assert_eq!(not_mod.header("cache-control"), Some("public, max-age=120"));
+
+        // 4. Conditional GET with non-matching If-None-Match -> 200 OK with full body
+        let miss_req = HttpRequest::get("/api/catalog")?
+            .try_with_header("if-none-match", "\"different-etag\"")?;
+        let miss_resp = send_http1_request(addr, miss_req).await?;
+        assert_eq!(miss_resp.status(), StatusCode::OK);
+        assert!(!miss_resp.body().is_empty());
+        assert_eq!(miss_resp.header("etag"), Some(etag.as_str()));
+
+        let telemetry = running.telemetry().clone();
+        running.shutdown().await?;
         telemetry.shutdown()?;
         Ok(())
     }

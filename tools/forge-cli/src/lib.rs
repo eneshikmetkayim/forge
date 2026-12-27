@@ -14,6 +14,10 @@
 //!   and managed `.NET` (`dotnet build`) project builds with structured artifact reporting.
 //! - `forge test [--path <dir>] [--release] [--json]` — auto-detected Rust-native (`cargo test`)
 //!   and managed `.NET` (`dotnet test`) test execution with structured summaries.
+//! - `forge check [--path <dir>] [--json]` — auto-detected formatting/lint verification
+//!   (`cargo fmt --check` + `cargo clippy --all-targets -- -D warnings`, or `dotnet build --no-incremental --warnaserror`).
+//! - `forge bench [--smoke] [--filter <pattern>] [--warmup <n>] [--iterations <n>] [--json]` —
+//!   reproducible `ForgeCLR` Tier 0 vs Tier 1 vs Tier 2 x64 JIT benchmark execution via `forge-bench`.
 //!
 //! # Examples
 //!
@@ -35,6 +39,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod bench;
 pub mod cli;
 pub mod compat;
 pub mod doctor;
@@ -46,10 +51,14 @@ pub mod workflow;
 use forge_foundation::{ForgeError, Result};
 use serde::Serialize;
 
+pub use bench::{
+    BenchCommandPlan, BenchReport, find_bench_workspace_root_from, format_bench_text,
+    looks_like_bench_workspace, plan_bench_command, resolve_bench_workspace_root, run_bench,
+};
 pub use cli::{
-    BuildCliOptions, Command, CompatOptions, DoctorOptions, HelpTopic, InspectCliOptions,
-    NewAction, NewCreateOptions, RunCliOptions, TestCliOptions, parse_args, render_help,
-    render_version,
+    BenchCliOptions, BuildCliOptions, CheckCliOptions, Command, CompatOptions, DoctorOptions,
+    HelpTopic, InspectCliOptions, NewAction, NewCreateOptions, RunCliOptions, TestCliOptions,
+    parse_args, render_help, render_version,
 };
 pub use compat::{CompatReport, CompatibilityTierReport, build_compat_report, format_compat_text};
 pub use doctor::{
@@ -72,9 +81,10 @@ pub use templates::{
     scaffold_project,
 };
 pub use workflow::{
-    BuildReport, DetectedProject, ProjectKind, TestReport, WorkflowAction, WorkflowCommandPlan,
-    detect_project, discover_build_artifacts, format_build_text, format_test_text,
-    plan_workflow_command, run_build, run_test, summarize_test_output,
+    BuildReport, CheckReport, CheckStepPlan, CheckStepReport, DetectedProject, ProjectKind,
+    TestReport, WorkflowAction, WorkflowCommandPlan, detect_project, discover_build_artifacts,
+    format_build_text, format_check_text, format_test_text, plan_check_commands,
+    plan_workflow_command, run_build, run_check, run_test, summarize_test_output,
 };
 
 /// Result of executing a parsed [`Command`].
@@ -110,28 +120,11 @@ pub fn execute_command(command: Command) -> Result<CommandOutput> {
     match command {
         Command::Help(topic) => Ok(CommandOutput::ok(render_help(topic))),
         Command::Version => Ok(CommandOutput::ok(render_version())),
-        Command::Doctor(opts) => {
-            let report = run_doctor();
-            let text = if opts.json {
-                to_pretty_json(&report)?
-            } else {
-                format_doctor_text(&report)
-            };
-            Ok(CommandOutput::ok(text))
-        }
-        Command::Compat(opts) => {
-            let report = build_compat_report();
-            let text = if opts.json {
-                to_pretty_json(&report)?
-            } else {
-                format_compat_text(&report)
-            };
-            Ok(CommandOutput::ok(text))
-        }
+        Command::Doctor(opts) => render_ok(&run_doctor(), opts.json, format_doctor_text),
+        Command::Compat(opts) => render_ok(&build_compat_report(), opts.json, format_compat_text),
         Command::Inspect(opts) => {
             let text = if opts.json {
-                let report = inspect_structured(&opts.path, opts.disasm)?;
-                to_pretty_json(&report)?
+                to_pretty_json(&inspect_structured(&opts.path, opts.disasm)?)?
             } else {
                 inspect_text(&opts.path, opts.disasm)?
             };
@@ -141,10 +134,9 @@ pub fn execute_command(command: Command) -> Result<CommandOutput> {
             if opts.json {
                 let report = run_buffered(&opts.path, opts.config, opts.execution_mode)?;
                 let exit_code = report.exit_code;
-                let text = to_pretty_json(&report)?;
                 Ok(CommandOutput {
                     exit_code,
-                    stdout: text,
+                    stdout: to_pretty_json(&report)?,
                 })
             } else {
                 let outcome = run_streaming(&opts.path, opts.config, opts.execution_mode)?;
@@ -155,50 +147,50 @@ pub fn execute_command(command: Command) -> Result<CommandOutput> {
             }
         }
         Command::New(NewAction::List { json }) => {
-            let report = list_templates();
-            let text = if json {
-                to_pretty_json(&report)?
-            } else {
-                format_template_list_text(&report)
-            };
-            Ok(CommandOutput::ok(text))
+            render_ok(&list_templates(), json, format_template_list_text)
         }
         Command::New(NewAction::Create(opts)) => {
-            let report = scaffold_project(&opts)?;
-            let text = if opts.json {
-                to_pretty_json(&report)?
-            } else {
-                format_scaffold_text(&report)
-            };
-            Ok(CommandOutput::ok(text))
+            render_ok(&scaffold_project(&opts)?, opts.json, format_scaffold_text)
         }
         Command::Build(opts) => {
             let report = run_build(&opts)?;
-            let exit_code = report.exit_code;
-            let text = if opts.json {
-                to_pretty_json(&report)?
-            } else {
-                format_build_text(&report)
-            };
-            Ok(CommandOutput {
-                exit_code,
-                stdout: text,
-            })
+            render_with_code(&report, report.exit_code, opts.json, format_build_text)
         }
         Command::Test(opts) => {
             let report = run_test(&opts)?;
-            let exit_code = report.exit_code;
-            let text = if opts.json {
-                to_pretty_json(&report)?
-            } else {
-                format_test_text(&report)
-            };
-            Ok(CommandOutput {
-                exit_code,
-                stdout: text,
-            })
+            render_with_code(&report, report.exit_code, opts.json, format_test_text)
+        }
+        Command::Check(opts) => {
+            let report = run_check(&opts)?;
+            render_with_code(&report, report.exit_code, opts.json, format_check_text)
+        }
+        Command::Bench(opts) => {
+            let report = run_bench(&opts)?;
+            render_with_code(&report, report.exit_code, opts.json, format_bench_text)
         }
     }
+}
+
+fn render_ok<T: Serialize>(
+    report: &T,
+    json: bool,
+    format_text: fn(&T) -> String,
+) -> Result<CommandOutput> {
+    render_with_code(report, 0, json, format_text)
+}
+
+fn render_with_code<T: Serialize>(
+    report: &T,
+    exit_code: i32,
+    json: bool,
+    format_text: fn(&T) -> String,
+) -> Result<CommandOutput> {
+    let stdout = if json {
+        to_pretty_json(report)?
+    } else {
+        format_text(report)
+    };
+    Ok(CommandOutput { exit_code, stdout })
 }
 
 fn to_pretty_json<T: Serialize>(value: &T) -> Result<String> {

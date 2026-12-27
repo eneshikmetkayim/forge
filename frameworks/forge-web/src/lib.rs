@@ -58,13 +58,19 @@
 
 pub mod app;
 pub mod context;
+pub mod etag;
 pub mod health;
 pub mod router;
+pub mod validation;
 
 use forge_foundation::{ErrorCode, ErrorDomain};
 
 pub use app::{RunningWebApp, WebApp, WebAppBuilder};
 pub use context::RequestContext;
+pub use etag::{
+    ETag, ETagMiddleware, ETagService, etag_matches_if_none_match, with_etag_response,
+    with_explicit_etag_response,
+};
 pub use forge_http::{
     BodyLimitMiddleware, ClientKeyExtractor, CorsMiddleware, CorsPolicy, CorsPolicyBuilder,
     HttpRequest, HttpResponse, ManualRateLimitClock, Method, ProblemDetails, REQUEST_ID_HEADER,
@@ -76,6 +82,9 @@ pub use health::{
     HealthRegistry, HealthReport, HealthStatus,
 };
 pub use router::{BoxHandler, Router, WebFuture};
+pub use validation::{
+    CONTENT_TYPE_PROBLEM_JSON, VALIDATION_PROBLEM_TYPE, ValidationProblemDetails,
+};
 
 /// Error code for an invalid route pattern (for example missing leading `/`).
 pub const ERR_WEB_INVALID_ROUTE: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 700);
@@ -85,3 +94,5 @@ pub const ERR_WEB_DUPLICATE_ROUTE: ErrorCode = ErrorCode::new(ErrorDomain::Found
 pub const ERR_WEB_MISSING_PARAM: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 702);
 /// Error code for web server startup or lifecycle failures.
 pub const ERR_WEB_SERVER_START: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 703);
+/// Error code for malformed RFC 9110 `ETag` syntax.
+pub const ERR_WEB_INVALID_ETAG: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 704);

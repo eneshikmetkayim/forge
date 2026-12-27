@@ -156,6 +156,16 @@ impl Router {
         self.route(Method::DELETE, pattern, handler)
     }
 
+    /// Registers a `HEAD` handler for `pattern`.
+    #[must_use]
+    pub fn head<F, Fut>(self, pattern: impl Into<String>, handler: F) -> Self
+    where
+        F: Fn(RequestContext) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<HttpResponse>> + Send + 'static,
+    {
+        self.route(Method::HEAD, pattern, handler)
+    }
+
     /// Appends all routes from `other` into this router.
     #[must_use]
     pub fn merge(mut self, other: Self) -> Self {

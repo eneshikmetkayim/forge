@@ -82,7 +82,7 @@ impl TemplateKind {
                 "Minimal .NET 10.0 C# console project (classes, interfaces, List<T>, try/finally) runnable on ForgeCLR"
             }
             Self::NativeService => {
-                "Rust-native service using forge-config, forge-logging, forge-di, and forge-hosting"
+                "Rust-native supervised service using OptionsMonitor, SupervisedHost/RestartPolicy, and redacted JSON logging"
             }
             Self::NativeWeb => {
                 "Rust-native HTTP web service with /health/live, /health/ready, CorsPolicy, forge-web, forge-http, and forge-telemetry"
@@ -594,21 +594,27 @@ namespace {project_name}
     ]
 }
 
-const NATIVE_SERVICE_MAIN_TEMPLATE: &str = r##"//! Rust-native FORGE service scaffolded via `forge new native-service`.
+const NATIVE_SERVICE_MAIN_TEMPLATE: &str = r##"//! Rust-native FORGE supervised service scaffolded via `forge new native-service`.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+use std::collections::BTreeMap;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use forge_config::REDACTED_VALUE;
+use forge_config::{ERR_OPTIONS_VALIDATION, OptionsMonitor, REDACTED_VALUE};
 use forge_di::ServiceProvider;
-use forge_foundation::Result;
-use forge_hosting::{BackgroundService, BoxFuture, HostBuilder, ServiceContext, ctrl_c_trigger};
-use forge_logging::{LogConfig, LogFormat, LogLevel};
+use forge_foundation::{ForgeError, Result};
+use forge_hosting::{
+    BackgroundService, BoxFuture, RestartPolicy, ServiceContext, SupervisedHostBuilder,
+    ctrl_c_trigger,
+};
+use forge_logging::{
+    CapturedLog, LogConfig, LogCorrelation, LogFormat, LogLevel, format_json_log_line,
+};
 use serde::Deserialize;
 
 const DEFAULT_CONFIG_JSON: &str = r#"{
@@ -629,9 +635,20 @@ struct ServiceSettings {
     tick_interval_ms: u64,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-struct AppSettings {
-    service: ServiceSettings,
+fn validate_service_settings(settings: &ServiceSettings) -> Result<()> {
+    if settings.name.trim().is_empty() {
+        return Err(ForgeError::new(
+            ERR_OPTIONS_VALIDATION,
+            "service.name must not be empty",
+        ));
+    }
+    if settings.tick_interval_ms < 50 {
+        return Err(ForgeError::new(
+            ERR_OPTIONS_VALIDATION,
+            "service.tick_interval_ms must be at least 50ms",
+        ));
+    }
+    Ok(())
 }
 
 struct HeartbeatCounter {
@@ -655,7 +672,7 @@ impl HeartbeatCounter {
 }
 
 struct HeartbeatWorker {
-    interval: Duration,
+    options: Arc<OptionsMonitor<ServiceSettings>>,
     counter: Arc<HeartbeatCounter>,
 }
 
@@ -666,16 +683,27 @@ impl BackgroundService for HeartbeatWorker {
 
     fn run(&self, ctx: ServiceContext) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
-            let mut ticker = tokio::time::interval(self.interval);
             loop {
+                let settings = self.options.current();
+                let interval = Duration::from_millis(settings.tick_interval_ms);
                 tokio::select! {
                     () = ctx.shutdown_token().cancelled() => {
-                        tracing::info!(ticks = self.counter.total(), "heartbeat worker stopped");
+                        tracing::info!(
+                            service = %settings.name,
+                            ticks = self.counter.total(),
+                            "heartbeat worker stopped"
+                        );
                         return Ok(());
                     }
-                    _ = ticker.tick() => {
+                    () = tokio::time::sleep(interval) => {
                         let tick = self.counter.increment();
-                        tracing::info!(tick, "heartbeat tick processed");
+                        tracing::info!(
+                            service = %settings.name,
+                            environment = %settings.environment,
+                            generation = self.options.generation(),
+                            tick,
+                            "heartbeat tick processed"
+                        );
                     }
                 }
             }
@@ -683,12 +711,12 @@ impl BackgroundService for HeartbeatWorker {
     }
 }
 
-fn resolve_settings(sp: &ServiceProvider) -> Result<Arc<AppSettings>> {
-    sp.resolve::<AppSettings>()
+fn resolve_options_monitor(sp: &ServiceProvider) -> Result<Arc<OptionsMonitor<ServiceSettings>>> {
+    sp.resolve::<OptionsMonitor<ServiceSettings>>()
 }
 
 async fn run_service() -> Result<()> {
-    let mut host = HostBuilder::new()
+    let mut host = SupervisedHostBuilder::new()
         .configure(|cfg| {
             cfg.add_json_str(DEFAULT_CONFIG_JSON)
                 .add_env_prefix("FORGE_")
@@ -699,23 +727,40 @@ async fn run_service() -> Result<()> {
                 .with_format(LogFormat::Compact),
         )
         .try_configure_services(|services, cfg| {
-            let settings: AppSettings = cfg.bind()?;
-            services.add_singleton_instance(Arc::new(settings));
+            let monitor = OptionsMonitor::<ServiceSettings>::from_config_section(
+                cfg,
+                "service",
+                validate_service_settings,
+            )?;
+            services.add_singleton_instance(Arc::new(monitor));
             services.add_singleton_instance(Arc::new(HeartbeatCounter::new()));
             Ok(())
         })
-        .add_hosted_service(|sp| {
-            let settings = resolve_settings(sp)?;
-            let counter = sp.resolve::<HeartbeatCounter>()?;
-            Ok(HeartbeatWorker {
-                interval: Duration::from_millis(settings.service.tick_interval_ms),
-                counter,
-            })
-        })
+        .add_worker(
+            RestartPolicy::OnFailure {
+                max_restarts: 3,
+                backoff_ms: 250,
+            },
+            |sp| {
+                let options = resolve_options_monitor(sp)?;
+                let counter = sp.resolve::<HeartbeatCounter>()?;
+                Ok(HeartbeatWorker { options, counter })
+            },
+        )
         .with_shutdown_timeout(Duration::from_secs(3))
         .build()?;
 
-    let settings = resolve_settings(host.services())?;
+    let monitor = resolve_options_monitor(host.services())?;
+    let _reload_subscription = monitor.on_change(|updated, generation| {
+        tracing::info!(
+            service = %updated.name,
+            tick_interval_ms = updated.tick_interval_ms,
+            generation,
+            "live options snapshot reloaded"
+        );
+    });
+
+    let settings = monitor.current();
     let redacted_key = host
         .config()
         .redacted_summary()
@@ -723,18 +768,25 @@ async fn run_service() -> Result<()> {
         .cloned()
         .unwrap_or_else(|| String::from(REDACTED_VALUE));
 
-    tracing::info!(
-        service = %settings.service.name,
-        environment = %settings.service.environment,
-        api_key = %redacted_key,
-        "starting native service (press Ctrl+C to stop)"
-    );
+    let mut startup_fields = BTreeMap::new();
+    startup_fields.insert(String::from("environment"), settings.environment.clone());
+    startup_fields.insert(String::from("api_key"), redacted_key);
+    let startup_log = CapturedLog {
+        level: LogLevel::Info,
+        target: String::from("__PKG_NAME__"),
+        message: String::from("starting supervised native service (press Ctrl+C to stop)"),
+        fields: startup_fields,
+    };
+    let correlation = LogCorrelation::new().with_service(settings.name.clone());
+    let structured_line = format_json_log_line(&startup_log, &correlation);
+    tracing::info!(json_log = %structured_line, "service startup envelope ready");
 
     let report = host.run_until_shutdown(ctrl_c_trigger()).await?;
     tracing::info!(
-        services = ?report.started_services(),
+        startup_order = ?report.startup_order(),
+        shutdown_order = ?report.shutdown_order(),
         clean = report.completed_cleanly(),
-        "native service exited"
+        "supervised native service exited"
     );
     Ok(())
 }
@@ -1181,6 +1233,12 @@ mod tests {
                 }
             }
         }
+
+        let service_main = &all_files[1][1].1;
+        assert!(service_main.contains("OptionsMonitor"));
+        assert!(service_main.contains("SupervisedHostBuilder"));
+        assert!(service_main.contains("RestartPolicy"));
+        assert!(service_main.contains("format_json_log_line"));
 
         let web_main = &all_files[2][1].1;
         assert!(web_main.contains("HealthRegistry"));

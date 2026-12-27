@@ -26,6 +26,10 @@ pub enum HelpTopic {
     Build,
     /// `forge test` help.
     Test,
+    /// `forge check` help.
+    Check,
+    /// `forge bench` help.
+    Bench,
 }
 
 /// Options for `forge doctor`.
@@ -138,6 +142,39 @@ impl Default for TestCliOptions {
     }
 }
 
+/// Options for `forge check [--path <dir>] [--json]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckCliOptions {
+    /// Target project directory (defaults to `.`).
+    pub path: PathBuf,
+    /// Emit deterministic JSON output.
+    pub json: bool,
+}
+
+impl Default for CheckCliOptions {
+    fn default() -> Self {
+        Self {
+            path: PathBuf::from("."),
+            json: false,
+        }
+    }
+}
+
+/// Options for `forge bench [--smoke] [--filter <pattern>] [--warmup <n>] [--iterations <n>] [--json]`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BenchCliOptions {
+    /// Use compact benchmark inputs and low iteration counts for fast smoke runs.
+    pub smoke: bool,
+    /// Optional substring filter matching benchmark kernel names.
+    pub filter: Option<String>,
+    /// Optional untimed warmup iteration count override.
+    pub warmup: Option<usize>,
+    /// Optional timed iteration count override (must be >= 1 when specified).
+    pub iterations: Option<usize>,
+    /// Emit deterministic JSON output.
+    pub json: bool,
+}
+
 /// Parsed top-level `forge` CLI command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
@@ -159,10 +196,13 @@ pub enum Command {
     Build(BuildCliOptions),
     /// Auto-detect and test a Rust-native (`Cargo.toml`) or managed `.NET` (`*.csproj`) project.
     Test(TestCliOptions),
+    /// Auto-detect and lint/format-check a Rust-native (`Cargo.toml`) or managed `.NET` (`*.csproj`) project.
+    Check(CheckCliOptions),
+    /// Run the `ForgeCLR` Tier 0 vs Tier 1 vs Tier 2 x64 JIT benchmark suite (`forge-bench`).
+    Bench(BenchCliOptions),
 }
 
-const TOP_USAGE: &str =
-    "usage: forge <doctor|compat|new|build|test|inspect|run|help> [options] | forge --version";
+const TOP_USAGE: &str = "usage: forge <doctor|compat|new|build|test|check|bench|inspect|run|help> [options] | forge --version";
 
 /// Parses command-line arguments (excluding `argv[0]`) into a typed [`Command`].
 ///
@@ -191,6 +231,8 @@ where
         "new" => parse_new_args(rest),
         "build" => parse_build_args(rest),
         "test" => parse_test_args(rest),
+        "check" => parse_check_args(rest),
+        "bench" => parse_bench_args(rest),
         other => Err(
             ForgeError::tooling(700, format!("unrecognized command or option: {other}"))
                 .with_context(TOP_USAGE),
@@ -209,14 +251,18 @@ fn parse_help_args(args: &[String]) -> Result<Command> {
             "new" => Ok(Command::Help(HelpTopic::New)),
             "build" => Ok(Command::Help(HelpTopic::Build)),
             "test" => Ok(Command::Help(HelpTopic::Test)),
+            "check" => Ok(Command::Help(HelpTopic::Check)),
+            "bench" => Ok(Command::Help(HelpTopic::Bench)),
             other => Err(
-                ForgeError::tooling(701, format!("unknown help topic: {other}"))
-                    .with_context("valid topics: doctor, compat, new, build, test, inspect, run"),
+                ForgeError::tooling(701, format!("unknown help topic: {other}")).with_context(
+                    "valid topics: doctor, compat, new, build, test, check, bench, inspect, run",
+                ),
             ),
         },
         _ => Err(
-            ForgeError::tooling(702, "too many arguments to `forge help`")
-                .with_context("usage: forge help [doctor|compat|new|build|test|inspect|run]"),
+            ForgeError::tooling(702, "too many arguments to `forge help`").with_context(
+                "usage: forge help [doctor|compat|new|build|test|check|bench|inspect|run]",
+            ),
         ),
     }
 }
@@ -555,6 +601,160 @@ fn parse_test_args(args: &[String]) -> Result<Command> {
     }))
 }
 
+fn parse_check_args(args: &[String]) -> Result<Command> {
+    const USAGE: &str = "usage: forge check [--path <dir>] [--json]";
+    let mut path = PathBuf::from(".");
+    let mut path_set = false;
+    let mut json = false;
+    let mut idx = 0;
+
+    while let Some(arg) = args.get(idx) {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(Command::Help(HelpTopic::Check)),
+            "--json" => json = true,
+            "--path" => {
+                idx += 1;
+                let value = args.get(idx).ok_or_else(|| {
+                    ForgeError::tooling(736, "--path requires a directory path argument")
+                        .with_context(USAGE)
+                })?;
+                if value.trim().is_empty() {
+                    return Err(ForgeError::tooling(
+                        736,
+                        "--path requires a non-empty directory path",
+                    )
+                    .with_context(USAGE));
+                }
+                path = PathBuf::from(value);
+                path_set = true;
+            }
+            other if other.starts_with("--path=") => {
+                let value = other.trim_start_matches("--path=");
+                if value.trim().is_empty() {
+                    return Err(ForgeError::tooling(
+                        736,
+                        "--path requires a non-empty directory path",
+                    )
+                    .with_context(USAGE));
+                }
+                path = PathBuf::from(value);
+                path_set = true;
+            }
+            flag if flag.starts_with('-') => {
+                return Err(ForgeError::tooling(
+                    737,
+                    format!("unrecognized option for `forge check`: {flag}"),
+                )
+                .with_context(USAGE));
+            }
+            positional => {
+                if path_set {
+                    return Err(ForgeError::tooling(
+                        738,
+                        format!("unexpected extra positional argument: {positional}"),
+                    )
+                    .with_context(USAGE));
+                }
+                path = PathBuf::from(positional);
+                path_set = true;
+            }
+        }
+        idx += 1;
+    }
+
+    Ok(Command::Check(CheckCliOptions { path, json }))
+}
+
+fn parse_bench_args(args: &[String]) -> Result<Command> {
+    const USAGE: &str = "usage: forge bench [--smoke] [--filter <pattern>] [--warmup <n>] [--iterations <n>] [--json]";
+    let mut smoke = false;
+    let mut filter: Option<String> = None;
+    let mut warmup: Option<usize> = None;
+    let mut iterations: Option<usize> = None;
+    let mut json = false;
+    let mut idx = 0;
+
+    while let Some(arg) = args.get(idx) {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(Command::Help(HelpTopic::Bench)),
+            "--smoke" => smoke = true,
+            "--json" => json = true,
+            "--filter" => {
+                idx += 1;
+                let value = args.get(idx).ok_or_else(|| {
+                    ForgeError::tooling(739, "--filter requires a non-empty pattern")
+                        .with_context(USAGE)
+                })?;
+                filter = Some(parse_non_empty_pattern(value, USAGE)?);
+            }
+            other if other.starts_with("--filter=") => {
+                let value = other.trim_start_matches("--filter=");
+                filter = Some(parse_non_empty_pattern(value, USAGE)?);
+            }
+            "--warmup" => {
+                idx += 1;
+                let raw = args.get(idx).ok_or_else(|| {
+                    ForgeError::tooling(740, "--warmup requires a non-negative integer value")
+                        .with_context(USAGE)
+                })?;
+                warmup = Some(parse_usize_flag("--warmup", raw, USAGE)?);
+            }
+            other if other.starts_with("--warmup=") => {
+                let raw = other.trim_start_matches("--warmup=");
+                warmup = Some(parse_usize_flag("--warmup", raw, USAGE)?);
+            }
+            "--iterations" => {
+                idx += 1;
+                let raw = args.get(idx).ok_or_else(|| {
+                    ForgeError::tooling(741, "--iterations requires a positive integer value")
+                        .with_context(USAGE)
+                })?;
+                let parsed = parse_usize_flag("--iterations", raw, USAGE)?;
+                if parsed == 0 {
+                    return Err(ForgeError::tooling(742, "--iterations must be at least 1")
+                        .with_context(USAGE));
+                }
+                iterations = Some(parsed);
+            }
+            other if other.starts_with("--iterations=") => {
+                let raw = other.trim_start_matches("--iterations=");
+                let parsed = parse_usize_flag("--iterations", raw, USAGE)?;
+                if parsed == 0 {
+                    return Err(ForgeError::tooling(742, "--iterations must be at least 1")
+                        .with_context(USAGE));
+                }
+                iterations = Some(parsed);
+            }
+            other => {
+                return Err(ForgeError::tooling(
+                    743,
+                    format!("unrecognized option or argument for `forge bench`: {other}"),
+                )
+                .with_context(USAGE));
+            }
+        }
+        idx += 1;
+    }
+
+    Ok(Command::Bench(BenchCliOptions {
+        smoke,
+        filter,
+        warmup,
+        iterations,
+        json,
+    }))
+}
+
+fn parse_non_empty_pattern(raw: &str, usage: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(
+            ForgeError::tooling(739, "--filter requires a non-empty pattern").with_context(usage),
+        );
+    }
+    Ok(trimmed.to_owned())
+}
+
 fn parse_workflow_flags(
     args: &[String],
     subcommand: &str,
@@ -733,6 +933,30 @@ const HELP_TEST: &str = "Usage:\n\
    --release     Execute tests in release profile (`--release` / `-c Release`)\n\
    --json        Emit deterministic machine-readable JSON output\n";
 
+const HELP_CHECK: &str = "Usage:\n\
+   forge check [--path <dir>] [--json]\n\
+ \n\
+ Auto-detects project kind (`Cargo.toml` -> `cargo fmt --check` +\n\
+ `cargo clippy --all-targets -- -D warnings`, `*.csproj` ->\n\
+ `dotnet build --no-incremental --warnaserror`) and reports per-step results.\n\
+ \n\
+ Options:\n\
+   --path <dir>  Target project directory (default: current directory)\n\
+   --json        Emit deterministic machine-readable JSON output\n";
+
+const HELP_BENCH: &str = "Usage:\n\
+   forge bench [--smoke] [--filter <pattern>] [--warmup <n>] [--iterations <n>] [--json]\n\
+ \n\
+ Plans and invokes `cargo run --release -p forge-bench -- ...` from the FORGE\n\
+ workspace root and forwards structured Tier 0 / Tier 1 / Tier 2 benchmark results.\n\
+ \n\
+ Options:\n\
+   --smoke              Use compact inputs and low iteration counts for fast checks\n\
+   --filter <pattern>   Run only kernels whose name contains <pattern>\n\
+   --warmup <n>         Override untimed warmup iterations per kernel\n\
+   --iterations <n>     Override timed measurement iterations per kernel (>= 1)\n\
+   --json               Emit deterministic machine-readable JSON output\n";
+
 /// Renders help text for the requested [`HelpTopic`].
 pub fn render_help(topic: HelpTopic) -> String {
     match topic {
@@ -750,6 +974,8 @@ pub fn render_help(topic: HelpTopic) -> String {
                new      List or scaffold managed and Rust-native FORGE project templates\n\
                build    Auto-detect and build a Rust-native (Cargo.toml) or managed .NET (*.csproj) project\n\
                test     Auto-detect and run tests for a Rust-native (Cargo.toml) or managed .NET (*.csproj) project\n\
+               check    Auto-detect and run formatting/lint verification (cargo fmt + clippy / dotnet warnaserror)\n\
+               bench    Run the ForgeCLR Tier 0 vs Tier 1 vs Tier 2 x64 JIT benchmark suite (forge-bench)\n\
                inspect  Inspect ECMA-335 PE/CLI metadata and optional CIL disassembly\n\
                run      Execute a managed .NET 10 assembly independently on ForgeCLR\n\
                help     Show detailed help for a subcommand\n\
@@ -764,6 +990,8 @@ pub fn render_help(topic: HelpTopic) -> String {
         HelpTopic::New => String::from(HELP_NEW),
         HelpTopic::Build => String::from(HELP_BUILD),
         HelpTopic::Test => String::from(HELP_TEST),
+        HelpTopic::Check => String::from(HELP_CHECK),
+        HelpTopic::Bench => String::from(HELP_BENCH),
     }
 }
 
@@ -985,6 +1213,56 @@ mod tests {
     }
 
     #[test]
+    fn parses_check_and_bench_subcommands() -> Result<()> {
+        assert_eq!(
+            parse_args(["check"])?,
+            Command::Check(CheckCliOptions::default())
+        );
+        assert_eq!(
+            parse_args(["check", "--path", "demo/app", "--json"])?,
+            Command::Check(CheckCliOptions {
+                path: PathBuf::from("demo/app"),
+                json: true,
+            })
+        );
+        assert_eq!(
+            parse_args(["check", "--path=demo/svc"])?,
+            Command::Check(CheckCliOptions {
+                path: PathBuf::from("demo/svc"),
+                json: false,
+            })
+        );
+        assert_eq!(
+            parse_args([
+                "bench",
+                "--smoke",
+                "--filter",
+                "fib",
+                "--warmup",
+                "1",
+                "--iterations=4",
+                "--json"
+            ])?,
+            Command::Bench(BenchCliOptions {
+                smoke: true,
+                filter: Some(String::from("fib")),
+                warmup: Some(1),
+                iterations: Some(4),
+                json: true,
+            })
+        );
+        assert_eq!(
+            parse_args(["help", "check"])?,
+            Command::Help(HelpTopic::Check)
+        );
+        assert_eq!(
+            parse_args(["help", "bench"])?,
+            Command::Help(HelpTopic::Bench)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn rejects_invalid_cli_invocations() {
         assert!(parse_args(["unknown-cmd"]).is_err());
         assert!(parse_args(["doctor", "--bogus"]).is_err());
@@ -1011,6 +1289,16 @@ mod tests {
         assert!(parse_args(["test", "--bogus"]).is_err());
         assert!(parse_args(["test", "--path"]).is_err());
         assert!(parse_args(["test", "dir1", "dir2"]).is_err());
+        assert!(parse_args(["check", "--bogus"]).is_err());
+        assert!(parse_args(["check", "--path"]).is_err());
+        assert!(parse_args(["check", "--path="]).is_err());
+        assert!(parse_args(["check", "dir1", "dir2"]).is_err());
+        assert!(parse_args(["bench", "--bogus"]).is_err());
+        assert!(parse_args(["bench", "--filter"]).is_err());
+        assert!(parse_args(["bench", "--filter="]).is_err());
+        assert!(parse_args(["bench", "--warmup", "abc"]).is_err());
+        assert!(parse_args(["bench", "--iterations", "0"]).is_err());
+        assert!(parse_args(["bench", "--iterations=0"]).is_err());
         assert!(parse_args(["help", "unknown"]).is_err());
     }
 
@@ -1022,7 +1310,9 @@ mod tests {
         assert!(ver.contains(".NET 10 LTS"));
 
         let general = render_help(HelpTopic::General);
-        for cmd in ["doctor", "compat", "new", "build", "test", "inspect", "run"] {
+        for cmd in [
+            "doctor", "compat", "new", "build", "test", "check", "bench", "inspect", "run", "help",
+        ] {
             assert!(
                 general.contains(cmd),
                 "expected `{cmd}` in general forge --help output"
@@ -1038,6 +1328,8 @@ mod tests {
             HelpTopic::New,
             HelpTopic::Build,
             HelpTopic::Test,
+            HelpTopic::Check,
+            HelpTopic::Bench,
         ] {
             let text = render_help(topic);
             assert!(text.contains("Usage:"));
