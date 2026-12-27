@@ -20,10 +20,11 @@ use forge_windows::{UnwindFunctionEntry, UnwindRegionSpec};
 
 use crate::compiler::{
     CompiledCodeArtifact, FloatCmpKind, GcStackMap, GcStackMapEntry, OptLevel,
-    RuntimeCodegenBindings, TRAP_ARITHMETIC_OVERFLOW, TRAP_DIVIDE_BY_ZERO, TRAP_HELPER_ERROR,
-    TRAP_INDEX_OUT_OF_RANGE, TRAP_NULL_REFERENCE, emit_bit_log2, emit_entry_thunk_if_needed,
-    emit_float_abs, emit_float_cmp_setcc, emit_float_cond_br, emit_float_minmax, emit_float_neg,
-    emit_float_to_i32, emit_float_to_i64, emit_float_to_u32, emit_float_to_u64,
+    RuntimeCodegenBindings, TRAP_ARGUMENT, TRAP_ARITHMETIC_OVERFLOW, TRAP_DIVIDE_BY_ZERO,
+    TRAP_HELPER_ERROR, TRAP_INDEX_OUT_OF_RANGE, TRAP_NULL_REFERENCE, emit_bit_log2,
+    emit_clamp_int_regs, emit_entry_thunk_if_needed, emit_float_abs, emit_float_cmp_setcc,
+    emit_float_cond_br, emit_float_minmax, emit_float_neg, emit_float_round, emit_float_to_i32,
+    emit_float_to_i64, emit_float_to_u32, emit_float_to_u64, emit_int_sign,
     emit_leading_zero_count, emit_load_xmm_slot, emit_popcount, emit_store_xmm_slot,
     emit_trailing_zero_count, emit_u64_to_f64,
 };
@@ -1102,11 +1103,13 @@ fn emit_function_tier2(
     let trap_overflow_label = asm.create_label();
     let trap_null_ref_label = asm.create_label();
     let trap_index_oob_label = asm.create_label();
+    let trap_argument_label = asm.create_label();
     let trap_helper_fault_label = asm.create_label();
     let mut needs_div_zero_stub = false;
     let mut needs_overflow_stub = false;
     let mut needs_null_ref_stub = false;
     let mut needs_index_oob_stub = false;
+    let mut needs_argument_stub = false;
     let mut needs_helper_fault_stub = false;
     let mut null_or_oob_stubs: BTreeMap<u8, (Reg, Label)> = BTreeMap::new();
     let mut safepoint_entries = Vec::new();
@@ -1650,6 +1653,131 @@ fn emit_function_tier2(
                         consumed_next = true;
                     } else if plan.value_xmm(dst).is_none() {
                         emitter.store_xmm(dst, target, ty)?;
+                    }
+                }
+                IrInst::FRound { dst, src, ty, mode } => {
+                    let target = fused_xmm_target
+                        .or_else(|| plan.value_xmm(dst))
+                        .unwrap_or(Xmm::Xmm0);
+                    let src_x = if let Some(sx) = plan.value_xmm(src) {
+                        sx
+                    } else {
+                        emitter.load_xmm(Xmm::Xmm0, src, ty)?;
+                        Xmm::Xmm0
+                    };
+                    emit_float_round(emitter.asm, ty == IrType::F64, mode, target, src_x)?;
+                    if fused_xmm_target.is_some() {
+                        consumed_next = true;
+                    } else if plan.value_xmm(dst).is_none() {
+                        emitter.store_xmm(dst, target, ty)?;
+                    }
+                }
+                IrInst::Clamp {
+                    dst,
+                    value,
+                    min,
+                    max,
+                    ty,
+                } => {
+                    needs_argument_stub = true;
+                    if ty.is_float() {
+                        let is_f64 = ty == IrType::F64;
+                        let target = fused_xmm_target
+                            .or_else(|| plan.value_xmm(dst))
+                            .unwrap_or(Xmm::Xmm0);
+                        let use_max = emitter.asm.create_label();
+                        let done = emitter.asm.create_label();
+
+                        // 1. Validate !(min > max)
+                        emitter.load_xmm(Xmm::Xmm0, min, ty)?;
+                        emitter.load_xmm(Xmm::Xmm1, max, ty)?;
+                        if is_f64 {
+                            emitter.asm.ucomisd(Xmm::Xmm0, Xmm::Xmm1);
+                        } else {
+                            emitter.asm.ucomiss(Xmm::Xmm0, Xmm::Xmm1);
+                        }
+                        emitter.asm.jcc(Cond::A, trap_argument_label);
+
+                        // 2. If value < min (i.e. min > value and neither is NaN), Xmm0 holds min.
+                        emitter.load_xmm(Xmm::Xmm1, value, ty)?;
+                        if is_f64 {
+                            emitter.asm.ucomisd(Xmm::Xmm0, Xmm::Xmm1);
+                        } else {
+                            emitter.asm.ucomiss(Xmm::Xmm0, Xmm::Xmm1);
+                        }
+                        emitter.asm.jcc(Cond::A, done);
+
+                        if is_f64 {
+                            emitter.asm.movsd_rr(Xmm::Xmm0, Xmm::Xmm1);
+                        } else {
+                            emitter.asm.movss_rr(Xmm::Xmm0, Xmm::Xmm1);
+                        }
+
+                        // 3. If value > max (and neither is NaN), select max.
+                        emitter.load_xmm(Xmm::Xmm1, max, ty)?;
+                        if is_f64 {
+                            emitter.asm.ucomisd(Xmm::Xmm0, Xmm::Xmm1);
+                        } else {
+                            emitter.asm.ucomiss(Xmm::Xmm0, Xmm::Xmm1);
+                        }
+                        emitter.asm.jcc(Cond::A, use_max);
+                        emitter.asm.jmp(done);
+
+                        emitter.asm.bind_label(use_max)?;
+                        if is_f64 {
+                            emitter.asm.movsd_rr(Xmm::Xmm0, Xmm::Xmm1);
+                        } else {
+                            emitter.asm.movss_rr(Xmm::Xmm0, Xmm::Xmm1);
+                        }
+
+                        emitter.asm.bind_label(done)?;
+                        if target != Xmm::Xmm0 {
+                            if is_f64 {
+                                emitter.asm.movsd_rr(target, Xmm::Xmm0);
+                            } else {
+                                emitter.asm.movss_rr(target, Xmm::Xmm0);
+                            }
+                        }
+                        if fused_xmm_target.is_some() {
+                            consumed_next = true;
+                        } else if plan.value_xmm(dst).is_none() {
+                            emitter.store_xmm(dst, target, ty)?;
+                        }
+                    } else {
+                        let target = fused_target
+                            .or_else(|| plan.value_reg(dst))
+                            .unwrap_or(Reg::Rax);
+                        emitter.load_val(Reg::Rax, value, ty)?;
+                        emitter.load_val(Reg::Rcx, min, ty)?;
+                        emitter.load_val(Reg::Rdx, max, ty)?;
+                        emit_clamp_int_regs(
+                            emitter.asm,
+                            ty.is_64_bit(),
+                            target,
+                            trap_argument_label,
+                        )?;
+                        if fused_target.is_some() {
+                            consumed_next = true;
+                        } else if plan.value_reg(dst).is_none() {
+                            emitter.store_val(dst, target, ty)?;
+                        }
+                    }
+                }
+                IrInst::Sign { dst, src, src_ty } => {
+                    let target = fused_target
+                        .or_else(|| plan.value_reg(dst))
+                        .unwrap_or(Reg::Rax);
+                    let src_reg = if let Some(sr) = plan.value_reg(src) {
+                        sr
+                    } else {
+                        emitter.load_val(Reg::Rdx, src, src_ty)?;
+                        Reg::Rdx
+                    };
+                    emit_int_sign(emitter.asm, target, src_reg, src_ty.is_64_bit());
+                    if fused_target.is_some() {
+                        consumed_next = true;
+                    } else if plan.value_reg(dst).is_none() {
+                        emitter.store_val(dst, target, IrType::I32)?;
                     }
                 }
                 IrInst::Not { dst, src, ty } => {
@@ -3280,6 +3408,19 @@ fn emit_function_tier2(
         emitter.asm.xor_rr32(Reg::Rax, Reg::Rax);
         emitter.asm.jmp(epilogue_label);
     }
+    if needs_argument_stub {
+        emitter.asm.bind_label(trap_argument_label)?;
+        if trap_slot_addr != 0 {
+            emitter
+                .asm
+                .mov_ri64(Reg::Rcx, (trap_slot_addr as u64).cast_signed());
+            emitter
+                .asm
+                .mov_mi32(Reg::Rcx, 0, TRAP_ARGUMENT.cast_signed());
+        }
+        emitter.asm.xor_rr32(Reg::Rax, Reg::Rax);
+        emitter.asm.jmp(epilogue_label);
+    }
     if needs_div_zero_stub {
         emitter.asm.bind_label(trap_div_zero_label)?;
         if trap_slot_addr != 0 {
@@ -3359,6 +3500,11 @@ fn detect_fused_store_target(
             | IrInst::LeadingZeroCount { .. }
             | IrInst::TrailingZeroCount { .. }
             | IrInst::BitLog2 { .. }
+            | IrInst::Sign { .. }
+            | IrInst::Clamp {
+                ty: IrType::I32 | IrType::I64,
+                ..
+            }
             | IrInst::Ceq { .. }
             | IrInst::Cgt { .. }
             | IrInst::CgtUn { .. }
@@ -3420,6 +3566,8 @@ fn detect_fused_xmm_store_target(
             | IrInst::FAbs { ty, .. }
             | IrInst::FMin { ty, .. }
             | IrInst::FMax { ty, .. }
+            | IrInst::FRound { ty, .. }
+            | IrInst::Clamp { ty, .. }
             if ty.is_float()
     ) || matches!(
         inst,

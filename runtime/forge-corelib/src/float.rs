@@ -184,6 +184,7 @@ pub(crate) fn dispatch_bit_converter_static(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) fn dispatch_float_instance(
     ctx: &mut CoreLibContext<'_>,
     type_name: &str,
@@ -211,10 +212,66 @@ pub(crate) fn dispatch_float_instance(
                 str_ref,
             ))))
         }
+        (
+            "Single",
+            "ToString",
+            [ElementType::String | ElementType::Class(_)]
+            | [ElementType::String, ElementType::Class(_)],
+            ElementType::String,
+        ) => {
+            let fmt = if sig.params.first() == Some(&ElementType::String) {
+                match args.first().copied() {
+                    Some(CoreValue::ObjectRef(s)) => Some(ctx.heap.get_string(s)?.to_owned()),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let text = crate::interpolated::format_value_with_spec(
+                ctx,
+                raw,
+                Some(&ElementType::R4),
+                fmt.as_deref(),
+            )?;
+            let roots = crate::collect_roots(Some(receiver), args);
+            ctx.maybe_gc(&roots)?;
+            let str_ref = ctx.heap.alloc_string(text)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
+                str_ref,
+            ))))
+        }
         ("Double", "ToString", [], ElementType::String) => {
             let v = raw.expect_f64("System.Double::ToString")?;
             ctx.maybe_gc(&[])?;
             let str_ref = ctx.heap.alloc_string(format_f64_invariant(v))?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
+                str_ref,
+            ))))
+        }
+        (
+            "Double",
+            "ToString",
+            [ElementType::String | ElementType::Class(_)]
+            | [ElementType::String, ElementType::Class(_)],
+            ElementType::String,
+        ) => {
+            let fmt = if sig.params.first() == Some(&ElementType::String) {
+                match args.first().copied() {
+                    Some(CoreValue::ObjectRef(s)) => Some(ctx.heap.get_string(s)?.to_owned()),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let text = crate::interpolated::format_value_with_spec(
+                ctx,
+                raw,
+                Some(&ElementType::R8),
+                fmt.as_deref(),
+            )?;
+            let roots = crate::collect_roots(Some(receiver), args);
+            ctx.maybe_gc(&roots)?;
+            let str_ref = ctx.heap.alloc_string(text)?;
             Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
                 str_ref,
             ))))

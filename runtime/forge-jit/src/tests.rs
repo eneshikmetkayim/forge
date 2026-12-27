@@ -4671,3 +4671,291 @@ fn phase23c_jit_i64_array_fast_path_bce_and_traps() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn phase25c_jit_clamp_sign_fround_tier1_and_tier2_bit_exact() -> Result<()> {
+    use crate::OptLevel;
+    use forge_ir::FloatRoundMode;
+
+    let single_mod = |f: IrFunction| IrModule {
+        functions: vec![f],
+        entry_index: 0,
+        method_tokens: Vec::new(),
+        static_fields: Vec::new(),
+    };
+
+    let mut engine = JitExecutionEngine::new();
+
+    // 1. FRound (Floor, Ceiling, Truncate) for BOTH f64 and f32 across all IEEE-754 edge cases.
+    let f64_cases: &[f64] = &[
+        0.0,
+        -0.0,
+        0.1,
+        -0.1,
+        0.5,
+        -0.5,
+        0.999_999,
+        -0.999_999,
+        1.0,
+        -1.0,
+        1.5,
+        -1.5,
+        2.0,
+        -2.0,
+        4_503_599_627_370_495.5,
+        -4_503_599_627_370_495.5,
+        4_503_599_627_370_496.0,
+        -4_503_599_627_370_496.0,
+        1e20,
+        -1e20,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
+    ];
+    let f32_cases: &[f32] = &[
+        0.0,
+        -0.0,
+        0.1,
+        -0.1,
+        0.5,
+        -0.5,
+        0.999,
+        -0.999,
+        1.0,
+        -1.0,
+        1.5,
+        -1.5,
+        8_388_607.5,
+        -8_388_607.5,
+        8_388_608.0,
+        -8_388_608.0,
+        1e12,
+        -1e12,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+    ];
+
+    for mode in [
+        FloatRoundMode::Floor,
+        FloatRoundMode::Ceiling,
+        FloatRoundMode::Truncate,
+    ] {
+        let f64_fn = IrFunction {
+            name: format!("RoundF64_{mode}"),
+            params: vec![IrType::F64],
+            return_type: Some(IrType::F64),
+            locals: Vec::new(),
+            value_types: vec![IrType::F64, IrType::F64],
+            blocks: vec![BasicBlock {
+                id: BlockId(0),
+                il_start_offset: 0,
+                instructions: vec![
+                    IrInst::LoadArg {
+                        dst: ValueId(0),
+                        index: 0,
+                        ty: IrType::F64,
+                    },
+                    IrInst::FRound {
+                        dst: ValueId(1),
+                        src: ValueId(0),
+                        ty: IrType::F64,
+                        mode,
+                    },
+                ],
+                terminator: Terminator::Ret(Some((ValueId(1), IrType::F64))),
+            }],
+            safepoints: Vec::new(),
+        };
+        let f64_mod = single_mod(f64_fn);
+        let (m1, r1) = engine.compile_ir_module_with_level(&f64_mod, OptLevel::Tier1Baseline)?;
+        let (m2, r2) = engine.compile_ir_module_with_level(&f64_mod, OptLevel::Tier2Optimizing)?;
+        assert!(r1.unwind_entry_verified && r2.unwind_entry_verified);
+        assert!(m1.is_execute_read_only()? && m2.is_execute_read_only()?);
+
+        for &x in f64_cases {
+            let expected = match mode {
+                FloatRoundMode::Floor => x.floor(),
+                FloatRoundMode::Ceiling => x.ceil(),
+                FloatRoundMode::Truncate => x.trunc(),
+            };
+            for m in [&m1, &m2] {
+                let got = m.invoke(&[JitValue::from_f64(x)])?;
+                assert!(
+                    matches!(got, Some(JitValue::F64(_))),
+                    "expected F64 result for {mode}({x})"
+                );
+                let Some(JitValue::F64(bits)) = got else {
+                    continue;
+                };
+                if expected.is_nan() {
+                    assert!(f64::from_bits(bits).is_nan());
+                } else {
+                    assert_eq!(
+                        bits,
+                        expected.to_bits(),
+                        "f64 {mode}({x}) mismatch: got {}, expected {}",
+                        f64::from_bits(bits),
+                        expected
+                    );
+                }
+            }
+        }
+
+        let f32_fn = IrFunction {
+            name: format!("RoundF32_{mode}"),
+            params: vec![IrType::F32],
+            return_type: Some(IrType::F32),
+            locals: Vec::new(),
+            value_types: vec![IrType::F32, IrType::F32],
+            blocks: vec![BasicBlock {
+                id: BlockId(0),
+                il_start_offset: 0,
+                instructions: vec![
+                    IrInst::LoadArg {
+                        dst: ValueId(0),
+                        index: 0,
+                        ty: IrType::F32,
+                    },
+                    IrInst::FRound {
+                        dst: ValueId(1),
+                        src: ValueId(0),
+                        ty: IrType::F32,
+                        mode,
+                    },
+                ],
+                terminator: Terminator::Ret(Some((ValueId(1), IrType::F32))),
+            }],
+            safepoints: Vec::new(),
+        };
+        let f32_mod = single_mod(f32_fn);
+        let (m1, _) = engine.compile_ir_module_with_level(&f32_mod, OptLevel::Tier1Baseline)?;
+        let (m2, _) = engine.compile_ir_module_with_level(&f32_mod, OptLevel::Tier2Optimizing)?;
+        for &x in f32_cases {
+            let expected = match mode {
+                FloatRoundMode::Floor => x.floor(),
+                FloatRoundMode::Ceiling => x.ceil(),
+                FloatRoundMode::Truncate => x.trunc(),
+            };
+            for m in [&m1, &m2] {
+                let got = m.invoke(&[JitValue::from_f32(x)])?;
+                assert!(
+                    matches!(got, Some(JitValue::F32(_))),
+                    "expected F32 result for {mode}({x})"
+                );
+                let Some(JitValue::F32(bits)) = got else {
+                    continue;
+                };
+                if expected.is_nan() {
+                    assert!(f32::from_bits(bits).is_nan());
+                } else {
+                    assert_eq!(
+                        bits,
+                        expected.to_bits(),
+                        "f32 {mode}({x}) mismatch: got {}, expected {}",
+                        f32::from_bits(bits),
+                        expected
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. Clamp (i32, i64, f64) + min > max Argument trap.
+    let clamp_i32 = IrFunction {
+        name: String::from("ClampI32"),
+        params: vec![IrType::I32, IrType::I32, IrType::I32],
+        return_type: Some(IrType::I32),
+        locals: Vec::new(),
+        value_types: vec![IrType::I32; 4],
+        blocks: vec![BasicBlock {
+            id: BlockId(0),
+            il_start_offset: 0,
+            instructions: vec![
+                IrInst::LoadArg {
+                    dst: ValueId(0),
+                    index: 0,
+                    ty: IrType::I32,
+                },
+                IrInst::LoadArg {
+                    dst: ValueId(1),
+                    index: 1,
+                    ty: IrType::I32,
+                },
+                IrInst::LoadArg {
+                    dst: ValueId(2),
+                    index: 2,
+                    ty: IrType::I32,
+                },
+                IrInst::Clamp {
+                    dst: ValueId(3),
+                    value: ValueId(0),
+                    min: ValueId(1),
+                    max: ValueId(2),
+                    ty: IrType::I32,
+                },
+            ],
+            terminator: Terminator::Ret(Some((ValueId(3), IrType::I32))),
+        }],
+        safepoints: Vec::new(),
+    };
+    let clamp_mod = single_mod(clamp_i32);
+    let (c1, _) = engine.compile_ir_module_with_level(&clamp_mod, OptLevel::Tier1Baseline)?;
+    let (c2, _) = engine.compile_ir_module_with_level(&clamp_mod, OptLevel::Tier2Optimizing)?;
+    for m in [&c1, &c2] {
+        assert_eq!(
+            m.invoke(&[JitValue::I32(-10), JitValue::I32(-5), JitValue::I32(5)])?,
+            Some(JitValue::I32(-5))
+        );
+        assert_eq!(
+            m.invoke(&[JitValue::I32(3), JitValue::I32(-5), JitValue::I32(5)])?,
+            Some(JitValue::I32(3))
+        );
+        assert_eq!(
+            m.invoke(&[JitValue::I32(99), JitValue::I32(-5), JitValue::I32(5)])?,
+            Some(JitValue::I32(5))
+        );
+        let res = m.invoke(&[JitValue::I32(0), JitValue::I32(10), JitValue::I32(5)]);
+        assert!(
+            matches!(res, Err(ref e) if e.code().number() == 548),
+            "min > max must trap ArgumentException (548), got {res:?}"
+        );
+    }
+
+    // 3. Sign (i64)
+    let sign_i64 = IrFunction {
+        name: String::from("SignI64"),
+        params: vec![IrType::I64],
+        return_type: Some(IrType::I32),
+        locals: Vec::new(),
+        value_types: vec![IrType::I64, IrType::I32],
+        blocks: vec![BasicBlock {
+            id: BlockId(0),
+            il_start_offset: 0,
+            instructions: vec![
+                IrInst::LoadArg {
+                    dst: ValueId(0),
+                    index: 0,
+                    ty: IrType::I64,
+                },
+                IrInst::Sign {
+                    dst: ValueId(1),
+                    src: ValueId(0),
+                    src_ty: IrType::I64,
+                },
+            ],
+            terminator: Terminator::Ret(Some((ValueId(1), IrType::I32))),
+        }],
+        safepoints: Vec::new(),
+    };
+    let sign_mod = single_mod(sign_i64);
+    let (s1, _) = engine.compile_ir_module_with_level(&sign_mod, OptLevel::Tier1Baseline)?;
+    let (s2, _) = engine.compile_ir_module_with_level(&sign_mod, OptLevel::Tier2Optimizing)?;
+    for m in [&s1, &s2] {
+        for (v, exp) in [(i64::MIN, -1), (-1, -1), (0, 0), (1, 1), (i64::MAX, 1)] {
+            assert_eq!(m.invoke(&[JitValue::I64(v)])?, Some(JitValue::I32(exp)));
+        }
+    }
+    Ok(())
+}

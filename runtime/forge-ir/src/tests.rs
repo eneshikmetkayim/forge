@@ -3166,3 +3166,152 @@ fn phase23c_i64_array_fast_path_hoisting_and_bce_soundness() -> Result<()> {
     assert!(func.validate().is_err());
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn phase25c_ir_clamp_sign_fround_validate_and_optimize() -> Result<()> {
+    // 1. Pure FRound + Sign + valid Clamp fold and CSE cleanly.
+    let mut func = IrFunction {
+        name: String::from("ClampSignRoundFold"),
+        params: vec![IrType::F64, IrType::I32],
+        return_type: Some(IrType::F64),
+        locals: Vec::new(),
+        value_types: vec![
+            IrType::F64, // v0: arg0
+            IrType::F64, // v1: floor(v0)
+            IrType::F64, // v2: floor(v0) (CSE duplicate!)
+            IrType::F64, // v3: v1 + v2
+            IrType::F64, // v4: const -5.0
+            IrType::F64, // v5: const 5.0
+            IrType::F64, // v6: clamp(v3, -5.0, 5.0)
+            IrType::I32, // v7: const -42
+            IrType::I32, // v8: sign(-42) -> folds to -1
+            IrType::F64, // v9: (double)v8
+            IrType::F64, // v10: v6 + v9
+        ],
+        blocks: vec![BasicBlock {
+            id: BlockId(0),
+            il_start_offset: 0,
+            instructions: vec![
+                IrInst::LoadArg {
+                    dst: ValueId(0),
+                    index: 0,
+                    ty: IrType::F64,
+                },
+                IrInst::FRound {
+                    dst: ValueId(1),
+                    src: ValueId(0),
+                    ty: IrType::F64,
+                    mode: crate::FloatRoundMode::Floor,
+                },
+                IrInst::FRound {
+                    dst: ValueId(2),
+                    src: ValueId(0),
+                    ty: IrType::F64,
+                    mode: crate::FloatRoundMode::Floor,
+                },
+                IrInst::Add {
+                    dst: ValueId(3),
+                    lhs: ValueId(1),
+                    rhs: ValueId(2),
+                    ty: IrType::F64,
+                },
+                IrInst::ConstF64 {
+                    dst: ValueId(4),
+                    bits: (-5.0_f64).to_bits(),
+                },
+                IrInst::ConstF64 {
+                    dst: ValueId(5),
+                    bits: (5.0_f64).to_bits(),
+                },
+                IrInst::Clamp {
+                    dst: ValueId(6),
+                    value: ValueId(3),
+                    min: ValueId(4),
+                    max: ValueId(5),
+                    ty: IrType::F64,
+                },
+                IrInst::ConstI32 {
+                    dst: ValueId(7),
+                    value: -42,
+                },
+                IrInst::Sign {
+                    dst: ValueId(8),
+                    src: ValueId(7),
+                    src_ty: IrType::I32,
+                },
+                IrInst::ConvR8 {
+                    dst: ValueId(9),
+                    src: ValueId(8),
+                    src_ty: IrType::I32,
+                },
+                IrInst::Add {
+                    dst: ValueId(10),
+                    lhs: ValueId(6),
+                    rhs: ValueId(9),
+                    ty: IrType::F64,
+                },
+            ],
+            terminator: Terminator::Ret(Some((ValueId(10), IrType::F64))),
+        }],
+        safepoints: Vec::new(),
+    };
+    func.validate()?;
+    let stats = crate::optimize_function(&mut func)?;
+    func.validate()?;
+    assert!(
+        stats.cse_eliminated >= 1,
+        "expected duplicate FRound to be CSE-eliminated: {stats:?}"
+    );
+    assert!(
+        stats.constants_folded >= 1,
+        "expected Sign(-42) to constant-fold: {stats:?}"
+    );
+
+    // 2. Unused Clamp with min > max MUST NOT be folded or dead-code-eliminated!
+    let mut bad_clamp = IrFunction {
+        name: String::from("InvalidClampMustTrap"),
+        params: vec![IrType::I32],
+        return_type: Some(IrType::I32),
+        locals: Vec::new(),
+        value_types: vec![IrType::I32, IrType::I32, IrType::I32, IrType::I32],
+        blocks: vec![BasicBlock {
+            id: BlockId(0),
+            il_start_offset: 0,
+            instructions: vec![
+                IrInst::LoadArg {
+                    dst: ValueId(0),
+                    index: 0,
+                    ty: IrType::I32,
+                },
+                IrInst::ConstI32 {
+                    dst: ValueId(1),
+                    value: 10,
+                },
+                IrInst::ConstI32 {
+                    dst: ValueId(2),
+                    value: 5,
+                },
+                IrInst::Clamp {
+                    dst: ValueId(3),
+                    value: ValueId(0),
+                    min: ValueId(1),
+                    max: ValueId(2),
+                    ty: IrType::I32,
+                },
+            ],
+            terminator: Terminator::Ret(Some((ValueId(0), IrType::I32))),
+        }],
+        safepoints: Vec::new(),
+    };
+    bad_clamp.validate()?;
+    let _ = crate::optimize_function(&mut bad_clamp)?;
+    assert!(
+        bad_clamp.blocks[0]
+            .instructions
+            .iter()
+            .any(|i| matches!(i, IrInst::Clamp { .. })),
+        "invalid min > max Clamp must be preserved for ArgumentException trap"
+    );
+    Ok(())
+}

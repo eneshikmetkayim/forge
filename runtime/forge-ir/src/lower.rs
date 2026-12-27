@@ -14,7 +14,8 @@ use forge_metadata::{
 use forge_pe::PeImage;
 
 use crate::ir::{
-    BasicBlock, CondBranchKind, IrFunction, IrInst, IrModule, StaticFieldRef, Terminator,
+    BasicBlock, CondBranchKind, FloatRoundMode, IrFunction, IrInst, IrModule, StaticFieldRef,
+    Terminator,
 };
 use crate::types::{BlockId, IrType, JitEligibility, SafepointId, SafepointMetadata, ValueId};
 
@@ -27,7 +28,7 @@ const TYPE_ATTR_INTERFACE: u32 = 0x0000_0020;
 /// Built-in runtime `TypeId` of `System.Object` (matches `forge_gc::TypeId::OBJECT`).
 const TYPE_ID_OBJECT: u32 = 1;
 /// First user-defined runtime `TypeId` (matches `forge_gc::TypeId::FIRST_USER_TYPE_ID`).
-const FIRST_USER_TYPE_ID: u32 = 264;
+const FIRST_USER_TYPE_ID: u32 = 278;
 
 /// Result of attempting to lower a `CIL` method or call-graph into `forge-ir`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,6 +111,20 @@ enum MathIntrinsicKind {
     MaxF64,
     MinF32,
     MaxF32,
+    FloorF64,
+    CeilingF64,
+    TruncateF64,
+    FloorF32,
+    CeilingF32,
+    TruncateF32,
+    ClampI32,
+    ClampI64,
+    ClampF32,
+    ClampF64,
+    SignI32,
+    SignI64,
+    DivRemOutI32,
+    DivRemOutI64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -733,6 +748,7 @@ fn resolve_jit_array_elem_token(
     })
 }
 
+#[allow(clippy::too_many_lines)]
 fn resolve_math_intrinsic(
     metadata: &Metadata<'_>,
     token: MetadataToken,
@@ -783,6 +799,66 @@ fn resolve_math_intrinsic(
             ("Math" | "MathF", "Max", [ElementType::R4, ElementType::R4], ElementType::R4) => {
                 Some(MathIntrinsicKind::MaxF32)
             }
+            ("Math", "Floor", [ElementType::R8], ElementType::R8) => {
+                Some(MathIntrinsicKind::FloorF64)
+            }
+            ("Math", "Ceiling", [ElementType::R8], ElementType::R8) => {
+                Some(MathIntrinsicKind::CeilingF64)
+            }
+            ("Math", "Truncate", [ElementType::R8], ElementType::R8) => {
+                Some(MathIntrinsicKind::TruncateF64)
+            }
+            ("MathF", "Floor", [ElementType::R4], ElementType::R4) => {
+                Some(MathIntrinsicKind::FloorF32)
+            }
+            ("MathF", "Ceiling", [ElementType::R4], ElementType::R4) => {
+                Some(MathIntrinsicKind::CeilingF32)
+            }
+            ("MathF", "Truncate", [ElementType::R4], ElementType::R4) => {
+                Some(MathIntrinsicKind::TruncateF32)
+            }
+            (
+                "Math",
+                "Clamp",
+                [ElementType::I4, ElementType::I4, ElementType::I4],
+                ElementType::I4,
+            ) => Some(MathIntrinsicKind::ClampI32),
+            (
+                "Math",
+                "Clamp",
+                [ElementType::I8, ElementType::I8, ElementType::I8],
+                ElementType::I8,
+            ) => Some(MathIntrinsicKind::ClampI64),
+            (
+                "Math",
+                "Clamp",
+                [ElementType::R4, ElementType::R4, ElementType::R4],
+                ElementType::R4,
+            ) => Some(MathIntrinsicKind::ClampF32),
+            (
+                "Math",
+                "Clamp",
+                [ElementType::R8, ElementType::R8, ElementType::R8],
+                ElementType::R8,
+            ) => Some(MathIntrinsicKind::ClampF64),
+            ("Math", "Sign", [ElementType::I4], ElementType::I4) => {
+                Some(MathIntrinsicKind::SignI32)
+            }
+            ("Math", "Sign", [ElementType::I8], ElementType::I4) => {
+                Some(MathIntrinsicKind::SignI64)
+            }
+            (
+                "Math",
+                "DivRem",
+                [ElementType::I4, ElementType::I4, ElementType::ByRef(inner)],
+                ElementType::I4,
+            ) if **inner == ElementType::I4 => Some(MathIntrinsicKind::DivRemOutI32),
+            (
+                "Math",
+                "DivRem",
+                [ElementType::I8, ElementType::I8, ElementType::ByRef(inner)],
+                ElementType::I8,
+            ) if **inner == ElementType::I8 => Some(MathIntrinsicKind::DivRemOutI64),
             _ => None,
         },
     )
@@ -1074,7 +1150,43 @@ fn lower_verified_body(
 ) -> Result<LoweringOutcome<IrFunction>> {
     // Pass 0: quick opcode eligibility scan so unsupported opcodes cleanly fall back
     // before CFG/stack construction.
-    for decoded in instructions {
+    for (idx, decoded) in instructions.iter().enumerate() {
+        if let Instruction::LdLocA(local_idx) = decoded.instruction {
+            let next_divrem = instructions.get(idx + 1).and_then(|next| {
+                if let Instruction::Call(tok) = next.instruction {
+                    tables.math_intrinsics.get(&tok).copied()
+                } else {
+                    None
+                }
+            });
+            let ok = match next_divrem {
+                Some(MathIntrinsicKind::DivRemOutI32) => {
+                    declared_locals.get(usize::from(local_idx)) == Some(&IrType::I32)
+                }
+                Some(MathIntrinsicKind::DivRemOutI64) => {
+                    declared_locals.get(usize::from(local_idx)) == Some(&IrType::I64)
+                }
+                _ => false,
+            };
+            if ok {
+                continue;
+            }
+        }
+        if let Instruction::Call(tok) = decoded.instruction
+            && matches!(
+                tables.math_intrinsics.get(&tok),
+                Some(MathIntrinsicKind::DivRemOutI32 | MathIntrinsicKind::DivRemOutI64)
+            )
+        {
+            let prev_ok =
+                idx > 0 && matches!(instructions[idx - 1].instruction, Instruction::LdLocA(_));
+            if !prev_ok {
+                return Ok(unsupported(format!(
+                    "method `{fn_name}` at IL_{:04X}: Math.DivRem out parameter must target a local variable",
+                    decoded.offset
+                )));
+            }
+        }
         if let Some(reason) = check_instruction_supported(decoded.instruction, tables) {
             return Ok(unsupported(format!(
                 "method `{fn_name}` at IL_{:04X}: {reason}",
@@ -1109,6 +1221,16 @@ fn lower_verified_body(
             }
         } else if matches!(decoded.instruction, Instruction::Ret) && idx + 1 < instructions.len() {
             leaders.insert(idx + 1);
+        }
+    }
+
+    // Ensure `ldloca` + `call Math.DivRem` pairs are never split across basic-block boundaries.
+    for (idx, decoded) in instructions.iter().enumerate() {
+        if matches!(decoded.instruction, Instruction::LdLocA(_)) && leaders.contains(&(idx + 1)) {
+            return Ok(unsupported(format!(
+                "method `{fn_name}` at IL_{:04X}: ldloca/DivRem pair split by branch target",
+                decoded.offset
+            )));
         }
     }
 
@@ -1389,6 +1511,16 @@ fn lower_verified_body(
                         ty,
                     });
                     sym_stack.push((dst, ty));
+                }
+                Instruction::LdLocA(loc_idx) => {
+                    // Validated by Pass 0 & Pass 1 to feed directly into an immediately following
+                    // `Call(Math.DivRem(..., out local))` in the same basic block.
+                    let dst = alloc_value(&mut value_types, IrType::I32)?;
+                    ir_insts.push(IrInst::ConstI32 {
+                        dst,
+                        value: i32::from(loc_idx),
+                    });
+                    sym_stack.push((dst, IrType::RAW_PTR));
                 }
                 Instruction::StLoc(loc_idx) => {
                     let ty = *all_locals.get(usize::from(loc_idx)).ok_or_else(|| {
@@ -1943,6 +2075,113 @@ fn lower_verified_body(
                                 let dst = alloc_value(&mut value_types, ty)?;
                                 ir_insts.push(IrInst::FMax { dst, lhs, rhs, ty });
                                 sym_stack.push((dst, ty));
+                            }
+                            MathIntrinsicKind::FloorF64
+                            | MathIntrinsicKind::CeilingF64
+                            | MathIntrinsicKind::TruncateF64
+                            | MathIntrinsicKind::FloorF32
+                            | MathIntrinsicKind::CeilingF32
+                            | MathIntrinsicKind::TruncateF32 => {
+                                let (ty, mode) = match intrinsic {
+                                    MathIntrinsicKind::FloorF64 => {
+                                        (IrType::F64, FloatRoundMode::Floor)
+                                    }
+                                    MathIntrinsicKind::CeilingF64 => {
+                                        (IrType::F64, FloatRoundMode::Ceiling)
+                                    }
+                                    MathIntrinsicKind::TruncateF64 => {
+                                        (IrType::F64, FloatRoundMode::Truncate)
+                                    }
+                                    MathIntrinsicKind::FloorF32 => {
+                                        (IrType::F32, FloatRoundMode::Floor)
+                                    }
+                                    MathIntrinsicKind::CeilingF32 => {
+                                        (IrType::F32, FloatRoundMode::Ceiling)
+                                    }
+                                    _ => (IrType::F32, FloatRoundMode::Truncate),
+                                };
+                                let (src, _) = pop_val(&fn_name, decoded.offset, &mut sym_stack)?;
+                                let dst = alloc_value(&mut value_types, ty)?;
+                                ir_insts.push(IrInst::FRound { dst, src, ty, mode });
+                                sym_stack.push((dst, ty));
+                            }
+                            MathIntrinsicKind::ClampI32
+                            | MathIntrinsicKind::ClampI64
+                            | MathIntrinsicKind::ClampF32
+                            | MathIntrinsicKind::ClampF64 => {
+                                let ty = match intrinsic {
+                                    MathIntrinsicKind::ClampI32 => IrType::I32,
+                                    MathIntrinsicKind::ClampI64 => IrType::I64,
+                                    MathIntrinsicKind::ClampF32 => IrType::F32,
+                                    _ => IrType::F64,
+                                };
+                                let (max, _) = pop_val(&fn_name, decoded.offset, &mut sym_stack)?;
+                                let (min, _) = pop_val(&fn_name, decoded.offset, &mut sym_stack)?;
+                                let (value, _) = pop_val(&fn_name, decoded.offset, &mut sym_stack)?;
+                                let dst = alloc_value(&mut value_types, ty)?;
+                                ir_insts.push(IrInst::Clamp {
+                                    dst,
+                                    value,
+                                    min,
+                                    max,
+                                    ty,
+                                });
+                                sym_stack.push((dst, ty));
+                            }
+                            MathIntrinsicKind::SignI32 | MathIntrinsicKind::SignI64 => {
+                                let src_ty = if intrinsic == MathIntrinsicKind::SignI64 {
+                                    IrType::I64
+                                } else {
+                                    IrType::I32
+                                };
+                                let (src, _) = pop_val(&fn_name, decoded.offset, &mut sym_stack)?;
+                                let dst = alloc_value(&mut value_types, IrType::I32)?;
+                                ir_insts.push(IrInst::Sign { dst, src, src_ty });
+                                sym_stack.push((dst, IrType::I32));
+                            }
+                            MathIntrinsicKind::DivRemOutI32 | MathIntrinsicKind::DivRemOutI64 => {
+                                let ty = if intrinsic == MathIntrinsicKind::DivRemOutI64 {
+                                    IrType::I64
+                                } else {
+                                    IrType::I32
+                                };
+                                // Pop the placeholder pushed by the preceding `LdLocA(local_idx)` and
+                                // recover `local_idx` directly from the preceding instruction.
+                                let _ = pop_val(&fn_name, decoded.offset, &mut sym_stack)?;
+                                let out_local = match ir_insts.pop() {
+                                    Some(IrInst::ConstI32 { value, .. }) => u16::try_from(value)
+                                        .map_err(|_| {
+                                            ForgeError::cil(729, "invalid DivRem out local index")
+                                        })?,
+                                    _ => {
+                                        return Err(ForgeError::cil(
+                                            729,
+                                            "DivRem missing preceding ldloca out local",
+                                        ));
+                                    }
+                                };
+                                let (rhs, _) = pop_val(&fn_name, decoded.offset, &mut sym_stack)?;
+                                let (lhs, _) = pop_val(&fn_name, decoded.offset, &mut sym_stack)?;
+                                let q = alloc_value(&mut value_types, ty)?;
+                                let r = alloc_value(&mut value_types, ty)?;
+                                ir_insts.push(IrInst::Div {
+                                    dst: q,
+                                    lhs,
+                                    rhs,
+                                    ty,
+                                });
+                                ir_insts.push(IrInst::Rem {
+                                    dst: r,
+                                    lhs,
+                                    rhs,
+                                    ty,
+                                });
+                                ir_insts.push(IrInst::StoreLocal {
+                                    index: out_local,
+                                    value: r,
+                                    ty,
+                                });
+                                sym_stack.push((q, ty));
                             }
                         }
                         continue;
@@ -2508,6 +2747,16 @@ fn simulate_type_step(
             stack.push(ty);
             Ok(TypeStepFlow::Continue)
         }
+        Instruction::LdLocA(idx) => {
+            let _ = locals.get(usize::from(idx)).ok_or_else(|| {
+                ForgeError::cil(
+                    729,
+                    format!("method `{fn_name}` ldloca {idx} out of bounds"),
+                )
+            })?;
+            stack.push(IrType::RAW_PTR);
+            Ok(TypeStepFlow::Continue)
+        }
         Instruction::StLoc(idx) => {
             let expected = *locals.get(usize::from(idx)).ok_or_else(|| {
                 ForgeError::cil(729, format!("method `{fn_name}` stloc {idx} out of bounds"))
@@ -2739,11 +2988,56 @@ fn simulate_type_step(
                 return Ok(TypeStepFlow::Continue);
             }
             if let Some(&intrinsic) = tables.math_intrinsics.get(&tok) {
+                match intrinsic {
+                    MathIntrinsicKind::DivRemOutI32 | MathIntrinsicKind::DivRemOutI64 => {
+                        let ty = if intrinsic == MathIntrinsicKind::DivRemOutI64 {
+                            IrType::I64
+                        } else {
+                            IrType::I32
+                        };
+                        let ptr_ty = pop_ty(fn_name, off, stack, "Math.DivRem out ptr")?;
+                        check_ty_eq(fn_name, off, IrType::RAW_PTR, ptr_ty, "Math.DivRem out ptr")?;
+                        let rhs_ty = pop_ty(fn_name, off, stack, "Math.DivRem rhs")?;
+                        check_ty_eq(fn_name, off, ty, rhs_ty, "Math.DivRem rhs")?;
+                        let lhs_ty = pop_ty(fn_name, off, stack, "Math.DivRem lhs")?;
+                        check_ty_eq(fn_name, off, ty, lhs_ty, "Math.DivRem lhs")?;
+                        stack.push(ty);
+                        return Ok(TypeStepFlow::Continue);
+                    }
+                    MathIntrinsicKind::SignI32 | MathIntrinsicKind::SignI64 => {
+                        let src_ty = if intrinsic == MathIntrinsicKind::SignI64 {
+                            IrType::I64
+                        } else {
+                            IrType::I32
+                        };
+                        let actual = pop_ty(fn_name, off, stack, "Math.Sign")?;
+                        check_ty_eq(fn_name, off, src_ty, actual, "Math.Sign")?;
+                        stack.push(IrType::I32);
+                        return Ok(TypeStepFlow::Continue);
+                    }
+                    _ => {}
+                }
                 let (expected, arity) = match intrinsic {
-                    MathIntrinsicKind::SqrtF64 | MathIntrinsicKind::AbsF64 => (IrType::F64, 1),
-                    MathIntrinsicKind::SqrtF32 | MathIntrinsicKind::AbsF32 => (IrType::F32, 1),
+                    MathIntrinsicKind::SqrtF64
+                    | MathIntrinsicKind::AbsF64
+                    | MathIntrinsicKind::FloorF64
+                    | MathIntrinsicKind::CeilingF64
+                    | MathIntrinsicKind::TruncateF64 => (IrType::F64, 1),
+                    MathIntrinsicKind::SqrtF32
+                    | MathIntrinsicKind::AbsF32
+                    | MathIntrinsicKind::FloorF32
+                    | MathIntrinsicKind::CeilingF32
+                    | MathIntrinsicKind::TruncateF32 => (IrType::F32, 1),
                     MathIntrinsicKind::MinF64 | MathIntrinsicKind::MaxF64 => (IrType::F64, 2),
                     MathIntrinsicKind::MinF32 | MathIntrinsicKind::MaxF32 => (IrType::F32, 2),
+                    MathIntrinsicKind::ClampI32 => (IrType::I32, 3),
+                    MathIntrinsicKind::ClampI64 => (IrType::I64, 3),
+                    MathIntrinsicKind::ClampF32 => (IrType::F32, 3),
+                    MathIntrinsicKind::ClampF64 => (IrType::F64, 3),
+                    MathIntrinsicKind::SignI32
+                    | MathIntrinsicKind::SignI64
+                    | MathIntrinsicKind::DivRemOutI32
+                    | MathIntrinsicKind::DivRemOutI64 => unreachable!(),
                 };
                 for _ in 0..arity {
                     let actual = pop_ty(fn_name, off, stack, "math intrinsic")?;

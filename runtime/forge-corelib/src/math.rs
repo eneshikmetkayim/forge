@@ -2,6 +2,7 @@
 
 use forge_eh::BuiltInExceptionKind;
 use forge_foundation::Result;
+use forge_gc::{ManagedValue, TypeId};
 use forge_metadata::{ElementType, MethodSig};
 
 use crate::{CoreLibContext, CoreLibOutcome, CoreValue, require_arg};
@@ -307,6 +308,193 @@ pub(crate) fn dispatch_static(
             };
             Ok(CoreLibOutcome::Returned(Some(CoreValue::from_f32(res))))
         }
+
+        // --- Sign overloads ---
+        ("Sign", [ElementType::I4 | ElementType::I2 | ElementType::I1], ElementType::I4) => {
+            let v = require_arg(args, 0)?.expect_i32("System.Math::Sign(int)")?;
+            let s = match v.cmp(&0) {
+                core::cmp::Ordering::Less => -1,
+                core::cmp::Ordering::Equal => 0,
+                core::cmp::Ordering::Greater => 1,
+            };
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(s))))
+        }
+        ("Sign", [ElementType::I8], ElementType::I4) => {
+            let v = require_arg(args, 0)?.expect_i64("System.Math::Sign(long)")?;
+            let s = match v.cmp(&0) {
+                core::cmp::Ordering::Less => -1,
+                core::cmp::Ordering::Equal => 0,
+                core::cmp::Ordering::Greater => 1,
+            };
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(s))))
+        }
+        ("Sign", [ElementType::R8], ElementType::I4) => {
+            let v = require_arg(args, 0)?.expect_f64("System.Math::Sign(double)")?;
+            if v.is_nan() {
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::ArithmeticException,
+                    "Function does not accept floating point Not-a-Number values.",
+                ));
+            }
+            let s = if v < 0.0 { -1 } else { i32::from(v > 0.0) };
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(s))))
+        }
+        ("Sign", [ElementType::R4], ElementType::I4) => {
+            let v = require_arg(args, 0)?.expect_f32("System.Math::Sign(float)")?;
+            if v.is_nan() {
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::ArithmeticException,
+                    "Function does not accept floating point Not-a-Number values.",
+                ));
+            }
+            let s = if v < 0.0 { -1 } else { i32::from(v > 0.0) };
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(s))))
+        }
+
+        // --- DivRem out overloads ---
+        ("DivRem", [ElementType::I4, ElementType::I4, ElementType::ByRef(_)], ElementType::I4) => {
+            let a = require_arg(args, 0)?.expect_i32("System.Math::DivRem(int, int, out int)")?;
+            let b = require_arg(args, 1)?.expect_i32("System.Math::DivRem(int, int, out int)")?;
+            let rem_target =
+                require_arg(args, 2)?.expect_byref("System.Math::DivRem(int, int, out int)")?;
+            if b == 0 {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::DivideByZeroException,
+                ));
+            }
+            if a == i32::MIN && b == -1 {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::OverflowException,
+                ));
+            }
+            let q = a.wrapping_div(b);
+            let r = a.wrapping_rem(b);
+            ctx.store_byref(rem_target, CoreValue::I32(r))?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(q))))
+        }
+        ("DivRem", [ElementType::I8, ElementType::I8, ElementType::ByRef(_)], ElementType::I8) => {
+            let a =
+                require_arg(args, 0)?.expect_i64("System.Math::DivRem(long, long, out long)")?;
+            let b =
+                require_arg(args, 1)?.expect_i64("System.Math::DivRem(long, long, out long)")?;
+            let rem_target =
+                require_arg(args, 2)?.expect_byref("System.Math::DivRem(long, long, out long)")?;
+            if b == 0 {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::DivideByZeroException,
+                ));
+            }
+            if a == i64::MIN && b == -1 {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::OverflowException,
+                ));
+            }
+            let q = a.wrapping_div(b);
+            let r = a.wrapping_rem(b);
+            ctx.store_byref(rem_target, CoreValue::I64(r))?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I64(q))))
+        }
+        _ => Ok(CoreLibOutcome::NotHandled),
+    }
+}
+
+/// Dispatches the `.NET 6+` tuple-returning `System.Math::DivRem` overloads
+/// (`(int Quotient, int Remainder)` and `(long Quotient, long Remainder)`), returning a
+/// `System.ValueTuple<T, T>` instance allocated with `vt_type_id`.
+///
+/// # Errors
+///
+/// Returns a [`ForgeError`](forge_foundation::ForgeError) if argument types mismatch or
+/// heap allocation fails.
+pub fn dispatch_math_divrem_tuple(
+    ctx: &mut CoreLibContext<'_>,
+    vt_type_id: TypeId,
+    sig: &MethodSig,
+    args: &[CoreValue],
+) -> Result<CoreLibOutcome> {
+    match sig.params.as_slice() {
+        [ElementType::I4, ElementType::I4] => {
+            let a = require_arg(args, 0)?.expect_i32("System.Math::DivRem(int, int)")?;
+            let b = require_arg(args, 1)?.expect_i32("System.Math::DivRem(int, int)")?;
+            if b == 0 {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::DivideByZeroException,
+                ));
+            }
+            if a == i32::MIN && b == -1 {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::OverflowException,
+                ));
+            }
+            let q = a.wrapping_div(b);
+            let r = a.wrapping_rem(b);
+            ctx.maybe_gc(&[])?;
+            let inst = ctx
+                .heap
+                .alloc_instance(vt_type_id, vec![ManagedValue::I32(q), ManagedValue::I32(r)])?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(inst))))
+        }
+        [ElementType::I8, ElementType::I8] => {
+            let a = require_arg(args, 0)?.expect_i64("System.Math::DivRem(long, long)")?;
+            let b = require_arg(args, 1)?.expect_i64("System.Math::DivRem(long, long)")?;
+            if b == 0 {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::DivideByZeroException,
+                ));
+            }
+            if a == i64::MIN && b == -1 {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::OverflowException,
+                ));
+            }
+            let q = a.wrapping_div(b);
+            let r = a.wrapping_rem(b);
+            ctx.maybe_gc(&[])?;
+            let inst = ctx
+                .heap
+                .alloc_instance(vt_type_id, vec![ManagedValue::I64(q), ManagedValue::I64(r)])?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(inst))))
+        }
+        [ElementType::U4, ElementType::U4] => {
+            let a = require_arg(args, 0)?
+                .expect_i32("System.Math::DivRem(uint, uint)")?
+                .cast_unsigned();
+            let b = require_arg(args, 1)?
+                .expect_i32("System.Math::DivRem(uint, uint)")?
+                .cast_unsigned();
+            if b == 0 {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::DivideByZeroException,
+                ));
+            }
+            let q = (a / b).cast_signed();
+            let r = (a % b).cast_signed();
+            ctx.maybe_gc(&[])?;
+            let inst = ctx
+                .heap
+                .alloc_instance(vt_type_id, vec![ManagedValue::I32(q), ManagedValue::I32(r)])?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(inst))))
+        }
+        [ElementType::U8, ElementType::U8] => {
+            let a = require_arg(args, 0)?
+                .expect_i64("System.Math::DivRem(ulong, ulong)")?
+                .cast_unsigned();
+            let b = require_arg(args, 1)?
+                .expect_i64("System.Math::DivRem(ulong, ulong)")?
+                .cast_unsigned();
+            if b == 0 {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::DivideByZeroException,
+                ));
+            }
+            let q = (a / b).cast_signed();
+            let r = (a % b).cast_signed();
+            ctx.maybe_gc(&[])?;
+            let inst = ctx
+                .heap
+                .alloc_instance(vt_type_id, vec![ManagedValue::I64(q), ManagedValue::I64(r)])?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(inst))))
+        }
         _ => Ok(CoreLibOutcome::NotHandled),
     }
 }
@@ -388,6 +576,17 @@ pub(crate) fn dispatch_mathf_static(
         ("Exp", [ElementType::R4], ElementType::R4) => {
             let v = require_arg(args, 0)?.expect_f32("System.MathF::Exp(float)")?;
             Ok(CoreLibOutcome::Returned(Some(CoreValue::from_f32(v.exp()))))
+        }
+        ("Sign", [ElementType::R4], ElementType::I4) => {
+            let v = require_arg(args, 0)?.expect_f32("System.MathF::Sign(float)")?;
+            if v.is_nan() {
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::ArithmeticException,
+                    "Function does not accept floating point Not-a-Number values.",
+                ));
+            }
+            let s = if v < 0.0 { -1 } else { i32::from(v > 0.0) };
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(s))))
         }
         _ => Ok(CoreLibOutcome::NotHandled),
     }

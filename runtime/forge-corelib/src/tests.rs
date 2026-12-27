@@ -3297,3 +3297,186 @@ fn phase25a_zip_pkware_roundtrip_and_invalid_data_rejection() -> Result<()> {
     ));
     Ok(())
 }
+
+fn to_hex_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        use core::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn phase25c_crypto_nist_rfc_vectors() {
+    // FIPS 180-4 SHA-384 vectors
+    assert_eq!(
+        to_hex_lower(&crate::sha384(b"")),
+        "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b"
+    );
+    assert_eq!(
+        to_hex_lower(&crate::sha384(b"abc")),
+        "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7"
+    );
+    assert_eq!(
+        to_hex_lower(&crate::sha384(
+            b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"
+        )),
+        "09330c33f71147e83d192fc782cd1b4753111b173b3b05d22fa08086e3b0f712fcc7c71a557e2db966c3e9fa91746039"
+    );
+
+    // FIPS 180-4 SHA-512 vectors
+    assert_eq!(
+        to_hex_lower(&crate::sha512(b"")),
+        "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e"
+    );
+    assert_eq!(
+        to_hex_lower(&crate::sha512(b"abc")),
+        "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
+    );
+    assert_eq!(
+        to_hex_lower(&crate::sha512(
+            b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"
+        )),
+        "8e959b75dae313da8cf4f72814fc143f8f7779c6eb9f7fa17299aeadb6889018501d289e4900f7e4331b99dec4b5433ac7d329eeb6dd26545e96e55b874be909"
+    );
+
+    // RFC 4231 Test Case 2 (key = "Jefe", data = "what do ya want for nothing?")
+    assert_eq!(
+        to_hex_lower(&crate::hmac_sha384(
+            b"Jefe",
+            b"what do ya want for nothing?"
+        )),
+        "af45d2e376484031617f78d2b58a6b1b9c7ef464f5a01b47e42ec3736322445e8e2240ca5e69e2c78b3239ecfab21649"
+    );
+    assert_eq!(
+        to_hex_lower(&crate::hmac_sha512(
+            b"Jefe",
+            b"what do ya want for nothing?"
+        )),
+        "164b7a7bfcf819e2e395fbe73b56e0a387bd64222e831fd610270cd7ea2505549758bf75c05a994a6d034f65f8f0e6fdcaeab1a34d4a6b4b636e070a38bce737"
+    );
+    // RFC 4231 Test Case 6 (131-byte key > 128-byte block size)
+    let long_key = [0xAAu8; 131];
+    assert_eq!(
+        to_hex_lower(&crate::hmac_sha512(
+            &long_key,
+            b"Test Using Larger Than Block-Size Key - Hash Key First"
+        )),
+        "80b24263c7c1a3ebb71493c1dd7be8b49b46d1f41b4aeec1121b013783f8f3526b56d037e05f2598bd0fd2215d6a1e5295e64f73f63f0aec8b915a985d786598"
+    );
+
+    // PBKDF2-HMAC-SHA256 (password="password", salt="salt", c=1, dkLen=32)
+    assert_eq!(
+        to_hex_lower(&crate::pbkdf2(
+            crate::CryptoHashKind::Sha256,
+            b"password",
+            b"salt",
+            1,
+            32
+        )),
+        "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"
+    );
+    // PBKDF2-HMAC-SHA512 (password="password", salt="salt", c=2, dkLen=64)
+    assert_eq!(
+        to_hex_lower(&crate::pbkdf2(
+            crate::CryptoHashKind::Sha512,
+            b"password",
+            b"salt",
+            2,
+            64
+        )),
+        "e1d9c16aa681708a45f5c7c4e215ceb66e011a2e9f0040713f18aefdb866d53cf76cab2868a39b9f7840edce4fef5a82be67335c77a6068e04112754f27ccf4e"
+    );
+
+    // RFC 5869 Test Case 1 (HKDF-SHA256)
+    let ikm = [0x0Bu8; 22];
+    let salt = [
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C,
+    ];
+    let info = [0xF0, 0xF1, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF7, 0xF8, 0xF9];
+    let prk = crate::hkdf_extract(crate::CryptoHashKind::Sha256, &ikm, Some(&salt));
+    assert_eq!(
+        to_hex_lower(&prk),
+        "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5"
+    );
+    let okm = crate::hkdf_derive_key(
+        crate::CryptoHashKind::Sha256,
+        &ikm,
+        42,
+        Some(&salt),
+        Some(&info),
+    );
+    assert!(okm.is_ok());
+    if let Ok(okm) = okm {
+        assert_eq!(
+            to_hex_lower(&okm),
+            "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
+        );
+    }
+    // RFC 5869 Test Case 3 (zero-length salt & info)
+    let okm3 = crate::hkdf_derive_key(crate::CryptoHashKind::Sha256, &ikm, 42, None, None);
+    assert!(okm3.is_ok());
+    if let Ok(okm3) = okm3 {
+        assert_eq!(
+            to_hex_lower(&okm3),
+            "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8"
+        );
+    }
+}
+
+#[test]
+fn phase25c_numerics_complex_vectors_matrix_quaternion() {
+    // Complex
+    let c = crate::ForgeComplex::new(3.0, 4.0);
+    assert!((c.abs() - 5.0).abs() < 1e-12);
+    assert!((c.conjugate().imag + 4.0).abs() < 1e-12);
+    let sq = c.sqrt();
+    let back = sq.mul(sq);
+    assert!((back.real - 3.0).abs() < 1e-12 && (back.imag - 4.0).abs() < 1e-12);
+    let recip = c.reciprocal();
+    let prod = c.mul(recip);
+    assert!((prod.real - 1.0).abs() < 1e-12 && prod.imag.abs() < 1e-12);
+    let exp_ln = c.ln().exp();
+    assert!((exp_ln.real - 3.0).abs() < 1e-12 && (exp_ln.imag - 4.0).abs() < 1e-12);
+
+    // Vector3 Cross / Normalize / Reflect
+    let vx = crate::ForgeVec3::new(1.0, 0.0, 0.0);
+    let vy = crate::ForgeVec3::new(0.0, 1.0, 0.0);
+    let vz = vx.cross(vy);
+    assert!((vz.z - 1.0).abs() < 1e-6);
+    let refl = crate::ForgeVec3::new(1.0, -1.0, 0.0).reflect(vy);
+    assert!((refl.x - 1.0).abs() < 1e-6 && (refl.y - 1.0).abs() < 1e-6);
+
+    // Matrix4x4 TRS + Invert + Transform
+    let m = crate::ForgeMat4::create_scale(2.0, 3.0, 4.0)
+        .multiply(&crate::ForgeMat4::create_rotation_z(
+            core::f32::consts::FRAC_PI_2,
+        ))
+        .multiply(&crate::ForgeMat4::create_translation(10.0, 20.0, 30.0));
+    assert!((m.determinant() - 24.0).abs() < 1e-4);
+    let inv_opt = m.invert();
+    assert!(inv_opt.is_some());
+    if let Some(inv) = inv_opt {
+        let id = m.multiply(&inv);
+        for r in 0..4 {
+            for col in 0..4 {
+                let expected = if r == col { 1.0 } else { 0.0 };
+                assert!((id.m[r * 4 + col] - expected).abs() < 1e-4);
+            }
+        }
+    }
+    let singular = crate::ForgeMat4::new([0.0; 16]);
+    assert!(singular.invert().is_none());
+
+    // Quaternion axis-angle + Slerp + Transform
+    let q = crate::ForgeQuat::from_axis_angle(vz, core::f32::consts::FRAC_PI_2);
+    let rotated = vx.transform_quaternion(q);
+    assert!(rotated.x.abs() < 1e-5 && (rotated.y - 1.0).abs() < 1e-5 && rotated.z.abs() < 1e-5);
+    let half = crate::ForgeQuat::IDENTITY.slerp(q, 0.5);
+    assert!((half.length() - 1.0).abs() < 1e-5);
+    let m_q = crate::ForgeMat4::create_from_quaternion(q);
+    let rotated_m = vx.transform_matrix(&m_q);
+    assert!((rotated_m.x - rotated.x).abs() < 1e-5 && (rotated_m.y - rotated.y).abs() < 1e-5);
+}

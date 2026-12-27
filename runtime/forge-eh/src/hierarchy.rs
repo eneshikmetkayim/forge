@@ -79,6 +79,8 @@ pub enum BuiltInExceptionKind {
     MissingMethodException,
     /// `System.Xml.XmlException`.
     XmlException,
+    /// `System.ArithmeticException`.
+    ArithmeticException,
 }
 
 impl BuiltInExceptionKind {
@@ -121,6 +123,7 @@ impl BuiltInExceptionKind {
             Self::SocketException => TypeId::SOCKET_EXCEPTION,
             Self::MissingMethodException => TypeId::MISSING_METHOD_EXCEPTION,
             Self::XmlException => TypeId::XML_EXCEPTION,
+            Self::ArithmeticException => TypeId::ARITHMETIC_EXCEPTION,
         }
     }
 
@@ -163,6 +166,7 @@ impl BuiltInExceptionKind {
             Self::SocketException => "System.Net.Sockets.SocketException",
             Self::MissingMethodException => "System.MissingMethodException",
             Self::XmlException => "System.Xml.XmlException",
+            Self::ArithmeticException => "System.ArithmeticException",
         }
     }
 
@@ -219,6 +223,7 @@ impl BuiltInExceptionKind {
             Self::SocketException => "A socket operation failed.",
             Self::MissingMethodException => "Attempted to access a missing method.",
             Self::XmlException => "An XML error has occurred.",
+            Self::ArithmeticException => "Overflow or underflow in the arithmetic operation.",
         }
     }
 
@@ -273,6 +278,7 @@ impl BuiltInExceptionKind {
             ("System.Net.Sockets", "SocketException") => Some(Self::SocketException),
             ("System", "MissingMethodException") => Some(Self::MissingMethodException),
             ("System.Xml", "XmlException") => Some(Self::XmlException),
+            ("System", "ArithmeticException") => Some(Self::ArithmeticException),
             _ => None,
         }
     }
@@ -316,6 +322,7 @@ impl BuiltInExceptionKind {
             TypeId::SOCKET_EXCEPTION => Some(Self::SocketException),
             TypeId::MISSING_METHOD_EXCEPTION => Some(Self::MissingMethodException),
             TypeId::XML_EXCEPTION => Some(Self::XmlException),
+            TypeId::ARITHMETIC_EXCEPTION => Some(Self::ArithmeticException),
             _ => None,
         }
     }
