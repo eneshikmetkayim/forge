@@ -50,6 +50,7 @@ mod console;
 mod crypto;
 mod datetime;
 mod decimal;
+mod diagnostics;
 mod dictionary;
 mod encoding;
 mod enum_ops;
@@ -84,6 +85,7 @@ mod string_builder;
 mod string_comparer;
 mod task;
 mod uri;
+mod websocket;
 mod xml;
 mod zip;
 
@@ -108,9 +110,12 @@ pub use calendar::{
     time_to_ticks, timeonly_add_ticks, timeonly_is_between, validate_offset_ticks,
 };
 pub use collections::{
-    HashSetBulkOp, apply_hash_set_bulk_op, dispatch_concurrent_dict_get_enumerator,
+    HashSetBulkOp, apply_hash_set_bulk_op, dispatch_blocking_collection_newobj,
+    dispatch_blocking_collection_sync_method, dispatch_concurrent_bag_method,
+    dispatch_concurrent_bag_newobj, dispatch_concurrent_dict_get_enumerator,
     dispatch_concurrent_dict_keys_or_values, dispatch_concurrent_dict_method,
-    dispatch_concurrent_dict_newobj, dispatch_hash_set_method, dispatch_hash_set_newobj,
+    dispatch_concurrent_dict_newobj, dispatch_concurrent_queue_method,
+    dispatch_concurrent_queue_newobj, dispatch_hash_set_method, dispatch_hash_set_newobj,
     dispatch_priority_queue_method, dispatch_priority_queue_newobj, dispatch_queue_method,
     dispatch_queue_newobj, dispatch_stack_method, dispatch_stack_newobj, find_concurrent_dict_key,
 };
@@ -126,6 +131,10 @@ pub use datetime::{
     MAX_DATETIME_TICKS, MIN_DATETIME_TICKS, UNIX_EPOCH_TICKS, format_datetime, format_timespan,
 };
 pub use decimal::{ForgeDecimal, MidpointRounding};
+pub use diagnostics::{
+    ZERO_SPAN_ID, ZERO_TRACE_ID, current_utc_ticks, dispatch_activity_creation_options_instance,
+    format_w3c_activity_id, generate_span_id_hex, generate_trace_id_hex,
+};
 pub use enum_ops::{dispatch_enum_generic_static, dispatch_enum_instance, dispatch_enum_static};
 pub use enumerable::{
     compare_managed_values, dispatch_builtin_enumerator_instance,
@@ -205,6 +214,13 @@ pub use task::{
     inspect_cancellation_token,
 };
 pub use uri::{ParsedUri, escape_data_string, parse_uri, unescape_data_string};
+pub use websocket::{
+    RFC6455_GUID, WS_MSG_BINARY, WS_MSG_CLOSE, WS_MSG_TEXT, WS_STATE_ABORTED,
+    WS_STATE_CLOSE_RECEIVED, WS_STATE_CLOSE_SENT, WS_STATE_CLOSED, WS_STATE_CONNECTING,
+    WS_STATE_NONE, WS_STATE_OPEN, WsClientConnection, WsReceiveOutcome, base64_encode,
+    compute_sec_websocket_accept, encode_client_frame, encode_client_frame_with_mask,
+    is_safe_loopback_host, sha1,
+};
 pub use zip::{
     ParsedZipEntry, ZipWriteEntry, decompress_zip_entry, dispose_zip_archive,
     encode_zip_entry_payload, parse_zip_archive, serialize_zip_archive,
@@ -805,6 +821,7 @@ pub(crate) fn collect_roots(receiver: Option<CoreValue>, args: &[CoreValue]) -> 
 /// # Errors
 ///
 /// Returns a [`ForgeError`] if argument types mismatch or heap allocation fails.
+#[allow(clippy::too_many_lines)]
 pub fn dispatch_newobj(
     ctx: &mut CoreLibContext<'_>,
     namespace: &str,
@@ -906,6 +923,19 @@ pub fn dispatch_newobj(
         }
         ("System.Text.Json", "Utf8JsonWriter") => {
             json::dispatch_utf8_json_writer_ctor(ctx, sig, args)
+        }
+        ("System.Diagnostics", "ActivitySource") => {
+            diagnostics::dispatch_activity_source_newobj(ctx, sig, args)
+        }
+        ("System.Diagnostics", "ActivityListener") => {
+            diagnostics::dispatch_activity_listener_newobj(ctx, sig)
+        }
+        ("System.Diagnostics", "Activity") => diagnostics::dispatch_activity_newobj(ctx, sig, args),
+        ("System.Diagnostics", "ActivityEvent") => {
+            diagnostics::dispatch_activity_event_newobj(ctx, sig, args)
+        }
+        ("System.Net.WebSockets", "ClientWebSocket") => {
+            websocket::dispatch_client_web_socket_newobj(ctx, sig)
         }
         _ => Ok(CoreLibOutcome::NotHandled),
     }
@@ -1274,6 +1304,33 @@ pub fn dispatch_instance_method(
         ("System.Diagnostics", "Stopwatch") => {
             stopwatch::dispatch_instance(ctx, method_name, sig, receiver, args)
         }
+        ("System.Diagnostics", "ActivitySource") => {
+            diagnostics::dispatch_activity_source_instance(ctx, method_name, sig, receiver)
+        }
+        ("System.Diagnostics", "ActivityListener") => {
+            diagnostics::dispatch_activity_listener_instance(ctx, method_name, sig, receiver, args)
+        }
+        ("System.Diagnostics", "Activity") => {
+            diagnostics::dispatch_activity_instance(ctx, method_name, sig, receiver, args)
+        }
+        ("System.Diagnostics", "ActivityEvent") => {
+            diagnostics::dispatch_activity_event_instance(ctx, method_name, sig, receiver, args)
+        }
+        ("System.Diagnostics", "ActivityTraceId") => {
+            diagnostics::dispatch_activity_trace_id_instance(ctx, method_name, sig, receiver, args)
+        }
+        ("System.Diagnostics", "ActivitySpanId") => {
+            diagnostics::dispatch_activity_span_id_instance(ctx, method_name, sig, receiver, args)
+        }
+        ("System.Diagnostics", "ActivityContext") => {
+            diagnostics::dispatch_activity_context_instance(ctx, method_name, sig, receiver)
+        }
+        ("System.Net.WebSockets", "ClientWebSocket" | "WebSocket") => {
+            websocket::dispatch_client_web_socket_instance(ctx, method_name, sig, receiver)
+        }
+        ("System.Net.WebSockets", "WebSocketReceiveResult") => {
+            websocket::dispatch_web_socket_receive_result_instance(ctx, method_name, sig, receiver)
+        }
         ("System.Text.RegularExpressions", "Regex") => {
             regex::dispatch_regex_instance(ctx, method_name, sig, receiver, args)
         }
@@ -1446,6 +1503,12 @@ pub fn dispatch_static_method(
         }
         ("System.Diagnostics", "Stopwatch") => {
             stopwatch::dispatch_static(ctx, method_name, sig, args)
+        }
+        ("System.Diagnostics", "ActivityTraceId") => {
+            diagnostics::dispatch_activity_trace_id_static(ctx, method_name, sig, args)
+        }
+        ("System.Diagnostics", "ActivitySpanId") => {
+            diagnostics::dispatch_activity_span_id_static(ctx, method_name, sig, args)
         }
         ("System.Text.RegularExpressions", "Regex") => {
             regex::dispatch_regex_static(ctx, method_name, sig, args)

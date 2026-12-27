@@ -81,6 +81,8 @@ pub enum BuiltInExceptionKind {
     XmlException,
     /// `System.ArithmeticException`.
     ArithmeticException,
+    /// `System.Net.WebSockets.WebSocketException`.
+    WebSocketException,
 }
 
 impl BuiltInExceptionKind {
@@ -124,6 +126,7 @@ impl BuiltInExceptionKind {
             Self::MissingMethodException => TypeId::MISSING_METHOD_EXCEPTION,
             Self::XmlException => TypeId::XML_EXCEPTION,
             Self::ArithmeticException => TypeId::ARITHMETIC_EXCEPTION,
+            Self::WebSocketException => TypeId::WEB_SOCKET_EXCEPTION,
         }
     }
 
@@ -167,6 +170,7 @@ impl BuiltInExceptionKind {
             Self::MissingMethodException => "System.MissingMethodException",
             Self::XmlException => "System.Xml.XmlException",
             Self::ArithmeticException => "System.ArithmeticException",
+            Self::WebSocketException => "System.Net.WebSockets.WebSocketException",
         }
     }
 
@@ -224,6 +228,7 @@ impl BuiltInExceptionKind {
             Self::MissingMethodException => "Attempted to access a missing method.",
             Self::XmlException => "An XML error has occurred.",
             Self::ArithmeticException => "Overflow or underflow in the arithmetic operation.",
+            Self::WebSocketException => "An internal WebSocket error occurred.",
         }
     }
 
@@ -279,6 +284,7 @@ impl BuiltInExceptionKind {
             ("System", "MissingMethodException") => Some(Self::MissingMethodException),
             ("System.Xml", "XmlException") => Some(Self::XmlException),
             ("System", "ArithmeticException") => Some(Self::ArithmeticException),
+            ("System.Net.WebSockets", "WebSocketException") => Some(Self::WebSocketException),
             _ => None,
         }
     }
@@ -323,6 +329,7 @@ impl BuiltInExceptionKind {
             TypeId::MISSING_METHOD_EXCEPTION => Some(Self::MissingMethodException),
             TypeId::XML_EXCEPTION => Some(Self::XmlException),
             TypeId::ARITHMETIC_EXCEPTION => Some(Self::ArithmeticException),
+            TypeId::WEB_SOCKET_EXCEPTION => Some(Self::WebSocketException),
             _ => None,
         }
     }

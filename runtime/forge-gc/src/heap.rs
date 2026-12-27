@@ -3998,6 +3998,307 @@ impl GcHeap {
         }
     }
 
+    /// Allocates a managed `System.Threading.PeriodicTimer`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap allocation limit is exceeded.
+    pub fn alloc_periodic_timer(
+        &mut self,
+        period_ticks: i64,
+        next_tick_at: Instant,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::PeriodicTimer {
+            period_ticks,
+            next_tick_at,
+            disposed: false,
+            active_waiter: None,
+            generation: 0,
+        })
+    }
+
+    /// Allocates a managed `System.Diagnostics.ActivitySource`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap allocation limit is exceeded.
+    pub fn alloc_activity_source(
+        &mut self,
+        name: impl Into<String>,
+        version: Option<String>,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::ActivitySource {
+            name: name.into(),
+            version,
+            disposed: false,
+        })
+    }
+
+    /// Allocates a managed `System.Diagnostics.ActivityListener`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap allocation limit is exceeded.
+    pub fn alloc_activity_listener(&mut self) -> Result<GcRef> {
+        self.alloc(HeapObject::ActivityListener {
+            should_listen_to: None,
+            sample: None,
+            sample_using_parent_id: None,
+            activity_started: None,
+            activity_stopped: None,
+            disposed: false,
+        })
+    }
+
+    /// Allocates a managed `System.Diagnostics.Activity`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap allocation limit is exceeded.
+    #[allow(clippy::too_many_arguments)]
+    pub fn alloc_activity(
+        &mut self,
+        operation_name: impl Into<String>,
+        source: Option<GcRef>,
+        parent: Option<GcRef>,
+        previous_current: Option<GcRef>,
+        trace_id: String,
+        span_id: String,
+        parent_span_id: String,
+        trace_flags: i32,
+        kind: i32,
+        is_all_data_requested: bool,
+        start_time_utc_ticks: i64,
+        start_instant: Option<Instant>,
+        started: bool,
+        matched_listeners: Vec<GcRef>,
+    ) -> Result<GcRef> {
+        let op = operation_name.into();
+        let display_name = op.clone();
+        self.alloc(HeapObject::Activity {
+            operation_name: op,
+            display_name,
+            source,
+            parent,
+            previous_current,
+            trace_id,
+            span_id,
+            parent_span_id,
+            trace_flags,
+            kind,
+            status: 0,
+            status_description: None,
+            is_all_data_requested,
+            tags: Vec::new(),
+            events: Vec::new(),
+            start_time_utc_ticks,
+            start_instant,
+            duration_ticks: 0,
+            started,
+            stopped: false,
+            matched_listeners,
+        })
+    }
+
+    /// Allocates a managed `System.Diagnostics.ActivityEvent`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap allocation limit is exceeded.
+    pub fn alloc_activity_event(
+        &mut self,
+        name: impl Into<String>,
+        timestamp_utc_ticks: i64,
+        tags: Vec<(String, ManagedValue)>,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::ActivityEvent {
+            name: name.into(),
+            timestamp_utc_ticks,
+            tags,
+        })
+    }
+
+    /// Allocates a managed `System.Diagnostics.ActivityTraceId`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap allocation limit is exceeded.
+    pub fn alloc_activity_trace_id(&mut self, hex: impl Into<String>) -> Result<GcRef> {
+        self.alloc(HeapObject::ActivityTraceId { hex: hex.into() })
+    }
+
+    /// Allocates a managed `System.Diagnostics.ActivitySpanId`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap allocation limit is exceeded.
+    pub fn alloc_activity_span_id(&mut self, hex: impl Into<String>) -> Result<GcRef> {
+        self.alloc(HeapObject::ActivitySpanId { hex: hex.into() })
+    }
+
+    /// Allocates a managed `System.Diagnostics.ActivityContext`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap allocation limit is exceeded.
+    pub fn alloc_activity_context(
+        &mut self,
+        trace_id: String,
+        span_id: String,
+        trace_flags: i32,
+        is_remote: bool,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::ActivityContext {
+            trace_id,
+            span_id,
+            trace_flags,
+            is_remote,
+        })
+    }
+
+    /// Allocates a managed `System.Diagnostics.ActivityCreationOptions<T>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap allocation limit is exceeded.
+    #[allow(clippy::too_many_arguments)]
+    pub fn alloc_activity_creation_options(
+        &mut self,
+        type_id: TypeId,
+        source: GcRef,
+        name: String,
+        kind: i32,
+        parent_trace_id: String,
+        parent_span_id: String,
+        parent_trace_flags: i32,
+        trace_id: String,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::ActivityCreationOptions {
+            type_id,
+            source,
+            name,
+            kind,
+            parent_trace_id,
+            parent_span_id,
+            parent_trace_flags,
+            trace_id,
+        })
+    }
+
+    /// Allocates a managed `System.Net.WebSockets.ClientWebSocket`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap allocation limit is exceeded.
+    pub fn alloc_client_web_socket(&mut self) -> Result<GcRef> {
+        self.alloc(HeapObject::ClientWebSocket {
+            state: 0, // WebSocketState.None
+            close_status: None,
+            close_status_description: None,
+            ws_id: None,
+            disposed: false,
+        })
+    }
+
+    /// Allocates a managed `System.Net.WebSockets.WebSocketReceiveResult`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap allocation limit is exceeded.
+    pub fn alloc_web_socket_receive_result(
+        &mut self,
+        count: i32,
+        end_of_message: bool,
+        message_type: i32,
+        close_status: Option<i32>,
+        close_status_description: Option<String>,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::WebSocketReceiveResult {
+            count,
+            end_of_message,
+            message_type,
+            close_status,
+            close_status_description,
+        })
+    }
+
+    /// Allocates a managed `System.Collections.Concurrent.ConcurrentQueue<T>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap allocation limit is exceeded.
+    pub fn alloc_concurrent_queue(
+        &mut self,
+        type_id: TypeId,
+        element_kind: ArrayElementKind,
+        items: VecDeque<ManagedValue>,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::ConcurrentQueue {
+            type_id,
+            element_kind,
+            items,
+        })
+    }
+
+    /// Allocates a managed `System.Collections.Concurrent.ConcurrentBag<T>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap allocation limit is exceeded.
+    pub fn alloc_concurrent_bag(
+        &mut self,
+        type_id: TypeId,
+        element_kind: ArrayElementKind,
+        items: Vec<ManagedValue>,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::ConcurrentBag {
+            type_id,
+            element_kind,
+            items,
+        })
+    }
+
+    /// Allocates a managed `System.Collections.Concurrent.BlockingCollection<T>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap allocation limit is exceeded.
+    pub fn alloc_blocking_collection(
+        &mut self,
+        type_id: TypeId,
+        element_kind: ArrayElementKind,
+        bounded_capacity: i32,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::BlockingCollection {
+            type_id,
+            element_kind,
+            bounded_capacity,
+            items: VecDeque::new(),
+            adding_completed: false,
+            disposed: false,
+        })
+    }
+
+    /// Allocates a managed `BlockingCollection<T>.GetConsumingEnumerable` wrapper.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap allocation limit is exceeded.
+    pub fn alloc_blocking_collection_consuming_enumerable(
+        &mut self,
+        type_id: TypeId,
+        bc_ref: GcRef,
+        cts_ref: Option<GcRef>,
+        always_canceled: bool,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::BlockingCollectionConsumingEnumerable {
+            type_id,
+            bc_ref,
+            cts_ref,
+            always_canceled,
+        })
+    }
+
     /// Returns every outgoing [`GcRef`] directly referenced by the live object `r`
     /// (visiting all [`ManagedValue::Object`] entries in `Instance.fields` and
     /// `Array.elements`).
@@ -4202,7 +4503,13 @@ impl GcHeap {
             | HeapObject::TimeOnly { .. }
             | HeapObject::DateTimeOffset { .. }
             | HeapObject::ParallelLoopResult { .. }
-            | HeapObject::SearchValues { .. } => {}
+            | HeapObject::SearchValues { .. }
+            | HeapObject::ActivitySource { .. }
+            | HeapObject::ActivityTraceId { .. }
+            | HeapObject::ActivitySpanId { .. }
+            | HeapObject::ActivityContext { .. }
+            | HeapObject::ClientWebSocket { .. }
+            | HeapObject::WebSocketReceiveResult { .. } => {}
             HeapObject::ParallelOptions {
                 cancellation_token, ..
             } => {
@@ -4371,7 +4678,8 @@ impl GcHeap {
             | HeapObject::Stack { items, .. }
             | HeapObject::ImmutableArrayBuilder { items, .. }
             | HeapObject::ImmutableList { items, .. }
-            | HeapObject::ImmutableListBuilder { items, .. } => {
+            | HeapObject::ImmutableListBuilder { items, .. }
+            | HeapObject::ConcurrentBag { items, .. } => {
                 for val in items {
                     if let ManagedValue::Object(child) = val {
                         out.push(*child);
@@ -4396,7 +4704,9 @@ impl GcHeap {
                     }
                 }
             }
-            HeapObject::Queue { items, .. } => {
+            HeapObject::Queue { items, .. }
+            | HeapObject::ConcurrentQueue { items, .. }
+            | HeapObject::BlockingCollection { items, .. } => {
                 for val in items {
                     if let ManagedValue::Object(child) = val {
                         out.push(*child);
@@ -4544,6 +4854,20 @@ impl GcHeap {
                 } => {
                     if let Some(n) = next_node {
                         out.push(*n);
+                    }
+                    if let ManagedValue::Object(c) = current {
+                        out.push(*c);
+                    }
+                }
+                EnumeratorKind::BlockingCollectionConsuming {
+                    bc_ref,
+                    cts_ref,
+                    current,
+                    ..
+                } => {
+                    out.push(*bc_ref);
+                    if let Some(cts) = cts_ref {
+                        out.push(*cts);
                     }
                     if let ManagedValue::Object(c) = current {
                         out.push(*c);
@@ -5032,6 +5356,79 @@ impl GcHeap {
             HeapObject::ChannelReader { channel, .. }
             | HeapObject::ChannelWriter { channel, .. } => {
                 out.push(*channel);
+            }
+            HeapObject::PeriodicTimer { active_waiter, .. } => {
+                if let Some(w) = active_waiter {
+                    out.push(*w);
+                }
+            }
+            HeapObject::ActivityListener {
+                should_listen_to,
+                sample,
+                sample_using_parent_id,
+                activity_started,
+                activity_stopped,
+                ..
+            } => {
+                if let Some(r) = should_listen_to {
+                    out.push(*r);
+                }
+                if let Some(r) = sample {
+                    out.push(*r);
+                }
+                if let Some(r) = sample_using_parent_id {
+                    out.push(*r);
+                }
+                if let Some(r) = activity_started {
+                    out.push(*r);
+                }
+                if let Some(r) = activity_stopped {
+                    out.push(*r);
+                }
+            }
+            HeapObject::Activity {
+                source,
+                parent,
+                previous_current,
+                tags,
+                events,
+                matched_listeners,
+                ..
+            } => {
+                if let Some(r) = source {
+                    out.push(*r);
+                }
+                if let Some(r) = parent {
+                    out.push(*r);
+                }
+                if let Some(r) = previous_current {
+                    out.push(*r);
+                }
+                for (_, val) in tags {
+                    if let ManagedValue::Object(child) = val {
+                        out.push(*child);
+                    }
+                }
+                out.extend(events.iter().copied());
+                out.extend(matched_listeners.iter().copied());
+            }
+            HeapObject::ActivityEvent { tags, .. } => {
+                for (_, val) in tags {
+                    if let ManagedValue::Object(child) = val {
+                        out.push(*child);
+                    }
+                }
+            }
+            HeapObject::ActivityCreationOptions { source, .. } => {
+                out.push(*source);
+            }
+            HeapObject::BlockingCollectionConsumingEnumerable {
+                bc_ref, cts_ref, ..
+            } => {
+                out.push(*bc_ref);
+                if let Some(cts) = cts_ref {
+                    out.push(*cts);
+                }
             }
         }
     }
@@ -6428,6 +6825,188 @@ mod tests {
         );
         assert!(heap.search_values_info(sv_bytes)?.1.contains_byte(0xFF));
         assert!(!heap.search_values_info(sv_bytes)?.1.contains_byte(0x00));
+
+        let final_report = heap.collect(&[])?;
+        assert_eq!(final_report.live_after, 0);
+        Ok(())
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn traces_and_sweeps_phase27c_timer_activity_ws_and_concurrent_objects() -> Result<()> {
+        let mut heap = GcHeap::new(GcPolicy::default());
+
+        // 1. PeriodicTimer with pending Task<bool> waiter
+        let waiter_task = heap.alloc_task(
+            TypeId::TASK_OF_T,
+            TaskState::Pending,
+            ManagedValue::Bool(false),
+            None,
+        )?;
+        let timer = heap.alloc_periodic_timer(100_000, Instant::now())?;
+        if let HeapObject::PeriodicTimer { active_waiter, .. } = heap.get_mut(timer)? {
+            *active_waiter = Some(waiter_task);
+        }
+
+        // 2. ActivitySource, ActivityListener (with delegates), Activity (with parent, tags, events),
+        //    and ActivityCreationOptions
+        let src = heap.alloc_activity_source("Forge.Test", Some(String::from("1.0.0")))?;
+        let d_should =
+            heap.alloc_delegate(TypeId::DELEGATE, None, MethodHandle::from_raw(0x0600_0010))?;
+        let d_sample =
+            heap.alloc_delegate(TypeId::DELEGATE, None, MethodHandle::from_raw(0x0600_0011))?;
+        let d_started =
+            heap.alloc_delegate(TypeId::DELEGATE, None, MethodHandle::from_raw(0x0600_0012))?;
+        let d_stopped =
+            heap.alloc_delegate(TypeId::DELEGATE, None, MethodHandle::from_raw(0x0600_0013))?;
+        let listener = heap.alloc_activity_listener()?;
+        if let HeapObject::ActivityListener {
+            should_listen_to,
+            sample,
+            activity_started,
+            activity_stopped,
+            ..
+        } = heap.get_mut(listener)?
+        {
+            *should_listen_to = Some(d_should);
+            *sample = Some(d_sample);
+            *activity_started = Some(d_started);
+            *activity_stopped = Some(d_stopped);
+        }
+        let parent_act = heap.alloc_activity(
+            "parent",
+            Some(src),
+            None,
+            None,
+            String::from("0123456789abcdef0123456789abcdef"),
+            String::from("1111111111111111"),
+            String::from("0000000000000000"),
+            1,
+            1,
+            true,
+            0,
+            None,
+            true,
+            vec![listener],
+        )?;
+        let tag_val = heap.alloc_string("tag-value")?;
+        let ev_tag_val = heap.alloc_string("ev-tag")?;
+        let ev = heap.alloc_activity_event(
+            "db.query",
+            0,
+            vec![(String::from("k"), ManagedValue::Object(ev_tag_val))],
+        )?;
+        let child_act = heap.alloc_activity(
+            "child",
+            Some(src),
+            Some(parent_act),
+            Some(parent_act),
+            String::from("0123456789abcdef0123456789abcdef"),
+            String::from("2222222222222222"),
+            String::from("1111111111111111"),
+            1,
+            2,
+            true,
+            0,
+            None,
+            true,
+            vec![listener],
+        )?;
+        if let HeapObject::Activity { tags, events, .. } = heap.get_mut(child_act)? {
+            tags.push((String::from("user"), ManagedValue::Object(tag_val)));
+            events.push(ev);
+        }
+        let opts = heap.alloc_activity_creation_options(
+            TypeId::ACTIVITY_CREATION_OPTIONS,
+            src,
+            String::from("child"),
+            2,
+            String::from("0123456789abcdef0123456789abcdef"),
+            String::from("1111111111111111"),
+            1,
+            String::from("0123456789abcdef0123456789abcdef"),
+        )?;
+
+        // 3. ClientWebSocket & WebSocketReceiveResult
+        let ws = heap.alloc_client_web_socket()?;
+        let ws_res = heap.alloc_web_socket_receive_result(
+            5,
+            true,
+            0,
+            Some(1000),
+            Some(String::from("bye")),
+        )?;
+
+        // 4. ConcurrentQueue, ConcurrentBag, BlockingCollection & Consuming Enumerator
+        let cq_item = heap.alloc_string("q-item")?;
+        let cq = heap.alloc_concurrent_queue(
+            TypeId::CONCURRENT_QUEUE,
+            ArrayElementKind::String,
+            VecDeque::from([ManagedValue::Object(cq_item)]),
+        )?;
+        let cb_item = heap.alloc_string("bag-item")?;
+        let cb = heap.alloc_concurrent_bag(
+            TypeId::CONCURRENT_BAG,
+            ArrayElementKind::String,
+            vec![ManagedValue::Object(cb_item)],
+        )?;
+        let bc = heap.alloc_blocking_collection(
+            TypeId::BLOCKING_COLLECTION,
+            ArrayElementKind::String,
+            4,
+        )?;
+        let bc_item = heap.alloc_string("bc-item")?;
+        if let HeapObject::BlockingCollection { items, .. } = heap.get_mut(bc)? {
+            items.push_back(ManagedValue::Object(bc_item));
+        }
+        let cts = heap.alloc_cancellation_token_source(false)?;
+        let consuming_enum = heap.alloc_enumerator(
+            TypeId::BLOCKING_COLLECTION_CONSUMING_ENUMERATOR,
+            EnumeratorKind::BlockingCollectionConsuming {
+                bc_ref: bc,
+                cts_ref: Some(cts),
+                always_canceled: false,
+                current: ManagedValue::Object(bc_item),
+            },
+        )?;
+
+        // Dead unreachable objects must be swept cleanly.
+        let dead_ws = heap.alloc_client_web_socket()?;
+        let dead_str = heap.alloc_string("dead-27c")?;
+
+        let report = heap.collect(&[timer, child_act, opts, ws, ws_res, cq, cb, consuming_enum])?;
+        assert_eq!(report.reclaimed_objects, 2);
+        assert!(!heap.is_live(dead_ws));
+        assert!(!heap.is_live(dead_str));
+
+        for live in [
+            timer,
+            waiter_task,
+            src,
+            listener,
+            d_should,
+            d_sample,
+            d_started,
+            d_stopped,
+            parent_act,
+            child_act,
+            tag_val,
+            ev,
+            ev_tag_val,
+            opts,
+            ws,
+            ws_res,
+            cq,
+            cq_item,
+            cb,
+            cb_item,
+            bc,
+            bc_item,
+            cts,
+            consuming_enum,
+        ] {
+            assert!(heap.is_live(live), "expected {live} to survive GC");
+        }
 
         let final_report = heap.collect(&[])?;
         assert_eq!(final_report.live_after, 0);

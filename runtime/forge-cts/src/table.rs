@@ -1923,10 +1923,24 @@ impl TypeTable {
                     | TypeId::ICOLLECTION_OF_T
                     | TypeId::IREADONLY_COLLECTION_OF_T
             ),
-            TypeId::QUEUE | TypeId::STACK => matches!(
+            TypeId::QUEUE | TypeId::STACK | TypeId::CONCURRENT_QUEUE | TypeId::CONCURRENT_BAG => {
+                matches!(
+                    target_def,
+                    TypeId::IENUMERABLE
+                        | TypeId::IENUMERABLE_OF_T
+                        | TypeId::IREADONLY_COLLECTION_OF_T
+                )
+            }
+            TypeId::BLOCKING_COLLECTION => matches!(
                 target_def,
-                TypeId::IENUMERABLE | TypeId::IENUMERABLE_OF_T | TypeId::IREADONLY_COLLECTION_OF_T
+                TypeId::IENUMERABLE
+                    | TypeId::IENUMERABLE_OF_T
+                    | TypeId::IREADONLY_COLLECTION_OF_T
+                    | TypeId::IDISPOSABLE
             ),
+            TypeId::BLOCKING_COLLECTION_CONSUMING_ENUMERABLE => {
+                matches!(target_def, TypeId::IENUMERABLE | TypeId::IENUMERABLE_OF_T)
+            }
             TypeId::LINQ_SEQUENCE | TypeId::IORDERED_ENUMERABLE_OF_T => matches!(
                 target_def,
                 TypeId::IENUMERABLE | TypeId::IENUMERABLE_OF_T | TypeId::IORDERED_ENUMERABLE_OF_T
@@ -1952,6 +1966,7 @@ impl TypeTable {
             | TypeId::FROZEN_DICTIONARY_ENUMERATOR
             | TypeId::FROZEN_SET_ENUMERATOR
             | TypeId::CHAR_ENUMERATOR
+            | TypeId::BLOCKING_COLLECTION_CONSUMING_ENUMERATOR
             | TypeId::LINQ_ENUMERATOR => matches!(
                 target_def,
                 TypeId::IENUMERATOR | TypeId::IENUMERATOR_OF_T | TypeId::IDISPOSABLE
@@ -1986,7 +2001,13 @@ impl TypeTable {
             | TypeId::HMAC_SHA256
             | TypeId::HMAC_SHA384
             | TypeId::HMAC_SHA512
-            | TypeId::RANDOM_NUMBER_GENERATOR => target_def == TypeId::IDISPOSABLE,
+            | TypeId::RANDOM_NUMBER_GENERATOR
+            | TypeId::PERIODIC_TIMER
+            | TypeId::ACTIVITY_SOURCE
+            | TypeId::ACTIVITY
+            | TypeId::ACTIVITY_LISTENER
+            | TypeId::WEB_SOCKET
+            | TypeId::CLIENT_WEB_SOCKET => target_def == TypeId::IDISPOSABLE,
             TypeId::JSON_ARRAY_ENUMERATOR | TypeId::JSON_OBJECT_ENUMERATOR => matches!(
                 target_def,
                 TypeId::IENUMERABLE
@@ -4783,6 +4804,214 @@ impl TypeTable {
                 Some(TypeId::OBJECT),
                 FieldLayout::new(),
             ),
+            make_builtin(
+                TypeId::PERIODIC_TIMER,
+                "System.Threading",
+                "PeriodicTimer",
+                0x0000_0101,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::ACTIVITY_SOURCE,
+                "System.Diagnostics",
+                "ActivitySource",
+                0x0000_0101,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::ACTIVITY,
+                "System.Diagnostics",
+                "Activity",
+                0x0000_0001,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::ACTIVITY_LISTENER,
+                "System.Diagnostics",
+                "ActivityListener",
+                0x0000_0101,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::ACTIVITY_EVENT,
+                "System.Diagnostics",
+                "ActivityEvent",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::ACTIVITY_TRACE_ID,
+                "System.Diagnostics",
+                "ActivityTraceId",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::ACTIVITY_SPAN_ID,
+                "System.Diagnostics",
+                "ActivitySpanId",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::ACTIVITY_CONTEXT,
+                "System.Diagnostics",
+                "ActivityContext",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::ACTIVITY_CREATION_OPTIONS,
+                "System.Diagnostics",
+                "ActivityCreationOptions`1",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::ACTIVITY_KIND,
+                "System.Diagnostics",
+                "ActivityKind",
+                0x0000_0101,
+                Some(TypeId::ENUM),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::ACTIVITY_STATUS_CODE,
+                "System.Diagnostics",
+                "ActivityStatusCode",
+                0x0000_0101,
+                Some(TypeId::ENUM),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::ACTIVITY_SAMPLING_RESULT,
+                "System.Diagnostics",
+                "ActivitySamplingResult",
+                0x0000_0101,
+                Some(TypeId::ENUM),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::ACTIVITY_TRACE_FLAGS,
+                "System.Diagnostics",
+                "ActivityTraceFlags",
+                0x0000_0101,
+                Some(TypeId::ENUM),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::SAMPLE_ACTIVITY,
+                "System.Diagnostics",
+                "SampleActivity`1",
+                0x0000_0101,
+                Some(TypeId::MULTICAST_DELEGATE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::WEB_SOCKET,
+                "System.Net.WebSockets",
+                "WebSocket",
+                0x0000_0081,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::CLIENT_WEB_SOCKET,
+                "System.Net.WebSockets",
+                "ClientWebSocket",
+                0x0000_0101,
+                Some(TypeId::WEB_SOCKET),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::WEB_SOCKET_RECEIVE_RESULT,
+                "System.Net.WebSockets",
+                "WebSocketReceiveResult",
+                0x0000_0001,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::WEB_SOCKET_STATE,
+                "System.Net.WebSockets",
+                "WebSocketState",
+                0x0000_0101,
+                Some(TypeId::ENUM),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::WEB_SOCKET_MESSAGE_TYPE,
+                "System.Net.WebSockets",
+                "WebSocketMessageType",
+                0x0000_0101,
+                Some(TypeId::ENUM),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::WEB_SOCKET_CLOSE_STATUS,
+                "System.Net.WebSockets",
+                "WebSocketCloseStatus",
+                0x0000_0101,
+                Some(TypeId::ENUM),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::WEB_SOCKET_EXCEPTION,
+                "System.Net.WebSockets",
+                "WebSocketException",
+                0x0000_0001,
+                Some(TypeId::EXCEPTION),
+                exception_fields.clone(),
+            ),
+            make_builtin(
+                TypeId::CONCURRENT_QUEUE,
+                "System.Collections.Concurrent",
+                "ConcurrentQueue`1",
+                0x0000_0001,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::CONCURRENT_BAG,
+                "System.Collections.Concurrent",
+                "ConcurrentBag`1",
+                0x0000_0001,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::BLOCKING_COLLECTION,
+                "System.Collections.Concurrent",
+                "BlockingCollection`1",
+                0x0000_0001,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::BLOCKING_COLLECTION_CONSUMING_ENUMERABLE,
+                "System.Collections.Concurrent",
+                "BlockingCollection`1+ConsumingEnumerable",
+                0x0000_0101,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::BLOCKING_COLLECTION_CONSUMING_ENUMERATOR,
+                "System.Collections.Concurrent",
+                "BlockingCollection`1+ConsumingEnumerator",
+                0x0000_0101,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
         ];
 
         for mut desc in builtins {
@@ -5203,6 +5432,36 @@ fn builtin_type_id_by_name(namespace: &str, name: &str) -> Option<TypeId> {
         }
         ("System.Buffers", "SearchValues") => Some(TypeId::SEARCH_VALUES_STATIC),
         ("System.Buffers", "SearchValues`1") => Some(TypeId::SEARCH_VALUES_OF_T),
+        ("System.Threading", "PeriodicTimer") => Some(TypeId::PERIODIC_TIMER),
+        ("System.Diagnostics", "ActivitySource") => Some(TypeId::ACTIVITY_SOURCE),
+        ("System.Diagnostics", "Activity") => Some(TypeId::ACTIVITY),
+        ("System.Diagnostics", "ActivityListener") => Some(TypeId::ACTIVITY_LISTENER),
+        ("System.Diagnostics", "ActivityEvent") => Some(TypeId::ACTIVITY_EVENT),
+        ("System.Diagnostics", "ActivityTraceId") => Some(TypeId::ACTIVITY_TRACE_ID),
+        ("System.Diagnostics", "ActivitySpanId") => Some(TypeId::ACTIVITY_SPAN_ID),
+        ("System.Diagnostics", "ActivityContext") => Some(TypeId::ACTIVITY_CONTEXT),
+        ("System.Diagnostics", "ActivityCreationOptions`1") => {
+            Some(TypeId::ACTIVITY_CREATION_OPTIONS)
+        }
+        ("System.Diagnostics", "ActivityKind") => Some(TypeId::ACTIVITY_KIND),
+        ("System.Diagnostics", "ActivityStatusCode") => Some(TypeId::ACTIVITY_STATUS_CODE),
+        ("System.Diagnostics", "ActivitySamplingResult") => Some(TypeId::ACTIVITY_SAMPLING_RESULT),
+        ("System.Diagnostics", "ActivityTraceFlags") => Some(TypeId::ACTIVITY_TRACE_FLAGS),
+        ("System.Diagnostics", "SampleActivity`1") => Some(TypeId::SAMPLE_ACTIVITY),
+        ("System.Net.WebSockets", "WebSocket") => Some(TypeId::WEB_SOCKET),
+        ("System.Net.WebSockets", "ClientWebSocket") => Some(TypeId::CLIENT_WEB_SOCKET),
+        ("System.Net.WebSockets", "WebSocketReceiveResult") => {
+            Some(TypeId::WEB_SOCKET_RECEIVE_RESULT)
+        }
+        ("System.Net.WebSockets", "WebSocketState") => Some(TypeId::WEB_SOCKET_STATE),
+        ("System.Net.WebSockets", "WebSocketMessageType") => Some(TypeId::WEB_SOCKET_MESSAGE_TYPE),
+        ("System.Net.WebSockets", "WebSocketCloseStatus") => Some(TypeId::WEB_SOCKET_CLOSE_STATUS),
+        ("System.Net.WebSockets", "WebSocketException") => Some(TypeId::WEB_SOCKET_EXCEPTION),
+        ("System.Collections.Concurrent", "ConcurrentQueue`1") => Some(TypeId::CONCURRENT_QUEUE),
+        ("System.Collections.Concurrent", "ConcurrentBag`1") => Some(TypeId::CONCURRENT_BAG),
+        ("System.Collections.Concurrent", "BlockingCollection`1") => {
+            Some(TypeId::BLOCKING_COLLECTION)
+        }
         _ => None,
     }
 }
@@ -5252,6 +5511,57 @@ fn populate_builtin_enum_metadata(desc: &mut TypeDescriptor) {
                 ("None", 0),
                 ("PublicationOnly", 1),
                 ("ExecutionAndPublication", 2),
+            ],
+            false,
+        )),
+        TypeId::ACTIVITY_KIND => Some((
+            &[
+                ("Internal", 0),
+                ("Server", 1),
+                ("Client", 2),
+                ("Producer", 3),
+                ("Consumer", 4),
+            ],
+            false,
+        )),
+        TypeId::ACTIVITY_STATUS_CODE => Some((&[("Unset", 0), ("Ok", 1), ("Error", 2)], false)),
+        TypeId::ACTIVITY_SAMPLING_RESULT => Some((
+            &[
+                ("None", 0),
+                ("PropagationData", 1),
+                ("AllData", 2),
+                ("AllDataAndRecorded", 3),
+            ],
+            false,
+        )),
+        TypeId::ACTIVITY_TRACE_FLAGS => Some((&[("None", 0), ("Recorded", 1)], true)),
+        TypeId::WEB_SOCKET_STATE => Some((
+            &[
+                ("None", 0),
+                ("Connecting", 1),
+                ("Open", 2),
+                ("CloseSent", 3),
+                ("CloseReceived", 4),
+                ("Closed", 5),
+                ("Aborted", 6),
+            ],
+            false,
+        )),
+        TypeId::WEB_SOCKET_MESSAGE_TYPE => {
+            Some((&[("Text", 0), ("Binary", 1), ("Close", 2)], false))
+        }
+        TypeId::WEB_SOCKET_CLOSE_STATUS => Some((
+            &[
+                ("NormalClosure", 1000),
+                ("EndpointUnavailable", 1001),
+                ("ProtocolError", 1002),
+                ("InvalidMessageType", 1003),
+                ("Empty", 1005),
+                ("InvalidPayloadData", 1007),
+                ("PolicyViolation", 1008),
+                ("MessageTooBig", 1009),
+                ("MandatoryExtension", 1010),
+                ("InternalServerError", 1011),
             ],
             false,
         )),

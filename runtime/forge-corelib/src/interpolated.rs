@@ -378,6 +378,61 @@ pub(crate) fn format_enum_by_type_id(type_id: TypeId, raw: i32) -> String {
             3 => String::from("SmallestSize"),
             _ => raw.to_string(),
         },
+        TypeId::ACTIVITY_KIND => match raw {
+            0 => String::from("Internal"),
+            1 => String::from("Server"),
+            2 => String::from("Client"),
+            3 => String::from("Producer"),
+            4 => String::from("Consumer"),
+            _ => raw.to_string(),
+        },
+        TypeId::ACTIVITY_STATUS_CODE => match raw {
+            0 => String::from("Unset"),
+            1 => String::from("Ok"),
+            2 => String::from("Error"),
+            _ => raw.to_string(),
+        },
+        TypeId::ACTIVITY_SAMPLING_RESULT => match raw {
+            0 => String::from("None"),
+            1 => String::from("PropagationData"),
+            2 => String::from("AllData"),
+            3 => String::from("AllDataAndRecorded"),
+            _ => raw.to_string(),
+        },
+        TypeId::ACTIVITY_TRACE_FLAGS => match raw {
+            0 => String::from("None"),
+            1 => String::from("Recorded"),
+            _ => raw.to_string(),
+        },
+        TypeId::WEB_SOCKET_STATE => match raw {
+            0 => String::from("None"),
+            1 => String::from("Connecting"),
+            2 => String::from("Open"),
+            3 => String::from("CloseSent"),
+            4 => String::from("CloseReceived"),
+            5 => String::from("Closed"),
+            6 => String::from("Aborted"),
+            _ => raw.to_string(),
+        },
+        TypeId::WEB_SOCKET_MESSAGE_TYPE => match raw {
+            0 => String::from("Text"),
+            1 => String::from("Binary"),
+            2 => String::from("Close"),
+            _ => raw.to_string(),
+        },
+        TypeId::WEB_SOCKET_CLOSE_STATUS => match raw {
+            1000 => String::from("NormalClosure"),
+            1001 => String::from("EndpointUnavailable"),
+            1002 => String::from("ProtocolError"),
+            1003 => String::from("InvalidMessageType"),
+            1005 => String::from("Empty"),
+            1007 => String::from("InvalidPayloadData"),
+            1008 => String::from("PolicyViolation"),
+            1009 => String::from("MessageTooBig"),
+            1010 => String::from("MandatoryExtension"),
+            1011 => String::from("InternalServerError"),
+            _ => raw.to_string(),
+        },
         _ => raw.to_string(),
     }
 }
@@ -390,6 +445,13 @@ fn format_boxed_with_spec(type_id: TypeId, value: ManagedValue, format: Option<&
             | TypeId::JSON_VALUE_KIND
             | TypeId::COMPRESSION_MODE
             | TypeId::COMPRESSION_LEVEL
+            | TypeId::ACTIVITY_KIND
+            | TypeId::ACTIVITY_STATUS_CODE
+            | TypeId::ACTIVITY_SAMPLING_RESULT
+            | TypeId::ACTIVITY_TRACE_FLAGS
+            | TypeId::WEB_SOCKET_STATE
+            | TypeId::WEB_SOCKET_MESSAGE_TYPE
+            | TypeId::WEB_SOCKET_CLOSE_STATUS
     ) && let ManagedValue::I32(v) = value
     {
         return format_enum_by_type_id(type_id, v);

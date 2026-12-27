@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use forge_corelib::{ByRefTarget, NetworkStreamReadOp};
+use forge_corelib::{ByRefTarget, NetworkStreamReadOp, WsClientConnection};
 use forge_foundation::{ForgeError, Result};
 use forge_gc::{GcRef, ManagedValue, TypeId};
 use forge_metadata::{ElementType, MetadataToken};
@@ -135,6 +135,39 @@ pub(crate) enum ParallelWorkKind {
     Invoke { actions: Vec<GcRef> },
 }
 
+/// Asynchronous RFC 6455 loopback `ClientWebSocket` operation executed on a background
+/// worker thread outside the Level 1 `SharedRuntimeState` lock.
+#[derive(Debug)]
+pub(crate) enum WsAsyncOp {
+    /// `ClientWebSocket.ConnectAsync(Uri, CancellationToken)`.
+    Connect {
+        host: String,
+        port: u16,
+        path_and_query: String,
+    },
+    /// `ClientWebSocket.SendAsync(ArraySegment<byte>, WebSocketMessageType, bool, CancellationToken)`.
+    Send {
+        ws_id: u64,
+        data: Vec<u8>,
+        message_type: i32,
+        end_of_message: bool,
+    },
+    /// `ClientWebSocket.ReceiveAsync(ArraySegment<byte>, CancellationToken)`.
+    Receive {
+        ws_id: u64,
+        arr_ref: Option<GcRef>,
+        offset: usize,
+        count: usize,
+    },
+    /// `ClientWebSocket.CloseAsync` / `CloseOutputAsync`.
+    Close {
+        ws_id: u64,
+        close_status: i32,
+        description: Option<String>,
+        wait_for_peer_close: bool,
+    },
+}
+
 /// Blocking synchronization action executed AFTER releasing Level 1 `SharedRuntimeState`.
 #[derive(Debug)]
 pub(crate) enum BlockingAction {
@@ -201,6 +234,28 @@ pub(crate) enum BlockingAction {
         cts_ref: Option<GcRef>,
         returns_loop_result: bool,
         root_owner_tid: ManagedThreadId,
+    },
+    /// Blocking `BlockingCollection<T>.Add` / `TryAdd` executed outside Level 1 lock.
+    BlockingCollectionAdd {
+        bc_ref: GcRef,
+        item: ManagedValue,
+        cts_ref: Option<GcRef>,
+        timeout_ms: Option<i32>,
+        returns_bool: bool,
+    },
+    /// Blocking `BlockingCollection<T>.Take` / `TryTake` executed outside Level 1 lock.
+    BlockingCollectionTake {
+        bc_ref: GcRef,
+        elem_type: ElementType,
+        cts_ref: Option<GcRef>,
+        timeout_ms: Option<i32>,
+        out_target: Option<ByRefTarget>,
+    },
+    /// Blocking `MoveNext()` on `BlockingCollection<T>.GetConsumingEnumerable()` enumerator.
+    BlockingCollectionConsumingMoveNext {
+        enum_ref: GcRef,
+        bc_ref: GcRef,
+        cts_ref: Option<GcRef>,
     },
 }
 
@@ -354,12 +409,15 @@ pub(crate) struct ThreadRegistry {
     cctors: Mutex<HashMap<TypeId, Arc<CctorLatch>>>,
     lazy_latches: Mutex<HashMap<GcRef, Arc<CctorLatch>>>,
     semaphore_epochs: Mutex<HashMap<GcRef, Arc<SignalEpoch>>>,
+    bc_epochs: Mutex<HashMap<GcRef, Arc<SignalEpoch>>>,
+    periodic_timer_epochs: Mutex<HashMap<GcRef, Arc<SignalEpoch>>>,
     cts_linked_epochs: Mutex<HashMap<GcRef, Vec<Arc<SignalEpoch>>>>,
     active_timer_epochs: Mutex<HashMap<u64, Arc<SignalEpoch>>>,
     next_timer_id: Mutex<u64>,
     next_socket_id: AtomicU64,
     tcp_listeners: Mutex<HashMap<u64, Arc<TcpListener>>>,
     tcp_streams: Mutex<HashMap<u64, Arc<TcpStream>>>,
+    ws_connections: Mutex<HashMap<u64, Arc<Mutex<WsClientConnection>>>>,
     shutdown: AtomicBool,
 }
 
@@ -410,6 +468,64 @@ impl ThreadRegistry {
         }
     }
 
+    pub(crate) fn register_ws_connection(&self, conn: WsClientConnection) -> u64 {
+        let id = self.next_socket_id.fetch_add(1, Ordering::Relaxed);
+        let mut map = lock_unpoisoned(&self.ws_connections);
+        map.insert(id, Arc::new(Mutex::new(conn)));
+        id
+    }
+
+    pub(crate) fn get_ws_connection(&self, id: u64) -> Option<Arc<Mutex<WsClientConnection>>> {
+        let map = lock_unpoisoned(&self.ws_connections);
+        map.get(&id).cloned()
+    }
+
+    pub(crate) fn close_ws_connection(&self, id: u64) {
+        let removed = {
+            let mut map = lock_unpoisoned(&self.ws_connections);
+            map.remove(&id)
+        };
+        if let Some(conn) = removed {
+            lock_unpoisoned(&conn).shutdown();
+        }
+    }
+
+    pub(crate) fn blocking_collection_epoch(&self, bc_ref: GcRef) -> Arc<SignalEpoch> {
+        let mut map = lock_unpoisoned(&self.bc_epochs);
+        Arc::clone(
+            map.entry(bc_ref)
+                .or_insert_with(|| Arc::new(SignalEpoch::new())),
+        )
+    }
+
+    pub(crate) fn notify_blocking_collection(&self, bc_ref: GcRef) {
+        let ep = {
+            let map = lock_unpoisoned(&self.bc_epochs);
+            map.get(&bc_ref).cloned()
+        };
+        if let Some(e) = ep {
+            e.bump();
+        }
+    }
+
+    pub(crate) fn periodic_timer_epoch(&self, timer_ref: GcRef) -> Arc<SignalEpoch> {
+        let mut map = lock_unpoisoned(&self.periodic_timer_epochs);
+        Arc::clone(
+            map.entry(timer_ref)
+                .or_insert_with(|| Arc::new(SignalEpoch::new())),
+        )
+    }
+
+    pub(crate) fn notify_periodic_timer(&self, timer_ref: GcRef) {
+        let ep = {
+            let map = lock_unpoisoned(&self.periodic_timer_epochs);
+            map.get(&timer_ref).cloned()
+        };
+        if let Some(e) = ep {
+            e.bump();
+        }
+    }
+
     pub(crate) fn is_shutdown(&self) -> bool {
         self.shutdown.load(Ordering::Acquire)
     }
@@ -424,6 +540,27 @@ impl ThreadRegistry {
         };
         for ep in epochs {
             ep.bump();
+        }
+        let pt_epochs: Vec<Arc<SignalEpoch>> = {
+            let map = lock_unpoisoned(&self.periodic_timer_epochs);
+            map.values().cloned().collect()
+        };
+        for ep in pt_epochs {
+            ep.bump();
+        }
+        let bc_epochs: Vec<Arc<SignalEpoch>> = {
+            let map = lock_unpoisoned(&self.bc_epochs);
+            map.values().cloned().collect()
+        };
+        for ep in bc_epochs {
+            ep.bump();
+        }
+        let ws_conns: Vec<Arc<Mutex<WsClientConnection>>> = {
+            let mut map = lock_unpoisoned(&self.ws_connections);
+            map.drain().map(|(_, c)| c).collect()
+        };
+        for c in ws_conns {
+            lock_unpoisoned(&c).shutdown();
         }
         let streams: Vec<Arc<TcpStream>> = {
             let mut map = lock_unpoisoned(&self.tcp_streams);
@@ -496,6 +633,27 @@ impl ThreadRegistry {
         };
         for ep in epochs {
             ep.bump();
+        }
+        let pt_epochs: Vec<Arc<SignalEpoch>> = {
+            let map = lock_unpoisoned(&self.periodic_timer_epochs);
+            map.values().cloned().collect()
+        };
+        for ep in pt_epochs {
+            ep.bump();
+        }
+        let bc_epochs: Vec<Arc<SignalEpoch>> = {
+            let map = lock_unpoisoned(&self.bc_epochs);
+            map.values().cloned().collect()
+        };
+        for ep in bc_epochs {
+            ep.bump();
+        }
+        let ws_conns: Vec<Arc<Mutex<WsClientConnection>>> = {
+            let mut map = lock_unpoisoned(&self.ws_connections);
+            map.drain().map(|(_, c)| c).collect()
+        };
+        for c in ws_conns {
+            lock_unpoisoned(&c).shutdown();
         }
     }
 

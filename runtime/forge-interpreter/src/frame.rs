@@ -194,6 +194,80 @@ impl ConcurrentDictTask {
     }
 }
 
+/// Phase of a synchronous `ActivitySource.StartActivity` / `Activity.Stop` listener
+/// callback state machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActivityDispatchPhase {
+    /// Evaluating `listener.ShouldListenTo(source)` -> `bool`.
+    ShouldListenTo,
+    /// Evaluating `listener.Sample(ref options)` -> `ActivitySamplingResult`.
+    Sample,
+    /// Invoking `listener.ActivityStarted(activity)` -> `void`.
+    NotifyStarted,
+    /// Invoking `listener.ActivityStopped(activity)` -> `void`, then restoring `Activity.Current`.
+    NotifyStopped,
+}
+
+/// Continuation state driving `ActivitySource.StartActivity` and `Activity.Stop`/`Dispose`
+/// listener callbacks (`ShouldListenTo`, `Sample`, `ActivityStarted`, `ActivityStopped`)
+/// on the active thread call stack with full GC root tracking.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivityDispatchTask {
+    /// Current dispatch phase.
+    pub phase: ActivityDispatchPhase,
+    /// Owning `ActivitySource` handle (for `StartActivity`).
+    pub source_ref: Option<GcRef>,
+    /// Requested operation name (for `StartActivity`).
+    pub name: String,
+    /// Requested `ActivityKind` (for `StartActivity`).
+    pub kind: i32,
+    /// Snapshot of registered `ActivityListener` handles to evaluate or notify.
+    pub listeners: Vec<GcRef>,
+    /// Current listener index in `listeners`.
+    pub index: usize,
+    /// Listeners that matched `ShouldListenTo` (saved on the created `Activity` for `Stop`).
+    pub matched_listeners: Vec<GcRef>,
+    /// Maximum `ActivitySamplingResult` returned across matching listeners.
+    pub max_sampling: i32,
+    /// Created or stopping `Activity` handle.
+    pub activity_ref: Option<GcRef>,
+    /// 1-element array cell holding `ActivityCreationOptions<ActivityContext>` passed byref to `Sample`.
+    pub options_cell: Option<GcRef>,
+    /// Parent `Activity` handle captured at `StartActivity` entry.
+    pub parent_ref: Option<GcRef>,
+    /// Pre-generated 32-hex W3C `TraceId` (or parent's `TraceId`).
+    pub trace_id: String,
+    /// Parent 16-hex W3C `SpanId` (or `"0000000000000000"`).
+    pub parent_span_id: String,
+    /// Parent `ActivityTraceFlags`.
+    pub parent_trace_flags: i32,
+    /// Previous `Activity.Current` to restore once `NotifyStopped` finishes.
+    pub restore_current: Option<GcRef>,
+}
+
+impl ActivityDispatchTask {
+    /// Appends all live [`GcRef`] handles owned by this task to `out`.
+    pub fn collect_roots(&self, out: &mut Vec<GcRef>) {
+        if let Some(r) = self.source_ref {
+            out.push(r);
+        }
+        out.extend(self.listeners.iter().copied());
+        out.extend(self.matched_listeners.iter().copied());
+        if let Some(r) = self.activity_ref {
+            out.push(r);
+        }
+        if let Some(r) = self.options_cell {
+            out.push(r);
+        }
+        if let Some(r) = self.parent_ref {
+            out.push(r);
+        }
+        if let Some(r) = self.restore_current {
+            out.push(r);
+        }
+    }
+}
+
 /// Action executed by the interpreter when a [`CallFrame`] returns.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FrameCompletion {
@@ -245,6 +319,8 @@ pub enum FrameCompletion {
         /// Newly allocated instance whose parameterless `.ctor` is executing.
         instance_ref: GcRef,
     },
+    /// Resume an `ActivitySource.StartActivity` or `Activity.Stop`/`Dispose` listener callback pipeline.
+    ActivityDispatch(Box<ActivityDispatchTask>),
 }
 
 /// Active activation record for a single managed method invocation.
@@ -474,6 +550,7 @@ impl CallFrame {
                 out.push(*lazy_ref);
                 out.push(*instance_ref);
             }
+            FrameCompletion::ActivityDispatch(task) => task.collect_roots(out),
             _ => {}
         }
     }

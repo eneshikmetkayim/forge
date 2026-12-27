@@ -592,8 +592,60 @@ impl TypeId {
     pub const SEARCH_VALUES_STATIC: Self = Self(290);
     /// Built-in runtime type identifier for open generic `System.Buffers.SearchValues<T>`.
     pub const SEARCH_VALUES_OF_T: Self = Self(291);
+    /// Built-in runtime type identifier for `System.Threading.PeriodicTimer`.
+    pub const PERIODIC_TIMER: Self = Self(292);
+    /// Built-in runtime type identifier for `System.Diagnostics.ActivitySource`.
+    pub const ACTIVITY_SOURCE: Self = Self(293);
+    /// Built-in runtime type identifier for `System.Diagnostics.Activity`.
+    pub const ACTIVITY: Self = Self(294);
+    /// Built-in runtime type identifier for `System.Diagnostics.ActivityListener`.
+    pub const ACTIVITY_LISTENER: Self = Self(295);
+    /// Built-in runtime type identifier for `System.Diagnostics.ActivityEvent`.
+    pub const ACTIVITY_EVENT: Self = Self(296);
+    /// Built-in runtime type identifier for `System.Diagnostics.ActivityTraceId`.
+    pub const ACTIVITY_TRACE_ID: Self = Self(297);
+    /// Built-in runtime type identifier for `System.Diagnostics.ActivitySpanId`.
+    pub const ACTIVITY_SPAN_ID: Self = Self(298);
+    /// Built-in runtime type identifier for `System.Diagnostics.ActivityContext`.
+    pub const ACTIVITY_CONTEXT: Self = Self(299);
+    /// Built-in runtime type identifier for open generic `System.Diagnostics.ActivityCreationOptions<T>`.
+    pub const ACTIVITY_CREATION_OPTIONS: Self = Self(300);
+    /// Built-in runtime type identifier for `System.Diagnostics.ActivityKind`.
+    pub const ACTIVITY_KIND: Self = Self(301);
+    /// Built-in runtime type identifier for `System.Diagnostics.ActivityStatusCode`.
+    pub const ACTIVITY_STATUS_CODE: Self = Self(302);
+    /// Built-in runtime type identifier for `System.Diagnostics.ActivitySamplingResult`.
+    pub const ACTIVITY_SAMPLING_RESULT: Self = Self(303);
+    /// Built-in runtime type identifier for `System.Diagnostics.ActivityTraceFlags`.
+    pub const ACTIVITY_TRACE_FLAGS: Self = Self(304);
+    /// Built-in runtime type identifier for open generic `System.Diagnostics.SampleActivity<T>`.
+    pub const SAMPLE_ACTIVITY: Self = Self(305);
+    /// Built-in runtime type identifier for `System.Net.WebSockets.WebSocket`.
+    pub const WEB_SOCKET: Self = Self(306);
+    /// Built-in runtime type identifier for `System.Net.WebSockets.ClientWebSocket`.
+    pub const CLIENT_WEB_SOCKET: Self = Self(307);
+    /// Built-in runtime type identifier for `System.Net.WebSockets.WebSocketReceiveResult`.
+    pub const WEB_SOCKET_RECEIVE_RESULT: Self = Self(308);
+    /// Built-in runtime type identifier for `System.Net.WebSockets.WebSocketState`.
+    pub const WEB_SOCKET_STATE: Self = Self(309);
+    /// Built-in runtime type identifier for `System.Net.WebSockets.WebSocketMessageType`.
+    pub const WEB_SOCKET_MESSAGE_TYPE: Self = Self(310);
+    /// Built-in runtime type identifier for `System.Net.WebSockets.WebSocketCloseStatus`.
+    pub const WEB_SOCKET_CLOSE_STATUS: Self = Self(311);
+    /// Built-in runtime type identifier for `System.Net.WebSockets.WebSocketException`.
+    pub const WEB_SOCKET_EXCEPTION: Self = Self(312);
+    /// Built-in runtime type identifier for open generic `System.Collections.Concurrent.ConcurrentQueue<T>`.
+    pub const CONCURRENT_QUEUE: Self = Self(313);
+    /// Built-in runtime type identifier for open generic `System.Collections.Concurrent.ConcurrentBag<T>`.
+    pub const CONCURRENT_BAG: Self = Self(314);
+    /// Built-in runtime type identifier for open generic `System.Collections.Concurrent.BlockingCollection<T>`.
+    pub const BLOCKING_COLLECTION: Self = Self(315);
+    /// Built-in runtime type identifier for internal `BlockingCollection<T>.GetConsumingEnumerable` wrapper.
+    pub const BLOCKING_COLLECTION_CONSUMING_ENUMERABLE: Self = Self(316);
+    /// Built-in runtime type identifier for internal `BlockingCollection<T>` consuming enumerator.
+    pub const BLOCKING_COLLECTION_CONSUMING_ENUMERATOR: Self = Self(317);
     /// First runtime type identifier allocated for user-defined assembly `TypeDef` rows.
-    pub const FIRST_USER_TYPE_ID: u32 = 292;
+    pub const FIRST_USER_TYPE_ID: u32 = 318;
 
     /// Constructs a [`TypeId`] from a raw non-zero numeric identifier.
     pub const fn from_raw(raw: u32) -> Self {
@@ -1703,6 +1755,17 @@ pub enum EnumeratorKind {
         /// Next `HeapObject::LinkedListNode` handle to visit (`None` at end).
         next_node: Option<GcRef>,
         /// Most recently read node value.
+        current: ManagedValue,
+    },
+    /// Consuming blocking enumerator returned by `BlockingCollection<T>.GetConsumingEnumerable()`.
+    BlockingCollectionConsuming {
+        /// Backing `HeapObject::BlockingCollection` handle (traced by GC).
+        bc_ref: GcRef,
+        /// Optional `CancellationTokenSource` handle (traced by GC).
+        cts_ref: Option<GcRef>,
+        /// `true` if created from a pre-canceled token (`new CancellationToken(true)`).
+        always_canceled: bool,
+        /// Most recently consumed element.
         current: ManagedValue,
     },
     /// Deferred `System.Linq.Enumerable` operator enumerator.
@@ -3045,6 +3108,207 @@ pub enum HeapObject {
         /// Cached exception object when `state == LazyState::Faulted` (traced by GC).
         cached_exception: Option<GcRef>,
     },
+    /// Managed GC-traced async `System.Threading.PeriodicTimer`.
+    PeriodicTimer {
+        /// Configured tick interval in `.NET` 100-nanosecond ticks (`> 0`).
+        period_ticks: i64,
+        /// Monotonic deadline for the next tick.
+        next_tick_at: Instant,
+        /// `true` once `Dispose()` has been called.
+        disposed: bool,
+        /// Currently active pending `Task<bool>` waiter (traced by GC).
+        active_waiter: Option<GcRef>,
+        /// Monotonic generation bumped on `set_Period` / `Dispose`.
+        generation: u64,
+    },
+    /// Managed `System.Diagnostics.ActivitySource` W3C tracing source.
+    ActivitySource {
+        /// Source name.
+        name: String,
+        /// Optional source version string (`""` by default).
+        version: Option<String>,
+        /// `true` once `Dispose()` has been called.
+        disposed: bool,
+    },
+    /// Managed `System.Diagnostics.ActivityListener` W3C tracing listener.
+    ActivityListener {
+        /// Optional `Func<ActivitySource, bool>` filter delegate (traced by GC).
+        should_listen_to: Option<GcRef>,
+        /// Optional `SampleActivity<ActivityContext>` delegate (traced by GC).
+        sample: Option<GcRef>,
+        /// Optional `SampleActivity<string>` delegate (traced by GC).
+        sample_using_parent_id: Option<GcRef>,
+        /// Optional `Action<Activity>` started callback delegate (traced by GC).
+        activity_started: Option<GcRef>,
+        /// Optional `Action<Activity>` stopped callback delegate (traced by GC).
+        activity_stopped: Option<GcRef>,
+        /// `true` once `Dispose()` has been called.
+        disposed: bool,
+    },
+    /// Managed `System.Diagnostics.Activity` W3C distributed tracing span.
+    Activity {
+        /// Operation name passed to constructor or `StartActivity`.
+        operation_name: String,
+        /// Display name (defaults to `operation_name`).
+        display_name: String,
+        /// Owning `ActivitySource` handle (traced by GC; `None` for standalone `new Activity`).
+        source: Option<GcRef>,
+        /// Parent `Activity` handle (traced by GC).
+        parent: Option<GcRef>,
+        /// Previous `Activity.Current` handle restored on `Stop()`/`Dispose()` (traced by GC).
+        previous_current: Option<GcRef>,
+        /// 32 lowercase hex character W3C `TraceId` (`""` before start).
+        trace_id: String,
+        /// 16 lowercase hex character W3C `SpanId` (`""` before start).
+        span_id: String,
+        /// 16 lowercase hex character W3C `ParentSpanId` (`"0000000000000000"` when root).
+        parent_span_id: String,
+        /// `ActivityTraceFlags` (`0 = None`, `1 = Recorded`).
+        trace_flags: i32,
+        /// `ActivityKind` (`0 = Internal..4 = Consumer`).
+        kind: i32,
+        /// `ActivityStatusCode` (`0 = Unset`, `1 = Ok`, `2 = Error`).
+        status: i32,
+        /// Optional status description (preserved when `status == Error`).
+        status_description: Option<String>,
+        /// Whether `IsAllDataRequested` is enabled.
+        is_all_data_requested: bool,
+        /// Ordered `(key, value)` tag entries traced by GC.
+        tags: Vec<(String, ManagedValue)>,
+        /// Ordered `HeapObject::ActivityEvent` handles traced by GC.
+        events: Vec<GcRef>,
+        /// UTC start timestamp in `.NET` 100ns ticks.
+        start_time_utc_ticks: i64,
+        /// Monotonic start instant (populated on start).
+        start_instant: Option<Instant>,
+        /// Elapsed duration in `.NET` 100ns ticks (`0` until stopped).
+        duration_ticks: i64,
+        /// `true` once started.
+        started: bool,
+        /// `true` once stopped/disposed.
+        stopped: bool,
+        /// Matching `ActivityListener` handles to notify on stop (traced by GC).
+        matched_listeners: Vec<GcRef>,
+    },
+    /// Managed `System.Diagnostics.ActivityEvent` value type.
+    ActivityEvent {
+        /// Event name.
+        name: String,
+        /// UTC timestamp in `.NET` 100ns ticks.
+        timestamp_utc_ticks: i64,
+        /// Optional event tags traced by GC.
+        tags: Vec<(String, ManagedValue)>,
+    },
+    /// Managed `System.Diagnostics.ActivityTraceId` value type (32 lowercase hex chars).
+    ActivityTraceId {
+        /// 32 lowercase hex characters.
+        hex: String,
+    },
+    /// Managed `System.Diagnostics.ActivitySpanId` value type (16 lowercase hex chars).
+    ActivitySpanId {
+        /// 16 lowercase hex characters.
+        hex: String,
+    },
+    /// Managed `System.Diagnostics.ActivityContext` value type.
+    ActivityContext {
+        /// 32 lowercase hex W3C `TraceId`.
+        trace_id: String,
+        /// 16 lowercase hex W3C `SpanId`.
+        span_id: String,
+        /// `ActivityTraceFlags` (`0 = None`, `1 = Recorded`).
+        trace_flags: i32,
+        /// Whether this context is remote.
+        is_remote: bool,
+    },
+    /// Managed `System.Diagnostics.ActivityCreationOptions<T>` value type passed to `Sample`.
+    ActivityCreationOptions {
+        /// Closed `ActivityCreationOptions<T>` runtime [`TypeId`].
+        type_id: TypeId,
+        /// Owning `ActivitySource` handle (traced by GC).
+        source: GcRef,
+        /// Requested operation name.
+        name: String,
+        /// Requested `ActivityKind`.
+        kind: i32,
+        /// Parent 32-hex `TraceId`.
+        parent_trace_id: String,
+        /// Parent 16-hex `SpanId`.
+        parent_span_id: String,
+        /// Parent `ActivityTraceFlags`.
+        parent_trace_flags: i32,
+        /// Generated 32-hex `TraceId`.
+        trace_id: String,
+    },
+    /// Managed pure-safe loopback RFC 6455 `System.Net.WebSockets.ClientWebSocket`.
+    ClientWebSocket {
+        /// `WebSocketState` (`0=None..6=Aborted`).
+        state: i32,
+        /// Optional `WebSocketCloseStatus` once closed or close-received.
+        close_status: Option<i32>,
+        /// Optional close status description.
+        close_status_description: Option<String>,
+        /// Connection handle registered in `ThreadRegistry`.
+        ws_id: Option<u64>,
+        /// `true` once `Dispose()` has been called.
+        disposed: bool,
+    },
+    /// Managed `System.Net.WebSockets.WebSocketReceiveResult`.
+    WebSocketReceiveResult {
+        /// Number of payload bytes written into the caller's receive buffer.
+        count: i32,
+        /// Whether this receive completed the message.
+        end_of_message: bool,
+        /// `WebSocketMessageType` (`0=Text`, `1=Binary`, `2=Close`).
+        message_type: i32,
+        /// Optional `WebSocketCloseStatus` (`Some` for Close messages).
+        close_status: Option<i32>,
+        /// Optional close status description.
+        close_status_description: Option<String>,
+    },
+    /// Managed GC-traced thread-safe FIFO `System.Collections.Concurrent.ConcurrentQueue<T>`.
+    ConcurrentQueue {
+        /// Closed `ConcurrentQueue<T>` runtime [`TypeId`].
+        type_id: TypeId,
+        /// Element classification for `ToArray()` and default values.
+        element_kind: ArrayElementKind,
+        /// FIFO items traced by GC.
+        items: VecDeque<ManagedValue>,
+    },
+    /// Managed GC-traced thread-safe unordered `System.Collections.Concurrent.ConcurrentBag<T>`.
+    ConcurrentBag {
+        /// Closed `ConcurrentBag<T>` runtime [`TypeId`].
+        type_id: TypeId,
+        /// Element classification for `ToArray()` and default values.
+        element_kind: ArrayElementKind,
+        /// Items traced by GC.
+        items: Vec<ManagedValue>,
+    },
+    /// Managed GC-traced bounded/unbounded `System.Collections.Concurrent.BlockingCollection<T>`.
+    BlockingCollection {
+        /// Closed `BlockingCollection<T>` runtime [`TypeId`].
+        type_id: TypeId,
+        /// Element classification for `ToArray()` and default values.
+        element_kind: ArrayElementKind,
+        /// Positive capacity for bounded collection, or `-1` for unbounded.
+        bounded_capacity: i32,
+        /// FIFO items traced by GC.
+        items: VecDeque<ManagedValue>,
+        /// `true` once `CompleteAdding()` has been called.
+        adding_completed: bool,
+        /// `true` once `Dispose()` has been called.
+        disposed: bool,
+    },
+    /// Managed `IEnumerable<T>` wrapper returned by `BlockingCollection<T>.GetConsumingEnumerable`.
+    BlockingCollectionConsumingEnumerable {
+        /// Closed runtime [`TypeId`].
+        type_id: TypeId,
+        /// Backing `BlockingCollection<T>` handle (traced by GC).
+        bc_ref: GcRef,
+        /// Optional `CancellationTokenSource` handle (traced by GC).
+        cts_ref: Option<GcRef>,
+        /// `true` if constructed from a pre-canceled token (`new CancellationToken(true)`).
+        always_canceled: bool,
+    },
 }
 
 impl HeapObject {
@@ -3090,7 +3354,12 @@ impl HeapObject {
             | Self::FrozenDictionary { type_id, .. }
             | Self::FrozenSet { type_id, .. }
             | Self::SearchValues { type_id, .. }
-            | Self::Lazy { type_id, .. } => *type_id,
+            | Self::Lazy { type_id, .. }
+            | Self::ActivityCreationOptions { type_id, .. }
+            | Self::ConcurrentQueue { type_id, .. }
+            | Self::ConcurrentBag { type_id, .. }
+            | Self::BlockingCollection { type_id, .. }
+            | Self::BlockingCollectionConsumingEnumerable { type_id, .. } => *type_id,
             Self::Array { .. } => TypeId::ARRAY,
             Self::StringBuilder { .. } => TypeId::STRING_BUILDER,
             Self::RuntimeType { .. } => TypeId::TYPE,
@@ -3168,6 +3437,16 @@ impl HeapObject {
             Self::ZipArchive { .. } => TypeId::ZIP_ARCHIVE,
             Self::ZipArchiveEntry { .. } => TypeId::ZIP_ARCHIVE_ENTRY,
             Self::ZipEntryStream { .. } => TypeId::ZIP_ENTRY_STREAM,
+            Self::PeriodicTimer { .. } => TypeId::PERIODIC_TIMER,
+            Self::ActivitySource { .. } => TypeId::ACTIVITY_SOURCE,
+            Self::ActivityListener { .. } => TypeId::ACTIVITY_LISTENER,
+            Self::Activity { .. } => TypeId::ACTIVITY,
+            Self::ActivityEvent { .. } => TypeId::ACTIVITY_EVENT,
+            Self::ActivityTraceId { .. } => TypeId::ACTIVITY_TRACE_ID,
+            Self::ActivitySpanId { .. } => TypeId::ACTIVITY_SPAN_ID,
+            Self::ActivityContext { .. } => TypeId::ACTIVITY_CONTEXT,
+            Self::ClientWebSocket { .. } => TypeId::CLIENT_WEB_SOCKET,
+            Self::WebSocketReceiveResult { .. } => TypeId::WEB_SOCKET_RECEIVE_RESULT,
         }
     }
 }
