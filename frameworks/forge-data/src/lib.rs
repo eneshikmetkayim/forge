@@ -27,6 +27,14 @@
 //!   `forge_security::sha256_hex` checksums in `_forge_migrations`, skips applied
 //!   versions idempotently, rejects checksum tampering, and rolls back atomically on
 //!   mid-sequence failure.
+//! - **Crash-Safe Durable WAL Storage & Relational Query Engine:** [`wal`] provides
+//!   a pure-safe, IEEE `CRC32`-checksummed Write-Ahead Log (`FGWL`) with torn-tail
+//!   recovery, mid-log corruption detection, and atomic snapshot compaction;
+//!   [`EmbeddedDatabase`] executes DDL constraints (`PRIMARY KEY`, `UNIQUE`, `NOT NULL`,
+//!   `DEFAULT`, `FOREIGN KEY`), ACID transactions with [`RowVersion`] optimistic
+//!   concurrency, and [`SelectBuilder`]/[`QueryPlan`] relational queries (`WHERE`,
+//!   `INNER JOIN`/`LEFT JOIN`, `GROUP BY`, aggregates, `HAVING`, `ORDER BY`,
+//!   `LIMIT`/`OFFSET`).
 //!
 //! # Examples
 //!
@@ -56,12 +64,14 @@
 pub mod batch;
 pub mod concurrency;
 pub mod ddl;
+pub mod embedded;
 pub mod health;
 pub mod identifier;
 pub mod migration;
 pub mod pagination;
 pub mod query;
 pub mod store;
+pub mod wal;
 
 use forge_foundation::{ErrorCode, ErrorDomain};
 
@@ -74,6 +84,9 @@ pub use ddl::{
     CreateIndexBuilder, CreateTableBuilder, DefaultValue, DropTableBuilder, ForeignKeyDef,
     IntoIdentifier, MAX_DECIMAL_PRECISION, ReferentialAction,
 };
+pub use embedded::{
+    CheckpointStats, CreateTableSpec, EmbeddedDatabase, EmbeddedTx, QueryPlan, StoredRow,
+};
 pub use health::{DatabaseHealthProbe, DatabaseHealthReport, DatabaseHealthStatus};
 pub use identifier::{Identifier, MAX_IDENTIFIER_LEN};
 pub use migration::{MIGRATIONS_TABLE, Migration, MigrationReport, MigrationRunner};
@@ -81,12 +94,18 @@ pub use pagination::{
     DEFAULT_MAX_PAGE_SIZE, KeysetCursor, PageRequest, PageResponse, paginate_rows,
 };
 pub use query::{
-    AggregateFunction, BuiltQuery, ColumnRef, ComparisonOp, DeleteBuilder, HavingExpr,
-    InsertBuilder, JoinClause, JoinSpec, JoinType, ParamValue, QueryBuilder, SelectBuilder,
-    SortDirection, SqlDialect, SqlValue, UpdateBuilder,
+    AggregateFunction, BuiltQuery, ColumnRef, ComparisonOp, DeleteBuilder, HavingClause,
+    HavingExpr, InsertBuilder, JoinClause, JoinSpec, JoinType, ParamValue, QueryBuilder,
+    SelectBuilder, SelectProjection, SortDirection, SqlDialect, SqlValue, UpdateBuilder,
+    WherePredicate,
 };
 pub use store::{
     ColumnDef, ColumnType, DataStore, InMemoryDataStore, InMemoryTx, Row, TableSchema, Transaction,
+};
+pub use wal::{
+    CommittedTx, RecoveryStats, ReplayResult, SNAPSHOT_FORMAT_VERSION, SNAPSHOT_MAGIC,
+    SnapshotEnvelope, WAL_FILE_HEADER_LEN, WAL_FORMAT_VERSION, WAL_MAGIC, WalFile, WalReader,
+    WalRecord, WalRecordTag, WalWriter, crc32_ieee, crc32_ieee_update,
 };
 
 /// Error code for an invalid or injection-suspect SQL [`Identifier`].
@@ -128,3 +147,9 @@ pub const ERR_DATA_CONCURRENCY_CONFLICT: ErrorCode = ErrorCode::new(ErrorDomain:
 
 /// Error code for a structurally invalid SQL DDL schema builder specification.
 pub const ERR_DATA_INVALID_DDL: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 1112);
+
+/// Error code for a filesystem I/O failure while reading, writing, or syncing WAL/snapshot files.
+pub const ERR_DATA_WAL_IO: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 1113);
+
+/// Error code when WAL or snapshot format validation or IEEE CRC32 checksum verification fails.
+pub const ERR_DATA_WAL_CORRUPTION: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 1114);
