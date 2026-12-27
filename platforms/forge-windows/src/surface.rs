@@ -8,6 +8,7 @@ use forge_win32::{
     UiaSnapshot, Win32Event, Win32Window, WindowConfig, WindowSize, WindowVisibility,
 };
 
+use crate::dpi::DpiScale;
 use crate::probe::{PlatformProbe, WindowsEnvironment};
 
 /// Safe standalone `DirectWrite` text measurer usable without creating a Win32 window.
@@ -143,11 +144,13 @@ impl SurfaceBuilder {
         };
 
         let window = Win32Window::create(&config)?;
+        let active_dpi = window.dpi()?;
         let context = Direct2DContext::new()?;
         let renderer = context.create_hwnd_renderer(&window)?;
 
         Ok(Direct2DSurface {
             environment,
+            active_dpi,
             renderer,
             context,
             window,
@@ -160,6 +163,7 @@ impl SurfaceBuilder {
 #[derive(Debug)]
 pub struct Direct2DSurface {
     environment: WindowsEnvironment,
+    active_dpi: DpiInfo,
     // Field drop order: drop `renderer` before `window` so `ID2D1HwndRenderTarget` is
     // released prior to `DestroyWindow`.
     renderer: HwndRenderer,
@@ -213,7 +217,7 @@ impl Direct2DSurface {
         Ok(())
     }
 
-    /// Queries the current DPI of this window.
+    /// Queries the current DPI of this window from Windows (`GetDpiForWindow`).
     ///
     /// # Errors
     ///
@@ -222,6 +226,29 @@ impl Direct2DSurface {
     /// fails.
     pub fn window_dpi(&self) -> Result<DpiInfo> {
         self.window.dpi()
+    }
+
+    /// Returns the active [`DpiInfo`] synchronized with the `Direct2D` render target
+    /// (including updates from `WM_DPICHANGED` or [`Self::set_dpi`]).
+    pub const fn active_dpi(&self) -> DpiInfo {
+        self.active_dpi
+    }
+
+    /// Returns the active [`DpiScale`] synchronized with this surface.
+    pub const fn dpi_scale(&self) -> DpiScale {
+        DpiScale::from_dpi_info(self.active_dpi)
+    }
+
+    /// Updates the surface's active DPI and synchronizes the `Direct2D` render target
+    /// (`ID2D1RenderTarget::SetDpi`).
+    pub fn set_dpi(&mut self, dpi: DpiInfo) {
+        self.active_dpi = dpi;
+        self.renderer.set_dpi(dpi);
+    }
+
+    /// Updates the surface's active DPI from a validated [`DpiScale`].
+    pub fn set_dpi_scale(&mut self, scale: DpiScale) {
+        self.set_dpi(scale.to_dpi_info());
     }
 
     /// Queries the current client-area size in physical pixels.
@@ -276,8 +303,7 @@ impl Direct2DSurface {
     /// Returns a [`ForgeError`](forge_foundation::ForgeError) in
     /// [`ErrorDomain::Platform`](forge_foundation::ErrorDomain::Platform) if rendering fails.
     pub fn render_primitives(&mut self, primitives: &[DrawPrimitive]) -> Result<FrameStats> {
-        let dpi = self.window.dpi()?;
-        self.renderer.set_dpi(dpi);
+        self.renderer.set_dpi(self.active_dpi);
         self.renderer.render_display_list(primitives)
     }
 
@@ -316,6 +342,7 @@ impl Direct2DSurface {
         if let Some(new_dpi) = self.window.last_dpi_change()
             && let Ok(dpi_info) = DpiInfo::try_from_dpi(new_dpi)
         {
+            self.active_dpi = dpi_info;
             self.renderer.set_dpi(dpi_info);
         }
         Ok(self.window.drain_events())
@@ -369,6 +396,7 @@ impl Direct2DSurface {
         F: FnMut(&mut SurfaceLoopContext<'_>, &[Win32Event]) -> Result<()>,
     {
         let renderer = &mut self.renderer;
+        let active_dpi = &mut self.active_dpi;
         let environment = self.environment;
         self.window.run_event_loop(|win, events| {
             for event in events {
@@ -376,6 +404,7 @@ impl Direct2DSurface {
                     Win32Event::Resized(size) => renderer.resize(size)?,
                     Win32Event::DpiChanged(raw_dpi) => {
                         if let Ok(dpi_info) = DpiInfo::try_from_dpi(raw_dpi) {
+                            *active_dpi = dpi_info;
                             renderer.set_dpi(dpi_info);
                         }
                     }
@@ -384,6 +413,7 @@ impl Direct2DSurface {
             }
             let mut ctx = SurfaceLoopContext {
                 environment,
+                active_dpi: *active_dpi,
                 renderer,
                 window: win,
             };
@@ -397,6 +427,7 @@ impl Direct2DSurface {
 #[derive(Debug)]
 pub struct SurfaceLoopContext<'a> {
     environment: WindowsEnvironment,
+    active_dpi: DpiInfo,
     renderer: &'a mut HwndRenderer,
     window: &'a Win32Window,
 }
@@ -414,6 +445,17 @@ impl SurfaceLoopContext<'_> {
     /// Returns a platform [`ForgeError`](forge_foundation::ForgeError) if querying DPI fails.
     pub fn window_dpi(&self) -> Result<DpiInfo> {
         self.window.dpi()
+    }
+
+    /// Returns the active [`DpiInfo`] synchronized with the render target (including any
+    /// `WM_DPICHANGED` update in the current event batch).
+    pub const fn active_dpi(&self) -> DpiInfo {
+        self.active_dpi
+    }
+
+    /// Returns the active [`DpiScale`] synchronized with the render target.
+    pub const fn dpi_scale(&self) -> DpiScale {
+        DpiScale::from_dpi_info(self.active_dpi)
     }
 
     /// Returns the current render target size in DIPs.
@@ -441,8 +483,7 @@ impl SurfaceLoopContext<'_> {
     ///
     /// Returns a platform [`ForgeError`](forge_foundation::ForgeError) if rendering fails.
     pub fn render_primitives(&mut self, primitives: &[DrawPrimitive]) -> Result<FrameStats> {
-        let dpi = self.window.dpi()?;
-        self.renderer.set_dpi(dpi);
+        self.renderer.set_dpi(self.active_dpi);
         self.renderer.render_display_list(primitives)
     }
 

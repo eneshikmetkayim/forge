@@ -59,8 +59,8 @@ pub use scene::{
     ScrollViewMetrics, build_scene,
 };
 pub use theme::{
-    FluentCornerRadius, FluentSpacing, FluentTheme, FontWeight, TextStyle, TextStyleMetrics,
-    ThemeMode,
+    FluentAccentRamp, FluentCornerRadius, FluentSpacing, FluentTheme, FontWeight, TextStyle,
+    TextStyleMetrics, ThemeMode,
 };
 pub use widget::{
     BadgeTone, ButtonVariant, ButtonVisualState, ComponentTree, ListViewState, TextTone,

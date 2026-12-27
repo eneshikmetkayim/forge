@@ -48,8 +48,9 @@ pub use jit_mem::{
     WritableCodeBuffer, lookup_registered_function,
 };
 pub use probe::{
-    DpiInfo, STANDARD_DPI, SystemTheme, WindowsVersion, enable_per_monitor_dpi_awareness_v2,
-    query_system_dpi, query_system_theme, query_window_dpi, query_windows_version,
+    DpiInfo, STANDARD_DPI, SystemTheme, SystemThemeInfo, WindowsVersion,
+    enable_per_monitor_dpi_awareness_v2, query_system_dpi, query_system_theme,
+    query_system_theme_info, query_window_dpi, query_windows_version,
 };
 pub use uia::{
     UiaControlKind, UiaFragmentRecord, UiaSnapshot, uia_clients_are_listening, uia_control_type_id,

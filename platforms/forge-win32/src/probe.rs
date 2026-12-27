@@ -93,6 +93,67 @@ impl fmt::Display for SystemTheme {
     }
 }
 
+/// Complete Windows 11 user appearance preference snapshot queried from the registry
+/// (`Personalize`, `DWM`) and `SystemParametersInfoW(SPI_GETHIGHCONTRAST)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SystemThemeInfo {
+    /// Whether Windows applications prefer light mode (`AppsUseLightTheme != 0`).
+    pub apps_use_light_theme: bool,
+    /// Whether Windows shell chrome prefers light mode (`SystemUsesLightTheme != 0`).
+    pub system_uses_light_theme: bool,
+    /// Whether Windows High Contrast accessibility mode is enabled (`HCF_HIGHCONTRASTON`).
+    pub high_contrast: bool,
+    /// Windows 11 DWM accent color packed as `0xAARRGGBB`, if present in the registry.
+    pub accent_argb: Option<u32>,
+}
+
+impl SystemThemeInfo {
+    /// Returns the application light/dark polarity as a [`SystemTheme`].
+    pub const fn app_theme(self) -> SystemTheme {
+        if self.apps_use_light_theme {
+            SystemTheme::Light
+        } else {
+            SystemTheme::Dark
+        }
+    }
+
+    /// Returns the shell chrome light/dark polarity as a [`SystemTheme`].
+    pub const fn system_theme(self) -> SystemTheme {
+        if self.system_uses_light_theme {
+            SystemTheme::Light
+        } else {
+            SystemTheme::Dark
+        }
+    }
+
+    /// Unpacks [`Self::accent_argb`] into `(r, g, b)` 8-bit sRGB channels, if present.
+    pub const fn accent_rgb(self) -> Option<(u8, u8, u8)> {
+        match self.accent_argb {
+            Some(argb) => {
+                let r = ((argb >> 16) & 0xFF) as u8;
+                let g = ((argb >> 8) & 0xFF) as u8;
+                let b = (argb & 0xFF) as u8;
+                Some((r, g, b))
+            }
+            None => None,
+        }
+    }
+}
+
+/// Converts a Windows DWM `AccentColor` DWORD (`0xAABBGGRR` ABGR byte order) into canonical
+/// opaque `0xFFRRGGBB` ARGB byte order.
+pub(crate) const fn abgr_to_argb(abgr: u32) -> u32 {
+    let r = abgr & 0xFF;
+    let g = (abgr >> 8) & 0xFF;
+    let b = (abgr >> 16) & 0xFF;
+    0xFF00_0000 | (r << 16) | (g << 8) | b
+}
+
+/// Normalizes a Windows DWM `ColorizationColor` DWORD (`0xAARRGGBB`) to opaque `0xFFRRGGBB`.
+pub(crate) const fn normalize_colorization_argb(argb: u32) -> u32 {
+    0xFF00_0000 | (argb & 0x00FF_FFFF)
+}
+
 /// Dots-per-inch (DPI) and corresponding display scale factor relative to 96 DPI.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct DpiInfo {
@@ -173,6 +234,20 @@ pub fn query_system_theme() -> SystemTheme {
     ffi::read_apps_use_light_theme().unwrap_or(SystemTheme::Light)
 }
 
+/// Queries live Windows 11 appearance preferences: application/system light-vs-dark mode,
+/// High Contrast accessibility mode (`SPI_GETHIGHCONTRAST`), and DWM accent color
+/// (`AccentColor` / `ColorizationColor`).
+///
+/// Uses safe fallback defaults if any optional registry key is absent and never panics.
+///
+/// # Errors
+///
+/// Currently returns `Ok` with safe fallbacks if individual registry values are absent;
+/// returns [`forge_foundation::Result`] for forward compatibility with strict platform probes.
+pub fn query_system_theme_info() -> forge_foundation::Result<SystemThemeInfo> {
+    Ok(ffi::read_system_theme_info())
+}
+
 /// Enables Per-Monitor DPI Awareness v2 for the current process.
 ///
 /// Returns `Ok(true)` if Per-Monitor DPI Awareness v2 was newly enabled by this call, or
@@ -227,15 +302,19 @@ mod ffi {
     use windows::Win32::Foundation::{E_ACCESSDENIED, ERROR_SUCCESS, HWND};
     use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
     use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
+    use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
     use windows::Win32::UI::HiDpi::{
         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem, GetDpiForWindow,
         SetProcessDpiAwarenessContext,
     };
-    use windows_core::w;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SPI_GETHIGHCONTRAST, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+    };
+    use windows_core::{PCWSTR, w};
 
     use super::{
-        PLATFORM_CODE_OS_PROBE, SystemTheme, WindowsVersion, from_ntstatus, from_windows_error,
-        platform_message,
+        PLATFORM_CODE_OS_PROBE, SystemTheme, SystemThemeInfo, WindowsVersion, abgr_to_argb,
+        from_ntstatus, from_windows_error, normalize_colorization_argb, platform_message,
     };
 
     pub(super) fn rtl_get_version() -> forge_foundation::Result<WindowsVersion> {
@@ -271,8 +350,8 @@ mod ffi {
         ))
     }
 
-    pub(super) fn read_apps_use_light_theme() -> Option<SystemTheme> {
-        let mut raw_value: u32 = 1;
+    fn read_hkcu_dword(subkey: PCWSTR, value_name: PCWSTR) -> Option<u32> {
+        let mut raw_value: u32 = 0;
         let mut data_size = u32::try_from(size_of::<u32>()).ok()?;
 
         // SAFETY: `raw_value` and `data_size` are valid stack locals sized for a single
@@ -281,8 +360,8 @@ mod ffi {
         let status = unsafe {
             RegGetValueW(
                 HKEY_CURRENT_USER,
-                w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
-                w!("AppsUseLightTheme"),
+                subkey,
+                value_name,
                 RRF_RT_REG_DWORD,
                 None,
                 Some((&raw mut raw_value).cast()),
@@ -290,14 +369,71 @@ mod ffi {
             )
         };
 
-        if status != ERROR_SUCCESS {
-            return None;
+        if status == ERROR_SUCCESS {
+            Some(raw_value)
+        } else {
+            None
         }
+    }
+
+    pub(super) fn read_apps_use_light_theme() -> Option<SystemTheme> {
+        let raw_value = read_hkcu_dword(
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+            w!("AppsUseLightTheme"),
+        )?;
 
         if raw_value == 0 {
             Some(SystemTheme::Dark)
         } else {
             Some(SystemTheme::Light)
+        }
+    }
+
+    fn read_high_contrast() -> bool {
+        let Ok(cb_size) = u32::try_from(size_of::<HIGHCONTRASTW>()) else {
+            return false;
+        };
+        let mut hc = HIGHCONTRASTW {
+            cbSize: cb_size,
+            ..Default::default()
+        };
+
+        // SAFETY: `hc` is a stack-allocated, properly aligned `HIGHCONTRASTW` whose
+        // `cbSize` matches its exact byte size. `SystemParametersInfoW` with
+        // `SPI_GETHIGHCONTRAST` writes only into `hc` and retains no pointer after return.
+        let ok = unsafe {
+            SystemParametersInfoW(
+                SPI_GETHIGHCONTRAST,
+                cb_size,
+                Some((&raw mut hc).cast()),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            )
+        };
+
+        ok.is_ok() && (hc.dwFlags & HCF_HIGHCONTRASTON).0 != 0
+    }
+
+    pub(super) fn read_system_theme_info() -> SystemThemeInfo {
+        let personalize_key = w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+        let dwm_key = w!(r"Software\Microsoft\Windows\DWM");
+
+        let apps_use_light_theme =
+            read_hkcu_dword(personalize_key, w!("AppsUseLightTheme")).is_none_or(|v| v != 0);
+        let system_uses_light_theme =
+            read_hkcu_dword(personalize_key, w!("SystemUsesLightTheme")).is_none_or(|v| v != 0);
+        let high_contrast = read_high_contrast();
+
+        let accent_argb = read_hkcu_dword(dwm_key, w!("AccentColor"))
+            .map(abgr_to_argb)
+            .or_else(|| {
+                read_hkcu_dword(dwm_key, w!("ColorizationColor")).map(normalize_colorization_argb)
+            });
+
+        SystemThemeInfo {
+            apps_use_light_theme,
+            system_uses_light_theme,
+            high_contrast,
+            accent_argb,
         }
     }
 
@@ -374,5 +510,33 @@ mod tests {
         assert!(WindowsVersion::new(10, 0, 22000).is_windows_11());
         assert!(WindowsVersion::new(10, 0, 26100).is_windows_11());
         assert!(WindowsVersion::new(11, 0, 1000).is_windows_11());
+    }
+
+    #[test]
+    fn system_theme_info_probe_and_color_conversions() -> forge_foundation::Result<()> {
+        let info = query_system_theme_info()?;
+        assert_eq!(info.app_theme(), query_system_theme());
+        if let Some(argb) = info.accent_argb {
+            assert_eq!(argb >> 24, 0xFF, "normalized accent ARGB must be opaque");
+            assert!(info.accent_rgb().is_some());
+        }
+
+        // Verify ABGR -> ARGB conversion for standard Windows 11 blue (#0078D4).
+        let argb = abgr_to_argb(0xFF_D4_78_00);
+        assert_eq!(argb, 0xFF_00_78_D4);
+        assert_eq!(
+            SystemThemeInfo {
+                apps_use_light_theme: false,
+                system_uses_light_theme: false,
+                high_contrast: false,
+                accent_argb: Some(argb),
+            }
+            .accent_rgb(),
+            Some((0x00, 0x78, 0xD4))
+        );
+
+        // Verify ColorizationColor ARGB alpha normalization.
+        assert_eq!(normalize_colorization_argb(0xC4_00_78_D4), 0xFF_00_78_D4);
+        Ok(())
     }
 }
