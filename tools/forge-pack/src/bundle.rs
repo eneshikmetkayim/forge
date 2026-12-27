@@ -78,6 +78,23 @@ pub struct VerifyBundleReport {
     pub verified: bool,
 }
 
+/// Structured report returned by [`extract_portable_bundle`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtractBundleReport {
+    /// Verified bundle file path.
+    pub bundle_path: String,
+    /// Verified `SHA256SUMS.txt` path.
+    pub checksums_path: String,
+    /// Destination directory where verified payload files were extracted.
+    pub output_dir: String,
+    /// Verified lowercase SHA-256 digest of the ZIP archive.
+    pub bundle_sha256: String,
+    /// Sorted list of normalized relative paths extracted into `output_dir`.
+    pub extracted_files: Vec<String>,
+    /// `true` iff cryptographic verification and extraction both succeeded.
+    pub verified: bool,
+}
+
 /// Parsed `SHA256SUMS.txt` manifest containing the archive digest and per-entry digests.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedChecksums {
@@ -393,6 +410,81 @@ pub fn verify_portable_bundle(
         checksums_path: checksums_path.display().to_string(),
         bundle_sha256: actual_bundle_sha256,
         verified_entry_count: entries.len(),
+        verified: true,
+    })
+}
+
+/// Cryptographically verifies a portable ZIP bundle against `SHA256SUMS.txt` and,
+/// strictly after every archive and per-entry digest check passes, extracts its payload
+/// files into `output_dir`.
+///
+/// If verification fails, zero files are created or written under `output_dir`.
+///
+/// # Errors
+///
+/// Returns [`ERR_PACK_VERIFICATION_FAILED`] or [`crate::ERR_PACK_INVALID_ZIP`] if
+/// integrity verification fails, or [`ERR_PACK_IO`] if filesystem extraction fails.
+pub fn extract_portable_bundle(
+    bundle_path: &Path,
+    checksums_path: &Path,
+    output_dir: &Path,
+) -> Result<ExtractBundleReport> {
+    let verified = verify_portable_bundle(bundle_path, checksums_path)?;
+    let zip_bytes = fs::read(bundle_path).map_err(|err| {
+        ForgeError::new(
+            ERR_PACK_IO,
+            format!("failed to read verified bundle `{}`", bundle_path.display()),
+        )
+        .with_source(err)
+    })?;
+    let entries = read_zip_archive(&zip_bytes)?;
+
+    fs::create_dir_all(output_dir).map_err(|err| {
+        ForgeError::new(
+            ERR_PACK_IO,
+            format!(
+                "failed to create extraction directory `{}`",
+                output_dir.display()
+            ),
+        )
+        .with_source(err)
+    })?;
+
+    let mut extracted_files = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let normalized = normalize_archive_path(&entry.path)?;
+        let mut target_path = output_dir.to_path_buf();
+        for segment in normalized.split('/') {
+            target_path.push(segment);
+        }
+        if let Some(parent) = target_path.parent() {
+            fs::create_dir_all(parent).map_err(|err| {
+                ForgeError::new(
+                    ERR_PACK_IO,
+                    format!(
+                        "failed to create extracted parent directory `{}`",
+                        parent.display()
+                    ),
+                )
+                .with_source(err)
+            })?;
+        }
+        fs::write(&target_path, &entry.data).map_err(|err| {
+            ForgeError::new(
+                ERR_PACK_IO,
+                format!("failed to write extracted file `{}`", target_path.display()),
+            )
+            .with_source(err)
+        })?;
+        extracted_files.push(normalized);
+    }
+
+    Ok(ExtractBundleReport {
+        bundle_path: verified.bundle_path,
+        checksums_path: verified.checksums_path,
+        output_dir: output_dir.display().to_string(),
+        bundle_sha256: verified.bundle_sha256,
+        extracted_files,
         verified: true,
     })
 }

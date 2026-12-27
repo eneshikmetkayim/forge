@@ -84,10 +84,15 @@ pub struct ManifestValidationReport {
     pub version: String,
     /// Validated `<Identity ProcessorArchitecture="..."/>`.
     pub processor_architecture: String,
+    /// Validated `<TargetDeviceFamily Name="..."/>`.
+    pub target_device_family: String,
     /// Validated `<TargetDeviceFamily MinVersion="..."/>`.
     pub min_version: String,
     /// Validated `<Application Executable="..."/>`.
     pub executable: String,
+    /// Validated `<Application EntryPoint="..."/>`, if present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_point: Option<String>,
     /// Whether `runFullTrust` restricted capability is declared.
     pub run_full_trust: bool,
     /// `true` iff every structural and schema invariant succeeded.
@@ -158,36 +163,55 @@ pub fn generate_appx_manifest(spec: &MsixManifestSpec) -> Result<String> {
     };
 
     let xml = format!(
-        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
-<Package\n\
-  xmlns=\"{APPX_NS_FOUNDATION}\"\n\
-  xmlns:uap=\"{APPX_NS_UAP}\"{rescap_ns}\n\
-  IgnorableNamespaces=\"{ignorable}\">\n\
-  <Identity Name=\"{name_esc}\" Publisher=\"{publisher_esc}\" Version=\"{version_esc}\" ProcessorArchitecture=\"{arch_esc}\" />\n\
-  <Properties>\n\
-    <DisplayName>{display_esc}</DisplayName>\n\
-    <PublisherDisplayName>{pub_display_esc}</PublisherDisplayName>\n\
-    <Description>{desc_esc}</Description>\n\
-    <Logo>Assets\\StoreLogo.png</Logo>\n\
-  </Properties>\n\
-  <Dependencies>\n\
-    <TargetDeviceFamily Name=\"Windows.Desktop\" MinVersion=\"{min_ver_esc}\" MaxVersionTested=\"{max_ver_esc}\" />\n\
-  </Dependencies>\n\
-  <Resources>\n\
-    <Resource Language=\"en-us\" />\n\
-  </Resources>\n\
-  <Applications>\n\
-    <Application Id=\"{app_id_esc}\" Executable=\"{exe_esc}\"{entry_point_attr}>\n\
-      <uap:VisualElements\n\
-        DisplayName=\"{display_esc}\"\n\
-        Description=\"{desc_esc}\"\n\
-        BackgroundColor=\"transparent\"\n\
-        Square150x150Logo=\"Assets\\Square150x150Logo.png\"\n\
-        Square44x44Logo=\"Assets\\Square44x44Logo.png\" />\n\
-    </Application>\n\
-  </Applications>\n\
-{capability_block}\n\
-</Package>\n"
+        concat!(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n",
+            "<Package\n",
+            "  xmlns=\"{appx_ns}\"\n",
+            "  xmlns:uap=\"{uap_ns}\"{rescap_ns}\n",
+            "  IgnorableNamespaces=\"{ignorable}\">\n",
+            "  <Identity Name=\"{name_esc}\" Publisher=\"{publisher_esc}\" Version=\"{version_esc}\" ProcessorArchitecture=\"{arch_esc}\" />\n",
+            "  <Properties>\n",
+            "    <DisplayName>{display_esc}</DisplayName>\n",
+            "    <PublisherDisplayName>{pub_display_esc}</PublisherDisplayName>\n",
+            "    <Description>{desc_esc}</Description>\n",
+            "    <Logo>Assets\\StoreLogo.png</Logo>\n",
+            "  </Properties>\n",
+            "  <Dependencies>\n",
+            "    <TargetDeviceFamily Name=\"Windows.Desktop\" MinVersion=\"{min_ver_esc}\" MaxVersionTested=\"{max_ver_esc}\" />\n",
+            "  </Dependencies>\n",
+            "  <Resources>\n",
+            "    <Resource Language=\"en-us\" />\n",
+            "  </Resources>\n",
+            "  <Applications>\n",
+            "    <Application Id=\"{app_id_esc}\" Executable=\"{exe_esc}\"{entry_point_attr}>\n",
+            "      <uap:VisualElements\n",
+            "        DisplayName=\"{display_esc}\"\n",
+            "        Description=\"{desc_esc}\"\n",
+            "        BackgroundColor=\"transparent\"\n",
+            "        Square150x150Logo=\"Assets\\Square150x150Logo.png\"\n",
+            "        Square44x44Logo=\"Assets\\Square44x44Logo.png\" />\n",
+            "    </Application>\n",
+            "  </Applications>\n",
+            "{capability_block}\n",
+            "</Package>\n",
+        ),
+        appx_ns = APPX_NS_FOUNDATION,
+        uap_ns = APPX_NS_UAP,
+        rescap_ns = rescap_ns,
+        ignorable = ignorable,
+        name_esc = name_esc,
+        publisher_esc = publisher_esc,
+        version_esc = version_esc,
+        arch_esc = arch_esc,
+        display_esc = display_esc,
+        pub_display_esc = pub_display_esc,
+        desc_esc = desc_esc,
+        min_ver_esc = min_ver_esc,
+        max_ver_esc = max_ver_esc,
+        app_id_esc = app_id_esc,
+        exe_esc = exe_esc,
+        entry_point_attr = entry_point_attr,
+        capability_block = capability_block,
     );
 
     // Self-check generated output through our structural validator.
@@ -218,6 +242,31 @@ pub fn validate_appx_manifest(xml: &str) -> Result<ManifestValidationReport> {
         ));
     }
 
+    validate_xml_well_formed(trimmed)?;
+
+    let package_tag = validate_package_root_and_sections(trimmed)?;
+    let (name, publisher, version, arch) = validate_identity_section(trimmed)?;
+    validate_properties_section(trimmed)?;
+    let (target_device_family, min_version) = validate_target_device_family_section(trimmed)?;
+    let (executable, entry_point) = validate_application_section(trimmed)?;
+    let has_run_full_trust =
+        validate_capabilities_section(trimmed, package_tag, entry_point.as_deref())?;
+
+    Ok(ManifestValidationReport {
+        name,
+        publisher,
+        version,
+        processor_architecture: arch,
+        target_device_family,
+        min_version,
+        executable,
+        entry_point,
+        run_full_trust: has_run_full_trust,
+        valid: true,
+    })
+}
+
+fn validate_package_root_and_sections(trimmed: &str) -> Result<&str> {
     let package_tag = extract_open_tag(trimmed, "Package")?;
     let xmlns = extract_attr(package_tag, "xmlns")?;
     if xmlns != APPX_NS_FOUNDATION {
@@ -244,8 +293,10 @@ pub fn validate_appx_manifest(xml: &str) -> Result<ManifestValidationReport> {
             ));
         }
     }
+    Ok(package_tag)
+}
 
-    // Validate <Identity ... />
+fn validate_identity_section(trimmed: &str) -> Result<(String, String, String, String)> {
     let identity_tag = extract_open_tag(trimmed, "Identity")?;
     let name = xml_unescape_strict(extract_attr(identity_tag, "Name")?)?;
     let publisher = xml_unescape_strict(extract_attr(identity_tag, "Publisher")?)?;
@@ -256,14 +307,27 @@ pub fn validate_appx_manifest(xml: &str) -> Result<ManifestValidationReport> {
     validate_publisher(&publisher)?;
     let _ = parse_four_part_version(&version, "Identity Version")?;
     validate_architecture(&arch)?;
+    Ok((name, publisher, version, arch))
+}
 
-    // Validate <DisplayName>...</DisplayName>
-    let display_name_raw = extract_element_text(trimmed, "DisplayName")?;
-    let display_name = xml_unescape_strict(display_name_raw)?;
-    validate_display_text("DisplayName", &display_name)?;
+fn validate_properties_section(trimmed: &str) -> Result<()> {
+    for tag in ["DisplayName", "PublisherDisplayName", "Logo"] {
+        let raw = extract_element_text(trimmed, tag)?;
+        let value = xml_unescape_strict(raw)?;
+        validate_display_text(tag, &value)?;
+    }
+    Ok(())
+}
 
-    // Validate <TargetDeviceFamily ... />
+fn validate_target_device_family_section(trimmed: &str) -> Result<(String, String)> {
     let tdf_tag = extract_open_tag(trimmed, "TargetDeviceFamily")?;
+    let target_device_family = xml_unescape_strict(extract_attr(tdf_tag, "Name")?)?;
+    if target_device_family != "Windows.Desktop" {
+        return Err(ForgeError::new(
+            ERR_PACK_INVALID_MANIFEST,
+            format!("TargetDeviceFamily Name `{target_device_family}` must be `Windows.Desktop`"),
+        ));
+    }
     let min_version = xml_unescape_strict(extract_attr(tdf_tag, "MinVersion")?)?;
     let max_version = xml_unescape_strict(extract_attr(tdf_tag, "MaxVersionTested")?)?;
     let min_parsed = parse_four_part_version(&min_version, "TargetDeviceFamily MinVersion")?;
@@ -284,15 +348,35 @@ pub fn validate_appx_manifest(xml: &str) -> Result<ManifestValidationReport> {
             ),
         ));
     }
+    Ok((target_device_family, min_version))
+}
 
-    // Validate <Application ...>
+fn validate_application_section(trimmed: &str) -> Result<(String, Option<String>)> {
     let app_tag = extract_open_tag(trimmed, "Application")?;
     let app_id = xml_unescape_strict(extract_attr(app_tag, "Id")?)?;
     validate_app_id(&app_id)?;
     let executable = xml_unescape_strict(extract_attr(app_tag, "Executable")?)?;
     validate_executable(&executable)?;
+    let entry_point = match extract_optional_attr(app_tag, "EntryPoint")? {
+        Some(raw) => {
+            let value = xml_unescape_strict(raw)?;
+            validate_display_text("EntryPoint", &value)?;
+            Some(value)
+        }
+        None => None,
+    };
 
-    // Validate <Capabilities> and runFullTrust namespace consistency
+    let visual_tag = extract_open_tag(trimmed, "uap:VisualElements")?;
+    let visual_display = xml_unescape_strict(extract_attr(visual_tag, "DisplayName")?)?;
+    validate_display_text("uap:VisualElements DisplayName", &visual_display)?;
+    Ok((executable, entry_point))
+}
+
+fn validate_capabilities_section(
+    trimmed: &str,
+    package_tag: &str,
+    entry_point: Option<&str>,
+) -> Result<bool> {
     let has_run_full_trust = trimmed.contains("<rescap:Capability Name=\"runFullTrust\"");
     if has_run_full_trust {
         let xmlns_rescap = extract_attr(package_tag, "xmlns:rescap")?;
@@ -302,18 +386,14 @@ pub fn validate_appx_manifest(xml: &str) -> Result<ManifestValidationReport> {
                 format!("unexpected xmlns:rescap `{xmlns_rescap}`"),
             ));
         }
+        if entry_point != Some("Windows.FullTrustApplication") {
+            return Err(ForgeError::new(
+                ERR_PACK_INVALID_MANIFEST,
+                "runFullTrust applications must declare EntryPoint=\"Windows.FullTrustApplication\"",
+            ));
+        }
     }
-
-    Ok(ManifestValidationReport {
-        name,
-        publisher,
-        version,
-        processor_architecture: arch,
-        min_version,
-        executable,
-        run_full_trust: has_run_full_trust,
-        valid: true,
-    })
+    Ok(has_run_full_trust)
 }
 
 fn validate_spec(spec: &MsixManifestSpec) -> Result<()> {
@@ -559,7 +639,7 @@ fn extract_open_tag<'a>(xml: &'a str, tag_name: &str) -> Result<&'a str> {
     ))
 }
 
-fn extract_attr<'a>(tag: &'a str, attr_name: &str) -> Result<&'a str> {
+fn extract_optional_attr<'a>(tag: &'a str, attr_name: &str) -> Result<Option<&'a str>> {
     let pattern = format!("{attr_name}=\"");
     let mut search_from = 0;
     while let Some(rel_idx) = tag[search_from..].find(&pattern) {
@@ -584,14 +664,152 @@ fn extract_attr<'a>(tag: &'a str, attr_name: &str) -> Result<&'a str> {
                     format!("unescaped `<` found in attribute `{attr_name}`"),
                 ));
             }
-            return Ok(raw_val);
+            return Ok(Some(raw_val));
         }
         search_from = start + 1;
     }
+    Ok(None)
+}
+
+fn validate_xml_well_formed(xml: &str) -> Result<()> {
+    let mut stack: Vec<&str> = Vec::new();
+    let mut saw_root = false;
+    let mut i = 0;
+
+    while let Some(rel_lt) = xml[i..].find('<') {
+        i += rel_lt;
+        if let Some(next_i) = skip_xml_pi_or_comment(xml, i)? {
+            i = next_i;
+            continue;
+        }
+        let gt_pos = find_xml_tag_end(xml, i)?;
+        let inner = xml[i + 1..gt_pos].trim();
+        process_xml_tag_token(inner, &mut stack, &mut saw_root)?;
+        i = gt_pos + 1;
+    }
+
+    if !saw_root {
+        return Err(ForgeError::new(
+            ERR_PACK_INVALID_MANIFEST,
+            "XML document contains no root element",
+        ));
+    }
+    if let Some(unclosed) = stack.last() {
+        return Err(ForgeError::new(
+            ERR_PACK_INVALID_MANIFEST,
+            format!("unclosed XML element `<{unclosed}>`"),
+        ));
+    }
+    Ok(())
+}
+
+fn skip_xml_pi_or_comment(xml: &str, start: usize) -> Result<Option<usize>> {
+    if xml[start..].starts_with("<?") {
+        let end_pi = xml[start + 2..].find("?>").ok_or_else(|| {
+            ForgeError::new(
+                ERR_PACK_INVALID_MANIFEST,
+                "unterminated XML processing instruction `<?...?>`",
+            )
+        })?;
+        return Ok(Some(start + 2 + end_pi + 2));
+    }
+    if xml[start..].starts_with("<!--") {
+        let end_comment = xml[start + 4..].find("-->").ok_or_else(|| {
+            ForgeError::new(
+                ERR_PACK_INVALID_MANIFEST,
+                "unterminated XML comment `<!--...-->`",
+            )
+        })?;
+        return Ok(Some(start + 4 + end_comment + 3));
+    }
+    Ok(None)
+}
+
+fn find_xml_tag_end(xml: &str, lt_pos: usize) -> Result<usize> {
+    let mut in_quotes = false;
+    for (rel_idx, ch) in xml[lt_pos + 1..].char_indices() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            '<' if !in_quotes => {
+                return Err(ForgeError::new(
+                    ERR_PACK_INVALID_MANIFEST,
+                    "unexpected `<` inside XML tag",
+                ));
+            }
+            '>' if !in_quotes => return Ok(lt_pos + 1 + rel_idx),
+            _ => {}
+        }
+    }
     Err(ForgeError::new(
         ERR_PACK_INVALID_MANIFEST,
-        format!("missing required XML attribute `{attr_name}`"),
+        "unterminated XML tag (missing `>`)",
     ))
+}
+
+fn process_xml_tag_token<'a>(
+    inner: &'a str,
+    stack: &mut Vec<&'a str>,
+    saw_root: &mut bool,
+) -> Result<()> {
+    if inner.is_empty() {
+        return Err(ForgeError::new(
+            ERR_PACK_INVALID_MANIFEST,
+            "empty XML tag `<>`",
+        ));
+    }
+    if let Some(closing_name) = inner.strip_prefix('/') {
+        let closing_name = closing_name.trim();
+        let Some(expected) = stack.pop() else {
+            return Err(ForgeError::new(
+                ERR_PACK_INVALID_MANIFEST,
+                format!("unexpected closing tag `</{closing_name}>` with empty element stack"),
+            ));
+        };
+        if expected != closing_name {
+            return Err(ForgeError::new(
+                ERR_PACK_INVALID_MANIFEST,
+                format!(
+                    "mismatched XML closing tag: expected `</{expected}>`, found `</{closing_name}>`"
+                ),
+            ));
+        }
+        return Ok(());
+    }
+
+    let self_closing = inner.ends_with('/');
+    let tag_name = inner
+        .trim_end_matches('/')
+        .split(|c: char| c.is_ascii_whitespace())
+        .next()
+        .unwrap_or("");
+    if tag_name.is_empty() {
+        return Err(ForgeError::new(
+            ERR_PACK_INVALID_MANIFEST,
+            "malformed XML opening tag with empty element name",
+        ));
+    }
+    if stack.is_empty() {
+        if *saw_root {
+            return Err(ForgeError::new(
+                ERR_PACK_INVALID_MANIFEST,
+                format!("multiple root XML elements found (`<{tag_name}>`)"),
+            ));
+        }
+        *saw_root = true;
+    }
+    if !self_closing {
+        stack.push(tag_name);
+    }
+    Ok(())
+}
+
+fn extract_attr<'a>(tag: &'a str, attr_name: &str) -> Result<&'a str> {
+    extract_optional_attr(tag, attr_name)?.ok_or_else(|| {
+        ForgeError::new(
+            ERR_PACK_INVALID_MANIFEST,
+            format!("missing required XML attribute `{attr_name}`"),
+        )
+    })
 }
 
 fn extract_element_text<'a>(xml: &'a str, tag_name: &str) -> Result<&'a str> {
