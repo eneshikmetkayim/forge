@@ -44,6 +44,7 @@
 mod console;
 mod dictionary;
 mod environment;
+mod float;
 mod http;
 mod interlocked;
 mod io;
@@ -69,6 +70,7 @@ use forge_gc::{ArrayElementKind, GcHeap, GcRef, ManagedValue, TypeId};
 use forge_metadata::{ElementType, MetadataToken, MethodSig};
 use forge_threading::{ManagedThreadId, MonitorTable};
 
+pub use float::{format_f32_invariant, format_f64_invariant};
 pub use http::{dispatch_http_client_instance, dispatch_http_content_instance};
 pub use json::{dispatch_json_deserialize, dispatch_json_serialize};
 pub use object::{default_object_to_string, format_boxed_value};
@@ -107,6 +109,10 @@ pub enum CoreValue {
     I32(i32),
     /// 64-bit integer value (`int64`, `uint64`, `nint`, `nuint`).
     I64(i64),
+    /// 32-bit IEEE-754 floating-point value (`System.Single`), stored as raw bits.
+    F32(u32),
+    /// 64-bit IEEE-754 floating-point value (`System.Double`), stored as raw bits.
+    F64(u64),
     /// Null managed object reference.
     Null,
     /// Live managed heap object handle.
@@ -116,12 +122,24 @@ pub enum CoreValue {
 }
 
 impl CoreValue {
+    /// Constructs a [`CoreValue::F32`] from an IEEE-754 `f32`.
+    pub const fn from_f32(v: f32) -> Self {
+        Self::F32(v.to_bits())
+    }
+
+    /// Constructs a [`CoreValue::F64`] from an IEEE-754 `f64`.
+    pub const fn from_f64(v: f64) -> Self {
+        Self::F64(v.to_bits())
+    }
+
     /// Converts a [`ManagedValue`] to its stack [`CoreValue`] representation.
     pub const fn from_managed(value: ManagedValue) -> Self {
         match value {
             ManagedValue::Null => Self::Null,
             ManagedValue::I32(v) => Self::I32(v),
             ManagedValue::I64(v) => Self::I64(v),
+            ManagedValue::F32(bits) => Self::F32(bits),
+            ManagedValue::F64(bits) => Self::F64(bits),
             ManagedValue::Bool(b) => Self::I32(if b { 1 } else { 0 }),
             ManagedValue::Object(r) => Self::ObjectRef(r),
         }
@@ -156,6 +174,15 @@ impl CoreValue {
             ) => Ok(ManagedValue::I64(v)),
             (Self::I32(v), ElementType::IntPtr | ElementType::UIntPtr) => {
                 Ok(ManagedValue::I64(i64::from(v)))
+            }
+            (Self::F32(bits), ElementType::R4) => Ok(ManagedValue::F32(bits)),
+            #[allow(clippy::cast_possible_truncation)]
+            (Self::F64(bits), ElementType::R4) => {
+                Ok(ManagedValue::from_f32(f64::from_bits(bits) as f32))
+            }
+            (Self::F64(bits), ElementType::R8) => Ok(ManagedValue::F64(bits)),
+            (Self::F32(bits), ElementType::R8) => {
+                Ok(ManagedValue::from_f64(f64::from(f32::from_bits(bits))))
             }
             (
                 Self::Null,
@@ -212,6 +239,39 @@ impl CoreValue {
         }
     }
 
+    /// Extracts an `f32` value or returns a structured type mismatch error.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `self` is not a floating-point [`CoreValue`].
+    pub fn expect_f32(self, context: &str) -> Result<f32> {
+        match self {
+            Self::F32(bits) => Ok(f32::from_bits(bits)),
+            #[allow(clippy::cast_possible_truncation)]
+            Self::F64(bits) => Ok(f64::from_bits(bits) as f32),
+            other => Err(ForgeError::runtime(
+                509,
+                format!("expected float32 value in {context}, found {other}"),
+            )),
+        }
+    }
+
+    /// Extracts an `f64` value or returns a structured type mismatch error.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `self` is not a floating-point [`CoreValue`].
+    pub fn expect_f64(self, context: &str) -> Result<f64> {
+        match self {
+            Self::F64(bits) => Ok(f64::from_bits(bits)),
+            Self::F32(bits) => Ok(f64::from(f32::from_bits(bits))),
+            other => Err(ForgeError::runtime(
+                509,
+                format!("expected float64 value in {context}, found {other}"),
+            )),
+        }
+    }
+
     /// Extracts a [`ByRefTarget`] or returns a structured type mismatch error.
     ///
     /// # Errors
@@ -231,7 +291,12 @@ impl CoreValue {
     pub const fn as_gc_ref(self) -> Option<GcRef> {
         match self {
             Self::ObjectRef(r) => Some(r),
-            Self::I32(_) | Self::I64(_) | Self::Null | Self::ByRef(_) => None,
+            Self::I32(_)
+            | Self::I64(_)
+            | Self::F32(_)
+            | Self::F64(_)
+            | Self::Null
+            | Self::ByRef(_) => None,
         }
     }
 }
@@ -241,6 +306,8 @@ impl fmt::Display for CoreValue {
         match self {
             Self::I32(v) => write!(f, "i32({v})"),
             Self::I64(v) => write!(f, "i64({v})"),
+            Self::F32(bits) => write!(f, "f32({})", f32::from_bits(*bits)),
+            Self::F64(bits) => write!(f, "f64({})", f64::from_bits(*bits)),
             Self::Null => f.write_str("null"),
             Self::ObjectRef(r) => write!(f, "ref({r})"),
             Self::ByRef(ByRefTarget::Local(idx)) => write!(f, "&loc({idx})"),
@@ -444,6 +511,8 @@ impl CoreLibContext<'_> {
                     ArrayElementKind::Bool => ElementType::Boolean,
                     ArrayElementKind::I32 => ElementType::I4,
                     ArrayElementKind::I64 => ElementType::I8,
+                    ArrayElementKind::F32 => ElementType::R4,
+                    ArrayElementKind::F64 => ElementType::R8,
                     ArrayElementKind::String => ElementType::String,
                     ArrayElementKind::Object(_) => ElementType::Object,
                 };
@@ -625,6 +694,9 @@ pub fn dispatch_instance_method(
                 _ => Ok(CoreLibOutcome::NotHandled),
             }
         }
+        ("System", "Single" | "Double") => {
+            float::dispatch_float_instance(ctx, type_name, method_name, sig, receiver, args)
+        }
         (
             "System",
             "Int32" | "UInt32" | "Int64" | "UInt64" | "Boolean" | "Char" | "Byte" | "SByte"
@@ -691,6 +763,10 @@ pub fn dispatch_static_method(
             interlocked::dispatch_static(ctx, method_name, sig, args)
         }
         ("System", "Math") => math::dispatch_static(ctx, method_name, sig, args),
+        ("System", "MathF") => math::dispatch_mathf_static(ctx, method_name, sig, args),
+        ("System", "Single") => float::dispatch_single_static(method_name, sig, args),
+        ("System", "Double") => float::dispatch_double_static(method_name, sig, args),
+        ("System", "BitConverter") => float::dispatch_bit_converter_static(method_name, sig, args),
         ("System", "Environment") => environment::dispatch_static(ctx, method_name, sig, args),
         ("System", "Console") => console::dispatch_static(ctx, method_name, sig, args),
         ("System", "Object") => object::dispatch_static(ctx, method_name, sig, args),

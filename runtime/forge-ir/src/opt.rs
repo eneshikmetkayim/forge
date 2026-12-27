@@ -55,6 +55,8 @@ impl OptStats {
 enum ConstVal {
     I32(i32),
     I64(i64),
+    F32(u32),
+    F64(u64),
 }
 
 impl ConstVal {
@@ -62,6 +64,7 @@ impl ConstVal {
         match self {
             Self::I32(v) => v == 0,
             Self::I64(v) => v == 0,
+            Self::F32(_) | Self::F64(_) => false,
         }
     }
 
@@ -69,6 +72,7 @@ impl ConstVal {
         match self {
             Self::I32(v) => v == 1,
             Self::I64(v) => v == 1,
+            Self::F32(_) | Self::F64(_) => false,
         }
     }
 
@@ -76,6 +80,7 @@ impl ConstVal {
         match self {
             Self::I32(v) => v == -1,
             Self::I64(v) => v == -1,
+            Self::F32(_) | Self::F64(_) => false,
         }
     }
 
@@ -86,6 +91,11 @@ impl ConstVal {
                 let b = v.to_le_bytes();
                 u32::from_le_bytes([b[0], b[1], b[2], b[3]])
             }
+            Self::F32(b) => b,
+            Self::F64(b) => {
+                let bytes = b.to_le_bytes();
+                u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+            }
         }
     }
 
@@ -93,6 +103,8 @@ impl ConstVal {
         match self {
             Self::I32(v) => i64::from(v).to_le_bytes(),
             Self::I64(v) => v.to_le_bytes(),
+            Self::F32(bits) => u64::from(bits).to_le_bytes(),
+            Self::F64(bits) => bits.to_le_bytes(),
         }
     }
 
@@ -249,10 +261,11 @@ fn pass_promote_and_forward_locals(func: &mut IrFunction, stats: &mut OptStats) 
             match inst {
                 IrInst::LoadLocal { dst, index, ty } if !ty.is_gc_ref() => {
                     if zero_only_locals.contains(&index) {
-                        let zero_inst = if ty.is_64_bit() {
-                            IrInst::ConstI64 { dst, value: 0 }
-                        } else {
-                            IrInst::ConstI32 { dst, value: 0 }
+                        let zero_inst = match ty {
+                            IrType::I32 => IrInst::ConstI32 { dst, value: 0 },
+                            IrType::I64 | IrType::Ptr { .. } => IrInst::ConstI64 { dst, value: 0 },
+                            IrType::F32 => IrInst::ConstF32 { dst, bits: 0 },
+                            IrType::F64 => IrInst::ConstF64 { dst, bits: 0 },
                         };
                         stats.constants_folded += 1;
                         new_insts.push(zero_inst);
@@ -439,6 +452,12 @@ fn pass_fold_constants_and_algebraic(func: &mut IrFunction, stats: &mut OptStats
                 IrInst::ConstI64 { dst, value } if single_def_values.contains(&dst) => {
                     consts.insert(dst, ConstVal::I64(value));
                 }
+                IrInst::ConstF32 { dst, bits } if single_def_values.contains(&dst) => {
+                    consts.insert(dst, ConstVal::F32(bits));
+                }
+                IrInst::ConstF64 { dst, bits } if single_def_values.contains(&dst) => {
+                    consts.insert(dst, ConstVal::F64(bits));
+                }
                 _ => {}
             }
         }
@@ -459,6 +478,12 @@ fn pass_fold_constants_and_algebraic(func: &mut IrFunction, stats: &mut OptStats
                         }
                         IrInst::ConstI64 { dst, value } if single_def_values.contains(&dst) => {
                             consts.insert(dst, ConstVal::I64(value));
+                        }
+                        IrInst::ConstF32 { dst, bits } if single_def_values.contains(&dst) => {
+                            consts.insert(dst, ConstVal::F32(bits));
+                        }
+                        IrInst::ConstF64 { dst, bits } if single_def_values.contains(&dst) => {
+                            consts.insert(dst, ConstVal::F64(bits));
                         }
                         _ => {}
                     }
@@ -532,6 +557,8 @@ const fn const_inst(dst: ValueId, val: ConstVal) -> IrInst {
     match val {
         ConstVal::I32(value) => IrInst::ConstI32 { dst, value },
         ConstVal::I64(value) => IrInst::ConstI64 { dst, value },
+        ConstVal::F32(bits) => IrInst::ConstF32 { dst, bits },
+        ConstVal::F64(bits) => IrInst::ConstF64 { dst, bits },
     }
 }
 
@@ -567,7 +594,7 @@ fn simplify_inst(
             {
                 return Ok(SimplifyAction::FoldConst { dst, val: res });
             }
-            if can_copy(dst) {
+            if !ty.is_float() && can_copy(dst) {
                 if consts.get(&rhs).is_some_and(|c| c.is_zero()) {
                     return Ok(SimplifyAction::Copy { dst, src: lhs });
                 }
@@ -583,14 +610,16 @@ fn simplify_inst(
             {
                 return Ok(SimplifyAction::FoldConst { dst, val: res });
             }
-            if lhs == rhs {
-                return Ok(SimplifyAction::AlgebraicConst {
-                    dst,
-                    val: zero_const(ty),
-                });
-            }
-            if can_copy(dst) && consts.get(&rhs).is_some_and(|c| c.is_zero()) {
-                return Ok(SimplifyAction::Copy { dst, src: lhs });
+            if !ty.is_float() {
+                if lhs == rhs {
+                    return Ok(SimplifyAction::AlgebraicConst {
+                        dst,
+                        val: zero_const(ty),
+                    });
+                }
+                if can_copy(dst) && consts.get(&rhs).is_some_and(|c| c.is_zero()) {
+                    return Ok(SimplifyAction::Copy { dst, src: lhs });
+                }
             }
             Ok(SimplifyAction::Keep)
         }
@@ -599,6 +628,9 @@ fn simplify_inst(
                 && let Some(res) = eval_binary_arith(lc, rc, ty, ArithOp::Mul)
             {
                 return Ok(SimplifyAction::FoldConst { dst, val: res });
+            }
+            if ty.is_float() {
+                return Ok(SimplifyAction::Keep);
             }
             if consts.get(&rhs).is_some_and(|c| c.is_zero())
                 || consts.get(&lhs).is_some_and(|c| c.is_zero())
@@ -661,7 +693,7 @@ fn simplify_inst(
             {
                 return Ok(SimplifyAction::FoldConst { dst, val: res });
             }
-            if can_copy(dst) && consts.get(&rhs).is_some_and(|c| c.is_one()) {
+            if !ty.is_float() && can_copy(dst) && consts.get(&rhs).is_some_and(|c| c.is_one()) {
                 return Ok(SimplifyAction::Copy { dst, src: lhs });
             }
             Ok(SimplifyAction::Keep)
@@ -683,7 +715,7 @@ fn simplify_inst(
             {
                 return Ok(SimplifyAction::FoldConst { dst, val: res });
             }
-            if consts.get(&rhs).is_some_and(|c| c.is_one()) {
+            if !ty.is_float() && consts.get(&rhs).is_some_and(|c| c.is_one()) {
                 return Ok(SimplifyAction::AlgebraicConst {
                     dst,
                     val: zero_const(ty),
@@ -716,6 +748,22 @@ fn simplify_inst(
         IrInst::Not { dst, src, ty } => {
             if let Some(&sc) = consts.get(&src)
                 && let Some(res) = eval_unary(sc, ty, UnaryOp::Not)
+            {
+                return Ok(SimplifyAction::FoldConst { dst, val: res });
+            }
+            Ok(SimplifyAction::Keep)
+        }
+        IrInst::Sqrt { dst, src, ty } => {
+            if let Some(&sc) = consts.get(&src)
+                && let Some(res) = eval_unary(sc, ty, UnaryOp::Sqrt)
+            {
+                return Ok(SimplifyAction::FoldConst { dst, val: res });
+            }
+            Ok(SimplifyAction::Keep)
+        }
+        IrInst::FAbs { dst, src, ty } => {
+            if let Some(&sc) = consts.get(&src)
+                && let Some(res) = eval_unary(sc, ty, UnaryOp::FAbs)
             {
                 return Ok(SimplifyAction::FoldConst { dst, val: res });
             }
@@ -867,32 +915,39 @@ fn simplify_inst(
         }
         IrInst::ConvI1 { dst, src, .. } => {
             if let Some(&sc) = consts.get(&src) {
-                let b = sc.to_le_bytes_64()[0];
                 return Ok(SimplifyAction::FoldConst {
                     dst,
-                    val: ConstVal::I32(i32::from(b.cast_signed())),
+                    val: eval_conv_int(sc, IntConvTarget::I1),
                 });
             }
             Ok(SimplifyAction::Keep)
         }
         IrInst::ConvI2 { dst, src, .. } => {
             if let Some(&sc) = consts.get(&src) {
-                let b = sc.to_le_bytes_64();
-                let v = i16::from_le_bytes([b[0], b[1]]);
                 return Ok(SimplifyAction::FoldConst {
                     dst,
-                    val: ConstVal::I32(i32::from(v)),
+                    val: eval_conv_int(sc, IntConvTarget::I2),
                 });
             }
             Ok(SimplifyAction::Keep)
         }
-        IrInst::ConvI4 { dst, src, src_ty } | IrInst::ConvU4 { dst, src, src_ty } => {
+        IrInst::ConvI4 { dst, src, src_ty } => {
             if let Some(&sc) = consts.get(&src) {
-                let b = sc.to_le_bytes_64();
-                let v = i32::from_le_bytes([b[0], b[1], b[2], b[3]]);
                 return Ok(SimplifyAction::FoldConst {
                     dst,
-                    val: ConstVal::I32(v),
+                    val: eval_conv_int(sc, IntConvTarget::I4),
+                });
+            }
+            if can_copy(dst) && src_ty == IrType::I32 {
+                return Ok(SimplifyAction::Copy { dst, src });
+            }
+            Ok(SimplifyAction::Keep)
+        }
+        IrInst::ConvU4 { dst, src, src_ty } => {
+            if let Some(&sc) = consts.get(&src) {
+                return Ok(SimplifyAction::FoldConst {
+                    dst,
+                    val: eval_conv_int(sc, IntConvTarget::U4),
                 });
             }
             if can_copy(dst) && src_ty == IrType::I32 {
@@ -902,34 +957,27 @@ fn simplify_inst(
         }
         IrInst::ConvU1 { dst, src, .. } => {
             if let Some(&sc) = consts.get(&src) {
-                let b = sc.to_le_bytes_64()[0];
                 return Ok(SimplifyAction::FoldConst {
                     dst,
-                    val: ConstVal::I32(i32::from(b)),
+                    val: eval_conv_int(sc, IntConvTarget::U1),
                 });
             }
             Ok(SimplifyAction::Keep)
         }
         IrInst::ConvU2 { dst, src, .. } => {
             if let Some(&sc) = consts.get(&src) {
-                let b = sc.to_le_bytes_64();
-                let v = u16::from_le_bytes([b[0], b[1]]);
                 return Ok(SimplifyAction::FoldConst {
                     dst,
-                    val: ConstVal::I32(i32::from(v)),
+                    val: eval_conv_int(sc, IntConvTarget::U2),
                 });
             }
             Ok(SimplifyAction::Keep)
         }
         IrInst::ConvI8 { dst, src, src_ty } => {
             if let Some(&sc) = consts.get(&src) {
-                let v = match sc {
-                    ConstVal::I32(x) => i64::from(x),
-                    ConstVal::I64(x) => x,
-                };
                 return Ok(SimplifyAction::FoldConst {
                     dst,
-                    val: ConstVal::I64(v),
+                    val: eval_conv_int(sc, IntConvTarget::I8),
                 });
             }
             if can_copy(dst) && src_ty == IrType::I64 {
@@ -939,13 +987,9 @@ fn simplify_inst(
         }
         IrInst::ConvU8 { dst, src, src_ty } => {
             if let Some(&sc) = consts.get(&src) {
-                let v = match sc {
-                    ConstVal::I32(x) => i64::from(x.cast_unsigned()),
-                    ConstVal::I64(x) => x,
-                };
                 return Ok(SimplifyAction::FoldConst {
                     dst,
-                    val: ConstVal::I64(v),
+                    val: eval_conv_int(sc, IntConvTarget::U8),
                 });
             }
             if can_copy(dst) && src_ty == IrType::I64 {
@@ -953,7 +997,176 @@ fn simplify_inst(
             }
             Ok(SimplifyAction::Keep)
         }
+        IrInst::ConvR4 { dst, src, src_ty } => {
+            if let Some(&sc) = consts.get(&src)
+                && let Some(v) = eval_conv_float(sc, FloatConvTarget::R4)
+            {
+                return Ok(SimplifyAction::FoldConst { dst, val: v });
+            }
+            if can_copy(dst) && src_ty == IrType::F32 {
+                return Ok(SimplifyAction::Copy { dst, src });
+            }
+            Ok(SimplifyAction::Keep)
+        }
+        IrInst::ConvR8 { dst, src, src_ty } => {
+            if let Some(&sc) = consts.get(&src)
+                && let Some(v) = eval_conv_float(sc, FloatConvTarget::R8)
+            {
+                return Ok(SimplifyAction::FoldConst { dst, val: v });
+            }
+            if can_copy(dst) && src_ty == IrType::F64 {
+                return Ok(SimplifyAction::Copy { dst, src });
+            }
+            Ok(SimplifyAction::Keep)
+        }
+        IrInst::ConvRUn { dst, src, .. } => {
+            if let Some(&sc) = consts.get(&src)
+                && let Some(v) = eval_conv_float(sc, FloatConvTarget::RUn)
+            {
+                return Ok(SimplifyAction::FoldConst { dst, val: v });
+            }
+            Ok(SimplifyAction::Keep)
+        }
         _ => Ok(SimplifyAction::Keep),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum IntConvTarget {
+    I1,
+    U1,
+    I2,
+    U2,
+    I4,
+    U4,
+    I8,
+    U8,
+}
+
+#[derive(Clone, Copy)]
+enum FloatConvTarget {
+    R4,
+    R8,
+    RUn,
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss
+)]
+fn f64_to_i32_x64(v: f64) -> i32 {
+    if v.is_nan() || v >= 2_147_483_648.0 || v < -2_147_483_648.0 {
+        i32::MIN
+    } else {
+        v as i32
+    }
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss
+)]
+fn f64_to_i64_x64(v: f64) -> i64 {
+    if v.is_nan() || v >= 9_223_372_036_854_775_808.0 || v < -9_223_372_036_854_775_808.0 {
+        i64::MIN
+    } else {
+        v as i64
+    }
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss
+)]
+fn eval_conv_int(src: ConstVal, target: IntConvTarget) -> ConstVal {
+    match src {
+        ConstVal::I32(_) | ConstVal::I64(_) => {
+            let b = src.to_le_bytes_64();
+            match target {
+                IntConvTarget::I1 => ConstVal::I32(i32::from(b[0].cast_signed())),
+                IntConvTarget::U1 => ConstVal::I32(i32::from(b[0])),
+                IntConvTarget::I2 => ConstVal::I32(i32::from(i16::from_le_bytes([b[0], b[1]]))),
+                IntConvTarget::U2 => ConstVal::I32(i32::from(u16::from_le_bytes([b[0], b[1]]))),
+                IntConvTarget::I4 | IntConvTarget::U4 => {
+                    ConstVal::I32(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                }
+                IntConvTarget::I8 => ConstVal::I64(match src {
+                    ConstVal::I32(x) => i64::from(x),
+                    ConstVal::I64(x) => x,
+                    _ => unreachable!(),
+                }),
+                IntConvTarget::U8 => ConstVal::I64(match src {
+                    ConstVal::I32(x) => i64::from(x.cast_unsigned()),
+                    ConstVal::I64(x) => x,
+                    _ => unreachable!(),
+                }),
+            }
+        }
+        ConstVal::F32(bits) => eval_conv_int_from_f64(f64::from(f32::from_bits(bits)), target),
+        ConstVal::F64(bits) => eval_conv_int_from_f64(f64::from_bits(bits), target),
+    }
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss
+)]
+fn eval_conv_int_from_f64(v: f64, target: IntConvTarget) -> ConstVal {
+    let i32_v = f64_to_i32_x64(v);
+    let u32_v = if v.is_nan() || !(0.0..4_294_967_296.0).contains(&v) {
+        let b = f64_to_i64_x64(v).to_le_bytes();
+        i32::from_le_bytes([b[0], b[1], b[2], b[3]])
+    } else {
+        (v as u32).cast_signed()
+    };
+    match target {
+        IntConvTarget::I1 => ConstVal::I32(i32::from(i32_v.to_le_bytes()[0].cast_signed())),
+        IntConvTarget::U1 => ConstVal::I32(u32_v & 0xFF),
+        IntConvTarget::I2 => {
+            let b = i32_v.to_le_bytes();
+            ConstVal::I32(i32::from(i16::from_le_bytes([b[0], b[1]])))
+        }
+        IntConvTarget::U2 => ConstVal::I32(u32_v & 0xFFFF),
+        IntConvTarget::I4 => ConstVal::I32(i32_v),
+        IntConvTarget::U4 => ConstVal::I32(u32_v),
+        IntConvTarget::I8 => ConstVal::I64(f64_to_i64_x64(v)),
+        IntConvTarget::U8 => {
+            let u64_v = if v.is_nan() || !(0.0..18_446_744_073_709_551_616.0).contains(&v) {
+                f64_to_i64_x64(v)
+            } else {
+                (v as u64).cast_signed()
+            };
+            ConstVal::I64(u64_v)
+        }
+    }
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+fn eval_conv_float(src: ConstVal, target: FloatConvTarget) -> Option<ConstVal> {
+    match (target, src) {
+        (FloatConvTarget::R4, ConstVal::I32(x)) => Some(ConstVal::F32((x as f32).to_bits())),
+        (FloatConvTarget::R4, ConstVal::I64(x)) => Some(ConstVal::F32((x as f32).to_bits())),
+        (FloatConvTarget::R4, ConstVal::F32(b)) => Some(ConstVal::F32(b)),
+        (FloatConvTarget::R4, ConstVal::F64(b)) => {
+            Some(ConstVal::F32((f64::from_bits(b) as f32).to_bits()))
+        }
+        (FloatConvTarget::R8, ConstVal::I32(x)) => Some(ConstVal::F64(f64::from(x).to_bits())),
+        (FloatConvTarget::R8, ConstVal::I64(x)) => Some(ConstVal::F64((x as f64).to_bits())),
+        (FloatConvTarget::R8, ConstVal::F32(b)) => {
+            Some(ConstVal::F64(f64::from(f32::from_bits(b)).to_bits()))
+        }
+        (FloatConvTarget::R8, ConstVal::F64(b)) => Some(ConstVal::F64(b)),
+        (FloatConvTarget::RUn, ConstVal::I32(x)) => {
+            Some(ConstVal::F64(f64::from(x.cast_unsigned()).to_bits()))
+        }
+        (FloatConvTarget::RUn, ConstVal::I64(x)) => {
+            Some(ConstVal::F64((x.cast_unsigned() as f64).to_bits()))
+        }
+        _ => None,
     }
 }
 
@@ -967,12 +1180,7 @@ enum ArithOp {
     Xor,
 }
 
-const fn eval_binary_arith(
-    lhs: ConstVal,
-    rhs: ConstVal,
-    ty: IrType,
-    op: ArithOp,
-) -> Option<ConstVal> {
+fn eval_binary_arith(lhs: ConstVal, rhs: ConstVal, ty: IrType, op: ArithOp) -> Option<ConstVal> {
     match (ty, lhs, rhs) {
         (IrType::I32, ConstVal::I32(a), ConstVal::I32(b)) => Some(ConstVal::I32(match op {
             ArithOp::Add => a.wrapping_add(b),
@@ -990,6 +1198,26 @@ const fn eval_binary_arith(
             ArithOp::Or => a | b,
             ArithOp::Xor => a ^ b,
         })),
+        (IrType::F32, ConstVal::F32(a), ConstVal::F32(b)) => {
+            let (fa, fb) = (f32::from_bits(a), f32::from_bits(b));
+            let res = match op {
+                ArithOp::Add => fa + fb,
+                ArithOp::Sub => fa - fb,
+                ArithOp::Mul => fa * fb,
+                ArithOp::And | ArithOp::Or | ArithOp::Xor => return None,
+            };
+            Some(ConstVal::F32(res.to_bits()))
+        }
+        (IrType::F64, ConstVal::F64(a), ConstVal::F64(b)) => {
+            let (fa, fb) = (f64::from_bits(a), f64::from_bits(b));
+            let res = match op {
+                ArithOp::Add => fa + fb,
+                ArithOp::Sub => fa - fb,
+                ArithOp::Mul => fa * fb,
+                ArithOp::And | ArithOp::Or | ArithOp::Xor => return None,
+            };
+            Some(ConstVal::F64(res.to_bits()))
+        }
         _ => None,
     }
 }
@@ -1002,7 +1230,7 @@ enum DivRemOp {
     RemUnsigned,
 }
 
-const fn eval_div_rem(lhs: ConstVal, rhs: ConstVal, ty: IrType, op: DivRemOp) -> Option<ConstVal> {
+fn eval_div_rem(lhs: ConstVal, rhs: ConstVal, ty: IrType, op: DivRemOp) -> Option<ConstVal> {
     match (ty, lhs, rhs) {
         (IrType::I32, ConstVal::I32(a), ConstVal::I32(b)) => {
             if b == 0 {
@@ -1054,6 +1282,24 @@ const fn eval_div_rem(lhs: ConstVal, rhs: ConstVal, ty: IrType, op: DivRemOp) ->
                 )),
             }
         }
+        (IrType::F32, ConstVal::F32(a), ConstVal::F32(b)) => {
+            let (fa, fb) = (f32::from_bits(a), f32::from_bits(b));
+            let res = match op {
+                DivRemOp::DivSigned => fa / fb,
+                DivRemOp::RemSigned => fa % fb,
+                DivRemOp::DivUnsigned | DivRemOp::RemUnsigned => return None,
+            };
+            Some(ConstVal::F32(res.to_bits()))
+        }
+        (IrType::F64, ConstVal::F64(a), ConstVal::F64(b)) => {
+            let (fa, fb) = (f64::from_bits(a), f64::from_bits(b));
+            let res = match op {
+                DivRemOp::DivSigned => fa / fb,
+                DivRemOp::RemSigned => fa % fb,
+                DivRemOp::DivUnsigned | DivRemOp::RemUnsigned => return None,
+            };
+            Some(ConstVal::F64(res.to_bits()))
+        }
         _ => None,
     }
 }
@@ -1062,18 +1308,42 @@ const fn eval_div_rem(lhs: ConstVal, rhs: ConstVal, ty: IrType, op: DivRemOp) ->
 enum UnaryOp {
     Neg,
     Not,
+    Sqrt,
+    FAbs,
 }
 
-const fn eval_unary(src: ConstVal, ty: IrType, op: UnaryOp) -> Option<ConstVal> {
+fn eval_unary(src: ConstVal, ty: IrType, op: UnaryOp) -> Option<ConstVal> {
     match (ty, src) {
         (IrType::I32, ConstVal::I32(a)) => Some(ConstVal::I32(match op {
             UnaryOp::Neg => a.wrapping_neg(),
             UnaryOp::Not => !a,
+            UnaryOp::Sqrt | UnaryOp::FAbs => return None,
         })),
         (IrType::I64, ConstVal::I64(a)) => Some(ConstVal::I64(match op {
             UnaryOp::Neg => a.wrapping_neg(),
             UnaryOp::Not => !a,
+            UnaryOp::Sqrt | UnaryOp::FAbs => return None,
         })),
+        (IrType::F32, ConstVal::F32(bits)) => {
+            let a = f32::from_bits(bits);
+            let res = match op {
+                UnaryOp::Neg => -a,
+                UnaryOp::Sqrt => a.sqrt(),
+                UnaryOp::FAbs => a.abs(),
+                UnaryOp::Not => return None,
+            };
+            Some(ConstVal::F32(res.to_bits()))
+        }
+        (IrType::F64, ConstVal::F64(bits)) => {
+            let a = f64::from_bits(bits);
+            let res = match op {
+                UnaryOp::Neg => -a,
+                UnaryOp::Sqrt => a.sqrt(),
+                UnaryOp::FAbs => a.abs(),
+                UnaryOp::Not => return None,
+            };
+            Some(ConstVal::F64(res.to_bits()))
+        }
         _ => None,
     }
 }
@@ -1118,7 +1388,7 @@ enum CmpOp {
     LtUn,
 }
 
-const fn eval_cmp(lhs: ConstVal, rhs: ConstVal, ty: IrType, op: CmpOp) -> Option<bool> {
+fn eval_cmp(lhs: ConstVal, rhs: ConstVal, ty: IrType, op: CmpOp) -> Option<bool> {
     match (ty, lhs, rhs) {
         (IrType::I32, ConstVal::I32(a), ConstVal::I32(b)) => Some(match op {
             CmpOp::Eq => a == b,
@@ -1134,6 +1404,30 @@ const fn eval_cmp(lhs: ConstVal, rhs: ConstVal, ty: IrType, op: CmpOp) -> Option
             CmpOp::Lt => a < b,
             CmpOp::LtUn => a.cast_unsigned() < b.cast_unsigned(),
         }),
+        #[allow(clippy::float_cmp)]
+        (IrType::F32, ConstVal::F32(a), ConstVal::F32(b)) => {
+            let (fa, fb) = (f32::from_bits(a), f32::from_bits(b));
+            let unord = fa.is_nan() || fb.is_nan();
+            Some(match op {
+                CmpOp::Eq => !unord && fa == fb,
+                CmpOp::Gt => !unord && fa > fb,
+                CmpOp::GtUn => unord || fa > fb,
+                CmpOp::Lt => !unord && fa < fb,
+                CmpOp::LtUn => unord || fa < fb,
+            })
+        }
+        #[allow(clippy::float_cmp)]
+        (IrType::F64, ConstVal::F64(a), ConstVal::F64(b)) => {
+            let (fa, fb) = (f64::from_bits(a), f64::from_bits(b));
+            let unord = fa.is_nan() || fb.is_nan();
+            Some(match op {
+                CmpOp::Eq => !unord && fa == fb,
+                CmpOp::Gt => !unord && fa > fb,
+                CmpOp::GtUn => unord || fa > fb,
+                CmpOp::Lt => !unord && fa < fb,
+                CmpOp::LtUn => unord || fa < fb,
+            })
+        }
         _ => None,
     }
 }
@@ -1190,7 +1484,8 @@ fn fold_terminator(term: &Terminator, consts: &HashMap<ValueId, ConstVal>) -> Op
     }
 }
 
-const fn eval_cond_branch(
+#[allow(clippy::float_cmp)]
+fn eval_cond_branch(
     kind: CondBranchKind,
     lhs: ConstVal,
     rhs: ConstVal,
@@ -1221,6 +1516,38 @@ const fn eval_cond_branch(
             CondBranchKind::BltUn => a.cast_unsigned() < b.cast_unsigned(),
             CondBranchKind::BneUn => a != b,
         }),
+        (IrType::F32, ConstVal::F32(a), ConstVal::F32(b)) => {
+            let (fa, fb) = (f32::from_bits(a), f32::from_bits(b));
+            let unord = fa.is_nan() || fb.is_nan();
+            Some(match kind {
+                CondBranchKind::Beq => !unord && fa == fb,
+                CondBranchKind::BneUn => unord || fa != fb,
+                CondBranchKind::Bge => !unord && fa >= fb,
+                CondBranchKind::BgeUn => unord || fa >= fb,
+                CondBranchKind::Bgt => !unord && fa > fb,
+                CondBranchKind::BgtUn => unord || fa > fb,
+                CondBranchKind::Ble => !unord && fa <= fb,
+                CondBranchKind::BleUn => unord || fa <= fb,
+                CondBranchKind::Blt => !unord && fa < fb,
+                CondBranchKind::BltUn => unord || fa < fb,
+            })
+        }
+        (IrType::F64, ConstVal::F64(a), ConstVal::F64(b)) => {
+            let (fa, fb) = (f64::from_bits(a), f64::from_bits(b));
+            let unord = fa.is_nan() || fb.is_nan();
+            Some(match kind {
+                CondBranchKind::Beq => !unord && fa == fb,
+                CondBranchKind::BneUn => unord || fa != fb,
+                CondBranchKind::Bge => !unord && fa >= fb,
+                CondBranchKind::BgeUn => unord || fa >= fb,
+                CondBranchKind::Bgt => !unord && fa > fb,
+                CondBranchKind::BgtUn => unord || fa > fb,
+                CondBranchKind::Ble => !unord && fa <= fb,
+                CondBranchKind::BleUn => unord || fa <= fb,
+                CondBranchKind::Blt => !unord && fa < fb,
+                CondBranchKind::BltUn => unord || fa < fb,
+            })
+        }
         _ => None,
     }
 }
@@ -1322,6 +1649,12 @@ fn pass_dead_code_elimination(func: &mut IrFunction, stats: &mut OptStats) {
                 IrInst::ConstI64 { dst, value } if single_def_values.contains(&dst) => {
                     consts.insert(dst, ConstVal::I64(value));
                 }
+                IrInst::ConstF32 { dst, bits } if single_def_values.contains(&dst) => {
+                    consts.insert(dst, ConstVal::F32(bits));
+                }
+                IrInst::ConstF64 { dst, bits } if single_def_values.contains(&dst) => {
+                    consts.insert(dst, ConstVal::F64(bits));
+                }
                 _ => {}
             }
         }
@@ -1391,23 +1724,41 @@ fn is_side_effecting(inst: &IrInst, consts: &HashMap<ValueId, ConstVal>) -> bool
         | IrInst::StoreStaticI32 { .. }
         | IrInst::LoadStaticI64 { .. }
         | IrInst::StoreStaticI64 { .. }
+        | IrInst::LoadStaticF32 { .. }
+        | IrInst::StoreStaticF32 { .. }
+        | IrInst::LoadStaticF64 { .. }
+        | IrInst::StoreStaticF64 { .. }
         | IrInst::AllocArrayI32 { .. }
+        | IrInst::AllocArrayF32 { .. }
+        | IrInst::AllocArrayF64 { .. }
         | IrInst::LoadArrayLen { .. }
         | IrInst::LoadArrayElemI32 { .. }
         | IrInst::StoreArrayElemI32 { .. }
+        | IrInst::LoadArrayElemF32 { .. }
+        | IrInst::StoreArrayElemF32 { .. }
+        | IrInst::LoadArrayElemF64 { .. }
+        | IrInst::StoreArrayElemF64 { .. }
         | IrInst::AllocInstance { .. }
         | IrInst::LoadFieldI32 { .. }
         | IrInst::StoreFieldI32 { .. }
+        | IrInst::LoadFieldF32 { .. }
+        | IrInst::StoreFieldF32 { .. }
+        | IrInst::LoadFieldF64 { .. }
+        | IrInst::StoreFieldF64 { .. }
         | IrInst::LoadFieldRef { .. }
         | IrInst::StoreFieldRef { .. }
         | IrInst::Safepoint { .. }
         | IrInst::SafepointPoll { .. } => true,
-        IrInst::Div { rhs, .. } | IrInst::Rem { rhs, .. } => {
-            // Only pure if divisor is a known compile-time constant neither 0 nor -1
-            // (avoiding both DivideByZero and MIN / -1 ArithmeticOverflow).
-            !consts
-                .get(&rhs)
-                .is_some_and(|c| !c.is_zero() && !c.is_neg_one())
+        IrInst::Div { rhs, ty, .. } | IrInst::Rem { rhs, ty, .. } => {
+            if ty.is_float() {
+                false
+            } else {
+                // Only pure if divisor is a known compile-time constant neither 0 nor -1
+                // (avoiding both DivideByZero and MIN / -1 ArithmeticOverflow).
+                !consts
+                    .get(&rhs)
+                    .is_some_and(|c| !c.is_zero() && !c.is_neg_one())
+            }
         }
         IrInst::DivUn { rhs, .. } | IrInst::RemUn { rhs, .. } => {
             consts.get(&rhs).is_none_or(|c| c.is_zero())
@@ -1581,6 +1932,8 @@ const fn inst_dst(inst: &IrInst) -> Option<ValueId> {
     match *inst {
         IrInst::ConstI32 { dst, .. }
         | IrInst::ConstI64 { dst, .. }
+        | IrInst::ConstF32 { dst, .. }
+        | IrInst::ConstF64 { dst, .. }
         | IrInst::ConstNull { dst }
         | IrInst::LoadArg { dst, .. }
         | IrInst::LoadLocal { dst, .. }
@@ -1592,6 +1945,8 @@ const fn inst_dst(inst: &IrInst) -> Option<ValueId> {
         | IrInst::Rem { dst, .. }
         | IrInst::RemUn { dst, .. }
         | IrInst::Neg { dst, .. }
+        | IrInst::Sqrt { dst, .. }
+        | IrInst::FAbs { dst, .. }
         | IrInst::And { dst, .. }
         | IrInst::Or { dst, .. }
         | IrInst::Xor { dst, .. }
@@ -1612,33 +1967,53 @@ const fn inst_dst(inst: &IrInst) -> Option<ValueId> {
         | IrInst::ConvU2 { dst, .. }
         | IrInst::ConvU4 { dst, .. }
         | IrInst::ConvU8 { dst, .. }
+        | IrInst::ConvR4 { dst, .. }
+        | IrInst::ConvR8 { dst, .. }
+        | IrInst::ConvRUn { dst, .. }
         | IrInst::LoadStaticI32 { dst, .. }
         | IrInst::LoadStaticI64 { dst, .. }
+        | IrInst::LoadStaticF32 { dst, .. }
+        | IrInst::LoadStaticF64 { dst, .. }
         | IrInst::AllocArrayI32 { dst, .. }
+        | IrInst::AllocArrayF32 { dst, .. }
+        | IrInst::AllocArrayF64 { dst, .. }
         | IrInst::LoadArrayLen { dst, .. }
         | IrInst::LoadArrayElemI32 { dst, .. }
+        | IrInst::LoadArrayElemF32 { dst, .. }
+        | IrInst::LoadArrayElemF64 { dst, .. }
         | IrInst::AllocInstance { dst, .. }
         | IrInst::LoadFieldI32 { dst, .. }
+        | IrInst::LoadFieldF32 { dst, .. }
+        | IrInst::LoadFieldF64 { dst, .. }
         | IrInst::LoadFieldRef { dst, .. } => Some(dst),
         IrInst::Call { dst, .. } => dst,
         IrInst::StoreArg { .. }
         | IrInst::StoreLocal { .. }
         | IrInst::StoreStaticI32 { .. }
         | IrInst::StoreStaticI64 { .. }
+        | IrInst::StoreStaticF32 { .. }
+        | IrInst::StoreStaticF64 { .. }
         | IrInst::StoreArrayElemI32 { .. }
+        | IrInst::StoreArrayElemF32 { .. }
+        | IrInst::StoreArrayElemF64 { .. }
         | IrInst::StoreFieldI32 { .. }
+        | IrInst::StoreFieldF32 { .. }
+        | IrInst::StoreFieldF64 { .. }
         | IrInst::StoreFieldRef { .. }
         | IrInst::Safepoint { .. }
         | IrInst::SafepointPoll { .. } => None,
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn visit_inst_uses(inst: &IrInst, mut f: impl FnMut(ValueId)) {
     match inst {
         IrInst::StoreArg { value, .. }
         | IrInst::StoreLocal { value, .. }
         | IrInst::StoreStaticI32 { value, .. }
-        | IrInst::StoreStaticI64 { value, .. } => f(*value),
+        | IrInst::StoreStaticI64 { value, .. }
+        | IrInst::StoreStaticF32 { value, .. }
+        | IrInst::StoreStaticF64 { value, .. } => f(*value),
         IrInst::Add { lhs, rhs, .. }
         | IrInst::Sub { lhs, rhs, .. }
         | IrInst::Mul { lhs, rhs, .. }
@@ -1661,6 +2036,8 @@ fn visit_inst_uses(inst: &IrInst, mut f: impl FnMut(ValueId)) {
             f(*rhs);
         }
         IrInst::Neg { src, .. }
+        | IrInst::Sqrt { src, .. }
+        | IrInst::FAbs { src, .. }
         | IrInst::Not { src, .. }
         | IrInst::ConvI1 { src, .. }
         | IrInst::ConvI2 { src, .. }
@@ -1669,19 +2046,36 @@ fn visit_inst_uses(inst: &IrInst, mut f: impl FnMut(ValueId)) {
         | IrInst::ConvU1 { src, .. }
         | IrInst::ConvU2 { src, .. }
         | IrInst::ConvU4 { src, .. }
-        | IrInst::ConvU8 { src, .. } => f(*src),
+        | IrInst::ConvU8 { src, .. }
+        | IrInst::ConvR4 { src, .. }
+        | IrInst::ConvR8 { src, .. }
+        | IrInst::ConvRUn { src, .. } => f(*src),
         IrInst::Call { args, .. } => {
             for &a in args {
                 f(a);
             }
         }
-        IrInst::AllocArrayI32 { length, .. } => f(*length),
+        IrInst::AllocArrayI32 { length, .. }
+        | IrInst::AllocArrayF32 { length, .. }
+        | IrInst::AllocArrayF64 { length, .. } => f(*length),
         IrInst::LoadArrayLen { array, .. } => f(*array),
-        IrInst::LoadArrayElemI32 { array, index, .. } => {
+        IrInst::LoadArrayElemI32 { array, index, .. }
+        | IrInst::LoadArrayElemF32 { array, index, .. }
+        | IrInst::LoadArrayElemF64 { array, index, .. } => {
             f(*array);
             f(*index);
         }
         IrInst::StoreArrayElemI32 {
+            array,
+            index,
+            value,
+        }
+        | IrInst::StoreArrayElemF32 {
+            array,
+            index,
+            value,
+        }
+        | IrInst::StoreArrayElemF64 {
             array,
             index,
             value,
@@ -1690,19 +2084,28 @@ fn visit_inst_uses(inst: &IrInst, mut f: impl FnMut(ValueId)) {
             f(*index);
             f(*value);
         }
-        IrInst::LoadFieldI32 { object, .. } | IrInst::LoadFieldRef { object, .. } => f(*object),
+        IrInst::LoadFieldI32 { object, .. }
+        | IrInst::LoadFieldF32 { object, .. }
+        | IrInst::LoadFieldF64 { object, .. }
+        | IrInst::LoadFieldRef { object, .. } => f(*object),
         IrInst::StoreFieldI32 { object, value, .. }
+        | IrInst::StoreFieldF32 { object, value, .. }
+        | IrInst::StoreFieldF64 { object, value, .. }
         | IrInst::StoreFieldRef { object, value, .. } => {
             f(*object);
             f(*value);
         }
         IrInst::ConstI32 { .. }
         | IrInst::ConstI64 { .. }
+        | IrInst::ConstF32 { .. }
+        | IrInst::ConstF64 { .. }
         | IrInst::ConstNull { .. }
         | IrInst::LoadArg { .. }
         | IrInst::LoadLocal { .. }
         | IrInst::LoadStaticI32 { .. }
         | IrInst::LoadStaticI64 { .. }
+        | IrInst::LoadStaticF32 { .. }
+        | IrInst::LoadStaticF64 { .. }
         | IrInst::AllocInstance { .. }
         | IrInst::Safepoint { .. }
         | IrInst::SafepointPoll { .. } => {}
@@ -1721,13 +2124,16 @@ fn visit_terminator_uses(term: &Terminator, mut f: impl FnMut(ValueId)) {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn rewrite_inst_uses(inst: &mut IrInst, map: &HashMap<ValueId, ValueId>) {
     let r = |v: &mut ValueId| *v = resolve_copy(*v, map);
     match inst {
         IrInst::StoreArg { value, .. }
         | IrInst::StoreLocal { value, .. }
         | IrInst::StoreStaticI32 { value, .. }
-        | IrInst::StoreStaticI64 { value, .. } => r(value),
+        | IrInst::StoreStaticI64 { value, .. }
+        | IrInst::StoreStaticF32 { value, .. }
+        | IrInst::StoreStaticF64 { value, .. } => r(value),
         IrInst::Add { lhs, rhs, .. }
         | IrInst::Sub { lhs, rhs, .. }
         | IrInst::Mul { lhs, rhs, .. }
@@ -1750,6 +2156,8 @@ fn rewrite_inst_uses(inst: &mut IrInst, map: &HashMap<ValueId, ValueId>) {
             r(rhs);
         }
         IrInst::Neg { src, .. }
+        | IrInst::Sqrt { src, .. }
+        | IrInst::FAbs { src, .. }
         | IrInst::Not { src, .. }
         | IrInst::ConvI1 { src, .. }
         | IrInst::ConvI2 { src, .. }
@@ -1758,19 +2166,36 @@ fn rewrite_inst_uses(inst: &mut IrInst, map: &HashMap<ValueId, ValueId>) {
         | IrInst::ConvU1 { src, .. }
         | IrInst::ConvU2 { src, .. }
         | IrInst::ConvU4 { src, .. }
-        | IrInst::ConvU8 { src, .. } => r(src),
+        | IrInst::ConvU8 { src, .. }
+        | IrInst::ConvR4 { src, .. }
+        | IrInst::ConvR8 { src, .. }
+        | IrInst::ConvRUn { src, .. } => r(src),
         IrInst::Call { args, .. } => {
             for a in args {
                 r(a);
             }
         }
-        IrInst::AllocArrayI32 { length, .. } => r(length),
+        IrInst::AllocArrayI32 { length, .. }
+        | IrInst::AllocArrayF32 { length, .. }
+        | IrInst::AllocArrayF64 { length, .. } => r(length),
         IrInst::LoadArrayLen { array, .. } => r(array),
-        IrInst::LoadArrayElemI32 { array, index, .. } => {
+        IrInst::LoadArrayElemI32 { array, index, .. }
+        | IrInst::LoadArrayElemF32 { array, index, .. }
+        | IrInst::LoadArrayElemF64 { array, index, .. } => {
             r(array);
             r(index);
         }
         IrInst::StoreArrayElemI32 {
+            array,
+            index,
+            value,
+        }
+        | IrInst::StoreArrayElemF32 {
+            array,
+            index,
+            value,
+        }
+        | IrInst::StoreArrayElemF64 {
             array,
             index,
             value,
@@ -1779,25 +2204,35 @@ fn rewrite_inst_uses(inst: &mut IrInst, map: &HashMap<ValueId, ValueId>) {
             r(index);
             r(value);
         }
-        IrInst::LoadFieldI32 { object, .. } | IrInst::LoadFieldRef { object, .. } => r(object),
+        IrInst::LoadFieldI32 { object, .. }
+        | IrInst::LoadFieldF32 { object, .. }
+        | IrInst::LoadFieldF64 { object, .. }
+        | IrInst::LoadFieldRef { object, .. } => r(object),
         IrInst::StoreFieldI32 { object, value, .. }
+        | IrInst::StoreFieldF32 { object, value, .. }
+        | IrInst::StoreFieldF64 { object, value, .. }
         | IrInst::StoreFieldRef { object, value, .. } => {
             r(object);
             r(value);
         }
         IrInst::ConstI32 { .. }
         | IrInst::ConstI64 { .. }
+        | IrInst::ConstF32 { .. }
+        | IrInst::ConstF64 { .. }
         | IrInst::ConstNull { .. }
         | IrInst::LoadArg { .. }
         | IrInst::LoadLocal { .. }
         | IrInst::LoadStaticI32 { .. }
         | IrInst::LoadStaticI64 { .. }
+        | IrInst::LoadStaticF32 { .. }
+        | IrInst::LoadStaticF64 { .. }
         | IrInst::AllocInstance { .. }
         | IrInst::Safepoint { .. }
         | IrInst::SafepointPoll { .. } => {}
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn remap_inst_values_single_hop(inst: &mut IrInst, map: &HashMap<ValueId, ValueId>) {
     let r = |v: &mut ValueId| {
         if let Some(&mapped) = map.get(v) {
@@ -1808,7 +2243,9 @@ fn remap_inst_values_single_hop(inst: &mut IrInst, map: &HashMap<ValueId, ValueI
         IrInst::StoreArg { value, .. }
         | IrInst::StoreLocal { value, .. }
         | IrInst::StoreStaticI32 { value, .. }
-        | IrInst::StoreStaticI64 { value, .. } => r(value),
+        | IrInst::StoreStaticI64 { value, .. }
+        | IrInst::StoreStaticF32 { value, .. }
+        | IrInst::StoreStaticF64 { value, .. } => r(value),
         IrInst::Add { dst, lhs, rhs, .. }
         | IrInst::Sub { dst, lhs, rhs, .. }
         | IrInst::Mul { dst, lhs, rhs, .. }
@@ -1832,6 +2269,8 @@ fn remap_inst_values_single_hop(inst: &mut IrInst, map: &HashMap<ValueId, ValueI
             r(rhs);
         }
         IrInst::Neg { dst, src, .. }
+        | IrInst::Sqrt { dst, src, .. }
+        | IrInst::FAbs { dst, src, .. }
         | IrInst::Not { dst, src, .. }
         | IrInst::ConvI1 { dst, src, .. }
         | IrInst::ConvI2 { dst, src, .. }
@@ -1840,7 +2279,10 @@ fn remap_inst_values_single_hop(inst: &mut IrInst, map: &HashMap<ValueId, ValueI
         | IrInst::ConvU1 { dst, src, .. }
         | IrInst::ConvU2 { dst, src, .. }
         | IrInst::ConvU4 { dst, src, .. }
-        | IrInst::ConvU8 { dst, src, .. } => {
+        | IrInst::ConvU8 { dst, src, .. }
+        | IrInst::ConvR4 { dst, src, .. }
+        | IrInst::ConvR8 { dst, src, .. }
+        | IrInst::ConvRUn { dst, src, .. } => {
             r(dst);
             r(src);
         }
@@ -1852,7 +2294,9 @@ fn remap_inst_values_single_hop(inst: &mut IrInst, map: &HashMap<ValueId, ValueI
                 r(a);
             }
         }
-        IrInst::AllocArrayI32 { dst, length } => {
+        IrInst::AllocArrayI32 { dst, length }
+        | IrInst::AllocArrayF32 { dst, length }
+        | IrInst::AllocArrayF64 { dst, length } => {
             r(dst);
             r(length);
         }
@@ -1860,7 +2304,9 @@ fn remap_inst_values_single_hop(inst: &mut IrInst, map: &HashMap<ValueId, ValueI
             r(dst);
             r(array);
         }
-        IrInst::LoadArrayElemI32 { dst, array, index } => {
+        IrInst::LoadArrayElemI32 { dst, array, index }
+        | IrInst::LoadArrayElemF32 { dst, array, index }
+        | IrInst::LoadArrayElemF64 { dst, array, index } => {
             r(dst);
             r(array);
             r(index);
@@ -1869,27 +2315,46 @@ fn remap_inst_values_single_hop(inst: &mut IrInst, map: &HashMap<ValueId, ValueI
             array,
             index,
             value,
+        }
+        | IrInst::StoreArrayElemF32 {
+            array,
+            index,
+            value,
+        }
+        | IrInst::StoreArrayElemF64 {
+            array,
+            index,
+            value,
         } => {
             r(array);
             r(index);
             r(value);
         }
-        IrInst::LoadFieldI32 { dst, object, .. } | IrInst::LoadFieldRef { dst, object, .. } => {
+        IrInst::LoadFieldI32 { dst, object, .. }
+        | IrInst::LoadFieldF32 { dst, object, .. }
+        | IrInst::LoadFieldF64 { dst, object, .. }
+        | IrInst::LoadFieldRef { dst, object, .. } => {
             r(dst);
             r(object);
         }
         IrInst::StoreFieldI32 { object, value, .. }
+        | IrInst::StoreFieldF32 { object, value, .. }
+        | IrInst::StoreFieldF64 { object, value, .. }
         | IrInst::StoreFieldRef { object, value, .. } => {
             r(object);
             r(value);
         }
         IrInst::ConstI32 { dst, .. }
         | IrInst::ConstI64 { dst, .. }
+        | IrInst::ConstF32 { dst, .. }
+        | IrInst::ConstF64 { dst, .. }
         | IrInst::ConstNull { dst }
         | IrInst::LoadArg { dst, .. }
         | IrInst::LoadLocal { dst, .. }
         | IrInst::LoadStaticI32 { dst, .. }
         | IrInst::LoadStaticI64 { dst, .. }
+        | IrInst::LoadStaticF32 { dst, .. }
+        | IrInst::LoadStaticF64 { dst, .. }
         | IrInst::AllocInstance { dst, .. } => r(dst),
         IrInst::Safepoint { .. } | IrInst::SafepointPoll { .. } => {}
     }

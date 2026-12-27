@@ -44,6 +44,65 @@ pub enum Reg {
     R15 = 15,
 }
 
+/// 128-bit SSE2 XMM architectural registers in hardware encoding order (`0..=15`).
+///
+/// Under the Windows x64 ABI, `Xmm0..=Xmm5` are volatile (`Xmm0..=Xmm3` carry float/double
+/// arguments 0..3 and `Xmm0` carries float/double return values), while `Xmm6..=Xmm15` are
+/// non-volatile (callee-saved).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum Xmm {
+    /// `XMM0` (volatile, Win64 float arg 0 and float return register).
+    Xmm0 = 0,
+    /// `XMM1` (volatile, Win64 float arg 1).
+    Xmm1 = 1,
+    /// `XMM2` (volatile, Win64 float arg 2).
+    Xmm2 = 2,
+    /// `XMM3` (volatile, Win64 float arg 3).
+    Xmm3 = 3,
+    /// `XMM4` (volatile scratch).
+    Xmm4 = 4,
+    /// `XMM5` (volatile scratch).
+    Xmm5 = 5,
+    /// `XMM6` (non-volatile on Win64).
+    Xmm6 = 6,
+    /// `XMM7` (non-volatile on Win64).
+    Xmm7 = 7,
+    /// `XMM8` (non-volatile on Win64).
+    Xmm8 = 8,
+    /// `XMM9` (non-volatile on Win64).
+    Xmm9 = 9,
+    /// `XMM10` (non-volatile on Win64).
+    Xmm10 = 10,
+    /// `XMM11` (non-volatile on Win64).
+    Xmm11 = 11,
+    /// `XMM12` (non-volatile on Win64).
+    Xmm12 = 12,
+    /// `XMM13` (non-volatile on Win64).
+    Xmm13 = 13,
+    /// `XMM14` (non-volatile on Win64).
+    Xmm14 = 14,
+    /// `XMM15` (non-volatile on Win64).
+    Xmm15 = 15,
+}
+
+impl Xmm {
+    /// Returns the 4-bit hardware XMM register number (`0..=15`).
+    pub const fn code(self) -> u8 {
+        self as u8
+    }
+
+    /// Returns the low 3 bits (`0..=7`) encoded in ModR/M.
+    pub const fn low3(self) -> u8 {
+        (self as u8) & 0x07
+    }
+
+    /// Returns `true` if this register requires a REX extension bit (`Xmm8..=Xmm15`).
+    pub const fn is_ext(self) -> bool {
+        (self as u8) >= 8
+    }
+}
+
 impl Reg {
     /// Returns the 4-bit hardware register number (`0..=15`), also used in PE32+ `UNWIND_CODE`.
     pub const fn code(self) -> u8 {
@@ -91,6 +150,12 @@ pub enum Cond {
     B = 0x2,
     /// Unsigned below-or-equal (`CF == 1 || ZF == 1`, `0x6`).
     Be = 0x6,
+    /// Parity / unordered (`PF == 1`, `0xA`, set by `ucomisd`/`ucomiss` on `NaN`).
+    P = 0xA,
+    /// Not parity / ordered (`PF == 0`, `0xB`, clear on ordered `ucomisd`/`ucomiss`).
+    Np = 0xB,
+    /// Not sign / non-negative (`SF == 0`, `0x9`).
+    Ns = 0x9,
 }
 
 impl Cond {
@@ -644,6 +709,257 @@ impl Assembler {
         }
         self.buf.push(0xFF);
         self.buf.push(modrm(3, 2, reg.low3()));
+    }
+
+    // --- SSE2 Scalar & Packed Floating-Point Encodings ---
+
+    /// Emits `movsd dst, src` (scalar 64-bit float register-to-register: `F2 0F 10 /r`).
+    pub fn movsd_rr(&mut self, dst: Xmm, src: Xmm) {
+        self.emit_sse_rr(Some(0xF2), false, 0x10, dst, src);
+    }
+
+    /// Emits `movsd dst, [base + disp]` (load 64-bit float: `F2 0F 10 /r`).
+    pub fn movsd_rm(&mut self, dst: Xmm, base: Reg, disp: i32) {
+        self.emit_sse_rm(Some(0xF2), 0x10, dst, base, disp);
+    }
+
+    /// Emits `movsd [base + disp], src` (store 64-bit float: `F2 0F 11 /r`).
+    pub fn movsd_mr(&mut self, base: Reg, disp: i32, src: Xmm) {
+        self.emit_sse_rm(Some(0xF2), 0x11, src, base, disp);
+    }
+
+    /// Emits `movss dst, src` (scalar 32-bit float register-to-register: `F3 0F 10 /r`).
+    pub fn movss_rr(&mut self, dst: Xmm, src: Xmm) {
+        self.emit_sse_rr(Some(0xF3), false, 0x10, dst, src);
+    }
+
+    /// Emits `movss dst, [base + disp]` (load 32-bit float: `F3 0F 10 /r`).
+    pub fn movss_rm(&mut self, dst: Xmm, base: Reg, disp: i32) {
+        self.emit_sse_rm(Some(0xF3), 0x10, dst, base, disp);
+    }
+
+    /// Emits `movss [base + disp], src` (store 32-bit float: `F3 0F 11 /r`).
+    pub fn movss_mr(&mut self, base: Reg, disp: i32, src: Xmm) {
+        self.emit_sse_rm(Some(0xF3), 0x11, src, base, disp);
+    }
+
+    /// Emits `movaps dst, [base + disp]` (aligned 128-bit XMM load: `0F 28 /r`).
+    pub fn movaps_rm(&mut self, dst: Xmm, base: Reg, disp: i32) {
+        self.emit_sse_rm(None, 0x28, dst, base, disp);
+    }
+
+    /// Emits `movaps [base + disp], src` (aligned 128-bit XMM store: `0F 29 /r`).
+    pub fn movaps_mr(&mut self, base: Reg, disp: i32, src: Xmm) {
+        self.emit_sse_rm(None, 0x29, src, base, disp);
+    }
+
+    /// Emits `movq dst_xmm, src_gpr64` (`66 REX.W 0F 6E /r`).
+    pub fn movq_xmm_gpr(&mut self, dst: Xmm, src: Reg) {
+        self.buf.push(0x66);
+        self.emit_rex(true, dst.is_ext(), false, src.is_ext(), false);
+        self.buf.extend_from_slice(&[0x0F, 0x6E]);
+        self.buf.push(modrm(3, dst.low3(), src.low3()));
+    }
+
+    /// Emits `movq dst_gpr64, src_xmm` (`66 REX.W 0F 7E /r`).
+    pub fn movq_gpr_xmm(&mut self, dst: Reg, src: Xmm) {
+        self.buf.push(0x66);
+        self.emit_rex(true, src.is_ext(), false, dst.is_ext(), false);
+        self.buf.extend_from_slice(&[0x0F, 0x7E]);
+        self.buf.push(modrm(3, src.low3(), dst.low3()));
+    }
+
+    /// Emits `movd dst_xmm, src_gpr32` (`66 0F 6E /r`, zeroing upper 96 bits of `dst`).
+    pub fn movd_xmm_gpr(&mut self, dst: Xmm, src: Reg) {
+        self.buf.push(0x66);
+        self.emit_rex(false, dst.is_ext(), false, src.is_ext(), false);
+        self.buf.extend_from_slice(&[0x0F, 0x6E]);
+        self.buf.push(modrm(3, dst.low3(), src.low3()));
+    }
+
+    /// Emits `movd dst_gpr32, src_xmm` (`66 0F 7E /r`, zero-extending into 64-bit `dst`).
+    pub fn movd_gpr_xmm(&mut self, dst: Reg, src: Xmm) {
+        self.buf.push(0x66);
+        self.emit_rex(false, src.is_ext(), false, dst.is_ext(), false);
+        self.buf.extend_from_slice(&[0x0F, 0x7E]);
+        self.buf.push(modrm(3, src.low3(), dst.low3()));
+    }
+
+    /// Emits `addsd dst, src` (`F2 0F 58 /r`).
+    pub fn addsd(&mut self, dst: Xmm, src: Xmm) {
+        self.emit_sse_rr(Some(0xF2), false, 0x58, dst, src);
+    }
+
+    /// Emits `subsd dst, src` (`F2 0F 5C /r`).
+    pub fn subsd(&mut self, dst: Xmm, src: Xmm) {
+        self.emit_sse_rr(Some(0xF2), false, 0x5C, dst, src);
+    }
+
+    /// Emits `mulsd dst, src` (`F2 0F 59 /r`).
+    pub fn mulsd(&mut self, dst: Xmm, src: Xmm) {
+        self.emit_sse_rr(Some(0xF2), false, 0x59, dst, src);
+    }
+
+    /// Emits `divsd dst, src` (`F2 0F 5E /r`).
+    pub fn divsd(&mut self, dst: Xmm, src: Xmm) {
+        self.emit_sse_rr(Some(0xF2), false, 0x5E, dst, src);
+    }
+
+    /// Emits `sqrtsd dst, src` (`F2 0F 51 /r`).
+    pub fn sqrtsd(&mut self, dst: Xmm, src: Xmm) {
+        self.emit_sse_rr(Some(0xF2), false, 0x51, dst, src);
+    }
+
+    /// Emits `addss dst, src` (`F3 0F 58 /r`).
+    pub fn addss(&mut self, dst: Xmm, src: Xmm) {
+        self.emit_sse_rr(Some(0xF3), false, 0x58, dst, src);
+    }
+
+    /// Emits `subss dst, src` (`F3 0F 5C /r`).
+    pub fn subss(&mut self, dst: Xmm, src: Xmm) {
+        self.emit_sse_rr(Some(0xF3), false, 0x5C, dst, src);
+    }
+
+    /// Emits `mulss dst, src` (`F3 0F 59 /r`).
+    pub fn mulss(&mut self, dst: Xmm, src: Xmm) {
+        self.emit_sse_rr(Some(0xF3), false, 0x59, dst, src);
+    }
+
+    /// Emits `divss dst, src` (`F3 0F 5E /r`).
+    pub fn divss(&mut self, dst: Xmm, src: Xmm) {
+        self.emit_sse_rr(Some(0xF3), false, 0x5E, dst, src);
+    }
+
+    /// Emits `sqrtss dst, src` (`F3 0F 51 /r`).
+    pub fn sqrtss(&mut self, dst: Xmm, src: Xmm) {
+        self.emit_sse_rr(Some(0xF3), false, 0x51, dst, src);
+    }
+
+    /// Emits `xorpd dst, src` (`66 0F 57 /r`).
+    pub fn xorpd(&mut self, dst: Xmm, src: Xmm) {
+        self.emit_sse_rr(Some(0x66), false, 0x57, dst, src);
+    }
+
+    /// Emits `xorps dst, src` (`0F 57 /r`).
+    pub fn xorps(&mut self, dst: Xmm, src: Xmm) {
+        self.emit_sse_rr(None, false, 0x57, dst, src);
+    }
+
+    /// Emits `pxor dst, src` (`66 0F EF /r`).
+    pub fn pxor(&mut self, dst: Xmm, src: Xmm) {
+        self.emit_sse_rr(Some(0x66), false, 0xEF, dst, src);
+    }
+
+    /// Emits `andpd dst, src` (`66 0F 54 /r`).
+    pub fn andpd(&mut self, dst: Xmm, src: Xmm) {
+        self.emit_sse_rr(Some(0x66), false, 0x54, dst, src);
+    }
+
+    /// Emits `andps dst, src` (`0F 54 /r`).
+    pub fn andps(&mut self, dst: Xmm, src: Xmm) {
+        self.emit_sse_rr(None, false, 0x54, dst, src);
+    }
+
+    /// Emits `ucomisd lhs, rhs` (`66 0F 2E /r`).
+    pub fn ucomisd(&mut self, lhs: Xmm, rhs: Xmm) {
+        self.emit_sse_rr(Some(0x66), false, 0x2E, lhs, rhs);
+    }
+
+    /// Emits `ucomiss lhs, rhs` (`0F 2E /r`).
+    pub fn ucomiss(&mut self, lhs: Xmm, rhs: Xmm) {
+        self.emit_sse_rr(None, false, 0x2E, lhs, rhs);
+    }
+
+    /// Emits `cvtsi2sd dst_xmm, src_gpr32` (signed `i32` -> `f64`: `F2 0F 2A /r`).
+    pub fn cvtsi2sd_32(&mut self, dst: Xmm, src: Reg) {
+        self.buf.push(0xF2);
+        self.emit_rex(false, dst.is_ext(), false, src.is_ext(), false);
+        self.buf.extend_from_slice(&[0x0F, 0x2A]);
+        self.buf.push(modrm(3, dst.low3(), src.low3()));
+    }
+
+    /// Emits `cvtsi2sd dst_xmm, src_gpr64` (signed `i64` -> `f64`: `F2 REX.W 0F 2A /r`).
+    pub fn cvtsi2sd_64(&mut self, dst: Xmm, src: Reg) {
+        self.buf.push(0xF2);
+        self.emit_rex(true, dst.is_ext(), false, src.is_ext(), false);
+        self.buf.extend_from_slice(&[0x0F, 0x2A]);
+        self.buf.push(modrm(3, dst.low3(), src.low3()));
+    }
+
+    /// Emits `cvtsi2ss dst_xmm, src_gpr32` (signed `i32` -> `f32`: `F3 0F 2A /r`).
+    pub fn cvtsi2ss_32(&mut self, dst: Xmm, src: Reg) {
+        self.buf.push(0xF3);
+        self.emit_rex(false, dst.is_ext(), false, src.is_ext(), false);
+        self.buf.extend_from_slice(&[0x0F, 0x2A]);
+        self.buf.push(modrm(3, dst.low3(), src.low3()));
+    }
+
+    /// Emits `cvtsi2ss dst_xmm, src_gpr64` (signed `i64` -> `f32`: `F3 REX.W 0F 2A /r`).
+    pub fn cvtsi2ss_64(&mut self, dst: Xmm, src: Reg) {
+        self.buf.push(0xF3);
+        self.emit_rex(true, dst.is_ext(), false, src.is_ext(), false);
+        self.buf.extend_from_slice(&[0x0F, 0x2A]);
+        self.buf.push(modrm(3, dst.low3(), src.low3()));
+    }
+
+    /// Emits `cvttsd2si dst_gpr32, src_xmm` (`f64` -> `i32` truncating: `F2 0F 2C /r`).
+    pub fn cvttsd2si_32(&mut self, dst: Reg, src: Xmm) {
+        self.buf.push(0xF2);
+        self.emit_rex(false, dst.is_ext(), false, src.is_ext(), false);
+        self.buf.extend_from_slice(&[0x0F, 0x2C]);
+        self.buf.push(modrm(3, dst.low3(), src.low3()));
+    }
+
+    /// Emits `cvttsd2si dst_gpr64, src_xmm` (`f64` -> `i64` truncating: `F2 REX.W 0F 2C /r`).
+    pub fn cvttsd2si_64(&mut self, dst: Reg, src: Xmm) {
+        self.buf.push(0xF2);
+        self.emit_rex(true, dst.is_ext(), false, src.is_ext(), false);
+        self.buf.extend_from_slice(&[0x0F, 0x2C]);
+        self.buf.push(modrm(3, dst.low3(), src.low3()));
+    }
+
+    /// Emits `cvttss2si dst_gpr32, src_xmm` (`f32` -> `i32` truncating: `F3 0F 2C /r`).
+    pub fn cvttss2si_32(&mut self, dst: Reg, src: Xmm) {
+        self.buf.push(0xF3);
+        self.emit_rex(false, dst.is_ext(), false, src.is_ext(), false);
+        self.buf.extend_from_slice(&[0x0F, 0x2C]);
+        self.buf.push(modrm(3, dst.low3(), src.low3()));
+    }
+
+    /// Emits `cvttss2si dst_gpr64, src_xmm` (`f32` -> `i64` truncating: `F3 REX.W 0F 2C /r`).
+    pub fn cvttss2si_64(&mut self, dst: Reg, src: Xmm) {
+        self.buf.push(0xF3);
+        self.emit_rex(true, dst.is_ext(), false, src.is_ext(), false);
+        self.buf.extend_from_slice(&[0x0F, 0x2C]);
+        self.buf.push(modrm(3, dst.low3(), src.low3()));
+    }
+
+    /// Emits `cvtss2sd dst, src` (`f32` -> `f64`: `F3 0F 5A /r`).
+    pub fn cvtss2sd(&mut self, dst: Xmm, src: Xmm) {
+        self.emit_sse_rr(Some(0xF3), false, 0x5A, dst, src);
+    }
+
+    /// Emits `cvtsd2ss dst, src` (`f64` -> `f32`: `F2 0F 5A /r`).
+    pub fn cvtsd2ss(&mut self, dst: Xmm, src: Xmm) {
+        self.emit_sse_rr(Some(0xF2), false, 0x5A, dst, src);
+    }
+
+    fn emit_sse_rr(&mut self, prefix: Option<u8>, wide: bool, opcode: u8, dst: Xmm, src: Xmm) {
+        if let Some(p) = prefix {
+            self.buf.push(p);
+        }
+        self.emit_rex(wide, dst.is_ext(), false, src.is_ext(), false);
+        self.buf.extend_from_slice(&[0x0F, opcode]);
+        self.buf.push(modrm(3, dst.low3(), src.low3()));
+    }
+
+    fn emit_sse_rm(&mut self, prefix: Option<u8>, opcode: u8, xmm: Xmm, base: Reg, disp: i32) {
+        if let Some(p) = prefix {
+            self.buf.push(p);
+        }
+        self.emit_rex(false, xmm.is_ext(), false, base.is_ext(), false);
+        self.buf.extend_from_slice(&[0x0F, opcode]);
+        self.emit_mem(xmm.low3(), base, disp);
     }
 
     #[allow(clippy::fn_params_excessive_bools)]

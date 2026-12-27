@@ -34,16 +34,48 @@ pub enum JitValue {
     I32(i32),
     /// 64-bit signed integer (`int64`).
     I64(i64),
+    /// 32-bit IEEE-754 single-precision float (`float32`), stored as raw bits.
+    F32(u32),
+    /// 64-bit IEEE-754 double-precision float (`float64`), stored as raw bits.
+    F64(u64),
     /// Managed GC object reference (`None` represents `null`).
     GcRef(Option<GcRef>),
 }
 
 impl JitValue {
+    /// Constructs a [`JitValue::F32`] from an IEEE-754 `f32`.
+    pub const fn from_f32(v: f32) -> Self {
+        Self::F32(v.to_bits())
+    }
+
+    /// Constructs a [`JitValue::F64`] from an IEEE-754 `f64`.
+    pub const fn from_f64(v: f64) -> Self {
+        Self::F64(v.to_bits())
+    }
+
+    /// Returns the `f32` value if this value is [`JitValue::F32`].
+    pub const fn as_f32(self) -> Option<f32> {
+        match self {
+            Self::F32(bits) => Some(f32::from_bits(bits)),
+            _ => None,
+        }
+    }
+
+    /// Returns the `f64` value if this value is [`JitValue::F64`].
+    pub const fn as_f64(self) -> Option<f64> {
+        match self {
+            Self::F64(bits) => Some(f64::from_bits(bits)),
+            _ => None,
+        }
+    }
+
     /// Returns the corresponding [`IrType`] for this value.
     pub const fn ir_type(self) -> IrType {
         match self {
             Self::I32(_) => IrType::I32,
             Self::I64(_) => IrType::I64,
+            Self::F32(_) => IrType::F32,
+            Self::F64(_) => IrType::F64,
             Self::GcRef(_) => IrType::GC_REF,
         }
     }
@@ -52,6 +84,8 @@ impl JitValue {
         match self {
             Self::I32(v) => v as i64,
             Self::I64(v) => v,
+            Self::F32(bits) => (bits as u64).cast_signed(),
+            Self::F64(bits) => bits.cast_signed(),
             Self::GcRef(Some(r)) => r.to_raw_u64().cast_signed(),
             Self::GcRef(None) => 0,
         }
@@ -215,11 +249,13 @@ impl<'a> JitRuntimeContext<'a> {
         match self.statics.get_field(field)? {
             ManagedValue::I32(v) => Ok(i64::from(v)),
             ManagedValue::I64(v) => Ok(v),
+            ManagedValue::F32(bits) => Ok(u64::from(bits).cast_signed()),
+            ManagedValue::F64(bits) => Ok(bits.cast_signed()),
             ManagedValue::Bool(b) => Ok(i64::from(b)),
             other => Err(ForgeError::runtime(
                 787,
                 format!(
-                    "JIT static field `{}` held non-integer value {other}",
+                    "JIT static field `{}` held unsupported value {other}",
                     field.name
                 ),
             )),
@@ -332,6 +368,157 @@ impl<'a> JitRuntimeContext<'a> {
         let idx = self.check_array_bounds(arr_ref, index)?;
         self.heap
             .set_array_element(arr_ref, idx, ManagedValue::I32(value))
+    }
+
+    pub(crate) fn alloc_array_f32(
+        &mut self,
+        length: i32,
+        jit_frame_roots: &[GcRef],
+    ) -> Result<u64> {
+        self.alloc_array_kind(ArrayElementKind::F32, length, jit_frame_roots)
+    }
+
+    pub(crate) fn alloc_array_f64(
+        &mut self,
+        length: i32,
+        jit_frame_roots: &[GcRef],
+    ) -> Result<u64> {
+        self.alloc_array_kind(ArrayElementKind::F64, length, jit_frame_roots)
+    }
+
+    fn alloc_array_kind(
+        &mut self,
+        kind: ArrayElementKind,
+        length: i32,
+        jit_frame_roots: &[GcRef],
+    ) -> Result<u64> {
+        if length < 0 {
+            self.set_fault(JitFaultKind::NegativeArrayLength);
+            return Err(ForgeError::runtime(
+                523,
+                format!("System.OverflowException: negative array length {length} in JIT"),
+            ));
+        }
+        let Ok(len) = usize::try_from(length) else {
+            self.set_fault(JitFaultKind::NegativeArrayLength);
+            return Err(ForgeError::runtime(
+                523,
+                "System.OverflowException: array length exceeds platform usize",
+            ));
+        };
+        if len > MAX_JIT_ARRAY_LENGTH {
+            self.set_fault(JitFaultKind::RuntimeError);
+            return Err(ForgeError::runtime(
+                541,
+                format!("JIT array length {len} exceeds guardrail limit {MAX_JIT_ARRAY_LENGTH}"),
+            ));
+        }
+        self.maybe_collect_with_frame_roots(jit_frame_roots)?;
+        let gc_ref = self.heap.alloc_array(kind, len)?;
+        self.jit_allocations += 1;
+        Ok(gc_ref.to_raw_u64())
+    }
+
+    pub(crate) fn array_load_f32(&mut self, array_handle: u64, index: i32) -> Result<u32> {
+        let arr_ref = self.decode_non_null_ref(array_handle, "ldelem.r4")?;
+        let idx = self.check_array_bounds(arr_ref, index)?;
+        let (_, val) = self.heap.get_array_element(arr_ref, idx)?;
+        match val {
+            ManagedValue::F32(bits) => Ok(bits),
+            other => Err(ForgeError::runtime(
+                787,
+                format!("JIT array_load_f32 encountered non-f32 element {other}"),
+            )),
+        }
+    }
+
+    pub(crate) fn array_store_f32(
+        &mut self,
+        array_handle: u64,
+        index: i32,
+        bits: u32,
+    ) -> Result<()> {
+        let arr_ref = self.decode_non_null_ref(array_handle, "stelem.r4")?;
+        let idx = self.check_array_bounds(arr_ref, index)?;
+        self.heap
+            .set_array_element(arr_ref, idx, ManagedValue::F32(bits))
+    }
+
+    pub(crate) fn array_load_f64(&mut self, array_handle: u64, index: i32) -> Result<u64> {
+        let arr_ref = self.decode_non_null_ref(array_handle, "ldelem.r8")?;
+        let idx = self.check_array_bounds(arr_ref, index)?;
+        let (_, val) = self.heap.get_array_element(arr_ref, idx)?;
+        match val {
+            ManagedValue::F64(bits) => Ok(bits),
+            other => Err(ForgeError::runtime(
+                787,
+                format!("JIT array_load_f64 encountered non-f64 element {other}"),
+            )),
+        }
+    }
+
+    pub(crate) fn array_store_f64(
+        &mut self,
+        array_handle: u64,
+        index: i32,
+        bits: u64,
+    ) -> Result<()> {
+        let arr_ref = self.decode_non_null_ref(array_handle, "stelem.r8")?;
+        let idx = self.check_array_bounds(arr_ref, index)?;
+        self.heap
+            .set_array_element(arr_ref, idx, ManagedValue::F64(bits))
+    }
+
+    pub(crate) fn load_field_f32(&mut self, object_handle: u64, field_slot: u32) -> Result<u32> {
+        let obj_ref = self.decode_non_null_ref(object_handle, "ldfld.f32")?;
+        let slot = usize::try_from(field_slot)
+            .map_err(|_| ForgeError::runtime(787, "JIT field_slot exceeds usize"))?;
+        match self.heap.get_field(obj_ref, slot)? {
+            ManagedValue::F32(bits) => Ok(bits),
+            ManagedValue::Null => Ok(0),
+            other => Err(ForgeError::runtime(
+                787,
+                format!("JIT load_field_f32 slot {field_slot} held non-f32 value {other}"),
+            )),
+        }
+    }
+
+    pub(crate) fn store_field_f32(
+        &mut self,
+        object_handle: u64,
+        field_slot: u32,
+        bits: u32,
+    ) -> Result<()> {
+        let obj_ref = self.decode_non_null_ref(object_handle, "stfld.f32")?;
+        let slot = usize::try_from(field_slot)
+            .map_err(|_| ForgeError::runtime(787, "JIT field_slot exceeds usize"))?;
+        self.heap.set_field(obj_ref, slot, ManagedValue::F32(bits))
+    }
+
+    pub(crate) fn load_field_f64(&mut self, object_handle: u64, field_slot: u32) -> Result<u64> {
+        let obj_ref = self.decode_non_null_ref(object_handle, "ldfld.f64")?;
+        let slot = usize::try_from(field_slot)
+            .map_err(|_| ForgeError::runtime(787, "JIT field_slot exceeds usize"))?;
+        match self.heap.get_field(obj_ref, slot)? {
+            ManagedValue::F64(bits) => Ok(bits),
+            ManagedValue::Null => Ok(0),
+            other => Err(ForgeError::runtime(
+                787,
+                format!("JIT load_field_f64 slot {field_slot} held non-f64 value {other}"),
+            )),
+        }
+    }
+
+    pub(crate) fn store_field_f64(
+        &mut self,
+        object_handle: u64,
+        field_slot: u32,
+        bits: u64,
+    ) -> Result<()> {
+        let obj_ref = self.decode_non_null_ref(object_handle, "stfld.f64")?;
+        let slot = usize::try_from(field_slot)
+            .map_err(|_| ForgeError::runtime(787, "JIT field_slot exceeds usize"))?;
+        self.heap.set_field(obj_ref, slot, ManagedValue::F64(bits))
     }
 
     pub(crate) fn alloc_instance(
@@ -533,6 +720,7 @@ pub enum JitCompileOutcome {
 #[derive(Debug)]
 struct CompiledModuleMeta {
     function_offsets: Vec<usize>,
+    entry_thunk_offset: Option<usize>,
     function_names: Vec<String>,
     method_tokens: Vec<MetadataToken>,
     static_fields: Vec<StaticFieldRef>,
@@ -671,7 +859,7 @@ impl CompiledModule {
     /// argument count or types do not match the signature, or if native execution triggers a
     /// guarded divide-by-zero, signed-division-overflow, or missing-context helper trap.
     pub fn invoke(&self, args: &[JitValue]) -> Result<Option<JitValue>> {
-        let (entry_addr, raw_args) = self.prepare_invocation(args)?;
+        let (entry_addr, thunk_addr, raw_args) = self.prepare_invocation(args)?;
         let _guard = self
             .invoke_lock
             .lock()
@@ -679,7 +867,12 @@ impl CompiledModule {
         self.trap_slot.store(0, Ordering::Release);
         self.ctx_slot.store(0, Ordering::Release);
 
-        let raw_ret = invoke_sealed(entry_addr, self.meta.entry_return_type, &raw_args)?;
+        let raw_ret = invoke_sealed(
+            entry_addr,
+            thunk_addr,
+            self.meta.entry_return_type,
+            &raw_args,
+        )?;
         self.finish_invocation(raw_ret, None)
     }
 
@@ -695,7 +888,7 @@ impl CompiledModule {
         args: &[JitValue],
         ctx: &mut JitRuntimeContext<'_>,
     ) -> Result<Option<JitValue>> {
-        let (entry_addr, raw_args) = self.prepare_invocation(args)?;
+        let (entry_addr, thunk_addr, raw_args) = self.prepare_invocation(args)?;
         let _guard = self
             .invoke_lock
             .lock()
@@ -704,6 +897,7 @@ impl CompiledModule {
 
         let raw_ret = invoke_sealed_with_context(
             entry_addr,
+            thunk_addr,
             self.meta.entry_return_type,
             &raw_args,
             &self.ctx_slot,
@@ -713,7 +907,7 @@ impl CompiledModule {
         self.finish_invocation(raw_ret, Some(ctx))
     }
 
-    fn prepare_invocation(&self, args: &[JitValue]) -> Result<(usize, Vec<i64>)> {
+    fn prepare_invocation(&self, args: &[JitValue]) -> Result<(usize, Option<usize>, Vec<i64>)> {
         if args.len() != self.meta.entry_params.len() {
             return Err(ForgeError::runtime(
                 780,
@@ -749,8 +943,17 @@ impl CompiledModule {
             .code_addr()
             .checked_add(entry_offset)
             .ok_or_else(|| ForgeError::runtime(782, "entry_addr overflow"))?;
+        let thunk_addr = match self.meta.entry_thunk_offset {
+            Some(off) => Some(
+                self.code
+                    .code_addr()
+                    .checked_add(off)
+                    .ok_or_else(|| ForgeError::runtime(782, "entry_thunk_addr overflow"))?,
+            ),
+            None => None,
+        };
 
-        Ok((entry_addr, raw_args))
+        Ok((entry_addr, thunk_addr, raw_args))
     }
 
     fn finish_invocation(
@@ -835,6 +1038,11 @@ impl CompiledModule {
             (Some(IrType::I64 | IrType::Ptr { is_gc_ref: false }), Some(bits)) => {
                 Ok(Some(JitValue::I64(bits)))
             }
+            (Some(IrType::F32), Some(bits)) => {
+                let low = u32::try_from(bits.cast_unsigned() & 0xFFFF_FFFF).unwrap_or(0);
+                Ok(Some(JitValue::F32(low)))
+            }
+            (Some(IrType::F64), Some(bits)) => Ok(Some(JitValue::F64(bits.cast_unsigned()))),
             (Some(IrType::Ptr { is_gc_ref: true }), Some(bits)) => {
                 let raw = bits.cast_unsigned();
                 if raw == 0 {
@@ -923,6 +1131,33 @@ impl CompiledModule {
     pub fn invoke_i64_2(&self, a0: i64, a1: i64) -> Result<i64> {
         expect_i64(self.invoke(&[JitValue::I64(a0), JitValue::I64(a1)])?)
     }
+
+    /// Typed convenience wrapper invoking a 1-argument `f64` JIT function (`XMM0 -> XMM0`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates signature or runtime trap errors from [`Self::invoke`].
+    pub fn invoke_f64_1(&self, a0: f64) -> Result<f64> {
+        expect_f64(self.invoke(&[JitValue::from_f64(a0)])?)
+    }
+
+    /// Typed convenience wrapper invoking a 2-argument `f64` JIT function (`XMM0, XMM1 -> XMM0`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates signature or runtime trap errors from [`Self::invoke`].
+    pub fn invoke_f64_2(&self, a0: f64, a1: f64) -> Result<f64> {
+        expect_f64(self.invoke(&[JitValue::from_f64(a0), JitValue::from_f64(a1)])?)
+    }
+
+    /// Typed convenience wrapper invoking a 2-argument `f32` JIT function (`XMM0, XMM1 -> XMM0`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates signature or runtime trap errors from [`Self::invoke`].
+    pub fn invoke_f32_2(&self, a0: f32, a1: f32) -> Result<f32> {
+        expect_f32(self.invoke(&[JitValue::from_f32(a0), JitValue::from_f32(a1)])?)
+    }
 }
 
 fn expect_i32(val: Option<JitValue>) -> Result<i32> {
@@ -941,6 +1176,26 @@ fn expect_i64(val: Option<JitValue>) -> Result<i64> {
         other => Err(ForgeError::runtime(
             786,
             format!("expected i64 JIT return value, got {other:?}"),
+        )),
+    }
+}
+
+fn expect_f32(val: Option<JitValue>) -> Result<f32> {
+    match val {
+        Some(JitValue::F32(bits)) => Ok(f32::from_bits(bits)),
+        other => Err(ForgeError::runtime(
+            786,
+            format!("expected f32 JIT return value, got {other:?}"),
+        )),
+    }
+}
+
+fn expect_f64(val: Option<JitValue>) -> Result<f64> {
+    match val {
+        Some(JitValue::F64(bits)) => Ok(f64::from_bits(bits)),
+        other => Err(ForgeError::runtime(
+            786,
+            format!("expected f64 JIT return value, got {other:?}"),
         )),
     }
 }
@@ -1056,8 +1311,12 @@ impl JitExecutionEngine {
                 verified_count += 1;
             }
         }
+        let thunk_verified = artifact
+            .entry_thunk_offset
+            .is_none_or(|off| code.verify_unwind_entry_at(off));
         let unwind_verified = verified_count == artifact.function_offsets.len()
-            && !artifact.function_offsets.is_empty();
+            && !artifact.function_offsets.is_empty()
+            && thunk_verified;
 
         let safepoint_count: usize = artifact.stack_maps.iter().map(|m| m.entries.len()).sum();
 
@@ -1086,6 +1345,7 @@ impl JitExecutionEngine {
             pending_exceptions_unwound: AtomicU64::new(0),
             meta: Box::new(CompiledModuleMeta {
                 function_offsets: artifact.function_offsets,
+                entry_thunk_offset: artifact.entry_thunk_offset,
                 function_names: module.functions.iter().map(|f| f.name.clone()).collect(),
                 method_tokens: module.method_tokens.clone(),
                 static_fields: module.static_fields.clone(),

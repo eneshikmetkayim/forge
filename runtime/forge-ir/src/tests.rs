@@ -1125,3 +1125,277 @@ fn opt_local_promotion_copy_propagation_and_cil_lowering() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn validates_ieee754_float_double_ir_and_rejects_gc_ref_type_confusion() -> Result<()> {
+    let valid_fn = IrFunction {
+        name: String::from("FloatArrayNorm"),
+        params: vec![IrType::I32, IrType::F64],
+        return_type: Some(IrType::F64),
+        locals: vec![IrType::GC_REF],
+        value_types: vec![
+            IrType::I32,    // v0: len
+            IrType::GC_REF, // v1: double[]
+            IrType::I32,    // v2: 0
+            IrType::F64,    // v3: arg1
+            IrType::F64,    // v4: abs(arg1)
+            IrType::F64,    // v5: sqrt(abs(arg1))
+            IrType::F64,    // v6: loaded elem
+        ],
+        blocks: vec![BasicBlock {
+            id: BlockId(0),
+            il_start_offset: 0,
+            instructions: vec![
+                IrInst::LoadArg {
+                    dst: ValueId(0),
+                    index: 0,
+                    ty: IrType::I32,
+                },
+                IrInst::AllocArrayF64 {
+                    dst: ValueId(1),
+                    length: ValueId(0),
+                },
+                IrInst::StoreLocal {
+                    index: 0,
+                    value: ValueId(1),
+                    ty: IrType::GC_REF,
+                },
+                IrInst::ConstI32 {
+                    dst: ValueId(2),
+                    value: 0,
+                },
+                IrInst::LoadArg {
+                    dst: ValueId(3),
+                    index: 1,
+                    ty: IrType::F64,
+                },
+                IrInst::FAbs {
+                    dst: ValueId(4),
+                    src: ValueId(3),
+                    ty: IrType::F64,
+                },
+                IrInst::Sqrt {
+                    dst: ValueId(5),
+                    src: ValueId(4),
+                    ty: IrType::F64,
+                },
+                IrInst::StoreArrayElemF64 {
+                    array: ValueId(1),
+                    index: ValueId(2),
+                    value: ValueId(5),
+                },
+                IrInst::LoadArrayElemF64 {
+                    dst: ValueId(6),
+                    array: ValueId(1),
+                    index: ValueId(2),
+                },
+            ],
+            terminator: Terminator::Ret(Some((ValueId(6), IrType::F64))),
+        }],
+        safepoints: Vec::new(),
+    };
+    valid_fn.validate()?;
+
+    // Reject storing F64 into a GC_REF local (type confusion!).
+    let mut bad_gc_confusion = valid_fn.clone();
+    bad_gc_confusion.blocks[0]
+        .instructions
+        .push(IrInst::StoreLocal {
+            index: 0,
+            value: ValueId(3),
+            ty: IrType::F64,
+        });
+    assert!(bad_gc_confusion.validate().is_err());
+
+    // Reject F64 arithmetic consuming an I32 value.
+    let mut bad_arith = valid_fn;
+    bad_arith.blocks[0].instructions.push(IrInst::Add {
+        dst: ValueId(6),
+        lhs: ValueId(3),
+        rhs: ValueId(0),
+        ty: IrType::F64,
+    });
+    assert!(bad_arith.validate().is_err());
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn opt_preserves_ieee754_nan_and_signed_zero_semantics() -> Result<()> {
+    // Function computing: ((x + 0.0) * 1.0) + (x * 0.0) + (x - x)
+    // For IEEE-754 F64, NONE of these may be algebraically simplified because:
+    //   (-0.0) + (+0.0) = +0.0 != -0.0, NaN * 0.0 = NaN, Inf - Inf = NaN.
+    let mut func = IrFunction {
+        name: String::from("Ieee754NoUnsafeFold"),
+        params: vec![IrType::F64],
+        return_type: Some(IrType::F64),
+        locals: Vec::new(),
+        value_types: vec![
+            IrType::F64, // v0: x
+            IrType::F64, // v1: 0.0
+            IrType::F64, // v2: 1.0
+            IrType::F64, // v3: x + 0.0
+            IrType::F64, // v4: (x + 0.0) * 1.0
+            IrType::F64, // v5: x * 0.0
+            IrType::F64, // v6: x - x
+            IrType::F64, // v7: v4 + v5
+            IrType::F64, // v8: v7 + v6
+        ],
+        blocks: vec![BasicBlock {
+            id: BlockId(0),
+            il_start_offset: 0,
+            instructions: vec![
+                IrInst::LoadArg {
+                    dst: ValueId(0),
+                    index: 0,
+                    ty: IrType::F64,
+                },
+                IrInst::ConstF64 {
+                    dst: ValueId(1),
+                    bits: 0.0f64.to_bits(),
+                },
+                IrInst::ConstF64 {
+                    dst: ValueId(2),
+                    bits: 1.0f64.to_bits(),
+                },
+                IrInst::Add {
+                    dst: ValueId(3),
+                    lhs: ValueId(0),
+                    rhs: ValueId(1),
+                    ty: IrType::F64,
+                },
+                IrInst::Mul {
+                    dst: ValueId(4),
+                    lhs: ValueId(3),
+                    rhs: ValueId(2),
+                    ty: IrType::F64,
+                },
+                IrInst::Mul {
+                    dst: ValueId(5),
+                    lhs: ValueId(0),
+                    rhs: ValueId(1),
+                    ty: IrType::F64,
+                },
+                IrInst::Sub {
+                    dst: ValueId(6),
+                    lhs: ValueId(0),
+                    rhs: ValueId(0),
+                    ty: IrType::F64,
+                },
+                IrInst::Add {
+                    dst: ValueId(7),
+                    lhs: ValueId(4),
+                    rhs: ValueId(5),
+                    ty: IrType::F64,
+                },
+                IrInst::Add {
+                    dst: ValueId(8),
+                    lhs: ValueId(7),
+                    rhs: ValueId(6),
+                    ty: IrType::F64,
+                },
+            ],
+            terminator: Terminator::Ret(Some((ValueId(8), IrType::F64))),
+        }],
+        safepoints: Vec::new(),
+    };
+
+    let stats = crate::optimize_function(&mut func)?;
+    assert_eq!(stats.algebraic_simplifications, 0);
+    assert!(
+        func.blocks[0].instructions.iter().any(|i| matches!(
+            i,
+            IrInst::Sub {
+                ty: IrType::F64,
+                ..
+            }
+        )),
+        "x - x must NOT be simplified to 0.0 for IEEE-754 floats"
+    );
+    assert!(
+        func.blocks[0]
+            .instructions
+            .iter()
+            .filter(|i| matches!(
+                i,
+                IrInst::Mul {
+                    ty: IrType::F64,
+                    ..
+                }
+            ))
+            .count()
+            == 2,
+        "x * 1.0 and x * 0.0 must NOT be algebraically simplified for IEEE-754 floats"
+    );
+
+    // Exact constant folding (2.5 + 3.5 == 6.0 and NaN == NaN -> 0) MUST work!
+    let mut const_fn = IrFunction {
+        name: String::from("Ieee754ExactConstFold"),
+        params: Vec::new(),
+        return_type: Some(IrType::I32),
+        locals: Vec::new(),
+        value_types: vec![
+            IrType::F64, // v0: NaN
+            IrType::F64, // v1: 2.5
+            IrType::F64, // v2: 3.5
+            IrType::F64, // v3: 6.0
+            IrType::I32, // v4: NaN == NaN -> 0
+            IrType::I32, // v5: (2.5 + 3.5) == 6.0 -> 1
+            IrType::I32, // v6: v4 + v5
+        ],
+        blocks: vec![BasicBlock {
+            id: BlockId(0),
+            il_start_offset: 0,
+            instructions: vec![
+                IrInst::ConstF64 {
+                    dst: ValueId(0),
+                    bits: f64::NAN.to_bits(),
+                },
+                IrInst::ConstF64 {
+                    dst: ValueId(1),
+                    bits: 2.5f64.to_bits(),
+                },
+                IrInst::ConstF64 {
+                    dst: ValueId(2),
+                    bits: 3.5f64.to_bits(),
+                },
+                IrInst::Add {
+                    dst: ValueId(3),
+                    lhs: ValueId(1),
+                    rhs: ValueId(2),
+                    ty: IrType::F64,
+                },
+                IrInst::Ceq {
+                    dst: ValueId(4),
+                    lhs: ValueId(0),
+                    rhs: ValueId(0),
+                    operand_ty: IrType::F64,
+                },
+                IrInst::Ceq {
+                    dst: ValueId(5),
+                    lhs: ValueId(3),
+                    rhs: ValueId(3),
+                    operand_ty: IrType::F64,
+                },
+                IrInst::Add {
+                    dst: ValueId(6),
+                    lhs: ValueId(4),
+                    rhs: ValueId(5),
+                    ty: IrType::I32,
+                },
+            ],
+            terminator: Terminator::Ret(Some((ValueId(6), IrType::I32))),
+        }],
+        safepoints: Vec::new(),
+    };
+    let cstats = crate::optimize_function(&mut const_fn)?;
+    assert!(cstats.constants_folded >= 4);
+    assert!(
+        const_fn.blocks[0]
+            .instructions
+            .iter()
+            .any(|i| matches!(i, IrInst::ConstI32 { value: 1, .. })),
+        "expected constant-folded result 1"
+    );
+    Ok(())
+}

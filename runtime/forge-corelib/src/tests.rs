@@ -1267,3 +1267,190 @@ fn interlocked_i32_and_i64_intrinsics_cover_all_operations() -> Result<()> {
     assert_eq!(ctx.load_byref(ByRefTarget::Local(1))?, CoreValue::I64(500));
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn ieee754_math_single_double_and_bitconverter_intrinsics() -> Result<()> {
+    let mut heap = GcHeap::new(GcPolicy::default());
+    let types = TypeTable::builtin_only();
+    let monitors = MonitorTable::new();
+    let mut host = TestHost::new(2);
+    let mut ctx = CoreLibContext {
+        heap: &mut heap,
+        types: &types,
+        monitors: &monitors,
+        thread_id: ManagedThreadId::MAIN,
+        host: &mut host,
+    };
+
+    // Math.Round ties-to-even: 2.5 -> 2.0, 3.5 -> 4.0
+    assert_eq!(
+        dispatch_static_method(
+            &mut ctx,
+            "System",
+            "Math",
+            "Round",
+            &sig(false, vec![ElementType::R8], ElementType::R8),
+            &[CoreValue::from_f64(2.5)],
+        )?,
+        CoreLibOutcome::Returned(Some(CoreValue::from_f64(2.0)))
+    );
+    assert_eq!(
+        dispatch_static_method(
+            &mut ctx,
+            "System",
+            "Math",
+            "Round",
+            &sig(false, vec![ElementType::R8], ElementType::R8),
+            &[CoreValue::from_f64(3.5)],
+        )?,
+        CoreLibOutcome::Returned(Some(CoreValue::from_f64(4.0)))
+    );
+
+    // Math.Min(-0.0, +0.0) -> -0.0; Math.Max(-0.0, +0.0) -> +0.0
+    assert_eq!(
+        dispatch_static_method(
+            &mut ctx,
+            "System",
+            "Math",
+            "Min",
+            &sig(
+                false,
+                vec![ElementType::R8, ElementType::R8],
+                ElementType::R8
+            ),
+            &[CoreValue::from_f64(-0.0), CoreValue::from_f64(0.0)],
+        )?,
+        CoreLibOutcome::Returned(Some(CoreValue::from_f64(-0.0)))
+    );
+    assert_eq!(
+        dispatch_static_method(
+            &mut ctx,
+            "System",
+            "Math",
+            "Max",
+            &sig(
+                false,
+                vec![ElementType::R8, ElementType::R8],
+                ElementType::R8
+            ),
+            &[CoreValue::from_f64(-0.0), CoreValue::from_f64(0.0)],
+        )?,
+        CoreLibOutcome::Returned(Some(CoreValue::from_f64(0.0)))
+    );
+
+    // Math.Min(NaN, 1.0) -> NaN
+    match dispatch_static_method(
+        &mut ctx,
+        "System",
+        "Math",
+        "Min",
+        &sig(
+            false,
+            vec![ElementType::R8, ElementType::R8],
+            ElementType::R8,
+        ),
+        &[CoreValue::from_f64(f64::NAN), CoreValue::from_f64(1.0)],
+    )? {
+        CoreLibOutcome::Returned(Some(CoreValue::F64(bits))) => {
+            assert!(f64::from_bits(bits).is_nan());
+        }
+        other => return Err(ForgeError::runtime(599, format!("unexpected {other:?}"))),
+    }
+
+    // Math.Clamp(5.0, 10.0, 2.0) throws ArgumentException
+    assert_eq!(
+        dispatch_static_method(
+            &mut ctx,
+            "System",
+            "Math",
+            "Clamp",
+            &sig(
+                false,
+                vec![ElementType::R8, ElementType::R8, ElementType::R8],
+                ElementType::R8
+            ),
+            &[
+                CoreValue::from_f64(5.0),
+                CoreValue::from_f64(10.0),
+                CoreValue::from_f64(2.0),
+            ],
+        )?,
+        CoreLibOutcome::throw(BuiltInExceptionKind::ArgumentException)
+    );
+
+    // MathF.Sqrt(9.0f) == 3.0f
+    assert_eq!(
+        dispatch_static_method(
+            &mut ctx,
+            "System",
+            "MathF",
+            "Sqrt",
+            &sig(false, vec![ElementType::R4], ElementType::R4),
+            &[CoreValue::from_f32(9.0)],
+        )?,
+        CoreLibOutcome::Returned(Some(CoreValue::from_f32(3.0)))
+    );
+
+    // Double.IsNaN / IsPositiveInfinity / IsNegativeInfinity / BitConverter
+    assert_eq!(
+        dispatch_static_method(
+            &mut ctx,
+            "System",
+            "Double",
+            "IsNaN",
+            &sig(false, vec![ElementType::R8], ElementType::Boolean),
+            &[CoreValue::from_f64(f64::NAN)],
+        )?,
+        CoreLibOutcome::Returned(Some(CoreValue::I32(1)))
+    );
+    assert_eq!(
+        dispatch_static_method(
+            &mut ctx,
+            "System",
+            "Double",
+            "IsNegativeInfinity",
+            &sig(false, vec![ElementType::R8], ElementType::Boolean),
+            &[CoreValue::from_f64(f64::NEG_INFINITY)],
+        )?,
+        CoreLibOutcome::Returned(Some(CoreValue::I32(1)))
+    );
+    assert_eq!(
+        dispatch_static_method(
+            &mut ctx,
+            "System",
+            "BitConverter",
+            "DoubleToInt64Bits",
+            &sig(false, vec![ElementType::R8], ElementType::I8),
+            &[CoreValue::from_f64(-0.0)],
+        )?,
+        CoreLibOutcome::Returned(Some(CoreValue::I64(i64::MIN)))
+    );
+    assert_eq!(
+        dispatch_static_method(
+            &mut ctx,
+            "System",
+            "BitConverter",
+            "Int32BitsToSingle",
+            &sig(false, vec![ElementType::I4], ElementType::R4),
+            &[CoreValue::I32(1.5f32.to_bits().cast_signed())],
+        )?,
+        CoreLibOutcome::Returned(Some(CoreValue::from_f32(1.5)))
+    );
+
+    // Double.ToString() invariant formatting
+    let neg_zero_str = match dispatch_instance_method(
+        &mut ctx,
+        "System",
+        "Double",
+        "ToString",
+        &sig(true, vec![], ElementType::String),
+        CoreValue::from_f64(-0.0),
+        &[],
+    )? {
+        CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(r))) => r,
+        other => return Err(ForgeError::runtime(599, format!("unexpected {other:?}"))),
+    };
+    assert_eq!(ctx.heap.get_string(neg_zero_str)?, "-0");
+    Ok(())
+}

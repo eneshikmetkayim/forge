@@ -4,6 +4,7 @@ use forge_foundation::{ForgeError, Result};
 use forge_gc::{ArrayElementKind, GcHeap, GcRef, HeapObject, ManagedValue, TypeId};
 use forge_metadata::{ElementType, MethodSig};
 
+use crate::float::{format_f32_invariant, format_f64_invariant};
 use crate::{CoreLibContext, CoreLibOutcome, CoreValue, require_arg};
 
 /// Formats a boxed primitive [`ManagedValue`] according to `.NET 10` `ToString()` conventions.
@@ -16,6 +17,8 @@ pub fn format_boxed_value(type_id: TypeId, value: ManagedValue) -> String {
         (TypeId::UINT64 | TypeId::UINT_PTR, ManagedValue::I64(v)) => v.cast_unsigned().to_string(),
         (_, ManagedValue::I32(v)) => v.to_string(),
         (_, ManagedValue::I64(v)) => v.to_string(),
+        (_, ManagedValue::F32(bits)) => format_f32_invariant(f32::from_bits(bits)),
+        (_, ManagedValue::F64(bits)) => format_f64_invariant(f64::from_bits(bits)),
         (_, ManagedValue::Bool(b)) => {
             if b {
                 String::from("True")
@@ -56,6 +59,8 @@ pub fn default_object_to_string(ctx: &mut CoreLibContext<'_>, receiver: GcRef) -
             ArrayElementKind::Bool => String::from("System.Boolean[]"),
             ArrayElementKind::I32 => String::from("System.Int32[]"),
             ArrayElementKind::I64 => String::from("System.Int64[]"),
+            ArrayElementKind::F32 => String::from("System.Single[]"),
+            ArrayElementKind::F64 => String::from("System.Double[]"),
             ArrayElementKind::String => String::from("System.String[]"),
             ArrayElementKind::Object(ty) => {
                 let elem_name = ctx
@@ -84,6 +89,8 @@ pub(crate) fn format_core_value_to_string(
         }
         CoreValue::I32(v) => Ok(v.to_string()),
         CoreValue::I64(v) => Ok(v.to_string()),
+        CoreValue::F32(bits) => Ok(format_f32_invariant(f32::from_bits(bits))),
+        CoreValue::F64(bits) => Ok(format_f64_invariant(f64::from_bits(bits))),
         other @ CoreValue::ByRef(_) => Err(ForgeError::runtime(
             509,
             format!("cannot format value {other} as string"),
@@ -94,11 +101,20 @@ pub(crate) fn format_core_value_to_string(
 /// Compares two [`ManagedValue`] entries using `.NET` `EqualityComparer<T>.Default`
 /// semantics (content equality for strings and boxed primitives, reference equality for
 /// reference objects).
+#[allow(clippy::float_cmp)]
 pub(crate) fn managed_values_equal(heap: &GcHeap, lhs: ManagedValue, rhs: ManagedValue) -> bool {
     match (lhs, rhs) {
         (ManagedValue::Null, ManagedValue::Null) => true,
         (ManagedValue::I32(a), ManagedValue::I32(b)) => a == b,
         (ManagedValue::I64(a), ManagedValue::I64(b)) => a == b,
+        (ManagedValue::F32(a), ManagedValue::F32(b)) => {
+            let (fa, fb) = (f32::from_bits(a), f32::from_bits(b));
+            (fa.is_nan() && fb.is_nan()) || fa == fb
+        }
+        (ManagedValue::F64(a), ManagedValue::F64(b)) => {
+            let (fa, fb) = (f64::from_bits(a), f64::from_bits(b));
+            (fa.is_nan() && fb.is_nan()) || fa == fb
+        }
         (ManagedValue::Bool(a), ManagedValue::Bool(b)) => a == b,
         (ManagedValue::Object(a), ManagedValue::Object(b)) => {
             if a == b {
@@ -108,7 +124,7 @@ pub(crate) fn managed_values_equal(heap: &GcHeap, lhs: ManagedValue, rhs: Manage
                 return s1 == s2;
             }
             if let (Ok((t1, v1)), Ok((t2, v2))) = (heap.get_boxed(a), heap.get_boxed(b)) {
-                return t1 == t2 && v1 == v2;
+                return t1 == t2 && managed_values_equal(heap, v1, v2);
             }
             if let (Ok((t1, _)), Ok((t2, _))) =
                 (heap.runtime_type_info(a), heap.runtime_type_info(b))

@@ -19,6 +19,10 @@ pub enum Value {
     I32(i32),
     /// 64-bit integer value (`int64`, `uint64`, `nint`, `nuint`).
     I64(i64),
+    /// 32-bit IEEE-754 single-precision float (`System.Single`), stored as raw bits.
+    F32(u32),
+    /// 64-bit IEEE-754 double-precision float (`System.Double`), stored as raw bits.
+    F64(u64),
     /// Null managed object reference (`ldnull`).
     Null,
     /// Managed object reference handle into [`forge_gc::GcHeap`].
@@ -38,11 +42,23 @@ pub enum Value {
 }
 
 impl Value {
+    /// Constructs a [`Value::F32`] from an IEEE-754 `f32`.
+    pub const fn from_f32(v: f32) -> Self {
+        Self::F32(v.to_bits())
+    }
+
+    /// Constructs a [`Value::F64`] from an IEEE-754 `f64`.
+    pub const fn from_f64(v: f64) -> Self {
+        Self::F64(v.to_bits())
+    }
+
     /// Converts a [`CoreValue`] returned by `forge-corelib` back onto the interpreter stack.
     pub const fn from_core_value(value: CoreValue) -> Self {
         match value {
             CoreValue::I32(v) => Self::I32(v),
             CoreValue::I64(v) => Self::I64(v),
+            CoreValue::F32(bits) => Self::F32(bits),
+            CoreValue::F64(bits) => Self::F64(bits),
             CoreValue::Null => Self::Null,
             CoreValue::ObjectRef(r) => Self::ObjectRef(r),
             CoreValue::ByRef(ByRefTarget::Local(idx)) => Self::LocalRef(idx),
@@ -63,6 +79,8 @@ impl Value {
         match self {
             Self::I32(v) => Ok(CoreValue::I32(v)),
             Self::I64(v) => Ok(CoreValue::I64(v)),
+            Self::F32(bits) => Ok(CoreValue::F32(bits)),
+            Self::F64(bits) => Ok(CoreValue::F64(bits)),
             Self::Null => Ok(CoreValue::Null),
             Self::ObjectRef(r) => Ok(CoreValue::ObjectRef(r)),
             Self::LocalRef(idx) => Ok(CoreValue::ByRef(ByRefTarget::Local(idx))),
@@ -85,6 +103,8 @@ impl Value {
             ManagedValue::Null => Self::Null,
             ManagedValue::I32(v) => Self::I32(v),
             ManagedValue::I64(v) => Self::I64(v),
+            ManagedValue::F32(bits) => Self::F32(bits),
+            ManagedValue::F64(bits) => Self::F64(bits),
             ManagedValue::Bool(b) => Self::I32(if b { 1 } else { 0 }),
             ManagedValue::Object(r) => Self::ObjectRef(r),
         }
@@ -131,6 +151,19 @@ impl Value {
             (Self::MethodPtr(h), ElementType::IntPtr | ElementType::UIntPtr) => {
                 Ok(ManagedValue::I64(i64::from(h.raw())))
             }
+            (Self::F32(bits), ElementType::R4 | ElementType::ValueType(_)) => {
+                Ok(ManagedValue::F32(bits))
+            }
+            #[allow(clippy::cast_possible_truncation)]
+            (Self::F64(bits), ElementType::R4) => {
+                Ok(ManagedValue::from_f32(f64::from_bits(bits) as f32))
+            }
+            (Self::F64(bits), ElementType::R8 | ElementType::ValueType(_)) => {
+                Ok(ManagedValue::F64(bits))
+            }
+            (Self::F32(bits), ElementType::R8) => {
+                Ok(ManagedValue::from_f64(f64::from(f32::from_bits(bits))))
+            }
             (
                 Self::Null,
                 ElementType::String
@@ -175,6 +208,8 @@ impl Value {
             ElementType::I8 | ElementType::U8 | ElementType::IntPtr | ElementType::UIntPtr => {
                 Ok(Self::I64(0))
             }
+            ElementType::R4 => Ok(Self::F32(0)),
+            ElementType::R8 => Ok(Self::F64(0)),
             ElementType::String
             | ElementType::Object
             | ElementType::Class(_)
@@ -213,6 +248,9 @@ impl Value {
                     | ElementType::IntPtr
                     | ElementType::UIntPtr
                     | ElementType::ValueType(_),
+            ) | (
+                Self::F32(_) | Self::F64(_),
+                ElementType::R4 | ElementType::R8 | ElementType::ValueType(_),
             ) | (
                 Self::MethodPtr(_),
                 ElementType::IntPtr | ElementType::UIntPtr,
@@ -269,6 +307,43 @@ impl Value {
         }
     }
 
+    /// Extracts an `f32` value or returns a structured runtime type mismatch error.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] in [`forge_foundation::ErrorDomain::Runtime`] if `self` is
+    /// not a floating-point [`Value`].
+    pub fn expect_f32(self, context: &str) -> Result<f32> {
+        match self {
+            Self::F32(bits) => Ok(f32::from_bits(bits)),
+            #[allow(clippy::cast_possible_truncation)]
+            Self::F64(bits) => Ok(f64::from_bits(bits) as f32),
+            other => Err(ForgeError::runtime(
+                509,
+                format!("expected float32 value on evaluation stack, found {other}"),
+            )
+            .with_context(context.to_owned())),
+        }
+    }
+
+    /// Extracts an `f64` value or returns a structured runtime type mismatch error.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] in [`forge_foundation::ErrorDomain::Runtime`] if `self` is
+    /// not a floating-point [`Value`].
+    pub fn expect_f64(self, context: &str) -> Result<f64> {
+        match self {
+            Self::F64(bits) => Ok(f64::from_bits(bits)),
+            Self::F32(bits) => Ok(f64::from(f32::from_bits(bits))),
+            other => Err(ForgeError::runtime(
+                509,
+                format!("expected float64 value on evaluation stack, found {other}"),
+            )
+            .with_context(context.to_owned())),
+        }
+    }
+
     /// Extracts a non-null [`GcRef`], returning a structured `NullReferenceException` for
     /// [`Value::Null`] or a type mismatch error for primitive stack values.
     ///
@@ -295,6 +370,8 @@ impl Value {
         match self {
             Self::I32(v) => v != 0,
             Self::I64(v) => v != 0,
+            Self::F32(bits) => (bits & 0x7FFF_FFFF) != 0,
+            Self::F64(bits) => (bits & 0x7FFF_FFFF_FFFF_FFFF) != 0,
             Self::Null => false,
             Self::ObjectRef(_)
             | Self::MethodPtr(_)
@@ -312,6 +389,8 @@ impl fmt::Display for Value {
         match self {
             Self::I32(v) => write!(f, "i32({v})"),
             Self::I64(v) => write!(f, "i64({v})"),
+            Self::F32(bits) => write!(f, "f32({})", f32::from_bits(*bits)),
+            Self::F64(bits) => write!(f, "f64({})", f64::from_bits(*bits)),
             Self::Null => f.write_str("null"),
             Self::ObjectRef(id) => write!(f, "ref({id})"),
             Self::MethodPtr(h) => write!(f, "ftn({h})"),

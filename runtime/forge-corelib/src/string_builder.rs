@@ -4,6 +4,7 @@ use forge_eh::BuiltInExceptionKind;
 use forge_foundation::{ForgeError, Result};
 use forge_metadata::{ElementType, MethodSig};
 
+use crate::float::{format_f32_invariant, format_f64_invariant};
 use crate::object::format_core_value_to_string;
 use crate::{
     CoreLibContext, CoreLibOutcome, CoreValue, PLATFORM_NEWLINE, collect_roots, require_arg,
@@ -116,6 +117,20 @@ pub(crate) fn dispatch_instance(
             ctx.heap
                 .string_builder_mut(sb_ref)?
                 .push_str(&val.cast_unsigned().to_string());
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(sb_ref))))
+        }
+        ("Append", [ElementType::R4], ElementType::Class(_)) => {
+            let val = require_arg(args, 0)?.expect_f32("StringBuilder::Append(float)")?;
+            ctx.heap
+                .string_builder_mut(sb_ref)?
+                .push_str(&format_f32_invariant(val));
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(sb_ref))))
+        }
+        ("Append", [ElementType::R8], ElementType::Class(_)) => {
+            let val = require_arg(args, 0)?.expect_f64("StringBuilder::Append(double)")?;
+            ctx.heap
+                .string_builder_mut(sb_ref)?
+                .push_str(&format_f64_invariant(val));
             Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(sb_ref))))
         }
         ("Append", [ElementType::Char], ElementType::Class(_)) => {

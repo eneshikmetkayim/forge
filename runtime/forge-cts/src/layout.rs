@@ -141,6 +141,8 @@ pub const fn default_value_for_element_type(element_type: &ElementType) -> Manag
         ElementType::I8 | ElementType::U8 | ElementType::IntPtr | ElementType::UIntPtr => {
             ManagedValue::I64(0)
         }
+        ElementType::R4 => ManagedValue::F32(0),
+        ElementType::R8 => ManagedValue::F64(0),
         _ => ManagedValue::Null,
     }
 }

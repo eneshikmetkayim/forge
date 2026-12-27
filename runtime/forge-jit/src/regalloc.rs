@@ -19,7 +19,7 @@ use std::collections::{HashMap, HashSet};
 
 use forge_ir::{IrFunction, IrInst, Terminator, ValueId};
 
-use crate::x64::Reg;
+use crate::x64::{Reg, Xmm};
 
 /// Windows x64 callee-saved (non-volatile) registers available to the Tier 2 allocator.
 pub const NONVOLATILE_POOL: &[Reg] = &[
@@ -36,11 +36,27 @@ pub const NONVOLATILE_POOL: &[Reg] = &[
 /// `RAX`, `RCX`, and `RDX` remain reserved as conflict-free scratch/ISA registers.
 pub const VOLATILE_POOL: &[Reg] = &[Reg::R8, Reg::R9, Reg::R10, Reg::R11];
 
+/// Windows x64 callee-saved (non-volatile) SSE2 XMM registers available to Tier 2.
+pub const NONVOLATILE_XMM_POOL: &[Xmm] = &[
+    Xmm::Xmm6,
+    Xmm::Xmm7,
+    Xmm::Xmm8,
+    Xmm::Xmm9,
+    Xmm::Xmm10,
+    Xmm::Xmm11,
+];
+
+/// Windows x64 volatile SSE2 XMM registers available for non-call-crossing float SSA
+/// temporaries (`Xmm0` and `Xmm1` stay reserved as conflict-free scratch/return registers).
+pub const VOLATILE_XMM_POOL: &[Xmm] = &[Xmm::Xmm2, Xmm::Xmm3, Xmm::Xmm4, Xmm::Xmm5];
+
 /// Assigned storage location for a function parameter or local variable slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SlotLocation {
-    /// Stored directly in a callee-saved hardware register for the entire function.
+    /// Stored directly in a callee-saved integer register for the entire function.
     Reg(Reg),
+    /// Stored directly in a callee-saved SSE2 XMM register for the entire function.
+    Xmm(Xmm),
     /// Stored in its `[RBP - disp]` stack frame slot (always used for `is_gc_ref()`).
     Stack,
 }
@@ -48,15 +64,24 @@ pub enum SlotLocation {
 /// Assigned storage location for a single SSA [`ValueId`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ValueLocation {
-    /// Stored directly in a dedicated hardware register (`NONVOLATILE_POOL` or `VOLATILE_POOL`).
+    /// Stored directly in a dedicated integer register (`NONVOLATILE_POOL` or `VOLATILE_POOL`).
     Reg(Reg),
     /// Zero-copy alias to a callee-saved register holding a scalar local/parameter proven
     /// unmodified across this SSA value's intra-block lifetime.
     Alias(Reg),
+    /// Stored directly in a dedicated SSE2 XMM register (`NONVOLATILE_XMM_POOL` or `VOLATILE_XMM_POOL`).
+    Xmm(Xmm),
+    /// Zero-copy alias to a callee-saved XMM register holding a float local/parameter proven
+    /// unmodified across this SSA value's intra-block lifetime.
+    AliasXmm(Xmm),
     /// Compile-time 32-bit integer constant folded/materialized directly on demand.
     InlineConstI32(i32),
     /// Compile-time 64-bit integer constant folded/materialized directly on demand.
     InlineConstI64(i64),
+    /// Compile-time 32-bit float constant bits materialized directly on demand.
+    InlineConstF32(u32),
+    /// Compile-time 64-bit float constant bits materialized directly on demand.
+    InlineConstF64(u64),
     /// Spilled to its `[RBP - disp]` stack slot (always used for `is_gc_ref()`).
     Stack,
 }
@@ -88,6 +113,9 @@ pub struct RegAllocPlan {
     /// Ordered list of callee-saved registers that MUST be pushed in the prologue and popped
     /// in the epilogue (with matching PE32+ `UWOP_PUSH_NONVOL` unwind entries).
     pub used_nonvolatile: Vec<Reg>,
+    /// Ordered list of callee-saved SSE2 XMM registers that MUST be saved in the prologue
+    /// and restored in the epilogue (with matching PE32+ `UWOP_SAVE_XMM128` unwind entries).
+    pub used_nonvolatile_xmm: Vec<Xmm>,
     /// Optional spare callee-saved register dedicated to caching `JitRuntimeContext` pointer
     /// so back-edge `SafepointPoll` checks need zero memory loads.
     pub ctx_reg: Option<Reg>,
@@ -120,6 +148,31 @@ impl RegAllocPlan {
     pub fn local_reg(&self, index: u16) -> Option<Reg> {
         match self.local_locs.get(usize::from(index)).copied() {
             Some(SlotLocation::Reg(r)) => Some(r),
+            _ => None,
+        }
+    }
+
+    /// Returns the assigned SSE2 XMM register for `value` if it resides in an XMM register
+    /// (either dedicated or zero-copy aliased).
+    pub fn value_xmm(&self, value: ValueId) -> Option<Xmm> {
+        match self.value_locs.get(value.0 as usize).copied() {
+            Some(ValueLocation::Xmm(x) | ValueLocation::AliasXmm(x)) => Some(x),
+            _ => None,
+        }
+    }
+
+    /// Returns the assigned SSE2 XMM register for parameter `index`, if register-allocated.
+    pub fn param_xmm(&self, index: u16) -> Option<Xmm> {
+        match self.param_locs.get(usize::from(index)).copied() {
+            Some(SlotLocation::Xmm(x)) => Some(x),
+            _ => None,
+        }
+    }
+
+    /// Returns the assigned SSE2 XMM register for local `index`, if register-allocated.
+    pub fn local_xmm(&self, index: u16) -> Option<Xmm> {
+        match self.local_locs.get(usize::from(index)).copied() {
+            Some(SlotLocation::Xmm(x)) => Some(x),
             _ => None,
         }
     }
@@ -196,12 +249,18 @@ pub fn allocate_registers(func: &IrFunction, needs_runtime_ctx: bool) -> RegAllo
                 IrInst::ConstI64 { dst, value } if single_def.contains(&dst) => {
                     value_locs[dst.0 as usize] = ValueLocation::InlineConstI64(value);
                 }
+                IrInst::ConstF32 { dst, bits } if single_def.contains(&dst) => {
+                    value_locs[dst.0 as usize] = ValueLocation::InlineConstF32(bits);
+                }
+                IrInst::ConstF64 { dst, bits } if single_def.contains(&dst) => {
+                    value_locs[dst.0 as usize] = ValueLocation::InlineConstF64(bits);
+                }
                 _ => {}
             }
         }
     }
 
-    // 4. Compute preliminary live intervals for scalar SSA values to know if any cross calls.
+    // 4. Compute preliminary live intervals for scalar & float SSA values.
     let raw_intervals = compute_live_intervals(
         func,
         &block_start,
@@ -212,42 +271,65 @@ pub fn allocate_registers(func: &IrFunction, needs_runtime_ctx: bool) -> RegAllo
         &call_points,
         &value_locs,
     );
-    let has_call_crossing_ssa = raw_intervals.iter().any(|iv| iv.crosses_call);
+    let has_call_crossing_int_ssa = raw_intervals
+        .iter()
+        .any(|iv| iv.crosses_call && !func.value_types[iv.value.0 as usize].is_float());
+    let has_call_crossing_float_ssa = raw_intervals
+        .iter()
+        .any(|iv| iv.crosses_call && func.value_types[iv.value.0 as usize].is_float());
 
-    // 5. Assign NONVOLATILE_POOL to hot scalar locals & params by descending priority.
-    let mut slot_candidates: Vec<(u64, bool, usize, AllocSlotKind)> = Vec::new();
+    // 5a. Assign NONVOLATILE_POOL to hot integer locals & params by descending priority.
+    let mut int_slot_candidates: Vec<(u64, bool, usize, AllocSlotKind)> = Vec::new();
+    let mut float_slot_candidates: Vec<(u64, bool, usize, AllocSlotKind)> = Vec::new();
     for (idx, &score) in local_scores.iter().enumerate() {
-        if score > 0 && !func.locals[idx].is_gc_ref() {
-            slot_candidates.push((score, true, idx, AllocSlotKind::Local(idx)));
+        let ty = func.locals[idx];
+        if score > 0 && !ty.is_gc_ref() {
+            if ty.is_float() {
+                float_slot_candidates.push((score, true, idx, AllocSlotKind::Local(idx)));
+            } else {
+                int_slot_candidates.push((score, true, idx, AllocSlotKind::Local(idx)));
+            }
         }
     }
     for (idx, &score) in param_scores.iter().enumerate() {
-        if score > 0 && !func.params[idx].is_gc_ref() {
-            slot_candidates.push((score, false, idx, AllocSlotKind::Param(idx)));
+        let ty = func.params[idx];
+        if score > 0 && !ty.is_gc_ref() {
+            if ty.is_float() {
+                float_slot_candidates.push((score, false, idx, AllocSlotKind::Param(idx)));
+            } else {
+                int_slot_candidates.push((score, false, idx, AllocSlotKind::Param(idx)));
+            }
         }
     }
-    // Sort descending by score, preferring locals on tie, then ascending index for determinism.
-    slot_candidates.sort_by(|a, b| {
+    let cmp_cand = |a: &(u64, bool, usize, AllocSlotKind),
+                    b: &(u64, bool, usize, AllocSlotKind)| {
         b.0.cmp(&a.0)
             .then_with(|| b.1.cmp(&a.1))
             .then_with(|| a.2.cmp(&b.2))
-    });
+    };
+    int_slot_candidates.sort_by(cmp_cand);
+    float_slot_candidates.sort_by(cmp_cand);
 
-    // Reserve 1 callee-saved register for call-crossing SSA values when present so recursive
-    // functions like `RecFib(n-1) + RecFib(n-2)` keep intermediate call results in registers.
-    let max_slot_regs = if has_call_crossing_ssa {
+    let max_slot_regs = if has_call_crossing_int_ssa {
         NONVOLATILE_POOL.len().saturating_sub(1)
     } else {
         NONVOLATILE_POOL.len()
+    };
+    let max_slot_xmms = if has_call_crossing_float_ssa {
+        NONVOLATILE_XMM_POOL.len().saturating_sub(1)
+    } else {
+        NONVOLATILE_XMM_POOL.len()
     };
 
     let mut param_locs = vec![SlotLocation::Stack; func.params.len()];
     let mut local_locs = vec![SlotLocation::Stack; func.locals.len()];
     let mut used_nonvolatile: Vec<Reg> = Vec::new();
+    let mut used_nonvolatile_xmm: Vec<Xmm> = Vec::new();
     let mut next_nonvol_idx = 0usize;
+    let mut next_nonvol_xmm_idx = 0usize;
     let mut registers_allocated = 0usize;
 
-    for (_, _, _, kind) in slot_candidates.into_iter().take(max_slot_regs) {
+    for (_, _, _, kind) in int_slot_candidates.into_iter().take(max_slot_regs) {
         let reg = NONVOLATILE_POOL[next_nonvol_idx];
         next_nonvol_idx += 1;
         used_nonvolatile.push(reg);
@@ -258,7 +340,18 @@ pub fn allocate_registers(func: &IrFunction, needs_runtime_ctx: bool) -> RegAllo
         }
     }
 
-    // 6. Identify zero-copy intra-block aliases for LoadLocal / LoadArg of reg-allocated slots!
+    for (_, _, _, kind) in float_slot_candidates.into_iter().take(max_slot_xmms) {
+        let xmm = NONVOLATILE_XMM_POOL[next_nonvol_xmm_idx];
+        next_nonvol_xmm_idx += 1;
+        used_nonvolatile_xmm.push(xmm);
+        registers_allocated += 1;
+        match kind {
+            AllocSlotKind::Local(idx) => local_locs[idx] = SlotLocation::Xmm(xmm),
+            AllocSlotKind::Param(idx) => param_locs[idx] = SlotLocation::Xmm(xmm),
+        }
+    }
+
+    // 6. Identify zero-copy intra-block aliases for LoadLocal / LoadArg of reg/xmm-allocated slots!
     detect_zero_copy_aliases(
         func,
         &single_def,
@@ -275,17 +368,17 @@ pub fn allocate_registers(func: &IrFunction, needs_runtime_ctx: bool) -> RegAllo
         .filter(|iv| matches!(value_locs[iv.value.0 as usize], ValueLocation::Stack))
         .collect();
 
-    // 8. Linear-scan allocation for call-crossing scalar SSA values onto remaining NONVOLATILE_POOL.
+    // 8a. Linear-scan allocation for call-crossing integer SSA values onto remaining NONVOLATILE_POOL.
     let remaining_nonvol = &NONVOLATILE_POOL[next_nonvol_idx..];
-    let mut call_crossing: Vec<LiveInterval> = intervals
+    let mut call_crossing_int: Vec<LiveInterval> = intervals
         .iter()
         .copied()
-        .filter(|iv| iv.crosses_call)
+        .filter(|iv| iv.crosses_call && !func.value_types[iv.value.0 as usize].is_float())
         .collect();
     let mut used_extra_nonvol: HashSet<Reg> = HashSet::new();
-    if !remaining_nonvol.is_empty() && !call_crossing.is_empty() {
+    if !remaining_nonvol.is_empty() && !call_crossing_int.is_empty() {
         linear_scan_assign(
-            &mut call_crossing,
+            &mut call_crossing_int,
             remaining_nonvol,
             &mut value_locs,
             &mut used_extra_nonvol,
@@ -298,19 +391,59 @@ pub fn allocate_registers(func: &IrFunction, needs_runtime_ctx: bool) -> RegAllo
         }
     }
 
-    // 9. Linear-scan allocation for non-call-crossing scalar SSA values onto VOLATILE_POOL.
-    let mut non_call_crossing: Vec<LiveInterval> = intervals
+    // 8b. Linear-scan allocation for call-crossing float SSA values onto remaining NONVOLATILE_XMM_POOL.
+    let remaining_nonvol_xmm = &NONVOLATILE_XMM_POOL[next_nonvol_xmm_idx..];
+    let mut call_crossing_float: Vec<LiveInterval> = intervals
         .iter()
         .copied()
-        .filter(|iv| !iv.crosses_call)
+        .filter(|iv| iv.crosses_call && func.value_types[iv.value.0 as usize].is_float())
+        .collect();
+    let mut used_extra_nonvol_xmm: HashSet<Xmm> = HashSet::new();
+    if !remaining_nonvol_xmm.is_empty() && !call_crossing_float.is_empty() {
+        linear_scan_assign_xmm(
+            &mut call_crossing_float,
+            remaining_nonvol_xmm,
+            &mut value_locs,
+            &mut used_extra_nonvol_xmm,
+            &mut registers_allocated,
+        );
+    }
+    for &xmm in remaining_nonvol_xmm {
+        if used_extra_nonvol_xmm.contains(&xmm) {
+            used_nonvolatile_xmm.push(xmm);
+        }
+    }
+
+    // 9a. Linear-scan allocation for non-call-crossing integer SSA values onto VOLATILE_POOL.
+    let mut non_call_crossing_int: Vec<LiveInterval> = intervals
+        .iter()
+        .copied()
+        .filter(|iv| !iv.crosses_call && !func.value_types[iv.value.0 as usize].is_float())
         .collect();
     let mut used_volatile: HashSet<Reg> = HashSet::new();
-    if !non_call_crossing.is_empty() {
+    if !non_call_crossing_int.is_empty() {
         linear_scan_assign(
-            &mut non_call_crossing,
+            &mut non_call_crossing_int,
             VOLATILE_POOL,
             &mut value_locs,
             &mut used_volatile,
+            &mut registers_allocated,
+        );
+    }
+
+    // 9b. Linear-scan allocation for non-call-crossing float SSA values onto VOLATILE_XMM_POOL.
+    let mut non_call_crossing_float: Vec<LiveInterval> = intervals
+        .iter()
+        .copied()
+        .filter(|iv| !iv.crosses_call && func.value_types[iv.value.0 as usize].is_float())
+        .collect();
+    let mut used_volatile_xmm: HashSet<Xmm> = HashSet::new();
+    if !non_call_crossing_float.is_empty() {
+        linear_scan_assign_xmm(
+            &mut non_call_crossing_float,
+            VOLATILE_XMM_POOL,
+            &mut value_locs,
+            &mut used_volatile_xmm,
             &mut registers_allocated,
         );
     }
@@ -332,9 +465,57 @@ pub fn allocate_registers(func: &IrFunction, needs_runtime_ctx: bool) -> RegAllo
         local_locs,
         value_locs,
         used_nonvolatile,
+        used_nonvolatile_xmm,
         ctx_reg,
         registers_allocated,
         intervals,
+    }
+}
+
+/// Linear-scan allocator over an XMM register pool (`NONVOLATILE_XMM_POOL` or `VOLATILE_XMM_POOL`).
+fn linear_scan_assign_xmm(
+    intervals: &mut [LiveInterval],
+    pool: &[Xmm],
+    value_locs: &mut [ValueLocation],
+    used_regs: &mut HashSet<Xmm>,
+    registers_allocated: &mut usize,
+) {
+    intervals.sort_by(|a, b| {
+        a.start
+            .cmp(&b.start)
+            .then_with(|| a.end.cmp(&b.end))
+            .then_with(|| a.value.0.cmp(&b.value.0))
+    });
+
+    let mut active: Vec<(LiveInterval, Xmm)> = Vec::new();
+    let mut free_regs: Vec<Xmm> = pool.iter().copied().rev().collect();
+
+    for &iv in intervals.iter() {
+        let mut idx = 0usize;
+        while idx < active.len() {
+            if active[idx].0.end < iv.start {
+                let (_, reg) = active.remove(idx);
+                free_regs.push(reg);
+            } else {
+                idx += 1;
+            }
+        }
+
+        if let Some(reg) = free_regs.pop() {
+            value_locs[iv.value.0 as usize] = ValueLocation::Xmm(reg);
+            used_regs.insert(reg);
+            *registers_allocated += 1;
+            active.push((iv, reg));
+            active.sort_by_key(|(a, _)| a.end);
+        } else if let Some((last_iv, last_reg)) = active.last().copied()
+            && last_iv.end > iv.end
+        {
+            active.pop();
+            value_locs[last_iv.value.0 as usize] = ValueLocation::Stack;
+            value_locs[iv.value.0 as usize] = ValueLocation::Xmm(last_reg);
+            active.push((iv, last_reg));
+            active.sort_by_key(|(a, _)| a.end);
+        }
     }
 }
 
@@ -430,7 +611,12 @@ fn detect_zero_copy_aliases(
         for (i_idx, inst) in block.instructions.iter().enumerate() {
             match *inst {
                 IrInst::LoadLocal { dst, index, ty } if !ty.is_gc_ref() => {
-                    if let SlotLocation::Reg(reg) = local_locs[usize::from(index)]
+                    let alias = match local_locs[usize::from(index)] {
+                        SlotLocation::Reg(reg) => Some(ValueLocation::Alias(reg)),
+                        SlotLocation::Xmm(xmm) => Some(ValueLocation::AliasXmm(xmm)),
+                        SlotLocation::Stack => None,
+                    };
+                    if let Some(alias_loc) = alias
                         && single_def.contains(&dst)
                         && !live_in[b_idx].contains(&dst)
                         && !live_out[b_idx].contains(&dst)
@@ -447,13 +633,18 @@ fn detect_zero_copy_aliases(
                                     matches!(later, IrInst::StoreLocal { index: s, .. } if *s == index)
                                 });
                             if !clobbered {
-                                value_locs[dst.0 as usize] = ValueLocation::Alias(reg);
+                                value_locs[dst.0 as usize] = alias_loc;
                             }
                         }
                     }
                 }
                 IrInst::LoadArg { dst, index, ty } if !ty.is_gc_ref() => {
-                    if let SlotLocation::Reg(reg) = param_locs[usize::from(index)]
+                    let alias = match param_locs[usize::from(index)] {
+                        SlotLocation::Reg(reg) => Some(ValueLocation::Alias(reg)),
+                        SlotLocation::Xmm(xmm) => Some(ValueLocation::AliasXmm(xmm)),
+                        SlotLocation::Stack => None,
+                    };
+                    if let Some(alias_loc) = alias
                         && single_def.contains(&dst)
                         && !live_in[b_idx].contains(&dst)
                         && !live_out[b_idx].contains(&dst)
@@ -470,7 +661,7 @@ fn detect_zero_copy_aliases(
                                     matches!(later, IrInst::StoreArg { index: s, .. } if *s == index)
                                 });
                             if !clobbered {
-                                value_locs[dst.0 as usize] = ValueLocation::Alias(reg);
+                                value_locs[dst.0 as usize] = alias_loc;
                             }
                         }
                     }
@@ -654,24 +845,39 @@ fn compute_single_def_values(func: &IrFunction) -> HashSet<ValueId> {
 }
 
 const fn is_call_like(inst: &IrInst) -> bool {
-    matches!(
-        inst,
+    match *inst {
         IrInst::Call { .. }
-            | IrInst::LoadStaticI32 { .. }
-            | IrInst::StoreStaticI32 { .. }
-            | IrInst::LoadStaticI64 { .. }
-            | IrInst::StoreStaticI64 { .. }
-            | IrInst::AllocArrayI32 { .. }
-            | IrInst::LoadArrayLen { .. }
-            | IrInst::LoadArrayElemI32 { .. }
-            | IrInst::StoreArrayElemI32 { .. }
-            | IrInst::AllocInstance { .. }
-            | IrInst::LoadFieldI32 { .. }
-            | IrInst::StoreFieldI32 { .. }
-            | IrInst::LoadFieldRef { .. }
-            | IrInst::StoreFieldRef { .. }
-            | IrInst::SafepointPoll { .. }
-    )
+        | IrInst::LoadStaticI32 { .. }
+        | IrInst::StoreStaticI32 { .. }
+        | IrInst::LoadStaticI64 { .. }
+        | IrInst::StoreStaticI64 { .. }
+        | IrInst::LoadStaticF32 { .. }
+        | IrInst::StoreStaticF32 { .. }
+        | IrInst::LoadStaticF64 { .. }
+        | IrInst::StoreStaticF64 { .. }
+        | IrInst::AllocArrayI32 { .. }
+        | IrInst::AllocArrayF32 { .. }
+        | IrInst::AllocArrayF64 { .. }
+        | IrInst::LoadArrayLen { .. }
+        | IrInst::LoadArrayElemI32 { .. }
+        | IrInst::StoreArrayElemI32 { .. }
+        | IrInst::LoadArrayElemF32 { .. }
+        | IrInst::StoreArrayElemF32 { .. }
+        | IrInst::LoadArrayElemF64 { .. }
+        | IrInst::StoreArrayElemF64 { .. }
+        | IrInst::AllocInstance { .. }
+        | IrInst::LoadFieldI32 { .. }
+        | IrInst::StoreFieldI32 { .. }
+        | IrInst::LoadFieldF32 { .. }
+        | IrInst::StoreFieldF32 { .. }
+        | IrInst::LoadFieldF64 { .. }
+        | IrInst::StoreFieldF64 { .. }
+        | IrInst::LoadFieldRef { .. }
+        | IrInst::StoreFieldRef { .. }
+        | IrInst::SafepointPoll { .. } => true,
+        IrInst::Rem { ty, .. } => ty.is_float(),
+        _ => false,
+    }
 }
 
 fn terminator_successors(term: &Terminator) -> Vec<forge_ir::BlockId> {
@@ -700,6 +906,8 @@ pub(crate) const fn inst_dst(inst: &IrInst) -> Option<ValueId> {
     match *inst {
         IrInst::ConstI32 { dst, .. }
         | IrInst::ConstI64 { dst, .. }
+        | IrInst::ConstF32 { dst, .. }
+        | IrInst::ConstF64 { dst, .. }
         | IrInst::ConstNull { dst }
         | IrInst::LoadArg { dst, .. }
         | IrInst::LoadLocal { dst, .. }
@@ -711,6 +919,8 @@ pub(crate) const fn inst_dst(inst: &IrInst) -> Option<ValueId> {
         | IrInst::Rem { dst, .. }
         | IrInst::RemUn { dst, .. }
         | IrInst::Neg { dst, .. }
+        | IrInst::Sqrt { dst, .. }
+        | IrInst::FAbs { dst, .. }
         | IrInst::And { dst, .. }
         | IrInst::Or { dst, .. }
         | IrInst::Xor { dst, .. }
@@ -731,33 +941,53 @@ pub(crate) const fn inst_dst(inst: &IrInst) -> Option<ValueId> {
         | IrInst::ConvU2 { dst, .. }
         | IrInst::ConvU4 { dst, .. }
         | IrInst::ConvU8 { dst, .. }
+        | IrInst::ConvR4 { dst, .. }
+        | IrInst::ConvR8 { dst, .. }
+        | IrInst::ConvRUn { dst, .. }
         | IrInst::LoadStaticI32 { dst, .. }
         | IrInst::LoadStaticI64 { dst, .. }
+        | IrInst::LoadStaticF32 { dst, .. }
+        | IrInst::LoadStaticF64 { dst, .. }
         | IrInst::AllocArrayI32 { dst, .. }
+        | IrInst::AllocArrayF32 { dst, .. }
+        | IrInst::AllocArrayF64 { dst, .. }
         | IrInst::LoadArrayLen { dst, .. }
         | IrInst::LoadArrayElemI32 { dst, .. }
+        | IrInst::LoadArrayElemF32 { dst, .. }
+        | IrInst::LoadArrayElemF64 { dst, .. }
         | IrInst::AllocInstance { dst, .. }
         | IrInst::LoadFieldI32 { dst, .. }
+        | IrInst::LoadFieldF32 { dst, .. }
+        | IrInst::LoadFieldF64 { dst, .. }
         | IrInst::LoadFieldRef { dst, .. } => Some(dst),
         IrInst::Call { dst, .. } => dst,
         IrInst::StoreArg { .. }
         | IrInst::StoreLocal { .. }
         | IrInst::StoreStaticI32 { .. }
         | IrInst::StoreStaticI64 { .. }
+        | IrInst::StoreStaticF32 { .. }
+        | IrInst::StoreStaticF64 { .. }
         | IrInst::StoreArrayElemI32 { .. }
+        | IrInst::StoreArrayElemF32 { .. }
+        | IrInst::StoreArrayElemF64 { .. }
         | IrInst::StoreFieldI32 { .. }
+        | IrInst::StoreFieldF32 { .. }
+        | IrInst::StoreFieldF64 { .. }
         | IrInst::StoreFieldRef { .. }
         | IrInst::Safepoint { .. }
         | IrInst::SafepointPoll { .. } => None,
     }
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) fn visit_inst_uses(inst: &IrInst, mut f: impl FnMut(ValueId)) {
     match inst {
         IrInst::StoreArg { value, .. }
         | IrInst::StoreLocal { value, .. }
         | IrInst::StoreStaticI32 { value, .. }
-        | IrInst::StoreStaticI64 { value, .. } => f(*value),
+        | IrInst::StoreStaticI64 { value, .. }
+        | IrInst::StoreStaticF32 { value, .. }
+        | IrInst::StoreStaticF64 { value, .. } => f(*value),
         IrInst::Add { lhs, rhs, .. }
         | IrInst::Sub { lhs, rhs, .. }
         | IrInst::Mul { lhs, rhs, .. }
@@ -780,6 +1010,8 @@ pub(crate) fn visit_inst_uses(inst: &IrInst, mut f: impl FnMut(ValueId)) {
             f(*rhs);
         }
         IrInst::Neg { src, .. }
+        | IrInst::Sqrt { src, .. }
+        | IrInst::FAbs { src, .. }
         | IrInst::Not { src, .. }
         | IrInst::ConvI1 { src, .. }
         | IrInst::ConvI2 { src, .. }
@@ -788,19 +1020,36 @@ pub(crate) fn visit_inst_uses(inst: &IrInst, mut f: impl FnMut(ValueId)) {
         | IrInst::ConvU1 { src, .. }
         | IrInst::ConvU2 { src, .. }
         | IrInst::ConvU4 { src, .. }
-        | IrInst::ConvU8 { src, .. } => f(*src),
+        | IrInst::ConvU8 { src, .. }
+        | IrInst::ConvR4 { src, .. }
+        | IrInst::ConvR8 { src, .. }
+        | IrInst::ConvRUn { src, .. } => f(*src),
         IrInst::Call { args, .. } => {
             for &a in args {
                 f(a);
             }
         }
-        IrInst::AllocArrayI32 { length, .. } => f(*length),
+        IrInst::AllocArrayI32 { length, .. }
+        | IrInst::AllocArrayF32 { length, .. }
+        | IrInst::AllocArrayF64 { length, .. } => f(*length),
         IrInst::LoadArrayLen { array, .. } => f(*array),
-        IrInst::LoadArrayElemI32 { array, index, .. } => {
+        IrInst::LoadArrayElemI32 { array, index, .. }
+        | IrInst::LoadArrayElemF32 { array, index, .. }
+        | IrInst::LoadArrayElemF64 { array, index, .. } => {
             f(*array);
             f(*index);
         }
         IrInst::StoreArrayElemI32 {
+            array,
+            index,
+            value,
+        }
+        | IrInst::StoreArrayElemF32 {
+            array,
+            index,
+            value,
+        }
+        | IrInst::StoreArrayElemF64 {
             array,
             index,
             value,
@@ -809,19 +1058,28 @@ pub(crate) fn visit_inst_uses(inst: &IrInst, mut f: impl FnMut(ValueId)) {
             f(*index);
             f(*value);
         }
-        IrInst::LoadFieldI32 { object, .. } | IrInst::LoadFieldRef { object, .. } => f(*object),
+        IrInst::LoadFieldI32 { object, .. }
+        | IrInst::LoadFieldF32 { object, .. }
+        | IrInst::LoadFieldF64 { object, .. }
+        | IrInst::LoadFieldRef { object, .. } => f(*object),
         IrInst::StoreFieldI32 { object, value, .. }
+        | IrInst::StoreFieldF32 { object, value, .. }
+        | IrInst::StoreFieldF64 { object, value, .. }
         | IrInst::StoreFieldRef { object, value, .. } => {
             f(*object);
             f(*value);
         }
         IrInst::ConstI32 { .. }
         | IrInst::ConstI64 { .. }
+        | IrInst::ConstF32 { .. }
+        | IrInst::ConstF64 { .. }
         | IrInst::ConstNull { .. }
         | IrInst::LoadArg { .. }
         | IrInst::LoadLocal { .. }
         | IrInst::LoadStaticI32 { .. }
         | IrInst::LoadStaticI64 { .. }
+        | IrInst::LoadStaticF32 { .. }
+        | IrInst::LoadStaticF64 { .. }
         | IrInst::AllocInstance { .. }
         | IrInst::Safepoint { .. }
         | IrInst::SafepointPoll { .. } => {}

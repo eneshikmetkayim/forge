@@ -70,6 +70,30 @@ pub struct JitHelperTable {
     /// Stores a managed reference instance field with container null check and generational
     /// write-barrier hook; returns `0` on success or non-zero on fault.
     pub store_field_ref: extern "win64" fn(*mut OpaqueJitContext, u64, u32, u64) -> i32,
+    /// Computes IEEE-754 single-precision remainder (`a % b`, matching `ECMA-335` `rem`).
+    pub frem_f32: extern "win64" fn(f32, f32) -> f32,
+    /// Computes IEEE-754 double-precision remainder (`a % b`, matching `ECMA-335` `rem`).
+    pub frem_f64: extern "win64" fn(f64, f64) -> f64,
+    /// Allocates a 1D `float[]` array in `GcHeap` with live JIT frame root protection.
+    pub alloc_array_f32: extern "win64" fn(*mut OpaqueJitContext, i32, *const u64, u32) -> u64,
+    /// Allocates a 1D `double[]` array in `GcHeap` with live JIT frame root protection.
+    pub alloc_array_f64: extern "win64" fn(*mut OpaqueJitContext, i32, *const u64, u32) -> u64,
+    /// Reads a `float` element (raw `u32` bits zero-extended in `u64`) from a `float[]` array.
+    pub array_load_f32: extern "win64" fn(*mut OpaqueJitContext, u64, i32) -> u64,
+    /// Writes a `float` element (raw `u32` bits) into a `float[]` array.
+    pub array_store_f32: extern "win64" fn(*mut OpaqueJitContext, u64, i32, u32) -> i32,
+    /// Reads a `double` element (raw `u64` bits) from a `double[]` array.
+    pub array_load_f64: extern "win64" fn(*mut OpaqueJitContext, u64, i32) -> u64,
+    /// Writes a `double` element (raw `u64` bits) into a `double[]` array.
+    pub array_store_f64: extern "win64" fn(*mut OpaqueJitContext, u64, i32, u64) -> i32,
+    /// Loads a `float` instance field (raw `u32` bits zero-extended in `u64`).
+    pub load_field_f32: extern "win64" fn(*mut OpaqueJitContext, u64, u32) -> u64,
+    /// Stores a `float` instance field (raw `u32` bits).
+    pub store_field_f32: extern "win64" fn(*mut OpaqueJitContext, u64, u32, u32) -> i32,
+    /// Loads a `double` instance field (raw `u64` bits).
+    pub load_field_f64: extern "win64" fn(*mut OpaqueJitContext, u64, u32) -> u64,
+    /// Stores a `double` instance field (raw `u64` bits).
+    pub store_field_f64: extern "win64" fn(*mut OpaqueJitContext, u64, u32, u64) -> i32,
 }
 
 impl JitHelperTable {
@@ -91,6 +115,18 @@ impl JitHelperTable {
             store_field_i32: helper_store_field_i32,
             load_field_ref: helper_load_field_ref,
             store_field_ref: helper_store_field_ref,
+            frem_f32: helper_frem_f32,
+            frem_f64: helper_frem_f64,
+            alloc_array_f32: helper_alloc_array_f32,
+            alloc_array_f64: helper_alloc_array_f64,
+            array_load_f32: helper_array_load_f32,
+            array_store_f32: helper_array_store_f32,
+            array_load_f64: helper_array_load_f64,
+            array_store_f64: helper_array_store_f64,
+            load_field_f32: helper_load_field_f32,
+            store_field_f32: helper_store_field_f32,
+            load_field_f64: helper_load_field_f64,
+            store_field_f64: helper_store_field_f64,
         }
     }
 }
@@ -500,6 +536,228 @@ extern "win64" fn helper_store_field_ref(
     }
 }
 
+/// Pure IEEE-754 single-precision remainder helper (`a % b`, never traps or unwinds).
+extern "win64" fn helper_frem_f32(a: f32, b: f32) -> f32 {
+    a % b
+}
+
+/// Pure IEEE-754 double-precision remainder helper (`a % b`, never traps or unwinds).
+extern "win64" fn helper_frem_f64(a: f64, b: f64) -> f64 {
+    a % b
+}
+
+extern "win64" fn helper_alloc_array_f32(
+    ctx: *mut OpaqueJitContext,
+    length: i32,
+    roots_ptr: *const u64,
+    roots_len: u32,
+) -> u64 {
+    if ctx.is_null() {
+        return 0;
+    }
+    // SAFETY: `ctx` points to the active stack-pinned `ActiveHelperContext` exclusively
+    // borrowed for this synchronous Win64 helper call under `CompiledModule::invoke_lock`.
+    let active = unsafe { &mut *ctx.cast::<ActiveHelperContext<'_, '_>>() };
+    let Some(frame_roots) = decode_raw_roots(active, roots_ptr, roots_len) else {
+        return 0;
+    };
+    match active.ctx.alloc_array_f32(length, &frame_roots) {
+        Ok(handle) => handle,
+        Err(err) => {
+            record_helper_fault(active, err);
+            0
+        }
+    }
+}
+
+extern "win64" fn helper_alloc_array_f64(
+    ctx: *mut OpaqueJitContext,
+    length: i32,
+    roots_ptr: *const u64,
+    roots_len: u32,
+) -> u64 {
+    if ctx.is_null() {
+        return 0;
+    }
+    // SAFETY: `ctx` points to the active stack-pinned `ActiveHelperContext` exclusively
+    // borrowed for this synchronous Win64 helper call under `CompiledModule::invoke_lock`.
+    let active = unsafe { &mut *ctx.cast::<ActiveHelperContext<'_, '_>>() };
+    let Some(frame_roots) = decode_raw_roots(active, roots_ptr, roots_len) else {
+        return 0;
+    };
+    match active.ctx.alloc_array_f64(length, &frame_roots) {
+        Ok(handle) => handle,
+        Err(err) => {
+            record_helper_fault(active, err);
+            0
+        }
+    }
+}
+
+extern "win64" fn helper_array_load_f32(
+    ctx: *mut OpaqueJitContext,
+    array_handle: u64,
+    index: i32,
+) -> u64 {
+    if ctx.is_null() {
+        return 0;
+    }
+    // SAFETY: `ctx` points to the active stack-pinned `ActiveHelperContext` exclusively
+    // borrowed for this synchronous Win64 helper call under `CompiledModule::invoke_lock`.
+    let active = unsafe { &mut *ctx.cast::<ActiveHelperContext<'_, '_>>() };
+    match active.ctx.array_load_f32(array_handle, index) {
+        Ok(bits) => u64::from(bits),
+        Err(err) => {
+            record_helper_fault(active, err);
+            0
+        }
+    }
+}
+
+extern "win64" fn helper_array_store_f32(
+    ctx: *mut OpaqueJitContext,
+    array_handle: u64,
+    index: i32,
+    bits: u32,
+) -> i32 {
+    if ctx.is_null() {
+        return 1;
+    }
+    // SAFETY: `ctx` points to the active stack-pinned `ActiveHelperContext` exclusively
+    // borrowed for this synchronous Win64 helper call under `CompiledModule::invoke_lock`.
+    let active = unsafe { &mut *ctx.cast::<ActiveHelperContext<'_, '_>>() };
+    match active.ctx.array_store_f32(array_handle, index, bits) {
+        Ok(()) => 0,
+        Err(err) => {
+            record_helper_fault(active, err);
+            1
+        }
+    }
+}
+
+extern "win64" fn helper_array_load_f64(
+    ctx: *mut OpaqueJitContext,
+    array_handle: u64,
+    index: i32,
+) -> u64 {
+    if ctx.is_null() {
+        return 0;
+    }
+    // SAFETY: `ctx` points to the active stack-pinned `ActiveHelperContext` exclusively
+    // borrowed for this synchronous Win64 helper call under `CompiledModule::invoke_lock`.
+    let active = unsafe { &mut *ctx.cast::<ActiveHelperContext<'_, '_>>() };
+    match active.ctx.array_load_f64(array_handle, index) {
+        Ok(bits) => bits,
+        Err(err) => {
+            record_helper_fault(active, err);
+            0
+        }
+    }
+}
+
+extern "win64" fn helper_array_store_f64(
+    ctx: *mut OpaqueJitContext,
+    array_handle: u64,
+    index: i32,
+    bits: u64,
+) -> i32 {
+    if ctx.is_null() {
+        return 1;
+    }
+    // SAFETY: `ctx` points to the active stack-pinned `ActiveHelperContext` exclusively
+    // borrowed for this synchronous Win64 helper call under `CompiledModule::invoke_lock`.
+    let active = unsafe { &mut *ctx.cast::<ActiveHelperContext<'_, '_>>() };
+    match active.ctx.array_store_f64(array_handle, index, bits) {
+        Ok(()) => 0,
+        Err(err) => {
+            record_helper_fault(active, err);
+            1
+        }
+    }
+}
+
+extern "win64" fn helper_load_field_f32(
+    ctx: *mut OpaqueJitContext,
+    object_handle: u64,
+    field_slot: u32,
+) -> u64 {
+    if ctx.is_null() {
+        return 0;
+    }
+    // SAFETY: `ctx` points to the active stack-pinned `ActiveHelperContext` exclusively
+    // borrowed for this synchronous Win64 helper call under `CompiledModule::invoke_lock`.
+    let active = unsafe { &mut *ctx.cast::<ActiveHelperContext<'_, '_>>() };
+    match active.ctx.load_field_f32(object_handle, field_slot) {
+        Ok(bits) => u64::from(bits),
+        Err(err) => {
+            record_helper_fault(active, err);
+            0
+        }
+    }
+}
+
+extern "win64" fn helper_store_field_f32(
+    ctx: *mut OpaqueJitContext,
+    object_handle: u64,
+    field_slot: u32,
+    bits: u32,
+) -> i32 {
+    if ctx.is_null() {
+        return 1;
+    }
+    // SAFETY: `ctx` points to the active stack-pinned `ActiveHelperContext` exclusively
+    // borrowed for this synchronous Win64 helper call under `CompiledModule::invoke_lock`.
+    let active = unsafe { &mut *ctx.cast::<ActiveHelperContext<'_, '_>>() };
+    match active.ctx.store_field_f32(object_handle, field_slot, bits) {
+        Ok(()) => 0,
+        Err(err) => {
+            record_helper_fault(active, err);
+            1
+        }
+    }
+}
+
+extern "win64" fn helper_load_field_f64(
+    ctx: *mut OpaqueJitContext,
+    object_handle: u64,
+    field_slot: u32,
+) -> u64 {
+    if ctx.is_null() {
+        return 0;
+    }
+    // SAFETY: `ctx` points to the active stack-pinned `ActiveHelperContext` exclusively
+    // borrowed for this synchronous Win64 helper call under `CompiledModule::invoke_lock`.
+    let active = unsafe { &mut *ctx.cast::<ActiveHelperContext<'_, '_>>() };
+    match active.ctx.load_field_f64(object_handle, field_slot) {
+        Ok(bits) => bits,
+        Err(err) => {
+            record_helper_fault(active, err);
+            0
+        }
+    }
+}
+
+extern "win64" fn helper_store_field_f64(
+    ctx: *mut OpaqueJitContext,
+    object_handle: u64,
+    field_slot: u32,
+    bits: u64,
+) -> i32 {
+    if ctx.is_null() {
+        return 1;
+    }
+    // SAFETY: `ctx` points to the active stack-pinned `ActiveHelperContext` exclusively
+    // borrowed for this synchronous Win64 helper call under `CompiledModule::invoke_lock`.
+    let active = unsafe { &mut *ctx.cast::<ActiveHelperContext<'_, '_>>() };
+    match active.ctx.store_field_f64(object_handle, field_slot, bits) {
+        Ok(()) => 0,
+        Err(err) => {
+            record_helper_fault(active, err);
+            1
+        }
+    }
+}
+
 /// Converts a raw `i64` passed from native x64 JIT code into a typed [`ManagedValue`]
 /// matching `field_type` without lossy/panicking casts.
 pub(crate) fn managed_value_from_jit_i64(
@@ -525,6 +783,10 @@ pub(crate) fn managed_value_from_jit_i64(
         ElementType::I8 | ElementType::U8 | ElementType::IntPtr | ElementType::UIntPtr => {
             Ok(ManagedValue::I64(value))
         }
+        ElementType::R4 => Ok(ManagedValue::F32(u32::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3],
+        ]))),
+        ElementType::R8 => Ok(ManagedValue::F64(value.cast_unsigned())),
         other => Err(ForgeError::runtime(
             787,
             format!("JIT static field helper does not support field type {other:?}"),
@@ -707,13 +969,48 @@ pub(crate) unsafe fn invoke_i64(entry_addr: usize, args: &[i64]) -> Result<i64> 
     }
 }
 
+/// Invokes a sealed Win64 entry-adapter thunk (`extern "win64" fn(*const u64, *mut u64)`)
+/// that marshals arbitrary mixed integer/SSE2-float arguments into Win64 ABI registers
+/// (`RCX..R9`, `XMM0..XMM3`, stack) and stores the raw return bits into `ret_slot`.
+///
+/// # Safety
+///
+/// `thunk_addr` MUST point to a live, sealed `PAGE_EXECUTE_READ` entry thunk emitted by
+/// `forge-jit` matching `raw_args.len()` and `return_type`.
+pub(crate) unsafe fn invoke_entry_thunk(
+    thunk_addr: usize,
+    raw_args: &[u64],
+    has_return: bool,
+) -> Option<i64> {
+    let mut ret_bits: u64 = 0;
+    // SAFETY: Caller guarantees `thunk_addr` is a valid sealed Win64 entry-adapter thunk
+    // reading `raw_args.len()` elements from `raw_args.as_ptr()` and writing to `&mut ret_bits`.
+    let f: extern "win64" fn(*const u64, *mut u64) = unsafe { transmute(thunk_addr) };
+    f(raw_args.as_ptr(), &raw mut ret_bits);
+    if has_return {
+        Some(ret_bits.cast_signed())
+    } else {
+        None
+    }
+}
+
 /// Safe dispatch helper owned by [`CompiledModule`](crate::CompiledModule) that invokes a
-/// live sealed code buffer using the private `unsafe` Win64 trampolines above.
+/// live sealed code buffer using either the Win64 entry-adapter thunk (when `entry_thunk_addr`
+/// is `Some`) or the direct integer Win64 trampolines above.
 pub(crate) fn invoke_sealed(
     entry_addr: usize,
+    entry_thunk_addr: Option<usize>,
     return_type: Option<IrType>,
     raw_args: &[i64],
 ) -> Result<Option<i64>> {
+    if let Some(thunk_addr) = entry_thunk_addr {
+        let u64_args: Vec<u64> = raw_args.iter().map(|v| v.cast_unsigned()).collect();
+        // SAFETY: `CompiledModule` owns the live sealed `ExecutableCodeBuffer` and emitted
+        // the entry thunk at `thunk_addr` for this exact entry signature.
+        let ret = unsafe { invoke_entry_thunk(thunk_addr, &u64_args, return_type.is_some()) };
+        return Ok(ret);
+    }
+
     match return_type {
         None => {
             // SAFETY: `CompiledModule` owns the live sealed `ExecutableCodeBuffer` and
@@ -731,6 +1028,10 @@ pub(crate) fn invoke_sealed(
             let val = unsafe { invoke_i64(entry_addr, raw_args)? };
             Ok(Some(val))
         }
+        Some(IrType::F32 | IrType::F64) => Err(ForgeError::runtime(
+            760,
+            "floating-point JIT return type requires Win64 entry thunk",
+        )),
     }
 }
 
@@ -739,6 +1040,7 @@ pub(crate) fn invoke_sealed(
 /// Win64 invocation and unconditionally clears `ctx_slot` on return.
 pub(crate) fn invoke_sealed_with_context(
     entry_addr: usize,
+    entry_thunk_addr: Option<usize>,
     return_type: Option<IrType>,
     raw_args: &[i64],
     ctx_slot: &AtomicUsize,
@@ -749,5 +1051,5 @@ pub(crate) fn invoke_sealed_with_context(
     let active_addr = (&raw mut active).addr();
     ctx_slot.store(active_addr, Ordering::Release);
     let _guard = CtxSlotGuard { slot: ctx_slot };
-    invoke_sealed(entry_addr, return_type, raw_args)
+    invoke_sealed(entry_addr, entry_thunk_addr, return_type, raw_args)
 }

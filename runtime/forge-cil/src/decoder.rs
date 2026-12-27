@@ -21,6 +21,10 @@ pub enum Instruction {
     LdcI4(i32),
     /// `0x21`: Push 64-bit signed integer constant (`ldc.i8`).
     LdcI8(i64),
+    /// `0x22`: Push 32-bit IEEE-754 floating-point constant stored as raw bits (`ldc.r4`).
+    LdcR4(u32),
+    /// `0x23`: Push 64-bit IEEE-754 floating-point constant stored as raw bits (`ldc.r8`).
+    LdcR8(u64),
     /// `0x72`: Push string literal referenced by `#US` token (`ldstr`).
     LdStr(MetadataToken),
 
@@ -55,6 +59,10 @@ pub enum Instruction {
     LdIndI8,
     /// `0x4D`: Load `native int` indirectly via managed pointer (`ldind.i`).
     LdIndI,
+    /// `0x4E`: Load `float32` indirectly via managed pointer (`ldind.r4`).
+    LdIndR4,
+    /// `0x4F`: Load `float64` indirectly via managed pointer (`ldind.r8`).
+    LdIndR8,
     /// `0x50`: Load object reference indirectly via managed pointer (`ldind.ref`).
     LdIndRef,
     /// `0x51`: Store object reference indirectly via managed pointer (`stind.ref`).
@@ -67,6 +75,10 @@ pub enum Instruction {
     StIndI4,
     /// `0x55`: Store `int64` indirectly via managed pointer (`stind.i8`).
     StIndI8,
+    /// `0x56`: Store `float32` indirectly via managed pointer (`stind.r4`).
+    StIndR4,
+    /// `0x57`: Store `float64` indirectly via managed pointer (`stind.r8`).
+    StIndR8,
     /// `0xDF`: Store `native int` indirectly via managed pointer (`stind.i`).
     StIndI,
 
@@ -123,10 +135,16 @@ pub enum Instruction {
     ConvI4,
     /// `0x6A`: Convert to `int64` (`conv.i8`).
     ConvI8,
+    /// `0x6B`: Convert to `float32` (`conv.r4`).
+    ConvR4,
+    /// `0x6C`: Convert to `float64` (`conv.r8`).
+    ConvR8,
     /// `0x6D`: Convert to `uint32` (`conv.u4`).
     ConvU4,
     /// `0x6E`: Convert to `uint64` (`conv.u8`).
     ConvU8,
+    /// `0x76`: Convert unsigned integer to floating-point (`conv.r.un`).
+    ConvRUn,
     /// `0xD1`: Convert to `uint16` (`conv.u2`).
     ConvU2,
     /// `0xD2`: Convert to `uint8` (`conv.u1`).
@@ -215,6 +233,10 @@ pub enum Instruction {
     LdElemI8,
     /// `0x97`: Load `native int` array element (`ldelem.i`).
     LdElemI,
+    /// `0x98`: Load `float32` array element (`ldelem.r4`).
+    LdElemR4,
+    /// `0x99`: Load `float64` array element (`ldelem.r8`).
+    LdElemR8,
     /// `0x9A`: Load object reference array element (`ldelem.ref`).
     LdElemRef,
     /// `0x9B`: Store `native int` array element (`stelem.i`).
@@ -227,6 +249,10 @@ pub enum Instruction {
     StElemI4,
     /// `0x9F`: Store `int64` array element (`stelem.i8`).
     StElemI8,
+    /// `0xA0`: Store `float32` array element (`stelem.r4`).
+    StElemR4,
+    /// `0xA1`: Store `float64` array element (`stelem.r8`).
+    StElemR8,
     /// `0xA2`: Store object reference array element (`stelem.ref`).
     StElemRef,
     /// `0xA3`: Load typed array element (`ldelem <typeTok>`).
@@ -297,6 +323,8 @@ impl fmt::Display for Instruction {
             Self::LdNull => f.write_str("ldnull"),
             Self::LdcI4(v) => write!(f, "ldc.i4 {v}"),
             Self::LdcI8(v) => write!(f, "ldc.i8 {v}"),
+            Self::LdcR4(bits) => write!(f, "ldc.r4 {}", f32::from_bits(*bits)),
+            Self::LdcR8(bits) => write!(f, "ldc.r8 {}", f64::from_bits(*bits)),
             Self::LdStr(tok) => write!(f, "ldstr {tok}"),
             Self::LdArg(idx) => write!(f, "ldarg {idx}"),
             Self::LdArgA(idx) => write!(f, "ldarga {idx}"),
@@ -312,12 +340,16 @@ impl fmt::Display for Instruction {
             Self::LdIndU4 => f.write_str("ldind.u4"),
             Self::LdIndI8 => f.write_str("ldind.i8"),
             Self::LdIndI => f.write_str("ldind.i"),
+            Self::LdIndR4 => f.write_str("ldind.r4"),
+            Self::LdIndR8 => f.write_str("ldind.r8"),
             Self::LdIndRef => f.write_str("ldind.ref"),
             Self::StIndRef => f.write_str("stind.ref"),
             Self::StIndI1 => f.write_str("stind.i1"),
             Self::StIndI2 => f.write_str("stind.i2"),
             Self::StIndI4 => f.write_str("stind.i4"),
             Self::StIndI8 => f.write_str("stind.i8"),
+            Self::StIndR4 => f.write_str("stind.r4"),
+            Self::StIndR8 => f.write_str("stind.r8"),
             Self::StIndI => f.write_str("stind.i"),
             Self::Add => f.write_str("add"),
             Self::Sub => f.write_str("sub"),
@@ -343,8 +375,11 @@ impl fmt::Display for Instruction {
             Self::ConvI2 => f.write_str("conv.i2"),
             Self::ConvI4 => f.write_str("conv.i4"),
             Self::ConvI8 => f.write_str("conv.i8"),
+            Self::ConvR4 => f.write_str("conv.r4"),
+            Self::ConvR8 => f.write_str("conv.r8"),
             Self::ConvU4 => f.write_str("conv.u4"),
             Self::ConvU8 => f.write_str("conv.u8"),
+            Self::ConvRUn => f.write_str("conv.r.un"),
             Self::ConvU2 => f.write_str("conv.u2"),
             Self::ConvU1 => f.write_str("conv.u1"),
             Self::ConvI => f.write_str("conv.i"),
@@ -387,12 +422,16 @@ impl fmt::Display for Instruction {
             Self::LdElemU4 => f.write_str("ldelem.u4"),
             Self::LdElemI8 => f.write_str("ldelem.i8"),
             Self::LdElemI => f.write_str("ldelem.i"),
+            Self::LdElemR4 => f.write_str("ldelem.r4"),
+            Self::LdElemR8 => f.write_str("ldelem.r8"),
             Self::LdElemRef => f.write_str("ldelem.ref"),
             Self::StElemI => f.write_str("stelem.i"),
             Self::StElemI1 => f.write_str("stelem.i1"),
             Self::StElemI2 => f.write_str("stelem.i2"),
             Self::StElemI4 => f.write_str("stelem.i4"),
             Self::StElemI8 => f.write_str("stelem.i8"),
+            Self::StElemR4 => f.write_str("stelem.r4"),
+            Self::StElemR8 => f.write_str("stelem.r8"),
             Self::StElemRef => f.write_str("stelem.ref"),
             Self::LdElem(tok) => write!(f, "ldelem {tok}"),
             Self::StElem(tok) => write!(f, "stelem {tok}"),
@@ -602,6 +641,8 @@ impl CilDecoder {
             ),
             0x20 => (Instruction::LdcI4(read_i32(code, offset, 1, opcode)?), 5),
             0x21 => (Instruction::LdcI8(read_i64(code, offset, 1, opcode)?), 9),
+            0x22 => (Instruction::LdcR4(read_u32(code, offset, 1, opcode)?), 5),
+            0x23 => (Instruction::LdcR8(read_u64(code, offset, 1, opcode)?), 9),
             0x25 => (Instruction::Dup, 1),
             0x26 => (Instruction::Pop, 1),
             0x72 => (Instruction::LdStr(read_token(code, offset, 1, opcode)?), 5),
@@ -724,12 +765,16 @@ impl CilDecoder {
             0x4B => (Instruction::LdIndU4, 1),
             0x4C => (Instruction::LdIndI8, 1),
             0x4D => (Instruction::LdIndI, 1),
+            0x4E => (Instruction::LdIndR4, 1),
+            0x4F => (Instruction::LdIndR8, 1),
             0x50 => (Instruction::LdIndRef, 1),
             0x51 => (Instruction::StIndRef, 1),
             0x52 => (Instruction::StIndI1, 1),
             0x53 => (Instruction::StIndI2, 1),
             0x54 => (Instruction::StIndI4, 1),
             0x55 => (Instruction::StIndI8, 1),
+            0x56 => (Instruction::StIndR4, 1),
+            0x57 => (Instruction::StIndR8, 1),
             0xDF => (Instruction::StIndI, 1),
 
             // Arithmetic & bitwise
@@ -754,8 +799,11 @@ impl CilDecoder {
             0x68 => (Instruction::ConvI2, 1),
             0x69 => (Instruction::ConvI4, 1),
             0x6A => (Instruction::ConvI8, 1),
+            0x6B => (Instruction::ConvR4, 1),
+            0x6C => (Instruction::ConvR8, 1),
             0x6D => (Instruction::ConvU4, 1),
             0x6E => (Instruction::ConvU8, 1),
+            0x76 => (Instruction::ConvRUn, 1),
             0xD1 => (Instruction::ConvU2, 1),
             0xD2 => (Instruction::ConvU1, 1),
             0xD3 => (Instruction::ConvI, 1),
@@ -798,12 +846,16 @@ impl CilDecoder {
             0x95 => (Instruction::LdElemU4, 1),
             0x96 => (Instruction::LdElemI8, 1),
             0x97 => (Instruction::LdElemI, 1),
+            0x98 => (Instruction::LdElemR4, 1),
+            0x99 => (Instruction::LdElemR8, 1),
             0x9A => (Instruction::LdElemRef, 1),
             0x9B => (Instruction::StElemI, 1),
             0x9C => (Instruction::StElemI1, 1),
             0x9D => (Instruction::StElemI2, 1),
             0x9E => (Instruction::StElemI4, 1),
             0x9F => (Instruction::StElemI8, 1),
+            0xA0 => (Instruction::StElemR4, 1),
+            0xA1 => (Instruction::StElemR8, 1),
             0xA2 => (Instruction::StElemRef, 1),
             0xA3 => (Instruction::LdElem(read_token(code, offset, 1, opcode)?), 5),
             0xA4 => (Instruction::StElem(read_token(code, offset, 1, opcode)?), 5),
@@ -976,6 +1028,18 @@ fn read_i32(code: &[u8], inst_offset: usize, rel: usize, opcode: u8) -> Result<i
 fn read_i64(code: &[u8], inst_offset: usize, rel: usize, opcode: u8) -> Result<i64> {
     let bytes = read_operand_slice(code, inst_offset, rel, 8, &format!("0x{opcode:02X}"))?;
     Ok(i64::from_le_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ]))
+}
+
+fn read_u32(code: &[u8], inst_offset: usize, rel: usize, opcode: u8) -> Result<u32> {
+    let bytes = read_operand_slice(code, inst_offset, rel, 4, &format!("0x{opcode:02X}"))?;
+    Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+fn read_u64(code: &[u8], inst_offset: usize, rel: usize, opcode: u8) -> Result<u64> {
+    let bytes = read_operand_slice(code, inst_offset, rel, 8, &format!("0x{opcode:02X}"))?;
+    Ok(u64::from_le_bytes([
         bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
     ]))
 }
@@ -1406,6 +1470,59 @@ mod tests {
         neg_switch.extend_from_slice(&(-100i32).to_le_bytes());
         let neg_dec = CilDecoder::decode_all(&neg_switch)?;
         assert!(neg_dec[0].switch_targets(&neg_switch).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn decodes_ieee754_float_double_opcodes_and_rejects_truncated() -> Result<()> {
+        let f32_bits = 3.5f32.to_bits();
+        let f64_bits = (-12.75f64).to_bits();
+        let mut code = Vec::new();
+        code.push(0x22);
+        code.extend_from_slice(&f32_bits.to_le_bytes());
+        code.push(0x23);
+        code.extend_from_slice(&f64_bits.to_le_bytes());
+        code.extend_from_slice(&[
+            0x4E, // ldind.r4
+            0x4F, // ldind.r8
+            0x56, // stind.r4
+            0x57, // stind.r8
+            0x6B, // conv.r4
+            0x6C, // conv.r8
+            0x76, // conv.r.un
+            0x98, // ldelem.r4
+            0x99, // ldelem.r8
+            0xA0, // stelem.r4
+            0xA1, // stelem.r8
+            0x2A, // ret
+        ]);
+
+        let decoded = CilDecoder::decode_all(&code)?;
+        let expected = [
+            Instruction::LdcR4(f32_bits),
+            Instruction::LdcR8(f64_bits),
+            Instruction::LdIndR4,
+            Instruction::LdIndR8,
+            Instruction::StIndR4,
+            Instruction::StIndR8,
+            Instruction::ConvR4,
+            Instruction::ConvR8,
+            Instruction::ConvRUn,
+            Instruction::LdElemR4,
+            Instruction::LdElemR8,
+            Instruction::StElemR4,
+            Instruction::StElemR8,
+            Instruction::Ret,
+        ];
+        assert_eq!(decoded.len(), expected.len());
+        for (dec, exp) in decoded.iter().zip(expected) {
+            assert_eq!(dec.instruction, exp);
+            assert_ne!(dec.to_string(), "");
+        }
+        assert_eq!(decoded[0].length, 5);
+        assert_eq!(decoded[1].length, 9);
+        assert!(CilDecoder::decode_all(&[0x22, 0x01, 0x02]).is_err());
+        assert!(CilDecoder::decode_all(&[0x23, 0x01, 0x02, 0x03, 0x04]).is_err());
         Ok(())
     }
 

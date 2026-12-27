@@ -357,6 +357,7 @@ impl DifferentialRunner {
     /// `dotnet` fails.
     pub fn run_dotnet(&self, dll_path: &Path) -> Result<ProcessOutput> {
         let output = Command::new("dotnet")
+            .env("DOTNET_SYSTEM_GLOBALIZATION_INVARIANT", "1")
             .arg(dll_path)
             .output()
             .map_err(|err| {

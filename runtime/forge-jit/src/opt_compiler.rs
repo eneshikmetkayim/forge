@@ -18,8 +18,11 @@ use forge_ir::{
 use forge_windows::{UnwindFunctionEntry, UnwindRegionSpec};
 
 use crate::compiler::{
-    CompiledCodeArtifact, GcStackMap, GcStackMapEntry, OptLevel, RuntimeCodegenBindings,
-    TRAP_ARITHMETIC_OVERFLOW, TRAP_DIVIDE_BY_ZERO, TRAP_HELPER_ERROR,
+    CompiledCodeArtifact, FloatCmpKind, GcStackMap, GcStackMapEntry, OptLevel,
+    RuntimeCodegenBindings, TRAP_ARITHMETIC_OVERFLOW, TRAP_DIVIDE_BY_ZERO, TRAP_HELPER_ERROR,
+    emit_entry_thunk_if_needed, emit_float_abs, emit_float_cmp_setcc, emit_float_cond_br,
+    emit_float_neg, emit_float_to_i32, emit_float_to_i64, emit_float_to_u32, emit_float_to_u64,
+    emit_load_xmm_slot, emit_store_xmm_slot, emit_u64_to_f64,
 };
 use crate::regalloc::{
     RegAllocPlan, SlotLocation, ValueLocation, allocate_registers, inst_dst, visit_inst_uses,
@@ -27,7 +30,7 @@ use crate::regalloc::{
 };
 use crate::trampoline::JitHelperTable;
 use crate::unwind::{UnwindInfoBuilder, UnwindOp};
-use crate::x64::{Assembler, Cond, Label, Reg};
+use crate::x64::{Assembler, Cond, Label, Reg, Xmm};
 
 /// Compiles `module` at [`OptLevel::Tier2Optimizing`]: runs multi-pass SSA IR optimization,
 /// performs linear-scan & loop-weighted register allocation, and emits direct
@@ -80,10 +83,18 @@ pub(crate) fn compile_module_tier2(
         });
     }
 
+    let entry_thunk_offset = emit_entry_thunk_if_needed(
+        &mut asm,
+        &optimized.functions[optimized.entry_index],
+        fn_labels[optimized.entry_index],
+        &mut unwind_entries,
+    )?;
+
     let machine_code = asm.finish()?;
     Ok(CompiledCodeArtifact {
         machine_code,
         function_offsets,
+        entry_thunk_offset,
         unwind_spec: UnwindRegionSpec::new(unwind_entries),
         stack_maps,
         opt_level: OptLevel::Tier2Optimizing,
@@ -93,13 +104,15 @@ pub(crate) fn compile_module_tier2(
 }
 
 /// Compact Tier 2 stack frame layout allocating `[RBP - disp]` slots only for spilled
-/// scalars, GC references, optional spilled `ctx_ptr`, and safepoint root buffers.
+/// scalars, GC references, optional spilled `ctx_ptr`, safepoint root buffers, and
+/// 16-byte-aligned `[RSP + xmm_save_base + 16*i]` slots for non-volatile XMM registers.
 struct Tier2FrameLayout {
     param_disps: Vec<Option<i32>>,
     local_disps: Vec<Option<i32>>,
     value_disps: Vec<Option<i32>>,
     ctx_disp: Option<i32>,
     roots_buf_base_disp: Option<i32>,
+    xmm_save_base: u32,
     frame_size: u32,
 }
 
@@ -137,16 +150,33 @@ impl Tier2FrameLayout {
                     | IrInst::StoreStaticI32 { .. }
                     | IrInst::LoadStaticI64 { .. }
                     | IrInst::StoreStaticI64 { .. }
+                    | IrInst::LoadStaticF32 { .. }
+                    | IrInst::StoreStaticF32 { .. }
+                    | IrInst::LoadStaticF64 { .. }
+                    | IrInst::StoreStaticF64 { .. }
                     | IrInst::LoadArrayLen { .. }
                     | IrInst::LoadArrayElemI32 { .. }
                     | IrInst::StoreArrayElemI32 { .. }
+                    | IrInst::LoadArrayElemF32 { .. }
+                    | IrInst::StoreArrayElemF32 { .. }
+                    | IrInst::LoadArrayElemF64 { .. }
+                    | IrInst::StoreArrayElemF64 { .. }
                     | IrInst::LoadFieldI32 { .. }
                     | IrInst::StoreFieldI32 { .. }
+                    | IrInst::LoadFieldF32 { .. }
+                    | IrInst::StoreFieldF32 { .. }
+                    | IrInst::LoadFieldF64 { .. }
+                    | IrInst::StoreFieldF64 { .. }
                     | IrInst::LoadFieldRef { .. }
                     | IrInst::StoreFieldRef { .. } => {
                         has_helper_call = true;
                     }
-                    IrInst::AllocArrayI32 { .. } => {
+                    IrInst::Rem { ty, .. } if ty.is_float() => {
+                        has_helper_call = true;
+                    }
+                    IrInst::AllocArrayI32 { .. }
+                    | IrInst::AllocArrayF32 { .. }
+                    | IrInst::AllocArrayF64 { .. } => {
                         has_helper_call = true;
                         max_safepoint_roots = max_safepoint_roots.max(total_gc_slots);
                     }
@@ -262,7 +292,19 @@ impl Tier2FrameLayout {
             0
         };
 
-        let raw_size = slot_bytes.saturating_add(outgoing_bytes);
+        let xmm_count = plan.used_nonvolatile_xmm.len();
+        let xmm_save_base_usize = if xmm_count > 0 {
+            outgoing_bytes.saturating_add(15) & !15
+        } else {
+            0
+        };
+        let lower_area_bytes = if xmm_count > 0 {
+            xmm_save_base_usize.saturating_add(xmm_count.saturating_mul(16))
+        } else {
+            outgoing_bytes
+        };
+
+        let raw_size = slot_bytes.saturating_add(lower_area_bytes);
 
         // Compute exact 16-byte aligned frame size given `num_pushed = used_nonvolatile.len() + 1`
         // (including `push rbp`). Entry RSP ≡ 8 (mod 16).
@@ -275,6 +317,8 @@ impl Tier2FrameLayout {
             (raw_size.saturating_add(7) & !15).saturating_add(8)
         };
 
+        let xmm_save_base = u32::try_from(xmm_save_base_usize)
+            .map_err(|_| ForgeError::runtime(772, "JIT XMM save offset exceeds u32::MAX"))?;
         let frame_size = u32::try_from(aligned)
             .map_err(|_| ForgeError::runtime(772, "JIT stack frame size exceeds u32::MAX"))?;
 
@@ -284,6 +328,7 @@ impl Tier2FrameLayout {
             value_disps,
             ctx_disp,
             roots_buf_base_disp,
+            xmm_save_base,
             frame_size,
         })
     }
@@ -354,13 +399,27 @@ fn function_needs_runtime_ctx(func: &IrFunction) -> bool {
                 | IrInst::StoreStaticI32 { .. }
                 | IrInst::LoadStaticI64 { .. }
                 | IrInst::StoreStaticI64 { .. }
+                | IrInst::LoadStaticF32 { .. }
+                | IrInst::StoreStaticF32 { .. }
+                | IrInst::LoadStaticF64 { .. }
+                | IrInst::StoreStaticF64 { .. }
                 | IrInst::AllocArrayI32 { .. }
+                | IrInst::AllocArrayF32 { .. }
+                | IrInst::AllocArrayF64 { .. }
                 | IrInst::LoadArrayLen { .. }
                 | IrInst::LoadArrayElemI32 { .. }
                 | IrInst::StoreArrayElemI32 { .. }
+                | IrInst::LoadArrayElemF32 { .. }
+                | IrInst::StoreArrayElemF32 { .. }
+                | IrInst::LoadArrayElemF64 { .. }
+                | IrInst::StoreArrayElemF64 { .. }
                 | IrInst::AllocInstance { .. }
                 | IrInst::LoadFieldI32 { .. }
                 | IrInst::StoreFieldI32 { .. }
+                | IrInst::LoadFieldF32 { .. }
+                | IrInst::StoreFieldF32 { .. }
+                | IrInst::LoadFieldF64 { .. }
+                | IrInst::StoreFieldF64 { .. }
                 | IrInst::LoadFieldRef { .. }
                 | IrInst::StoreFieldRef { .. }
                 | IrInst::SafepointPoll { .. } => return true,
@@ -442,6 +501,15 @@ impl OptEmitter<'_> {
                 let disp = self.layout.value_disp(val)?;
                 emit_load_slot(self.asm, dst, disp, ty);
             }
+            ValueLocation::Xmm(_)
+            | ValueLocation::AliasXmm(_)
+            | ValueLocation::InlineConstF32(_)
+            | ValueLocation::InlineConstF64(_) => {
+                return Err(ForgeError::runtime(
+                    773,
+                    format!("attempted integer load of float value {val}"),
+                ));
+            }
         }
         Ok(())
     }
@@ -459,7 +527,124 @@ impl OptEmitter<'_> {
             }
             ValueLocation::Alias(_)
             | ValueLocation::InlineConstI32(_)
+            | ValueLocation::InlineConstI64(_)
+            | ValueLocation::Xmm(_)
+            | ValueLocation::AliasXmm(_)
+            | ValueLocation::InlineConstF32(_)
+            | ValueLocation::InlineConstF64(_) => {}
+        }
+        Ok(())
+    }
+
+    fn load_xmm(&mut self, dst: Xmm, val: ValueId, ty: IrType) -> Result<()> {
+        match self.plan.value_locs[val.0 as usize] {
+            ValueLocation::Xmm(x) | ValueLocation::AliasXmm(x) => {
+                if x != dst {
+                    emit_mov_xmm(self.asm, dst, x, ty);
+                }
+            }
+            ValueLocation::InlineConstF32(bits) => {
+                if bits == 0 {
+                    self.asm.pxor(dst, dst);
+                } else {
+                    self.asm.mov_ri32(Reg::Rax, bits.cast_signed());
+                    self.asm.movd_xmm_gpr(dst, Reg::Rax);
+                }
+            }
+            ValueLocation::InlineConstF64(bits) => {
+                if bits == 0 {
+                    self.asm.pxor(dst, dst);
+                } else {
+                    self.asm.mov_ri64(Reg::Rax, bits.cast_signed());
+                    self.asm.movq_xmm_gpr(dst, Reg::Rax);
+                }
+            }
+            ValueLocation::Stack => {
+                let disp = self.layout.value_disp(val)?;
+                emit_load_xmm_slot(self.asm, dst, disp, ty);
+            }
+            ValueLocation::Reg(_)
+            | ValueLocation::Alias(_)
+            | ValueLocation::InlineConstI32(_)
+            | ValueLocation::InlineConstI64(_) => {
+                return Err(ForgeError::runtime(
+                    773,
+                    format!("attempted float load of integer value {val}"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn store_xmm(&mut self, val: ValueId, src: Xmm, ty: IrType) -> Result<()> {
+        match self.plan.value_locs[val.0 as usize] {
+            ValueLocation::Xmm(x) => {
+                if x != src {
+                    emit_mov_xmm(self.asm, x, src, ty);
+                }
+            }
+            ValueLocation::Stack => {
+                let disp = self.layout.value_disp(val)?;
+                emit_store_xmm_slot(self.asm, disp, src, ty);
+            }
+            ValueLocation::AliasXmm(_)
+            | ValueLocation::InlineConstF32(_)
+            | ValueLocation::InlineConstF64(_)
+            | ValueLocation::Reg(_)
+            | ValueLocation::Alias(_)
+            | ValueLocation::InlineConstI32(_)
             | ValueLocation::InlineConstI64(_) => {}
+        }
+        Ok(())
+    }
+
+    fn emit_binary_float(
+        &mut self,
+        dst: ValueId,
+        lhs: ValueId,
+        rhs: ValueId,
+        ty: IrType,
+        op: BinFloatOp,
+        fused_target: Option<Xmm>,
+    ) -> Result<()> {
+        let is_f64 = ty == IrType::F64;
+        let target = fused_target
+            .or_else(|| self.plan.value_xmm(dst))
+            .unwrap_or(Xmm::Xmm0);
+        let lhs_x = self.plan.value_xmm(lhs);
+        let rhs_x = self.plan.value_xmm(rhs);
+
+        if lhs_x == Some(target) {
+            if let Some(rx) = rhs_x {
+                emit_float_op(self.asm, op, is_f64, target, rx);
+            } else {
+                self.load_xmm(Xmm::Xmm1, rhs, ty)?;
+                emit_float_op(self.asm, op, is_f64, target, Xmm::Xmm1);
+            }
+        } else if op.is_commutative() && rhs_x == Some(target) {
+            if let Some(lx) = lhs_x {
+                emit_float_op(self.asm, op, is_f64, target, lx);
+            } else {
+                self.load_xmm(Xmm::Xmm1, lhs, ty)?;
+                emit_float_op(self.asm, op, is_f64, target, Xmm::Xmm1);
+            }
+        } else if !op.is_commutative() && rhs_x == Some(target) {
+            // Non-commutative (Sub/Div) where rhs occupies target: compute via Xmm0.
+            self.load_xmm(Xmm::Xmm0, lhs, ty)?;
+            emit_float_op(self.asm, op, is_f64, Xmm::Xmm0, target);
+            emit_mov_xmm(self.asm, target, Xmm::Xmm0, ty);
+        } else {
+            self.load_xmm(target, lhs, ty)?;
+            if let Some(rx) = rhs_x {
+                emit_float_op(self.asm, op, is_f64, target, rx);
+            } else {
+                self.load_xmm(Xmm::Xmm1, rhs, ty)?;
+                emit_float_op(self.asm, op, is_f64, target, Xmm::Xmm1);
+            }
+        }
+
+        if fused_target.is_none() && self.plan.value_xmm(dst).is_none() {
+            self.store_xmm(dst, target, ty)?;
         }
         Ok(())
     }
@@ -633,6 +818,41 @@ impl BinAluOp {
     }
 }
 
+#[derive(Clone, Copy)]
+enum BinFloatOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
+impl BinFloatOp {
+    const fn is_commutative(self) -> bool {
+        matches!(self, Self::Add | Self::Mul)
+    }
+}
+
+fn emit_mov_xmm(asm: &mut Assembler, dst: Xmm, src: Xmm, ty: IrType) {
+    if ty == IrType::F64 {
+        asm.movsd_rr(dst, src);
+    } else {
+        asm.movss_rr(dst, src);
+    }
+}
+
+fn emit_float_op(asm: &mut Assembler, op: BinFloatOp, is_f64: bool, dst: Xmm, src: Xmm) {
+    match (op, is_f64) {
+        (BinFloatOp::Add, false) => asm.addss(dst, src),
+        (BinFloatOp::Add, true) => asm.addsd(dst, src),
+        (BinFloatOp::Sub, false) => asm.subss(dst, src),
+        (BinFloatOp::Sub, true) => asm.subsd(dst, src),
+        (BinFloatOp::Mul, false) => asm.mulss(dst, src),
+        (BinFloatOp::Mul, true) => asm.mulsd(dst, src),
+        (BinFloatOp::Div, false) => asm.divss(dst, src),
+        (BinFloatOp::Div, true) => asm.divsd(dst, src),
+    }
+}
+
 fn emit_mov_rr(asm: &mut Assembler, dst: Reg, src: Reg, ty: IrType) {
     if ty.is_64_bit() {
         asm.mov_rr64(dst, src);
@@ -674,7 +894,7 @@ fn emit_alu_ri(asm: &mut Assembler, op: BinAluOp, wide: bool, dst: Reg, imm: i32
     }
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::similar_names)]
 fn emit_function_tier2(
     asm: &mut Assembler,
     func: &IrFunction,
@@ -689,7 +909,12 @@ fn emit_function_tier2(
     let trap_slot_addr = bindings.trap_slot;
 
     // --- Windows x64 SEH-compliant Prologue ---
-    let mut unwind = UnwindInfoBuilder::new().with_frame_register(Reg::Rbp, 0)?;
+    let uses_nonvol_xmm = !plan.used_nonvolatile_xmm.is_empty();
+    let mut unwind = if uses_nonvol_xmm {
+        UnwindInfoBuilder::new()
+    } else {
+        UnwindInfoBuilder::new().with_frame_register(Reg::Rbp, 0)?
+    };
 
     for &reg in &plan.used_nonvolatile {
         asm.push(reg);
@@ -707,11 +932,13 @@ fn emit_function_tier2(
         reg: Reg::Rbp,
     });
 
-    asm.mov_rr64(Reg::Rbp, Reg::Rsp);
-    let off_set_fp = prolog_rel_u8(asm.offset() - fn_begin_offset)?;
-    unwind.push_op(UnwindOp::SetFpReg {
-        prolog_offset: off_set_fp,
-    });
+    if !uses_nonvol_xmm {
+        asm.mov_rr64(Reg::Rbp, Reg::Rsp);
+        let off_set_fp = prolog_rel_u8(asm.offset() - fn_begin_offset)?;
+        unwind.push_op(UnwindOp::SetFpReg {
+            prolog_offset: off_set_fp,
+        });
+    }
 
     if layout.frame_size > 0 {
         let frame_i32 = i32::try_from(layout.frame_size)
@@ -724,11 +951,41 @@ fn emit_function_tier2(
         });
     }
 
+    if uses_nonvol_xmm {
+        for (i, &xmm) in plan.used_nonvolatile_xmm.iter().enumerate() {
+            let save_off_u32 = layout
+                .xmm_save_base
+                .checked_add(
+                    u32::try_from(i.saturating_mul(16))
+                        .map_err(|_| ForgeError::runtime(774, "XMM save offset overflow"))?,
+                )
+                .ok_or_else(|| ForgeError::runtime(774, "XMM save offset overflow"))?;
+            let save_off_i32 = i32::try_from(save_off_u32)
+                .map_err(|_| ForgeError::runtime(774, "XMM save offset exceeds i32::MAX"))?;
+            asm.movaps_mr(Reg::Rsp, save_off_i32, xmm);
+            let off_save = prolog_rel_u8(asm.offset() - fn_begin_offset)?;
+            unwind.push_op(UnwindOp::SaveXmm128 {
+                prolog_offset: off_save,
+                xmm,
+                offset: save_off_u32,
+            });
+        }
+    }
+
     let prolog_size = prolog_rel_u8(asm.offset() - fn_begin_offset)?;
     let unwind_info = unwind.build(prolog_size)?;
 
+    // When XMM registers are saved using RSP-relative `UWOP_SAVE_XMM128`, establish RBP
+    // right after the prologue so all `[RBP - disp]` slots and `GcStackMap` offsets stay uniform.
+    if uses_nonvol_xmm {
+        let frame_i32 = i32::try_from(layout.frame_size)
+            .map_err(|_| ForgeError::runtime(774, "frame size exceeds i32::MAX"))?;
+        asm.lea_rm64(Reg::Rbp, Reg::Rsp, frame_i32);
+    }
+
     // --- Home Win64 ABI incoming parameters directly into callee-saved registers or stack slots ---
     let win64_arg_regs = [Reg::Rcx, Reg::Rdx, Reg::R8, Reg::R9];
+    let win64_xmm_regs = [Xmm::Xmm0, Xmm::Xmm1, Xmm::Xmm2, Xmm::Xmm3];
     let stack_arg_base = 8usize * (plan.used_nonvolatile.len() + 1) + 40;
     for (idx, &ty) in func.params.iter().enumerate() {
         match plan.param_locs[idx] {
@@ -741,9 +998,29 @@ fn emit_function_tier2(
                     emit_load_slot(asm, dst_reg, stack_off, ty);
                 }
             }
+            SlotLocation::Xmm(dst_xmm) => {
+                if let Some(&src_xmm) = win64_xmm_regs.get(idx) {
+                    emit_mov_xmm(asm, dst_xmm, src_xmm, ty);
+                } else {
+                    let stack_off = i32::try_from(stack_arg_base + (idx - 4) * 8)
+                        .map_err(|_| ForgeError::runtime(775, "stack arg offset overflow"))?;
+                    emit_load_xmm_slot(asm, dst_xmm, stack_off, ty);
+                }
+            }
             SlotLocation::Stack => {
                 if let Some(dst_disp) = layout.param_disps[idx] {
-                    if let Some(&src_reg) = win64_arg_regs.get(idx) {
+                    if ty.is_float() {
+                        if let Some(&src_xmm) = win64_xmm_regs.get(idx) {
+                            emit_store_xmm_slot(asm, dst_disp, src_xmm, ty);
+                        } else {
+                            let stack_off =
+                                i32::try_from(stack_arg_base + (idx - 4) * 8).map_err(|_| {
+                                    ForgeError::runtime(775, "stack arg offset overflow")
+                                })?;
+                            asm.mov_rm64(Reg::Rax, Reg::Rbp, stack_off);
+                            asm.mov_mr64(Reg::Rbp, dst_disp, Reg::Rax);
+                        }
+                    } else if let Some(&src_reg) = win64_arg_regs.get(idx) {
                         asm.mov_mr64(Reg::Rbp, dst_disp, src_reg);
                     } else {
                         let stack_off = i32::try_from(stack_arg_base + (idx - 4) * 8)
@@ -777,6 +1054,7 @@ fn emit_function_tier2(
     for (idx, &loc) in plan.local_locs.iter().enumerate() {
         match loc {
             SlotLocation::Reg(r) => asm.xor_rr32(r, r),
+            SlotLocation::Xmm(x) => asm.pxor(x, x),
             SlotLocation::Stack => {
                 if layout.local_disps[idx].is_some() {
                     needs_zero_rax = true;
@@ -822,14 +1100,26 @@ fn emit_function_tier2(
     let helper_push_roots_off = helper_offset(offset_of!(JitHelperTable, push_roots))?;
     let helper_pop_roots_off = helper_offset(offset_of!(JitHelperTable, pop_roots))?;
     let helper_alloc_array_off = helper_offset(offset_of!(JitHelperTable, alloc_array_i32))?;
+    let helper_alloc_array_f32_off = helper_offset(offset_of!(JitHelperTable, alloc_array_f32))?;
+    let helper_alloc_array_f64_off = helper_offset(offset_of!(JitHelperTable, alloc_array_f64))?;
     let helper_array_len_off = helper_offset(offset_of!(JitHelperTable, array_len))?;
     let helper_array_load_off = helper_offset(offset_of!(JitHelperTable, array_load_i32))?;
     let helper_array_store_off = helper_offset(offset_of!(JitHelperTable, array_store_i32))?;
+    let helper_array_load_f32_off = helper_offset(offset_of!(JitHelperTable, array_load_f32))?;
+    let helper_array_store_f32_off = helper_offset(offset_of!(JitHelperTable, array_store_f32))?;
+    let helper_array_load_f64_off = helper_offset(offset_of!(JitHelperTable, array_load_f64))?;
+    let helper_array_store_f64_off = helper_offset(offset_of!(JitHelperTable, array_store_f64))?;
     let helper_alloc_instance_off = helper_offset(offset_of!(JitHelperTable, alloc_instance))?;
     let helper_load_field_i32_off = helper_offset(offset_of!(JitHelperTable, load_field_i32))?;
     let helper_store_field_i32_off = helper_offset(offset_of!(JitHelperTable, store_field_i32))?;
+    let helper_load_field_f32_off = helper_offset(offset_of!(JitHelperTable, load_field_f32))?;
+    let helper_store_field_f32_off = helper_offset(offset_of!(JitHelperTable, store_field_f32))?;
+    let helper_load_field_f64_off = helper_offset(offset_of!(JitHelperTable, load_field_f64))?;
+    let helper_store_field_f64_off = helper_offset(offset_of!(JitHelperTable, store_field_f64))?;
     let helper_load_field_ref_off = helper_offset(offset_of!(JitHelperTable, load_field_ref))?;
     let helper_store_field_ref_off = helper_offset(offset_of!(JitHelperTable, store_field_ref))?;
+    let helper_frem_f32_off = helper_offset(offset_of!(JitHelperTable, frem_f32))?;
+    let helper_frem_f64_off = helper_offset(offset_of!(JitHelperTable, frem_f64))?;
 
     let mut emitter = OptEmitter {
         asm,
@@ -849,6 +1139,12 @@ fn emit_function_tier2(
             // sole consumer is the immediately following `StoreLocal`/`StoreArg` into a
             // register-allocated slot, target that slot's register directly!
             let fused_target = detect_fused_store_target(
+                inst,
+                block.instructions.get(inst_idx + 1),
+                &use_counts,
+                &plan,
+            );
+            let fused_xmm_target = detect_fused_xmm_store_target(
                 inst,
                 block.instructions.get(inst_idx + 1),
                 &use_counts,
@@ -889,12 +1185,69 @@ fn emit_function_tier2(
                         }
                     }
                 }
+                IrInst::ConstF32 { dst, bits } => {
+                    if !matches!(
+                        plan.value_locs[dst.0 as usize],
+                        ValueLocation::InlineConstF32(_)
+                    ) {
+                        let target = plan.value_xmm(dst).unwrap_or(Xmm::Xmm0);
+                        if bits == 0 {
+                            emitter.asm.pxor(target, target);
+                        } else {
+                            emitter.asm.mov_ri32(Reg::Rax, bits.cast_signed());
+                            emitter.asm.movd_xmm_gpr(target, Reg::Rax);
+                        }
+                        if plan.value_xmm(dst).is_none() {
+                            emitter.store_xmm(dst, target, IrType::F32)?;
+                        }
+                    }
+                }
+                IrInst::ConstF64 { dst, bits } => {
+                    if !matches!(
+                        plan.value_locs[dst.0 as usize],
+                        ValueLocation::InlineConstF64(_)
+                    ) {
+                        let target = plan.value_xmm(dst).unwrap_or(Xmm::Xmm0);
+                        if bits == 0 {
+                            emitter.asm.pxor(target, target);
+                        } else {
+                            emitter.asm.mov_ri64(Reg::Rax, bits.cast_signed());
+                            emitter.asm.movq_xmm_gpr(target, Reg::Rax);
+                        }
+                        if plan.value_xmm(dst).is_none() {
+                            emitter.store_xmm(dst, target, IrType::F64)?;
+                        }
+                    }
+                }
                 IrInst::ConstNull { dst } => {
                     emitter.asm.xor_rr32(Reg::Rax, Reg::Rax);
                     emitter.store_val(dst, Reg::Rax, IrType::GC_REF)?;
                 }
                 IrInst::LoadArg { dst, index, ty } => {
-                    if !matches!(plan.value_locs[dst.0 as usize], ValueLocation::Alias(_)) {
+                    if ty.is_float() {
+                        if !matches!(plan.value_locs[dst.0 as usize], ValueLocation::AliasXmm(_)) {
+                            let target = fused_xmm_target
+                                .or_else(|| plan.value_xmm(dst))
+                                .unwrap_or(Xmm::Xmm0);
+                            if let Some(src_x) = plan.param_xmm(index) {
+                                if src_x != target {
+                                    emit_mov_xmm(emitter.asm, target, src_x, ty);
+                                }
+                            } else {
+                                emit_load_xmm_slot(
+                                    emitter.asm,
+                                    target,
+                                    layout.param_disp(index)?,
+                                    ty,
+                                );
+                            }
+                            if fused_xmm_target.is_some() {
+                                consumed_next = true;
+                            } else if plan.value_xmm(dst).is_none() {
+                                emitter.store_xmm(dst, target, ty)?;
+                            }
+                        }
+                    } else if !matches!(plan.value_locs[dst.0 as usize], ValueLocation::Alias(_)) {
                         let target = fused_target
                             .or_else(|| plan.value_reg(dst))
                             .unwrap_or(Reg::Rax);
@@ -913,7 +1266,19 @@ fn emit_function_tier2(
                     }
                 }
                 IrInst::StoreArg { index, value, ty } => {
-                    if let Some(dst_r) = plan.param_reg(index) {
+                    if ty.is_float() {
+                        if let Some(dst_x) = plan.param_xmm(index) {
+                            emitter.load_xmm(dst_x, value, ty)?;
+                        } else {
+                            emitter.load_xmm(Xmm::Xmm0, value, ty)?;
+                            emit_store_xmm_slot(
+                                emitter.asm,
+                                layout.param_disp(index)?,
+                                Xmm::Xmm0,
+                                ty,
+                            );
+                        }
+                    } else if let Some(dst_r) = plan.param_reg(index) {
                         emitter.load_val(dst_r, value, ty)?;
                     } else {
                         emitter.load_val(Reg::Rax, value, ty)?;
@@ -923,7 +1288,30 @@ fn emit_function_tier2(
                     }
                 }
                 IrInst::LoadLocal { dst, index, ty } => {
-                    if !matches!(plan.value_locs[dst.0 as usize], ValueLocation::Alias(_)) {
+                    if ty.is_float() {
+                        if !matches!(plan.value_locs[dst.0 as usize], ValueLocation::AliasXmm(_)) {
+                            let target = fused_xmm_target
+                                .or_else(|| plan.value_xmm(dst))
+                                .unwrap_or(Xmm::Xmm0);
+                            if let Some(src_x) = plan.local_xmm(index) {
+                                if src_x != target {
+                                    emit_mov_xmm(emitter.asm, target, src_x, ty);
+                                }
+                            } else {
+                                emit_load_xmm_slot(
+                                    emitter.asm,
+                                    target,
+                                    layout.local_disp(index)?,
+                                    ty,
+                                );
+                            }
+                            if fused_xmm_target.is_some() {
+                                consumed_next = true;
+                            } else if plan.value_xmm(dst).is_none() {
+                                emitter.store_xmm(dst, target, ty)?;
+                            }
+                        }
+                    } else if !matches!(plan.value_locs[dst.0 as usize], ValueLocation::Alias(_)) {
                         let target = fused_target
                             .or_else(|| plan.value_reg(dst))
                             .unwrap_or(Reg::Rax);
@@ -942,7 +1330,19 @@ fn emit_function_tier2(
                     }
                 }
                 IrInst::StoreLocal { index, value, ty } => {
-                    if let Some(dst_r) = plan.local_reg(index) {
+                    if ty.is_float() {
+                        if let Some(dst_x) = plan.local_xmm(index) {
+                            emitter.load_xmm(dst_x, value, ty)?;
+                        } else {
+                            emitter.load_xmm(Xmm::Xmm0, value, ty)?;
+                            emit_store_xmm_slot(
+                                emitter.asm,
+                                layout.local_disp(index)?,
+                                Xmm::Xmm0,
+                                ty,
+                            );
+                        }
+                    } else if let Some(dst_r) = plan.local_reg(index) {
                         emitter.load_val(dst_r, value, ty)?;
                     } else {
                         emitter.load_val(Reg::Rax, value, ty)?;
@@ -952,16 +1352,52 @@ fn emit_function_tier2(
                     }
                 }
                 IrInst::Add { dst, lhs, rhs, ty } => {
-                    emitter.emit_binary_alu(dst, lhs, rhs, ty, BinAluOp::Add, fused_target)?;
-                    consumed_next = fused_target.is_some();
+                    if ty.is_float() {
+                        emitter.emit_binary_float(
+                            dst,
+                            lhs,
+                            rhs,
+                            ty,
+                            BinFloatOp::Add,
+                            fused_xmm_target,
+                        )?;
+                        consumed_next = fused_xmm_target.is_some();
+                    } else {
+                        emitter.emit_binary_alu(dst, lhs, rhs, ty, BinAluOp::Add, fused_target)?;
+                        consumed_next = fused_target.is_some();
+                    }
                 }
                 IrInst::Sub { dst, lhs, rhs, ty } => {
-                    emitter.emit_binary_alu(dst, lhs, rhs, ty, BinAluOp::Sub, fused_target)?;
-                    consumed_next = fused_target.is_some();
+                    if ty.is_float() {
+                        emitter.emit_binary_float(
+                            dst,
+                            lhs,
+                            rhs,
+                            ty,
+                            BinFloatOp::Sub,
+                            fused_xmm_target,
+                        )?;
+                        consumed_next = fused_xmm_target.is_some();
+                    } else {
+                        emitter.emit_binary_alu(dst, lhs, rhs, ty, BinAluOp::Sub, fused_target)?;
+                        consumed_next = fused_target.is_some();
+                    }
                 }
                 IrInst::Mul { dst, lhs, rhs, ty } => {
-                    emitter.emit_binary_alu(dst, lhs, rhs, ty, BinAluOp::Mul, fused_target)?;
-                    consumed_next = fused_target.is_some();
+                    if ty.is_float() {
+                        emitter.emit_binary_float(
+                            dst,
+                            lhs,
+                            rhs,
+                            ty,
+                            BinFloatOp::Mul,
+                            fused_xmm_target,
+                        )?;
+                        consumed_next = fused_xmm_target.is_some();
+                    } else {
+                        emitter.emit_binary_alu(dst, lhs, rhs, ty, BinAluOp::Mul, fused_target)?;
+                        consumed_next = fused_target.is_some();
+                    }
                 }
                 IrInst::And { dst, lhs, rhs, ty } => {
                     emitter.emit_binary_alu(dst, lhs, rhs, ty, BinAluOp::And, fused_target)?;
@@ -974,6 +1410,38 @@ fn emit_function_tier2(
                 IrInst::Xor { dst, lhs, rhs, ty } => {
                     emitter.emit_binary_alu(dst, lhs, rhs, ty, BinAluOp::Xor, fused_target)?;
                     consumed_next = fused_target.is_some();
+                }
+                IrInst::Div { dst, lhs, rhs, ty } if ty.is_float() => {
+                    emitter.emit_binary_float(
+                        dst,
+                        lhs,
+                        rhs,
+                        ty,
+                        BinFloatOp::Div,
+                        fused_xmm_target,
+                    )?;
+                    consumed_next = fused_xmm_target.is_some();
+                }
+                IrInst::Rem { dst, lhs, rhs, ty } if ty.is_float() => {
+                    needs_helper_fault_stub = true;
+                    if bindings.helper_table == 0 {
+                        emitter.asm.jmp(trap_helper_fault_label);
+                    } else {
+                        emitter.load_xmm(Xmm::Xmm0, lhs, ty)?;
+                        emitter.load_xmm(Xmm::Xmm1, rhs, ty)?;
+                        let off = if ty == IrType::F64 {
+                            helper_frem_f64_off
+                        } else {
+                            helper_frem_f32_off
+                        };
+                        emitter.call_helper(off);
+                        if let Some(ft) = fused_xmm_target {
+                            emit_mov_xmm(emitter.asm, ft, Xmm::Xmm0, ty);
+                            consumed_next = true;
+                        } else {
+                            emitter.store_xmm(dst, Xmm::Xmm0, ty)?;
+                        }
+                    }
                 }
                 IrInst::Div { dst, lhs, rhs, ty } | IrInst::Rem { dst, lhs, rhs, ty } => {
                     needs_div_zero_stub = true;
@@ -1048,19 +1516,89 @@ fn emit_function_tier2(
                     }
                 }
                 IrInst::Neg { dst, src, ty } => {
-                    let target = fused_target
-                        .or_else(|| plan.value_reg(dst))
-                        .unwrap_or(Reg::Rax);
-                    emitter.load_val(target, src, ty)?;
-                    if ty.is_64_bit() {
-                        emitter.asm.neg64(target);
+                    if ty.is_float() {
+                        let target = fused_xmm_target
+                            .or_else(|| plan.value_xmm(dst))
+                            .unwrap_or(Xmm::Xmm0);
+                        let src_x = if let Some(sx) = plan.value_xmm(src) {
+                            sx
+                        } else {
+                            emitter.load_xmm(Xmm::Xmm0, src, ty)?;
+                            Xmm::Xmm0
+                        };
+                        emit_float_neg(
+                            emitter.asm,
+                            target,
+                            src_x,
+                            ty == IrType::F64,
+                            Reg::Rax,
+                            Xmm::Xmm1,
+                        );
+                        if fused_xmm_target.is_some() {
+                            consumed_next = true;
+                        } else if plan.value_xmm(dst).is_none() {
+                            emitter.store_xmm(dst, target, ty)?;
+                        }
                     } else {
-                        emitter.asm.neg32(target);
+                        let target = fused_target
+                            .or_else(|| plan.value_reg(dst))
+                            .unwrap_or(Reg::Rax);
+                        emitter.load_val(target, src, ty)?;
+                        if ty.is_64_bit() {
+                            emitter.asm.neg64(target);
+                        } else {
+                            emitter.asm.neg32(target);
+                        }
+                        if fused_target.is_some() {
+                            consumed_next = true;
+                        } else if plan.value_reg(dst).is_none() {
+                            emitter.store_val(dst, target, ty)?;
+                        }
                     }
-                    if fused_target.is_some() {
+                }
+                IrInst::Sqrt { dst, src, ty } => {
+                    let target = fused_xmm_target
+                        .or_else(|| plan.value_xmm(dst))
+                        .unwrap_or(Xmm::Xmm0);
+                    let src_x = if let Some(sx) = plan.value_xmm(src) {
+                        sx
+                    } else {
+                        emitter.load_xmm(Xmm::Xmm0, src, ty)?;
+                        Xmm::Xmm0
+                    };
+                    if ty == IrType::F64 {
+                        emitter.asm.sqrtsd(target, src_x);
+                    } else {
+                        emitter.asm.sqrtss(target, src_x);
+                    }
+                    if fused_xmm_target.is_some() {
                         consumed_next = true;
-                    } else if plan.value_reg(dst).is_none() {
-                        emitter.store_val(dst, target, ty)?;
+                    } else if plan.value_xmm(dst).is_none() {
+                        emitter.store_xmm(dst, target, ty)?;
+                    }
+                }
+                IrInst::FAbs { dst, src, ty } => {
+                    let target = fused_xmm_target
+                        .or_else(|| plan.value_xmm(dst))
+                        .unwrap_or(Xmm::Xmm0);
+                    let src_x = if let Some(sx) = plan.value_xmm(src) {
+                        sx
+                    } else {
+                        emitter.load_xmm(Xmm::Xmm0, src, ty)?;
+                        Xmm::Xmm0
+                    };
+                    emit_float_abs(
+                        emitter.asm,
+                        target,
+                        src_x,
+                        ty == IrType::F64,
+                        Reg::Rax,
+                        Xmm::Xmm1,
+                    );
+                    if fused_xmm_target.is_some() {
+                        consumed_next = true;
+                    } else if plan.value_xmm(dst).is_none() {
+                        emitter.store_xmm(dst, target, ty)?;
                     }
                 }
                 IrInst::Not { dst, src, ty } => {
@@ -1147,20 +1685,52 @@ fn emit_function_tier2(
                     rhs,
                     operand_ty,
                 } => {
-                    emit_compare_values(&mut emitter, lhs, rhs, operand_ty)?;
-                    let cond = match inst {
-                        IrInst::Ceq { .. } => Cond::E,
-                        IrInst::Cgt { .. } => Cond::G,
-                        IrInst::CgtUn { .. } => Cond::A,
-                        IrInst::Clt { .. } => Cond::L,
-                        IrInst::CltUn { .. } => Cond::B,
-                        _ => unreachable!(),
-                    };
                     let target = fused_target
                         .or_else(|| plan.value_reg(dst))
                         .unwrap_or(Reg::Rax);
-                    emitter.asm.setcc(cond, target);
-                    emitter.asm.movzx_r32_r8(target, target);
+                    if operand_ty.is_float() {
+                        let lhs_x = if let Some(lx) = plan.value_xmm(lhs) {
+                            lx
+                        } else {
+                            emitter.load_xmm(Xmm::Xmm0, lhs, operand_ty)?;
+                            Xmm::Xmm0
+                        };
+                        let rhs_x = if let Some(rx) = plan.value_xmm(rhs) {
+                            rx
+                        } else {
+                            emitter.load_xmm(Xmm::Xmm1, rhs, operand_ty)?;
+                            Xmm::Xmm1
+                        };
+                        let kind = match inst {
+                            IrInst::Ceq { .. } => FloatCmpKind::Ceq,
+                            IrInst::Cgt { .. } => FloatCmpKind::Cgt,
+                            IrInst::CgtUn { .. } => FloatCmpKind::CgtUn,
+                            IrInst::Clt { .. } => FloatCmpKind::Clt,
+                            IrInst::CltUn { .. } => FloatCmpKind::CltUn,
+                            _ => unreachable!(),
+                        };
+                        emit_float_cmp_setcc(
+                            emitter.asm,
+                            kind,
+                            lhs_x,
+                            rhs_x,
+                            operand_ty,
+                            target,
+                            Reg::Rcx,
+                        );
+                    } else {
+                        emit_compare_values(&mut emitter, lhs, rhs, operand_ty)?;
+                        let cond = match inst {
+                            IrInst::Ceq { .. } => Cond::E,
+                            IrInst::Cgt { .. } => Cond::G,
+                            IrInst::CgtUn { .. } => Cond::A,
+                            IrInst::Clt { .. } => Cond::L,
+                            IrInst::CltUn { .. } => Cond::B,
+                            _ => unreachable!(),
+                        };
+                        emitter.asm.setcc(cond, target);
+                        emitter.asm.movzx_r32_r8(target, target);
+                    }
                     if fused_target.is_some() {
                         consumed_next = true;
                     } else if plan.value_reg(dst).is_none() {
@@ -1171,7 +1741,16 @@ fn emit_function_tier2(
                     let target = fused_target
                         .or_else(|| plan.value_reg(dst))
                         .unwrap_or(Reg::Rax);
-                    if let Some(src_r) = plan.value_reg(src) {
+                    if src_ty.is_float() {
+                        let src_x = if let Some(sx) = plan.value_xmm(src) {
+                            sx
+                        } else {
+                            emitter.load_xmm(Xmm::Xmm0, src, src_ty)?;
+                            Xmm::Xmm0
+                        };
+                        emit_float_to_i32(emitter.asm, target, src_x, src_ty == IrType::F64);
+                        emitter.asm.movsx_r32_r8(target, target);
+                    } else if let Some(src_r) = plan.value_reg(src) {
                         emitter.asm.movsx_r32_r8(target, src_r);
                     } else {
                         emitter.load_val(target, src, src_ty)?;
@@ -1187,7 +1766,16 @@ fn emit_function_tier2(
                     let target = fused_target
                         .or_else(|| plan.value_reg(dst))
                         .unwrap_or(Reg::Rax);
-                    if let Some(src_r) = plan.value_reg(src) {
+                    if src_ty.is_float() {
+                        let src_x = if let Some(sx) = plan.value_xmm(src) {
+                            sx
+                        } else {
+                            emitter.load_xmm(Xmm::Xmm0, src, src_ty)?;
+                            Xmm::Xmm0
+                        };
+                        emit_float_to_i32(emitter.asm, target, src_x, src_ty == IrType::F64);
+                        emitter.asm.movsx_r32_r16(target, target);
+                    } else if let Some(src_r) = plan.value_reg(src) {
                         emitter.asm.movsx_r32_r16(target, src_r);
                     } else {
                         emitter.load_val(target, src, src_ty)?;
@@ -1199,11 +1787,43 @@ fn emit_function_tier2(
                         emitter.store_val(dst, target, IrType::I32)?;
                     }
                 }
-                IrInst::ConvI4 { dst, src, .. } | IrInst::ConvU4 { dst, src, .. } => {
+                IrInst::ConvI4 { dst, src, src_ty } => {
                     let target = fused_target
                         .or_else(|| plan.value_reg(dst))
                         .unwrap_or(Reg::Rax);
-                    if let Some(src_r) = plan.value_reg(src) {
+                    if src_ty.is_float() {
+                        let src_x = if let Some(sx) = plan.value_xmm(src) {
+                            sx
+                        } else {
+                            emitter.load_xmm(Xmm::Xmm0, src, src_ty)?;
+                            Xmm::Xmm0
+                        };
+                        emit_float_to_i32(emitter.asm, target, src_x, src_ty == IrType::F64);
+                    } else if let Some(src_r) = plan.value_reg(src) {
+                        emitter.asm.mov_rr32(target, src_r);
+                    } else {
+                        emitter.load_val(target, src, IrType::I32)?;
+                        emitter.asm.mov_rr32(target, target);
+                    }
+                    if fused_target.is_some() {
+                        consumed_next = true;
+                    } else if plan.value_reg(dst).is_none() {
+                        emitter.store_val(dst, target, IrType::I32)?;
+                    }
+                }
+                IrInst::ConvU4 { dst, src, src_ty } => {
+                    let target = fused_target
+                        .or_else(|| plan.value_reg(dst))
+                        .unwrap_or(Reg::Rax);
+                    if src_ty.is_float() {
+                        let src_x = if let Some(sx) = plan.value_xmm(src) {
+                            sx
+                        } else {
+                            emitter.load_xmm(Xmm::Xmm0, src, src_ty)?;
+                            Xmm::Xmm0
+                        };
+                        emit_float_to_u32(emitter.asm, target, src_x, src_ty == IrType::F64);
+                    } else if let Some(src_r) = plan.value_reg(src) {
                         emitter.asm.mov_rr32(target, src_r);
                     } else {
                         emitter.load_val(target, src, IrType::I32)?;
@@ -1219,7 +1839,16 @@ fn emit_function_tier2(
                     let target = fused_target
                         .or_else(|| plan.value_reg(dst))
                         .unwrap_or(Reg::Rax);
-                    if let Some(src_r) = plan.value_reg(src) {
+                    if src_ty.is_float() {
+                        let src_x = if let Some(sx) = plan.value_xmm(src) {
+                            sx
+                        } else {
+                            emitter.load_xmm(Xmm::Xmm0, src, src_ty)?;
+                            Xmm::Xmm0
+                        };
+                        emit_float_to_u32(emitter.asm, target, src_x, src_ty == IrType::F64);
+                        emitter.asm.movzx_r32_r8(target, target);
+                    } else if let Some(src_r) = plan.value_reg(src) {
                         emitter.asm.movzx_r32_r8(target, src_r);
                     } else {
                         emitter.load_val(target, src, src_ty)?;
@@ -1235,7 +1864,16 @@ fn emit_function_tier2(
                     let target = fused_target
                         .or_else(|| plan.value_reg(dst))
                         .unwrap_or(Reg::Rax);
-                    if let Some(src_r) = plan.value_reg(src) {
+                    if src_ty.is_float() {
+                        let src_x = if let Some(sx) = plan.value_xmm(src) {
+                            sx
+                        } else {
+                            emitter.load_xmm(Xmm::Xmm0, src, src_ty)?;
+                            Xmm::Xmm0
+                        };
+                        emit_float_to_u32(emitter.asm, target, src_x, src_ty == IrType::F64);
+                        emitter.asm.movzx_r32_r16(target, target);
+                    } else if let Some(src_r) = plan.value_reg(src) {
                         emitter.asm.movzx_r32_r16(target, src_r);
                     } else {
                         emitter.load_val(target, src, src_ty)?;
@@ -1251,7 +1889,15 @@ fn emit_function_tier2(
                     let target = fused_target
                         .or_else(|| plan.value_reg(dst))
                         .unwrap_or(Reg::Rax);
-                    if src_ty.is_64_bit() {
+                    if src_ty.is_float() {
+                        let src_x = if let Some(sx) = plan.value_xmm(src) {
+                            sx
+                        } else {
+                            emitter.load_xmm(Xmm::Xmm0, src, src_ty)?;
+                            Xmm::Xmm0
+                        };
+                        emit_float_to_i64(emitter.asm, target, src_x, src_ty == IrType::F64);
+                    } else if src_ty.is_64_bit() {
                         emitter.load_val(target, src, IrType::I64)?;
                     } else if let Some(src_r) = plan.value_reg(src) {
                         emitter.asm.movsxd(target, src_r);
@@ -1269,7 +1915,23 @@ fn emit_function_tier2(
                     let target = fused_target
                         .or_else(|| plan.value_reg(dst))
                         .unwrap_or(Reg::Rax);
-                    if src_ty.is_64_bit() {
+                    if src_ty.is_float() {
+                        let src_x = if let Some(sx) = plan.value_xmm(src) {
+                            sx
+                        } else {
+                            emitter.load_xmm(Xmm::Xmm0, src, src_ty)?;
+                            Xmm::Xmm0
+                        };
+                        emit_float_to_u64(
+                            emitter.asm,
+                            src_x,
+                            src_ty == IrType::F64,
+                            target,
+                            Reg::Rcx,
+                            Xmm::Xmm0,
+                            Xmm::Xmm1,
+                        )?;
+                    } else if src_ty.is_64_bit() {
                         emitter.load_val(target, src, IrType::I64)?;
                     } else if let Some(src_r) = plan.value_reg(src) {
                         // 32-bit mov zero-extends into 64-bit target!
@@ -1281,6 +1943,110 @@ fn emit_function_tier2(
                         consumed_next = true;
                     } else if plan.value_reg(dst).is_none() {
                         emitter.store_val(dst, target, IrType::I64)?;
+                    }
+                }
+                IrInst::ConvR4 { dst, src, src_ty } => {
+                    let target = fused_xmm_target
+                        .or_else(|| plan.value_xmm(dst))
+                        .unwrap_or(Xmm::Xmm0);
+                    match src_ty {
+                        IrType::F32 => emitter.load_xmm(target, src, IrType::F32)?,
+                        IrType::F64 => {
+                            if let Some(sx) = plan.value_xmm(src) {
+                                emitter.asm.cvtsd2ss(target, sx);
+                            } else {
+                                emitter.load_xmm(Xmm::Xmm0, src, IrType::F64)?;
+                                emitter.asm.cvtsd2ss(target, Xmm::Xmm0);
+                            }
+                        }
+                        IrType::I64 => {
+                            if let Some(sr) = plan.value_reg(src) {
+                                emitter.asm.cvtsi2ss_64(target, sr);
+                            } else {
+                                emitter.load_val(Reg::Rax, src, IrType::I64)?;
+                                emitter.asm.cvtsi2ss_64(target, Reg::Rax);
+                            }
+                        }
+                        _ => {
+                            if let Some(sr) = plan.value_reg(src) {
+                                emitter.asm.cvtsi2ss_32(target, sr);
+                            } else {
+                                emitter.load_val(Reg::Rax, src, IrType::I32)?;
+                                emitter.asm.cvtsi2ss_32(target, Reg::Rax);
+                            }
+                        }
+                    }
+                    if fused_xmm_target.is_some() {
+                        consumed_next = true;
+                    } else if plan.value_xmm(dst).is_none() {
+                        emitter.store_xmm(dst, target, IrType::F32)?;
+                    }
+                }
+                IrInst::ConvR8 { dst, src, src_ty } => {
+                    let target = fused_xmm_target
+                        .or_else(|| plan.value_xmm(dst))
+                        .unwrap_or(Xmm::Xmm0);
+                    match src_ty {
+                        IrType::F64 => emitter.load_xmm(target, src, IrType::F64)?,
+                        IrType::F32 => {
+                            if let Some(sx) = plan.value_xmm(src) {
+                                emitter.asm.cvtss2sd(target, sx);
+                            } else {
+                                emitter.load_xmm(Xmm::Xmm0, src, IrType::F32)?;
+                                emitter.asm.cvtss2sd(target, Xmm::Xmm0);
+                            }
+                        }
+                        IrType::I64 => {
+                            if let Some(sr) = plan.value_reg(src) {
+                                emitter.asm.cvtsi2sd_64(target, sr);
+                            } else {
+                                emitter.load_val(Reg::Rax, src, IrType::I64)?;
+                                emitter.asm.cvtsi2sd_64(target, Reg::Rax);
+                            }
+                        }
+                        _ => {
+                            if let Some(sr) = plan.value_reg(src) {
+                                emitter.asm.cvtsi2sd_32(target, sr);
+                            } else {
+                                emitter.load_val(Reg::Rax, src, IrType::I32)?;
+                                emitter.asm.cvtsi2sd_32(target, Reg::Rax);
+                            }
+                        }
+                    }
+                    if fused_xmm_target.is_some() {
+                        consumed_next = true;
+                    } else if plan.value_xmm(dst).is_none() {
+                        emitter.store_xmm(dst, target, IrType::F64)?;
+                    }
+                }
+                IrInst::ConvRUn { dst, src, src_ty } => {
+                    let target = fused_xmm_target
+                        .or_else(|| plan.value_xmm(dst))
+                        .unwrap_or(Xmm::Xmm0);
+                    match src_ty {
+                        IrType::F64 => emitter.load_xmm(target, src, IrType::F64)?,
+                        IrType::F32 => {
+                            if let Some(sx) = plan.value_xmm(src) {
+                                emitter.asm.cvtss2sd(target, sx);
+                            } else {
+                                emitter.load_xmm(Xmm::Xmm0, src, IrType::F32)?;
+                                emitter.asm.cvtss2sd(target, Xmm::Xmm0);
+                            }
+                        }
+                        IrType::I64 => {
+                            emitter.load_val(Reg::Rax, src, IrType::I64)?;
+                            emit_u64_to_f64(emitter.asm, Reg::Rax, target, Reg::Rax, Reg::Rcx)?;
+                        }
+                        _ => {
+                            emitter.load_val(Reg::Rax, src, IrType::I32)?;
+                            emitter.asm.mov_rr32(Reg::Rax, Reg::Rax);
+                            emitter.asm.cvtsi2sd_64(target, Reg::Rax);
+                        }
+                    }
+                    if fused_xmm_target.is_some() {
+                        consumed_next = true;
+                    } else if plan.value_xmm(dst).is_none() {
+                        emitter.store_xmm(dst, target, IrType::F64)?;
                     }
                 }
                 IrInst::Call {
@@ -1315,17 +2081,30 @@ fn emit_function_tier2(
                     // Place stack arguments (arg 4+) at [RSP + 32 + 8*(i-4)].
                     for (i, &arg_val) in args.iter().enumerate().skip(4) {
                         let arg_ty = func.value_types[arg_val.0 as usize];
-                        emitter.load_val(Reg::Rax, arg_val, arg_ty)?;
                         let out_off = i32::try_from(32usize + (i - 4) * 8)
                             .map_err(|_| ForgeError::runtime(777, "outgoing stack arg overflow"))?;
-                        emitter.asm.mov_mr64(Reg::Rsp, out_off, Reg::Rax);
+                        if arg_ty.is_float() {
+                            emitter.load_xmm(Xmm::Xmm0, arg_val, arg_ty)?;
+                            if arg_ty == IrType::F64 {
+                                emitter.asm.movsd_mr(Reg::Rsp, out_off, Xmm::Xmm0);
+                            } else {
+                                emitter.asm.movss_mr(Reg::Rsp, out_off, Xmm::Xmm0);
+                            }
+                        } else {
+                            emitter.load_val(Reg::Rax, arg_val, arg_ty)?;
+                            emitter.asm.mov_mr64(Reg::Rsp, out_off, Reg::Rax);
+                        }
                     }
-                    // Load register arguments 0..4 into Win64 ABI RCX, RDX, R8, R9.
-                    // Because call arguments are never allocated in volatile R8..R11 (nor
-                    // reserved RAX/RCX/RDX), loading them in order never clobbers another arg!
+                    // Load register arguments 0..4 into Win64 ABI RCX..R9 or XMM0..XMM3.
+                    // Because call arguments are never allocated in volatile R8..R11 or
+                    // volatile XMM2..XMM5, loading them in order never clobbers another arg!
                     for (i, &arg_val) in args.iter().take(4).enumerate() {
                         let arg_ty = func.value_types[arg_val.0 as usize];
-                        emitter.load_val(win64_arg_regs[i], arg_val, arg_ty)?;
+                        if arg_ty.is_float() {
+                            emitter.load_xmm(win64_xmm_regs[i], arg_val, arg_ty)?;
+                        } else {
+                            emitter.load_val(win64_arg_regs[i], arg_val, arg_ty)?;
+                        }
                     }
 
                     let callee_label = *fn_labels.get(callee_index).ok_or_else(|| {
@@ -1337,14 +2116,23 @@ fn emit_function_tier2(
                     emitter.asm.call(callee_label);
 
                     if let (Some(dst_val), Some(ret_ty)) = (dst, return_type) {
-                        if !ret_ty.is_64_bit() {
-                            emitter.asm.mov_rr32(Reg::Rax, Reg::Rax);
-                        }
-                        if let Some(ft) = fused_target {
-                            emit_mov_rr(emitter.asm, ft, Reg::Rax, ret_ty);
-                            consumed_next = true;
+                        if ret_ty.is_float() {
+                            if let Some(ft) = fused_xmm_target {
+                                emit_mov_xmm(emitter.asm, ft, Xmm::Xmm0, ret_ty);
+                                consumed_next = true;
+                            } else {
+                                emitter.store_xmm(dst_val, Xmm::Xmm0, ret_ty)?;
+                            }
                         } else {
-                            emitter.store_val(dst_val, Reg::Rax, ret_ty)?;
+                            if !ret_ty.is_64_bit() {
+                                emitter.asm.mov_rr32(Reg::Rax, Reg::Rax);
+                            }
+                            if let Some(ft) = fused_target {
+                                emit_mov_rr(emitter.asm, ft, Reg::Rax, ret_ty);
+                                consumed_next = true;
+                            } else {
+                                emitter.store_val(dst_val, Reg::Rax, ret_ty)?;
+                            }
                         }
                     }
 
@@ -1395,7 +2183,50 @@ fn emit_function_tier2(
                     emitter.asm.test_rr32(Reg::Rax, Reg::Rax);
                     emitter.asm.jcc(Cond::Ne, epilogue_label);
                 }
-                IrInst::AllocArrayI32 { dst, length } => {
+                IrInst::LoadStaticF32 { dst, field_slot }
+                | IrInst::LoadStaticF64 { dst, field_slot } => {
+                    needs_helper_fault_stub = true;
+                    let is_f64 = matches!(inst, IrInst::LoadStaticF64 { .. });
+                    let ret_ty = if is_f64 { IrType::F64 } else { IrType::F32 };
+
+                    emitter.emit_guard_runtime_context(trap_helper_fault_label);
+                    emitter.load_ctx_ptr(Reg::Rcx);
+                    emitter.asm.mov_ri32(Reg::Rdx, field_slot.cast_signed());
+                    emitter.call_helper(helper_load_static_off);
+                    emit_check_trap_slot(emitter.asm, trap_slot_addr, epilogue_label);
+
+                    let target = plan.value_xmm(dst).unwrap_or(Xmm::Xmm0);
+                    if is_f64 {
+                        emitter.asm.movq_xmm_gpr(target, Reg::Rax);
+                    } else {
+                        emitter.asm.movd_xmm_gpr(target, Reg::Rax);
+                    }
+                    if plan.value_xmm(dst).is_none() {
+                        emitter.store_xmm(dst, target, ret_ty)?;
+                    }
+                }
+                IrInst::StoreStaticF32 { field_slot, value }
+                | IrInst::StoreStaticF64 { field_slot, value } => {
+                    needs_helper_fault_stub = true;
+                    let is_f64 = matches!(inst, IrInst::StoreStaticF64 { .. });
+                    let val_ty = if is_f64 { IrType::F64 } else { IrType::F32 };
+
+                    emitter.emit_guard_runtime_context(trap_helper_fault_label);
+                    emitter.load_ctx_ptr(Reg::Rcx);
+                    emitter.asm.mov_ri32(Reg::Rdx, field_slot.cast_signed());
+                    emitter.load_xmm(Xmm::Xmm0, value, val_ty)?;
+                    if is_f64 {
+                        emitter.asm.movq_gpr_xmm(Reg::R8, Xmm::Xmm0);
+                    } else {
+                        emitter.asm.movd_gpr_xmm(Reg::R8, Xmm::Xmm0);
+                    }
+                    emitter.call_helper(helper_store_static_off);
+                    emitter.asm.test_rr32(Reg::Rax, Reg::Rax);
+                    emitter.asm.jcc(Cond::Ne, epilogue_label);
+                }
+                IrInst::AllocArrayI32 { dst, length }
+                | IrInst::AllocArrayF32 { dst, length }
+                | IrInst::AllocArrayF64 { dst, length } => {
                     needs_helper_fault_stub = true;
                     emitter.emit_guard_runtime_context(trap_helper_fault_label);
 
@@ -1413,7 +2244,13 @@ fn emit_function_tier2(
                         emitter.asm.xor_rr32(Reg::R8, Reg::R8);
                         emitter.asm.xor_rr32(Reg::R9, Reg::R9);
                     }
-                    emitter.call_helper(helper_alloc_array_off);
+                    let helper_off = match inst {
+                        IrInst::AllocArrayI32 { .. } => helper_alloc_array_off,
+                        IrInst::AllocArrayF32 { .. } => helper_alloc_array_f32_off,
+                        IrInst::AllocArrayF64 { .. } => helper_alloc_array_f64_off,
+                        _ => unreachable!(),
+                    };
+                    emitter.call_helper(helper_off);
                     emit_check_trap_slot(emitter.asm, trap_slot_addr, epilogue_label);
                     emitter.store_val(dst, Reg::Rax, IrType::GC_REF)?;
                 }
@@ -1440,6 +2277,32 @@ fn emit_function_tier2(
                     emitter.asm.mov_rr32(Reg::Rax, Reg::Rax);
                     emitter.store_val(dst, Reg::Rax, IrType::I32)?;
                 }
+                IrInst::LoadArrayElemF32 { dst, array, index }
+                | IrInst::LoadArrayElemF64 { dst, array, index } => {
+                    needs_helper_fault_stub = true;
+                    let is_f64 = matches!(inst, IrInst::LoadArrayElemF64 { .. });
+                    let elem_ty = if is_f64 { IrType::F64 } else { IrType::F32 };
+                    emitter.emit_guard_runtime_context(trap_helper_fault_label);
+
+                    emitter.load_ctx_ptr(Reg::Rcx);
+                    emitter.load_val(Reg::Rdx, array, IrType::GC_REF)?;
+                    emitter.load_val(Reg::R8, index, IrType::I32)?;
+                    emitter.call_helper(if is_f64 {
+                        helper_array_load_f64_off
+                    } else {
+                        helper_array_load_f32_off
+                    });
+                    emit_check_trap_slot(emitter.asm, trap_slot_addr, epilogue_label);
+                    let target = plan.value_xmm(dst).unwrap_or(Xmm::Xmm0);
+                    if is_f64 {
+                        emitter.asm.movq_xmm_gpr(target, Reg::Rax);
+                    } else {
+                        emitter.asm.movd_xmm_gpr(target, Reg::Rax);
+                    }
+                    if plan.value_xmm(dst).is_none() {
+                        emitter.store_xmm(dst, target, elem_ty)?;
+                    }
+                }
                 IrInst::StoreArrayElemI32 {
                     array,
                     index,
@@ -1453,6 +2316,38 @@ fn emit_function_tier2(
                     emitter.load_val(Reg::R8, index, IrType::I32)?;
                     emitter.load_val(Reg::R9, value, IrType::I32)?;
                     emitter.call_helper(helper_array_store_off);
+                    emitter.asm.test_rr32(Reg::Rax, Reg::Rax);
+                    emitter.asm.jcc(Cond::Ne, epilogue_label);
+                }
+                IrInst::StoreArrayElemF32 {
+                    array,
+                    index,
+                    value,
+                }
+                | IrInst::StoreArrayElemF64 {
+                    array,
+                    index,
+                    value,
+                } => {
+                    needs_helper_fault_stub = true;
+                    let is_f64 = matches!(inst, IrInst::StoreArrayElemF64 { .. });
+                    let elem_ty = if is_f64 { IrType::F64 } else { IrType::F32 };
+                    emitter.emit_guard_runtime_context(trap_helper_fault_label);
+
+                    emitter.load_ctx_ptr(Reg::Rcx);
+                    emitter.load_val(Reg::Rdx, array, IrType::GC_REF)?;
+                    emitter.load_val(Reg::R8, index, IrType::I32)?;
+                    emitter.load_xmm(Xmm::Xmm0, value, elem_ty)?;
+                    if is_f64 {
+                        emitter.asm.movq_gpr_xmm(Reg::R9, Xmm::Xmm0);
+                    } else {
+                        emitter.asm.movd_gpr_xmm(Reg::R9, Xmm::Xmm0);
+                    }
+                    emitter.call_helper(if is_f64 {
+                        helper_array_store_f64_off
+                    } else {
+                        helper_array_store_f32_off
+                    });
                     emitter.asm.test_rr32(Reg::Rax, Reg::Rax);
                     emitter.asm.jcc(Cond::Ne, epilogue_label);
                 }
@@ -1500,6 +2395,40 @@ fn emit_function_tier2(
                     emitter.asm.mov_rr32(Reg::Rax, Reg::Rax);
                     emitter.store_val(dst, Reg::Rax, IrType::I32)?;
                 }
+                IrInst::LoadFieldF32 {
+                    dst,
+                    object,
+                    field_slot,
+                }
+                | IrInst::LoadFieldF64 {
+                    dst,
+                    object,
+                    field_slot,
+                } => {
+                    needs_helper_fault_stub = true;
+                    let is_f64 = matches!(inst, IrInst::LoadFieldF64 { .. });
+                    let field_ty = if is_f64 { IrType::F64 } else { IrType::F32 };
+                    emitter.emit_guard_runtime_context(trap_helper_fault_label);
+
+                    emitter.load_ctx_ptr(Reg::Rcx);
+                    emitter.load_val(Reg::Rdx, object, IrType::GC_REF)?;
+                    emitter.asm.mov_ri32(Reg::R8, field_slot.cast_signed());
+                    emitter.call_helper(if is_f64 {
+                        helper_load_field_f64_off
+                    } else {
+                        helper_load_field_f32_off
+                    });
+                    emit_check_trap_slot(emitter.asm, trap_slot_addr, epilogue_label);
+                    let target = plan.value_xmm(dst).unwrap_or(Xmm::Xmm0);
+                    if is_f64 {
+                        emitter.asm.movq_xmm_gpr(target, Reg::Rax);
+                    } else {
+                        emitter.asm.movd_xmm_gpr(target, Reg::Rax);
+                    }
+                    if plan.value_xmm(dst).is_none() {
+                        emitter.store_xmm(dst, target, field_ty)?;
+                    }
+                }
                 IrInst::StoreFieldI32 {
                     object,
                     field_slot,
@@ -1513,6 +2442,38 @@ fn emit_function_tier2(
                     emitter.asm.mov_ri32(Reg::R8, field_slot.cast_signed());
                     emitter.load_val(Reg::R9, value, IrType::I32)?;
                     emitter.call_helper(helper_store_field_i32_off);
+                    emitter.asm.test_rr32(Reg::Rax, Reg::Rax);
+                    emitter.asm.jcc(Cond::Ne, epilogue_label);
+                }
+                IrInst::StoreFieldF32 {
+                    object,
+                    field_slot,
+                    value,
+                }
+                | IrInst::StoreFieldF64 {
+                    object,
+                    field_slot,
+                    value,
+                } => {
+                    needs_helper_fault_stub = true;
+                    let is_f64 = matches!(inst, IrInst::StoreFieldF64 { .. });
+                    let field_ty = if is_f64 { IrType::F64 } else { IrType::F32 };
+                    emitter.emit_guard_runtime_context(trap_helper_fault_label);
+
+                    emitter.load_ctx_ptr(Reg::Rcx);
+                    emitter.load_val(Reg::Rdx, object, IrType::GC_REF)?;
+                    emitter.asm.mov_ri32(Reg::R8, field_slot.cast_signed());
+                    emitter.load_xmm(Xmm::Xmm0, value, field_ty)?;
+                    if is_f64 {
+                        emitter.asm.movq_gpr_xmm(Reg::R9, Xmm::Xmm0);
+                    } else {
+                        emitter.asm.movd_gpr_xmm(Reg::R9, Xmm::Xmm0);
+                    }
+                    emitter.call_helper(if is_f64 {
+                        helper_store_field_f64_off
+                    } else {
+                        helper_store_field_f32_off
+                    });
                     emitter.asm.test_rr32(Reg::Rax, Reg::Rax);
                     emitter.asm.jcc(Cond::Ne, epilogue_label);
                 }
@@ -1659,17 +2620,44 @@ fn emit_function_tier2(
                 target,
                 fallthrough,
             } => {
-                emit_compare_values(&mut emitter, lhs, rhs, operand_ty)?;
-                emitter
-                    .asm
-                    .jcc(cond_from_branch_kind(kind), block_labels[target.0 as usize]);
+                if operand_ty.is_float() {
+                    let lhs_x = if let Some(lx) = plan.value_xmm(lhs) {
+                        lx
+                    } else {
+                        emitter.load_xmm(Xmm::Xmm0, lhs, operand_ty)?;
+                        Xmm::Xmm0
+                    };
+                    let rhs_x = if let Some(rx) = plan.value_xmm(rhs) {
+                        rx
+                    } else {
+                        emitter.load_xmm(Xmm::Xmm1, rhs, operand_ty)?;
+                        Xmm::Xmm1
+                    };
+                    emit_float_cond_br(
+                        emitter.asm,
+                        kind,
+                        lhs_x,
+                        rhs_x,
+                        operand_ty,
+                        block_labels[target.0 as usize],
+                    )?;
+                } else {
+                    emit_compare_values(&mut emitter, lhs, rhs, operand_ty)?;
+                    emitter
+                        .asm
+                        .jcc(cond_from_branch_kind(kind), block_labels[target.0 as usize]);
+                }
                 if usize::try_from(fallthrough.0).unwrap_or(usize::MAX) != next_block_id {
                     emitter.asm.jmp(block_labels[fallthrough.0 as usize]);
                 }
             }
             Terminator::Ret(ret_val) => {
                 if let Some((val, ty)) = ret_val {
-                    emitter.load_val(Reg::Rax, val, ty)?;
+                    if ty.is_float() {
+                        emitter.load_xmm(Xmm::Xmm0, val, ty)?;
+                    } else {
+                        emitter.load_val(Reg::Rax, val, ty)?;
+                    }
                 }
                 if b_idx + 1 < func.blocks.len() {
                     emitter.asm.jmp(epilogue_label);
@@ -1680,7 +2668,27 @@ fn emit_function_tier2(
 
     // --- Shared Epilogue (PE32+ SEH compliant) ---
     emitter.asm.bind_label(epilogue_label)?;
-    emitter.asm.mov_rr64(Reg::Rsp, Reg::Rbp);
+    if uses_nonvol_xmm {
+        for (i, &xmm) in plan.used_nonvolatile_xmm.iter().enumerate() {
+            let save_off_u32 = layout
+                .xmm_save_base
+                .checked_add(
+                    u32::try_from(i.saturating_mul(16))
+                        .map_err(|_| ForgeError::runtime(774, "XMM save offset overflow"))?,
+                )
+                .ok_or_else(|| ForgeError::runtime(774, "XMM save offset overflow"))?;
+            let save_off_i32 = i32::try_from(save_off_u32)
+                .map_err(|_| ForgeError::runtime(774, "XMM save offset exceeds i32::MAX"))?;
+            emitter.asm.movaps_rm(xmm, Reg::Rsp, save_off_i32);
+        }
+        if layout.frame_size > 0 {
+            let frame_i32 = i32::try_from(layout.frame_size)
+                .map_err(|_| ForgeError::runtime(774, "frame size exceeds i32::MAX"))?;
+            emitter.asm.add_ri64(Reg::Rsp, frame_i32);
+        }
+    } else {
+        emitter.asm.mov_rr64(Reg::Rsp, Reg::Rbp);
+    }
     emitter.asm.pop(Reg::Rbp);
     for &reg in plan.used_nonvolatile.iter().rev() {
         emitter.asm.pop(reg);
@@ -1781,11 +2789,63 @@ fn detect_fused_store_target(
     }
 
     match next_inst? {
-        IrInst::StoreLocal { index, value, ty } if *value == dst && !ty.is_gc_ref() => {
+        IrInst::StoreLocal { index, value, ty }
+            if *value == dst && !ty.is_gc_ref() && !ty.is_float() =>
+        {
             plan.local_reg(*index)
         }
-        IrInst::StoreArg { index, value, ty } if *value == dst && !ty.is_gc_ref() => {
+        IrInst::StoreArg { index, value, ty }
+            if *value == dst && !ty.is_gc_ref() && !ty.is_float() =>
+        {
             plan.param_reg(*index)
+        }
+        _ => None,
+    }
+}
+
+fn detect_fused_xmm_store_target(
+    inst: &IrInst,
+    next_inst: Option<&IrInst>,
+    use_counts: &[usize],
+    plan: &RegAllocPlan,
+) -> Option<Xmm> {
+    let dst = inst_dst(inst)?;
+    if use_counts.get(dst.0 as usize).copied() != Some(1) {
+        return None;
+    }
+    let fusable = matches!(
+        inst,
+        IrInst::LoadArg { ty, .. }
+            | IrInst::LoadLocal { ty, .. }
+            | IrInst::Add { ty, .. }
+            | IrInst::Sub { ty, .. }
+            | IrInst::Mul { ty, .. }
+            | IrInst::Div { ty, .. }
+            | IrInst::Rem { ty, .. }
+            | IrInst::Neg { ty, .. }
+            | IrInst::Sqrt { ty, .. }
+            | IrInst::FAbs { ty, .. }
+            if ty.is_float()
+    ) || matches!(
+        inst,
+        IrInst::ConvR4 { .. } | IrInst::ConvR8 { .. } | IrInst::ConvRUn { .. }
+    ) || matches!(
+        inst,
+        IrInst::Call {
+            return_type: Some(ty),
+            ..
+        } if ty.is_float()
+    );
+    if !fusable {
+        return None;
+    }
+
+    match next_inst? {
+        IrInst::StoreLocal { index, value, ty } if *value == dst && ty.is_float() => {
+            plan.local_xmm(*index)
+        }
+        IrInst::StoreArg { index, value, ty } if *value == dst && ty.is_float() => {
+            plan.param_xmm(*index)
         }
         _ => None,
     }

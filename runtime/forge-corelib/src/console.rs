@@ -4,6 +4,7 @@ use forge_cts::{ObjectIntrinsic, VTableTarget};
 use forge_foundation::{ForgeError, Result};
 use forge_metadata::{ElementType, MethodSig};
 
+use crate::float::{format_f32_invariant, format_f64_invariant};
 use crate::object::default_object_to_string;
 use crate::{CoreLibContext, CoreLibOutcome, CoreValue, require_arg};
 
@@ -108,6 +109,16 @@ pub(crate) fn dispatch_static(
         [ElementType::U8] => {
             let val = require_arg(args, 0)?.expect_i64("System.Console::Write(uint64)")?;
             write_text(ctx, &val.cast_unsigned().to_string(), newline)?;
+            Ok(CoreLibOutcome::Returned(None))
+        }
+        [ElementType::R4] => {
+            let val = require_arg(args, 0)?.expect_f32("System.Console::Write(float)")?;
+            write_text(ctx, &format_f32_invariant(val), newline)?;
+            Ok(CoreLibOutcome::Returned(None))
+        }
+        [ElementType::R8] => {
+            let val = require_arg(args, 0)?.expect_f64("System.Console::Write(double)")?;
+            write_text(ctx, &format_f64_invariant(val), newline)?;
             Ok(CoreLibOutcome::Returned(None))
         }
         [ElementType::Boolean] => {
