@@ -21,6 +21,12 @@
 //!   emits `401 Unauthorized` with `WWW-Authenticate: Bearer` and RFC 7807
 //!   `application/problem+json`, while [`AuthRejection::Forbidden`] emits
 //!   `403 Forbidden` with RFC 7807 JSON.
+//! - **Zero-Downtime Multi-Key Rotation:** [`Hs256KeyRing`] and [`KeyRingJwtValidator`]
+//!   emit `kid` headers on signing, accept active and retiring keys during overlap
+//!   windows, and immediately reject revoked or unknown `kid`s with `401`.
+//! - **Constant-Time API Key Authentication:** [`ApiKeyRegistry`] and [`ApiKeyRecord`]
+//!   store only SHA-256 digests, verify `X-Api-Key` headers in constant time, and
+//!   map valid non-expired keys to typed [`AuthPrincipal`]s with roles and scopes.
 //!
 //! # Examples
 //!
@@ -45,19 +51,23 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod api_key;
 pub mod base64url;
 pub mod clock;
 pub mod jwt;
+pub mod keyring;
 pub mod policy;
 
 use forge_foundation::{ErrorCode, ErrorDomain};
 
+pub use api_key::{API_KEY_HEADER, ApiKeyRecord, ApiKeyRegistry, AuthPrincipal};
 pub use base64url::{decode_base64url, encode_base64url};
 pub use clock::{AuthClock, ManualAuthClock, SystemAuthClock};
 pub use jwt::{
     Claims, Hs256Auth, JWT_ALG_HS256, JWT_TYP_JWT, Principal, TokenValidationConfig,
     extract_bearer_token,
 };
+pub use keyring::{Hs256KeyRing, KeyRingJwtValidator};
 pub use policy::{
     AuthPolicy, AuthRejection, WWW_AUTHENTICATE_BEARER, authorize_authorization_header,
     authorize_request,

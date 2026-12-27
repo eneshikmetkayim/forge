@@ -19,10 +19,12 @@ pub const JWT_ALG_HS256: &str = "HS256";
 pub const JWT_TYP_JWT: &str = "JWT";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct JwtHeader {
-    alg: String,
+pub(crate) struct JwtHeader {
+    pub(crate) alg: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    typ: Option<String>,
+    pub(crate) typ: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) kid: Option<String>,
 }
 
 /// Standard and RBAC JWT claims signed and verified by [`Hs256Auth`].
@@ -330,6 +332,7 @@ impl Hs256Auth {
         let header = JwtHeader {
             alg: JWT_ALG_HS256.to_owned(),
             typ: Some(JWT_TYP_JWT.to_owned()),
+            kid: None,
         };
         let header_json = serde_json::to_vec(&header).map_err(|err| {
             ForgeError::new(ERR_AUTH_TOKEN_ISSUE, "failed to serialize JWT header").with_source(err)
@@ -359,26 +362,7 @@ impl Hs256Auth {
     /// `iss`/`aud`.
     pub fn verify_token(&self, token: &str) -> std::result::Result<Principal, AuthRejection> {
         let (header_b64, payload_b64, sig_b64) = split_jwt_segments(token)?;
-
-        let header_bytes = decode_base64url(header_b64)
-            .map_err(|_| AuthRejection::Unauthorized("malformed JWT header encoding".to_owned()))?;
-        let header: JwtHeader = serde_json::from_slice(&header_bytes).map_err(|_| {
-            AuthRejection::Unauthorized("invalid JWT header: missing or malformed alg".to_owned())
-        })?;
-
-        if header.alg != JWT_ALG_HS256 {
-            return Err(AuthRejection::Unauthorized(format!(
-                "unsupported JWT algorithm '{}': only HS256 is permitted",
-                header.alg
-            )));
-        }
-        if let Some(ref typ) = header.typ
-            && !typ.eq_ignore_ascii_case(JWT_TYP_JWT)
-        {
-            return Err(AuthRejection::Unauthorized(format!(
-                "unsupported JWT typ '{typ}'"
-            )));
-        }
+        let _header = decode_and_validate_hs256_header(header_b64)?;
 
         let signature_bytes = decode_base64url(sig_b64).map_err(|_| {
             AuthRejection::Unauthorized("malformed JWT signature encoding".to_owned())
@@ -398,64 +382,98 @@ impl Hs256Auth {
             ));
         }
 
-        let payload_bytes = decode_base64url(payload_b64).map_err(|_| {
-            AuthRejection::Unauthorized("malformed JWT payload encoding".to_owned())
-        })?;
-        let claims: Claims = serde_json::from_slice(&payload_bytes).map_err(|_| {
-            AuthRejection::Unauthorized(
-                "invalid JWT claims payload (missing required 'sub' or 'exp')".to_owned(),
-            )
-        })?;
-
-        self.validate_claims(&claims)?;
+        let claims = decode_jwt_claims(payload_b64)?;
+        validate_jwt_claims(&claims, self.clock.as_ref(), &self.validation)?;
         Ok(Principal::from_claims(claims))
-    }
-
-    fn validate_claims(&self, claims: &Claims) -> std::result::Result<(), AuthRejection> {
-        if claims.sub.trim().is_empty() {
-            return Err(AuthRejection::Unauthorized(
-                "JWT subject claim 'sub' must not be empty".to_owned(),
-            ));
-        }
-
-        let now = self.clock.now_unix_secs();
-        let leeway = self.validation.leeway_secs;
-
-        if now >= claims.exp.saturating_add(leeway) {
-            return Err(AuthRejection::Unauthorized(
-                "JWT token has expired".to_owned(),
-            ));
-        }
-
-        if let Some(nbf) = claims.nbf
-            && now.saturating_add(leeway) < nbf
-        {
-            return Err(AuthRejection::Unauthorized(
-                "JWT token is not yet valid (nbf)".to_owned(),
-            ));
-        }
-
-        if let Some(ref expected_iss) = self.validation.expected_issuer
-            && claims.iss.as_deref() != Some(expected_iss.as_str())
-        {
-            return Err(AuthRejection::Unauthorized(
-                "JWT issuer mismatch".to_owned(),
-            ));
-        }
-
-        if let Some(ref expected_aud) = self.validation.expected_audience
-            && claims.aud.as_deref() != Some(expected_aud.as_str())
-        {
-            return Err(AuthRejection::Unauthorized(
-                "JWT audience mismatch".to_owned(),
-            ));
-        }
-
-        Ok(())
     }
 }
 
-fn split_jwt_segments(token: &str) -> std::result::Result<(&str, &str, &str), AuthRejection> {
+pub(crate) fn decode_and_validate_hs256_header(
+    header_b64: &str,
+) -> std::result::Result<JwtHeader, AuthRejection> {
+    let header_bytes = decode_base64url(header_b64)
+        .map_err(|_| AuthRejection::Unauthorized("malformed JWT header encoding".to_owned()))?;
+    let header: JwtHeader = serde_json::from_slice(&header_bytes).map_err(|_| {
+        AuthRejection::Unauthorized("invalid JWT header: missing or malformed alg".to_owned())
+    })?;
+
+    if header.alg != JWT_ALG_HS256 {
+        return Err(AuthRejection::Unauthorized(format!(
+            "unsupported JWT algorithm '{}': only HS256 is permitted",
+            header.alg
+        )));
+    }
+    if let Some(ref typ) = header.typ
+        && !typ.eq_ignore_ascii_case(JWT_TYP_JWT)
+    {
+        return Err(AuthRejection::Unauthorized(format!(
+            "unsupported JWT typ '{typ}'"
+        )));
+    }
+
+    Ok(header)
+}
+
+pub(crate) fn decode_jwt_claims(payload_b64: &str) -> std::result::Result<Claims, AuthRejection> {
+    let payload_bytes = decode_base64url(payload_b64)
+        .map_err(|_| AuthRejection::Unauthorized("malformed JWT payload encoding".to_owned()))?;
+    serde_json::from_slice(&payload_bytes).map_err(|_| {
+        AuthRejection::Unauthorized(
+            "invalid JWT claims payload (missing required 'sub' or 'exp')".to_owned(),
+        )
+    })
+}
+
+pub(crate) fn validate_jwt_claims(
+    claims: &Claims,
+    clock: &dyn AuthClock,
+    validation: &TokenValidationConfig,
+) -> std::result::Result<(), AuthRejection> {
+    if claims.sub.trim().is_empty() {
+        return Err(AuthRejection::Unauthorized(
+            "JWT subject claim 'sub' must not be empty".to_owned(),
+        ));
+    }
+
+    let now = clock.now_unix_secs();
+    let leeway = validation.leeway_secs;
+
+    if now >= claims.exp.saturating_add(leeway) {
+        return Err(AuthRejection::Unauthorized(
+            "JWT token has expired".to_owned(),
+        ));
+    }
+
+    if let Some(nbf) = claims.nbf
+        && now.saturating_add(leeway) < nbf
+    {
+        return Err(AuthRejection::Unauthorized(
+            "JWT token is not yet valid (nbf)".to_owned(),
+        ));
+    }
+
+    if let Some(ref expected_iss) = validation.expected_issuer
+        && claims.iss.as_deref() != Some(expected_iss.as_str())
+    {
+        return Err(AuthRejection::Unauthorized(
+            "JWT issuer mismatch".to_owned(),
+        ));
+    }
+
+    if let Some(ref expected_aud) = validation.expected_audience
+        && claims.aud.as_deref() != Some(expected_aud.as_str())
+    {
+        return Err(AuthRejection::Unauthorized(
+            "JWT audience mismatch".to_owned(),
+        ));
+    }
+
+    Ok(())
+}
+
+pub(crate) fn split_jwt_segments(
+    token: &str,
+) -> std::result::Result<(&str, &str, &str), AuthRejection> {
     if token.is_empty() || token.chars().any(char::is_whitespace) {
         return Err(AuthRejection::Unauthorized(
             "malformed JWT token".to_owned(),
