@@ -555,6 +555,26 @@ impl CreateTableBuilder {
         &self.table
     }
 
+    /// Returns whether `IF NOT EXISTS` creation semantics are enabled.
+    pub const fn is_if_not_exists(&self) -> bool {
+        self.if_not_exists
+    }
+
+    /// Returns the configured column definitions in declaration order.
+    pub fn column_defs(&self) -> &[ColumnDef] {
+        &self.columns
+    }
+
+    /// Returns the table-level `PRIMARY KEY` column list (empty if unset or inline).
+    pub fn primary_key_columns(&self) -> &[Identifier] {
+        &self.primary_key
+    }
+
+    /// Returns the configured [`ForeignKeyDef`] constraints.
+    pub fn foreign_key_defs(&self) -> &[ForeignKeyDef] {
+        &self.foreign_keys
+    }
+
     /// Enables dialect-appropriate `IF NOT EXISTS` creation semantics.
     #[must_use]
     pub const fn if_not_exists(mut self) -> Self {
@@ -951,6 +971,21 @@ impl DropTableBuilder {
     pub const fn with_cascade(mut self, enabled: bool) -> Self {
         self.cascade = enabled;
         self
+    }
+
+    /// Returns the validated target table [`Identifier`].
+    pub const fn table(&self) -> &Identifier {
+        &self.table
+    }
+
+    /// Returns whether `IF EXISTS` is enabled.
+    pub const fn is_if_exists(&self) -> bool {
+        self.if_exists
+    }
+
+    /// Returns whether `CASCADE` is enabled.
+    pub const fn is_cascade(&self) -> bool {
+        self.cascade
     }
 
     /// Validates options and compiles the dialect-specific `DROP TABLE` DDL.

@@ -540,25 +540,93 @@ impl QueryBuilder {
     }
 }
 
-#[derive(Debug, Clone)]
-enum Predicate {
-    Eq(ColumnRef, ParamValue),
-    Ne(ColumnRef, ParamValue),
-    Gt(ColumnRef, ParamValue),
-    Lt(ColumnRef, ParamValue),
-    In(ColumnRef, Vec<ParamValue>),
+/// A validated item in a `SELECT` projection list.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SelectProjection {
+    /// A column reference (`"col"` or `"tbl"."col"`), with an optional `AS "alias"`.
+    Column {
+        /// Validated source column reference.
+        column: ColumnRef,
+        /// Optional output column alias.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        alias: Option<Identifier>,
+    },
+    /// `COUNT(*)` with an optional `AS "alias"`.
+    CountAll {
+        /// Optional output column alias.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        alias: Option<Identifier>,
+    },
+    /// An aggregate over a validated column reference (e.g., `SUM("o"."amount") AS "total"`).
+    Aggregate {
+        /// Aggregate function to evaluate.
+        func: AggregateFunction,
+        /// Validated column argument.
+        column: ColumnRef,
+        /// Optional output column alias.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        alias: Option<Identifier>,
+    },
 }
 
-#[derive(Debug, Clone)]
-struct HavingPredicate {
-    expr: HavingExpr,
-    op: ComparisonOp,
-    value: ParamValue,
+impl SelectProjection {
+    fn format_sql(&self, dialect: SqlDialect) -> String {
+        let mut expr = match self {
+            Self::Column { column, .. } => column.quote(dialect),
+            Self::CountAll { .. } => String::from("COUNT(*)"),
+            Self::Aggregate { func, column, .. } => {
+                format!("{}({})", func.as_sql(), column.quote(dialect))
+            }
+        };
+        let alias = match self {
+            Self::Column { alias, .. }
+            | Self::CountAll { alias }
+            | Self::Aggregate { alias, .. } => alias.as_ref(),
+        };
+        if let Some(alias) = alias {
+            let _ = write!(expr, " AS {}", alias.quote(dialect));
+        }
+        expr
+    }
+}
+
+/// A validated `WHERE` predicate term evaluated in compound `AND` order.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum WherePredicate {
+    /// `column = <param>`.
+    Eq(ColumnRef, ParamValue),
+    /// `column <> <param>`.
+    Ne(ColumnRef, ParamValue),
+    /// `column > <param>`.
+    Gt(ColumnRef, ParamValue),
+    /// `column >= <param>`.
+    Gte(ColumnRef, ParamValue),
+    /// `column < <param>`.
+    Lt(ColumnRef, ParamValue),
+    /// `column <= <param>`.
+    Lte(ColumnRef, ParamValue),
+    /// `column IN (<param1>, ...)`.
+    In(ColumnRef, Vec<ParamValue>),
+    /// `column IS NULL`.
+    IsNull(ColumnRef),
+    /// `column IS NOT NULL`.
+    IsNotNull(ColumnRef),
+}
+
+/// A validated `HAVING` predicate term evaluated after `GROUP BY`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HavingClause {
+    /// Left-hand column or aggregate expression.
+    pub expr: HavingExpr,
+    /// Comparison operator.
+    pub op: ComparisonOp,
+    /// Bound comparison value.
+    pub value: ParamValue,
 }
 
 fn append_where_clause(
     dialect: SqlDialect,
-    predicates: Vec<Predicate>,
+    predicates: Vec<WherePredicate>,
     sql: &mut String,
     params: &mut Vec<ParamValue>,
 ) -> Result<()> {
@@ -572,27 +640,37 @@ fn append_where_clause(
             sql.push_str(" AND ");
         }
         match pred {
-            Predicate::Eq(col, val) => {
+            WherePredicate::Eq(col, val) => {
                 params.push(val);
                 let ph = dialect.placeholder(params.len());
                 let _ = write!(sql, "{} = {ph}", col.quote(dialect));
             }
-            Predicate::Ne(col, val) => {
+            WherePredicate::Ne(col, val) => {
                 params.push(val);
                 let ph = dialect.placeholder(params.len());
                 let _ = write!(sql, "{} <> {ph}", col.quote(dialect));
             }
-            Predicate::Gt(col, val) => {
+            WherePredicate::Gt(col, val) => {
                 params.push(val);
                 let ph = dialect.placeholder(params.len());
                 let _ = write!(sql, "{} > {ph}", col.quote(dialect));
             }
-            Predicate::Lt(col, val) => {
+            WherePredicate::Gte(col, val) => {
+                params.push(val);
+                let ph = dialect.placeholder(params.len());
+                let _ = write!(sql, "{} >= {ph}", col.quote(dialect));
+            }
+            WherePredicate::Lt(col, val) => {
                 params.push(val);
                 let ph = dialect.placeholder(params.len());
                 let _ = write!(sql, "{} < {ph}", col.quote(dialect));
             }
-            Predicate::In(col, vals) => {
+            WherePredicate::Lte(col, val) => {
+                params.push(val);
+                let ph = dialect.placeholder(params.len());
+                let _ = write!(sql, "{} <= {ph}", col.quote(dialect));
+            }
+            WherePredicate::In(col, vals) => {
                 if vals.is_empty() {
                     return Err(ForgeError::new(
                         ERR_DATA_INVALID_QUERY,
@@ -611,6 +689,12 @@ fn append_where_clause(
                     col.quote(dialect),
                     placeholders.join(", ")
                 );
+            }
+            WherePredicate::IsNull(col) => {
+                let _ = write!(sql, "{} IS NULL", col.quote(dialect));
+            }
+            WherePredicate::IsNotNull(col) => {
+                let _ = write!(sql, "{} IS NOT NULL", col.quote(dialect));
             }
         }
     }
@@ -634,11 +718,11 @@ pub struct SelectBuilder {
     dialect: SqlDialect,
     table: Identifier,
     table_alias: Option<Identifier>,
-    columns: Vec<ColumnRef>,
+    columns: Vec<SelectProjection>,
     joins: Vec<JoinClause>,
-    predicates: Vec<Predicate>,
+    predicates: Vec<WherePredicate>,
     group_by: Vec<ColumnRef>,
-    having: Vec<HavingPredicate>,
+    having: Vec<HavingClause>,
     order_by: Vec<(ColumnRef, SortDirection)>,
     limit: Option<LimitOffsetValue>,
     offset: Option<LimitOffsetValue>,
@@ -655,7 +739,43 @@ impl SelectBuilder {
     /// Adds a single projected column (`Identifier` or qualified [`ColumnRef`]) to the `SELECT` list.
     #[must_use]
     pub fn column(mut self, col: impl Into<ColumnRef>) -> Self {
-        self.columns.push(col.into());
+        self.columns.push(SelectProjection::Column {
+            column: col.into(),
+            alias: None,
+        });
+        self
+    }
+
+    /// Adds a single projected column with an output alias (`AS "alias"`).
+    #[must_use]
+    pub fn column_as(mut self, col: impl Into<ColumnRef>, alias: Identifier) -> Self {
+        self.columns.push(SelectProjection::Column {
+            column: col.into(),
+            alias: Some(alias),
+        });
+        self
+    }
+
+    /// Adds a `COUNT(*)` projection with an optional output alias.
+    #[must_use]
+    pub fn select_count_all(mut self, alias: Option<Identifier>) -> Self {
+        self.columns.push(SelectProjection::CountAll { alias });
+        self
+    }
+
+    /// Adds an aggregate projection (e.g., `SUM("amount") AS "total"`).
+    #[must_use]
+    pub fn select_aggregate(
+        mut self,
+        func: AggregateFunction,
+        col: impl Into<ColumnRef>,
+        alias: Option<Identifier>,
+    ) -> Self {
+        self.columns.push(SelectProjection::Aggregate {
+            func,
+            column: col.into(),
+            alias,
+        });
         self
     }
 
@@ -665,7 +785,11 @@ impl SelectBuilder {
     where
         C: Into<ColumnRef>,
     {
-        self.columns.extend(cols.into_iter().map(Into::into));
+        self.columns
+            .extend(cols.into_iter().map(|c| SelectProjection::Column {
+                column: c.into(),
+                alias: None,
+            }));
         self
     }
 
@@ -719,7 +843,7 @@ impl SelectBuilder {
     #[must_use]
     pub fn where_eq(mut self, col: impl Into<ColumnRef>, value: impl Into<ParamValue>) -> Self {
         self.predicates
-            .push(Predicate::Eq(col.into(), value.into()));
+            .push(WherePredicate::Eq(col.into(), value.into()));
         self
     }
 
@@ -727,7 +851,7 @@ impl SelectBuilder {
     #[must_use]
     pub fn where_ne(mut self, col: impl Into<ColumnRef>, value: impl Into<ParamValue>) -> Self {
         self.predicates
-            .push(Predicate::Ne(col.into(), value.into()));
+            .push(WherePredicate::Ne(col.into(), value.into()));
         self
     }
 
@@ -735,7 +859,15 @@ impl SelectBuilder {
     #[must_use]
     pub fn where_gt(mut self, col: impl Into<ColumnRef>, value: impl Into<ParamValue>) -> Self {
         self.predicates
-            .push(Predicate::Gt(col.into(), value.into()));
+            .push(WherePredicate::Gt(col.into(), value.into()));
+        self
+    }
+
+    /// Adds a `column >= <param>` predicate.
+    #[must_use]
+    pub fn where_gte(mut self, col: impl Into<ColumnRef>, value: impl Into<ParamValue>) -> Self {
+        self.predicates
+            .push(WherePredicate::Gte(col.into(), value.into()));
         self
     }
 
@@ -743,7 +875,15 @@ impl SelectBuilder {
     #[must_use]
     pub fn where_lt(mut self, col: impl Into<ColumnRef>, value: impl Into<ParamValue>) -> Self {
         self.predicates
-            .push(Predicate::Lt(col.into(), value.into()));
+            .push(WherePredicate::Lt(col.into(), value.into()));
+        self
+    }
+
+    /// Adds a `column <= <param>` predicate.
+    #[must_use]
+    pub fn where_lte(mut self, col: impl Into<ColumnRef>, value: impl Into<ParamValue>) -> Self {
+        self.predicates
+            .push(WherePredicate::Lte(col.into(), value.into()));
         self
     }
 
@@ -759,7 +899,21 @@ impl SelectBuilder {
         values: impl IntoIterator<Item = ParamValue>,
     ) -> Self {
         self.predicates
-            .push(Predicate::In(col.into(), values.into_iter().collect()));
+            .push(WherePredicate::In(col.into(), values.into_iter().collect()));
+        self
+    }
+
+    /// Adds a `column IS NULL` predicate.
+    #[must_use]
+    pub fn where_is_null(mut self, col: impl Into<ColumnRef>) -> Self {
+        self.predicates.push(WherePredicate::IsNull(col.into()));
+        self
+    }
+
+    /// Adds a `column IS NOT NULL` predicate.
+    #[must_use]
+    pub fn where_is_not_null(mut self, col: impl Into<ColumnRef>) -> Self {
+        self.predicates.push(WherePredicate::IsNotNull(col.into()));
         self
     }
 
@@ -790,7 +944,7 @@ impl SelectBuilder {
         op: ComparisonOp,
         value: impl Into<ParamValue>,
     ) -> Self {
-        self.having.push(HavingPredicate {
+        self.having.push(HavingClause {
             expr: expr.into(),
             op,
             value: value.into(),
@@ -893,7 +1047,7 @@ impl SelectBuilder {
         } else {
             self.columns
                 .iter()
-                .map(|c| c.quote(dialect))
+                .map(|c| c.format_sql(dialect))
                 .collect::<Vec<_>>()
                 .join(", ")
         };
@@ -968,6 +1122,64 @@ impl SelectBuilder {
         );
 
         Ok(BuiltQuery { sql, params })
+    }
+
+    pub(crate) const fn table_ref(&self) -> &Identifier {
+        &self.table
+    }
+
+    pub(crate) const fn table_alias_ref(&self) -> Option<&Identifier> {
+        self.table_alias.as_ref()
+    }
+
+    pub(crate) fn projection_list(&self) -> &[SelectProjection] {
+        &self.columns
+    }
+
+    pub(crate) fn join_list(&self) -> &[JoinClause] {
+        &self.joins
+    }
+
+    pub(crate) fn predicate_list(&self) -> &[WherePredicate] {
+        &self.predicates
+    }
+
+    pub(crate) fn group_by_list(&self) -> &[ColumnRef] {
+        &self.group_by
+    }
+
+    pub(crate) fn having_list(&self) -> &[HavingClause] {
+        &self.having
+    }
+
+    pub(crate) fn order_by_list(&self) -> &[(ColumnRef, SortDirection)] {
+        &self.order_by
+    }
+
+    pub(crate) fn limit_u64(&self) -> Result<Option<u64>> {
+        match self.limit {
+            None => Ok(None),
+            Some(LimitOffsetValue::Literal(v)) => Ok(Some(v)),
+            Some(LimitOffsetValue::Param(v)) => u64::try_from(v).map(Some).map_err(|_| {
+                ForgeError::new(
+                    ERR_DATA_INVALID_QUERY,
+                    "SELECT LIMIT parameter must be non-negative",
+                )
+            }),
+        }
+    }
+
+    pub(crate) fn offset_u64(&self) -> Result<Option<u64>> {
+        match self.offset {
+            None => Ok(None),
+            Some(LimitOffsetValue::Literal(v)) => Ok(Some(v)),
+            Some(LimitOffsetValue::Param(v)) => u64::try_from(v).map(Some).map_err(|_| {
+                ForgeError::new(
+                    ERR_DATA_INVALID_QUERY,
+                    "SELECT OFFSET parameter must be non-negative",
+                )
+            }),
+        }
     }
 }
 
@@ -1111,7 +1323,7 @@ pub struct UpdateBuilder {
     dialect: SqlDialect,
     table: Identifier,
     assignments: Vec<(Identifier, ParamValue)>,
-    predicates: Vec<Predicate>,
+    predicates: Vec<WherePredicate>,
 }
 
 impl UpdateBuilder {
@@ -1125,32 +1337,40 @@ impl UpdateBuilder {
     /// Adds a `column = <param>` predicate.
     #[must_use]
     pub fn where_eq(mut self, col: Identifier, value: impl Into<ParamValue>) -> Self {
-        self.predicates
-            .push(Predicate::Eq(ColumnRef::unqualified(col), value.into()));
+        self.predicates.push(WherePredicate::Eq(
+            ColumnRef::unqualified(col),
+            value.into(),
+        ));
         self
     }
 
     /// Adds a `column <> <param>` predicate.
     #[must_use]
     pub fn where_ne(mut self, col: Identifier, value: impl Into<ParamValue>) -> Self {
-        self.predicates
-            .push(Predicate::Ne(ColumnRef::unqualified(col), value.into()));
+        self.predicates.push(WherePredicate::Ne(
+            ColumnRef::unqualified(col),
+            value.into(),
+        ));
         self
     }
 
     /// Adds a `column > <param>` predicate.
     #[must_use]
     pub fn where_gt(mut self, col: Identifier, value: impl Into<ParamValue>) -> Self {
-        self.predicates
-            .push(Predicate::Gt(ColumnRef::unqualified(col), value.into()));
+        self.predicates.push(WherePredicate::Gt(
+            ColumnRef::unqualified(col),
+            value.into(),
+        ));
         self
     }
 
     /// Adds a `column < <param>` predicate.
     #[must_use]
     pub fn where_lt(mut self, col: Identifier, value: impl Into<ParamValue>) -> Self {
-        self.predicates
-            .push(Predicate::Lt(ColumnRef::unqualified(col), value.into()));
+        self.predicates.push(WherePredicate::Lt(
+            ColumnRef::unqualified(col),
+            value.into(),
+        ));
         self
     }
 
@@ -1161,7 +1381,7 @@ impl UpdateBuilder {
         col: Identifier,
         values: impl IntoIterator<Item = ParamValue>,
     ) -> Self {
-        self.predicates.push(Predicate::In(
+        self.predicates.push(WherePredicate::In(
             ColumnRef::unqualified(col),
             values.into_iter().collect(),
         ));
@@ -1216,39 +1436,47 @@ impl UpdateBuilder {
 pub struct DeleteBuilder {
     dialect: SqlDialect,
     table: Identifier,
-    predicates: Vec<Predicate>,
+    predicates: Vec<WherePredicate>,
 }
 
 impl DeleteBuilder {
     /// Adds a `column = <param>` predicate.
     #[must_use]
     pub fn where_eq(mut self, col: Identifier, value: impl Into<ParamValue>) -> Self {
-        self.predicates
-            .push(Predicate::Eq(ColumnRef::unqualified(col), value.into()));
+        self.predicates.push(WherePredicate::Eq(
+            ColumnRef::unqualified(col),
+            value.into(),
+        ));
         self
     }
 
     /// Adds a `column <> <param>` predicate.
     #[must_use]
     pub fn where_ne(mut self, col: Identifier, value: impl Into<ParamValue>) -> Self {
-        self.predicates
-            .push(Predicate::Ne(ColumnRef::unqualified(col), value.into()));
+        self.predicates.push(WherePredicate::Ne(
+            ColumnRef::unqualified(col),
+            value.into(),
+        ));
         self
     }
 
     /// Adds a `column > <param>` predicate.
     #[must_use]
     pub fn where_gt(mut self, col: Identifier, value: impl Into<ParamValue>) -> Self {
-        self.predicates
-            .push(Predicate::Gt(ColumnRef::unqualified(col), value.into()));
+        self.predicates.push(WherePredicate::Gt(
+            ColumnRef::unqualified(col),
+            value.into(),
+        ));
         self
     }
 
     /// Adds a `column < <param>` predicate.
     #[must_use]
     pub fn where_lt(mut self, col: Identifier, value: impl Into<ParamValue>) -> Self {
-        self.predicates
-            .push(Predicate::Lt(ColumnRef::unqualified(col), value.into()));
+        self.predicates.push(WherePredicate::Lt(
+            ColumnRef::unqualified(col),
+            value.into(),
+        ));
         self
     }
 
@@ -1259,7 +1487,7 @@ impl DeleteBuilder {
         col: Identifier,
         values: impl IntoIterator<Item = ParamValue>,
     ) -> Self {
-        self.predicates.push(Predicate::In(
+        self.predicates.push(WherePredicate::In(
             ColumnRef::unqualified(col),
             values.into_iter().collect(),
         ));
