@@ -10,8 +10,10 @@ use crate::datetime::{format_datetime, format_timespan};
 use crate::decimal::ForgeDecimal;
 use crate::float::{format_f32_invariant, format_f64_invariant};
 use crate::guid::{format_guid, hash_guid};
+use crate::index_range::{format_index_to_string, format_range_to_string, index_raw_value};
 use crate::interpolated::format_enum_by_type_id;
 use crate::json::format_json_element_to_string;
+use crate::memory::{format_memory_to_string, hash_memory_view};
 use crate::net::{format_ip_address, format_ip_endpoint, ip_addresses_equal, ip_endpoints_equal};
 use crate::nullable::format_nullable_inner;
 use crate::span::format_span_to_string;
@@ -75,9 +77,39 @@ pub fn default_object_to_string(ctx: &mut CoreLibContext<'_>, receiver: GcRef) -
                 let ks = format_core_value_to_string(ctx, CoreValue::from_managed(k))?;
                 let vs = format_core_value_to_string(ctx, CoreValue::from_managed(v))?;
                 format!("[{ks}, {vs}]")
+            } else if desc.generic_def == Some(TypeId::VALUE_TUPLE_2) && fields.len() == 2 {
+                let a = fields[0];
+                let b = fields[1];
+                let s1 = format_core_value_to_string(ctx, CoreValue::from_managed(a))?;
+                let s2 = format_core_value_to_string(ctx, CoreValue::from_managed(b))?;
+                format!("({s1}, {s2})")
             } else {
                 desc.full_name.clone()
             }
+        }
+        HeapObject::Index { value, from_end } => format_index_to_string(*value, *from_end),
+        HeapObject::Range {
+            start_value,
+            start_from_end,
+            end_value,
+            end_from_end,
+        } => format_range_to_string(*start_value, *start_from_end, *end_value, *end_from_end),
+        HeapObject::Memory {
+            type_id,
+            is_readonly,
+            backing,
+            offset,
+            length,
+            ..
+        } => {
+            let elem_type = ctx
+                .types
+                .get(*type_id)?
+                .generic_type_args
+                .first()
+                .cloned()
+                .unwrap_or(ElementType::Object);
+            format_memory_to_string(ctx, *is_readonly, &elem_type, *backing, *offset, *length)?
         }
         HeapObject::Span {
             type_id,
@@ -104,6 +136,14 @@ pub fn default_object_to_string(ctx: &mut CoreLibContext<'_>, receiver: GcRef) -
         | HeapObject::Stack { type_id, .. }
         | HeapObject::ConcurrentDictionary { type_id, .. }
         | HeapObject::PriorityQueue { type_id, .. }
+        | HeapObject::ArraySegment { type_id, .. }
+        | HeapObject::ArrayPool { type_id, .. }
+        | HeapObject::ImmutableArray { type_id, .. }
+        | HeapObject::ImmutableArrayBuilder { type_id, .. }
+        | HeapObject::ImmutableList { type_id, .. }
+        | HeapObject::ImmutableListBuilder { type_id, .. }
+        | HeapObject::ImmutableDictionary { type_id, .. }
+        | HeapObject::ImmutableDictionaryBuilder { type_id, .. }
         | HeapObject::Task { type_id, .. }
         | HeapObject::Enumerator { type_id, .. }
         | HeapObject::LinqSequence { type_id, .. } => ctx.types.get(*type_id)?.full_name.clone(),
@@ -454,6 +494,48 @@ fn managed_values_equal_impl(
                     Ok(HeapObject::JsonWriterOptions { indented: i2 }),
                 ) => i1 == i2,
                 (
+                    Ok(HeapObject::Index {
+                        value: v1,
+                        from_end: f1,
+                    }),
+                    Ok(HeapObject::Index {
+                        value: v2,
+                        from_end: f2,
+                    }),
+                ) => v1 == v2 && f1 == f2,
+                (
+                    Ok(HeapObject::Range {
+                        start_value: sv1,
+                        start_from_end: sf1,
+                        end_value: ev1,
+                        end_from_end: ef1,
+                    }),
+                    Ok(HeapObject::Range {
+                        start_value: sv2,
+                        start_from_end: sf2,
+                        end_value: ev2,
+                        end_from_end: ef2,
+                    }),
+                ) => sv1 == sv2 && sf1 == sf2 && ev1 == ev2 && ef1 == ef2,
+                (
+                    Ok(HeapObject::Memory {
+                        backing: b1,
+                        offset: o1,
+                        length: l1,
+                        ..
+                    }),
+                    Ok(HeapObject::Memory {
+                        backing: b2,
+                        offset: o2,
+                        length: l2,
+                        ..
+                    }),
+                ) => b1 == b2 && o1 == o2 && l1 == l2,
+                (
+                    Ok(HeapObject::ImmutableArray { backing: b1, .. }),
+                    Ok(HeapObject::ImmutableArray { backing: b2, .. }),
+                ) => b1 == b2,
+                (
                     Ok(HeapObject::Instance {
                         type_id: t1,
                         fields: f1,
@@ -538,6 +620,21 @@ fn managed_value_hash_code_depth(
                 (*ticks as i32) ^ ((*ticks >> 32) as i32)
             }
             Ok(HeapObject::Guid { bytes }) => hash_guid(*bytes),
+            Ok(HeapObject::Index { value, from_end }) => index_raw_value(*value, *from_end),
+            Ok(HeapObject::Range {
+                start_value,
+                start_from_end,
+                end_value,
+                end_from_end,
+            }) => index_raw_value(*start_value, *start_from_end)
+                .wrapping_mul(31)
+                .wrapping_add(index_raw_value(*end_value, *end_from_end)),
+            Ok(HeapObject::Memory {
+                backing,
+                offset,
+                length,
+                ..
+            }) => hash_memory_view(*backing, *offset, *length),
             Ok(HeapObject::Nullable {
                 has_value, value, ..
             }) => {

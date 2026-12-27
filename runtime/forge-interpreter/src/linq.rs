@@ -135,6 +135,54 @@ pub enum TerminalState {
         /// Accumulated `(key, value)` entries.
         entries: Vec<(ManagedValue, ManagedValue)>,
     },
+    /// `ImmutableArray.ToImmutableArray` / `ImmutableArray.CreateRange` / `ImmutableArray<T>.AddRange`.
+    ToImmutableArray {
+        /// Closed `ImmutableArray<T>` runtime [`TypeId`].
+        imm_array_type_id: TypeId,
+        /// Element type `T`.
+        elem_type: ElementType,
+        /// Element kind for the backing array.
+        elem_kind: ArrayElementKind,
+        /// Accumulated items (may be pre-seeded for `AddRange`).
+        items: Vec<ManagedValue>,
+    },
+    /// `ImmutableList.ToImmutableList` / `ImmutableList.CreateRange` / `ImmutableList<T>.AddRange`.
+    ToImmutableList {
+        /// Closed `ImmutableList<T>` runtime [`TypeId`].
+        imm_list_type_id: TypeId,
+        /// Element type `T`.
+        elem_type: ElementType,
+        /// Element kind for the immutable list.
+        elem_kind: ArrayElementKind,
+        /// Accumulated items (may be pre-seeded for `AddRange`).
+        items: Vec<ManagedValue>,
+    },
+    /// `ImmutableDictionary.ToImmutableDictionary` / `ImmutableDictionary.CreateRange`.
+    ToImmutableDictionary {
+        /// Closed `ImmutableDictionary<TKey, TValue>` runtime [`TypeId`].
+        imm_dict_type_id: TypeId,
+        /// Key element type.
+        key_type: ElementType,
+        /// Value element type.
+        val_type: ElementType,
+        /// Optional key selector delegate (`None` when source yields `KeyValuePair<K, V>`).
+        key_selector: Option<GcRef>,
+        /// Optional element selector delegate `Func<TSource, TElement>`.
+        elem_selector: Option<GcRef>,
+        /// Optional `IEqualityComparer<TKey>` handle.
+        comparer: Option<GcRef>,
+        /// Accumulated `(key, value)` entries.
+        entries: Vec<(ManagedValue, ManagedValue)>,
+    },
+    /// `ImmutableArray<T>.Builder.AddRange(IEnumerable<T>)` / `ImmutableList<T>.Builder.AddRange(IEnumerable<T>)`.
+    ImmutableBuilderAddRange {
+        /// Target builder handle (`ImmutableArrayBuilder` or `ImmutableListBuilder`).
+        builder_ref: GcRef,
+        /// Element type `T`.
+        elem_type: ElementType,
+        /// Accumulated items to append.
+        items: Vec<ManagedValue>,
+    },
     /// `First` / `FirstOrDefault`.
     First {
         /// Whether to throw `InvalidOperationException` on empty/no match.
@@ -259,10 +307,47 @@ impl TerminalState {
         match self {
             Self::ToList { items, .. }
             | Self::ToArray { items, .. }
+            | Self::ToImmutableArray { items, .. }
+            | Self::ToImmutableList { items, .. }
             | Self::ToQueue { items, .. }
             | Self::ToStack { items, .. }
             | Self::StringJoin { items, .. } => {
                 for v in items {
+                    if let ManagedValue::Object(r) = v {
+                        out.push(*r);
+                    }
+                }
+            }
+            Self::ImmutableBuilderAddRange {
+                builder_ref, items, ..
+            } => {
+                out.push(*builder_ref);
+                for v in items {
+                    if let ManagedValue::Object(r) = v {
+                        out.push(*r);
+                    }
+                }
+            }
+            Self::ToImmutableDictionary {
+                key_selector,
+                elem_selector,
+                comparer,
+                entries,
+                ..
+            } => {
+                if let Some(ks) = key_selector {
+                    out.push(*ks);
+                }
+                if let Some(es) = elem_selector {
+                    out.push(*es);
+                }
+                if let Some(cmp) = comparer {
+                    out.push(*cmp);
+                }
+                for (k, v) in entries {
+                    if let ManagedValue::Object(r) = k {
+                        out.push(*r);
+                    }
                     if let ManagedValue::Object(r) = v {
                         out.push(*r);
                     }
@@ -1042,6 +1127,11 @@ fn start_get_enumerator_step(
         | HeapObject::HashSet { .. }
         | HeapObject::Queue { .. }
         | HeapObject::Stack { .. }
+        | HeapObject::ImmutableArray { .. }
+        | HeapObject::ImmutableArrayBuilder { .. }
+        | HeapObject::ImmutableList { .. }
+        | HeapObject::ImmutableListBuilder { .. }
+        | HeapObject::ArraySegment { .. }
         | HeapObject::RegexMatchCollection { .. } => {
             let enum_ref = host.heap_mut().alloc_enumerator(
                 TypeId::LINQ_ENUMERATOR,
@@ -1055,7 +1145,9 @@ fn start_get_enumerator_step(
                 Value::ObjectRef(enum_ref),
             ))));
         }
-        HeapObject::Dictionary { type_id, .. } => {
+        HeapObject::Dictionary { type_id, .. }
+        | HeapObject::ImmutableDictionary { type_id, .. }
+        | HeapObject::ImmutableDictionaryBuilder { type_id, .. } => {
             let dict_ty = *type_id;
             let kvp_type_id = host.resolve_kvp_type_for_dictionary(dict_ty)?;
             let enum_ref = host.heap_mut().alloc_enumerator(
@@ -1322,8 +1414,35 @@ fn start_pull_next_step(
     match kind_clone {
         EnumeratorKind::Collection { source, index, .. } => {
             let next_item = match host.heap().get(source)? {
-                HeapObject::List { items, .. } | HeapObject::HashSet { items, .. } => {
-                    items.get(index).copied()
+                HeapObject::List { items, .. }
+                | HeapObject::HashSet { items, .. }
+                | HeapObject::ImmutableArrayBuilder { items, .. }
+                | HeapObject::ImmutableList { items, .. }
+                | HeapObject::ImmutableListBuilder { items, .. } => items.get(index).copied(),
+                HeapObject::ImmutableArray { backing, .. } => match *backing {
+                    Some(arr_ref) => {
+                        if let HeapObject::Array { elements, .. } = host.heap().get(arr_ref)? {
+                            elements.get(index)
+                        } else {
+                            None
+                        }
+                    }
+                    None => None,
+                },
+                HeapObject::ArraySegment {
+                    array,
+                    offset,
+                    count,
+                    ..
+                } => {
+                    if index < *count
+                        && let Some(arr_ref) = *array
+                        && let HeapObject::Array { elements, .. } = host.heap().get(arr_ref)?
+                    {
+                        elements.get(*offset + index)
+                    } else {
+                        None
+                    }
                 }
                 HeapObject::Array { elements, .. } => elements.get(index),
                 HeapObject::Queue { items, .. } => items.get(index).copied(),
@@ -1368,7 +1487,14 @@ fn start_pull_next_step(
             index,
             ..
         } => {
-            let entry = host.heap().dictionary_entries(dict)?.get(index).copied();
+            let entry = match host.heap().get(dict)? {
+                HeapObject::Dictionary { entries, .. }
+                | HeapObject::ImmutableDictionary { entries, .. }
+                | HeapObject::ImmutableDictionaryBuilder { entries, .. } => {
+                    entries.get(index).copied()
+                }
+                _ => host.heap().dictionary_entries(dict)?.get(index).copied(),
+            };
             if let Some((k, v)) = entry {
                 let kvp_ref = host.heap_mut().alloc_instance(kvp_type_id, vec![k, v])?;
                 let mv = ManagedValue::Object(kvp_ref);
@@ -1392,7 +1518,14 @@ fn start_pull_next_step(
             index,
             ..
         } => {
-            let entry = host.heap().dictionary_entries(dict)?.get(index).copied();
+            let entry = match host.heap().get(dict)? {
+                HeapObject::Dictionary { entries, .. }
+                | HeapObject::ImmutableDictionary { entries, .. }
+                | HeapObject::ImmutableDictionaryBuilder { entries, .. } => {
+                    entries.get(index).copied()
+                }
+                _ => host.heap().dictionary_entries(dict)?.get(index).copied(),
+            };
             if let Some((k, v)) = entry {
                 let mv = if is_values { v } else { k };
                 if let EnumeratorKind::DictionaryProjection {
@@ -2866,6 +2999,13 @@ fn handle_continuation(
                         comparer,
                         entries,
                         ..
+                    }
+                    | TerminalState::ToImmutableDictionary {
+                        key_type,
+                        elem_selector,
+                        comparer,
+                        entries,
+                        ..
                     } => {
                         let k =
                             coerce_managed_for_type(value_to_managed_generic(key_val), key_type)?;
@@ -2907,6 +3047,9 @@ fn handle_continuation(
                 } else {
                     if let TerminalState::ToDictionary {
                         val_type, entries, ..
+                    }
+                    | TerminalState::ToImmutableDictionary {
+                        val_type, entries, ..
                     } = &mut state
                     {
                         let v = coerce_managed_for_type(item, val_type)?;
@@ -2929,6 +3072,9 @@ fn handle_continuation(
             LinqSignal::CallReturn(opt) => {
                 let raw_v = opt.map_or(ManagedValue::Null, value_to_managed_generic);
                 if let TerminalState::ToDictionary {
+                    val_type, entries, ..
+                }
+                | TerminalState::ToImmutableDictionary {
                     val_type, entries, ..
                 } = &mut state
                 {
@@ -3028,6 +3174,15 @@ fn handle_terminal_item(
         | TerminalState::ToArray {
             elem_type, items, ..
         }
+        | TerminalState::ToImmutableArray {
+            elem_type, items, ..
+        }
+        | TerminalState::ToImmutableList {
+            elem_type, items, ..
+        }
+        | TerminalState::ImmutableBuilderAddRange {
+            elem_type, items, ..
+        }
         | TerminalState::ToHashSet {
             elem_type, items, ..
         }
@@ -3060,6 +3215,59 @@ fn handle_terminal_item(
                 args: vec![Value::from_managed(item)],
                 task: owned_task,
             }))
+        }
+        TerminalState::ToImmutableDictionary {
+            key_selector,
+            key_type,
+            val_type,
+            comparer,
+            entries,
+            ..
+        } => {
+            if let Some(ks) = *key_selector {
+                task.stack.push(LinqCont::TerminalDictKey {
+                    state,
+                    enum_ref,
+                    item,
+                });
+                let owned_task = core::mem::replace(task, LinqTask { stack: Vec::new() });
+                return Ok(StepProgress::Action(LinqAction::InvokeDelegate {
+                    delegate_ref: ks,
+                    args: vec![Value::from_managed(item)],
+                    task: owned_task,
+                }));
+            }
+            // Source yields `KeyValuePair<K, V>`.
+            let (raw_k, raw_v) = match item {
+                ManagedValue::Object(r) => {
+                    (host.heap().get_field(r, 0)?, host.heap().get_field(r, 1)?)
+                }
+                _ => {
+                    return Err(ForgeError::runtime(
+                        509,
+                        "ImmutableDictionary.CreateRange expected KeyValuePair<K, V> elements",
+                    ));
+                }
+            };
+            if raw_k.is_null() {
+                return dispose_and_throw(
+                    task,
+                    enum_ref,
+                    BuiltInExceptionKind::ArgumentNullException,
+                    Some(String::from("Value cannot be null. (Parameter 'key')")),
+                );
+            }
+            let k = coerce_managed_for_type(raw_k, key_type)?;
+            let v = coerce_managed_for_type(raw_v, val_type)?;
+            if let Some(idx) = entries.iter().position(|&(ek, _)| {
+                managed_values_equal_with_comparer(host.heap(), host.types(), *comparer, ek, k)
+            }) {
+                entries[idx].1 = v;
+            } else {
+                entries.push((k, v));
+            }
+            task.stack.push(LinqCont::TerminalStep { state, enum_ref });
+            Ok(StepProgress::Recurse(DriveStart::PullNext(enum_ref)))
         }
         TerminalState::First {
             predicate: Some(p), ..
@@ -3649,6 +3857,82 @@ fn finish_terminal_on_end(
                 enum_ref,
                 Some(Value::ObjectRef(dict_ref)),
             ))
+        }
+        TerminalState::ToImmutableArray {
+            imm_array_type_id,
+            elem_kind,
+            items,
+            ..
+        } => {
+            let arr_ref = host
+                .heap_mut()
+                .alloc_array_with_elements(elem_kind, items)?;
+            let imm_ref = host.heap_mut().alloc_immutable_array(
+                imm_array_type_id,
+                elem_kind,
+                Some(arr_ref),
+            )?;
+            Ok(dispose_and_return(
+                task,
+                enum_ref,
+                Some(Value::ObjectRef(imm_ref)),
+            ))
+        }
+        TerminalState::ToImmutableList {
+            imm_list_type_id,
+            elem_kind,
+            items,
+            ..
+        } => {
+            let imm_ref =
+                host.heap_mut()
+                    .alloc_immutable_list(imm_list_type_id, elem_kind, items)?;
+            Ok(dispose_and_return(
+                task,
+                enum_ref,
+                Some(Value::ObjectRef(imm_ref)),
+            ))
+        }
+        TerminalState::ToImmutableDictionary {
+            imm_dict_type_id,
+            comparer,
+            entries,
+            ..
+        } => {
+            let imm_ref =
+                host.heap_mut()
+                    .alloc_immutable_dictionary(imm_dict_type_id, comparer, entries)?;
+            Ok(dispose_and_return(
+                task,
+                enum_ref,
+                Some(Value::ObjectRef(imm_ref)),
+            ))
+        }
+        TerminalState::ImmutableBuilderAddRange {
+            builder_ref, items, ..
+        } => {
+            match host.heap_mut().get_mut(builder_ref)? {
+                HeapObject::ImmutableArrayBuilder {
+                    items: dst,
+                    capacity,
+                    ..
+                } => {
+                    dst.extend(items);
+                    if dst.len() > *capacity {
+                        *capacity = dst.len().next_power_of_two().max(8);
+                    }
+                }
+                HeapObject::ImmutableListBuilder { items: dst, .. } => {
+                    dst.extend(items);
+                }
+                _ => {
+                    return Err(ForgeError::runtime(
+                        506,
+                        "expected ImmutableArrayBuilder or ImmutableListBuilder in AddRange",
+                    ));
+                }
+            }
+            Ok(dispose_and_return(task, enum_ref, None))
         }
         TerminalState::First {
             require_match,

@@ -446,8 +446,46 @@ impl TypeId {
     pub const JSON_IGNORE_ATTRIBUTE: Self = Self(217);
     /// Built-in runtime type identifier for open generic `System.Collections.Generic.PriorityQueue<TElement, TPriority>`.
     pub const PRIORITY_QUEUE: Self = Self(218);
+    /// Built-in runtime type identifier for `System.Index`.
+    pub const INDEX: Self = Self(219);
+    /// Built-in runtime type identifier for `System.Range`.
+    pub const RANGE: Self = Self(220);
+    /// Built-in runtime type identifier for open generic `System.ValueTuple<T1, T2>`.
+    pub const VALUE_TUPLE_2: Self = Self(221);
+    /// Built-in runtime type identifier for open generic `System.Memory<T>`.
+    pub const MEMORY_OF_T: Self = Self(222);
+    /// Built-in runtime type identifier for open generic `System.ReadOnlyMemory<T>`.
+    pub const READONLY_MEMORY_OF_T: Self = Self(223);
+    /// Built-in runtime type identifier for open generic `System.ArraySegment<T>`.
+    pub const ARRAY_SEGMENT_OF_T: Self = Self(224);
+    /// Built-in runtime type identifier for open generic `System.Buffers.ArrayPool<T>`.
+    pub const ARRAY_POOL_OF_T: Self = Self(225);
+    /// Built-in runtime type identifier for open generic `System.Collections.Immutable.ImmutableArray<T>`.
+    pub const IMMUTABLE_ARRAY_OF_T: Self = Self(226);
+    /// Built-in runtime type identifier for open generic `System.Collections.Immutable.ImmutableArray<T>.Builder`.
+    pub const IMMUTABLE_ARRAY_BUILDER: Self = Self(227);
+    /// Built-in runtime type identifier for open generic `System.Collections.Immutable.ImmutableArray<T>.Enumerator`.
+    pub const IMMUTABLE_ARRAY_ENUMERATOR: Self = Self(228);
+    /// Built-in runtime type identifier for open generic `System.Collections.Immutable.ImmutableList<T>`.
+    pub const IMMUTABLE_LIST_OF_T: Self = Self(229);
+    /// Built-in runtime type identifier for open generic `System.Collections.Immutable.ImmutableList<T>.Builder`.
+    pub const IMMUTABLE_LIST_BUILDER: Self = Self(230);
+    /// Built-in runtime type identifier for open generic `System.Collections.Immutable.ImmutableList<T>.Enumerator`.
+    pub const IMMUTABLE_LIST_ENUMERATOR: Self = Self(231);
+    /// Built-in runtime type identifier for open generic `System.Collections.Immutable.ImmutableDictionary<TKey, TValue>`.
+    pub const IMMUTABLE_DICTIONARY_OF_KV: Self = Self(232);
+    /// Built-in runtime type identifier for open generic `System.Collections.Immutable.ImmutableDictionary<TKey, TValue>.Builder`.
+    pub const IMMUTABLE_DICTIONARY_BUILDER: Self = Self(233);
+    /// Built-in runtime type identifier for open generic `System.Collections.Immutable.ImmutableDictionary<TKey, TValue>.Enumerator`.
+    pub const IMMUTABLE_DICTIONARY_ENUMERATOR: Self = Self(234);
+    /// Built-in runtime type identifier for static class `System.Collections.Immutable.ImmutableArray`.
+    pub const IMMUTABLE_ARRAY_STATIC: Self = Self(235);
+    /// Built-in runtime type identifier for static class `System.Collections.Immutable.ImmutableList`.
+    pub const IMMUTABLE_LIST_STATIC: Self = Self(236);
+    /// Built-in runtime type identifier for static class `System.Collections.Immutable.ImmutableDictionary`.
+    pub const IMMUTABLE_DICTIONARY_STATIC: Self = Self(237);
     /// First runtime type identifier allocated for user-defined assembly `TypeDef` rows.
-    pub const FIRST_USER_TYPE_ID: u32 = 219;
+    pub const FIRST_USER_TYPE_ID: u32 = 238;
 
     /// Constructs a [`TypeId`] from a raw non-zero numeric identifier.
     pub const fn from_raw(raw: u32) -> Self {
@@ -2157,6 +2195,117 @@ pub enum HeapObject {
         /// Binary min-heap nodes `(element, priority)` traced during GC mark traversal.
         nodes: Vec<(ManagedValue, ManagedValue)>,
     },
+    /// Managed `System.Index` value-type representation (`value >= 0`, `from_end`).
+    Index {
+        /// Non-negative index magnitude.
+        value: i32,
+        /// `true` when indexing from the end of a collection (`^value`).
+        from_end: bool,
+    },
+    /// Managed `System.Range` value-type representation (`start..end`).
+    Range {
+        /// Non-negative start index magnitude.
+        start_value: i32,
+        /// Whether start index is from the end.
+        start_from_end: bool,
+        /// Non-negative end index magnitude.
+        end_value: i32,
+        /// Whether end index is from the end.
+        end_from_end: bool,
+    },
+    /// Safe, bounds-checked, GC-traced `System.Memory<T>` or `System.ReadOnlyMemory<T>` view.
+    Memory {
+        /// Closed runtime [`TypeId`] (`Memory<T>` or `ReadOnlyMemory<T>`).
+        type_id: TypeId,
+        /// `true` for `ReadOnlyMemory<T>`, `false` for mutable `Memory<T>`.
+        is_readonly: bool,
+        /// Element classification of items addressed by this memory view.
+        element_kind: ArrayElementKind,
+        /// Backing GC-managed storage (empty, array, or string).
+        backing: SpanBacking,
+        /// Starting element offset inside `backing`.
+        offset: usize,
+        /// Number of accessible elements in this slice.
+        length: usize,
+    },
+    /// Safe, GC-traced `System.ArraySegment<T>` view over a 1D array.
+    ArraySegment {
+        /// Closed runtime [`TypeId`] of `ArraySegment<T>`.
+        type_id: TypeId,
+        /// Element classification of the backing array.
+        element_kind: ArrayElementKind,
+        /// Optional backing `HeapObject::Array` handle (`None` for `default`/`Empty`).
+        array: Option<GcRef>,
+        /// Starting element offset inside `array`.
+        offset: usize,
+        /// Number of elements in the segment.
+        count: usize,
+    },
+    /// Pure-safe GC-traced `System.Buffers.ArrayPool<T>` bucket pool (`ArrayPool<T>.Shared`).
+    ArrayPool {
+        /// Closed runtime [`TypeId`] of `ArrayPool<T>`.
+        type_id: TypeId,
+        /// Element classification of arrays managed by this pool.
+        element_kind: ArrayElementKind,
+        /// Power-of-2 length buckets (`bucket[i]` holds arrays of length `16 << i`), all GC-traced.
+        buckets: Vec<Vec<GcRef>>,
+    },
+    /// Immutable GC-traced `System.Collections.Immutable.ImmutableArray<T>` snapshot.
+    ImmutableArray {
+        /// Closed runtime [`TypeId`] of `ImmutableArray<T>`.
+        type_id: TypeId,
+        /// Element classification of items stored in this immutable array.
+        element_kind: ArrayElementKind,
+        /// Optional backing immutable `HeapObject::Array` (`None` for `default(ImmutableArray<T>)`).
+        backing: Option<GcRef>,
+    },
+    /// Mutable builder `System.Collections.Immutable.ImmutableArray<T>.Builder`.
+    ImmutableArrayBuilder {
+        /// Closed runtime [`TypeId`] of `ImmutableArray<T>.Builder`.
+        type_id: TypeId,
+        /// Element classification of items stored in this builder.
+        element_kind: ArrayElementKind,
+        /// Mutable items traced during GC mark traversal.
+        items: Vec<ManagedValue>,
+        /// Logical builder capacity.
+        capacity: usize,
+    },
+    /// Immutable GC-traced `System.Collections.Immutable.ImmutableList<T>` snapshot.
+    ImmutableList {
+        /// Closed runtime [`TypeId`] of `ImmutableList<T>`.
+        type_id: TypeId,
+        /// Element classification of items stored in this immutable list.
+        element_kind: ArrayElementKind,
+        /// Immutable element snapshot traced during GC mark traversal.
+        items: Vec<ManagedValue>,
+    },
+    /// Mutable builder `System.Collections.Immutable.ImmutableList<T>.Builder`.
+    ImmutableListBuilder {
+        /// Closed runtime [`TypeId`] of `ImmutableList<T>.Builder`.
+        type_id: TypeId,
+        /// Element classification of items stored in this builder.
+        element_kind: ArrayElementKind,
+        /// Mutable element storage traced during GC mark traversal.
+        items: Vec<ManagedValue>,
+    },
+    /// Immutable GC-traced `System.Collections.Immutable.ImmutableDictionary<TKey, TValue>` snapshot.
+    ImmutableDictionary {
+        /// Closed runtime [`TypeId`] of `ImmutableDictionary<TKey, TValue>`.
+        type_id: TypeId,
+        /// Optional key `IEqualityComparer<TKey>` handle (`StringComparer`, etc.).
+        comparer: Option<GcRef>,
+        /// Immutable key-value snapshot entries traced during GC mark traversal.
+        entries: Vec<(ManagedValue, ManagedValue)>,
+    },
+    /// Mutable builder `System.Collections.Immutable.ImmutableDictionary<TKey, TValue>.Builder`.
+    ImmutableDictionaryBuilder {
+        /// Closed runtime [`TypeId`] of `ImmutableDictionary<TKey, TValue>.Builder`.
+        type_id: TypeId,
+        /// Optional key `IEqualityComparer<TKey>` handle (`StringComparer`, etc.).
+        comparer: Option<GcRef>,
+        /// Mutable key-value entries traced during GC mark traversal.
+        entries: Vec<(ManagedValue, ManagedValue)>,
+    },
 }
 
 impl HeapObject {
@@ -2174,6 +2323,15 @@ impl HeapObject {
             | Self::Stack { type_id, .. }
             | Self::ConcurrentDictionary { type_id, .. }
             | Self::PriorityQueue { type_id, .. }
+            | Self::Memory { type_id, .. }
+            | Self::ArraySegment { type_id, .. }
+            | Self::ArrayPool { type_id, .. }
+            | Self::ImmutableArray { type_id, .. }
+            | Self::ImmutableArrayBuilder { type_id, .. }
+            | Self::ImmutableList { type_id, .. }
+            | Self::ImmutableListBuilder { type_id, .. }
+            | Self::ImmutableDictionary { type_id, .. }
+            | Self::ImmutableDictionaryBuilder { type_id, .. }
             | Self::Task { type_id, .. }
             | Self::Span { type_id, .. }
             | Self::Enumerator { type_id, .. }
@@ -2246,6 +2404,8 @@ impl HeapObject {
             Self::JsonSerializerOptions { .. } => TypeId::JSON_SERIALIZER_OPTIONS,
             Self::JsonWriterOptions { .. } => TypeId::JSON_WRITER_OPTIONS,
             Self::Utf8JsonWriter { .. } => TypeId::UTF8_JSON_WRITER,
+            Self::Index { .. } => TypeId::INDEX,
+            Self::Range { .. } => TypeId::RANGE,
         }
     }
 }

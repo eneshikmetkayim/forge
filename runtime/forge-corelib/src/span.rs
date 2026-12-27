@@ -8,6 +8,13 @@ use forge_gc::{
 };
 use forge_metadata::{ElementType, MethodSig};
 
+use crate::index_range::{
+    compute_range_offset_and_length, index_get_offset, read_index_value, read_range_value,
+};
+use crate::memory::{
+    construct_memory_from_array, construct_memory_from_array_segment,
+    construct_readonly_char_memory_from_string,
+};
 use crate::object::managed_values_equal;
 use crate::{ByRefTarget, CoreLibContext, CoreLibOutcome, CoreValue, collect_roots, require_arg};
 
@@ -45,7 +52,7 @@ fn read_span_value(
 
 /// Reads all elements of a span into a `Vec<ManagedValue>` (handling empty, array, and
 /// UTF-16 string backings uniformly).
-fn snapshot_span_elements(
+pub(crate) fn snapshot_span_elements(
     heap: &GcHeap,
     backing: SpanBacking,
     offset: usize,
@@ -80,7 +87,7 @@ fn snapshot_span_elements(
     }
 }
 
-fn validate_slice_range(
+pub(crate) fn validate_slice_range(
     total_len: usize,
     start: i32,
     length: Option<i32>,
@@ -366,7 +373,15 @@ pub fn dispatch_span_instance(
             length == 0,
         ))))),
         ("get_Item", 1) => {
-            let index = require_arg(args, 0)?.expect_i32("Span<T>::get_Item(int)")?;
+            let index_arg = require_arg(args, 0)?;
+            let index = if matches!(sig.params.first(), Some(ElementType::I4)) {
+                index_arg.expect_i32("Span<T>::get_Item(int)")?
+            } else {
+                let len_i32 = i32::try_from(length)
+                    .map_err(|_| ForgeError::runtime(541, "Span<T>.Length exceeds int32"))?;
+                let (v, fe) = read_index_value(ctx, index_arg)?;
+                index_get_offset(v, fe, len_i32)
+            };
             let Ok(idx) = usize::try_from(index) else {
                 return Ok(CoreLibOutcome::throw(
                     BuiltInExceptionKind::IndexOutOfRangeException,
@@ -390,11 +405,30 @@ pub fn dispatch_span_instance(
             }
         }
         ("Slice", 1) => {
-            let start = require_arg(args, 0)?.expect_i32("Span<T>::Slice(int)")?;
-            let Some((rel_start, new_len)) = validate_slice_range(length, start, None) else {
-                return Ok(CoreLibOutcome::throw(
-                    BuiltInExceptionKind::ArgumentOutOfRangeException,
-                ));
+            let slice_arg = require_arg(args, 0)?;
+            let (rel_start, new_len) = if matches!(sig.params.first(), Some(ElementType::I4)) {
+                let start = slice_arg.expect_i32("Span<T>::Slice(int)")?;
+                let Some(pair) = validate_slice_range(length, start, None) else {
+                    return Ok(CoreLibOutcome::throw(
+                        BuiltInExceptionKind::ArgumentOutOfRangeException,
+                    ));
+                };
+                pair
+            } else {
+                let len_i32 = i32::try_from(length)
+                    .map_err(|_| ForgeError::runtime(541, "Span<T>.Length exceeds int32"))?;
+                let (sv, sfe, ev, efe) = read_range_value(ctx, slice_arg)?;
+                let Some((off_i32, sl_i32)) =
+                    compute_range_offset_and_length(len_i32, sv, sfe, ev, efe)
+                else {
+                    return Ok(CoreLibOutcome::throw(
+                        BuiltInExceptionKind::ArgumentOutOfRangeException,
+                    ));
+                };
+                (
+                    usize::try_from(off_i32).unwrap_or(0),
+                    usize::try_from(sl_i32).unwrap_or(0),
+                )
             };
             ctx.maybe_gc(&roots)?;
             let sliced = ctx.heap.alloc_span(
@@ -687,14 +721,17 @@ fn construct_readonly_char_span_from_string(
     }
 }
 
-/// Dispatches non-generic static methods on `System.MemoryExtensions` (`AsSpan(string, ...)`).
+/// Dispatches non-generic static methods on `System.MemoryExtensions` (`AsSpan(string, ...)`,
+/// `AsMemory(string, ...)`, `Equals`).
 ///
 /// # Errors
 ///
 /// Returns a [`ForgeError`] if arguments mismatch or heap allocation fails.
+#[allow(clippy::too_many_lines)]
 pub fn dispatch_memory_extensions_static(
     ctx: &mut CoreLibContext<'_>,
     ro_char_span_type_id: TypeId,
+    ro_char_mem_type_id: TypeId,
     method_name: &str,
     sig: &MethodSig,
     args: &[CoreValue],
@@ -733,6 +770,148 @@ pub fn dispatch_memory_extensions_static(
                 Some(length),
                 &roots,
             )
+        }
+        ("AsSpan", [ElementType::String, ElementType::ValueType(_)]) => {
+            let str_val = require_arg(args, 0)?;
+            let range_or_idx = require_arg(args, 1)?;
+            let utf16_len = match str_val {
+                CoreValue::Null => 0usize,
+                CoreValue::ObjectRef(s) => ctx.heap.get_string(s)?.encode_utf16().count(),
+                other => {
+                    return Err(ForgeError::runtime(
+                        509,
+                        format!(
+                            "MemoryExtensions.AsSpan(string, Range/Index) expected string, found {other}"
+                        ),
+                    ));
+                }
+            };
+            let len_i32 = i32::try_from(utf16_len).unwrap_or(i32::MAX);
+            let resolved_arg = match range_or_idx {
+                CoreValue::ByRef(t) => ctx.load_byref(t)?,
+                o => o,
+            };
+            let is_index = matches!(
+                resolved_arg,
+                CoreValue::ObjectRef(r) if matches!(ctx.heap.get(r)?, forge_gc::HeapObject::Index { .. })
+            );
+            if is_index {
+                let (v, fe) = read_index_value(ctx, range_or_idx)?;
+                let start = index_get_offset(v, fe, len_i32);
+                construct_readonly_char_span_from_string(
+                    ctx,
+                    ro_char_span_type_id,
+                    str_val,
+                    Some(start),
+                    None,
+                    &roots,
+                )
+            } else {
+                let (sv, sfe, ev, efe) = read_range_value(ctx, range_or_idx)?;
+                let Some((start, slice_len)) =
+                    compute_range_offset_and_length(len_i32, sv, sfe, ev, efe)
+                else {
+                    return Ok(CoreLibOutcome::throw(
+                        BuiltInExceptionKind::ArgumentOutOfRangeException,
+                    ));
+                };
+                construct_readonly_char_span_from_string(
+                    ctx,
+                    ro_char_span_type_id,
+                    str_val,
+                    Some(start),
+                    Some(slice_len),
+                    &roots,
+                )
+            }
+        }
+        ("AsMemory", [ElementType::String]) => construct_readonly_char_memory_from_string(
+            ctx,
+            ro_char_mem_type_id,
+            require_arg(args, 0)?,
+            None,
+            None,
+            &roots,
+        ),
+        ("AsMemory", [ElementType::String, ElementType::I4]) => {
+            let start =
+                require_arg(args, 1)?.expect_i32("MemoryExtensions.AsMemory(string, int)")?;
+            construct_readonly_char_memory_from_string(
+                ctx,
+                ro_char_mem_type_id,
+                require_arg(args, 0)?,
+                Some(start),
+                None,
+                &roots,
+            )
+        }
+        ("AsMemory", [ElementType::String, ElementType::I4, ElementType::I4]) => {
+            let start =
+                require_arg(args, 1)?.expect_i32("MemoryExtensions.AsMemory(string, int, int)")?;
+            let length =
+                require_arg(args, 2)?.expect_i32("MemoryExtensions.AsMemory(string, int, int)")?;
+            construct_readonly_char_memory_from_string(
+                ctx,
+                ro_char_mem_type_id,
+                require_arg(args, 0)?,
+                Some(start),
+                Some(length),
+                &roots,
+            )
+        }
+        ("AsMemory", [ElementType::String, ElementType::ValueType(_)]) => {
+            let str_val = require_arg(args, 0)?;
+            let range_or_idx = require_arg(args, 1)?;
+            let utf16_len = match str_val {
+                CoreValue::Null => 0usize,
+                CoreValue::ObjectRef(s) => ctx.heap.get_string(s)?.encode_utf16().count(),
+                other => {
+                    return Err(ForgeError::runtime(
+                        509,
+                        format!(
+                            "MemoryExtensions.AsMemory(string, Range/Index) expected string, found {other}"
+                        ),
+                    ));
+                }
+            };
+            let len_i32 = i32::try_from(utf16_len).unwrap_or(i32::MAX);
+            let resolved_arg = match range_or_idx {
+                CoreValue::ByRef(t) => ctx.load_byref(t)?,
+                o => o,
+            };
+            let is_index = matches!(
+                resolved_arg,
+                CoreValue::ObjectRef(r) if matches!(ctx.heap.get(r)?, forge_gc::HeapObject::Index { .. })
+            );
+            if is_index {
+                let (v, fe) = read_index_value(ctx, range_or_idx)?;
+                let start = index_get_offset(v, fe, len_i32);
+                construct_readonly_char_memory_from_string(
+                    ctx,
+                    ro_char_mem_type_id,
+                    str_val,
+                    Some(start),
+                    None,
+                    &roots,
+                )
+            } else {
+                let (sv, sfe, ev, efe) = read_range_value(ctx, range_or_idx)?;
+                let Some((start, slice_len)) =
+                    compute_range_offset_and_length(len_i32, sv, sfe, ev, efe)
+                else {
+                    return Ok(CoreLibOutcome::throw(
+                        BuiltInExceptionKind::ArgumentOutOfRangeException,
+                    ));
+                };
+                construct_readonly_char_memory_from_string(
+                    ctx,
+                    ro_char_mem_type_id,
+                    str_val,
+                    Some(start),
+                    Some(slice_len),
+                    &roots,
+                )
+            }
         }
         ("Equals", [_, _, ElementType::I4]) => {
             // `MemoryExtensions.Equals(ReadOnlySpan<char>, ReadOnlySpan<char>, StringComparison)`
@@ -777,7 +956,7 @@ pub fn dispatch_memory_extensions_static(
     }
 }
 
-/// Dispatches generic static methods on `System.MemoryExtensions` (`AsSpan<T>`,
+/// Dispatches generic static methods on `System.MemoryExtensions` (`AsSpan<T>`, `AsMemory<T>`,
 /// `SequenceEqual<T>`, `IndexOf<T>`, `LastIndexOf<T>`, `StartsWith<T>`, `EndsWith<T>`,
 /// `Contains<T>`, `Reverse<T>`).
 ///
@@ -788,6 +967,7 @@ pub fn dispatch_memory_extensions_static(
 pub fn dispatch_memory_extensions_generic(
     ctx: &mut CoreLibContext<'_>,
     span_type_id: TypeId,
+    mem_type_id: TypeId,
     elem_type: &ElementType,
     elem_kind: ArrayElementKind,
     method_name: &str,
@@ -797,13 +977,26 @@ pub fn dispatch_memory_extensions_generic(
     let roots = collect_roots(None, args);
     match (method_name, sig.params.len()) {
         ("AsSpan", 1) => {
-            let arr_val = require_arg(args, 0)?;
+            let target_val = require_arg(args, 0)?;
+            if let CoreValue::ObjectRef(r) = target_val
+                && matches!(ctx.heap.get(r)?, forge_gc::HeapObject::ArraySegment { .. })
+            {
+                let (_, actual_kind, arr_opt, off, cnt) = ctx.heap.array_segment_info(r)?;
+                let backing = arr_opt.map_or(SpanBacking::Empty, SpanBacking::Array);
+                ctx.maybe_gc(&roots)?;
+                let span_ref =
+                    ctx.heap
+                        .alloc_span(span_type_id, false, actual_kind, backing, off, cnt)?;
+                return Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
+                    span_ref,
+                ))));
+            }
             construct_span_from_array(
                 ctx,
                 span_type_id,
                 false,
                 elem_kind,
-                arr_val,
+                target_val,
                 None,
                 None,
                 &roots,
@@ -811,17 +1004,75 @@ pub fn dispatch_memory_extensions_generic(
         }
         ("AsSpan", 2) => {
             let arr_val = require_arg(args, 0)?;
-            let start = require_arg(args, 1)?.expect_i32("MemoryExtensions.AsSpan<T>(T[], int)")?;
-            construct_span_from_array(
-                ctx,
-                span_type_id,
-                false,
-                elem_kind,
-                arr_val,
-                Some(start),
-                None,
-                &roots,
-            )
+            let range_or_idx = require_arg(args, 1)?;
+            if matches!(sig.params.get(1), Some(ElementType::I4)) {
+                let start = range_or_idx.expect_i32("MemoryExtensions.AsSpan<T>(T[], int)")?;
+                construct_span_from_array(
+                    ctx,
+                    span_type_id,
+                    false,
+                    elem_kind,
+                    arr_val,
+                    Some(start),
+                    None,
+                    &roots,
+                )
+            } else {
+                let arr_len = match arr_val {
+                    CoreValue::Null => 0usize,
+                    CoreValue::ObjectRef(r) => ctx.heap.array_info(r)?.1,
+                    other => {
+                        return Err(ForgeError::runtime(
+                            509,
+                            format!(
+                                "MemoryExtensions.AsSpan<T>(T[], Range/Index) expected array, found {other}"
+                            ),
+                        ));
+                    }
+                };
+                let len_i32 = i32::try_from(arr_len).unwrap_or(i32::MAX);
+                let resolved_arg = match range_or_idx {
+                    CoreValue::ByRef(t) => ctx.load_byref(t)?,
+                    o => o,
+                };
+                let is_index = matches!(
+                    resolved_arg,
+                    CoreValue::ObjectRef(r) if matches!(ctx.heap.get(r)?, forge_gc::HeapObject::Index { .. })
+                );
+                if is_index {
+                    let (v, fe) = read_index_value(ctx, range_or_idx)?;
+                    let start = index_get_offset(v, fe, len_i32);
+                    construct_span_from_array(
+                        ctx,
+                        span_type_id,
+                        false,
+                        elem_kind,
+                        arr_val,
+                        Some(start),
+                        None,
+                        &roots,
+                    )
+                } else {
+                    let (sv, sfe, ev, efe) = read_range_value(ctx, range_or_idx)?;
+                    let Some((start, slice_len)) =
+                        compute_range_offset_and_length(len_i32, sv, sfe, ev, efe)
+                    else {
+                        return Ok(CoreLibOutcome::throw(
+                            BuiltInExceptionKind::ArgumentOutOfRangeException,
+                        ));
+                    };
+                    construct_span_from_array(
+                        ctx,
+                        span_type_id,
+                        false,
+                        elem_kind,
+                        arr_val,
+                        Some(start),
+                        Some(slice_len),
+                        &roots,
+                    )
+                }
+            }
         }
         ("AsSpan", 3) => {
             let arr_val = require_arg(args, 0)?;
@@ -832,6 +1083,152 @@ pub fn dispatch_memory_extensions_generic(
             construct_span_from_array(
                 ctx,
                 span_type_id,
+                false,
+                elem_kind,
+                arr_val,
+                Some(start),
+                Some(length),
+                &roots,
+            )
+        }
+        ("AsMemory", 1) => {
+            let target_val = require_arg(args, 0)?;
+            if let CoreValue::ObjectRef(r) = target_val
+                && matches!(ctx.heap.get(r)?, forge_gc::HeapObject::ArraySegment { .. })
+            {
+                return construct_memory_from_array_segment(
+                    ctx,
+                    mem_type_id,
+                    false,
+                    elem_kind,
+                    target_val,
+                    None,
+                    None,
+                    &roots,
+                );
+            }
+            construct_memory_from_array(
+                ctx,
+                mem_type_id,
+                false,
+                elem_kind,
+                target_val,
+                None,
+                None,
+                &roots,
+            )
+        }
+        ("AsMemory", 2) => {
+            let arr_val = require_arg(args, 0)?;
+            let range_or_idx = require_arg(args, 1)?;
+            if let CoreValue::ObjectRef(r) = arr_val
+                && matches!(ctx.heap.get(r)?, forge_gc::HeapObject::ArraySegment { .. })
+            {
+                let start =
+                    range_or_idx.expect_i32("MemoryExtensions.AsMemory<T>(ArraySegment, int)")?;
+                return construct_memory_from_array_segment(
+                    ctx,
+                    mem_type_id,
+                    false,
+                    elem_kind,
+                    arr_val,
+                    Some(start),
+                    None,
+                    &roots,
+                );
+            }
+            if matches!(sig.params.get(1), Some(ElementType::I4)) {
+                let start = range_or_idx.expect_i32("MemoryExtensions.AsMemory<T>(T[], int)")?;
+                construct_memory_from_array(
+                    ctx,
+                    mem_type_id,
+                    false,
+                    elem_kind,
+                    arr_val,
+                    Some(start),
+                    None,
+                    &roots,
+                )
+            } else {
+                let arr_len = match arr_val {
+                    CoreValue::Null => 0usize,
+                    CoreValue::ObjectRef(r) => ctx.heap.array_info(r)?.1,
+                    other => {
+                        return Err(ForgeError::runtime(
+                            509,
+                            format!(
+                                "MemoryExtensions.AsMemory<T>(T[], Range/Index) expected array, found {other}"
+                            ),
+                        ));
+                    }
+                };
+                let len_i32 = i32::try_from(arr_len).unwrap_or(i32::MAX);
+                let resolved_arg = match range_or_idx {
+                    CoreValue::ByRef(t) => ctx.load_byref(t)?,
+                    o => o,
+                };
+                let is_index = matches!(
+                    resolved_arg,
+                    CoreValue::ObjectRef(r) if matches!(ctx.heap.get(r)?, forge_gc::HeapObject::Index { .. })
+                );
+                if is_index {
+                    let (v, fe) = read_index_value(ctx, range_or_idx)?;
+                    let start = index_get_offset(v, fe, len_i32);
+                    construct_memory_from_array(
+                        ctx,
+                        mem_type_id,
+                        false,
+                        elem_kind,
+                        arr_val,
+                        Some(start),
+                        None,
+                        &roots,
+                    )
+                } else {
+                    let (sv, sfe, ev, efe) = read_range_value(ctx, range_or_idx)?;
+                    let Some((start, slice_len)) =
+                        compute_range_offset_and_length(len_i32, sv, sfe, ev, efe)
+                    else {
+                        return Ok(CoreLibOutcome::throw(
+                            BuiltInExceptionKind::ArgumentOutOfRangeException,
+                        ));
+                    };
+                    construct_memory_from_array(
+                        ctx,
+                        mem_type_id,
+                        false,
+                        elem_kind,
+                        arr_val,
+                        Some(start),
+                        Some(slice_len),
+                        &roots,
+                    )
+                }
+            }
+        }
+        ("AsMemory", 3) => {
+            let arr_val = require_arg(args, 0)?;
+            let start =
+                require_arg(args, 1)?.expect_i32("MemoryExtensions.AsMemory<T>(T[], int, int)")?;
+            let length =
+                require_arg(args, 2)?.expect_i32("MemoryExtensions.AsMemory<T>(T[], int, int)")?;
+            if let CoreValue::ObjectRef(r) = arr_val
+                && matches!(ctx.heap.get(r)?, forge_gc::HeapObject::ArraySegment { .. })
+            {
+                return construct_memory_from_array_segment(
+                    ctx,
+                    mem_type_id,
+                    false,
+                    elem_kind,
+                    arr_val,
+                    Some(start),
+                    Some(length),
+                    &roots,
+                );
+            }
+            construct_memory_from_array(
+                ctx,
+                mem_type_id,
                 false,
                 elem_kind,
                 arr_val,
@@ -1029,7 +1426,7 @@ pub(crate) fn format_span_to_string(
     }
 }
 
-fn format_elem_type_for_span(ctx: &CoreLibContext<'_>, ty: &ElementType) -> String {
+pub(crate) fn format_elem_type_for_span(ctx: &CoreLibContext<'_>, ty: &ElementType) -> String {
     match ty {
         ElementType::Boolean => String::from("System.Boolean"),
         ElementType::Char => String::from("System.Char"),

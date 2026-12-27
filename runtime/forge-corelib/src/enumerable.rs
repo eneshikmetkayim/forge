@@ -420,8 +420,37 @@ pub fn dispatch_builtin_enumerator_instance(
             match snapshot {
                 EnumeratorKind::Collection { source, index, .. } => {
                     let next_item = match ctx.heap.get(source)? {
-                        HeapObject::List { items, .. } | HeapObject::HashSet { items, .. } => {
+                        HeapObject::List { items, .. }
+                        | HeapObject::HashSet { items, .. }
+                        | HeapObject::ImmutableArrayBuilder { items, .. }
+                        | HeapObject::ImmutableList { items, .. }
+                        | HeapObject::ImmutableListBuilder { items, .. } => {
                             items.get(index).copied()
+                        }
+                        HeapObject::ImmutableArray { backing, .. } => match *backing {
+                            Some(arr_ref) => {
+                                if let HeapObject::Array { elements, .. } = ctx.heap.get(arr_ref)? {
+                                    elements.get(index)
+                                } else {
+                                    None
+                                }
+                            }
+                            None => None,
+                        },
+                        HeapObject::ArraySegment {
+                            array,
+                            offset,
+                            count,
+                            ..
+                        } => {
+                            if index < *count
+                                && let Some(arr_ref) = *array
+                                && let HeapObject::Array { elements, .. } = ctx.heap.get(arr_ref)?
+                            {
+                                elements.get(*offset + index)
+                            } else {
+                                None
+                            }
                         }
                         HeapObject::Array { elements, .. } => elements.get(index),
                         HeapObject::Queue { items, .. } => items.get(index).copied(),
@@ -467,7 +496,14 @@ pub fn dispatch_builtin_enumerator_instance(
                     index,
                     ..
                 } => {
-                    let entry = ctx.heap.dictionary_entries(dict)?.get(index).copied();
+                    let entry = match ctx.heap.get(dict)? {
+                        HeapObject::Dictionary { entries, .. }
+                        | HeapObject::ImmutableDictionary { entries, .. }
+                        | HeapObject::ImmutableDictionaryBuilder { entries, .. } => {
+                            entries.get(index).copied()
+                        }
+                        _ => ctx.heap.dictionary_entries(dict)?.get(index).copied(),
+                    };
                     if let Some((k, v)) = entry {
                         let mut roots = vec![enum_ref, dict];
                         if let ManagedValue::Object(r) = k {
@@ -499,7 +535,14 @@ pub fn dispatch_builtin_enumerator_instance(
                     index,
                     ..
                 } => {
-                    let entry = ctx.heap.dictionary_entries(dict)?.get(index).copied();
+                    let entry = match ctx.heap.get(dict)? {
+                        HeapObject::Dictionary { entries, .. }
+                        | HeapObject::ImmutableDictionary { entries, .. }
+                        | HeapObject::ImmutableDictionaryBuilder { entries, .. } => {
+                            entries.get(index).copied()
+                        }
+                        _ => ctx.heap.dictionary_entries(dict)?.get(index).copied(),
+                    };
                     let (_, kind_mut) = ctx.heap.enumerator_mut(enum_ref)?;
                     if let EnumeratorKind::DictionaryProjection {
                         index: idx_mut,
