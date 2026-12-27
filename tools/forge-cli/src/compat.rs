@@ -181,7 +181,7 @@ fn l4_capabilities() -> Vec<String> {
             "Strict W^X executable code sealing (PAGE_READWRITE -> PAGE_EXECUTE_READ) & PE32+ RtlAddFunctionTable SEH unwind registration (including UWOP_PUSH_NONVOL)",
         ),
         String::from(
-            "Tiered Tier 0 -> Tier 1 hot-method promotion (JitCodeCache), static field helpers, and live JIT-to-GC safepoint root preservation",
+            "Tiered Tier 0 -> Tier 1 & Tier 2 hot-method promotion (JitCodeCache, forge run --tiered / --tier2), static field helpers, and live JIT-to-GC safepoint root preservation",
         ),
         String::from(
             "Native JIT GC object/array allocation, generational write barriers, and JIT-to-managed try/catch/finally EH unwinding",

@@ -1,22 +1,23 @@
 # Testing Strategy — FORGE
 
-> **Current Verification Status (Phase 13 / `P13-02` Baseline — `e50d6d808121fc9e0087c9f2e5ce43aa7fedc446`):** All **44 workspace crates** pass formatting, strict Clippy (`-D warnings`), and **`432` automated tests** (`380` unit/integration + `52` doc tests, `0` failed, `0` ignored). Automated `.NET 10 LTS` (`10.0.405`) differential testing (2-way, 3-way JIT, 4-way Tier 2 JIT, BCL, threading) and adversarial fuzzing (2,400+ cases) are active in CI. Honest L1–L4 compatibility posture is tracked in [docs/COMPATIBILITY.md](COMPATIBILITY.md) (L1 and L2 have verified partial subsets; L3 = `0%`; full L4 = `0%` with custom x64 Tier 1/Tier 2 JIT subsets verified).
+> **Recorded Local Verification (P13-06 pre-sync head `163267d8053f2291f0711fd645935edad2c9aaa8`):** All **44 workspace crates** pass formatting, strict Clippy (`-D warnings`), and **`451` automated tests** (`399` unit/integration across `71` test binaries + `52` doc tests across `40` targets, `0` failed, `0` ignored). Automated `.NET 10 LTS` (`10.0.405`) differential testing (2-way, 3-way JIT, 4-way Tier 2 JIT, BCL, threading, and Phase 13 E2E managed workloads), adversarial fuzzing (2,400+ Phase 11A cases + Phase 13 adversarial EH/CIL/IR/JIT & concurrency/FFI stress suites in [docs/RELIABILITY.md](RELIABILITY.md)), and E2E packaging/install validation ([docs/RELEASE_READINESS.md](RELEASE_READINESS.md)) are active in CI. Honest L1–L4 compatibility posture is tracked in [docs/COMPATIBILITY.md](COMPATIBILITY.md) (L1 and L2 have verified partial subsets; L3 = `0%`; full L4 = `0%` with custom x64 Tier 1/Tier 2 JIT subsets verified).
 
 ## 1. Testing Pyramid
 
 1. **Unit & Integration Tests (`cargo test --workspace`):** Fast, deterministic tests verifying error taxonomy, contract invariants, metadata table decoders, signature parsers, CIL opcodes, CTS/GC/EH/threading/reflection/CoreLib semantics, custom x64 Tier 1/Tier 2 JIT compilation, Rust-native frameworks, Direct2D/Fluent 2 UI, packaging (`forge-pack`), and workspace `unsafe` boundary audits.
 2. **Documentation Tests (`cargo test --workspace --doc`):** Executable examples in rustdoc comments ensuring public API documentation across workspace library crates never rots.
-3. **Differential Tests vs. `.NET 10 LTS` (Active — `VS-007` through Phase 11C, ADR-003 / ADR-005):**
+3. **Differential & E2E Workload Tests vs. `.NET 10 LTS` (Active — `VS-007` through Phase 13, ADR-003 / ADR-005):**
    - Compile real `net10.0` C# test programs in Debug and Release configurations with the installed `.NET 10 LTS` SDK (`10.0.405`).
    - Execute each compiled assembly under both `dotnet` (`.NET 10 LTS` oracle) and ForgeCLR (Tier 0 interpreter, Tier 1 baseline x64 JIT, and Tier 2 optimizing x64 JIT).
-   - Assert exact parity on exit code, stdout, stderr, and exception type/message where normative (`differential_suite`, `jit_differential_suite`, `jit_tier2_suite`, `bcl_phase11b_suite`, `threading_phase11c_suite`).
+   - Assert exact parity on exit code, stdout, stderr, and exception type/message where normative (`differential_suite`, `jit_differential_suite`, `jit_tier2_suite`, `bcl_phase11b_suite`, `threading_phase11c_suite`, `e2e_managed_workloads_suite`).
    - Differential pass rates are the **sole** source of truth for managed runtime claims reported in [docs/COMPATIBILITY.md](COMPATIBILITY.md).
-4. **Malformed Input & Adversarial Fuzz Testing (Active — `VS-002` & Phase 11A):**
-   - Feed truncated, corrupted, and adversarial PE/ECMA-335 binaries and bytecode streams into metadata, CIL, and runtime decoders (`adversarial_fuzz_suite`, 2,400+ cases).
-   - Invariant: parsers and guardrails MUST return structured `ForgeError` (`ErrorDomain::Metadata`, `ErrorDomain::Cil`, or `ErrorDomain::Runtime`) and MUST NEVER panic or trigger UB.
-5. **GC Stress & JIT Equivalence Testing (Active — Phases 5 & 7):**
-   - Verify precise GC root tracking across interpreter frames and JIT shadow root stacks (`jit_diff_08`, `jit_diff_09`), strict W^X (`PAGE_EXECUTE_READ`), Windows x64 SEH registration (`RtlLookupFunctionEntry`), and JIT-to-managed EH unwinding (`jit_diff_10`).
-   - Compare Phase 7 custom Windows x64 Tier 1 & Tier 2 JIT output against both the Tier 0 interpreter and `.NET 10 LTS` (`jit_differential_suite`, `jit_tier2_suite`, and `benchmarks/forge-bench`).
+4. **Malformed Input, Adversarial Fuzz & Reliability Stress Testing (Active — `VS-002`, Phase 11A & Phase 13 `P13-04`):**
+   - Feed truncated, corrupted, and adversarial PE/ECMA-335 binaries, EH tables, CIL verification/type-confusion sequences, and IR graphs into decoders, verifiers, optimizer, and Tier 1/2 JIT (`adversarial_fuzz_suite`, 2,400+ cases; `phase13_adversarial_runtime`, `phase13_reliability_stress`, and `phase13_ffi_stress`, scalable via `FORGE_STRESS_SCALE` — see [docs/RELIABILITY.md](RELIABILITY.md)).
+   - Invariant: parsers, verifiers, and guardrails MUST return structured `ForgeError` (`ErrorDomain::Metadata`, `ErrorDomain::Cil`, or `ErrorDomain::Runtime`) and MUST NEVER panic or trigger UB.
+5. **GC Stress, JIT Equivalence & Packaging E2E Testing (Active — Phases 5, 7, 12 & 13):**
+   - Verify precise GC root tracking across interpreter frames and JIT shadow root stacks (`jit_diff_08`, `jit_diff_09`, `phase13_reliability_stress`), strict W^X (`PAGE_EXECUTE_READ`), Windows x64 SEH registration (`RtlLookupFunctionEntry`), and JIT-to-managed EH unwinding (`jit_diff_10`).
+   - Compare Phase 7 custom Windows x64 Tier 1 & Tier 2 JIT output against both the Tier 0 interpreter and `.NET 10 LTS` (`jit_differential_suite`, `jit_tier2_suite`, `forge run --tier2`, and `benchmarks/forge-bench`).
+   - Validate deterministic portable ZIP creation, `SHA256SUMS.txt` tamper rejection, verify-then-extract (`forge-pack extract`) & unpacked execution outside `target/`, Windows 11 `AppxManifest.xml` well-formedness, and live Windows 11 SDK `MakeAppx.exe` pack round-trips ([docs/RELEASE_READINESS.md](RELEASE_READINESS.md)).
 
 ## 2. Mandatory CI Verification Gate
 
@@ -41,7 +42,10 @@ Every push and pull request targeting `main` runs [`.github/workflows/ci.yml`](.
 
 | Property | Verified Value |
 |---|---|
-| **Verified `origin/main` Commit** | `e50d6d808121fc9e0087c9f2e5ce43aa7fedc446` (`Merge pull request #30` / `P13-01`) |
+| **P13-06 Source Snapshot** | `8221137523e28fd2c7910162d472f5bc9d4e1380` (pre-sync merge base) |
+| **Pre-Sync P13-06 Head** | `163267d8053f2291f0711fd645935edad2c9aaa8` (`phase-13/p13-06-closure-sync`) |
+| **Sync Target** | `1c7283bac281fb3d9725bb5b1956702ad5743cc6` (`main`, including the PolyForm Noncommercial transition) |
+| **Post-Sync Gate Status** | **Pending local re-validation** on the new sync commit |
 | **Verification Date** | `2026-12-27` |
 | **Operating System** | Microsoft Windows 11 Pro (`Microsoft Windows NT 10.0.26300.0`, Build `26300`, x64) |
 | **CPU** | AMD Ryzen 7 8845HS w/ Radeon 780M Graphics (`8` physical cores / `16` logical processors, `3801 MHz` max clock) |
@@ -65,23 +69,29 @@ cargo run --release -p forge-bench -- --warmup 3 --iterations 25 --json
 cargo run --release -p forge-bench -- --smoke --json
 ```
 
-### Verified Local Quality Gate Results (`e50d6d808121fc9e0087c9f2e5ce43aa7fedc446`)
+### Recorded Local Quality Gate Results (P13-06 Pre-Sync Head `163267d8053f2291f0711fd645935edad2c9aaa8`)
 
 | Gate | Command | Exit Code | Verified Result |
 |---|---|---:|---|
 | Format Check | `cargo fmt --all -- --check` | `0` | `0` formatting diffs |
-| Clippy Lint | `cargo clippy --workspace --all-targets -- -D warnings` | `0` | `0` warnings, `0` errors |
-| Full Workspace Tests | `cargo test --workspace` | `0` | **`432` passed** (`380` unit/integration across `66` test binaries + `52` doc tests across `40` targets), `0` failed, `0` ignored |
+| Clippy Lint | `cargo clippy --workspace --all-targets -- -D warnings` | `0` | `0` warnings, `0` errors across all 44 crates |
+| Full Workspace Tests | `cargo test --workspace` | `0` | **`451` passed** (`399` unit/integration across `71` test binaries + `52` doc tests across `40` targets), `0` failed, `0` ignored |
 | Workspace Doc Tests | `cargo test --workspace --doc` | `0` | **`52` passed** (across `40` doc-test targets), `0` failed, `0` ignored |
+
+*(Historical `P13-02` baseline on `e50d6d808121fc9e0087c9f2e5ce43aa7fedc446` passed `432` tests = `380` unit/integration + `52` doc tests; `P13-03..P13-06` added `+19` integration/stress/E2E/CLI tests across `forge-differential`, `forge-clr`, `forge-interop`, `forge-native-web`, `forge-pack`, and `forge-cli`.)*
+
+> **Sync boundary:** The results above describe the pre-sync P13-06 head `163267d8053f2291f0711fd645935edad2c9aaa8`. They do not validate the new commit that integrates current `main` and reconciles the README/roadmap. Re-run the four mandatory local gates against the updated PR head before merging.
 
 ### Verified GitHub Actions `main` CI Runs
 
-Captured via `gh run list --branch main --limit 5 --json databaseId,number,headSha,status,conclusion,url`:
+Captured via `gh run list --branch main --limit 6 --json databaseId,number,headSha,status,conclusion,url`:
 
 | Run # | Run ID | `main` Commit SHA | Runner | Status | Conclusion | URL |
 |---:|---:|---|---|---|---|---|
-| **66** | `52056358010` | `e50d6d808121fc9e0087c9f2e5ce43aa7fedc446` | `forge-win11-local` (`[self-hosted, windows, X64]`) | `completed` | **`success`** | [Run 52056358010](https://github.com/eneshikmetkayim/forge/actions/runs/52056358010) |
-| **62** | `52050987316` | `260a60cfc5b29c0a30b67d3ab02278101daca201` | `[self-hosted, windows, X64]` | `completed` | **`success`** | [Run 52050987316](https://github.com/eneshikmetkayim/forge/actions/runs/52050987316) |
-| **60** | `52048070073` | `5ec273c49fbbf1de5a1daaf7cd8c5b81b204fa0d` | `[self-hosted, windows, X64]` | `completed` | **`success`** | [Run 52048070073](https://github.com/eneshikmetkayim/forge/actions/runs/52048070073) |
-| **59** | `52018862554` | `38cb9c62168206d5034bcc4acc69917164d3abeb` | `[self-hosted, windows, X64]` | `completed` | **`success`** | [Run 52018862554](https://github.com/eneshikmetkayim/forge/actions/runs/52018862554) |
-| **56** | `52006605813` | `77f7542821bca7243038788bff3d173c841ffa67` | `[self-hosted, windows, X64]` | `completed` | **`success`** | [Run 52006605813](https://github.com/eneshikmetkayim/forge/actions/runs/52006605813) |
+| **72** | `52060561467` | `464e7595fbadf5277a8a474bbe1a4afa5080688b` (`P13-05`) | `forge-win11-local` (`[self-hosted, windows, X64]`) | `completed` | **`success`** | [Run 52060561467](https://github.com/eneshikmetkayim/forge/actions/runs/52060561467) |
+| **70** | `52059267883` | `bc7ca5cbf0311d89fae3d33c81d3790fb55cf7c1` (`P13-03`) | `forge-win11-local` (`[self-hosted, windows, X64]`) | `completed` | **`success`** | [Run 52059267883](https://github.com/eneshikmetkayim/forge/actions/runs/52059267883) |
+| **68** | `52058809198` | `8e10a930972dc16e7dd6e7bc222cf92ee88ab793` (`P13-02`) | `forge-win11-local` (`[self-hosted, windows, X64]`) | `completed` | **`success`** | [Run 52058809198](https://github.com/eneshikmetkayim/forge/actions/runs/52058809198) |
+| **66** | `52056358010` | `e50d6d808121fc9e0087c9f2e5ce43aa7fedc446` (`P13-01`) | `forge-win11-local` (`[self-hosted, windows, X64]`) | `completed` | **`success`** | [Run 52056358010](https://github.com/eneshikmetkayim/forge/actions/runs/52056358010) |
+| **62** | `52050987316` | `260a60cfc5b29c0a30b67d3ab02278101daca201` (`Phase 12B`) | `[self-hosted, windows, X64]` | `completed` | **`success`** | [Run 52050987316](https://github.com/eneshikmetkayim/forge/actions/runs/52050987316) |
+
+See also [docs/RELIABILITY.md](RELIABILITY.md) for Phase 13 adversarial/stress suites (`FORGE_STRESS_SCALE`) and `cargo-fuzz` evaluation, and [docs/RELEASE_READINESS.md](RELEASE_READINESS.md) for Windows 11 packaging, `MakeAppx.exe`, and Authenticode readiness.
