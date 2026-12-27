@@ -564,8 +564,36 @@ impl TypeId {
     pub const RFC2898_DERIVE_BYTES: Self = Self(276);
     /// Built-in runtime type identifier for `System.Security.Cryptography.HKDF`.
     pub const HKDF: Self = Self(277);
+    /// Built-in runtime type identifier for open generic `System.Collections.Generic.OrderedDictionary<TKey, TValue>`.
+    pub const ORDERED_DICTIONARY: Self = Self(278);
+    /// Built-in runtime type identifier for open generic `System.Collections.Generic.OrderedDictionary<K, V>.Enumerator`.
+    pub const ORDERED_DICTIONARY_ENUMERATOR: Self = Self(279);
+    /// Built-in runtime type identifier for open generic `System.Collections.Generic.OrderedDictionary<K, V>.KeyCollection`.
+    pub const ORDERED_DICTIONARY_KEY_COLLECTION: Self = Self(280);
+    /// Built-in runtime type identifier for open generic `System.Collections.Generic.OrderedDictionary<K, V>.KeyCollection.Enumerator`.
+    pub const ORDERED_DICTIONARY_KEY_COLLECTION_ENUMERATOR: Self = Self(281);
+    /// Built-in runtime type identifier for open generic `System.Collections.Generic.OrderedDictionary<K, V>.ValueCollection`.
+    pub const ORDERED_DICTIONARY_VALUE_COLLECTION: Self = Self(282);
+    /// Built-in runtime type identifier for open generic `System.Collections.Generic.OrderedDictionary<K, V>.ValueCollection.Enumerator`.
+    pub const ORDERED_DICTIONARY_VALUE_COLLECTION_ENUMERATOR: Self = Self(283);
+    /// Built-in runtime type identifier for static class `System.Collections.Frozen.FrozenDictionary`.
+    pub const FROZEN_DICTIONARY_STATIC: Self = Self(284);
+    /// Built-in runtime type identifier for open generic `System.Collections.Frozen.FrozenDictionary<TKey, TValue>`.
+    pub const FROZEN_DICTIONARY: Self = Self(285);
+    /// Built-in runtime type identifier for open generic `System.Collections.Frozen.FrozenDictionary<K, V>.Enumerator`.
+    pub const FROZEN_DICTIONARY_ENUMERATOR: Self = Self(286);
+    /// Built-in runtime type identifier for static class `System.Collections.Frozen.FrozenSet`.
+    pub const FROZEN_SET_STATIC: Self = Self(287);
+    /// Built-in runtime type identifier for open generic `System.Collections.Frozen.FrozenSet<T>`.
+    pub const FROZEN_SET: Self = Self(288);
+    /// Built-in runtime type identifier for open generic `System.Collections.Frozen.FrozenSet<T>.Enumerator`.
+    pub const FROZEN_SET_ENUMERATOR: Self = Self(289);
+    /// Built-in runtime type identifier for static class `System.Buffers.SearchValues`.
+    pub const SEARCH_VALUES_STATIC: Self = Self(290);
+    /// Built-in runtime type identifier for open generic `System.Buffers.SearchValues<T>`.
+    pub const SEARCH_VALUES_OF_T: Self = Self(291);
     /// First runtime type identifier allocated for user-defined assembly `TypeDef` rows.
-    pub const FIRST_USER_TYPE_ID: u32 = 278;
+    pub const FIRST_USER_TYPE_ID: u32 = 292;
 
     /// Constructs a [`TypeId`] from a raw non-zero numeric identifier.
     pub const fn from_raw(raw: u32) -> Self {
@@ -1008,6 +1036,114 @@ pub enum SpanBacking {
     String(GcRef),
 }
 
+/// Pure-safe lookup storage for `System.Buffers.SearchValues<T>` (`char` and `byte`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SearchValuesKind {
+    /// `SearchValues<byte>` backed by a 256-bit membership bitmap.
+    Bytes {
+        /// 256-bit membership table (`bitmap[b >> 6] & (1u64 << (b & 63)) != 0`).
+        bitmap: [u64; 4],
+    },
+    /// `SearchValues<char>` backed by a 128-bit ASCII bitmap plus sorted non-ASCII UTF-16 table.
+    Chars {
+        /// 128-bit ASCII membership bitmap (`0..=127`).
+        ascii_bitmap: [u64; 2],
+        /// Sorted, deduplicated non-ASCII UTF-16 code units (`>= 128`).
+        non_ascii: Vec<u16>,
+    },
+}
+
+impl SearchValuesKind {
+    /// Builds a `SearchValues<byte>` lookup table from `bytes`.
+    pub fn from_bytes(bytes: &[u8]) -> Self {
+        let mut bitmap = [0u64; 4];
+        for &b in bytes {
+            let idx = usize::from(b >> 6);
+            bitmap[idx] |= 1u64 << (b & 63);
+        }
+        Self::Bytes { bitmap }
+    }
+
+    /// Builds a `SearchValues<char>` lookup table from UTF-16 code units.
+    pub fn from_utf16(units: &[u16]) -> Self {
+        let mut ascii_bitmap = [0u64; 2];
+        let mut non_ascii = Vec::new();
+        for &u in units {
+            if u < 128 {
+                let idx = usize::from(u >> 6);
+                ascii_bitmap[idx] |= 1u64 << (u & 63);
+            } else {
+                non_ascii.push(u);
+            }
+        }
+        non_ascii.sort_unstable();
+        non_ascii.dedup();
+        Self::Chars {
+            ascii_bitmap,
+            non_ascii,
+        }
+    }
+
+    /// Returns `true` if `b` is present in this `SearchValues<byte>` table.
+    pub const fn contains_byte(&self, b: u8) -> bool {
+        match self {
+            Self::Bytes { bitmap } => {
+                let idx = (b >> 6) as usize;
+                ((bitmap[idx] >> (b & 63)) & 1) != 0
+            }
+            Self::Chars { .. } => false,
+        }
+    }
+
+    /// Returns `true` if UTF-16 code unit `unit` is present in this `SearchValues<char>` table.
+    pub fn contains_char(&self, unit: u16) -> bool {
+        match self {
+            Self::Chars {
+                ascii_bitmap,
+                non_ascii,
+            } => {
+                if unit < 128 {
+                    let idx = usize::from(unit >> 6);
+                    ((ascii_bitmap[idx] >> (unit & 63)) & 1) != 0
+                } else {
+                    non_ascii.binary_search(&unit).is_ok()
+                }
+            }
+            Self::Bytes { .. } => false,
+        }
+    }
+
+    /// Returns `true` if `mv` (`ManagedValue::I32` byte or UTF-16 char) is contained in this table.
+    pub fn contains_managed(&self, mv: ManagedValue) -> bool {
+        let ManagedValue::I32(v) = mv else {
+            return false;
+        };
+        match self {
+            Self::Bytes { .. } => {
+                let b = (v & 0xFF).to_le_bytes()[0];
+                self.contains_byte(b)
+            }
+            Self::Chars { .. } => {
+                let bytes = (v & 0xFFFF).to_le_bytes();
+                let unit = u16::from_le_bytes([bytes[0], bytes[1]]);
+                self.contains_char(unit)
+            }
+        }
+    }
+}
+
+/// Single sort criterion for `Order`, `OrderDescending`, `OrderBy`, `OrderByDescending`,
+/// `ThenBy`, and `ThenByDescending`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OrderKeySpec {
+    /// Optional key selector delegate (`None` for identity sort in `Order` / `OrderDescending`).
+    pub selector: Option<GcRef>,
+    /// `true` for descending order, `false` for ascending order.
+    pub descending: bool,
+    /// Optional `IComparer<TKey>` handle (`None` for `Comparer<TKey>.Default`).
+    pub comparer: Option<GcRef>,
+}
+
 /// Deferred `System.Linq.Enumerable` sequence representation on [`crate::GcHeap`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LinqSequenceKind {
@@ -1080,12 +1216,13 @@ pub enum LinqSequenceKind {
         /// Upstream `IEnumerable<T>` handle.
         source: GcRef,
     },
-    /// `source.OrderBy(...)` / `OrderByDescending(...)` (plus chained `ThenBy*`).
+    /// `source.OrderBy(...)` / `OrderByDescending(...)` / `Order()` / `OrderDescending()`
+    /// (plus chained `ThenBy*`).
     OrderBy {
         /// Upstream `IEnumerable<T>` handle.
         source: GcRef,
-        /// Ordered list of `(key_selector_delegate, descending)` sort criteria.
-        keys: Vec<(GcRef, bool)>,
+        /// Ordered list of sort criteria.
+        keys: Vec<OrderKeySpec>,
     },
     /// `first.Concat(second)`.
     Concat {
@@ -1093,6 +1230,94 @@ pub enum LinqSequenceKind {
         first: GcRef,
         /// Second upstream `IEnumerable<T>` handle.
         second: GcRef,
+    },
+    /// `source.Chunk(size)`.
+    Chunk {
+        /// Upstream `IEnumerable<T>` handle.
+        source: GcRef,
+        /// Positive chunk size (`size > 0`).
+        size: usize,
+        /// Array element classification for allocated chunk `T[]` arrays.
+        elem_kind: ArrayElementKind,
+    },
+    /// `source.DistinctBy(keySelector[, comparer])`.
+    DistinctBy {
+        /// Upstream `IEnumerable<TSource>` handle.
+        source: GcRef,
+        /// Key selector delegate `Func<TSource, TKey>`.
+        key_selector: GcRef,
+        /// Optional `IEqualityComparer<TKey>` handle.
+        comparer: Option<GcRef>,
+    },
+    /// `first.ExceptBy(second, keySelector[, comparer])`.
+    ExceptBy {
+        /// First upstream `IEnumerable<TSource>` handle.
+        first: GcRef,
+        /// Second upstream `IEnumerable<TKey>` exclusion key sequence.
+        second: GcRef,
+        /// Key selector delegate `Func<TSource, TKey>`.
+        key_selector: GcRef,
+        /// Optional `IEqualityComparer<TKey>` handle.
+        comparer: Option<GcRef>,
+    },
+    /// `first.IntersectBy(second, keySelector[, comparer])`.
+    IntersectBy {
+        /// First upstream `IEnumerable<TSource>` handle.
+        first: GcRef,
+        /// Second upstream `IEnumerable<TKey>` inclusion key sequence.
+        second: GcRef,
+        /// Key selector delegate `Func<TSource, TKey>`.
+        key_selector: GcRef,
+        /// Optional `IEqualityComparer<TKey>` handle.
+        comparer: Option<GcRef>,
+    },
+    /// `source.CountBy(keySelector[, comparer])`.
+    CountBy {
+        /// Upstream `IEnumerable<TSource>` handle.
+        source: GcRef,
+        /// Key selector delegate `Func<TSource, TKey>`.
+        key_selector: GcRef,
+        /// Optional `IEqualityComparer<TKey>` handle.
+        comparer: Option<GcRef>,
+        /// Closed `KeyValuePair<TKey, int>` runtime [`TypeId`].
+        kvp_type_id: TypeId,
+    },
+    /// `source.AggregateBy(keySelector, seed | seedSelector, func[, comparer])`.
+    AggregateBy {
+        /// Upstream `IEnumerable<TSource>` handle.
+        source: GcRef,
+        /// Key selector delegate `Func<TSource, TKey>`.
+        key_selector: GcRef,
+        /// Static seed value (used when `seed_selector` is `None`).
+        seed_value: ManagedValue,
+        /// Optional seed factory delegate `Func<TKey, TAccumulate>`.
+        seed_selector: Option<GcRef>,
+        /// Accumulator delegate `Func<TAccumulate, TSource, TAccumulate>`.
+        func: GcRef,
+        /// Optional `IEqualityComparer<TKey>` handle.
+        comparer: Option<GcRef>,
+        /// Closed `KeyValuePair<TKey, TAccumulate>` runtime [`TypeId`].
+        kvp_type_id: TypeId,
+    },
+    /// `source.Index()` yielding `ValueTuple<int, TSource>`.
+    Index {
+        /// Upstream `IEnumerable<TSource>` handle.
+        source: GcRef,
+        /// Closed `ValueTuple<int, TSource>` runtime [`TypeId`].
+        tuple_type_id: TypeId,
+    },
+    /// `source.Take(Range)`.
+    TakeRange {
+        /// Upstream `IEnumerable<T>` handle.
+        source: GcRef,
+        /// Range start value.
+        start_value: i32,
+        /// Whether range start is from end.
+        start_from_end: bool,
+        /// Range end value.
+        end_value: i32,
+        /// Whether range end is from end.
+        end_from_end: bool,
     },
     /// `Dictionary<K, V>.Keys` live collection view.
     DictionaryKeys {
@@ -1204,12 +1429,13 @@ pub enum LinqEnumeratorState {
         /// Terminal flag.
         done: bool,
     },
-    /// Active `OrderBy` / `OrderByDescending` enumerator (materializes lazily on first `MoveNext()`).
+    /// Active `OrderBy` / `OrderByDescending` / `Order` / `OrderDescending` enumerator
+    /// (materializes lazily on first `MoveNext()`).
     OrderBy {
         /// Upstream `IEnumerable<T>` handle.
         source: GcRef,
-        /// Ordered list of `(key_selector_delegate, descending)` sort criteria.
-        keys: Vec<(GcRef, bool)>,
+        /// Ordered list of sort criteria.
+        keys: Vec<OrderKeySpec>,
         /// Stable-sorted element buffer once materialized.
         buffer: Option<Vec<ManagedValue>>,
         /// Cursor index inside `buffer`.
@@ -1227,6 +1453,150 @@ pub enum LinqEnumeratorState {
         second_seq: GcRef,
         /// Active enumerator for the second sequence once opened.
         second_enum: Option<GcRef>,
+        /// Most recently yielded element.
+        current: ManagedValue,
+        /// Terminal flag.
+        done: bool,
+    },
+    /// Active streaming `Chunk(size)` enumerator.
+    Chunk {
+        /// Upstream enumerator handle.
+        source_enum: GcRef,
+        /// Positive chunk size (`size > 0`).
+        size: usize,
+        /// Array element classification for allocated chunk `T[]` arrays.
+        elem_kind: ArrayElementKind,
+        /// Most recently yielded chunk array (`ManagedValue::Object`).
+        current: ManagedValue,
+        /// Terminal flag.
+        done: bool,
+    },
+    /// Active streaming `DistinctBy` enumerator.
+    DistinctBy {
+        /// Upstream enumerator handle.
+        source_enum: GcRef,
+        /// Key selector delegate `Func<TSource, TKey>`.
+        key_selector: GcRef,
+        /// Optional `IEqualityComparer<TKey>` handle.
+        comparer: Option<GcRef>,
+        /// Already-seen distinct keys.
+        seen_keys: Vec<ManagedValue>,
+        /// Most recently yielded element.
+        current: ManagedValue,
+        /// Terminal flag.
+        done: bool,
+    },
+    /// Active `ExceptBy` enumerator (lazily materializes `second` keys on first `MoveNext`).
+    ExceptBy {
+        /// First upstream sequence handle.
+        first: GcRef,
+        /// Opened enumerator over `first` once initialized.
+        first_enum: Option<GcRef>,
+        /// Second upstream key sequence handle.
+        second: GcRef,
+        /// Key selector delegate `Func<TSource, TKey>`.
+        key_selector: GcRef,
+        /// Optional `IEqualityComparer<TKey>` handle.
+        comparer: Option<GcRef>,
+        /// Materialized excluded/already-yielded key set once initialized.
+        excluded_keys: Option<Vec<ManagedValue>>,
+        /// Most recently yielded element.
+        current: ManagedValue,
+        /// Terminal flag.
+        done: bool,
+    },
+    /// Active `IntersectBy` enumerator (lazily materializes `second` keys on first `MoveNext`).
+    IntersectBy {
+        /// First upstream sequence handle.
+        first: GcRef,
+        /// Opened enumerator over `first` once initialized.
+        first_enum: Option<GcRef>,
+        /// Second upstream key sequence handle.
+        second: GcRef,
+        /// Key selector delegate `Func<TSource, TKey>`.
+        key_selector: GcRef,
+        /// Optional `IEqualityComparer<TKey>` handle.
+        comparer: Option<GcRef>,
+        /// Remaining allowed key set (each matched key is removed upon yielding).
+        allowed_keys: Option<Vec<ManagedValue>>,
+        /// Most recently yielded element.
+        current: ManagedValue,
+        /// Terminal flag.
+        done: bool,
+    },
+    /// Active `CountBy` enumerator (lazily aggregates counts on first `MoveNext`).
+    CountBy {
+        /// Upstream `IEnumerable<TSource>` handle.
+        source: GcRef,
+        /// Key selector delegate `Func<TSource, TKey>`.
+        key_selector: GcRef,
+        /// Optional `IEqualityComparer<TKey>` handle.
+        comparer: Option<GcRef>,
+        /// Closed `KeyValuePair<TKey, int>` runtime [`TypeId`].
+        kvp_type_id: TypeId,
+        /// First-seen ordered `(key, count)` groups once materialized.
+        buffer: Option<Vec<(ManagedValue, i32)>>,
+        /// Cursor index inside `buffer`.
+        index: usize,
+        /// Most recently yielded `KeyValuePair<TKey, int>`.
+        current: ManagedValue,
+        /// Terminal flag.
+        done: bool,
+    },
+    /// Active `AggregateBy` enumerator (lazily aggregates groups on first `MoveNext`).
+    AggregateBy {
+        /// Upstream `IEnumerable<TSource>` handle.
+        source: GcRef,
+        /// Key selector delegate `Func<TSource, TKey>`.
+        key_selector: GcRef,
+        /// Static seed value (used when `seed_selector` is `None`).
+        seed_value: ManagedValue,
+        /// Optional seed factory delegate `Func<TKey, TAccumulate>`.
+        seed_selector: Option<GcRef>,
+        /// Accumulator delegate `Func<TAccumulate, TSource, TAccumulate>`.
+        func: GcRef,
+        /// Optional `IEqualityComparer<TKey>` handle.
+        comparer: Option<GcRef>,
+        /// Closed `KeyValuePair<TKey, TAccumulate>` runtime [`TypeId`].
+        kvp_type_id: TypeId,
+        /// First-seen ordered `(key, accumulate)` groups once materialized.
+        buffer: Option<Vec<(ManagedValue, ManagedValue)>>,
+        /// Cursor index inside `buffer`.
+        index: usize,
+        /// Most recently yielded `KeyValuePair<TKey, TAccumulate>`.
+        current: ManagedValue,
+        /// Terminal flag.
+        done: bool,
+    },
+    /// Active streaming `Index()` enumerator yielding `ValueTuple<int, TSource>`.
+    Index {
+        /// Upstream enumerator handle.
+        source_enum: GcRef,
+        /// Closed `ValueTuple<int, TSource>` runtime [`TypeId`].
+        tuple_type_id: TypeId,
+        /// Next 0-based index to emit.
+        next_index: i32,
+        /// Most recently yielded `ValueTuple<int, TSource>`.
+        current: ManagedValue,
+        /// Terminal flag.
+        done: bool,
+    },
+    /// Active `Take(Range)` enumerator (materializes lazily on first `MoveNext`).
+    TakeRange {
+        /// Upstream `IEnumerable<T>` handle.
+        source: GcRef,
+        /// Range start value.
+        start_value: i32,
+        /// Whether range start is from end.
+        start_from_end: bool,
+        /// Range end value.
+        end_value: i32,
+        /// Whether range end is from end.
+        end_from_end: bool,
+        /// Sliced element buffer once materialized.
+        buffer: Option<Vec<ManagedValue>>,
+        /// Cursor index inside `buffer`.
+        index: usize,
         /// Most recently yielded element.
         current: ManagedValue,
         /// Terminal flag.
@@ -2624,6 +2994,42 @@ pub enum HeapObject {
         /// Node payload value traced by GC.
         value: ManagedValue,
     },
+    /// Managed GC-traced insertion-ordered `System.Collections.Generic.OrderedDictionary<TKey, TValue>`.
+    OrderedDictionary {
+        /// Closed `OrderedDictionary<TKey, TValue>` runtime [`TypeId`].
+        type_id: TypeId,
+        /// Optional `IEqualityComparer<TKey>` handle (`StringComparer`, etc.).
+        comparer: Option<GcRef>,
+        /// Insertion-ordered `(key, value)` pairs traced by GC.
+        entries: Vec<(ManagedValue, ManagedValue)>,
+    },
+    /// Managed GC-traced immutable `System.Collections.Frozen.FrozenDictionary<TKey, TValue>`.
+    FrozenDictionary {
+        /// Closed `FrozenDictionary<TKey, TValue>` runtime [`TypeId`].
+        type_id: TypeId,
+        /// Optional `IEqualityComparer<TKey>` handle (`StringComparer`, etc.).
+        comparer: Option<GcRef>,
+        /// Immutable `(key, value)` entries traced by GC.
+        entries: Vec<(ManagedValue, ManagedValue)>,
+    },
+    /// Managed GC-traced immutable `System.Collections.Frozen.FrozenSet<T>`.
+    FrozenSet {
+        /// Closed `FrozenSet<T>` runtime [`TypeId`].
+        type_id: TypeId,
+        /// Element classification of items stored in this frozen set.
+        element_kind: ArrayElementKind,
+        /// Optional `IEqualityComparer<T>` handle (`StringComparer`, etc.).
+        comparer: Option<GcRef>,
+        /// Deduplicated immutable items traced by GC.
+        items: Vec<ManagedValue>,
+    },
+    /// Pure-safe GC-managed `System.Buffers.SearchValues<T>` (`char` or `byte`).
+    SearchValues {
+        /// Closed `SearchValues<T>` runtime [`TypeId`].
+        type_id: TypeId,
+        /// Backing fast lookup table.
+        kind: SearchValuesKind,
+    },
     /// Managed GC-traced thread-safe `System.Lazy<T>` wrapper.
     Lazy {
         /// Closed `System.Lazy<T>` runtime [`TypeId`].
@@ -2680,6 +3086,10 @@ impl HeapObject {
             | Self::SortedSet { type_id, .. }
             | Self::LinkedList { type_id, .. }
             | Self::LinkedListNode { type_id, .. }
+            | Self::OrderedDictionary { type_id, .. }
+            | Self::FrozenDictionary { type_id, .. }
+            | Self::FrozenSet { type_id, .. }
+            | Self::SearchValues { type_id, .. }
             | Self::Lazy { type_id, .. } => *type_id,
             Self::Array { .. } => TypeId::ARRAY,
             Self::StringBuilder { .. } => TypeId::STRING_BUILDER,

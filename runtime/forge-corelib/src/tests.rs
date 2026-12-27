@@ -12,11 +12,14 @@ use crate::{
     ByRefTarget, CoreLibContext, CoreLibHost, CoreLibOutcome, CoreValue, ForgeDecimal,
     MidpointRounding, PLATFORM_NEWLINE, UNIX_EPOCH_TICKS, compare_managed_values,
     dispatch_builder_of_t_instance, dispatch_builder_of_t_static, dispatch_dictionary_method,
-    dispatch_dictionary_newobj, dispatch_enumerable_range, dispatch_instance_method,
-    dispatch_interpolated_append_generic, dispatch_list_method, dispatch_list_newobj,
-    dispatch_newobj, dispatch_nullable_instance, dispatch_span_instance, dispatch_span_newobj,
-    dispatch_static_method, dispatch_task_awaiter_instance, dispatch_task_generic_static,
-    dispatch_task_of_t_instance, format_datetime, format_guid, format_timespan,
+    dispatch_dictionary_newobj, dispatch_enumerable_range, dispatch_frozen_dict_method,
+    dispatch_frozen_set_method, dispatch_instance_method, dispatch_interpolated_append_generic,
+    dispatch_list_method, dispatch_list_newobj, dispatch_memory_extensions_generic,
+    dispatch_newobj, dispatch_nullable_instance, dispatch_ordered_dict_method,
+    dispatch_ordered_dict_newobj, dispatch_search_values_instance, dispatch_search_values_static,
+    dispatch_span_instance, dispatch_span_newobj, dispatch_static_method,
+    dispatch_task_awaiter_instance, dispatch_task_generic_static, dispatch_task_of_t_instance,
+    format_datetime, format_guid, format_timespan,
 };
 
 struct TestHost {
@@ -3479,4 +3482,322 @@ fn phase25c_numerics_complex_vectors_matrix_quaternion() {
     let m_q = crate::ForgeMat4::create_from_quaternion(q);
     let rotated_m = vx.transform_matrix(&m_q);
     assert!((rotated_m.x - rotated.x).abs() < 1e-5 && (rotated_m.y - rotated.y).abs() < 1e-5);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn phase27a_ordered_frozen_searchvalues_corelib_and_gc_survival() -> Result<()> {
+    let mut heap = GcHeap::new(GcPolicy::new().with_collection_threshold(None));
+    let types = TypeTable::builtin_only();
+    let monitors = MonitorTable::new();
+    let mut host = TestHost::new(2);
+    let mut ctx = CoreLibContext {
+        heap: &mut heap,
+        types: &types,
+        monitors: &monitors,
+        thread_id: ManagedThreadId::MAIN,
+        host: &mut host,
+    };
+
+    // 1. OrderedDictionary<string, int> with OrdinalIgnoreCase comparer
+    let cmp_ci = ctx
+        .heap
+        .alloc_string_comparer(forge_gc::StringComparerKind::OrdinalIgnoreCase)?;
+    let od = match dispatch_ordered_dict_newobj(
+        &mut ctx,
+        TypeId::ORDERED_DICTIONARY,
+        &sig(
+            true,
+            vec![ElementType::Class(MetadataToken::NULL)],
+            ElementType::Void,
+        ),
+        &[CoreValue::ObjectRef(cmp_ci)],
+    )? {
+        CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(r))) => r,
+        other => return Err(ForgeError::runtime(599, format!("unexpected {other:?}"))),
+    };
+    let k_alpha = ctx.heap.alloc_string("Alpha")?;
+    let k_beta = ctx.heap.alloc_string("Beta")?;
+    let k_gamma = ctx.heap.alloc_string("Gamma")?;
+    let k_alpha_lo = ctx.heap.alloc_string("alpha")?;
+
+    assert_eq!(
+        dispatch_ordered_dict_method(
+            &mut ctx,
+            TypeId::KEY_VALUE_PAIR,
+            "Add",
+            &ElementType::String,
+            &ElementType::I4,
+            &sig(
+                true,
+                vec![ElementType::String, ElementType::I4],
+                ElementType::Void
+            ),
+            CoreValue::ObjectRef(od),
+            &[CoreValue::ObjectRef(k_alpha), CoreValue::I32(10)],
+        )?,
+        CoreLibOutcome::Returned(None)
+    );
+    // Duplicate key under OrdinalIgnoreCase throws ArgumentException
+    assert!(matches!(
+        dispatch_ordered_dict_method(
+            &mut ctx,
+            TypeId::KEY_VALUE_PAIR,
+            "Add",
+            &ElementType::String,
+            &ElementType::I4,
+            &sig(
+                true,
+                vec![ElementType::String, ElementType::I4],
+                ElementType::Void
+            ),
+            CoreValue::ObjectRef(od),
+            &[CoreValue::ObjectRef(k_alpha_lo), CoreValue::I32(99)],
+        )?,
+        CoreLibOutcome::Thrown {
+            kind: BuiltInExceptionKind::ArgumentException,
+            ..
+        }
+    ));
+    // Insert at index 0 -> ["Beta": 20, "Alpha": 10]
+    assert_eq!(
+        dispatch_ordered_dict_method(
+            &mut ctx,
+            TypeId::KEY_VALUE_PAIR,
+            "Insert",
+            &ElementType::String,
+            &ElementType::I4,
+            &sig(
+                true,
+                vec![ElementType::I4, ElementType::String, ElementType::I4],
+                ElementType::Void
+            ),
+            CoreValue::ObjectRef(od),
+            &[
+                CoreValue::I32(0),
+                CoreValue::ObjectRef(k_beta),
+                CoreValue::I32(20),
+            ],
+        )?,
+        CoreLibOutcome::Returned(None)
+    );
+    // SetAt(1, "Gamma", 30) -> ["Beta": 20, "Gamma": 30]
+    assert_eq!(
+        dispatch_ordered_dict_method(
+            &mut ctx,
+            TypeId::KEY_VALUE_PAIR,
+            "SetAt",
+            &ElementType::String,
+            &ElementType::I4,
+            &sig(
+                true,
+                vec![ElementType::I4, ElementType::String, ElementType::I4],
+                ElementType::Void
+            ),
+            CoreValue::ObjectRef(od),
+            &[
+                CoreValue::I32(1),
+                CoreValue::ObjectRef(k_gamma),
+                CoreValue::I32(30),
+            ],
+        )?,
+        CoreLibOutcome::Returned(None)
+    );
+    // IndexOf("gamma") == 1, IndexOf("alpha") == -1
+    let k_gamma_lo = ctx.heap.alloc_string("gamma")?;
+    assert_eq!(
+        dispatch_ordered_dict_method(
+            &mut ctx,
+            TypeId::KEY_VALUE_PAIR,
+            "IndexOf",
+            &ElementType::String,
+            &ElementType::I4,
+            &sig(true, vec![ElementType::String], ElementType::I4),
+            CoreValue::ObjectRef(od),
+            &[CoreValue::ObjectRef(k_gamma_lo)],
+        )?,
+        CoreLibOutcome::Returned(Some(CoreValue::I32(1)))
+    );
+
+    // 2. FrozenDictionary & FrozenSet with OrdinalIgnoreCase
+    let fd = ctx.heap.alloc_frozen_dictionary(
+        TypeId::FROZEN_DICTIONARY,
+        Some(cmp_ci),
+        vec![
+            (ManagedValue::Object(k_beta), ManagedValue::I32(200)),
+            (ManagedValue::Object(k_gamma), ManagedValue::I32(300)),
+        ],
+    )?;
+    let fs = ctx.heap.alloc_frozen_set(
+        TypeId::FROZEN_SET,
+        ArrayElementKind::String,
+        Some(cmp_ci),
+        vec![ManagedValue::Object(k_beta), ManagedValue::Object(k_gamma)],
+    )?;
+
+    // 3. SearchValues<char> and SearchValues<byte> + MemoryExtensions
+    let vowels_str = ctx.heap.alloc_string("aeiou")?;
+    let sv_char = match dispatch_search_values_static(
+        &mut ctx,
+        TypeId::SEARCH_VALUES_OF_T,
+        TypeId::SEARCH_VALUES_OF_T,
+        true,
+        "Create",
+        &sig(false, vec![ElementType::String], ElementType::Object),
+        &[CoreValue::ObjectRef(vowels_str)],
+    )? {
+        CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(r))) => r,
+        other => return Err(ForgeError::runtime(599, format!("unexpected {other:?}"))),
+    };
+    let byte_arr = ctx.heap.alloc_array_with_elements(
+        ArrayElementKind::I32,
+        vec![ManagedValue::I32(0x0D), ManagedValue::I32(0x0A)],
+    )?;
+    let sv_byte = match dispatch_search_values_static(
+        &mut ctx,
+        TypeId::SEARCH_VALUES_OF_T,
+        TypeId::SEARCH_VALUES_OF_T,
+        false,
+        "Create",
+        &sig(
+            false,
+            vec![ElementType::SzArray(Box::new(ElementType::U1))],
+            ElementType::Object,
+        ),
+        &[CoreValue::ObjectRef(byte_arr)],
+    )? {
+        CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(r))) => r,
+        other => return Err(ForgeError::runtime(599, format!("unexpected {other:?}"))),
+    };
+
+    // Force a GC cycle retaining ONLY the top-level collections & search values!
+    let _garbage = ctx.heap.alloc_string("unreferenced-garbage")?;
+    let report = ctx.heap.collect(&[od, fd, fs, sv_char, sv_byte])?;
+    assert!(report.reclaimed_objects >= 1);
+
+    // Verify all collections & search values survived intact after GC!
+    let query_beta = ctx.heap.alloc_string("BETA")?;
+    assert_eq!(
+        dispatch_frozen_dict_method(
+            &mut ctx,
+            TypeId::IMMUTABLE_ARRAY_OF_T,
+            ArrayElementKind::String,
+            TypeId::IMMUTABLE_ARRAY_OF_T,
+            ArrayElementKind::I32,
+            "get_Item",
+            &ElementType::String,
+            &ElementType::I4,
+            &sig(true, vec![ElementType::String], ElementType::I4),
+            CoreValue::ObjectRef(fd),
+            &[CoreValue::ObjectRef(query_beta)],
+        )?,
+        CoreLibOutcome::Returned(Some(CoreValue::I32(200)))
+    );
+    assert_eq!(
+        dispatch_frozen_set_method(
+            &mut ctx,
+            TypeId::IMMUTABLE_ARRAY_OF_T,
+            &ElementType::String,
+            ArrayElementKind::String,
+            "Contains",
+            &sig(true, vec![ElementType::String], ElementType::Boolean),
+            CoreValue::ObjectRef(fs),
+            &[CoreValue::ObjectRef(query_beta)],
+        )?,
+        CoreLibOutcome::Returned(Some(CoreValue::I32(1)))
+    );
+    assert_eq!(
+        dispatch_search_values_instance(
+            &mut ctx,
+            &ElementType::Char,
+            "Contains",
+            &sig(true, vec![ElementType::Char], ElementType::Boolean),
+            CoreValue::ObjectRef(sv_char),
+            &[CoreValue::I32(i32::from('e' as u16))],
+        )?,
+        CoreLibOutcome::Returned(Some(CoreValue::I32(1)))
+    );
+
+    // MemoryExtensions IndexOfAny / LastIndexOfAny / IndexOfAnyExcept / ContainsAny
+    let text = ctx.heap.alloc_string("rhythm and blues")?;
+    let text_span = ctx.heap.alloc_span(
+        TypeId::READONLY_SPAN_OF_T,
+        true,
+        ArrayElementKind::I32,
+        forge_gc::SpanBacking::String(text),
+        0,
+        16,
+    )?;
+    assert_eq!(
+        dispatch_memory_extensions_generic(
+            &mut ctx,
+            TypeId::SPAN_OF_T,
+            TypeId::MEMORY_OF_T,
+            &ElementType::Char,
+            ArrayElementKind::I32,
+            "IndexOfAny",
+            &sig(
+                false,
+                vec![ElementType::Object, ElementType::Object],
+                ElementType::I4
+            ),
+            &[
+                CoreValue::ObjectRef(text_span),
+                CoreValue::ObjectRef(sv_char)
+            ],
+        )?,
+        CoreLibOutcome::Returned(Some(CoreValue::I32(7)))
+    );
+    assert_eq!(
+        dispatch_memory_extensions_generic(
+            &mut ctx,
+            TypeId::SPAN_OF_T,
+            TypeId::MEMORY_OF_T,
+            &ElementType::Char,
+            ArrayElementKind::I32,
+            "LastIndexOfAny",
+            &sig(
+                false,
+                vec![ElementType::Object, ElementType::Object],
+                ElementType::I4
+            ),
+            &[
+                CoreValue::ObjectRef(text_span),
+                CoreValue::ObjectRef(sv_char)
+            ],
+        )?,
+        CoreLibOutcome::Returned(Some(CoreValue::I32(14)))
+    );
+    assert_eq!(
+        dispatch_memory_extensions_generic(
+            &mut ctx,
+            TypeId::SPAN_OF_T,
+            TypeId::MEMORY_OF_T,
+            &ElementType::Char,
+            ArrayElementKind::I32,
+            "ContainsAnyExcept",
+            &sig(
+                false,
+                vec![ElementType::Object, ElementType::Object],
+                ElementType::Boolean
+            ),
+            &[
+                CoreValue::ObjectRef(text_span),
+                CoreValue::ObjectRef(sv_char)
+            ],
+        )?,
+        CoreLibOutcome::Returned(Some(CoreValue::I32(1)))
+    );
+    assert_eq!(
+        dispatch_search_values_instance(
+            &mut ctx,
+            &ElementType::U1,
+            "Contains",
+            &sig(true, vec![ElementType::U1], ElementType::Boolean),
+            CoreValue::ObjectRef(sv_byte),
+            &[CoreValue::I32(0x0A)],
+        )?,
+        CoreLibOutcome::Returned(Some(CoreValue::I32(1)))
+    );
+    Ok(())
 }

@@ -360,6 +360,22 @@ pub(crate) fn dispatch_instance(
                 eq,
             )))))
         }
+        ("ToCharArray", [], _) => {
+            let chars: Vec<ManagedValue> = ctx
+                .heap
+                .get_string(this_ref)?
+                .encode_utf16()
+                .map(|u| ManagedValue::I32(i32::from(u)))
+                .collect();
+            let roots = collect_roots(Some(receiver), args);
+            ctx.maybe_gc(&roots)?;
+            let arr_ref = ctx
+                .heap
+                .alloc_array_with_elements(ArrayElementKind::I32, chars)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
+                arr_ref,
+            ))))
+        }
         ("Contains", [ElementType::String], ElementType::Boolean) => {
             let Some(needle) =
                 require_string_arg(ctx, require_arg(args, 0)?, "System.String::Contains")?

@@ -67,6 +67,7 @@ mod json;
 mod list;
 mod math;
 mod memory;
+mod modern_collections;
 mod monitor;
 mod net;
 mod nullable;
@@ -156,6 +157,13 @@ pub use memory::{
     dispatch_array_pool_instance, dispatch_array_segment_instance, dispatch_array_segment_newobj,
     dispatch_array_segment_static, dispatch_memory_instance, dispatch_memory_newobj,
     dispatch_memory_static,
+};
+pub use modern_collections::{
+    FrozenSetBulkOp, apply_frozen_set_bulk_op, dispatch_frozen_dict_method,
+    dispatch_frozen_dict_static, dispatch_frozen_set_method, dispatch_frozen_set_static,
+    dispatch_ordered_dict_method, dispatch_ordered_dict_newobj,
+    dispatch_ordered_dict_projection_collection, dispatch_search_values_instance,
+    dispatch_search_values_static, populate_ordered_dictionary,
 };
 pub use nullable::{
     dispatch_equality_comparer, dispatch_nullable_helper_generic, dispatch_nullable_instance,

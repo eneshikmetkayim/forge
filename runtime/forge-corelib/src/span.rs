@@ -952,6 +952,17 @@ pub fn dispatch_memory_extensions_static(
                 eq,
             )))))
         }
+        (
+            "IndexOfAny"
+            | "IndexOfAnyExcept"
+            | "LastIndexOfAny"
+            | "LastIndexOfAnyExcept"
+            | "ContainsAny"
+            | "ContainsAnyExcept",
+            [_, _],
+        ) => {
+            dispatch_memory_extensions_search_values(ctx, ArrayElementKind::I32, method_name, args)
+        }
         _ => Ok(CoreLibOutcome::NotHandled),
     }
 }
@@ -1389,6 +1400,90 @@ pub fn dispatch_memory_extensions_generic(
                 }
             }
             Ok(CoreLibOutcome::Returned(None))
+        }
+        (
+            "IndexOfAny"
+            | "IndexOfAnyExcept"
+            | "LastIndexOfAny"
+            | "LastIndexOfAnyExcept"
+            | "ContainsAny"
+            | "ContainsAnyExcept",
+            2,
+        ) => dispatch_memory_extensions_search_values(ctx, elem_kind, method_name, args),
+        _ => Ok(CoreLibOutcome::NotHandled),
+    }
+}
+
+fn dispatch_memory_extensions_search_values(
+    ctx: &CoreLibContext<'_>,
+    elem_kind: ArrayElementKind,
+    method_name: &str,
+    args: &[CoreValue],
+) -> Result<CoreLibOutcome> {
+    let sv_arg = match require_arg(args, 1)? {
+        CoreValue::ByRef(t) => ctx.load_byref(t)?,
+        other => other,
+    };
+    let CoreValue::ObjectRef(sv_ref) = sv_arg else {
+        if sv_arg == CoreValue::Null {
+            return Ok(CoreLibOutcome::throw_with_message(
+                BuiltInExceptionKind::ArgumentNullException,
+                "Value cannot be null. (Parameter 'values')",
+            ));
+        }
+        return Ok(CoreLibOutcome::NotHandled);
+    };
+    let Ok((_, sv_kind)) = ctx.heap.search_values_info(sv_ref) else {
+        return Ok(CoreLibOutcome::NotHandled);
+    };
+    let (_, _, backing, offset, length) =
+        read_span_value(ctx, require_arg(args, 0)?, true, elem_kind)?;
+    let haystack = snapshot_span_elements(ctx.heap, backing, offset, length)?;
+
+    match method_name {
+        "IndexOfAny" => {
+            let idx = haystack
+                .iter()
+                .position(|&mv| sv_kind.contains_managed(mv))
+                .and_then(|pos| i32::try_from(pos).ok())
+                .unwrap_or(-1);
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(idx))))
+        }
+        "IndexOfAnyExcept" => {
+            let idx = haystack
+                .iter()
+                .position(|&mv| !sv_kind.contains_managed(mv))
+                .and_then(|pos| i32::try_from(pos).ok())
+                .unwrap_or(-1);
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(idx))))
+        }
+        "LastIndexOfAny" => {
+            let idx = haystack
+                .iter()
+                .rposition(|&mv| sv_kind.contains_managed(mv))
+                .and_then(|pos| i32::try_from(pos).ok())
+                .unwrap_or(-1);
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(idx))))
+        }
+        "LastIndexOfAnyExcept" => {
+            let idx = haystack
+                .iter()
+                .rposition(|&mv| !sv_kind.contains_managed(mv))
+                .and_then(|pos| i32::try_from(pos).ok())
+                .unwrap_or(-1);
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(idx))))
+        }
+        "ContainsAny" => {
+            let found = haystack.iter().any(|&mv| sv_kind.contains_managed(mv));
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(i32::from(
+                found,
+            )))))
+        }
+        "ContainsAnyExcept" => {
+            let found = haystack.iter().any(|&mv| !sv_kind.contains_managed(mv));
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(i32::from(
+                found,
+            )))))
         }
         _ => Ok(CoreLibOutcome::NotHandled),
     }

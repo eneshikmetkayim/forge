@@ -7,11 +7,13 @@ use core::cmp::Ordering;
 use forge_cts::default_value_for_element_type;
 use forge_eh::BuiltInExceptionKind;
 use forge_foundation::{ForgeError, Result};
-use forge_gc::{EnumeratorKind, GcHeap, HeapObject, LinqSequenceKind, ManagedValue, TypeId};
+use forge_gc::{
+    ArrayElementKind, EnumeratorKind, GcHeap, HeapObject, LinqSequenceKind, ManagedValue, TypeId,
+};
 use forge_metadata::{ElementType, MethodSig};
 
 use crate::object::format_core_value_to_string;
-use crate::{CoreLibContext, CoreLibOutcome, CoreValue, collect_roots, require_arg};
+use crate::{ByRefTarget, CoreLibContext, CoreLibOutcome, CoreValue, collect_roots, require_arg};
 
 /// Compares two [`ManagedValue`]s according to `.NET 10` `Comparer<T>.Default` ordering
 /// (`null < non-null`, `NaN < non-NaN` for floating-point, ordinal UTF-16 for strings).
@@ -355,6 +357,8 @@ pub fn dispatch_dictionary_projection_collection(
             let count = match ctx.heap.get(dict_ref)? {
                 HeapObject::Dictionary { entries, .. }
                 | HeapObject::SortedDictionary { entries, .. }
+                | HeapObject::OrderedDictionary { entries, .. }
+                | HeapObject::FrozenDictionary { entries, .. }
                 | HeapObject::ImmutableDictionary { entries, .. }
                 | HeapObject::ImmutableDictionaryBuilder { entries, .. } => entries.len(),
                 HeapObject::ConcurrentDictionary { entries, .. } => entries.len(),
@@ -441,6 +445,7 @@ pub fn dispatch_builtin_enumerator_instance(
                         HeapObject::List { items, .. }
                         | HeapObject::HashSet { items, .. }
                         | HeapObject::SortedSet { items, .. }
+                        | HeapObject::FrozenSet { items, .. }
                         | HeapObject::ImmutableArrayBuilder { items, .. }
                         | HeapObject::ImmutableList { items, .. }
                         | HeapObject::ImmutableListBuilder { items, .. } => {
@@ -518,6 +523,8 @@ pub fn dispatch_builtin_enumerator_instance(
                     let entry = match ctx.heap.get(dict)? {
                         HeapObject::Dictionary { entries, .. }
                         | HeapObject::SortedDictionary { entries, .. }
+                        | HeapObject::OrderedDictionary { entries, .. }
+                        | HeapObject::FrozenDictionary { entries, .. }
                         | HeapObject::ImmutableDictionary { entries, .. }
                         | HeapObject::ImmutableDictionaryBuilder { entries, .. } => {
                             entries.get(index).copied()
@@ -558,6 +565,8 @@ pub fn dispatch_builtin_enumerator_instance(
                     let entry = match ctx.heap.get(dict)? {
                         HeapObject::Dictionary { entries, .. }
                         | HeapObject::SortedDictionary { entries, .. }
+                        | HeapObject::OrderedDictionary { entries, .. }
+                        | HeapObject::FrozenDictionary { entries, .. }
                         | HeapObject::ImmutableDictionary { entries, .. }
                         | HeapObject::ImmutableDictionaryBuilder { entries, .. } => {
                             entries.get(index).copied()
@@ -738,6 +747,27 @@ pub fn dispatch_builtin_enumerator_instance(
             if sig.return_type == ElementType::Object {
                 let boxed = box_managed_if_primitive(ctx, current_mv, &[enum_ref])?;
                 return Ok(CoreLibOutcome::Returned(Some(boxed)));
+            }
+            if matches!(sig.return_type, ElementType::ByRef(_)) {
+                let mut roots = vec![enum_ref];
+                if let ManagedValue::Object(r) = current_mv {
+                    roots.push(r);
+                }
+                ctx.maybe_gc(&roots)?;
+                let kind = match current_mv {
+                    ManagedValue::Bool(_) => ArrayElementKind::Bool,
+                    ManagedValue::I32(_) => ArrayElementKind::I32,
+                    ManagedValue::I64(_) => ArrayElementKind::I64,
+                    ManagedValue::F32(_) => ArrayElementKind::F32,
+                    ManagedValue::F64(_) => ArrayElementKind::F64,
+                    ManagedValue::Null | ManagedValue::Object(_) => {
+                        ArrayElementKind::Object(TypeId::OBJECT)
+                    }
+                };
+                let cell = ctx.heap.alloc_array_with_elements(kind, vec![current_mv])?;
+                return Ok(CoreLibOutcome::Returned(Some(CoreValue::ByRef(
+                    ByRefTarget::ArrayElem(cell, 0),
+                ))));
             }
             Ok(CoreLibOutcome::Returned(Some(CoreValue::from_managed(
                 current_mv,
