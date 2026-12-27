@@ -7,36 +7,54 @@ use forge_foundation::Result;
 use forge_metadata::{Metadata, MetadataToken};
 use forge_pe::PeImage;
 
+use crate::compiler::{CompileReport, OptLevel};
 use crate::engine::{CompiledModule, JitCompileOutcome, JitExecutionEngine, JitStats};
 
 /// Default hot-method call threshold at which a managed method is promoted from Tier 0
 /// (`forge-interpreter`) to Tier 1 (custom Windows x64 native JIT).
 pub const DEFAULT_HOT_CALL_THRESHOLD: u32 = 4;
 
-/// Configuration governing Tier 0 -> Tier 1 hot-method compilation.
+/// Configuration governing Tier 0 -> native x64 JIT hot-method compilation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TieredConfig {
-    /// Call count at which a method is promoted to Tier 1 native x64 JIT.
+    /// Call count at which a method is promoted from Tier 0 (`forge-interpreter`) to native
+    /// x64 JIT.
     ///
     /// Calls strictly below `hot_call_threshold` execute on Tier 0 (`forge-interpreter`).
-    /// When a method's call count reaches `hot_call_threshold`, it is compiled once to Tier 1
-    /// if JIT-eligible, or permanently marked `Tier0Only` if ineligible. A value of `0` is
-    /// normalized to `1` (promote on the first call).
+    /// When a method's call count reaches `hot_call_threshold`, it is compiled once at
+    /// [`Self::opt_level`] if JIT-eligible, or permanently marked `Tier0Only` if ineligible.
+    /// A value of `0` is normalized to `1` (promote on the first call).
     pub hot_call_threshold: u32,
+    /// Optimization tier used when promoting hot methods (defaults to
+    /// [`OptLevel::Tier1Baseline`]).
+    pub opt_level: OptLevel,
 }
 
 impl Default for TieredConfig {
     fn default() -> Self {
         Self {
             hot_call_threshold: DEFAULT_HOT_CALL_THRESHOLD,
+            opt_level: OptLevel::Tier1Baseline,
         }
     }
 }
 
 impl TieredConfig {
-    /// Creates a [`TieredConfig`] with the specified `hot_call_threshold`.
+    /// Creates a [`TieredConfig`] with the specified `hot_call_threshold` targeting
+    /// [`OptLevel::Tier1Baseline`].
     pub const fn new(hot_call_threshold: u32) -> Self {
-        Self { hot_call_threshold }
+        Self {
+            hot_call_threshold,
+            opt_level: OptLevel::Tier1Baseline,
+        }
+    }
+
+    /// Overrides the target [`OptLevel`] used when promoting hot methods (e.g.
+    /// [`OptLevel::Tier2Optimizing`]).
+    #[must_use]
+    pub const fn with_opt_level(mut self, opt_level: OptLevel) -> Self {
+        self.opt_level = opt_level;
+        self
     }
 
     /// Returns the effective positive threshold (`>= 1`).
@@ -191,12 +209,23 @@ impl JitCodeCache {
         self.engine.stats()
     }
 
-    /// Returns the number of methods currently compiled and cached at Tier 1.
+    /// Returns the number of methods currently compiled and cached at native JIT tiers.
     pub fn compiled_method_count(&self) -> usize {
         self.entries
             .values()
             .filter(|state| matches!(state, MethodTierState::Tier1Compiled { .. }))
             .count()
+    }
+
+    /// Returns the [`CompileReport`]s of all currently compiled native modules in this cache.
+    pub fn compiled_reports(&self) -> Vec<CompileReport> {
+        self.entries
+            .values()
+            .filter_map(|state| match state {
+                MethodTierState::Tier1Compiled { module, .. } => Some(module.compile_report()),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Returns the current [`MethodTierState`] for `key`, if tracked.
@@ -292,8 +321,13 @@ impl JitCodeCache {
             return Ok(TierDecision::ExecuteTier0);
         }
 
-        // Hot-call threshold reached: attempt one-time compilation to Tier 1.
-        match self.engine.try_compile_method(pe, metadata, key.token)? {
+        // Hot-call threshold reached: attempt one-time compilation at the configured OptLevel.
+        match self.engine.try_compile_method_with_level(
+            pe,
+            metadata,
+            key.token,
+            config.opt_level,
+        )? {
             JitCompileOutcome::Compiled(module) => {
                 self.last_unwind_entry_verified = module.unwind_entry_verified();
                 self.entries.insert(

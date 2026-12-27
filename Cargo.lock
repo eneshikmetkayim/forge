@@ -426,6 +426,7 @@ version = "0.1.0"
 dependencies = [
  "forge-auth",
  "forge-config",
+ "forge-data",
  "forge-di",
  "forge-foundation",
  "forge-hosting",

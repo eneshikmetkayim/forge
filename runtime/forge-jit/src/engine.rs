@@ -69,6 +69,7 @@ pub struct JitRuntimeContext<'a> {
     external_roots: &'a [GcRef],
     types: Option<&'a TypeTable>,
     jit_root_stack: Vec<GcRef>,
+    jit_root_frame_lens: Vec<usize>,
     force_collect_once: bool,
     safepoint_polls: u64,
     safepoint_gc_cycles: u64,
@@ -97,6 +98,7 @@ impl<'a> JitRuntimeContext<'a> {
             external_roots,
             types: None,
             jit_root_stack: Vec::new(),
+            jit_root_frame_lens: Vec::new(),
             force_collect_once: false,
             safepoint_polls: 0,
             safepoint_gc_cycles: 0,
@@ -187,12 +189,15 @@ impl<'a> JitRuntimeContext<'a> {
     }
 
     pub(crate) fn push_frame_roots(&mut self, roots: &[GcRef]) {
+        self.jit_root_frame_lens.push(roots.len());
         self.jit_root_stack.extend_from_slice(roots);
     }
 
-    pub(crate) fn pop_frame_roots(&mut self, count: usize) {
-        let new_len = self.jit_root_stack.len().saturating_sub(count);
-        self.jit_root_stack.truncate(new_len);
+    pub(crate) fn pop_frame_roots(&mut self) {
+        if let Some(pushed_len) = self.jit_root_frame_lens.pop() {
+            let new_len = self.jit_root_stack.len().saturating_sub(pushed_len);
+            self.jit_root_stack.truncate(new_len);
+        }
     }
 
     pub(crate) fn load_static_i64(&self, field_slot: u32) -> Result<i64> {

@@ -1732,3 +1732,194 @@ fn tier2_gc_array_allocation_and_safepoint_gc_safety() -> Result<()> {
     assert_eq!(ctx.fault(), JitFaultKind::None);
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn shadow_root_stack_preserves_outer_frame_roots_across_sparse_inner_calls() -> Result<()> {
+    use forge_cts::StaticStorage;
+    use forge_gc::{GcHeap, GcPolicy, TypeId};
+
+    use crate::{JitRuntimeContext, OptLevel};
+
+    // 1. Direct unit regression for JitRuntimeContext::push_frame_roots / pop_frame_roots:
+    //    Outer pushes 1 live root; inner pushes 0 non-null roots (simulating null slots filtered
+    //    out by decode_raw_roots) and pops; outer root MUST survive forced GC while unrooted
+    //    garbage is reclaimed.
+    let mut heap = GcHeap::new(GcPolicy::new().with_collection_threshold(None));
+    let outer_live = heap.alloc_instance(TypeId::OBJECT, Vec::new())?;
+    let garbage = heap.alloc_instance(TypeId::OBJECT, Vec::new())?;
+    let mut statics = StaticStorage::default();
+    {
+        let mut ctx =
+            JitRuntimeContext::new(&mut heap, &mut statics, &[], &[]).with_force_collect_once(true);
+        ctx.push_frame_roots(&[outer_live]);
+        ctx.push_frame_roots(&[]);
+        ctx.pop_frame_roots();
+        ctx.poll_safepoint(&[])?;
+        assert_eq!(ctx.safepoint_gc_cycles(), 1);
+        ctx.pop_frame_roots();
+    }
+    assert!(
+        heap.is_live(outer_live),
+        "outer frame GC root must not be over-popped by inner frame with null slots"
+    );
+    assert!(
+        !heap.is_live(garbage),
+        "unrooted garbage should be reclaimed during safepoint GC"
+    );
+
+    // 2. End-to-end nested JIT-to-JIT regression across BOTH Tier 1 and Tier 2:
+    //    Outer allocates `arr` (length 4, arr[0] = 77), calls Inner while `arr` is live;
+    //    Inner has 3 null GC locals + calls Leaf (triggering push_roots with nulls + pop_roots)
+    //    then allocates garbage array forcing GC; Outer reads back arr[0] + arr.Length == 81.
+    let leaf_fn = IrFunction {
+        name: String::from("Leaf"),
+        params: vec![IrType::I32],
+        return_type: Some(IrType::I32),
+        locals: Vec::new(),
+        value_types: vec![IrType::I32],
+        blocks: vec![BasicBlock {
+            id: BlockId(0),
+            il_start_offset: 0,
+            instructions: vec![IrInst::LoadArg {
+                dst: ValueId(0),
+                index: 0,
+                ty: IrType::I32,
+            }],
+            terminator: Terminator::Ret(Some((ValueId(0), IrType::I32))),
+        }],
+        safepoints: Vec::new(),
+    };
+    let inner_fn = IrFunction {
+        name: String::from("Inner"),
+        params: vec![IrType::I32],
+        return_type: Some(IrType::I32),
+        locals: vec![IrType::GC_REF, IrType::GC_REF, IrType::GC_REF],
+        value_types: vec![
+            IrType::I32,    // v0: arg
+            IrType::I32,    // v1: leaf ret
+            IrType::GC_REF, // v2: temp garbage array
+        ],
+        blocks: vec![BasicBlock {
+            id: BlockId(0),
+            il_start_offset: 0,
+            instructions: vec![
+                IrInst::LoadArg {
+                    dst: ValueId(0),
+                    index: 0,
+                    ty: IrType::I32,
+                },
+                IrInst::Call {
+                    dst: Some(ValueId(1)),
+                    callee_index: 2,
+                    args: vec![ValueId(0)],
+                    return_type: Some(IrType::I32),
+                },
+                IrInst::AllocArrayI32 {
+                    dst: ValueId(2),
+                    length: ValueId(1),
+                },
+            ],
+            terminator: Terminator::Ret(Some((ValueId(1), IrType::I32))),
+        }],
+        safepoints: Vec::new(),
+    };
+    let outer_fn = IrFunction {
+        name: String::from("Outer"),
+        params: Vec::new(),
+        return_type: Some(IrType::I32),
+        locals: vec![IrType::GC_REF],
+        value_types: vec![
+            IrType::I32,    // v0: 4
+            IrType::GC_REF, // v1: arr
+            IrType::I32,    // v2: 0
+            IrType::I32,    // v3: 77
+            IrType::I32,    // v4: inner ret
+            IrType::GC_REF, // v5: reloaded arr
+            IrType::I32,    // v6: arr[0]
+            IrType::I32,    // v7: arr.Length
+            IrType::I32,    // v8: sum
+        ],
+        blocks: vec![BasicBlock {
+            id: BlockId(0),
+            il_start_offset: 0,
+            instructions: vec![
+                IrInst::ConstI32 {
+                    dst: ValueId(0),
+                    value: 4,
+                },
+                IrInst::AllocArrayI32 {
+                    dst: ValueId(1),
+                    length: ValueId(0),
+                },
+                IrInst::StoreLocal {
+                    index: 0,
+                    value: ValueId(1),
+                    ty: IrType::GC_REF,
+                },
+                IrInst::ConstI32 {
+                    dst: ValueId(2),
+                    value: 0,
+                },
+                IrInst::ConstI32 {
+                    dst: ValueId(3),
+                    value: 77,
+                },
+                IrInst::StoreArrayElemI32 {
+                    array: ValueId(1),
+                    index: ValueId(2),
+                    value: ValueId(3),
+                },
+                IrInst::Call {
+                    dst: Some(ValueId(4)),
+                    callee_index: 1,
+                    args: vec![ValueId(0)],
+                    return_type: Some(IrType::I32),
+                },
+                IrInst::LoadLocal {
+                    dst: ValueId(5),
+                    index: 0,
+                    ty: IrType::GC_REF,
+                },
+                IrInst::LoadArrayElemI32 {
+                    dst: ValueId(6),
+                    array: ValueId(5),
+                    index: ValueId(2),
+                },
+                IrInst::LoadArrayLen {
+                    dst: ValueId(7),
+                    array: ValueId(5),
+                },
+                IrInst::Add {
+                    dst: ValueId(8),
+                    lhs: ValueId(6),
+                    rhs: ValueId(7),
+                    ty: IrType::I32,
+                },
+            ],
+            terminator: Terminator::Ret(Some((ValueId(8), IrType::I32))),
+        }],
+        safepoints: Vec::new(),
+    };
+
+    let module = IrModule {
+        functions: vec![outer_fn, inner_fn, leaf_fn],
+        entry_index: 0,
+        method_tokens: Vec::new(),
+        static_fields: Vec::new(),
+    };
+
+    for level in [OptLevel::Tier1Baseline, OptLevel::Tier2Optimizing] {
+        let mut engine = JitExecutionEngine::new();
+        let (compiled, report) = engine.compile_ir_module_with_level(&module, level)?;
+        assert!(report.unwind_entry_verified);
+
+        let mut mod_heap = GcHeap::new(GcPolicy::new().with_collection_threshold(Some(1)));
+        let mut mod_statics = StaticStorage::default();
+        let mut ctx = JitRuntimeContext::new(&mut mod_heap, &mut mod_statics, &[], &[]);
+        let ret = compiled.invoke_with_context(&[], &mut ctx)?;
+        assert_eq!(ret, Some(JitValue::I32(81)), "level={level:?}");
+        assert!(ctx.safepoint_gc_cycles() >= 1, "level={level:?}");
+    }
+    Ok(())
+}
