@@ -1079,6 +1079,7 @@ fn e2e_stage_release_bundle_cli_extract_and_execute_outside_target()
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn stage_release_bundle_rejects_invalid_inputs_and_supports_multiple_binaries()
 -> Result<(), Box<dyn std::error::Error>> {
     let temp = TempDirGuard::new("stage-validation")?;
@@ -1107,6 +1108,9 @@ fn stage_release_bundle_rejects_invalid_inputs_and_supports_multiple_binaries()
         msix_publisher: None,
         msix_name: None,
         msix_display_name: None,
+        with_sbom: false,
+        sbom_workspace_root: None,
+        sbom_deterministic_timestamp: None,
     })
     .err();
     assert_eq!(err_lic.map(|e| e.code()), Some(ERR_PACK_INVALID_ARGUMENT));
@@ -1123,6 +1127,9 @@ fn stage_release_bundle_rejects_invalid_inputs_and_supports_multiple_binaries()
         msix_publisher: None,
         msix_name: None,
         msix_display_name: None,
+        with_sbom: false,
+        sbom_workspace_root: None,
+        sbom_deterministic_timestamp: None,
     })
     .err();
     assert_eq!(
@@ -1141,6 +1148,9 @@ fn stage_release_bundle_rejects_invalid_inputs_and_supports_multiple_binaries()
         msix_publisher: Some(String::from("CN=FORGE Project")),
         msix_name: None,
         msix_display_name: None,
+        with_sbom: false,
+        sbom_workspace_root: None,
+        sbom_deterministic_timestamp: None,
     })
     .err();
     assert_eq!(
@@ -1163,6 +1173,9 @@ fn stage_release_bundle_rejects_invalid_inputs_and_supports_multiple_binaries()
         msix_publisher: None,
         msix_name: None,
         msix_display_name: None,
+        with_sbom: false,
+        sbom_workspace_root: None,
+        sbom_deterministic_timestamp: None,
     })
     .err();
     assert_eq!(err_dup.map(|e| e.code()), Some(ERR_PACK_INVALID_ARGUMENT));
@@ -1178,6 +1191,9 @@ fn stage_release_bundle_rejects_invalid_inputs_and_supports_multiple_binaries()
         msix_publisher: None,
         msix_name: None,
         msix_display_name: None,
+        with_sbom: false,
+        sbom_workspace_root: None,
+        sbom_deterministic_timestamp: None,
     })?;
     assert!(multi.verified);
     assert!(!multi.manifest_included);

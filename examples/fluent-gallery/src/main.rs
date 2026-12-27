@@ -28,20 +28,22 @@ use std::process::ExitCode;
 use forge_foundation::{ErrorCode, ForgeError, Result};
 use forge_ui_accessibility::AccessibilityEvent;
 use forge_ui_core::{
-    AccessibleRole, Clipboard, CrossAlign, Easing, Edges, KeyChord, KeyCode, KeyEvent, Length,
-    LiveRegion, Modifiers, Point, PointerEvent, ScrollState, ShortcutRegistry, TextAlign,
-    TextEditState, UiEvent,
+    AccessibleRole, AnimationTimeline, Clipboard, CrossAlign, Easing, Edges, EstimatedTextMeasurer,
+    InputState, KeyChord, KeyCode, KeyEvent, Length, LiveRegion, Modifiers, Point, PointerEvent,
+    ScrollState, ShortcutRegistry, Size, TextAlign, TextEditState, UiEvent,
 };
 use forge_ui_d2d::{AppContext, FluentApp, FluentWindow, FluentWindowConfig, ViewContext};
 use forge_ui_fluent::{
-    BadgeTone, BuiltScene, ButtonVariant, ComboBoxState, CommandBarItem, CommandBarState,
-    ContentDialogDefaultButton, ContentDialogResult, ContentDialogState, DataGridColumn,
-    DataGridRow, DataGridState, FluentSpacing, InfoBarAction, InfoBarSeverity,
-    KEY_SETTINGS_BREADCRUMB, KEY_SETTINGS_DISPLAY_EXPANDER, KEY_SETTINGS_SCALE_NUMBER_BOX,
-    ListViewState, MenuFlyoutItem, MenuFlyoutOutcome, MenuFlyoutState, NavigationItem,
-    NavigationViewState, ProgressState, ProgressStatus, SettingsInspectorState, SortDirection,
-    TabItem, TabViewState, TextStyle, TextTone, ThemeMode, ToastHostState, TooltipState,
-    TreeViewState, VirtualItem, Widget,
+    AutoSuggestBox, AutoSuggestOutcome, BadgeTone, BuiltScene, ButtonVariant, CalendarDate,
+    CalendarDatePicker, ChartColorToken, ChartKind, ChartPoint, ChartSeries, ColorPicker,
+    ComboBoxState, CommandBarItem, CommandBarState, ContentDialogDefaultButton,
+    ContentDialogResult, ContentDialogState, DataChart, DataGridColumn, DataGridRow, DataGridState,
+    FluentSpacing, FluentTheme, InfoBarAction, InfoBarSeverity, KEY_SETTINGS_BREADCRUMB,
+    KEY_SETTINGS_DISPLAY_EXPANDER, KEY_SETTINGS_SCALE_NUMBER_BOX, ListViewState, MenuFlyoutItem,
+    MenuFlyoutOutcome, MenuFlyoutState, NavigationItem, NavigationViewState, ProgressState,
+    ProgressStatus, RgbColor, SettingsInspectorState, SortDirection, TabItem, TabViewState,
+    TextStyle, TextTone, ThemeMode, ToastHostState, TooltipState, TreeViewState, VirtualItem,
+    Widget, build_scene,
 };
 use forge_windows::{BackdropMaterial, UiaControlKind, WindowVisibility};
 
@@ -85,6 +87,12 @@ const KEY_TREE_VIEW: &str = "prod_tree_view";
 const KEY_MENU_FLYOUT: &str = "prod_menu_flyout";
 const ACTION_OPEN_FLYOUT: &str = "prod_open_flyout";
 const KEY_TOOLTIP_TARGET: &str = "prod_tooltip_target";
+const KEY_DATE_PICKER: &str = "p26b_date_picker";
+const KEY_AUTO_SUGGEST: &str = "p26b_auto_suggest";
+const KEY_COLOR_PICKER: &str = "p26b_color_picker";
+const KEY_CHART_LINE: &str = "p26b_chart_line";
+const KEY_CHART_BAR: &str = "p26b_chart_bar";
+const KEY_CHART_SPARKLINE: &str = "p26b_chart_sparkline";
 
 const ANIM_THEME_THUMB: &str = "theme_toggle_thumb";
 const ANIM_PROGRESS: &str = "counter_progress";
@@ -137,6 +145,13 @@ struct FluentGalleryApp {
     tooltip: TooltipState,
     next_tab_seq: u32,
     settings_inspector: SettingsInspectorState,
+    date_picker: CalendarDatePicker,
+    auto_suggest: AutoSuggestBox,
+    color_picker: ColorPicker,
+    line_chart: DataChart,
+    bar_chart: DataChart,
+    sparkline_chart: DataChart,
+    last_chart_hit: Option<String>,
 }
 
 impl FluentGalleryApp {
@@ -149,6 +164,7 @@ impl FluentGalleryApp {
             NavigationItem::new("theme", "Theme & Mica", "◐"),
             NavigationItem::new("productivity", "Productivity", "⌘").badge("16C"),
             NavigationItem::new("settings", "Settings & Inspector", "⚙").badge("22A"),
+            NavigationItem::new("pickers", "Data & Pickers", "◷").badge("26B"),
         ]);
 
         let mut list = ListViewState::new(
@@ -258,6 +274,88 @@ impl FluentGalleryApp {
             MenuFlyoutItem::action("inspect", "Inspect UIA"),
         ]);
 
+        let initial_date = CalendarDate::new(2026, 5, 15).unwrap_or(CalendarDate::MIN);
+        let date_picker = CalendarDatePicker::new("Release Date", initial_date).with_bounds(
+            CalendarDate::new(2024, 1, 1),
+            CalendarDate::new(2028, 12, 31),
+        );
+
+        let auto_suggest = AutoSuggestBox::new(
+            "Search Fluent Controls",
+            "Type to filter controls...",
+            vec![
+                String::from("CalendarDatePicker"),
+                String::from("AutoSuggestBox"),
+                String::from("ColorPicker"),
+                String::from("DataChart"),
+                String::from("DataGrid"),
+                String::from("NavigationView"),
+                String::from("SettingsExpander"),
+                String::from("TabView"),
+            ],
+        );
+
+        let color_picker = ColorPicker::new("Accent Color Picker", RgbColor::rgb(0, 95, 184))
+            .with_show_alpha(true);
+
+        let line_chart = DataChart::new("JIT Throughput (ops/ms)", ChartKind::Line)
+            .with_series(
+                ChartSeries::new(
+                    "Tier 2 JIT",
+                    vec![
+                        ChartPoint::new("W1", 140.0),
+                        ChartPoint::new("W2", 185.0),
+                        ChartPoint::new("W3", 210.0),
+                        ChartPoint::new("W4", 265.0),
+                        ChartPoint::new("W5", 312.0),
+                    ],
+                )
+                .with_color_token(ChartColorToken::Accent),
+            )
+            .with_series(
+                ChartSeries::new(
+                    "Interpreter",
+                    vec![
+                        ChartPoint::new("W1", 42.0),
+                        ChartPoint::new("W2", 45.0),
+                        ChartPoint::new("W3", 48.0),
+                        ChartPoint::new("W4", 51.0),
+                        ChartPoint::new("W5", 54.0),
+                    ],
+                )
+                .with_color_token(ChartColorToken::Secondary),
+            );
+
+        let bar_chart = DataChart::new("Frame Delta (ms)", ChartKind::Bar).with_series(
+            ChartSeries::new(
+                "Delta",
+                vec![
+                    ChartPoint::new("Mon", 3.4),
+                    ChartPoint::new("Tue", -1.2),
+                    ChartPoint::new("Wed", 5.8),
+                    ChartPoint::new("Thu", 2.1),
+                    ChartPoint::new("Fri", -0.8),
+                ],
+            )
+            .with_color_token(ChartColorToken::Success),
+        );
+
+        let sparkline_chart = DataChart::new("Frame Pacing Sparkline", ChartKind::Sparkline)
+            .with_series(
+                ChartSeries::new(
+                    "Frametime",
+                    vec![
+                        ChartPoint::value_only(6.2),
+                        ChartPoint::value_only(5.8),
+                        ChartPoint::value_only(6.9),
+                        ChartPoint::value_only(5.4),
+                        ChartPoint::value_only(5.1),
+                        ChartPoint::value_only(5.6),
+                    ],
+                )
+                .with_color_token(ChartColorToken::Warning),
+            );
+
         Self {
             nav,
             counter: 0,
@@ -292,6 +390,13 @@ impl FluentGalleryApp {
             tooltip: TooltipState::default(),
             next_tab_seq: 1,
             settings_inspector: SettingsInspectorState::new(),
+            date_picker,
+            auto_suggest,
+            color_picker,
+            line_chart,
+            bar_chart,
+            sparkline_chart,
+            last_chart_hit: None,
         }
     }
 
@@ -834,6 +939,97 @@ impl FluentGalleryApp {
         .key(KEY_SCROLL)
     }
 
+    fn build_pickers_page(&self, ctx: &ViewContext<'_>) -> Widget {
+        let date_label = format!("Date: {}", self.date_picker.display_value());
+        let suggest_label = self.auto_suggest.last_submitted.as_deref().map_or_else(
+            || format!("Query: \"{}\"", self.auto_suggest.query),
+            |submitted| format!("Selected: {submitted}"),
+        );
+        let contrast = self.color_picker.contrast_report();
+        let wcag_badge = format!(
+            "{} · {:.1}:1 ({})",
+            self.color_picker.hex_input(),
+            contrast.ratio,
+            contrast.level_label()
+        );
+        let chart_badge = self
+            .last_chart_hit
+            .clone()
+            .unwrap_or_else(|| String::from("Line · Bar · Sparkline"));
+
+        Widget::scroll_view(
+            self.scroll,
+            vec![
+                Self::build_header(ctx),
+                Widget::divider(),
+                Widget::card(vec![
+                    Widget::row(vec![
+                        Widget::text("CalendarDatePicker & AutoSuggestBox", TextStyle::Subtitle),
+                        Widget::spacer(),
+                        Widget::badge(date_label, BadgeTone::Accent),
+                        Widget::badge(suggest_label, BadgeTone::Success),
+                    ])
+                    .gap(FluentSpacing::SM),
+                    Widget::text(
+                        "Pick a Gregorian date with keyboard/mouse navigation or type to rank prefix-first autocomplete suggestions.",
+                        TextStyle::Caption,
+                    )
+                    .tone(TextTone::Secondary),
+                    Widget::row(vec![
+                        Widget::calendar_date_picker(&self.date_picker).key(KEY_DATE_PICKER),
+                        Widget::auto_suggest_box(&self.auto_suggest).key(KEY_AUTO_SUGGEST),
+                    ])
+                    .gap(FluentSpacing::LG),
+                ])
+                .gap(FluentSpacing::SM),
+                Widget::card(vec![
+                    Widget::row(vec![
+                        Widget::text("WCAG 2.1 ColorPicker", TextStyle::Subtitle),
+                        Widget::spacer(),
+                        Widget::badge(
+                            wcag_badge,
+                            if contrast.aa_normal {
+                                BadgeTone::Success
+                            } else {
+                                BadgeTone::Warning
+                            },
+                        ),
+                    ])
+                    .gap(FluentSpacing::SM),
+                    Widget::color_picker(&self.color_picker)
+                        .width(Length::Fill)
+                        .key(KEY_COLOR_PICKER),
+                ])
+                .gap(FluentSpacing::SM),
+                Widget::card(vec![
+                    Widget::row(vec![
+                        Widget::text(
+                            "Vector DataChart (Line, Bar & Sparkline)",
+                            TextStyle::Subtitle,
+                        ),
+                        Widget::spacer(),
+                        Widget::badge(chart_badge, BadgeTone::Accent),
+                    ])
+                    .gap(FluentSpacing::SM),
+                    Widget::data_chart(&self.line_chart).key(KEY_CHART_LINE),
+                    Widget::data_chart(&self.bar_chart).key(KEY_CHART_BAR),
+                    Widget::row(vec![
+                        Widget::text("Inline Sparkline Telemetry:", TextStyle::BodyStrong)
+                            .width(Length::Auto),
+                        Widget::data_chart(&self.sparkline_chart)
+                            .width(Length::Fixed(240.0))
+                            .key(KEY_CHART_SPARKLINE),
+                    ])
+                    .gap(FluentSpacing::MD),
+                ])
+                .gap(FluentSpacing::SM),
+            ],
+        )
+        .padding(Edges::all(FluentSpacing::XL))
+        .gap(FluentSpacing::MD)
+        .key(KEY_SCROLL)
+    }
+
     fn active_page_widget(&self, ctx: &ViewContext<'_>) -> Widget {
         match self.nav.selected_id().unwrap_or("controls") {
             "datagrid" => self.build_data_grid_page(ctx),
@@ -841,6 +1037,7 @@ impl FluentGalleryApp {
             "theme" => self.build_theme_page(ctx),
             "productivity" => self.build_productivity_page(ctx),
             "settings" => self.build_settings_page(ctx),
+            "pickers" => self.build_pickers_page(ctx),
             _ => self.build_controls_page(ctx),
         }
     }
@@ -907,6 +1104,38 @@ impl FluentApp for FluentGalleryApp {
             return;
         }
         if self.settings_inspector.handle_action(action) {
+            return;
+        }
+        if action == KEY_DATE_PICKER {
+            let _ = self.date_picker.toggle_popup();
+            return;
+        }
+        if action == format!("{KEY_DATE_PICKER}::prev_month") {
+            let _ = self.date_picker.prev_month();
+            return;
+        }
+        if action == format!("{KEY_DATE_PICKER}::next_month") {
+            let _ = self.date_picker.next_month();
+            return;
+        }
+        if let Some(iso_day) = action.strip_prefix(&format!("{KEY_DATE_PICKER}::day::")) {
+            let _ = self.date_picker.try_select_iso(iso_day);
+            return;
+        }
+        if action == format!("{KEY_AUTO_SUGGEST}::clear") {
+            let _ = self.auto_suggest.clear();
+            return;
+        }
+        if let Some(idx_str) = action.strip_prefix(&format!("{KEY_AUTO_SUGGEST}::suggestion::"))
+            && let Ok(idx) = idx_str.parse::<usize>()
+        {
+            let _ = self.auto_suggest.select_suggestion(idx);
+            return;
+        }
+        if let Some(idx_str) = action.strip_prefix(&format!("{KEY_COLOR_PICKER}::swatch::"))
+            && let Ok(idx) = idx_str.parse::<usize>()
+        {
+            let _ = self.color_picker.select_swatch(idx);
             return;
         }
         if action == format!("{KEY_TAB_VIEW}::add") {
@@ -1055,6 +1284,15 @@ impl FluentApp for FluentGalleryApp {
     ) -> bool {
         if key == KEY_TEXT_BOX {
             self.text_input.handle_key(event, clipboard)
+        } else if key == KEY_AUTO_SUGGEST {
+            let prev_query = self.auto_suggest.query.clone();
+            let prev_open = self.auto_suggest.popup_open;
+            let prev_hi = self.auto_suggest.highlighted_index;
+            let outcome = self.auto_suggest.handle_key(event);
+            outcome != AutoSuggestOutcome::None
+                || self.auto_suggest.query != prev_query
+                || self.auto_suggest.popup_open != prev_open
+                || self.auto_suggest.highlighted_index != prev_hi
         } else {
             false
         }
@@ -1162,6 +1400,19 @@ impl FluentApp for FluentGalleryApp {
             self.combo.handle_key(event)
         } else if key == KEY_TREE_VIEW {
             self.tree.handle_key(event)
+        } else if key == KEY_DATE_PICKER {
+            self.date_picker.handle_key(event)
+        } else if key == KEY_AUTO_SUGGEST {
+            let prev_query = self.auto_suggest.query.clone();
+            let prev_open = self.auto_suggest.popup_open;
+            let prev_hi = self.auto_suggest.highlighted_index;
+            let outcome = self.auto_suggest.handle_key(event);
+            outcome != AutoSuggestOutcome::None
+                || self.auto_suggest.query != prev_query
+                || self.auto_suggest.popup_open != prev_open
+                || self.auto_suggest.highlighted_index != prev_hi
+        } else if key == KEY_COLOR_PICKER {
+            self.color_picker.handle_key(event)
         } else if key.starts_with(KEY_TAB_VIEW) {
             self.tabs.handle_key(event)
         } else if key.starts_with(KEY_NAV) {
@@ -1179,10 +1430,65 @@ impl FluentApp for FluentGalleryApp {
         _ctx: &mut AppContext,
     ) -> bool {
         if self.nav.selected_id() == Some("settings") {
-            self.settings_inspector.handle_pointer(event, scene)
-        } else {
-            false
+            return self.settings_inspector.handle_pointer(event, scene);
         }
+        if self.nav.selected_id() == Some("pickers") {
+            match event {
+                PointerEvent::Down(point) => {
+                    if let Some(cp) = scene.color_picker_by_key(KEY_COLOR_PICKER) {
+                        if cp.spectrum_rect.contains(point) && cp.spectrum_rect.width > 0.0 {
+                            let s = ((point.x - cp.spectrum_rect.x) / cp.spectrum_rect.width)
+                                .clamp(0.0, 1.0);
+                            let v = (1.0
+                                - (point.y - cp.spectrum_rect.y) / cp.spectrum_rect.height)
+                                .clamp(0.0, 1.0);
+                            self.color_picker.set_saturation(s);
+                            self.color_picker.set_value(v);
+                            return true;
+                        }
+                        if cp.hue_rect.contains(point) && cp.hue_rect.width > 0.0 {
+                            let h = (((point.x - cp.hue_rect.x) / cp.hue_rect.width) * 360.0)
+                                .clamp(0.0, 360.0);
+                            self.color_picker.set_hue(h);
+                            return true;
+                        }
+                        if let Some(alpha_rect) = cp.alpha_rect
+                            && alpha_rect.contains(point)
+                            && alpha_rect.width > 0.0
+                        {
+                            let a = ((point.x - alpha_rect.x) / alpha_rect.width).clamp(0.0, 1.0);
+                            self.color_picker.set_alpha(a);
+                            return true;
+                        }
+                    }
+                }
+                PointerEvent::Move(point) => {
+                    let mut changed = false;
+                    for (key, is_line) in [(KEY_CHART_LINE, true), (KEY_CHART_BAR, false)] {
+                        if let Some(metrics) = scene.data_chart_by_key(key) {
+                            let hit = metrics.layout.hit_test_point(point.x, point.y);
+                            let next_hover = hit.as_ref().map(|h| (h.series_index, h.point_index));
+                            let chart = if is_line {
+                                &mut self.line_chart
+                            } else {
+                                &mut self.bar_chart
+                            };
+                            if chart.hovered_point != next_hover {
+                                chart.hovered_point = next_hover;
+                                changed = true;
+                            }
+                            if let Some(h) = hit {
+                                self.last_chart_hit =
+                                    Some(format!("{} {}: {:.1}", h.series_name, h.label, h.value));
+                            }
+                        }
+                    }
+                    return changed;
+                }
+                _ => {}
+            }
+        }
+        false
     }
 
     fn on_global_key(&mut self, event: KeyEvent, _ctx: &mut AppContext) -> bool {
@@ -1247,6 +1553,12 @@ impl FluentApp for FluentGalleryApp {
             return true;
         }
         if self.combo.close() {
+            return true;
+        }
+        if self.date_picker.close_popup() {
+            return true;
+        }
+        if self.auto_suggest.close_popup() {
             return true;
         }
         if self.modal_open {
@@ -2035,6 +2347,207 @@ fn verify_phase_22a_settings_inspector(
     })
 }
 
+struct Phase26bCheckReport {
+    page_selected: String,
+    date_selected: String,
+    suggest_chosen: String,
+    color_hex: String,
+    color_wcag_aa: bool,
+    charts_plotted_total: usize,
+    all_themes_ok: bool,
+    uia_roles_ok: bool,
+}
+
+#[allow(clippy::too_many_lines)]
+fn verify_phase_26b_data_and_pickers(
+    window: &mut FluentWindow<FluentGalleryApp>,
+) -> Result<Phase26bCheckReport> {
+    // Switch to the 7th page: Data & Pickers (item::6).
+    let nav_pickers_rect = require_rect(window, &format!("{KEY_NAV}::item::6"))?;
+    let _ = window.simulate_pointer_click(nav_pickers_rect.center())?;
+    let page_selected = window.app().nav.selected_id().unwrap_or("").to_owned();
+    if page_selected != "pickers" {
+        return Err(ForgeError::new(
+            ErrorCode::INTERNAL_INVARIANT,
+            format!("expected NavigationView 'pickers' page, got '{page_selected}'"),
+        ));
+    }
+
+    window.accessibility().verify_tree_integrity()?;
+    let report = window.accessibility().inspect();
+    let required_roles = [
+        AccessibleRole::Navigation,
+        AccessibleRole::NavigationItem,
+        AccessibleRole::ComboBox,
+        AccessibleRole::Group,
+        AccessibleRole::Slider,
+        AccessibleRole::Status,
+        AccessibleRole::TextInput,
+        AccessibleRole::Button,
+    ];
+    let mut uia_roles_ok = report.valid;
+    for role in required_roles {
+        if !report.has_role(role) {
+            uia_roles_ok = false;
+        }
+    }
+    if !uia_roles_ok {
+        return Err(ForgeError::new(
+            ErrorCode::INTERNAL_INVARIANT,
+            format!("Phase 26B Data & Pickers page failed UIA role check: {report:?}"),
+        ));
+    }
+
+    // 1. CalendarDatePicker: open popup via click, confirm 42 calendar day cells, select 2026-05-20.
+    let picker_rect = require_rect(window, KEY_DATE_PICKER)?;
+    let _ = window.simulate_pointer_click(picker_rect.center())?;
+    let cell_count = window
+        .last_scene()
+        .and_then(|s| s.date_picker_by_key(KEY_DATE_PICKER))
+        .map_or(0, |m| m.day_cell_rects.len());
+    if !window.app().date_picker.is_open() || cell_count != 42 {
+        return Err(ForgeError::new(
+            ErrorCode::INTERNAL_INVARIANT,
+            format!(
+                "CalendarDatePicker did not open with 42 day cells (open={}, cells={cell_count})",
+                window.app().date_picker.is_open()
+            ),
+        ));
+    }
+    let day_20_rect = require_rect(window, &format!("{KEY_DATE_PICKER}::day::2026-05-20"))?;
+    let _ = window.simulate_pointer_click(day_20_rect.center())?;
+    let date_selected = window.app().date_picker.display_value();
+    if date_selected != "2026-05-20" || window.app().date_picker.is_open() {
+        return Err(ForgeError::new(
+            ErrorCode::INTERNAL_INVARIANT,
+            format!(
+                "CalendarDatePicker did not commit '2026-05-20' cleanly (got '{date_selected}', open={})",
+                window.app().date_picker.is_open()
+            ),
+        ));
+    }
+
+    // 2. AutoSuggestBox: click input, type "chart", verify suggestion popup, select DataChart.
+    let suggest_rect = require_rect(window, KEY_AUTO_SUGGEST)?;
+    let _ = window.simulate_pointer_click(suggest_rect.center())?;
+    window.simulate_text("chart")?;
+    let visible_count = window
+        .last_scene()
+        .and_then(|s| s.auto_suggest_box_by_key(KEY_AUTO_SUGGEST))
+        .map_or(0, |m| m.visible_count);
+    if visible_count == 0 || !window.app().auto_suggest.popup_open {
+        return Err(ForgeError::new(
+            ErrorCode::INTERNAL_INVARIANT,
+            format!(
+                "AutoSuggestBox did not open ranked suggestions for 'chart' (visible={visible_count})"
+            ),
+        ));
+    }
+    let first_suggestion_rect =
+        require_rect(window, &format!("{KEY_AUTO_SUGGEST}::suggestion::0"))?;
+    let _ = window.simulate_pointer_click(first_suggestion_rect.center())?;
+    let suggest_chosen = window
+        .app()
+        .auto_suggest
+        .last_submitted
+        .clone()
+        .unwrap_or_default();
+    if suggest_chosen != "DataChart" {
+        return Err(ForgeError::new(
+            ErrorCode::INTERNAL_INVARIANT,
+            format!("expected AutoSuggestBox selection 'DataChart', got '{suggest_chosen}'"),
+        ));
+    }
+
+    // 3. ColorPicker: click swatch #2 (Success Green #0F7B0F) and verify WCAG AA compliance.
+    let swatch_rect = require_rect(window, &format!("{KEY_COLOR_PICKER}::swatch::2"))?;
+    let _ = window.simulate_pointer_click(swatch_rect.center())?;
+    let color_hex = window.app().color_picker.hex_input().to_owned();
+    let color_wcag_aa = window.app().color_picker.contrast_report().aa_normal;
+    if window.app().color_picker.rgb() != RgbColor::rgb(15, 123, 15) || !color_wcag_aa {
+        return Err(ForgeError::new(
+            ErrorCode::INTERNAL_INVARIANT,
+            format!("ColorPicker swatch #2 selection failed: hex={color_hex}, aa={color_wcag_aa}"),
+        ));
+    }
+
+    // 4. DataChart: verify Line, Bar, and Sparkline charts all emitted plotted points & commands.
+    let mut charts_plotted_total = 0_usize;
+    for key in [KEY_CHART_LINE, KEY_CHART_BAR, KEY_CHART_SPARKLINE] {
+        let count = window
+            .last_scene()
+            .and_then(|s| s.data_chart_by_key(key))
+            .map_or(0, |m| m.layout.plotted_points.len());
+        if count == 0 {
+            return Err(ForgeError::new(
+                ErrorCode::INTERNAL_INVARIANT,
+                format!("DataChart '{key}' emitted zero plotted points"),
+            ));
+        }
+        charts_plotted_total += count;
+    }
+
+    // 5. Verify clean Light, Dark, and High-Contrast rendering of the 7th page.
+    let env = *window.environment();
+    let dpi = window.window_dpi()?;
+    let backdrop = window.backdrop_status();
+    let animations = AnimationTimeline::new();
+    let input = InputState::new();
+    let viewport = Size::new(1120.0, 760.0);
+    let mut all_themes_ok = true;
+    for theme in [
+        FluentTheme::light(),
+        FluentTheme::dark(),
+        FluentTheme::high_contrast(),
+    ] {
+        let ctx = ViewContext {
+            environment: &env,
+            theme: &theme,
+            dpi,
+            viewport,
+            frames_rendered: 1,
+            accessibility_node_count: 0,
+            backdrop,
+            animations: &animations,
+        };
+        let widget = window.app().view(&ctx);
+        let scene = build_scene(&widget, viewport, &theme, &input, &EstimatedTextMeasurer);
+        scene.accessibility.verify_tree_integrity()?;
+        if scene.commands.len() <= 20
+            || scene.date_picker_by_key(KEY_DATE_PICKER).is_none()
+            || scene.auto_suggest_box_by_key(KEY_AUTO_SUGGEST).is_none()
+            || scene.color_picker_by_key(KEY_COLOR_PICKER).is_none()
+            || scene.data_chart_by_key(KEY_CHART_LINE).is_none()
+            || scene.data_chart_by_key(KEY_CHART_BAR).is_none()
+            || scene.data_chart_by_key(KEY_CHART_SPARKLINE).is_none()
+        {
+            all_themes_ok = false;
+        }
+    }
+    if !all_themes_ok {
+        return Err(ForgeError::new(
+            ErrorCode::INTERNAL_INVARIANT,
+            "Phase 26B Data & Pickers page failed Light/Dark/High-Contrast scene check",
+        ));
+    }
+
+    window.accessibility().verify_tree_integrity()?;
+
+    // Navigate back cleanly to controls.
+    let _ = window.simulate_key(KeyEvent::Left(Modifiers::ALT))?;
+
+    Ok(Phase26bCheckReport {
+        page_selected,
+        date_selected,
+        suggest_chosen,
+        color_hex,
+        color_wcag_aa,
+        charts_plotted_total,
+        all_themes_ok,
+        uia_roles_ok,
+    })
+}
+
 fn verify_toggle_and_thumb_animation(
     window: &mut FluentWindow<FluentGalleryApp>,
     initial_theme: ThemeMode,
@@ -2089,8 +2602,10 @@ struct SmokeReport<'a> {
     p14b_report: &'a Phase14bCheckReport,
     p16c_report: &'a Phase16cCheckReport,
     p22a_report: &'a Phase22aCheckReport,
+    p26b_report: &'a Phase26bCheckReport,
 }
 
+#[allow(clippy::too_many_lines)]
 fn print_smoke_report(r: &SmokeReport<'_>) {
     let env = *r.window.environment();
     let (thumb_t0, thumb_t100, thumb_t300) = r.thumb_steps;
@@ -2100,6 +2615,7 @@ fn print_smoke_report(r: &SmokeReport<'_>) {
     println!("FORGE Phase 14B Advanced Fluent Controls Smoke Test: PASS");
     println!("FORGE Phase 16C Productivity Shell Smoke Test: PASS");
     println!("FORGE Phase 22A Settings & Inspector Smoke Test: PASS");
+    println!("FORGE Phase 26B Data & Pickers Smoke Test: PASS");
     println!("os_version={}", env.version());
     println!("windows_11={}", env.is_windows_11());
     println!("window_dpi={}", r.dpi.dpi());
@@ -2191,8 +2707,20 @@ fn print_smoke_report(r: &SmokeReport<'_>) {
     println!("p22a_scale_synced={:.0}", r.p22a_report.scale_synced);
     println!("p22a_undo_redo_ok={}", r.p22a_report.undo_redo_ok);
     println!("p22a_uia_roles_ok={}", r.p22a_report.uia_roles_ok);
+    print_phase_26b_smoke_lines(r.p26b_report);
     println!("resized_client={}x{}", r.resized.width, r.resized.height);
     println!("frames_rendered={}", r.final_frame.frames_rendered);
+}
+
+fn print_phase_26b_smoke_lines(report: &Phase26bCheckReport) {
+    println!("p26b_page_selected={}", report.page_selected);
+    println!("p26b_date_selected={}", report.date_selected);
+    println!("p26b_suggest_chosen={}", report.suggest_chosen);
+    println!("p26b_color_hex={}", report.color_hex);
+    println!("p26b_color_wcag_aa={}", report.color_wcag_aa);
+    println!("p26b_charts_plotted_total={}", report.charts_plotted_total);
+    println!("p26b_all_themes_ok={}", report.all_themes_ok);
+    println!("p26b_uia_roles_ok={}", report.uia_roles_ok);
 }
 
 fn run_smoke_test(mut window: FluentWindow<FluentGalleryApp>) -> Result<()> {
@@ -2238,6 +2766,7 @@ fn run_smoke_test(mut window: FluentWindow<FluentGalleryApp>) -> Result<()> {
     let p14b_report = verify_phase_14b_advanced_controls(&mut window)?;
     let productivity_report = verify_phase_16c_productivity_shell(&mut window)?;
     let settings_report = verify_phase_22a_settings_inspector(&mut window)?;
+    let pickers_report = verify_phase_26b_data_and_pickers(&mut window)?;
 
     let checked_announcements = window
         .accessibility()
@@ -2271,6 +2800,7 @@ fn run_smoke_test(mut window: FluentWindow<FluentGalleryApp>) -> Result<()> {
         p14b_report: &p14b_report,
         p16c_report: &productivity_report,
         p22a_report: &settings_report,
+        p26b_report: &pickers_report,
     });
 
     drop(window);
@@ -2337,8 +2867,7 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use forge_ui_core::{AnimationTimeline, EstimatedTextMeasurer, InputState, Size};
-    use forge_ui_fluent::{FluentTheme, NavigationPaneMode, build_scene};
+    use forge_ui_fluent::NavigationPaneMode;
     use forge_windows::{BackdropStatus, DpiInfo, PlatformProbe};
 
     use super::*;
@@ -2375,7 +2904,6 @@ mod tests {
     fn headless_gallery_builds_all_navigation_pages_with_valid_scene_and_uia() -> Result<()> {
         let env = PlatformProbe::inspect()?;
         let dpi = DpiInfo::try_from_dpi(96)?;
-        let theme = FluentTheme::dark();
         let animations = AnimationTimeline::new();
         let input = InputState::new();
         let backdrop = BackdropStatus {
@@ -2392,57 +2920,83 @@ mod tests {
             "theme",
             "productivity",
             "settings",
+            "pickers",
+        ];
+        let themes = [
+            FluentTheme::light(),
+            FluentTheme::dark(),
+            FluentTheme::high_contrast(),
         ];
         for (idx, page_id) in page_ids.iter().enumerate() {
             let _ = app.nav.select_index(idx);
             assert_eq!(app.nav.selected_id(), Some(*page_id));
 
             let viewport = Size::new(1120.0, 720.0);
-            let ctx = ViewContext {
-                environment: &env,
-                theme: &theme,
-                dpi,
-                viewport,
-                frames_rendered: 1,
-                accessibility_node_count: 0,
-                backdrop,
-                animations: &animations,
-            };
-            let widget = app.view(&ctx);
-            let scene = build_scene(&widget, viewport, &theme, &input, &EstimatedTextMeasurer);
-            scene.accessibility.verify_tree_integrity()?;
-            assert!(scene.accessibility.has_role(AccessibleRole::Navigation));
-            assert!(scene.commands.len() > 1);
-
-            if *page_id == "datagrid" {
-                let rows = scene.accessibility.nodes_by_role(AccessibleRole::TableRow);
-                assert!(!rows.is_empty() && rows.len() <= 20);
-                assert!(scene.accessibility.has_role(AccessibleRole::Table));
-                assert!(scene.accessibility.has_role(AccessibleRole::ColumnHeader));
-            }
-            if *page_id == "overlays" {
-                assert!(scene.accessibility.has_role(AccessibleRole::ComboBox));
-                assert!(scene.accessibility.has_role(AccessibleRole::Alert));
-            }
-            if *page_id == "productivity" {
-                assert!(scene.accessibility.has_role(AccessibleRole::Tab));
-                assert!(scene.accessibility.has_role(AccessibleRole::TabItem));
-                assert!(scene.accessibility.has_role(AccessibleRole::Tree));
-                assert!(scene.accessibility.has_role(AccessibleRole::TreeItem));
-                assert!(scene.accessibility.has_role(AccessibleRole::MenuBar));
-                assert!(scene.accessibility.has_role(AccessibleRole::ProgressBar));
-            }
-            if *page_id == "settings" {
+            for active_theme in &themes {
+                let ctx = ViewContext {
+                    environment: &env,
+                    theme: active_theme,
+                    dpi,
+                    viewport,
+                    frames_rendered: 1,
+                    accessibility_node_count: 0,
+                    backdrop,
+                    animations: &animations,
+                };
+                let widget = app.view(&ctx);
+                let scene = build_scene(
+                    &widget,
+                    viewport,
+                    active_theme,
+                    &input,
+                    &EstimatedTextMeasurer,
+                );
+                scene.accessibility.verify_tree_integrity()?;
                 assert!(scene.accessibility.has_role(AccessibleRole::Navigation));
-                assert!(scene.accessibility.has_role(AccessibleRole::NavigationItem));
-                assert!(scene.accessibility.has_role(AccessibleRole::Expander));
-                assert!(scene.accessibility.has_role(AccessibleRole::Slider));
-                assert!(scene.accessibility.has_role(AccessibleRole::SpinButton));
-                assert!(scene.accessibility.has_role(AccessibleRole::Splitter));
-                assert!(scene.accessibility.has_role(AccessibleRole::Status));
-            }
-            if let Some(m) = scene.navigation_view_by_key(KEY_NAV) {
-                assert_eq!(m.mode, NavigationPaneMode::Expanded);
+                assert!(scene.commands.len() > 1);
+
+                if *page_id == "datagrid" {
+                    let rows = scene.accessibility.nodes_by_role(AccessibleRole::TableRow);
+                    assert!(!rows.is_empty() && rows.len() <= 20);
+                    assert!(scene.accessibility.has_role(AccessibleRole::Table));
+                    assert!(scene.accessibility.has_role(AccessibleRole::ColumnHeader));
+                }
+                if *page_id == "overlays" {
+                    assert!(scene.accessibility.has_role(AccessibleRole::ComboBox));
+                    assert!(scene.accessibility.has_role(AccessibleRole::Alert));
+                }
+                if *page_id == "productivity" {
+                    assert!(scene.accessibility.has_role(AccessibleRole::Tab));
+                    assert!(scene.accessibility.has_role(AccessibleRole::TabItem));
+                    assert!(scene.accessibility.has_role(AccessibleRole::Tree));
+                    assert!(scene.accessibility.has_role(AccessibleRole::TreeItem));
+                    assert!(scene.accessibility.has_role(AccessibleRole::MenuBar));
+                    assert!(scene.accessibility.has_role(AccessibleRole::ProgressBar));
+                }
+                if *page_id == "settings" {
+                    assert!(scene.accessibility.has_role(AccessibleRole::Navigation));
+                    assert!(scene.accessibility.has_role(AccessibleRole::NavigationItem));
+                    assert!(scene.accessibility.has_role(AccessibleRole::Expander));
+                    assert!(scene.accessibility.has_role(AccessibleRole::Slider));
+                    assert!(scene.accessibility.has_role(AccessibleRole::SpinButton));
+                    assert!(scene.accessibility.has_role(AccessibleRole::Splitter));
+                    assert!(scene.accessibility.has_role(AccessibleRole::Status));
+                }
+                if *page_id == "pickers" {
+                    assert!(scene.accessibility.has_role(AccessibleRole::ComboBox));
+                    assert!(scene.accessibility.has_role(AccessibleRole::Group));
+                    assert!(scene.accessibility.has_role(AccessibleRole::Slider));
+                    assert!(scene.accessibility.has_role(AccessibleRole::Status));
+                    assert!(scene.date_picker_by_key(KEY_DATE_PICKER).is_some());
+                    assert!(scene.auto_suggest_box_by_key(KEY_AUTO_SUGGEST).is_some());
+                    assert!(scene.color_picker_by_key(KEY_COLOR_PICKER).is_some());
+                    assert!(scene.data_chart_by_key(KEY_CHART_LINE).is_some());
+                    assert!(scene.data_chart_by_key(KEY_CHART_BAR).is_some());
+                    assert!(scene.data_chart_by_key(KEY_CHART_SPARKLINE).is_some());
+                }
+                if let Some(m) = scene.navigation_view_by_key(KEY_NAV) {
+                    assert_eq!(m.mode, NavigationPaneMode::Expanded);
+                }
             }
         }
         Ok(())

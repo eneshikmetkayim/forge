@@ -9,12 +9,13 @@ use serde::Serialize;
 
 use crate::bundle::{
     PortableBundleSpec, StageReleaseSpec, create_portable_bundle, extract_portable_bundle,
-    stage_release_bundle, verify_portable_bundle,
+    stage_release_bundle, verify_portable_bundle, verify_staged_bundle,
 };
 use crate::manifest::{
     DEFAULT_MIN_WINDOWS_11_VERSION, MsixManifestSpec, generate_appx_manifest,
     validate_appx_manifest,
 };
+use crate::sbom::{DEFAULT_DETERMINISTIC_TIMESTAMP, SbomOptions, generate_spdx_sbom_json};
 use crate::{ERR_PACK_INVALID_ARGUMENT, ERR_PACK_IO};
 
 /// Parsed arguments for `forge-pack bundle`.
@@ -41,11 +42,24 @@ pub struct BundleArgs {
 /// Parsed arguments for `forge-pack verify`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifyArgs {
-    /// Path to the portable `.zip` bundle.
+    /// Path to the portable `.zip` bundle (or staged bundle directory when `checksums` is omitted).
     pub bundle: PathBuf,
-    /// Path to `SHA256SUMS.txt`.
-    pub checksums: PathBuf,
+    /// Optional path to `SHA256SUMS.txt` (required for `.zip` bundles; omitted for directory verification).
+    pub checksums: Option<PathBuf>,
     /// Emit machine-readable JSON output.
+    pub json: bool,
+}
+
+/// Parsed arguments for `forge-pack sbom`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SbomArgs {
+    /// Cargo workspace root containing `Cargo.lock` (defaults to `.`).
+    pub workspace_root: PathBuf,
+    /// Optional output path for `sbom.spdx.json` (prints SPDX 2.3 JSON to stdout when omitted).
+    pub out: Option<PathBuf>,
+    /// Deterministic ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`).
+    pub deterministic_timestamp: String,
+    /// Emit machine-readable JSON summary when `--out` is used.
     pub json: bool,
 }
 
@@ -106,6 +120,12 @@ pub struct StageArgs {
     pub msix_name: Option<String>,
     /// Optional MSIX `DisplayName` (defaults to `name`).
     pub msix_display_name: Option<String>,
+    /// Generate SPDX 2.3 `sbom.spdx.json` inside the staged bundle and write sorted `SHA256SUMS.txt`.
+    pub with_sbom: bool,
+    /// Optional workspace root used for SPDX SBOM generation when `with_sbom` is `true`.
+    pub sbom_workspace_root: Option<PathBuf>,
+    /// Optional deterministic UTC timestamp for SPDX SBOM generation.
+    pub sbom_deterministic_timestamp: Option<String>,
     /// Emit machine-readable JSON output.
     pub json: bool,
 }
@@ -119,14 +139,16 @@ pub enum CliCommand {
     Version,
     /// Create a deterministic portable ZIP bundle + `SHA256SUMS.txt`.
     Bundle(BundleArgs),
-    /// Stage binaries, validated license/notices, optional `AppxManifest.xml`, seal, and verify.
+    /// Stage binaries, validated license/notices, optional `AppxManifest.xml` / SBOM, seal, and verify.
     Stage(StageArgs),
-    /// Verify a portable ZIP bundle against `SHA256SUMS.txt`.
+    /// Verify a portable ZIP bundle or staged bundle directory against `SHA256SUMS.txt`.
     Verify(VerifyArgs),
     /// Verify and extract a portable ZIP bundle into a target directory.
     Extract(ExtractArgs),
     /// Generate and validate a Windows 11 `AppxManifest.xml`.
     Manifest(ManifestArgs),
+    /// Generate a deterministic SPDX 2.3 JSON SBOM from `Cargo.lock` and workspace notices.
+    Sbom(SbomArgs),
 }
 
 /// Rendered output and exit code from [`execute_command`].
@@ -136,6 +158,16 @@ pub struct CliOutput {
     pub stdout: String,
     /// Process exit code (`0` on success).
     pub exit_code: i32,
+}
+
+#[derive(Debug, Serialize)]
+struct SbomWriteCliReport {
+    output_path: String,
+    spdx_version: String,
+    document_name: String,
+    package_count: usize,
+    relationship_count: usize,
+    created: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -178,10 +210,11 @@ where
         "verify" => parse_verify_args(&items[1..]),
         "extract" => parse_extract_args(&items[1..]),
         "manifest" => parse_manifest_args(&items[1..]),
+        "sbom" => parse_sbom_args(&items[1..]),
         other => Err(ForgeError::new(
             ERR_PACK_INVALID_ARGUMENT,
             format!(
-                "unknown subcommand `{other}` (expected `bundle`, `stage`, `verify`, `extract`, or `manifest`)"
+                "unknown subcommand `{other}` (expected `bundle`, `stage`, `verify`, `extract`, `manifest`, or `sbom`)"
             ),
         )),
     }
@@ -207,6 +240,7 @@ pub fn execute_command(command: CliCommand) -> Result<CliOutput> {
         CliCommand::Verify(args) => execute_verify(&args),
         CliCommand::Extract(args) => execute_extract(&args),
         CliCommand::Manifest(args) => execute_manifest(args),
+        CliCommand::Sbom(args) => execute_sbom(&args),
     }
 }
 
@@ -248,6 +282,9 @@ fn execute_stage(args: StageArgs) -> Result<CliOutput> {
         msix_publisher: args.msix_publisher,
         msix_name: args.msix_name,
         msix_display_name: args.msix_display_name,
+        with_sbom: args.with_sbom,
+        sbom_workspace_root: args.sbom_workspace_root,
+        sbom_deterministic_timestamp: args.sbom_deterministic_timestamp,
     };
     let report = stage_release_bundle(&spec)?;
     let stdout = if args.json {
@@ -263,6 +300,13 @@ fn execute_stage(args: StageArgs) -> Result<CliOutput> {
             report.staged_binaries.len()
         );
         let _ = writeln!(out, "AppxManifest included:   {}", report.manifest_included);
+        let _ = writeln!(out, "SPDX SBOM included:      {}", report.sbom_included);
+        if let Some(count) = report.sbom_package_count {
+            let _ = writeln!(out, "SBOM packages:           {count}");
+        }
+        if let Some(dir) = &report.staged_bundle_dir {
+            let _ = writeln!(out, "Staged directory:        {dir}");
+        }
         let _ = writeln!(
             out,
             "Self-verified entries:   {}",
@@ -277,14 +321,92 @@ fn execute_stage(args: StageArgs) -> Result<CliOutput> {
 }
 
 fn execute_verify(args: &VerifyArgs) -> Result<CliOutput> {
-    let report = verify_portable_bundle(&args.bundle, &args.checksums)?;
+    if let Some(checksums) = &args.checksums {
+        let report = verify_portable_bundle(&args.bundle, checksums)?;
+        let stdout = if args.json {
+            serialize_json(&report)?
+        } else {
+            let mut out = String::new();
+            let _ = writeln!(out, "Verified bundle:  {}", report.bundle_path);
+            let _ = writeln!(out, "Archive SHA-256:  {}", report.bundle_sha256);
+            let _ = writeln!(out, "Entries verified: {}", report.verified_entry_count);
+            out
+        };
+        return Ok(CliOutput {
+            stdout,
+            exit_code: 0,
+        });
+    }
+
+    let report = verify_staged_bundle(&args.bundle)?;
     let stdout = if args.json {
         serialize_json(&report)?
     } else {
         let mut out = String::new();
-        let _ = writeln!(out, "Verified bundle:  {}", report.bundle_path);
-        let _ = writeln!(out, "Archive SHA-256:  {}", report.bundle_sha256);
-        let _ = writeln!(out, "Entries verified: {}", report.verified_entry_count);
+        let _ = writeln!(out, "Verified staged directory: {}", report.bundle_dir);
+        let _ = writeln!(out, "Checksums manifest:        {}", report.checksums_path);
+        let _ = writeln!(
+            out,
+            "Files verified:            {}",
+            report.verified_file_count
+        );
+        out
+    };
+    Ok(CliOutput {
+        stdout,
+        exit_code: 0,
+    })
+}
+
+fn execute_sbom(args: &SbomArgs) -> Result<CliOutput> {
+    let options = SbomOptions::with_timestamp(&args.deterministic_timestamp);
+    let (doc, json) = generate_spdx_sbom_json(&args.workspace_root, &options)?;
+    let Some(out_path) = &args.out else {
+        return Ok(CliOutput {
+            stdout: json,
+            exit_code: 0,
+        });
+    };
+
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|err| {
+            ForgeError::new(
+                ERR_PACK_IO,
+                format!("failed to create directory `{}`", parent.display()),
+            )
+            .with_source(err)
+        })?;
+    }
+    fs::write(out_path, json.as_bytes()).map_err(|err| {
+        ForgeError::new(
+            ERR_PACK_IO,
+            format!("failed to write SPDX SBOM `{}`", out_path.display()),
+        )
+        .with_source(err)
+    })?;
+
+    let cli_report = SbomWriteCliReport {
+        output_path: out_path.display().to_string(),
+        spdx_version: doc.spdx_version,
+        document_name: doc.name,
+        package_count: doc.packages.len(),
+        relationship_count: doc.relationships.len(),
+        created: doc.creation_info.created,
+    };
+    let stdout = if args.json {
+        serialize_json(&cli_report)?
+    } else {
+        let mut out = String::new();
+        let _ = writeln!(out, "Generated SPDX 2.3 SBOM: {}", cli_report.output_path);
+        let _ = writeln!(out, "Document:                {}", cli_report.document_name);
+        let _ = writeln!(out, "Packages:                {}", cli_report.package_count);
+        let _ = writeln!(
+            out,
+            "Relationships:           {}",
+            cli_report.relationship_count
+        );
         out
     };
     Ok(CliOutput {
@@ -442,6 +564,9 @@ fn parse_stage_args(args: &[String]) -> Result<CliCommand> {
     let mut msix_publisher: Option<String> = None;
     let mut msix_name: Option<String> = None;
     let mut msix_display_name: Option<String> = None;
+    let mut with_sbom = false;
+    let mut sbom_workspace_root: Option<PathBuf> = None;
+    let mut sbom_deterministic_timestamp: Option<String> = None;
     let mut json = false;
 
     let mut i = 0;
@@ -471,6 +596,15 @@ fn parse_stage_args(args: &[String]) -> Result<CliCommand> {
             "--msix-display-name" => {
                 msix_display_name = Some(take_value(args, &mut i, "--msix-display-name")?);
             }
+            "--with-sbom" => with_sbom = true,
+            "--sbom-workspace" => {
+                sbom_workspace_root =
+                    Some(PathBuf::from(take_value(args, &mut i, "--sbom-workspace")?));
+            }
+            "--deterministic-timestamp" => {
+                sbom_deterministic_timestamp =
+                    Some(take_value(args, &mut i, "--deterministic-timestamp")?);
+            }
             "--json" => json = true,
             other => {
                 return Err(ForgeError::new(
@@ -499,12 +633,16 @@ fn parse_stage_args(args: &[String]) -> Result<CliCommand> {
         msix_publisher,
         msix_name,
         msix_display_name,
+        with_sbom,
+        sbom_workspace_root,
+        sbom_deterministic_timestamp,
         json,
     }))
 }
 
 fn parse_verify_args(args: &[String]) -> Result<CliCommand> {
     let mut bundle: Option<PathBuf> = None;
+    let mut dir: Option<PathBuf> = None;
     let mut checksums: Option<PathBuf> = None;
     let mut json = false;
 
@@ -513,10 +651,14 @@ fn parse_verify_args(args: &[String]) -> Result<CliCommand> {
         match args[i].as_str() {
             "-h" | "--help" => return Ok(CliCommand::Help),
             "--bundle" => bundle = Some(PathBuf::from(take_value(args, &mut i, "--bundle")?)),
+            "--dir" => dir = Some(PathBuf::from(take_value(args, &mut i, "--dir")?)),
             "--checksums" => {
                 checksums = Some(PathBuf::from(take_value(args, &mut i, "--checksums")?));
             }
             "--json" => json = true,
+            other if !other.starts_with('-') && dir.is_none() && bundle.is_none() => {
+                dir = Some(PathBuf::from(other));
+            }
             other => {
                 return Err(ForgeError::new(
                     ERR_PACK_INVALID_ARGUMENT,
@@ -527,9 +669,72 @@ fn parse_verify_args(args: &[String]) -> Result<CliCommand> {
         i += 1;
     }
 
+    if let Some(bundle_dir) = dir {
+        if bundle.is_some() || checksums.is_some() {
+            return Err(ForgeError::new(
+                ERR_PACK_INVALID_ARGUMENT,
+                "`--dir` (or positional bundle directory) cannot be combined with `--bundle`/`--checksums`",
+            ));
+        }
+        return Ok(CliCommand::Verify(VerifyArgs {
+            bundle: bundle_dir,
+            checksums: None,
+            json,
+        }));
+    }
+
+    let bundle_path = require_flag(bundle, "--bundle", "verify")?;
+    if checksums.is_none() && !bundle_path.is_dir() {
+        return Err(ForgeError::new(
+            ERR_PACK_INVALID_ARGUMENT,
+            "missing required flag `--checksums` for `forge-pack verify` (or pass `--dir <bundle_dir>` for directory verification)",
+        ));
+    }
+
     Ok(CliCommand::Verify(VerifyArgs {
-        bundle: require_flag(bundle, "--bundle", "verify")?,
-        checksums: require_flag(checksums, "--checksums", "verify")?,
+        bundle: bundle_path,
+        checksums,
+        json,
+    }))
+}
+
+fn parse_sbom_args(args: &[String]) -> Result<CliCommand> {
+    let mut workspace_root: Option<PathBuf> = None;
+    let mut out: Option<PathBuf> = None;
+    let mut deterministic_timestamp = String::from(DEFAULT_DETERMINISTIC_TIMESTAMP);
+    let mut json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => return Ok(CliCommand::Help),
+            "--out" | "--output" => {
+                out = Some(PathBuf::from(take_value(args, &mut i, "--out")?));
+            }
+            "--workspace" | "--workspace-root" => {
+                workspace_root = Some(PathBuf::from(take_value(args, &mut i, "--workspace")?));
+            }
+            "--deterministic-timestamp" => {
+                deterministic_timestamp = take_value(args, &mut i, "--deterministic-timestamp")?;
+            }
+            "--json" => json = true,
+            other if !other.starts_with('-') && workspace_root.is_none() => {
+                workspace_root = Some(PathBuf::from(other));
+            }
+            other => {
+                return Err(ForgeError::new(
+                    ERR_PACK_INVALID_ARGUMENT,
+                    format!("unrecognized flag `{other}` for `forge-pack sbom`"),
+                ));
+            }
+        }
+        i += 1;
+    }
+
+    Ok(CliCommand::Sbom(SbomArgs {
+        workspace_root: workspace_root.unwrap_or_else(|| PathBuf::from(".")),
+        out,
+        deterministic_timestamp,
         json,
     }))
 }
@@ -651,10 +856,13 @@ USAGE:\n\
                       [--license-file <path>] [--third-party-notices <path>] [--require-license] [--json]\n\
   forge-pack stage    --binary <path> [--binary <path>...] --output-dir <dir> --name <pkg> --version <semver> \\\n\
                       --license-file <path> --third-party-notices <path> \\\n\
+                      [--with-sbom [--sbom-workspace <dir>] [--deterministic-timestamp <iso>]] \\\n\
                       [--msix-publisher <CN=...> --msix-name <id> [--msix-display-name <title>]] [--json]\n\
   forge-pack verify   --bundle <zip> --checksums <SHA256SUMS.txt> [--json]\n\
+  forge-pack verify   [--dir] <staged_bundle_dir> [--json]\n\
   forge-pack extract  --bundle <zip> --checksums <SHA256SUMS.txt> --output <dir> [--json]\n\
   forge-pack manifest --name <id> --publisher <CN=...> --version <4-part> \\\n\
-                      --executable <exe> --display-name <title> --output <AppxManifest.xml> [--json]\n",
+                      --executable <exe> --display-name <title> --output <AppxManifest.xml> [--json]\n\
+  forge-pack sbom     [workspace_root] [--out <path>] [--deterministic-timestamp <iso>] [--json]\n",
     )
 }

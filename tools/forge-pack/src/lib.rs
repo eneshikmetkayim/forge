@@ -28,6 +28,7 @@ pub mod audit;
 pub mod bundle;
 pub mod cli;
 pub mod manifest;
+pub mod sbom;
 pub mod zip;
 
 use forge_foundation::{ErrorCode, ErrorDomain};
@@ -37,19 +38,27 @@ pub use audit::{
     audit_workspace,
 };
 pub use bundle::{
-    BundleEntryDigest, ExtractBundleReport, FORGE_REQUIRED_NOTICE, POLYFORM_NONCOMMERCIAL_URL,
-    PortableBundleReport, PortableBundleSpec, SHA256SUMS_HEADER, StageReleaseReport,
-    StageReleaseSpec, VerifyBundleReport, create_portable_bundle, extract_portable_bundle,
-    format_sha256sums, parse_sha256sums, stage_release_bundle, validate_license_notice,
-    verify_portable_bundle,
+    BundleEntryDigest, DirectoryChecksumsReport, DirectoryFileDigest, ExtractBundleReport,
+    FORGE_REQUIRED_NOTICE, POLYFORM_NONCOMMERCIAL_URL, PortableBundleReport, PortableBundleSpec,
+    SHA256SUMS_HEADER, StageReleaseReport, StageReleaseSpec, VerifyBundleReport,
+    VerifyStagedBundleReport, create_portable_bundle, extract_portable_bundle, format_sha256sums,
+    parse_sha256sums, stage_release_bundle, validate_license_notice, verify_portable_bundle,
+    verify_staged_bundle, write_directory_sha256sums,
 };
 pub use cli::{
-    BundleArgs, CliCommand, CliOutput, ExtractArgs, ManifestArgs, StageArgs, VerifyArgs,
+    BundleArgs, CliCommand, CliOutput, ExtractArgs, ManifestArgs, SbomArgs, StageArgs, VerifyArgs,
     execute_command, parse_args,
 };
 pub use manifest::{
     DEFAULT_MAX_VERSION_TESTED, DEFAULT_MIN_WINDOWS_11_VERSION, ManifestValidationReport,
     MsixManifestSpec, generate_appx_manifest, validate_appx_manifest, xml_escape,
+};
+pub use sbom::{
+    CargoLockDocument, CargoLockPackage, DEFAULT_DETERMINISTIC_TIMESTAMP, DEFAULT_SBOM_FILENAME,
+    POLYFORM_SPDX_ID, SPDX_DATA_LICENSE, SPDX_DOCUMENT_ID, SPDX_NOASSERTION, SPDX_VERSION,
+    SbomOptions, SpdxChecksum, SpdxCreationInfo, SpdxDocument, SpdxExternalRef, SpdxPackage,
+    SpdxRelationship, ThirdPartyNoticeEntry, generate_spdx_sbom, generate_spdx_sbom_json,
+    parse_cargo_lock, parse_third_party_notices, render_spdx_sbom_json, validate_iso_utc_timestamp,
 };
 pub use zip::{
     FIXED_DOS_DATE, FIXED_DOS_TIME, ZipEntry, crc32_ieee, normalize_archive_path, read_zip_archive,
