@@ -315,8 +315,50 @@ impl TypeId {
     pub const BOUNDED_CHANNEL_FULL_MODE: Self = Self(152);
     /// Built-in runtime type identifier for `System.Threading.Tasks.TaskCreationOptions`.
     pub const TASK_CREATION_OPTIONS: Self = Self(153);
+    /// Built-in runtime type identifier for `System.IO.InvalidDataException`.
+    pub const INVALID_DATA_EXCEPTION: Self = Self(154);
+    /// Built-in runtime type identifier for `System.Numerics.BigInteger`.
+    pub const BIG_INTEGER: Self = Self(155);
+    /// Built-in runtime type identifier for `System.Text.Json.JsonDocument`.
+    pub const JSON_DOCUMENT: Self = Self(156);
+    /// Built-in runtime type identifier for `System.Text.Json.JsonElement`.
+    pub const JSON_ELEMENT: Self = Self(157);
+    /// Built-in runtime type identifier for `System.Text.Json.JsonProperty`.
+    pub const JSON_PROPERTY: Self = Self(158);
+    /// Built-in runtime type identifier for `System.Text.Json.JsonValueKind`.
+    pub const JSON_VALUE_KIND: Self = Self(159);
+    /// Built-in runtime type identifier for `System.Text.Json.JsonElement+ArrayEnumerator`.
+    pub const JSON_ARRAY_ENUMERATOR: Self = Self(160);
+    /// Built-in runtime type identifier for `System.Text.Json.JsonElement+ObjectEnumerator`.
+    pub const JSON_OBJECT_ENUMERATOR: Self = Self(161);
+    /// Built-in runtime type identifier for `System.Text.Json.JsonDocumentOptions`.
+    pub const JSON_DOCUMENT_OPTIONS: Self = Self(162);
+    /// Built-in runtime type identifier for `System.Security.Cryptography.HashAlgorithm`.
+    pub const HASH_ALGORITHM: Self = Self(163);
+    /// Built-in runtime type identifier for `System.Security.Cryptography.KeyedHashAlgorithm`.
+    pub const KEYED_HASH_ALGORITHM: Self = Self(164);
+    /// Built-in runtime type identifier for `System.Security.Cryptography.HMAC`.
+    pub const HMAC: Self = Self(165);
+    /// Built-in runtime type identifier for `System.Security.Cryptography.SHA256`.
+    pub const SHA256: Self = Self(166);
+    /// Built-in runtime type identifier for `System.Security.Cryptography.HMACSHA256`.
+    pub const HMAC_SHA256: Self = Self(167);
+    /// Built-in runtime type identifier for `System.Security.Cryptography.CryptographicOperations`.
+    pub const CRYPTOGRAPHIC_OPERATIONS: Self = Self(168);
+    /// Built-in runtime type identifier for `System.Security.Cryptography.RandomNumberGenerator`.
+    pub const RANDOM_NUMBER_GENERATOR: Self = Self(169);
+    /// Built-in runtime type identifier for `System.Random`.
+    pub const RANDOM: Self = Self(170);
+    /// Built-in runtime type identifier for `System.IO.Compression.CompressionMode`.
+    pub const COMPRESSION_MODE: Self = Self(171);
+    /// Built-in runtime type identifier for `System.IO.Compression.CompressionLevel`.
+    pub const COMPRESSION_LEVEL: Self = Self(172);
+    /// Built-in runtime type identifier for `System.IO.Compression.GZipStream`.
+    pub const GZIP_STREAM: Self = Self(173);
+    /// Built-in runtime type identifier for `System.IO.Compression.DeflateStream`.
+    pub const DEFLATE_STREAM: Self = Self(174);
     /// First runtime type identifier allocated for user-defined assembly `TypeDef` rows.
-    pub const FIRST_USER_TYPE_ID: u32 = 154;
+    pub const FIRST_USER_TYPE_ID: u32 = 175;
 
     /// Constructs a [`TypeId`] from a raw non-zero numeric identifier.
     pub const fn from_raw(raw: u32) -> Self {
@@ -571,9 +613,9 @@ pub enum EncodingKind {
 /// Backing destination for a managed `System.IO.StreamWriter`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamWriterTarget {
-    /// Writes into a GC-managed `System.IO.MemoryStream`.
+    /// Writes into a GC-managed `System.IO.Stream` (`MemoryStream`, `GZipStream`, `DeflateStream`).
     MemoryStream {
-        /// Target `MemoryStream` handle (traced by GC).
+        /// Target stream handle (traced by GC).
         stream: GcRef,
         /// Whether `Dispose()` leaves the underlying stream open.
         leave_open: bool,
@@ -583,6 +625,84 @@ pub enum StreamWriterTarget {
         /// Destination filesystem path.
         path: String,
     },
+}
+
+/// Arena node stored inside a parsed `System.Text.Json.JsonDocument`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JsonDomNode {
+    /// Undefined sentinel node (`JsonValueKind.Undefined`).
+    Undefined,
+    /// JSON `null` (`JsonValueKind.Null`).
+    Null,
+    /// JSON `true` (`JsonValueKind.True`).
+    True,
+    /// JSON `false` (`JsonValueKind.False`).
+    False,
+    /// JSON number preserving exact raw lexeme (`JsonValueKind.Number`).
+    Number {
+        /// Original raw JSON number slice.
+        raw: String,
+    },
+    /// JSON string preserving both unescaped value and exact raw lexeme (`JsonValueKind.String`).
+    String {
+        /// Unescaped string value.
+        value: String,
+        /// Original raw JSON string slice including quotes and escapes.
+        raw: String,
+    },
+    /// JSON array preserving element arena indices and raw slice (`JsonValueKind.Array`).
+    Array {
+        /// Child element indices into the owning document's node arena.
+        elements: Vec<usize>,
+        /// Original raw JSON array slice.
+        raw: String,
+    },
+    /// JSON object preserving property order, arena indices, and raw slice (`JsonValueKind.Object`).
+    Object {
+        /// Ordered `(name, value_node_index)` pairs.
+        properties: Vec<(String, usize)>,
+        /// Original raw JSON object slice.
+        raw: String,
+    },
+}
+
+/// Compression framing format for `System.IO.Compression` streams.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CompressionStreamKind {
+    /// RFC 1952 `System.IO.Compression.GZipStream`.
+    GZip,
+    /// Raw RFC 1951 `System.IO.Compression.DeflateStream`.
+    Deflate,
+}
+
+/// Direction mode for `System.IO.Compression` streams (`System.IO.Compression.CompressionMode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CompressionModeKind {
+    /// `CompressionMode.Decompress` (`0`).
+    Decompress,
+    /// `CompressionMode.Compress` (`1`).
+    Compress,
+}
+
+/// Internal PRNG engine backing a managed `System.Random` instance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RandomStateKind {
+    /// Non-deterministic unseeded xoshiro256** generator (`new Random()`).
+    Unseeded {
+        /// 256-bit xoshiro state words.
+        state: [u64; 4],
+    },
+    /// Deterministic `.NET`-compatible Knuth subtractive generator (`new Random(int seed)`).
+    Seeded {
+        /// 56-element subtractive generator table (indices `1..=55`).
+        seed_array: Vec<i32>,
+        /// Primary ring index (`1..=55`).
+        inext: usize,
+        /// Secondary ring index (`1..=55`).
+        inextp: usize,
+    },
+    /// Thread-safe shared global `Random.Shared` instance.
+    Shared,
 }
 
 /// Captured group data stored inside a `System.Text.RegularExpressions.Match` or
@@ -1349,6 +1469,97 @@ pub enum HeapObject {
         /// Backing [`HeapObject::Channel`] handle traced by GC.
         channel: GcRef,
     },
+    /// Pure-safe arbitrary-precision signed `System.Numerics.BigInteger`.
+    BigInteger {
+        /// Sign flag: `-1` (negative), `0` (zero), or `+1` (positive).
+        sign: i8,
+        /// Little-endian base-`2^32` unsigned magnitude limbs (empty when `sign == 0`).
+        limbs: Vec<u32>,
+    },
+    /// Parsed read-only `System.Text.Json.JsonDocument` DOM arena.
+    JsonDocument {
+        /// Flat arena of parsed JSON DOM nodes.
+        nodes: Vec<JsonDomNode>,
+        /// Index of the root node inside `nodes`.
+        root: usize,
+        /// Whether `Dispose()` has been called.
+        disposed: bool,
+    },
+    /// Read-only `System.Text.Json.JsonElement` value-type view into a [`HeapObject::JsonDocument`].
+    JsonElement {
+        /// Owning [`HeapObject::JsonDocument`] handle (`None` for `default(JsonElement)`).
+        doc: Option<GcRef>,
+        /// Target node index within `doc`'s arena.
+        node_index: usize,
+    },
+    /// Read-only `System.Text.Json.JsonProperty` value-type `(Name, Value)` pair.
+    JsonProperty {
+        /// Owning [`HeapObject::JsonDocument`] handle (`None` for `default(JsonProperty)`).
+        doc: Option<GcRef>,
+        /// Unescaped property name.
+        name: String,
+        /// Arena index of the property value node.
+        value_index: usize,
+    },
+    /// `System.Text.Json.JsonElement+ArrayEnumerator` value-type enumerator.
+    JsonArrayEnumerator {
+        /// Owning [`HeapObject::JsonDocument`] handle.
+        doc: Option<GcRef>,
+        /// Arena indices of array elements.
+        elements: Vec<usize>,
+        /// Signed cursor (`-1` before first `MoveNext()`).
+        cursor: isize,
+    },
+    /// `System.Text.Json.JsonElement+ObjectEnumerator` value-type enumerator.
+    JsonObjectEnumerator {
+        /// Owning [`HeapObject::JsonDocument`] handle.
+        doc: Option<GcRef>,
+        /// Ordered `(name, value_node_index)` pairs.
+        properties: Vec<(String, usize)>,
+        /// Signed cursor (`-1` before first `MoveNext()`).
+        cursor: isize,
+    },
+    /// Managed `System.Security.Cryptography.SHA256` hasher instance.
+    Sha256 {
+        /// Whether `Dispose()` has been called.
+        disposed: bool,
+    },
+    /// Managed `System.Security.Cryptography.HMACSHA256` keyed hasher instance.
+    HmacSha256 {
+        /// Raw HMAC key bytes.
+        key: Vec<u8>,
+        /// Whether `Dispose()` has been called.
+        disposed: bool,
+    },
+    /// Managed `System.Security.Cryptography.RandomNumberGenerator` instance.
+    RandomNumberGenerator {
+        /// Whether `Dispose()` has been called.
+        disposed: bool,
+    },
+    /// Managed `System.Random` PRNG instance.
+    Random {
+        /// Underlying PRNG state variant.
+        kind: RandomStateKind,
+    },
+    /// Managed RFC 1951/1952 `System.IO.Compression.GZipStream` or `DeflateStream`.
+    CompressionStream {
+        /// Framing kind (`GZip` or `Deflate`).
+        kind: CompressionStreamKind,
+        /// Compression or decompression direction.
+        mode: CompressionModeKind,
+        /// Underlying managed stream handle (traced by GC).
+        base_stream: GcRef,
+        /// Whether `Dispose()` leaves `base_stream` open.
+        leave_open: bool,
+        /// Accumulated plaintext bytes awaiting final compression on `Dispose()`.
+        write_buffer: Vec<u8>,
+        /// Lazily decompressed payload for `Decompress` mode.
+        decoded_buffer: Option<Vec<u8>>,
+        /// Current read cursor inside `decoded_buffer`.
+        read_pos: usize,
+        /// Whether `Dispose()` / `Close()` has been invoked.
+        closed: bool,
+    },
 }
 
 impl HeapObject {
@@ -1401,6 +1612,20 @@ impl HeapObject {
             Self::CancellationToken { .. } => TypeId::CANCELLATION_TOKEN,
             Self::CancellationTokenRegistration { .. } => TypeId::CANCELLATION_TOKEN_REGISTRATION,
             Self::SemaphoreSlim { .. } => TypeId::SEMAPHORE_SLIM,
+            Self::BigInteger { .. } => TypeId::BIG_INTEGER,
+            Self::JsonDocument { .. } => TypeId::JSON_DOCUMENT,
+            Self::JsonElement { .. } => TypeId::JSON_ELEMENT,
+            Self::JsonProperty { .. } => TypeId::JSON_PROPERTY,
+            Self::JsonArrayEnumerator { .. } => TypeId::JSON_ARRAY_ENUMERATOR,
+            Self::JsonObjectEnumerator { .. } => TypeId::JSON_OBJECT_ENUMERATOR,
+            Self::Sha256 { .. } => TypeId::SHA256,
+            Self::HmacSha256 { .. } => TypeId::HMAC_SHA256,
+            Self::RandomNumberGenerator { .. } => TypeId::RANDOM_NUMBER_GENERATOR,
+            Self::Random { .. } => TypeId::RANDOM,
+            Self::CompressionStream { kind, .. } => match kind {
+                CompressionStreamKind::GZip => TypeId::GZIP_STREAM,
+                CompressionStreamKind::Deflate => TypeId::DEFLATE_STREAM,
+            },
         }
     }
 }

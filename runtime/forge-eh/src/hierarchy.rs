@@ -67,6 +67,8 @@ pub enum BuiltInExceptionKind {
     SemaphoreFullException,
     /// `System.Threading.Channels.ChannelClosedException`.
     ChannelClosedException,
+    /// `System.IO.InvalidDataException`.
+    InvalidDataException,
 }
 
 impl BuiltInExceptionKind {
@@ -103,6 +105,7 @@ impl BuiltInExceptionKind {
             Self::TaskCanceledException => TypeId::TASK_CANCELED_EXCEPTION,
             Self::SemaphoreFullException => TypeId::SEMAPHORE_FULL_EXCEPTION,
             Self::ChannelClosedException => TypeId::CHANNEL_CLOSED_EXCEPTION,
+            Self::InvalidDataException => TypeId::INVALID_DATA_EXCEPTION,
         }
     }
 
@@ -139,6 +142,7 @@ impl BuiltInExceptionKind {
             Self::TaskCanceledException => "System.Threading.Tasks.TaskCanceledException",
             Self::SemaphoreFullException => "System.Threading.SemaphoreFullException",
             Self::ChannelClosedException => "System.Threading.Channels.ChannelClosedException",
+            Self::InvalidDataException => "System.IO.InvalidDataException",
         }
     }
 
@@ -187,6 +191,7 @@ impl BuiltInExceptionKind {
                 "Adding the specified count to the semaphore would cause it to exceed its maximum count."
             }
             Self::ChannelClosedException => "The channel has been closed.",
+            Self::InvalidDataException => "Found invalid data while decoding.",
         }
     }
 
@@ -235,6 +240,7 @@ impl BuiltInExceptionKind {
             ("System.Threading.Channels", "ChannelClosedException") => {
                 Some(Self::ChannelClosedException)
             }
+            ("System.IO", "InvalidDataException") => Some(Self::InvalidDataException),
             _ => None,
         }
     }
@@ -272,6 +278,7 @@ impl BuiltInExceptionKind {
             TypeId::TASK_CANCELED_EXCEPTION => Some(Self::TaskCanceledException),
             TypeId::SEMAPHORE_FULL_EXCEPTION => Some(Self::SemaphoreFullException),
             TypeId::CHANNEL_CLOSED_EXCEPTION => Some(Self::ChannelClosedException),
+            TypeId::INVALID_DATA_EXCEPTION => Some(Self::InvalidDataException),
             _ => None,
         }
     }

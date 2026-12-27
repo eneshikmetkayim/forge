@@ -241,6 +241,13 @@ pub fn format_value_with_spec(
                     None => d.format_invariant(),
                 })
             }
+            HeapObject::BigInteger { sign, limbs } => {
+                let bi = crate::bigint::ForgeBigInt::from_parts(sign, limbs);
+                Ok(match format {
+                    Some(spec) => bi.format_with_spec(spec),
+                    None => bi.to_decimal_string(),
+                })
+            }
             HeapObject::DateTime { ticks, kind } => Ok(format_datetime(ticks, kind, format)),
             HeapObject::TimeSpan { ticks } => Ok(format_timespan(ticks)),
             HeapObject::Guid { bytes } => Ok(format_guid(bytes, format).unwrap_or_default()),
@@ -314,13 +321,42 @@ pub(crate) fn format_enum_by_type_id(type_id: TypeId, raw: i32) -> String {
             2 => String::from("Local"),
             _ => raw.to_string(),
         },
+        TypeId::JSON_VALUE_KIND => match raw {
+            0 => String::from("Undefined"),
+            1 => String::from("Object"),
+            2 => String::from("Array"),
+            3 => String::from("String"),
+            4 => String::from("Number"),
+            5 => String::from("True"),
+            6 => String::from("False"),
+            7 => String::from("Null"),
+            _ => raw.to_string(),
+        },
+        TypeId::COMPRESSION_MODE => match raw {
+            0 => String::from("Decompress"),
+            1 => String::from("Compress"),
+            _ => raw.to_string(),
+        },
+        TypeId::COMPRESSION_LEVEL => match raw {
+            0 => String::from("Optimal"),
+            1 => String::from("Fastest"),
+            2 => String::from("NoCompression"),
+            3 => String::from("SmallestSize"),
+            _ => raw.to_string(),
+        },
         _ => raw.to_string(),
     }
 }
 
 fn format_boxed_with_spec(type_id: TypeId, value: ManagedValue, format: Option<&str>) -> String {
-    if matches!(type_id, TypeId::DAY_OF_WEEK | TypeId::DATE_TIME_KIND)
-        && let ManagedValue::I32(v) = value
+    if matches!(
+        type_id,
+        TypeId::DAY_OF_WEEK
+            | TypeId::DATE_TIME_KIND
+            | TypeId::JSON_VALUE_KIND
+            | TypeId::COMPRESSION_MODE
+            | TypeId::COMPRESSION_LEVEL
+    ) && let ManagedValue::I32(v) = value
     {
         return format_enum_by_type_id(type_id, v);
     }

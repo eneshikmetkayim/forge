@@ -7,8 +7,13 @@ use std::path::Path;
 
 use forge_eh::BuiltInExceptionKind;
 use forge_foundation::{ForgeError, Result};
-use forge_gc::{EncodingKind, GcRef, HeapObject, ManagedValue, StreamWriterTarget};
+use forge_gc::{
+    CompressionModeKind, EncodingKind, GcRef, HeapObject, ManagedValue, SpanBacking,
+    StreamWriterTarget,
+};
 use forge_metadata::{ElementType, MethodSig};
+
+use crate::compression::{compress_bytes, decompress_bytes};
 
 use crate::encoding::{alloc_byte_array, decode_text, encode_text, read_byte_array};
 use crate::float::{format_f32_invariant, format_f64_invariant};
@@ -70,12 +75,12 @@ fn validate_io_buffer_args(
     Ok((off, cnt))
 }
 
-fn write_bytes_to_memory_stream(
+fn write_bytes_to_managed_stream(
     ctx: &mut CoreLibContext<'_>,
-    ms_ref: GcRef,
+    stream_ref: GcRef,
     data: &[u8],
-) -> Result<core::result::Result<(), BuiltInExceptionKind>> {
-    match ctx.heap.get_mut(ms_ref)? {
+) -> Result<core::result::Result<(), CoreLibOutcome>> {
+    match ctx.heap.get_mut(stream_ref)? {
         HeapObject::MemoryStream {
             buffer,
             position,
@@ -83,10 +88,14 @@ fn write_bytes_to_memory_stream(
             closed,
         } => {
             if *closed {
-                return Ok(Err(BuiltInExceptionKind::ObjectDisposedException));
+                return Ok(Err(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ObjectDisposedException,
+                )));
             }
             if !*writable {
-                return Ok(Err(BuiltInExceptionKind::NotSupportedException));
+                return Ok(Err(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::NotSupportedException,
+                )));
             }
             let pos = *position;
             let end = pos.saturating_add(data.len());
@@ -97,12 +106,258 @@ fn write_bytes_to_memory_stream(
             *position = end;
             Ok(Ok(()))
         }
+        HeapObject::CompressionStream {
+            mode,
+            write_buffer,
+            closed,
+            ..
+        } => {
+            if *closed {
+                return Ok(Err(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ObjectDisposedException,
+                )));
+            }
+            if *mode != CompressionModeKind::Compress {
+                return Ok(Err(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::InvalidOperationException,
+                    "Writing to a compression stream opened in Decompress mode is not supported.",
+                )));
+            }
+            write_buffer.extend_from_slice(data);
+            Ok(Ok(()))
+        }
         other => Err(ForgeError::runtime(
             506,
             format!(
-                "expected System.IO.MemoryStream, found {}",
+                "expected System.IO.Stream, found {}",
                 other.runtime_type_id()
             ),
+        )),
+    }
+}
+
+fn ensure_compression_stream_decoded(
+    ctx: &mut CoreLibContext<'_>,
+    stream_ref: GcRef,
+) -> Result<core::result::Result<(), CoreLibOutcome>> {
+    let needs_decode = match ctx.heap.get(stream_ref)? {
+        HeapObject::CompressionStream {
+            kind,
+            mode,
+            base_stream,
+            decoded_buffer,
+            closed,
+            ..
+        } => {
+            if *closed {
+                return Ok(Err(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ObjectDisposedException,
+                )));
+            }
+            if *mode != CompressionModeKind::Decompress {
+                return Ok(Err(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::InvalidOperationException,
+                    "Reading from a compression stream opened in Compress mode is not supported.",
+                )));
+            }
+            if decoded_buffer.is_some() {
+                None
+            } else {
+                Some((*kind, *base_stream))
+            }
+        }
+        other => {
+            return Err(ForgeError::runtime(
+                506,
+                format!(
+                    "expected compression stream, found {}",
+                    other.runtime_type_id()
+                ),
+            ));
+        }
+    };
+
+    if let Some((kind, base_stream)) = needs_decode {
+        let compressed = match read_all_from_managed_stream(ctx, base_stream)? {
+            Ok(bytes) => bytes,
+            Err(outcome) => return Ok(Err(outcome)),
+        };
+        let decompressed = match decompress_bytes(kind, &compressed) {
+            Ok(bytes) => bytes,
+            Err(outcome) => return Ok(Err(outcome)),
+        };
+        if let HeapObject::CompressionStream {
+            decoded_buffer,
+            read_pos,
+            ..
+        } = ctx.heap.get_mut(stream_ref)?
+        {
+            *decoded_buffer = Some(decompressed);
+            *read_pos = 0;
+        }
+    }
+    Ok(Ok(()))
+}
+
+fn read_bytes_from_managed_stream(
+    ctx: &mut CoreLibContext<'_>,
+    stream_ref: GcRef,
+    max_count: usize,
+) -> Result<core::result::Result<Vec<u8>, CoreLibOutcome>> {
+    if matches!(
+        ctx.heap.get(stream_ref)?,
+        HeapObject::CompressionStream { .. }
+    ) && let Err(outcome) = ensure_compression_stream_decoded(ctx, stream_ref)?
+    {
+        return Ok(Err(outcome));
+    }
+
+    match ctx.heap.get_mut(stream_ref)? {
+        HeapObject::MemoryStream {
+            buffer,
+            position,
+            closed,
+            ..
+        } => {
+            if *closed {
+                return Ok(Err(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ObjectDisposedException,
+                )));
+            }
+            if *position >= buffer.len() || max_count == 0 {
+                Ok(Ok(Vec::new()))
+            } else {
+                let n = (buffer.len() - *position).min(max_count);
+                let slice = buffer[*position..*position + n].to_vec();
+                *position += n;
+                Ok(Ok(slice))
+            }
+        }
+        HeapObject::CompressionStream {
+            decoded_buffer,
+            read_pos,
+            closed,
+            ..
+        } => {
+            if *closed {
+                return Ok(Err(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ObjectDisposedException,
+                )));
+            }
+            let Some(buf) = decoded_buffer.as_ref() else {
+                return Ok(Ok(Vec::new()));
+            };
+            if *read_pos >= buf.len() || max_count == 0 {
+                Ok(Ok(Vec::new()))
+            } else {
+                let n = (buf.len() - *read_pos).min(max_count);
+                let slice = buf[*read_pos..*read_pos + n].to_vec();
+                *read_pos += n;
+                Ok(Ok(slice))
+            }
+        }
+        other => Err(ForgeError::runtime(
+            506,
+            format!(
+                "expected System.IO.Stream, found {}",
+                other.runtime_type_id()
+            ),
+        )),
+    }
+}
+
+/// Reads all remaining bytes from a managed stream (`MemoryStream`, `GZipStream`, `DeflateStream`).
+pub(crate) fn read_all_from_managed_stream(
+    ctx: &mut CoreLibContext<'_>,
+    stream_ref: GcRef,
+) -> Result<core::result::Result<Vec<u8>, CoreLibOutcome>> {
+    if matches!(
+        ctx.heap.get(stream_ref)?,
+        HeapObject::CompressionStream { .. }
+    ) && let Err(outcome) = ensure_compression_stream_decoded(ctx, stream_ref)?
+    {
+        return Ok(Err(outcome));
+    }
+
+    match ctx.heap.get_mut(stream_ref)? {
+        HeapObject::MemoryStream {
+            buffer,
+            position,
+            closed,
+            ..
+        } => {
+            if *closed {
+                return Ok(Err(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ObjectDisposedException,
+                )));
+            }
+            if *position >= buffer.len() {
+                Ok(Ok(Vec::new()))
+            } else {
+                let slice = buffer[*position..].to_vec();
+                *position = buffer.len();
+                Ok(Ok(slice))
+            }
+        }
+        HeapObject::CompressionStream {
+            decoded_buffer,
+            read_pos,
+            closed,
+            ..
+        } => {
+            if *closed {
+                return Ok(Err(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ObjectDisposedException,
+                )));
+            }
+            let Some(buf) = decoded_buffer.as_ref() else {
+                return Ok(Ok(Vec::new()));
+            };
+            if *read_pos >= buf.len() {
+                Ok(Ok(Vec::new()))
+            } else {
+                let slice = buf[*read_pos..].to_vec();
+                *read_pos = buf.len();
+                Ok(Ok(slice))
+            }
+        }
+        other => Err(ForgeError::runtime(
+            506,
+            format!(
+                "expected System.IO.Stream, found {}",
+                other.runtime_type_id()
+            ),
+        )),
+    }
+}
+
+fn read_span_bytes_for_stream(ctx: &CoreLibContext<'_>, span_val: CoreValue) -> Result<Vec<u8>> {
+    let resolved = match span_val {
+        CoreValue::ByRef(target) => ctx.load_byref(target)?,
+        other => other,
+    };
+    match resolved {
+        CoreValue::Null => Ok(Vec::new()),
+        CoreValue::ObjectRef(r) => {
+            let (_, _, _, backing, offset, length) = ctx.heap.span_info(r)?;
+            if length == 0 {
+                return Ok(Vec::new());
+            }
+            match backing {
+                SpanBacking::Empty => Ok(Vec::new()),
+                SpanBacking::Array(arr_ref) => {
+                    let all = read_byte_array(ctx, arr_ref)?;
+                    Ok(all[offset..offset + length].to_vec())
+                }
+                SpanBacking::String(_) => Err(ForgeError::runtime(
+                    509,
+                    "ReadOnlySpan<byte> cannot be backed by System.String",
+                )),
+            }
+        }
+        other => Err(ForgeError::runtime(
+            509,
+            format!("expected ReadOnlySpan<byte>, found {other}"),
         )),
     }
 }
@@ -224,18 +479,25 @@ pub(crate) fn dispatch_memory_stream_instance(
                 Ok(v) => v,
                 Err(ex) => return Ok(CoreLibOutcome::throw(ex)),
             };
-            match write_bytes_to_memory_stream(ctx, ms_ref, &raw[off..off + cnt])? {
+            match write_bytes_to_managed_stream(ctx, ms_ref, &raw[off..off + cnt])? {
                 Ok(()) => Ok(CoreLibOutcome::Returned(None)),
-                Err(ex) => Ok(CoreLibOutcome::throw(ex)),
+                Err(outcome) => Ok(outcome),
+            }
+        }
+        ("Write", [ElementType::GenericInst { .. }]) => {
+            let raw = read_span_bytes_for_stream(ctx, require_arg(args, 0)?)?;
+            match write_bytes_to_managed_stream(ctx, ms_ref, &raw)? {
+                Ok(()) => Ok(CoreLibOutcome::Returned(None)),
+                Err(outcome) => Ok(outcome),
             }
         }
         ("WriteByte", [ElementType::U1]) => {
             let b = require_arg(args, 0)?
-                .expect_i32("MemoryStream.WriteByte(byte)")?
+                .expect_i32("Stream.WriteByte(byte)")?
                 .to_le_bytes()[0];
-            match write_bytes_to_memory_stream(ctx, ms_ref, &[b])? {
+            match write_bytes_to_managed_stream(ctx, ms_ref, &[b])? {
                 Ok(()) => Ok(CoreLibOutcome::Returned(None)),
-                Err(ex) => Ok(CoreLibOutcome::throw(ex)),
+                Err(outcome) => Ok(outcome),
             }
         }
         ("Read", [ElementType::SzArray(_), ElementType::I4, ElementType::I4]) => {
@@ -249,78 +511,137 @@ pub(crate) fn dispatch_memory_stream_instance(
                 }
                 return Err(ForgeError::runtime(
                     509,
-                    format!("MemoryStream.Read expected byte[], found {arg}"),
+                    format!("Stream.Read expected byte[], found {arg}"),
                 ));
             };
-            let offset = require_arg(args, 1)?.expect_i32("MemoryStream.Read(byte[], int, int)")?;
-            let count = require_arg(args, 2)?.expect_i32("MemoryStream.Read(byte[], int, int)")?;
+            let offset = require_arg(args, 1)?.expect_i32("Stream.Read(byte[], int, int)")?;
+            let count = require_arg(args, 2)?.expect_i32("Stream.Read(byte[], int, int)")?;
             let (_, arr_len) = ctx.heap.array_info(arr_ref)?;
             let (off, cnt) = match validate_io_buffer_args(arr_len, offset, count) {
                 Ok(v) => v,
                 Err(ex) => return Ok(CoreLibOutcome::throw(ex)),
             };
-            let chunk: Vec<u8> = match ctx.heap.get_mut(ms_ref)? {
-                HeapObject::MemoryStream {
-                    buffer,
-                    position,
-                    closed,
-                    ..
-                } => {
-                    if *closed {
-                        return Ok(CoreLibOutcome::throw(
-                            BuiltInExceptionKind::ObjectDisposedException,
-                        ));
-                    }
-                    if *position >= buffer.len() || cnt == 0 {
-                        Vec::new()
-                    } else {
-                        let avail = buffer.len() - *position;
-                        let n = avail.min(cnt);
-                        let slice = buffer[*position..*position + n].to_vec();
-                        *position += n;
-                        slice
-                    }
-                }
-                other => {
-                    return Err(ForgeError::runtime(
-                        506,
-                        format!("expected MemoryStream, found {}", other.runtime_type_id()),
-                    ));
-                }
+            let chunk = match read_bytes_from_managed_stream(ctx, ms_ref, cnt)? {
+                Ok(c) => c,
+                Err(outcome) => return Ok(outcome),
             };
             for (i, &b) in chunk.iter().enumerate() {
                 ctx.heap
                     .set_array_element(arr_ref, off + i, ManagedValue::I32(i32::from(b)))?;
             }
             let read_i32 = i32::try_from(chunk.len())
-                .map_err(|_| ForgeError::runtime(541, "MemoryStream.Read count exceeds int32"))?;
+                .map_err(|_| ForgeError::runtime(541, "Stream.Read count exceeds int32"))?;
             Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(read_i32))))
         }
-        ("ReadByte", []) => match ctx.heap.get_mut(ms_ref)? {
-            HeapObject::MemoryStream {
-                buffer,
-                position,
-                closed,
-                ..
-            } => {
-                if *closed {
-                    return Ok(CoreLibOutcome::throw(
-                        BuiltInExceptionKind::ObjectDisposedException,
+        ("Read", [ElementType::GenericInst { .. }]) => {
+            let span_arg = require_arg(args, 0)?;
+            let resolved = match span_arg {
+                CoreValue::ByRef(t) => ctx.load_byref(t)?,
+                other => other,
+            };
+            let (backing, offset, length) = match resolved {
+                CoreValue::Null => (SpanBacking::Empty, 0, 0),
+                CoreValue::ObjectRef(sr) => {
+                    let (_, _, _, b, o, l) = ctx.heap.span_info(sr)?;
+                    (b, o, l)
+                }
+                other => {
+                    return Err(ForgeError::runtime(
+                        509,
+                        format!("Stream.Read(Span<byte>) expected span, found {other}"),
                     ));
                 }
-                if *position >= buffer.len() {
-                    Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(-1))))
-                } else {
-                    let b = buffer[*position];
-                    *position += 1;
-                    Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(i32::from(b)))))
+            };
+            let chunk = match read_bytes_from_managed_stream(ctx, ms_ref, length)? {
+                Ok(c) => c,
+                Err(outcome) => return Ok(outcome),
+            };
+            if let SpanBacking::Array(arr_ref) = backing {
+                for (i, &b) in chunk.iter().enumerate() {
+                    ctx.heap.set_array_element(
+                        arr_ref,
+                        offset + i,
+                        ManagedValue::I32(i32::from(b)),
+                    )?;
                 }
             }
-            other => Err(ForgeError::runtime(
-                506,
-                format!("expected MemoryStream, found {}", other.runtime_type_id()),
-            )),
+            let read_i32 = i32::try_from(chunk.len())
+                .map_err(|_| ForgeError::runtime(541, "Stream.Read count exceeds int32"))?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(read_i32))))
+        }
+        ("ReadByte", []) => match read_bytes_from_managed_stream(ctx, ms_ref, 1)? {
+            Ok(bytes) => {
+                let v = bytes.first().map_or(-1, |&b| i32::from(b));
+                Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(v))))
+            }
+            Err(outcome) => Ok(outcome),
         },
+        ("CopyTo", [ElementType::Class(_)] | [ElementType::Class(_), ElementType::I4]) => {
+            let dest_arg = require_arg(args, 0)?;
+            let CoreValue::ObjectRef(dest_ref) = dest_arg else {
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::ArgumentNullException,
+                    "Value cannot be null. (Parameter 'destination')",
+                ));
+            };
+            if sig.params.len() == 2 {
+                let buf_size = require_arg(args, 1)?.expect_i32("Stream.CopyTo bufferSize")?;
+                if buf_size <= 0 {
+                    return Ok(CoreLibOutcome::throw(
+                        BuiltInExceptionKind::ArgumentOutOfRangeException,
+                    ));
+                }
+            }
+            let bytes = match read_all_from_managed_stream(ctx, ms_ref)? {
+                Ok(b) => b,
+                Err(outcome) => return Ok(outcome),
+            };
+            match write_bytes_to_managed_stream(ctx, dest_ref, &bytes)? {
+                Ok(()) => Ok(CoreLibOutcome::Returned(None)),
+                Err(outcome) => Ok(outcome),
+            }
+        }
+        ("get_BaseStream", []) => match ctx.heap.get(ms_ref)? {
+            HeapObject::CompressionStream { base_stream, .. } => Ok(CoreLibOutcome::Returned(
+                Some(CoreValue::ObjectRef(*base_stream)),
+            )),
+            _ => Ok(CoreLibOutcome::NotHandled),
+        },
+        ("get_CanRead", []) => {
+            let can = match ctx.heap.get(ms_ref)? {
+                HeapObject::MemoryStream { closed, .. } => !*closed,
+                HeapObject::CompressionStream { mode, closed, .. } => {
+                    !*closed && *mode == CompressionModeKind::Decompress
+                }
+                _ => false,
+            };
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(i32::from(
+                can,
+            )))))
+        }
+        ("get_CanWrite", []) => {
+            let can = match ctx.heap.get(ms_ref)? {
+                HeapObject::MemoryStream {
+                    writable, closed, ..
+                } => !*closed && *writable,
+                HeapObject::CompressionStream { mode, closed, .. } => {
+                    !*closed && *mode == CompressionModeKind::Compress
+                }
+                _ => false,
+            };
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(i32::from(
+                can,
+            )))))
+        }
+        ("get_CanSeek", []) => {
+            let can = match ctx.heap.get(ms_ref)? {
+                HeapObject::MemoryStream { closed, .. } => !*closed,
+                _ => false,
+            };
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(i32::from(
+                can,
+            )))))
+        }
         ("Seek", [ElementType::I8, _]) => {
             let offset = require_arg(args, 0)?.expect_i64("MemoryStream.Seek(long, SeekOrigin)")?;
             let origin = require_arg(args, 1)?.expect_i32("MemoryStream.Seek(long, SeekOrigin)")?;
@@ -479,13 +800,13 @@ pub(crate) fn dispatch_memory_stream_instance(
                 arr_ref,
             ))))
         }
-        ("Flush", []) => Ok(CoreLibOutcome::Returned(None)),
-        ("Dispose" | "Close", []) => {
-            if let HeapObject::MemoryStream { closed, .. } = ctx.heap.get_mut(ms_ref)? {
-                *closed = true;
-            }
-            Ok(CoreLibOutcome::Returned(None))
-        }
+        ("Flush", []) => match ctx.heap.get(ms_ref)? {
+            HeapObject::CompressionStream { closed: true, .. } => Ok(CoreLibOutcome::throw(
+                BuiltInExceptionKind::ObjectDisposedException,
+            )),
+            _ => Ok(CoreLibOutcome::Returned(None)),
+        },
+        ("Dispose" | "Close", []) => dispose_managed_stream_object(ctx, ms_ref),
         _ => Ok(CoreLibOutcome::NotHandled),
     }
 }
@@ -695,9 +1016,9 @@ pub(crate) fn flush_stream_writer(
 
     match target {
         StreamWriterTarget::MemoryStream { stream, .. } => {
-            match write_bytes_to_memory_stream(ctx, stream, &pending)? {
+            match write_bytes_to_managed_stream(ctx, stream, &pending)? {
                 Ok(()) => Ok(CoreLibOutcome::Returned(None)),
-                Err(ex) => Ok(CoreLibOutcome::throw(ex)),
+                Err(outcome) => Ok(outcome),
             }
         }
         StreamWriterTarget::FilePath { path } => {
@@ -714,8 +1035,9 @@ pub(crate) fn flush_stream_writer(
     }
 }
 
-/// Disposes a managed `MemoryStream`, `StreamWriter`, or `StreamReader`, flushing any
-/// buffered `StreamWriter` output first.
+/// Disposes a managed `MemoryStream`, `GZipStream`, `DeflateStream`, `StreamWriter`, or
+/// `StreamReader`, flushing any buffered `StreamWriter` output or finalizing compressed
+/// streams first.
 ///
 /// # Errors
 ///
@@ -731,7 +1053,49 @@ pub fn dispose_managed_stream_object(
             }
             Ok(CoreLibOutcome::Returned(None))
         }
-        HeapObject::StreamWriter { closed: true, .. } => Ok(CoreLibOutcome::Returned(None)),
+        HeapObject::CompressionStream { closed: true, .. }
+        | HeapObject::StreamWriter { closed: true, .. } => Ok(CoreLibOutcome::Returned(None)),
+        HeapObject::CompressionStream { closed: false, .. } => {
+            let (kind, mode, base_stream, leave_open, pending) = match ctx.heap.get_mut(obj_ref)? {
+                HeapObject::CompressionStream {
+                    kind,
+                    mode,
+                    base_stream,
+                    leave_open,
+                    write_buffer,
+                    closed,
+                    ..
+                } => {
+                    *closed = true;
+                    (
+                        *kind,
+                        *mode,
+                        *base_stream,
+                        *leave_open,
+                        core::mem::take(write_buffer),
+                    )
+                }
+                _ => return Ok(CoreLibOutcome::Returned(None)),
+            };
+            let mut outcome = CoreLibOutcome::Returned(None);
+            if mode == CompressionModeKind::Compress {
+                let compressed = compress_bytes(kind, &pending);
+                if let Err(err_outcome) =
+                    write_bytes_to_managed_stream(ctx, base_stream, &compressed)?
+                {
+                    outcome = err_outcome;
+                }
+            }
+            if !leave_open {
+                let base_dispose = dispose_managed_stream_object(ctx, base_stream)?;
+                if matches!(outcome, CoreLibOutcome::Returned(_))
+                    && matches!(base_dispose, CoreLibOutcome::Thrown { .. })
+                {
+                    outcome = base_dispose;
+                }
+            }
+            Ok(outcome)
+        }
         HeapObject::StreamWriter { closed: false, .. } => {
             let flush_outcome = flush_stream_writer(ctx, obj_ref)?;
             let target_to_close = match ctx.heap.get_mut(obj_ref)? {
@@ -747,10 +1111,8 @@ pub fn dispose_managed_stream_object(
                 }
                 _ => None,
             };
-            if let Some(ms_ref) = target_to_close
-                && let HeapObject::MemoryStream { closed, .. } = ctx.heap.get_mut(ms_ref)?
-            {
-                *closed = true;
+            if let Some(stream_ref) = target_to_close {
+                let _ = dispose_managed_stream_object(ctx, stream_ref)?;
             }
             Ok(flush_outcome)
         }
@@ -767,10 +1129,8 @@ pub fn dispose_managed_stream_object(
                 }
                 _ => None,
             };
-            if let Some(ms_ref) = target_to_close
-                && let HeapObject::MemoryStream { closed, .. } = ctx.heap.get_mut(ms_ref)?
-            {
-                *closed = true;
+            if let Some(stream_ref) = target_to_close {
+                let _ = dispose_managed_stream_object(ctx, stream_ref)?;
             }
             Ok(CoreLibOutcome::Returned(None))
         }
@@ -1056,7 +1416,7 @@ fn create_file_stream_reader(
 fn refill_stream_reader(
     ctx: &mut CoreLibContext<'_>,
     sr_ref: GcRef,
-) -> Result<core::result::Result<(), BuiltInExceptionKind>> {
+) -> Result<core::result::Result<(), CoreLibOutcome>> {
     let (stream_opt, closed) = match ctx.heap.get(sr_ref)? {
         HeapObject::StreamReader { stream, closed, .. } => (*stream, *closed),
         other => {
@@ -1067,34 +1427,15 @@ fn refill_stream_reader(
         }
     };
     if closed {
-        return Ok(Err(BuiltInExceptionKind::ObjectDisposedException));
+        return Ok(Err(CoreLibOutcome::throw(
+            BuiltInExceptionKind::ObjectDisposedException,
+        )));
     }
 
-    let extra: Vec<u8> = if let Some(ms_ref) = stream_opt {
-        match ctx.heap.get_mut(ms_ref)? {
-            HeapObject::MemoryStream {
-                buffer,
-                position,
-                closed: ms_closed,
-                ..
-            } => {
-                if *ms_closed {
-                    return Ok(Err(BuiltInExceptionKind::ObjectDisposedException));
-                }
-                if *position < buffer.len() {
-                    let slice = buffer[*position..].to_vec();
-                    *position = buffer.len();
-                    slice
-                } else {
-                    Vec::new()
-                }
-            }
-            other => {
-                return Err(ForgeError::runtime(
-                    506,
-                    format!("expected MemoryStream, found {}", other.runtime_type_id()),
-                ));
-            }
+    let extra: Vec<u8> = if let Some(stream_ref) = stream_opt {
+        match read_all_from_managed_stream(ctx, stream_ref)? {
+            Ok(bytes) => bytes,
+            Err(outcome) => return Ok(Err(outcome)),
         }
     } else {
         Vec::new()
@@ -1147,8 +1488,8 @@ pub(crate) fn dispatch_stream_reader_instance(
 
     match (method_name, sig.params.as_slice()) {
         ("ReadLine", []) => {
-            if let Err(ex) = refill_stream_reader(ctx, sr_ref)? {
-                return Ok(CoreLibOutcome::throw(ex));
+            if let Err(outcome) = refill_stream_reader(ctx, sr_ref)? {
+                return Ok(outcome);
             }
             let line_opt = match ctx.heap.get_mut(sr_ref)? {
                 HeapObject::StreamReader {
@@ -1200,8 +1541,8 @@ pub(crate) fn dispatch_stream_reader_instance(
             }
         }
         ("ReadToEnd", []) => {
-            if let Err(ex) = refill_stream_reader(ctx, sr_ref)? {
-                return Ok(CoreLibOutcome::throw(ex));
+            if let Err(outcome) = refill_stream_reader(ctx, sr_ref)? {
+                return Ok(outcome);
             }
             let text = match ctx.heap.get_mut(sr_ref)? {
                 HeapObject::StreamReader {
@@ -1228,8 +1569,8 @@ pub(crate) fn dispatch_stream_reader_instance(
             ))))
         }
         ("get_EndOfStream", []) => {
-            if let Err(ex) = refill_stream_reader(ctx, sr_ref)? {
-                return Ok(CoreLibOutcome::throw(ex));
+            if let Err(outcome) = refill_stream_reader(ctx, sr_ref)? {
+                return Ok(outcome);
             }
             let eof = match ctx.heap.get(sr_ref)? {
                 HeapObject::StreamReader {
@@ -1247,8 +1588,8 @@ pub(crate) fn dispatch_stream_reader_instance(
             )))))
         }
         ("Peek", []) => {
-            if let Err(ex) = refill_stream_reader(ctx, sr_ref)? {
-                return Ok(CoreLibOutcome::throw(ex));
+            if let Err(outcome) = refill_stream_reader(ctx, sr_ref)? {
+                return Ok(outcome);
             }
             let ch_val = match ctx.heap.get(sr_ref)? {
                 HeapObject::StreamReader {

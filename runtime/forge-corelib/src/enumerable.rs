@@ -62,6 +62,10 @@ pub fn compare_managed_values(
                 return Ok(crate::decimal::ForgeDecimal::from_raw(l1, m1, h1, f1)
                     .cmp_exact(crate::decimal::ForgeDecimal::from_raw(l2, m2, h2, f2)));
             }
+            if let (Ok((s1, l1)), Ok((s2, l2))) = (heap.get_bigint(a), heap.get_bigint(b)) {
+                return Ok(crate::bigint::ForgeBigInt::from_parts(s1, l1.to_vec())
+                    .cmp_exact(&crate::bigint::ForgeBigInt::from_parts(s2, l2.to_vec())));
+            }
             if let (Ok((t1, _)), Ok((t2, _))) = (heap.get_datetime(a), heap.get_datetime(b)) {
                 return Ok(t1.cmp(&t2));
             }

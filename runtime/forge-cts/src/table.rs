@@ -1340,10 +1340,27 @@ impl TypeTable {
             | TypeId::HTTP_CONTENT
             | TypeId::STREAM
             | TypeId::MEMORY_STREAM
+            | TypeId::GZIP_STREAM
+            | TypeId::DEFLATE_STREAM
             | TypeId::TEXT_READER
             | TypeId::STREAM_READER
             | TypeId::TEXT_WRITER
-            | TypeId::STREAM_WRITER => target_def == TypeId::IDISPOSABLE,
+            | TypeId::STREAM_WRITER
+            | TypeId::JSON_DOCUMENT
+            | TypeId::HASH_ALGORITHM
+            | TypeId::KEYED_HASH_ALGORITHM
+            | TypeId::HMAC
+            | TypeId::SHA256
+            | TypeId::HMAC_SHA256
+            | TypeId::RANDOM_NUMBER_GENERATOR => target_def == TypeId::IDISPOSABLE,
+            TypeId::JSON_ARRAY_ENUMERATOR | TypeId::JSON_OBJECT_ENUMERATOR => matches!(
+                target_def,
+                TypeId::IENUMERABLE
+                    | TypeId::IENUMERABLE_OF_T
+                    | TypeId::IENUMERATOR
+                    | TypeId::IENUMERATOR_OF_T
+                    | TypeId::IDISPOSABLE
+            ),
             _ => false,
         };
         if builtin_match {
@@ -1670,7 +1687,7 @@ impl TypeTable {
                 "ChannelClosedException",
                 0x0000_0001,
                 Some(TypeId::INVALID_OPERATION_EXCEPTION),
-                exception_fields,
+                exception_fields.clone(),
             ),
             make_builtin(
                 TypeId::IDISPOSABLE,
@@ -2683,6 +2700,174 @@ impl TypeTable {
                 Some(TypeId::VALUE_TYPE),
                 FieldLayout::new(),
             ),
+            make_builtin(
+                TypeId::INVALID_DATA_EXCEPTION,
+                "System.IO",
+                "InvalidDataException",
+                0x0000_0001,
+                Some(TypeId::SYSTEM_EXCEPTION),
+                exception_fields.clone(),
+            ),
+            make_builtin(
+                TypeId::BIG_INTEGER,
+                "System.Numerics",
+                "BigInteger",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::JSON_DOCUMENT,
+                "System.Text.Json",
+                "JsonDocument",
+                0x0000_0101,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::JSON_ELEMENT,
+                "System.Text.Json",
+                "JsonElement",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::JSON_PROPERTY,
+                "System.Text.Json",
+                "JsonProperty",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::JSON_VALUE_KIND,
+                "System.Text.Json",
+                "JsonValueKind",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::JSON_ARRAY_ENUMERATOR,
+                "System.Text.Json",
+                "JsonElement+ArrayEnumerator",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::JSON_OBJECT_ENUMERATOR,
+                "System.Text.Json",
+                "JsonElement+ObjectEnumerator",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::JSON_DOCUMENT_OPTIONS,
+                "System.Text.Json",
+                "JsonDocumentOptions",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::HASH_ALGORITHM,
+                "System.Security.Cryptography",
+                "HashAlgorithm",
+                0x0000_0081,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::KEYED_HASH_ALGORITHM,
+                "System.Security.Cryptography",
+                "KeyedHashAlgorithm",
+                0x0000_0081,
+                Some(TypeId::HASH_ALGORITHM),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::HMAC,
+                "System.Security.Cryptography",
+                "HMAC",
+                0x0000_0081,
+                Some(TypeId::KEYED_HASH_ALGORITHM),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::SHA256,
+                "System.Security.Cryptography",
+                "SHA256",
+                0x0000_0081,
+                Some(TypeId::HASH_ALGORITHM),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::HMAC_SHA256,
+                "System.Security.Cryptography",
+                "HMACSHA256",
+                0x0000_0001,
+                Some(TypeId::HMAC),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::CRYPTOGRAPHIC_OPERATIONS,
+                "System.Security.Cryptography",
+                "CryptographicOperations",
+                0x0000_0181,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::RANDOM_NUMBER_GENERATOR,
+                "System.Security.Cryptography",
+                "RandomNumberGenerator",
+                0x0000_0081,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::RANDOM,
+                "System",
+                "Random",
+                0x0000_0001,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::COMPRESSION_MODE,
+                "System.IO.Compression",
+                "CompressionMode",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::COMPRESSION_LEVEL,
+                "System.IO.Compression",
+                "CompressionLevel",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::GZIP_STREAM,
+                "System.IO.Compression",
+                "GZipStream",
+                0x0000_0001,
+                Some(TypeId::STREAM),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::DEFLATE_STREAM,
+                "System.IO.Compression",
+                "DeflateStream",
+                0x0000_0001,
+                Some(TypeId::STREAM),
+                FieldLayout::new(),
+            ),
         ];
 
         for desc in builtins {
@@ -2904,6 +3089,35 @@ fn builtin_type_id_by_name(namespace: &str, name: &str) -> Option<TypeId> {
             Some(TypeId::BOUNDED_CHANNEL_FULL_MODE)
         }
         ("System.Threading.Tasks", "TaskCreationOptions") => Some(TypeId::TASK_CREATION_OPTIONS),
+        ("System.IO", "InvalidDataException") => Some(TypeId::INVALID_DATA_EXCEPTION),
+        ("System.Numerics", "BigInteger") => Some(TypeId::BIG_INTEGER),
+        ("System.Text.Json", "JsonDocument") => Some(TypeId::JSON_DOCUMENT),
+        ("System.Text.Json", "JsonElement") => Some(TypeId::JSON_ELEMENT),
+        ("System.Text.Json", "JsonProperty") => Some(TypeId::JSON_PROPERTY),
+        ("System.Text.Json", "JsonValueKind") => Some(TypeId::JSON_VALUE_KIND),
+        ("System.Text.Json", "JsonElement+ArrayEnumerator") => Some(TypeId::JSON_ARRAY_ENUMERATOR),
+        ("System.Text.Json", "JsonElement+ObjectEnumerator") => {
+            Some(TypeId::JSON_OBJECT_ENUMERATOR)
+        }
+        ("System.Text.Json", "JsonDocumentOptions") => Some(TypeId::JSON_DOCUMENT_OPTIONS),
+        ("System.Security.Cryptography", "HashAlgorithm") => Some(TypeId::HASH_ALGORITHM),
+        ("System.Security.Cryptography", "KeyedHashAlgorithm") => {
+            Some(TypeId::KEYED_HASH_ALGORITHM)
+        }
+        ("System.Security.Cryptography", "HMAC") => Some(TypeId::HMAC),
+        ("System.Security.Cryptography", "SHA256") => Some(TypeId::SHA256),
+        ("System.Security.Cryptography", "HMACSHA256") => Some(TypeId::HMAC_SHA256),
+        ("System.Security.Cryptography", "CryptographicOperations") => {
+            Some(TypeId::CRYPTOGRAPHIC_OPERATIONS)
+        }
+        ("System.Security.Cryptography", "RandomNumberGenerator") => {
+            Some(TypeId::RANDOM_NUMBER_GENERATOR)
+        }
+        ("System", "Random") => Some(TypeId::RANDOM),
+        ("System.IO.Compression", "CompressionMode") => Some(TypeId::COMPRESSION_MODE),
+        ("System.IO.Compression", "CompressionLevel") => Some(TypeId::COMPRESSION_LEVEL),
+        ("System.IO.Compression", "GZipStream") => Some(TypeId::GZIP_STREAM),
+        ("System.IO.Compression", "DeflateStream") => Some(TypeId::DEFLATE_STREAM),
         _ => None,
     }
 }
