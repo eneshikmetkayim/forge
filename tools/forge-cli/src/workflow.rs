@@ -10,7 +10,7 @@ use std::process::Command;
 use forge_foundation::{ExecutionPlane, ForgeError, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::cli::{BuildCliOptions, TestCliOptions};
+use crate::cli::{BuildCliOptions, CheckCliOptions, TestCliOptions};
 
 /// Auto-detected project ecosystem for `forge build` and `forge test`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -156,6 +156,67 @@ pub struct TestReport {
     pub stdout: String,
     /// Captured stderr from the test runner.
     pub stderr: String,
+}
+
+/// Pure, testable single-step plan executed by `forge check`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckStepPlan {
+    /// Step identifier (for example `"fmt"`, `"clippy"`, or `"dotnet-build"`).
+    pub name: String,
+    /// Toolchain executable (`"cargo"` or `"dotnet"`).
+    pub program: String,
+    /// Arguments passed to [`Self::program`].
+    pub args: Vec<String>,
+    /// Working directory where [`Self::program`] executes.
+    pub working_dir: PathBuf,
+}
+
+impl CheckStepPlan {
+    /// Returns the full command line (`[program, arg1, ...]`) for structured reporting.
+    pub fn command_line(&self) -> Vec<String> {
+        let mut cmd = Vec::with_capacity(self.args.len() + 1);
+        cmd.push(self.program.clone());
+        cmd.extend(self.args.iter().cloned());
+        cmd
+    }
+}
+
+/// Per-step result recorded inside [`CheckReport`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckStepReport {
+    /// Step identifier (for example `"fmt"`, `"clippy"`, or `"dotnet-build"`).
+    pub name: String,
+    /// Exact toolchain command executed.
+    pub command: Vec<String>,
+    /// Whether this check step succeeded (`exit_code == 0`).
+    pub success: bool,
+    /// Exit code returned by the underlying tool.
+    pub exit_code: i32,
+    /// Captured stdout from the check tool.
+    pub stdout: String,
+    /// Captured stderr from the check tool.
+    pub stderr: String,
+}
+
+/// Structured machine-readable output of `forge check [--json]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckReport {
+    /// Auto-detected project kind (`rust-native` or `managed-dotnet`).
+    pub project_kind: ProjectKind,
+    /// Target FORGE execution plane.
+    pub execution_plane: ExecutionPlane,
+    /// Inferred project or package name.
+    pub project_name: String,
+    /// Project directory that was checked.
+    pub project_dir: String,
+    /// Manifest path (`Cargo.toml` or `*.csproj`).
+    pub manifest_path: String,
+    /// Whether every check step succeeded.
+    pub success: bool,
+    /// Overall exit code (`0` if all steps succeeded, otherwise the first non-zero exit code).
+    pub exit_code: i32,
+    /// Individual step execution outcomes in order.
+    pub steps: Vec<CheckStepReport>,
 }
 
 /// Inspects `dir` and auto-detects whether it is a Rust-native (`Cargo.toml`) or
@@ -348,6 +409,150 @@ pub fn plan_workflow_command(
             }
         }
     }
+}
+
+/// Plans the deterministic sequence of `forge check` steps for `project` without
+/// spawning any external subprocesses.
+pub fn plan_check_commands(project: &DetectedProject) -> Vec<CheckStepPlan> {
+    match project.kind {
+        ProjectKind::RustNative => vec![
+            CheckStepPlan {
+                name: String::from("fmt"),
+                program: String::from("cargo"),
+                args: vec![String::from("fmt"), String::from("--check")],
+                working_dir: project.root_dir.clone(),
+            },
+            CheckStepPlan {
+                name: String::from("clippy"),
+                program: String::from("cargo"),
+                args: vec![
+                    String::from("clippy"),
+                    String::from("--all-targets"),
+                    String::from("--"),
+                    String::from("-D"),
+                    String::from("warnings"),
+                ],
+                working_dir: project.root_dir.clone(),
+            },
+        ],
+        ProjectKind::ManagedDotnet => {
+            let manifest_arg = project.manifest_path.file_name().map_or_else(
+                || project.manifest_path.display().to_string(),
+                |name| name.to_string_lossy().into_owned(),
+            );
+            vec![CheckStepPlan {
+                name: String::from("dotnet-build"),
+                program: String::from("dotnet"),
+                args: vec![
+                    String::from("build"),
+                    manifest_arg,
+                    String::from("--no-incremental"),
+                    String::from("--warnaserror"),
+                    String::from("--nologo"),
+                    String::from("-p:RestoreIgnoreFailedSources=true"),
+                ],
+                working_dir: project.root_dir.clone(),
+            }]
+        }
+    }
+}
+
+/// Detects the project at `options.path`, executes every planned verification step
+/// (`cargo fmt --check` + `cargo clippy --all-targets -- -D warnings` for Rust-native,
+/// or `dotnet build --no-incremental --warnaserror` for managed `.NET`), and returns
+/// a structured [`CheckReport`].
+///
+/// # Errors
+///
+/// Returns a structured [`ForgeError`] if project detection fails or a check
+/// toolchain executable (`cargo` or `dotnet`) cannot be spawned.
+pub fn run_check(options: &CheckCliOptions) -> Result<CheckReport> {
+    let project = detect_project(&options.path)?;
+    let plans = plan_check_commands(&project);
+    let mut steps = Vec::with_capacity(plans.len());
+
+    for plan in &plans {
+        let output = Command::new(&plan.program)
+            .args(&plan.args)
+            .current_dir(&plan.working_dir)
+            .output()
+            .map_err(|err| {
+                ForgeError::tooling(
+                    777,
+                    format!(
+                        "failed to launch `{}` for `forge check` step `{}`",
+                        plan.program, plan.name
+                    ),
+                )
+                .with_context(plan.working_dir.display().to_string())
+                .with_source(err)
+            })?;
+
+        let exit_code = output.status.code().unwrap_or(1);
+        let success = output.status.success();
+        steps.push(CheckStepReport {
+            name: plan.name.clone(),
+            command: plan.command_line(),
+            success,
+            exit_code,
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        });
+    }
+
+    let success = steps.iter().all(|step| step.success);
+    let exit_code = steps
+        .iter()
+        .find(|step| !step.success)
+        .map_or(0, |step| step.exit_code);
+
+    Ok(CheckReport {
+        project_kind: project.kind,
+        execution_plane: project.execution_plane,
+        project_name: project.project_name,
+        project_dir: project.root_dir.display().to_string(),
+        manifest_path: project.manifest_path.display().to_string(),
+        success,
+        exit_code,
+        steps,
+    })
+}
+
+/// Formats a [`CheckReport`] for human-readable terminal output.
+pub fn format_check_text(report: &CheckReport) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "=== FORGE Check ===");
+    let _ = writeln!(
+        out,
+        "{:<18} {} ({} / {})",
+        "Project:",
+        report.project_name,
+        report.project_kind.as_str(),
+        report.execution_plane.as_str()
+    );
+    let _ = writeln!(out, "{:<18} {}", "Directory:", report.project_dir);
+    let _ = writeln!(
+        out,
+        "{:<18} {} (exit code {})",
+        "Status:",
+        if report.success { "PASSED" } else { "FAILED" },
+        report.exit_code
+    );
+    let _ = writeln!(out, "Steps:");
+    for step in &report.steps {
+        let _ = writeln!(
+            out,
+            "  - {:<14} {} (exit code {}) — {}",
+            step.name,
+            if step.success { "PASSED" } else { "FAILED" },
+            step.exit_code,
+            step.command.join(" ")
+        );
+        if !step.success && !step.stderr.trim().is_empty() {
+            let _ = writeln!(out, "    stderr: {}", step.stderr.trim());
+        }
+    }
+    out
 }
 
 /// Detects the project at `options.path`, executes the native or managed build, and
@@ -723,6 +928,19 @@ mod tests {
         assert_eq!(rust_test.args, vec!["test"]);
         assert_eq!(rust_test.profile, "debug");
 
+        let rust_checks = plan_check_commands(&rust_project);
+        assert_eq!(rust_checks.len(), 2);
+        assert_eq!(rust_checks[0].name, "fmt");
+        assert_eq!(
+            rust_checks[0].command_line(),
+            vec!["cargo", "fmt", "--check"]
+        );
+        assert_eq!(rust_checks[1].name, "clippy");
+        assert_eq!(
+            rust_checks[1].command_line(),
+            vec!["cargo", "clippy", "--all-targets", "--", "-D", "warnings"]
+        );
+
         let cs_dir = temp_dir("dotnet_detect")?;
         fs::write(
             cs_dir.join("HelloApp.csproj"),
@@ -764,6 +982,22 @@ mod tests {
             ]
         );
         assert_eq!(cs_test.profile, "debug");
+
+        let cs_checks = plan_check_commands(&cs_project);
+        assert_eq!(cs_checks.len(), 1);
+        assert_eq!(cs_checks[0].name, "dotnet-build");
+        assert_eq!(
+            cs_checks[0].command_line(),
+            vec![
+                "dotnet",
+                "build",
+                "HelloApp.csproj",
+                "--no-incremental",
+                "--warnaserror",
+                "--nologo",
+                "-p:RestoreIgnoreFailedSources=true"
+            ]
+        );
 
         let _ = fs::remove_dir_all(&rust_dir);
         let _ = fs::remove_dir_all(&cs_dir);

@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use forge_cli::{
-    BuildReport, CompatReport, DoctorReport, InspectReport, ProjectKind, RunReport, ScaffoldReport,
-    TemplateListReport, TestReport,
+    BenchReport, BuildReport, CheckReport, CompatReport, DoctorReport, InspectReport, ProjectKind,
+    RunReport, ScaffoldReport, TemplateListReport, TestReport,
 };
 use forge_foundation::{CompatibilityLevel, ExecutionPlane};
 
@@ -342,6 +342,11 @@ fn cli_native_service_and_native_web_compile_offline() -> Result<(), Box<dyn Err
     assert_eq!(svc_report.template, "native-service");
     assert_eq!(svc_report.execution_plane, ExecutionPlane::RustNative);
     assert_eq!(svc_report.project_name, "demo-service");
+    let svc_main_rs = fs::read_to_string(svc_dir.join("src").join("main.rs"))?;
+    assert!(svc_main_rs.contains("OptionsMonitor"));
+    assert!(svc_main_rs.contains("SupervisedHostBuilder"));
+    assert!(svc_main_rs.contains("RestartPolicy"));
+    assert!(svc_main_rs.contains("format_json_log_line"));
     verify_offline_cargo_check(&svc_dir, &repo_root, &shared_target)?;
 
     // 2. native-web
@@ -593,12 +598,26 @@ fn cli_help_and_unknown_project_errors_for_build_and_test() -> Result<(), Box<dy
     let help_out = run_forge(&["--help"])?;
     assert_success("forge --help", &help_out);
     let help_text = String::from_utf8_lossy(&help_out.stdout);
-    for cmd in ["doctor", "compat", "new", "build", "test", "inspect", "run"] {
+    for cmd in [
+        "doctor", "compat", "new", "build", "test", "check", "bench", "inspect", "run", "help",
+    ] {
         assert!(
             help_text.contains(cmd),
             "expected `{cmd}` in `forge --help` output:\n{help_text}"
         );
     }
+
+    let check_help = run_forge(&["check", "--help"])?;
+    assert_success("forge check --help", &check_help);
+    assert!(String::from_utf8_lossy(&check_help.stdout).contains("forge check"));
+
+    let bench_help = run_forge(&["bench", "--help"])?;
+    assert_success("forge bench --help", &bench_help);
+    let bench_help_text = String::from_utf8_lossy(&bench_help.stdout);
+    assert!(bench_help_text.contains("--smoke"));
+    assert!(bench_help_text.contains("--filter"));
+    assert!(bench_help_text.contains("--warmup"));
+    assert!(bench_help_text.contains("--iterations"));
 
     // 2. Unknown project directory fails cleanly with structured ForgeError.
     let tmp = TempDir::new("workflows_unknown")?;
@@ -612,6 +631,10 @@ fn cli_help_and_unknown_project_errors_for_build_and_test() -> Result<(), Box<dy
     let unknown_test = run_forge(&["test", "--path", &empty_str, "--json"])?;
     assert!(!unknown_test.status.success());
     assert!(String::from_utf8_lossy(&unknown_test.stderr).contains("FORGE-TOOL-"));
+
+    let unknown_check = run_forge(&["check", "--path", &empty_str, "--json"])?;
+    assert!(!unknown_check.status.success());
+    assert!(String::from_utf8_lossy(&unknown_check.stderr).contains("FORGE-TOOL-"));
     Ok(())
 }
 
@@ -709,5 +732,133 @@ fn cli_build_and_test_workflows_managed_and_native_end_to_end() -> Result<(), Bo
     assert!(text_out_str.contains("=== FORGE Test ==="));
     assert!(text_out_str.contains("PASSED"));
 
+    Ok(())
+}
+
+#[test]
+fn cli_check_workflow_verifies_rust_and_managed_projects_end_to_end() -> Result<(), Box<dyn Error>>
+{
+    let tmp = TempDir::new("check_workflows")?;
+
+    // 1. Cleanly formatted Rust-native project passes `forge check --json` and text mode.
+    let rust_dir = tmp.path().join("check-native");
+    fs::create_dir_all(rust_dir.join("src"))?;
+    fs::write(
+        rust_dir.join("Cargo.toml"),
+        "[workspace]\n\n[package]\nname = \"check-native\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )?;
+    fs::write(
+        rust_dir.join("src").join("main.rs"),
+        "fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n\nfn main() {\n    let _ = add(20, 22);\n}\n",
+    )?;
+    let rust_str = rust_dir.to_string_lossy().into_owned();
+
+    let rust_check_out = Command::new(forge_bin())
+        .args(["check", "--path", &rust_str, "--json"])
+        .env("CARGO_NET_OFFLINE", "true")
+        .env_remove("CARGO_TARGET_DIR")
+        .output()?;
+    assert_success("forge check rust-native --json", &rust_check_out);
+    let rust_report: CheckReport = serde_json::from_slice(&rust_check_out.stdout)?;
+    assert_eq!(rust_report.project_kind, ProjectKind::RustNative);
+    assert_eq!(rust_report.execution_plane, ExecutionPlane::RustNative);
+    assert!(rust_report.success);
+    assert_eq!(rust_report.exit_code, 0);
+    assert_eq!(rust_report.steps.len(), 2);
+    assert_eq!(rust_report.steps[0].name, "fmt");
+    assert!(rust_report.steps[0].success);
+    assert_eq!(rust_report.steps[1].name, "clippy");
+    assert!(rust_report.steps[1].success);
+
+    let rust_check_text = Command::new(forge_bin())
+        .args(["check", "--path", &rust_str])
+        .env("CARGO_NET_OFFLINE", "true")
+        .env_remove("CARGO_TARGET_DIR")
+        .output()?;
+    assert_success("forge check rust-native text", &rust_check_text);
+    let text_str = String::from_utf8_lossy(&rust_check_text.stdout);
+    assert!(text_str.contains("=== FORGE Check ==="));
+    assert!(text_str.contains("PASSED"));
+
+    // 2. Unformatted Rust-native project reports fmt failure cleanly with non-zero exit code.
+    fs::write(
+        rust_dir.join("src").join("main.rs"),
+        "fn main(){let _=1+2;}\n",
+    )?;
+    let bad_fmt_out = Command::new(forge_bin())
+        .args(["check", "--path", &rust_str, "--json"])
+        .env("CARGO_NET_OFFLINE", "true")
+        .env_remove("CARGO_TARGET_DIR")
+        .output()?;
+    assert!(!bad_fmt_out.status.success());
+    let bad_fmt_report: CheckReport = serde_json::from_slice(&bad_fmt_out.stdout)?;
+    assert!(!bad_fmt_report.success);
+    assert_ne!(bad_fmt_report.exit_code, 0);
+    assert!(!bad_fmt_report.steps[0].success);
+
+    // 3. Managed .NET project passes `forge check --json` (`dotnet build --no-incremental --warnaserror`).
+    let managed_dir = tmp.path().join("check-managed");
+    let managed_str = managed_dir.to_string_lossy().into_owned();
+    let scaffold_out = run_forge(&[
+        "new",
+        "managed-console",
+        &managed_str,
+        "--name",
+        "CheckManaged",
+    ])?;
+    assert_success("forge new managed-console for check", &scaffold_out);
+
+    let managed_check_out = run_forge(&["check", "--path", &managed_str, "--json"])?;
+    assert_success("forge check managed --json", &managed_check_out);
+    let managed_report: CheckReport = serde_json::from_slice(&managed_check_out.stdout)?;
+    assert_eq!(managed_report.project_kind, ProjectKind::ManagedDotnet);
+    assert_eq!(managed_report.execution_plane, ExecutionPlane::ForgeClr);
+    assert!(managed_report.success);
+    assert_eq!(managed_report.exit_code, 0);
+    assert_eq!(managed_report.steps.len(), 1);
+    assert_eq!(managed_report.steps[0].name, "dotnet-build");
+    assert!(managed_report.steps[0].success);
+    Ok(())
+}
+
+#[test]
+fn cli_bench_smoke_forwards_structured_release_results() -> Result<(), Box<dyn Error>> {
+    let repo_root = workspace_root()?;
+    let bench_out = Command::new(forge_bin())
+        .args([
+            "bench",
+            "--smoke",
+            "--filter",
+            "fib_iter",
+            "--warmup",
+            "0",
+            "--iterations",
+            "1",
+            "--json",
+        ])
+        .current_dir(&repo_root)
+        .env("CARGO_NET_OFFLINE", "true")
+        .output()?;
+    assert_success("forge bench --smoke --filter fib_iter --json", &bench_out);
+
+    let report: BenchReport = serde_json::from_slice(&bench_out.stdout)?;
+    assert!(report.success);
+    assert_eq!(report.exit_code, 0);
+    assert!(
+        report
+            .command
+            .windows(2)
+            .any(|pair| pair == ["-p", "forge-bench"])
+    );
+    let results = report
+        .results
+        .as_ref()
+        .ok_or("expected parsed forge-bench JSON results")?;
+    assert_eq!(results["build_profile"], "release");
+    let kernels = results["kernels"]
+        .as_array()
+        .ok_or("expected kernels array in forge-bench JSON")?;
+    assert_eq!(kernels.len(), 1);
+    assert_eq!(kernels[0]["name"], "fib_iter");
     Ok(())
 }

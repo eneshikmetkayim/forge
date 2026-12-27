@@ -485,13 +485,23 @@ pub struct MediaTypeObject {
     pub schema: SchemaObject,
 }
 
+/// `additionalProperties` constraint on an `"object"` [`SchemaObject`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum AdditionalProperties {
+    /// Boolean flag (`true` allows extra keys, `false` rejects unknown keys).
+    Allowed(bool),
+    /// Schema that every additional property value must satisfy.
+    Schema(Box<SchemaObject>),
+}
+
 /// JSON Schema 2020-12 / `OpenAPI` 3.1.0 schema object.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SchemaObject {
     /// JSON Reference pointer (for example `#/components/schemas/EchoRequest`).
     #[serde(rename = "$ref", default, skip_serializing_if = "Option::is_none")]
     pub reference: Option<String>,
-    /// JSON primitive/container type (`"string"`, `"integer"`, `"number"`, `"boolean"`, `"array"`, `"object"`).
+    /// JSON primitive/container type (`"string"`, `"integer"`, `"number"`, `"boolean"`, `"null"`, `"array"`, `"object"`).
     #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
     pub schema_type: Option<String>,
     /// Optional schema format hint (for example `"int64"`, `"uint64"`, `"uuid"`).
@@ -506,9 +516,37 @@ pub struct SchemaObject {
     /// Required property names for `"object"` schemas.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub required: Vec<String>,
+    /// Policy or schema applied to object properties not listed in [`Self::properties`].
+    #[serde(
+        rename = "additionalProperties",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub additional_properties: Option<AdditionalProperties>,
     /// Element schema for `"array"` schemas.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub items: Option<Box<Self>>,
+    /// Minimum Unicode scalar length for `"string"` schemas.
+    #[serde(rename = "minLength", default, skip_serializing_if = "Option::is_none")]
+    pub min_length: Option<usize>,
+    /// Maximum Unicode scalar length for `"string"` schemas.
+    #[serde(rename = "maxLength", default, skip_serializing_if = "Option::is_none")]
+    pub max_length: Option<usize>,
+    /// Inclusive lower bound for `"integer"` or `"number"` schemas.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minimum: Option<serde_json::Number>,
+    /// Inclusive upper bound for `"integer"` or `"number"` schemas.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maximum: Option<serde_json::Number>,
+    /// Minimum item count for `"array"` schemas.
+    #[serde(rename = "minItems", default, skip_serializing_if = "Option::is_none")]
+    pub min_items: Option<usize>,
+    /// Maximum item count for `"array"` schemas.
+    #[serde(rename = "maxItems", default, skip_serializing_if = "Option::is_none")]
+    pub max_items: Option<usize>,
+    /// Closed set of allowed JSON values (`enum` keyword).
+    #[serde(rename = "enum", default, skip_serializing_if = "Vec::is_empty")]
+    pub enum_values: Vec<serde_json::Value>,
 }
 
 impl SchemaObject {
@@ -540,6 +578,14 @@ impl SchemaObject {
     pub fn boolean() -> Self {
         Self {
             schema_type: Some("boolean".to_owned()),
+            ..Self::default()
+        }
+    }
+
+    /// Creates a `"null"` schema.
+    pub fn null() -> Self {
+        Self {
+            schema_type: Some("null".to_owned()),
             ..Self::default()
         }
     }
@@ -591,6 +637,108 @@ impl SchemaObject {
             self.required.push(prop_name.clone());
         }
         self.properties.insert(prop_name, schema);
+        self
+    }
+
+    /// Sets whether unlisted properties are allowed on an `"object"` schema.
+    #[must_use]
+    pub fn with_additional_properties(mut self, allowed: bool) -> Self {
+        self.additional_properties = Some(AdditionalProperties::Allowed(allowed));
+        self
+    }
+
+    /// Sets a schema applied to any unlisted property values on an `"object"` schema.
+    #[must_use]
+    pub fn with_additional_properties_schema(mut self, schema: Self) -> Self {
+        self.additional_properties = Some(AdditionalProperties::Schema(Box::new(schema)));
+        self
+    }
+
+    /// Sets the minimum Unicode scalar length for a `"string"` schema.
+    #[must_use]
+    pub const fn with_min_length(mut self, min_length: usize) -> Self {
+        self.min_length = Some(min_length);
+        self
+    }
+
+    /// Sets the maximum Unicode scalar length for a `"string"` schema.
+    #[must_use]
+    pub const fn with_max_length(mut self, max_length: usize) -> Self {
+        self.max_length = Some(max_length);
+        self
+    }
+
+    /// Sets the inclusive numeric lower bound (`minimum`) from an `f64` value.
+    ///
+    /// Non-finite values (`NaN`, `±inf`) are ignored.
+    #[must_use]
+    pub fn with_minimum(mut self, minimum: f64) -> Self {
+        if let Some(num) = serde_json::Number::from_f64(minimum) {
+            self.minimum = Some(num);
+        }
+        self
+    }
+
+    /// Sets the inclusive numeric lower bound (`minimum`) from an exact `i64`.
+    #[must_use]
+    pub fn with_minimum_int(mut self, minimum: i64) -> Self {
+        self.minimum = Some(serde_json::Number::from(minimum));
+        self
+    }
+
+    /// Sets the inclusive numeric upper bound (`maximum`) from an `f64` value.
+    ///
+    /// Non-finite values (`NaN`, `±inf`) are ignored.
+    #[must_use]
+    pub fn with_maximum(mut self, maximum: f64) -> Self {
+        if let Some(num) = serde_json::Number::from_f64(maximum) {
+            self.maximum = Some(num);
+        }
+        self
+    }
+
+    /// Sets the inclusive numeric upper bound (`maximum`) from an exact `i64`.
+    #[must_use]
+    pub fn with_maximum_int(mut self, maximum: i64) -> Self {
+        self.maximum = Some(serde_json::Number::from(maximum));
+        self
+    }
+
+    /// Sets the minimum element count (`minItems`) for an `"array"` schema.
+    #[must_use]
+    pub const fn with_min_items(mut self, min_items: usize) -> Self {
+        self.min_items = Some(min_items);
+        self
+    }
+
+    /// Sets the maximum element count (`maxItems`) for an `"array"` schema.
+    #[must_use]
+    pub const fn with_max_items(mut self, max_items: usize) -> Self {
+        self.max_items = Some(max_items);
+        self
+    }
+
+    /// Sets the allowed `enum` values for this schema.
+    #[must_use]
+    pub fn with_enum<I>(mut self, values: I) -> Self
+    where
+        I: IntoIterator<Item = serde_json::Value>,
+    {
+        self.enum_values = values.into_iter().collect();
+        self
+    }
+
+    /// Convenience helper setting string `enum` values for this schema.
+    #[must_use]
+    pub fn with_enum_strings<I, S>(mut self, values: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.enum_values = values
+            .into_iter()
+            .map(|v| serde_json::Value::String(v.into()))
+            .collect();
         self
     }
 }

@@ -43,16 +43,23 @@
 
 pub mod builder;
 pub mod model;
+pub mod validator;
 
 use forge_foundation::{ErrorCode, ErrorDomain};
 
 pub use builder::OpenApiBuilder;
 pub use model::{
-    ComponentsObject, HttpMethod, InfoObject, MEDIA_TYPE_JSON, MEDIA_TYPE_PROBLEM_JSON,
-    MediaTypeObject, OPENAPI_VERSION, OpenApiDocument, OperationObject, ParameterLocation,
-    ParameterObject, PathItemObject, RequestBodyObject, ResponseObject, SchemaObject,
-    SecurityRequirement, SecurityScheme, ServerObject,
+    AdditionalProperties, ComponentsObject, HttpMethod, InfoObject, MEDIA_TYPE_JSON,
+    MEDIA_TYPE_PROBLEM_JSON, MediaTypeObject, OPENAPI_VERSION, OpenApiDocument, OperationObject,
+    ParameterLocation, ParameterObject, PathItemObject, RequestBodyObject, ResponseObject,
+    SchemaObject, SecurityRequirement, SecurityScheme, ServerObject,
 };
+pub use validator::{
+    DocumentIssue, SchemaValidator, ValidationIssue, append_json_pointer, validate_document,
+};
+
+/// Type alias for [`SchemaObject`] matching JSON Schema / `OpenAPI` 3.1 terminology.
+pub type Schema = SchemaObject;
 
 /// Error code for `OpenAPI` document JSON serialization failures.
 pub const ERR_OPENAPI_SERIALIZE: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 1300);
@@ -159,6 +166,7 @@ mod tests {
     #[test]
     fn emits_valid_openapi_3_1_0_json_with_paths_schemas_and_security_schemes() -> Result<()> {
         let doc = build_sample_doc();
+        assert!(validate_document(&doc).is_ok());
         let pretty = doc.to_json_pretty()?;
         let parsed: Value = serde_json::from_str(&pretty).map_err(|err| {
             ForgeError::new(ERR_OPENAPI_SERIALIZE, "failed to parse generated JSON")
