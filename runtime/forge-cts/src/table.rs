@@ -1944,6 +1944,7 @@ impl TypeTable {
             | TypeId::TCP_LISTENER
             | TypeId::TCP_CLIENT
             | TypeId::JSON_DOCUMENT
+            | TypeId::UTF8_JSON_WRITER
             | TypeId::HASH_ALGORITHM
             | TypeId::KEYED_HASH_ALGORITHM
             | TypeId::HMAC
@@ -3676,7 +3677,7 @@ impl TypeTable {
                 "MissingMethodException",
                 0x0000_0001,
                 Some(TypeId::SYSTEM_EXCEPTION),
-                exception_fields,
+                exception_fields.clone(),
             ),
             make_builtin(
                 TypeId::URI,
@@ -3868,6 +3869,134 @@ impl TypeTable {
                 "IEqualityComparer`1",
                 TYPE_ATTR_INTERFACE | 0x0000_0081,
                 None,
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::XML_EXCEPTION,
+                "System.Xml",
+                "XmlException",
+                0x0000_0001,
+                Some(TypeId::SYSTEM_EXCEPTION),
+                exception_fields.clone(),
+            ),
+            make_builtin(
+                TypeId::XOBJECT,
+                "System.Xml.Linq",
+                "XObject",
+                0x0000_0081,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::XNODE,
+                "System.Xml.Linq",
+                "XNode",
+                0x0000_0081,
+                Some(TypeId::XOBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::XCONTAINER,
+                "System.Xml.Linq",
+                "XContainer",
+                0x0000_0081,
+                Some(TypeId::XNODE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::XELEMENT,
+                "System.Xml.Linq",
+                "XElement",
+                0x0000_0001,
+                Some(TypeId::XCONTAINER),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::XDOCUMENT,
+                "System.Xml.Linq",
+                "XDocument",
+                0x0000_0001,
+                Some(TypeId::XCONTAINER),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::XATTRIBUTE,
+                "System.Xml.Linq",
+                "XAttribute",
+                0x0000_0001,
+                Some(TypeId::XOBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::XNAME,
+                "System.Xml.Linq",
+                "XName",
+                0x0000_0101,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::XDECLARATION,
+                "System.Xml.Linq",
+                "XDeclaration",
+                0x0000_0001,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::JSON_SERIALIZER_OPTIONS,
+                "System.Text.Json",
+                "JsonSerializerOptions",
+                0x0000_0101,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::JSON_NAMING_POLICY,
+                "System.Text.Json",
+                "JsonNamingPolicy",
+                0x0000_0081,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::JSON_WRITER_OPTIONS,
+                "System.Text.Json",
+                "JsonWriterOptions",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::UTF8_JSON_WRITER,
+                "System.Text.Json",
+                "Utf8JsonWriter",
+                0x0000_0101,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::JSON_PROPERTY_NAME_ATTRIBUTE,
+                "System.Text.Json.Serialization",
+                "JsonPropertyNameAttribute",
+                0x0000_0101,
+                Some(TypeId::ATTRIBUTE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::JSON_IGNORE_ATTRIBUTE,
+                "System.Text.Json.Serialization",
+                "JsonIgnoreAttribute",
+                0x0000_0101,
+                Some(TypeId::ATTRIBUTE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::PRIORITY_QUEUE,
+                "System.Collections.Generic",
+                "PriorityQueue`2",
+                0x0000_0001,
+                Some(TypeId::OBJECT),
                 FieldLayout::new(),
             ),
         ];
@@ -4151,6 +4280,26 @@ fn builtin_type_id_by_name(namespace: &str, name: &str) -> Option<TypeId> {
         ("System.Collections.Generic", "IEqualityComparer`1") => {
             Some(TypeId::IEQUALITY_COMPARER_OF_T)
         }
+        ("System.Xml", "XmlException") => Some(TypeId::XML_EXCEPTION),
+        ("System.Xml.Linq", "XObject") => Some(TypeId::XOBJECT),
+        ("System.Xml.Linq", "XNode") => Some(TypeId::XNODE),
+        ("System.Xml.Linq", "XContainer") => Some(TypeId::XCONTAINER),
+        ("System.Xml.Linq", "XElement") => Some(TypeId::XELEMENT),
+        ("System.Xml.Linq", "XDocument") => Some(TypeId::XDOCUMENT),
+        ("System.Xml.Linq", "XAttribute") => Some(TypeId::XATTRIBUTE),
+        ("System.Xml.Linq", "XName") => Some(TypeId::XNAME),
+        ("System.Xml.Linq", "XDeclaration") => Some(TypeId::XDECLARATION),
+        ("System.Text.Json", "JsonSerializerOptions") => Some(TypeId::JSON_SERIALIZER_OPTIONS),
+        ("System.Text.Json", "JsonNamingPolicy") => Some(TypeId::JSON_NAMING_POLICY),
+        ("System.Text.Json", "JsonWriterOptions") => Some(TypeId::JSON_WRITER_OPTIONS),
+        ("System.Text.Json", "Utf8JsonWriter") => Some(TypeId::UTF8_JSON_WRITER),
+        ("System.Text.Json.Serialization", "JsonPropertyNameAttribute") => {
+            Some(TypeId::JSON_PROPERTY_NAME_ATTRIBUTE)
+        }
+        ("System.Text.Json.Serialization", "JsonIgnoreAttribute") => {
+            Some(TypeId::JSON_IGNORE_ATTRIBUTE)
+        }
+        ("System.Collections.Generic", "PriorityQueue`2") => Some(TypeId::PRIORITY_QUEUE),
         _ => None,
     }
 }

@@ -26,12 +26,13 @@ use forge_corelib::{
     dispatch_kvp_instance, dispatch_kvp_newobj, dispatch_list_method, dispatch_list_newobj,
     dispatch_memory_extensions_generic, dispatch_memory_extensions_static, dispatch_newobj,
     dispatch_nullable_helper_generic, dispatch_nullable_instance, dispatch_nullable_newobj,
-    dispatch_nullable_static, dispatch_queue_method, dispatch_queue_newobj,
-    dispatch_reflection_instance, dispatch_reflection_static, dispatch_span_enumerator_instance,
-    dispatch_span_instance, dispatch_span_newobj, dispatch_span_static, dispatch_stack_method,
-    dispatch_stack_newobj, dispatch_static_method, dispatch_string_comparer_instance,
-    dispatch_task_awaiter_instance, dispatch_task_generic_static, dispatch_task_of_t_instance,
-    dispatch_value_task_of_t_ctor, dispose_managed_stream_object, find_concurrent_dict_key,
+    dispatch_nullable_static, dispatch_priority_queue_method, dispatch_priority_queue_newobj,
+    dispatch_queue_method, dispatch_queue_newobj, dispatch_reflection_instance,
+    dispatch_reflection_static, dispatch_span_enumerator_instance, dispatch_span_instance,
+    dispatch_span_newobj, dispatch_span_static, dispatch_stack_method, dispatch_stack_newobj,
+    dispatch_static_method, dispatch_string_comparer_instance, dispatch_task_awaiter_instance,
+    dispatch_task_generic_static, dispatch_task_of_t_instance, dispatch_value_task_of_t_ctor,
+    dispose_managed_stream_object, dispose_utf8_json_writer, find_concurrent_dict_key,
     format_boxed_value, format_datetime, format_guid, format_timespan, inspect_cancellation_token,
     managed_value_hash_code, managed_values_equal_with_types,
 };
@@ -2952,6 +2953,19 @@ impl<'a, 'b> StepExec<'a, 'b> {
                             }
                         }
 
+                        if self.state.types.get(owner_type_id)?.generic_def
+                            == Some(TypeId::PRIORITY_QUEUE)
+                            && member_ref.name == ".ctor"
+                        {
+                            let core_args = pop_core_args(call_stack, sig.params.len())?;
+                            let outcome = self.run_corelib(call_stack, |ctx| {
+                                dispatch_priority_queue_newobj(ctx, owner_type_id, &sig, &core_args)
+                            })?;
+                            if self.apply_corelib_outcome(call_stack, outcome)? {
+                                return Ok(());
+                            }
+                        }
+
                         if matches!(
                             self.state.types.get(owner_type_id)?.generic_def,
                             Some(TypeId::SPAN_OF_T | TypeId::READONLY_SPAN_OF_T)
@@ -4697,11 +4711,12 @@ impl<'a, 'b> StepExec<'a, 'b> {
                         let target_ty = method_args.first().cloned().unwrap_or(ElementType::Object);
                         let core_args = pop_core_args(call_stack, sig.params.len())?;
                         let val_arg = core_args.first().copied().unwrap_or(CoreValue::Null);
+                        let opts_arg = core_args.get(1).copied();
                         let metadata = self.metadatas[asm_idx];
                         let outcome =
                             self.run_corelib_with_reflection(call_stack, |ctx, reflection| {
                                 dispatch_json_serialize(
-                                    ctx, reflection, metadata, &target_ty, val_arg,
+                                    ctx, reflection, metadata, &target_ty, val_arg, opts_arg,
                                 )
                             })?;
                         self.apply_corelib_outcome(call_stack, outcome)
@@ -4711,7 +4726,12 @@ impl<'a, 'b> StepExec<'a, 'b> {
                         let target_ty = method_args.first().cloned().unwrap_or(ElementType::Object);
                         let core_args = pop_core_args(call_stack, sig.params.len())?;
                         let json_arg = core_args.first().copied().unwrap_or(CoreValue::Null);
-                        let extra_roots: Vec<GcRef> = json_arg.as_gc_ref().into_iter().collect();
+                        let opts_arg = core_args.get(1).copied();
+                        let mut extra_roots: Vec<GcRef> =
+                            json_arg.as_gc_ref().into_iter().collect();
+                        if let Some(r) = opts_arg.and_then(CoreValue::as_gc_ref) {
+                            extra_roots.push(r);
+                        }
                         self.maybe_collect_garbage(call_stack, &extra_roots)?;
                         let outcome = dispatch_json_deserialize(
                             &mut self.state.heap,
@@ -4720,6 +4740,7 @@ impl<'a, 'b> StepExec<'a, 'b> {
                             self.metadatas[asm_idx],
                             &target_ty,
                             json_arg,
+                            opts_arg,
                         )?;
                         self.apply_corelib_outcome(call_stack, outcome)
                     }
@@ -6379,6 +6400,32 @@ impl<'a, 'b> StepExec<'a, 'b> {
                         ctx,
                         member_ref.name,
                         &elem_ty,
+                        &sig,
+                        receiver,
+                        &core_args,
+                    )
+                })?;
+                if self.apply_corelib_outcome(call_stack, outcome)? {
+                    return Ok(());
+                }
+            }
+
+            if self.state.types.get(owner_type_id)?.generic_def == Some(TypeId::PRIORITY_QUEUE) {
+                let (elem_ty, prio_ty) = {
+                    let gargs = &self.state.types.get(owner_type_id)?.generic_type_args;
+                    (
+                        gargs.first().cloned().unwrap_or(ElementType::Object),
+                        gargs.get(1).cloned().unwrap_or(ElementType::I4),
+                    )
+                };
+                let (receiver, core_args) =
+                    pop_core_receiver_and_args(call_stack, sig.params.len())?;
+                let outcome = self.run_corelib(call_stack, |ctx| {
+                    dispatch_priority_queue_method(
+                        ctx,
+                        member_ref.name,
+                        &elem_ty,
+                        &prio_ty,
                         &sig,
                         receiver,
                         &core_args,
@@ -8067,6 +8114,14 @@ impl<'a, 'b> StepExec<'a, 'b> {
             {
                 let core_args = try_pop_core_args(call_stack, sig.params.len())?;
                 let val_arg = core_args.first().copied().unwrap_or(CoreValue::Null);
+                let opts_arg = core_args.iter().skip(1).copied().find(|arg| {
+                    arg.as_gc_ref().is_some_and(|r| {
+                        matches!(
+                            self.state.heap.get(r),
+                            Ok(HeapObject::JsonSerializerOptions { .. })
+                        )
+                    })
+                });
                 let metadata = self.metadatas[asm_idx];
                 let outcome = self.run_corelib_with_reflection(call_stack, |ctx, reflection| {
                     dispatch_json_serialize(
@@ -8075,6 +8130,7 @@ impl<'a, 'b> StepExec<'a, 'b> {
                         metadata,
                         &ElementType::Object,
                         val_arg,
+                        opts_arg,
                     )
                 })?;
                 if self.apply_corelib_outcome(call_stack, outcome)? {
@@ -9464,6 +9520,10 @@ impl<'a, 'b> StepExec<'a, 'b> {
                         }
                         TypeId::JSON_DOCUMENT_OPTIONS => {
                             return Ok(Value::Null);
+                        }
+                        TypeId::JSON_WRITER_OPTIONS => {
+                            let r = self.state.heap.alloc_json_writer_options(false)?;
+                            return Ok(Value::ObjectRef(r));
                         }
                         TypeId::DEFAULT_INTERPOLATED_STRING_HANDLER => {
                             let r = self.state.heap.alloc_interpolated_string_handler(0)?;
@@ -11319,6 +11379,12 @@ impl<'a, 'b> StepExec<'a, 'b> {
                     {
                         *disposed = true;
                     }
+                    Ok(true)
+                }
+                HeapObject::Utf8JsonWriter { .. } => {
+                    let outcome = self
+                        .run_corelib(call_stack, |ctx| dispose_utf8_json_writer(ctx, recv_ref))?;
+                    let _ = self.apply_corelib_outcome(call_stack, outcome)?;
                     Ok(true)
                 }
                 HeapObject::Sha256 { .. } => {

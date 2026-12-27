@@ -76,6 +76,7 @@ mod string_builder;
 mod string_comparer;
 mod task;
 mod uri;
+mod xml;
 
 #[cfg(test)]
 mod tests;
@@ -94,8 +95,8 @@ pub use collections::{
     HashSetBulkOp, apply_hash_set_bulk_op, dispatch_concurrent_dict_get_enumerator,
     dispatch_concurrent_dict_keys_or_values, dispatch_concurrent_dict_method,
     dispatch_concurrent_dict_newobj, dispatch_hash_set_method, dispatch_hash_set_newobj,
-    dispatch_queue_method, dispatch_queue_newobj, dispatch_stack_method, dispatch_stack_newobj,
-    find_concurrent_dict_key,
+    dispatch_priority_queue_method, dispatch_priority_queue_newobj, dispatch_queue_method,
+    dispatch_queue_newobj, dispatch_stack_method, dispatch_stack_newobj, find_concurrent_dict_key,
 };
 pub use compression::{
     crc32, deflate_raw, dispatch_compression_stream_newobj, gzip_compress, gzip_decompress,
@@ -120,7 +121,7 @@ pub use http::{dispatch_http_client_instance, dispatch_http_content_instance};
 pub use interpolated::{
     apply_alignment, dispatch_interpolated_append_generic, format_value_with_spec,
 };
-pub use json::{dispatch_json_deserialize, dispatch_json_serialize};
+pub use json::{dispatch_json_deserialize, dispatch_json_serialize, dispose_utf8_json_writer};
 pub use nullable::{
     dispatch_equality_comparer, dispatch_nullable_helper_generic, dispatch_nullable_instance,
     dispatch_nullable_newobj, dispatch_nullable_static, is_null_nullable,
@@ -817,6 +818,15 @@ pub fn dispatch_newobj(
             sig,
             args,
         ),
+        ("System.Xml.Linq", "XAttribute") => xml::dispatch_xattribute_ctor(ctx, sig, args),
+        ("System.Xml.Linq", "XElement") => xml::dispatch_xelement_ctor(ctx, sig, args),
+        ("System.Xml.Linq", "XDocument") => xml::dispatch_xdocument_ctor(ctx, sig, args),
+        ("System.Text.Json", "JsonSerializerOptions") => {
+            json::dispatch_json_serializer_options_ctor(ctx, sig, args)
+        }
+        ("System.Text.Json", "Utf8JsonWriter") => {
+            json::dispatch_utf8_json_writer_ctor(ctx, sig, args)
+        }
         _ => Ok(CoreLibOutcome::NotHandled),
     }
 }
@@ -969,6 +979,14 @@ pub fn dispatch_instance_method(
                 CoreValue::ObjectRef(r)
                     if matches!(
                         ctx.heap.get(r)?,
+                        forge_gc::HeapObject::Utf8JsonWriter { .. }
+                    ) =>
+                {
+                    dispose_utf8_json_writer(ctx, r)
+                }
+                CoreValue::ObjectRef(r)
+                    if matches!(
+                        ctx.heap.get(r)?,
                         forge_gc::HeapObject::Sha256 { .. }
                             | forge_gc::HeapObject::HmacSha256 { .. }
                             | forge_gc::HeapObject::RandomNumberGenerator { .. }
@@ -1050,6 +1068,27 @@ pub fn dispatch_instance_method(
         }
         ("System.Text.Json", "JsonElement+ObjectEnumerator") => {
             json::dispatch_json_object_enumerator_instance(ctx, method_name, sig, receiver)
+        }
+        ("System.Text.Json", "JsonSerializerOptions") => {
+            json::dispatch_json_serializer_options_instance(ctx, method_name, sig, receiver, args)
+        }
+        ("System.Text.Json", "JsonNamingPolicy") => {
+            json::dispatch_json_naming_policy_instance(ctx, method_name, sig, receiver, args)
+        }
+        ("System.Text.Json", "JsonWriterOptions") => {
+            json::dispatch_json_writer_options_instance(ctx, method_name, sig, receiver, args)
+        }
+        ("System.Text.Json", "Utf8JsonWriter") => {
+            json::dispatch_utf8_json_writer_instance(ctx, method_name, sig, receiver, args)
+        }
+        ("System.Xml.Linq", "XName") => {
+            xml::dispatch_xname_instance(ctx, method_name, sig, receiver, args)
+        }
+        ("System.Xml.Linq", "XAttribute") => {
+            xml::dispatch_xattribute_instance(ctx, method_name, sig, receiver, args)
+        }
+        ("System.Xml.Linq", "XElement" | "XDocument" | "XContainer" | "XNode" | "XObject") => {
+            xml::dispatch_xcontainer_or_element_instance(ctx, method_name, sig, receiver, args)
         }
         (
             "System.Security.Cryptography",
@@ -1271,6 +1310,19 @@ pub fn dispatch_static_method(
         ("System.Numerics", "BigInteger") => bigint::dispatch_static(ctx, method_name, sig, args),
         ("System.Text.Json", "JsonDocument") => {
             json::dispatch_json_document_static(ctx, method_name, sig, args)
+        }
+        ("System.Text.Json", "JsonNamingPolicy") => {
+            json::dispatch_json_naming_policy_static(ctx, method_name, sig)
+        }
+        ("System.Xml.Linq", "XName") => xml::dispatch_xname_static(ctx, method_name, sig, args),
+        ("System.Xml.Linq", "XAttribute") => {
+            xml::dispatch_xattribute_static(ctx, method_name, sig, args)
+        }
+        ("System.Xml.Linq", "XElement") => {
+            xml::dispatch_xelement_static(ctx, method_name, sig, args)
+        }
+        ("System.Xml.Linq", "XDocument") => {
+            xml::dispatch_xdocument_static(ctx, method_name, sig, args)
         }
         ("System.Security.Cryptography", "SHA256") => {
             crypto::dispatch_sha256_static(ctx, method_name, sig, args)

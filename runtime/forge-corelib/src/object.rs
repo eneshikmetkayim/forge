@@ -16,6 +16,7 @@ use crate::net::{format_ip_address, format_ip_endpoint, ip_addresses_equal, ip_e
 use crate::nullable::format_nullable_inner;
 use crate::span::format_span_to_string;
 use crate::uri::uris_equal;
+use crate::xml::{format_xml_object_to_string, xml_names_equal};
 use crate::{CoreLibContext, CoreLibOutcome, CoreValue, require_arg};
 
 /// Formats a boxed primitive [`ManagedValue`] according to `.NET 10` `ToString()` conventions.
@@ -102,6 +103,7 @@ pub fn default_object_to_string(ctx: &mut CoreLibContext<'_>, receiver: GcRef) -
         | HeapObject::Queue { type_id, .. }
         | HeapObject::Stack { type_id, .. }
         | HeapObject::ConcurrentDictionary { type_id, .. }
+        | HeapObject::PriorityQueue { type_id, .. }
         | HeapObject::Task { type_id, .. }
         | HeapObject::Enumerator { type_id, .. }
         | HeapObject::LinqSequence { type_id, .. } => ctx.types.get(*type_id)?.full_name.clone(),
@@ -222,6 +224,18 @@ pub fn default_object_to_string(ctx: &mut CoreLibContext<'_>, receiver: GcRef) -
                 String::from("System.OrdinalCaseSensitiveComparer")
             }
         },
+        HeapObject::XmlName { .. }
+        | HeapObject::XmlAttribute { .. }
+        | HeapObject::XmlElement { .. }
+        | HeapObject::XmlDocument { .. } => format_xml_object_to_string(ctx.heap, receiver),
+        HeapObject::JsonNamingPolicy { .. } => {
+            String::from("System.Text.Json.JsonCamelCaseNamingPolicy")
+        }
+        HeapObject::JsonSerializerOptions { .. } => {
+            String::from("System.Text.Json.JsonSerializerOptions")
+        }
+        HeapObject::JsonWriterOptions { .. } => String::from("System.Text.Json.JsonWriterOptions"),
+        HeapObject::Utf8JsonWriter { .. } => String::from("System.Text.Json.Utf8JsonWriter"),
         HeapObject::JsonProperty { name, .. }
         | HeapObject::MethodInfo { name, .. }
         | HeapObject::ConstructorInfo { name, .. }
@@ -428,6 +442,17 @@ fn managed_values_equal_impl(
                     Ok(HeapObject::StringComparer { kind: k1 }),
                     Ok(HeapObject::StringComparer { kind: k2 }),
                 ) => k1 == k2,
+                (Ok(HeapObject::XmlName { .. }), Ok(HeapObject::XmlName { .. })) => {
+                    xml_names_equal(heap, a, b)
+                }
+                (
+                    Ok(HeapObject::JsonNamingPolicy { kind: k1 }),
+                    Ok(HeapObject::JsonNamingPolicy { kind: k2 }),
+                ) => k1 == k2,
+                (
+                    Ok(HeapObject::JsonWriterOptions { indented: i1 }),
+                    Ok(HeapObject::JsonWriterOptions { indented: i2 }),
+                ) => i1 == i2,
                 (
                     Ok(HeapObject::Instance {
                         type_id: t1,

@@ -5,12 +5,15 @@
 //! - `System.Collections.Generic.Stack<T>`
 //! - `System.Collections.Concurrent.ConcurrentDictionary<TKey, TValue>`
 
+use core::cmp::Ordering;
+
 use forge_cts::default_value_for_element_type;
 use forge_eh::BuiltInExceptionKind;
 use forge_foundation::{ForgeError, Result};
 use forge_gc::{ArrayElementKind, EnumeratorKind, GcHeap, GcRef, ManagedValue, TypeId};
 use forge_metadata::{ElementType, MethodSig};
 
+use crate::enumerable::compare_managed_values;
 use crate::object::managed_values_equal_with_types;
 use crate::string_comparer::managed_values_equal_with_comparer;
 use crate::{CoreLibContext, CoreLibOutcome, CoreValue, collect_roots, require_arg};
@@ -1009,5 +1012,343 @@ pub fn dispatch_concurrent_dict_method(
             Ok(CoreLibOutcome::Returned(None))
         }
         _ => Ok(CoreLibOutcome::NotHandled),
+    }
+}
+
+// ============================================================================
+// System.Collections.Generic.PriorityQueue<TElement, TPriority> (Phase 20C)
+// ============================================================================
+
+fn compare_priorities(
+    heap: &GcHeap,
+    priority_type: &ElementType,
+    lhs: ManagedValue,
+    rhs: ManagedValue,
+) -> Result<Ordering> {
+    match (priority_type, lhs, rhs) {
+        (ElementType::U4, ManagedValue::I32(a), ManagedValue::I32(b)) => {
+            Ok(a.cast_unsigned().cmp(&b.cast_unsigned()))
+        }
+        (ElementType::U8 | ElementType::UIntPtr, ManagedValue::I64(a), ManagedValue::I64(b)) => {
+            Ok(a.cast_unsigned().cmp(&b.cast_unsigned()))
+        }
+        _ => compare_managed_values(heap, lhs, rhs),
+    }
+}
+
+fn heap_sift_up(
+    heap: &GcHeap,
+    priority_type: &ElementType,
+    nodes: &mut [(ManagedValue, ManagedValue)],
+    mut idx: usize,
+) -> Result<()> {
+    while idx > 0 {
+        let parent = (idx - 1) / 2;
+        if compare_priorities(heap, priority_type, nodes[idx].1, nodes[parent].1)? == Ordering::Less
+        {
+            nodes.swap(idx, parent);
+            idx = parent;
+        } else {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn heap_sift_down(
+    heap: &GcHeap,
+    priority_type: &ElementType,
+    nodes: &mut [(ManagedValue, ManagedValue)],
+    mut idx: usize,
+) -> Result<()> {
+    let len = nodes.len();
+    loop {
+        let left = 2 * idx + 1;
+        let right = left + 1;
+        let mut smallest = idx;
+        if left < len
+            && compare_priorities(heap, priority_type, nodes[left].1, nodes[smallest].1)?
+                == Ordering::Less
+        {
+            smallest = left;
+        }
+        if right < len
+            && compare_priorities(heap, priority_type, nodes[right].1, nodes[smallest].1)?
+                == Ordering::Less
+        {
+            smallest = right;
+        }
+        if smallest == idx {
+            break;
+        }
+        nodes.swap(idx, smallest);
+        idx = smallest;
+    }
+    Ok(())
+}
+
+/// Dispatches `newobj` targeting `System.Collections.Generic.PriorityQueue<TElement, TPriority>`.
+///
+/// # Errors
+///
+/// Returns a [`ForgeError`] if argument types mismatch or heap allocation fails.
+pub fn dispatch_priority_queue_newobj(
+    ctx: &mut CoreLibContext<'_>,
+    pq_type_id: TypeId,
+    sig: &MethodSig,
+    args: &[CoreValue],
+) -> Result<CoreLibOutcome> {
+    let roots = collect_roots(None, args);
+    match sig.params.as_slice() {
+        [] => {
+            ctx.maybe_gc(&roots)?;
+            let pq_ref = ctx.heap.alloc_priority_queue(pq_type_id, 0)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(pq_ref))))
+        }
+        [ElementType::I4] => {
+            let cap = require_arg(args, 0)?
+                .expect_i32("PriorityQueue<TElement, TPriority>..ctor(int)")?;
+            let Ok(cap_usize) = usize::try_from(cap) else {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentOutOfRangeException,
+                ));
+            };
+            ctx.maybe_gc(&roots)?;
+            let pq_ref = ctx.heap.alloc_priority_queue(pq_type_id, cap_usize)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(pq_ref))))
+        }
+        _ => Ok(CoreLibOutcome::NotHandled),
+    }
+}
+
+/// Dispatches instance methods on `System.Collections.Generic.PriorityQueue<TElement, TPriority>`.
+///
+/// # Errors
+///
+/// Returns a [`ForgeError`] if receiver/argument types mismatch or heap access fails.
+#[allow(clippy::too_many_lines)]
+pub fn dispatch_priority_queue_method(
+    ctx: &mut CoreLibContext<'_>,
+    method_name: &str,
+    elem_type: &ElementType,
+    priority_type: &ElementType,
+    sig: &MethodSig,
+    receiver: CoreValue,
+    args: &[CoreValue],
+) -> Result<CoreLibOutcome> {
+    let CoreValue::ObjectRef(pq_ref) = receiver else {
+        if receiver == CoreValue::Null {
+            return Ok(CoreLibOutcome::throw(
+                BuiltInExceptionKind::NullReferenceException,
+            ));
+        }
+        return Err(ForgeError::runtime(
+            509,
+            format!("PriorityQueue::{method_name} requires object receiver, found {receiver}"),
+        ));
+    };
+
+    match (method_name, sig.params.len()) {
+        ("Enqueue", 2) if sig.return_type == ElementType::Void => {
+            let elem = require_arg(args, 0)?.into_managed(elem_type)?;
+            let prio = require_arg(args, 1)?.into_managed(priority_type)?;
+            let mut nodes = core::mem::take(ctx.heap.priority_queue_nodes_mut(pq_ref)?);
+            let idx = nodes.len();
+            nodes.push((elem, prio));
+            let res = heap_sift_up(ctx.heap, priority_type, &mut nodes, idx);
+            *ctx.heap.priority_queue_nodes_mut(pq_ref)? = nodes;
+            res?;
+            Ok(CoreLibOutcome::Returned(None))
+        }
+        ("Dequeue", 0) => {
+            let mut nodes = core::mem::take(ctx.heap.priority_queue_nodes_mut(pq_ref)?);
+            if nodes.is_empty() {
+                *ctx.heap.priority_queue_nodes_mut(pq_ref)? = nodes;
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::InvalidOperationException,
+                    "The queue is empty.",
+                ));
+            }
+            let (root_elem, _) = nodes.swap_remove(0);
+            let res = if nodes.is_empty() {
+                Ok(())
+            } else {
+                heap_sift_down(ctx.heap, priority_type, &mut nodes, 0)
+            };
+            *ctx.heap.priority_queue_nodes_mut(pq_ref)? = nodes;
+            res?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::from_managed(
+                root_elem,
+            ))))
+        }
+        ("Peek", 0) => {
+            let nodes = ctx.heap.priority_queue_nodes(pq_ref)?;
+            if let Some(&(elem, _)) = nodes.first() {
+                Ok(CoreLibOutcome::Returned(Some(CoreValue::from_managed(
+                    elem,
+                ))))
+            } else {
+                Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::InvalidOperationException,
+                    "The queue is empty.",
+                ))
+            }
+        }
+        ("TryDequeue", 2) if sig.return_type == ElementType::Boolean => {
+            let elem_out =
+                require_arg(args, 0)?.expect_byref("PriorityQueue::TryDequeue(out, out)")?;
+            let prio_out =
+                require_arg(args, 1)?.expect_byref("PriorityQueue::TryDequeue(out, out)")?;
+            let mut nodes = core::mem::take(ctx.heap.priority_queue_nodes_mut(pq_ref)?);
+            if nodes.is_empty() {
+                *ctx.heap.priority_queue_nodes_mut(pq_ref)? = nodes;
+                ctx.store_byref(
+                    elem_out,
+                    CoreValue::from_managed(default_value_for_element_type(elem_type)),
+                )?;
+                ctx.store_byref(
+                    prio_out,
+                    CoreValue::from_managed(default_value_for_element_type(priority_type)),
+                )?;
+                return Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(0))));
+            }
+            let (root_elem, root_prio) = nodes.swap_remove(0);
+            let res = if nodes.is_empty() {
+                Ok(())
+            } else {
+                heap_sift_down(ctx.heap, priority_type, &mut nodes, 0)
+            };
+            *ctx.heap.priority_queue_nodes_mut(pq_ref)? = nodes;
+            res?;
+            ctx.store_byref(elem_out, CoreValue::from_managed(root_elem))?;
+            ctx.store_byref(prio_out, CoreValue::from_managed(root_prio))?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(1))))
+        }
+        ("TryPeek", 2) if sig.return_type == ElementType::Boolean => {
+            let elem_out =
+                require_arg(args, 0)?.expect_byref("PriorityQueue::TryPeek(out, out)")?;
+            let prio_out =
+                require_arg(args, 1)?.expect_byref("PriorityQueue::TryPeek(out, out)")?;
+            let first = ctx.heap.priority_queue_nodes(pq_ref)?.first().copied();
+            if let Some((root_elem, root_prio)) = first {
+                ctx.store_byref(elem_out, CoreValue::from_managed(root_elem))?;
+                ctx.store_byref(prio_out, CoreValue::from_managed(root_prio))?;
+                Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(1))))
+            } else {
+                ctx.store_byref(
+                    elem_out,
+                    CoreValue::from_managed(default_value_for_element_type(elem_type)),
+                )?;
+                ctx.store_byref(
+                    prio_out,
+                    CoreValue::from_managed(default_value_for_element_type(priority_type)),
+                )?;
+                Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(0))))
+            }
+        }
+        ("EnqueueDequeue", 2) => {
+            let elem = require_arg(args, 0)?.into_managed(elem_type)?;
+            let prio = require_arg(args, 1)?.into_managed(priority_type)?;
+            let mut nodes = core::mem::take(ctx.heap.priority_queue_nodes_mut(pq_ref)?);
+            if nodes.is_empty() {
+                *ctx.heap.priority_queue_nodes_mut(pq_ref)? = nodes;
+                return Ok(CoreLibOutcome::Returned(Some(CoreValue::from_managed(
+                    elem,
+                ))));
+            }
+            let cmp = compare_priorities(ctx.heap, priority_type, prio, nodes[0].1);
+            let cmp = match cmp {
+                Ok(c) => c,
+                Err(e) => {
+                    *ctx.heap.priority_queue_nodes_mut(pq_ref)? = nodes;
+                    return Err(e);
+                }
+            };
+            if matches!(cmp, Ordering::Less | Ordering::Equal) {
+                *ctx.heap.priority_queue_nodes_mut(pq_ref)? = nodes;
+                return Ok(CoreLibOutcome::Returned(Some(CoreValue::from_managed(
+                    elem,
+                ))));
+            }
+            let root_elem = nodes[0].0;
+            nodes[0] = (elem, prio);
+            let res = heap_sift_down(ctx.heap, priority_type, &mut nodes, 0);
+            *ctx.heap.priority_queue_nodes_mut(pq_ref)? = nodes;
+            res?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::from_managed(
+                root_elem,
+            ))))
+        }
+        ("get_Count", 0) if sig.return_type == ElementType::I4 => {
+            let (_, count) = ctx.heap.priority_queue_info(pq_ref)?;
+            let count_i32 = i32::try_from(count)
+                .map_err(|_| ForgeError::runtime(541, "PriorityQueue count exceeds int32"))?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(count_i32))))
+        }
+        ("Clear", 0) if sig.return_type == ElementType::Void => {
+            ctx.heap.priority_queue_nodes_mut(pq_ref)?.clear();
+            Ok(CoreLibOutcome::Returned(None))
+        }
+        ("EnsureCapacity", 1) if sig.return_type == ElementType::I4 => {
+            let cap = require_arg(args, 0)?.expect_i32("PriorityQueue::EnsureCapacity(int)")?;
+            let Ok(cap_usize) = usize::try_from(cap) else {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentOutOfRangeException,
+                ));
+            };
+            let nodes = ctx.heap.priority_queue_nodes_mut(pq_ref)?;
+            if cap_usize > nodes.capacity() {
+                nodes.reserve(cap_usize - nodes.len());
+            }
+            let new_cap = i32::try_from(nodes.capacity()).unwrap_or(i32::MAX);
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(new_cap))))
+        }
+        ("TrimExcess", 0) if sig.return_type == ElementType::Void => {
+            ctx.heap.priority_queue_nodes_mut(pq_ref)?.shrink_to_fit();
+            Ok(CoreLibOutcome::Returned(None))
+        }
+        _ => Ok(CoreLibOutcome::NotHandled),
+    }
+}
+
+#[cfg(test)]
+mod priority_queue_tests {
+    use forge_gc::{GcHeap, GcPolicy, ManagedValue};
+    use forge_metadata::ElementType;
+
+    use super::{heap_sift_down, heap_sift_up};
+
+    #[test]
+    fn binary_min_heap_extracts_elements_in_ascending_priority_order()
+    -> forge_foundation::Result<()> {
+        let heap = GcHeap::new(GcPolicy::default());
+        let mut nodes: Vec<(ManagedValue, ManagedValue)> = Vec::new();
+        for &(elem, prio) in &[(1, 40), (2, 10), (3, 30), (4, 5), (5, 20), (6, 1)] {
+            let idx = nodes.len();
+            nodes.push((ManagedValue::I32(elem), ManagedValue::I32(prio)));
+            heap_sift_up(&heap, &ElementType::I4, &mut nodes, idx)?;
+        }
+
+        let mut drained = Vec::new();
+        while !nodes.is_empty() {
+            let (elem, prio) = nodes.swap_remove(0);
+            if !nodes.is_empty() {
+                heap_sift_down(&heap, &ElementType::I4, &mut nodes, 0)?;
+            }
+            drained.push((elem, prio));
+        }
+
+        assert_eq!(
+            drained,
+            vec![
+                (ManagedValue::I32(6), ManagedValue::I32(1)),
+                (ManagedValue::I32(4), ManagedValue::I32(5)),
+                (ManagedValue::I32(2), ManagedValue::I32(10)),
+                (ManagedValue::I32(5), ManagedValue::I32(20)),
+                (ManagedValue::I32(3), ManagedValue::I32(30)),
+                (ManagedValue::I32(1), ManagedValue::I32(40)),
+            ]
+        );
+        Ok(())
     }
 }

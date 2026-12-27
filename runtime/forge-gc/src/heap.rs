@@ -1561,6 +1561,190 @@ impl GcHeap {
         }
     }
 
+    /// Allocates a managed `System.Xml.Linq.XName`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_xml_name(
+        &mut self,
+        local_name: impl Into<String>,
+        namespace_name: impl Into<String>,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::XmlName {
+            local_name: local_name.into(),
+            namespace_name: namespace_name.into(),
+        })
+    }
+
+    /// Allocates a managed `System.Xml.Linq.XAttribute`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_xml_attribute(&mut self, name: GcRef, value: impl Into<String>) -> Result<GcRef> {
+        self.alloc(HeapObject::XmlAttribute {
+            name,
+            value: value.into(),
+        })
+    }
+
+    /// Allocates a managed `System.Xml.Linq.XElement`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_xml_element(
+        &mut self,
+        name: GcRef,
+        attributes: Vec<GcRef>,
+        children: Vec<crate::types::XmlChild>,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::XmlElement {
+            name,
+            attributes,
+            children,
+        })
+    }
+
+    /// Allocates a managed `System.Xml.Linq.XDocument`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_xml_document(
+        &mut self,
+        declaration: Option<(String, Option<String>, Option<String>)>,
+        root: Option<GcRef>,
+        children: Vec<crate::types::XmlChild>,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::XmlDocument {
+            declaration,
+            root,
+            children,
+        })
+    }
+
+    /// Allocates a managed `System.Text.Json.JsonNamingPolicy`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_json_naming_policy(
+        &mut self,
+        kind: crate::types::JsonNamingPolicyKind,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::JsonNamingPolicy { kind })
+    }
+
+    /// Allocates a managed `System.Text.Json.JsonSerializerOptions`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_json_serializer_options(&mut self) -> Result<GcRef> {
+        self.alloc(HeapObject::JsonSerializerOptions {
+            write_indented: false,
+            property_name_case_insensitive: false,
+            property_naming_policy: None,
+        })
+    }
+
+    /// Allocates a managed `System.Text.Json.JsonWriterOptions`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_json_writer_options(&mut self, indented: bool) -> Result<GcRef> {
+        self.alloc(HeapObject::JsonWriterOptions { indented })
+    }
+
+    /// Allocates a managed `System.Text.Json.Utf8JsonWriter`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_utf8_json_writer(&mut self, stream: GcRef, indented: bool) -> Result<GcRef> {
+        self.alloc(HeapObject::Utf8JsonWriter {
+            stream,
+            indented,
+            buffer: Vec::new(),
+            stack: Vec::new(),
+            pending_property: false,
+            bytes_committed: 0,
+            disposed: false,
+        })
+    }
+
+    /// Allocates a managed `System.Collections.Generic.PriorityQueue<TElement, TPriority>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_priority_queue(&mut self, type_id: TypeId, capacity: usize) -> Result<GcRef> {
+        self.alloc(HeapObject::PriorityQueue {
+            type_id,
+            nodes: Vec::with_capacity(capacity.min(65_536)),
+        })
+    }
+
+    /// Returns `(type_id, count)` for the `PriorityQueue<TElement, TPriority>` referenced by `r`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or not a [`HeapObject::PriorityQueue`].
+    pub fn priority_queue_info(&self, r: GcRef) -> Result<(TypeId, usize)> {
+        match self.get(r)? {
+            HeapObject::PriorityQueue { type_id, nodes } => Ok((*type_id, nodes.len())),
+            other => Err(ForgeError::runtime(
+                506,
+                format!(
+                    "managed object {r} is not a System.Collections.Generic.PriorityQueue<TElement, TPriority>"
+                ),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Returns shared access to the heap nodes of the `PriorityQueue` referenced by `r`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or not a [`HeapObject::PriorityQueue`].
+    pub fn priority_queue_nodes(&self, r: GcRef) -> Result<&[(ManagedValue, ManagedValue)]> {
+        match self.get(r)? {
+            HeapObject::PriorityQueue { nodes, .. } => Ok(nodes.as_slice()),
+            other => Err(ForgeError::runtime(
+                506,
+                format!(
+                    "managed object {r} is not a System.Collections.Generic.PriorityQueue<TElement, TPriority>"
+                ),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Returns mutable access to the heap nodes of the `PriorityQueue` referenced by `r`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or not a [`HeapObject::PriorityQueue`].
+    pub fn priority_queue_nodes_mut(
+        &mut self,
+        r: GcRef,
+    ) -> Result<&mut Vec<(ManagedValue, ManagedValue)>> {
+        match self.get_mut(r)? {
+            HeapObject::PriorityQueue { nodes, .. } => Ok(nodes),
+            other => Err(ForgeError::runtime(
+                506,
+                format!(
+                    "managed object {r} is not a System.Collections.Generic.PriorityQueue<TElement, TPriority>"
+                ),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
     /// Returns `(type_id, element_kind, count)` for the `HashSet<T>` referenced by `r`.
     ///
     /// # Errors
@@ -2891,8 +3075,57 @@ impl GcHeap {
             | HeapObject::ConstructorInfo { .. }
             | HeapObject::RuntimeAssembly { .. }
             | HeapObject::AssemblyName { .. }
-            | HeapObject::StringComparer { .. } => {}
-            HeapObject::BinaryWriter { stream, .. } | HeapObject::BinaryReader { stream, .. } => {
+            | HeapObject::StringComparer { .. }
+            | HeapObject::XmlName { .. }
+            | HeapObject::JsonNamingPolicy { .. }
+            | HeapObject::JsonWriterOptions { .. } => {}
+            HeapObject::XmlAttribute { name, .. } => {
+                out.push(*name);
+            }
+            HeapObject::XmlElement {
+                name,
+                attributes,
+                children,
+            } => {
+                out.push(*name);
+                out.extend(attributes.iter().copied());
+                for child in children {
+                    if let crate::types::XmlChild::Element(elem) = child {
+                        out.push(*elem);
+                    }
+                }
+            }
+            HeapObject::XmlDocument { root, children, .. } => {
+                if let Some(r) = root {
+                    out.push(*r);
+                }
+                for child in children {
+                    if let crate::types::XmlChild::Element(elem) = child {
+                        out.push(*elem);
+                    }
+                }
+            }
+            HeapObject::JsonSerializerOptions {
+                property_naming_policy,
+                ..
+            } => {
+                if let Some(policy) = property_naming_policy {
+                    out.push(*policy);
+                }
+            }
+            HeapObject::PriorityQueue { nodes, .. } => {
+                for (elem, prio) in nodes {
+                    if let ManagedValue::Object(child) = elem {
+                        out.push(*child);
+                    }
+                    if let ManagedValue::Object(child) = prio {
+                        out.push(*child);
+                    }
+                }
+            }
+            HeapObject::Utf8JsonWriter { stream, .. }
+            | HeapObject::BinaryWriter { stream, .. }
+            | HeapObject::BinaryReader { stream, .. } => {
                 out.push(*stream);
             }
             HeapObject::IpEndPoint { address, .. } => {
@@ -4184,6 +4417,75 @@ mod tests {
             heap.get_array_element(f64_arr, 0)?,
             (ArrayElementKind::F64, ManagedValue::from_f64(-12.25))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn traces_xml_dom_json_options_writer_and_priority_queue_precisely() -> Result<()> {
+        let mut heap = GcHeap::new(GcPolicy::default());
+
+        // XML DOM graph rooted only at XDocument
+        let root_name = heap.alloc_xml_name("root", "")?;
+        let attr_name = heap.alloc_xml_name("id", "")?;
+        let attr = heap.alloc_xml_attribute(attr_name, "1")?;
+        let child_name = heap.alloc_xml_name("child", "")?;
+        let child = heap.alloc_xml_element(
+            child_name,
+            Vec::new(),
+            vec![crate::types::XmlChild::Text(String::from("ok"))],
+        )?;
+        let root = heap.alloc_xml_element(
+            root_name,
+            vec![attr],
+            vec![crate::types::XmlChild::Element(child)],
+        )?;
+        let doc = heap.alloc_xml_document(
+            None,
+            Some(root),
+            vec![crate::types::XmlChild::Element(root)],
+        )?;
+
+        // JsonSerializerOptions -> JsonNamingPolicy
+        let policy =
+            heap.alloc_json_naming_policy(crate::types::JsonNamingPolicyKind::CamelCase)?;
+        let opts = heap.alloc_json_serializer_options()?;
+        if let HeapObject::JsonSerializerOptions {
+            property_naming_policy,
+            ..
+        } = heap.get_mut(opts)?
+        {
+            *property_naming_policy = Some(policy);
+        }
+
+        // Utf8JsonWriter -> MemoryStream
+        let stream = heap.alloc_memory_stream(Vec::new(), true)?;
+        let writer = heap.alloc_utf8_json_writer(stream, true)?;
+
+        // PriorityQueue -> string element + string priority
+        let pq = heap.alloc_priority_queue(TypeId::PRIORITY_QUEUE, 4)?;
+        let pq_elem = heap.alloc_string("task")?;
+        let pq_prio = heap.alloc_string("p1")?;
+        heap.priority_queue_nodes_mut(pq)?
+            .push((ManagedValue::Object(pq_elem), ManagedValue::Object(pq_prio)));
+
+        // Unreachable garbage objects
+        let dead_xml = heap.alloc_xml_name("dead", "")?;
+        let dead_str = heap.alloc_string("garbage")?;
+
+        let report = heap.collect(&[doc, opts, writer, pq])?;
+        assert_eq!(report.reclaimed_objects, 2);
+        assert!(heap.get(dead_xml).is_err());
+        assert!(heap.get(dead_str).is_err());
+        assert!(heap.get(root_name).is_ok());
+        assert!(heap.get(attr_name).is_ok());
+        assert!(heap.get(attr).is_ok());
+        assert!(heap.get(child_name).is_ok());
+        assert!(heap.get(child).is_ok());
+        assert!(heap.get(root).is_ok());
+        assert!(heap.get(policy).is_ok());
+        assert!(heap.get(stream).is_ok());
+        assert_eq!(heap.get_string(pq_elem)?, "task");
+        assert_eq!(heap.get_string(pq_prio)?, "p1");
         Ok(())
     }
 }
