@@ -6,8 +6,9 @@ use std::collections::BTreeSet;
 use forge_foundation::{ForgeError, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::ERR_DATA_INVALID_QUERY;
 use crate::identifier::Identifier;
+use crate::pagination::PageRequest;
+use crate::{ERR_DATA_INVALID_PAGE, ERR_DATA_INVALID_QUERY};
 
 /// Target SQL dialect controlling identifier quoting and parameter placeholder syntax.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -298,6 +299,12 @@ fn append_where_clause(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LimitOffsetValue {
+    Literal(u64),
+    Param(i64),
+}
+
 /// Builder for strictly parameterized `SELECT` queries.
 #[derive(Debug, Clone)]
 pub struct SelectBuilder {
@@ -306,8 +313,8 @@ pub struct SelectBuilder {
     columns: Vec<Identifier>,
     predicates: Vec<Predicate>,
     order_by: Vec<(Identifier, SortDirection)>,
-    limit: Option<u64>,
-    offset: Option<u64>,
+    limit: Option<LimitOffsetValue>,
+    offset: Option<LimitOffsetValue>,
 }
 
 impl SelectBuilder {
@@ -375,15 +382,57 @@ impl SelectBuilder {
     /// Sets the maximum number of rows returned.
     #[must_use]
     pub const fn limit(mut self, limit: u64) -> Self {
-        self.limit = Some(limit);
+        self.limit = Some(LimitOffsetValue::Literal(limit));
         self
     }
 
     /// Sets the number of rows skipped before returning results.
     #[must_use]
     pub const fn offset(mut self, offset: u64) -> Self {
-        self.offset = Some(offset);
+        self.offset = Some(LimitOffsetValue::Literal(offset));
         self
+    }
+
+    /// Applies a validated [`PageRequest`] using strictly bound parameter
+    /// placeholders for `LIMIT`/`OFFSET` (and keyset `WHERE` / `ORDER BY`
+    /// clauses in keyset mode).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ERR_DATA_INVALID_PAGE`] if `limit` or `offset` exceeds `i64::MAX`.
+    pub fn paginate(mut self, page: &PageRequest) -> Result<Self> {
+        let limit_i64 = i64::try_from(page.limit()).map_err(|_| {
+            ForgeError::new(
+                ERR_DATA_INVALID_PAGE,
+                "pagination limit exceeds signed 64-bit SQL parameter range",
+            )
+        })?;
+
+        if let Some(cursor) = page.keyset_cursor() {
+            if let Some(after) = &cursor.after {
+                self = match cursor.direction {
+                    SortDirection::Asc => self.where_gt(cursor.column.clone(), after.clone()),
+                    SortDirection::Desc => self.where_lt(cursor.column.clone(), after.clone()),
+                };
+            }
+            if !self.order_by.iter().any(|(col, _)| col == &cursor.column) {
+                self.order_by
+                    .push((cursor.column.clone(), cursor.direction));
+            }
+            self.limit = Some(LimitOffsetValue::Param(limit_i64));
+            self.offset = None;
+        } else {
+            let offset_i64 = i64::try_from(page.offset_value()).map_err(|_| {
+                ForgeError::new(
+                    ERR_DATA_INVALID_PAGE,
+                    "pagination offset exceeds signed 64-bit SQL parameter range",
+                )
+            })?;
+            self.limit = Some(LimitOffsetValue::Param(limit_i64));
+            self.offset = Some(LimitOffsetValue::Param(offset_i64));
+        }
+
+        Ok(self)
     }
 
     /// Compiles this builder into a [`BuiltQuery`].
@@ -420,11 +469,27 @@ impl SelectBuilder {
 
         match dialect {
             SqlDialect::Ansi | SqlDialect::Postgres | SqlDialect::Sqlite => {
-                if let Some(limit) = self.limit {
-                    let _ = write!(sql, " LIMIT {limit}");
+                match self.limit {
+                    Some(LimitOffsetValue::Literal(limit)) => {
+                        let _ = write!(sql, " LIMIT {limit}");
+                    }
+                    Some(LimitOffsetValue::Param(limit)) => {
+                        params.push(ParamValue::I64(limit));
+                        let ph = dialect.placeholder(params.len());
+                        let _ = write!(sql, " LIMIT {ph}");
+                    }
+                    None => {}
                 }
-                if let Some(offset) = self.offset {
-                    let _ = write!(sql, " OFFSET {offset}");
+                match self.offset {
+                    Some(LimitOffsetValue::Literal(offset)) => {
+                        let _ = write!(sql, " OFFSET {offset}");
+                    }
+                    Some(LimitOffsetValue::Param(offset)) => {
+                        params.push(ParamValue::I64(offset));
+                        let ph = dialect.placeholder(params.len());
+                        let _ = write!(sql, " OFFSET {ph}");
+                    }
+                    None => {}
                 }
             }
             SqlDialect::SqlServer => {
@@ -432,10 +497,29 @@ impl SelectBuilder {
                     if self.order_by.is_empty() {
                         sql.push_str(" ORDER BY (SELECT NULL)");
                     }
-                    let offset = self.offset.unwrap_or(0);
-                    let _ = write!(sql, " OFFSET {offset} ROWS");
-                    if let Some(limit) = self.limit {
-                        let _ = write!(sql, " FETCH NEXT {limit} ROWS ONLY");
+                    match self.offset {
+                        Some(LimitOffsetValue::Literal(offset)) => {
+                            let _ = write!(sql, " OFFSET {offset} ROWS");
+                        }
+                        Some(LimitOffsetValue::Param(offset)) => {
+                            params.push(ParamValue::I64(offset));
+                            let ph = dialect.placeholder(params.len());
+                            let _ = write!(sql, " OFFSET {ph} ROWS");
+                        }
+                        None => {
+                            sql.push_str(" OFFSET 0 ROWS");
+                        }
+                    }
+                    match self.limit {
+                        Some(LimitOffsetValue::Literal(limit)) => {
+                            let _ = write!(sql, " FETCH NEXT {limit} ROWS ONLY");
+                        }
+                        Some(LimitOffsetValue::Param(limit)) => {
+                            params.push(ParamValue::I64(limit));
+                            let ph = dialect.placeholder(params.len());
+                            let _ = write!(sql, " FETCH NEXT {ph} ROWS ONLY");
+                        }
+                        None => {}
                     }
                 }
             }

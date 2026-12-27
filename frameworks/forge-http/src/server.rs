@@ -129,7 +129,7 @@ impl HttpServer {
                     let hyper_service = service_fn(move |raw_req: hyper::Request<Incoming>| {
                         let svc = conn_service.clone();
                         async move {
-                            let response = dispatch_request(svc, raw_req).await;
+                            let response = dispatch_request(svc, raw_req, Some(peer_addr)).await;
                             let hyper_resp = response.into_hyper().unwrap_or_else(|err| {
                                 let fallback = HttpResponse::problem_json(&err);
                                 hyper::Response::builder()
@@ -243,14 +243,21 @@ impl HttpServerHandle {
     }
 }
 
-async fn dispatch_request<S>(mut service: S, raw_req: hyper::Request<Incoming>) -> HttpResponse
+async fn dispatch_request<S>(
+    mut service: S,
+    raw_req: hyper::Request<Incoming>,
+    peer_addr: Option<SocketAddr>,
+) -> HttpResponse
 where
     S: Service<HttpRequest, Response = HttpResponse, Error = ForgeError>,
 {
-    let req = match HttpRequest::from_hyper(raw_req).await {
+    let mut req = match HttpRequest::from_hyper(raw_req).await {
         Ok(req) => req,
         Err(err) => return HttpResponse::problem_json(&err),
     };
+    if let Some(addr) = peer_addr {
+        req.set_peer_addr(addr);
+    }
 
     let incoming_req_id = req.request_id().map(ToOwned::to_owned);
 
