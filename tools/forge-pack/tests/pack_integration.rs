@@ -425,7 +425,7 @@ fn stage_real_binary_payload(
     )?;
     fs::write(
         staging_dir.join("LICENSE.txt"),
-        b"Dual MIT / Apache-2.0 License\n",
+        b"PolyForm Noncommercial License 1.0.0\nRequired Notice: Copyright (c) 2026 Enes Hikmet Kayim\n",
     )?;
     let manifest_xml = generate_appx_manifest(&MsixManifestSpec::new_windows11_x64(
         "Forge.Pack.Portable",
