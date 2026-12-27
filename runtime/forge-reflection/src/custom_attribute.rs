@@ -4,7 +4,7 @@ use forge_cts::{TypeTable, resolve_type_ref_qualified_name};
 use forge_gc::TypeId;
 use forge_metadata::{
     CustomAttributeRow, ElementType, Metadata, MetadataToken, MethodSig, TableId,
-    read_compressed_uint,
+    read_compressed_uint, scope_token,
 };
 
 /// Decoded value of a `CustomAttribute` fixed constructor argument or named argument
@@ -206,19 +206,25 @@ fn enum_underlying_type_by_name(type_name: &str, type_table: &TypeTable) -> Elem
 }
 
 fn enum_underlying_type_by_token(
+    asm_idx: usize,
     tok: MetadataToken,
     type_table: &TypeTable,
-    metadata: &Metadata<'_>,
+    assemblies: &[&Metadata<'_>],
 ) -> (Option<String>, ElementType) {
-    if let Ok(tid) = type_table.resolve_type_token(tok, metadata)
+    if let Ok(tid) = type_table.resolve_type_token_in_assemblies(asm_idx, tok, assemblies)
         && let Ok(desc) = type_table.get(tid)
     {
         let underlying = desc
-            .instance_fields
-            .fields()
-            .iter()
-            .find(|f| f.name == "value__")
-            .map_or(ElementType::I4, |f| f.field_type.clone());
+            .enum_underlying_type
+            .clone()
+            .or_else(|| {
+                desc.instance_fields
+                    .fields()
+                    .iter()
+                    .find(|f| f.name == "value__")
+                    .map(|f| f.field_type.clone())
+            })
+            .unwrap_or(ElementType::I4);
         return (Some(desc.full_name.clone()), underlying);
     }
     (None, ElementType::I4)
@@ -292,8 +298,10 @@ fn decode_fixed_arg(
     cur: &mut BlobCursor<'_>,
     param_ty: &ElementType,
     type_table: &TypeTable,
-    metadata: &Metadata<'_>,
+    asm_idx: usize,
+    assemblies: &[&Metadata<'_>],
 ) -> Option<CustomAttributeValue> {
+    let metadata = assemblies.get(asm_idx).copied()?;
     match param_ty {
         ElementType::Boolean => Some(CustomAttributeValue::Bool(cur.read_u8()? != 0)),
         ElementType::Char => Some(CustomAttributeValue::Char(cur.read_u16()?)),
@@ -324,7 +332,8 @@ fn decode_fixed_arg(
             }
         }
         ElementType::ValueType(tok) => {
-            let (type_name, underlying) = enum_underlying_type_by_token(*tok, type_table, metadata);
+            let (type_name, underlying) =
+                enum_underlying_type_by_token(asm_idx, *tok, type_table, assemblies);
             let raw = read_enum_raw_value(cur, &underlying)?;
             Some(CustomAttributeValue::Enum {
                 type_name,
@@ -342,7 +351,9 @@ fn decode_fixed_arg(
             }
             let mut elems = Vec::with_capacity(cnt);
             for _ in 0..cnt {
-                elems.push(decode_fixed_arg(cur, inner, type_table, metadata)?);
+                elems.push(decode_fixed_arg(
+                    cur, inner, type_table, asm_idx, assemblies,
+                )?);
             }
             Some(CustomAttributeValue::Array(Some(elems)))
         }
@@ -360,16 +371,29 @@ pub fn decode_custom_attribute(
     metadata: &Metadata<'_>,
     type_table: &TypeTable,
 ) -> Option<ReflectedCustomAttribute> {
+    decode_custom_attribute_in_assemblies(0, row, &[metadata], type_table)
+}
+
+/// Multi-assembly variant of [`decode_custom_attribute`] resolving cross-assembly custom
+/// attribute classes and constructors across all loaded user assemblies.
+pub fn decode_custom_attribute_in_assemblies(
+    asm_idx: usize,
+    row: &CustomAttributeRow<'_>,
+    assemblies: &[&Metadata<'_>],
+    type_table: &TypeTable,
+) -> Option<ReflectedCustomAttribute> {
+    let metadata = assemblies.get(asm_idx).copied()?;
     let (attribute_type_id, attribute_type_name, ctor_token, ctor_sig) =
         match row.attribute_type.table() {
             Some(TableId::MethodDef) => {
                 let md = metadata.method_def(row.attribute_type.row_index()).ok()?;
                 let sig = MethodSig::parse(md.signature).ok()?;
-                let owner_id = type_table.method_owner(row.attribute_type);
+                let scoped_ctor = scope_token(asm_idx, row.attribute_type).ok()?;
+                let owner_id = type_table.method_owner(scoped_ctor);
                 let full_name = owner_id
                     .and_then(|id| type_table.get(id).ok())
                     .map_or_else(String::new, |d| d.full_name.clone());
-                (owner_id, full_name, Some(row.attribute_type), sig)
+                (owner_id, full_name, Some(scoped_ctor), sig)
             }
             Some(TableId::MemberRef) => {
                 let mr = metadata.member_ref(row.attribute_type.row_index()).ok()?;
@@ -383,23 +407,36 @@ pub fn decode_custom_attribute(
                         } else {
                             format!("{ns}.{name}")
                         };
-                        let tid = type_table.find_by_full_name(&full).map(|d| d.id);
+                        let tid = type_table
+                            .resolve_type_token_in_assemblies(asm_idx, mr.class, assemblies)
+                            .ok()
+                            .or_else(|| type_table.find_by_full_name(&full).map(|d| d.id));
                         (full, tid)
                     }
                     Some(TableId::TypeDef) => {
-                        let desc = type_table.resolve_type_def(mr.class).ok()?;
+                        let scoped = scope_token(asm_idx, mr.class).ok()?;
+                        let desc = type_table.resolve_type_def(scoped).ok()?;
                         (desc.full_name.clone(), Some(desc.id))
                     }
                     _ => return None,
                 };
-                (type_id, full_name, None, sig)
+                // Resolve cross-assembly user attribute constructor MethodDef token if defined
+                // in a loaded sibling user assembly!
+                let resolved_ctor =
+                    type_id.and_then(|tid| type_table.find_method_on_type(tid, mr.name, &sig));
+                (type_id, full_name, resolved_ctor, sig)
             }
             _ => return None,
         };
 
-    let (fixed_args, named_args) =
-        decode_custom_attribute_blob(row.value, &ctor_sig.params, type_table, metadata)
-            .unwrap_or_default();
+    let (fixed_args, named_args) = decode_custom_attribute_blob_in_assemblies(
+        row.value,
+        &ctor_sig.params,
+        type_table,
+        asm_idx,
+        assemblies,
+    )
+    .unwrap_or_default();
 
     Some(ReflectedCustomAttribute {
         attribute_type_id,
@@ -418,6 +455,16 @@ pub fn decode_custom_attribute_blob(
     type_table: &TypeTable,
     metadata: &Metadata<'_>,
 ) -> Option<(Vec<CustomAttributeValue>, Vec<CustomAttributeNamedArg>)> {
+    decode_custom_attribute_blob_in_assemblies(blob, ctor_params, type_table, 0, &[metadata])
+}
+
+fn decode_custom_attribute_blob_in_assemblies(
+    blob: &[u8],
+    ctor_params: &[ElementType],
+    type_table: &TypeTable,
+    asm_idx: usize,
+    assemblies: &[&Metadata<'_>],
+) -> Option<(Vec<CustomAttributeValue>, Vec<CustomAttributeNamedArg>)> {
     if blob.is_empty() {
         return Some((Vec::new(), Vec::new()));
     }
@@ -429,7 +476,7 @@ pub fn decode_custom_attribute_blob(
 
     let mut fixed_args = Vec::with_capacity(ctor_params.len());
     for param_ty in ctor_params {
-        let val = decode_fixed_arg(&mut cur, param_ty, type_table, metadata)?;
+        let val = decode_fixed_arg(&mut cur, param_ty, type_table, asm_idx, assemblies)?;
         fixed_args.push(val);
     }
 

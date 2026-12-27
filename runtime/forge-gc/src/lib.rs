@@ -48,5 +48,5 @@ pub use types::{
     ArrayElementKind, ArrayStorage, CompressionModeKind, CompressionStreamKind, EncodingKind,
     EnumeratorKind, GcRef, HeapObject, JsonDomNode, LinqEnumeratorState, LinqSequenceKind,
     ManagedValue, MethodHandle, RandomStateKind, RegexGroupData, SpanBacking, StreamWriterTarget,
-    TaskState, TypeId,
+    StringComparerKind, TaskState, TypeId,
 };

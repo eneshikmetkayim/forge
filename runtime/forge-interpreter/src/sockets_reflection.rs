@@ -360,8 +360,8 @@ where
                 }
                 let mut state = lock_unpoisoned(&self.shared);
                 let mut exec = StepExec::new(
-                    self.pe,
-                    self.metadata,
+                    self.pes,
+                    self.metadatas,
                     self.config,
                     &mut state,
                     &self.monitors,
@@ -452,8 +452,8 @@ where
     ) -> Result<()> {
         let mut state = lock_unpoisoned(&self.shared);
         let mut exec = StepExec::new(
-            self.pe,
-            self.metadata,
+            self.pes,
+            self.metadatas,
             self.config,
             &mut state,
             &self.monitors,
@@ -475,8 +475,8 @@ where
         listener_id: u64,
         task_ref: GcRef,
     ) {
-        let pe = self.pe;
-        let metadata = self.metadata;
+        let pes = self.pes;
+        let metadatas = self.metadatas;
         let config = self.config;
         let shared = Arc::clone(&self.shared);
         let monitors = self.monitors.clone();
@@ -538,7 +538,8 @@ where
 
             if !conts_to_spawn.is_empty() {
                 let spawner = ThreadRunner::new(
-                    pe, metadata, config, shared, monitors, thread_ids, threads, scope, worker_tid,
+                    pes, metadatas, config, shared, monitors, thread_ids, threads, scope,
+                    worker_tid,
                 );
                 spawner.spawn_continuations(conts_to_spawn);
             }
@@ -554,8 +555,8 @@ where
         port: u16,
         task_ref: GcRef,
     ) {
-        let pe = self.pe;
-        let metadata = self.metadata;
+        let pes = self.pes;
+        let metadatas = self.metadatas;
         let config = self.config;
         let shared = Arc::clone(&self.shared);
         let monitors = self.monitors.clone();
@@ -609,7 +610,8 @@ where
 
             if !conts_to_spawn.is_empty() {
                 let spawner = ThreadRunner::new(
-                    pe, metadata, config, shared, monitors, thread_ids, threads, scope, worker_tid,
+                    pes, metadatas, config, shared, monitors, thread_ids, threads, scope,
+                    worker_tid,
                 );
                 spawner.spawn_continuations(conts_to_spawn);
             }
@@ -896,11 +898,14 @@ impl StepExec<'_, '_> {
                             ));
                         }
                     };
-                    let closed_task_ty = self.state.types.instantiate_generic_type_by_id(
-                        TypeId::TASK_OF_T,
-                        vec![ElementType::Object],
-                        self.metadata,
-                    )?;
+                    let closed_task_ty = self
+                        .state
+                        .types
+                        .instantiate_generic_type_by_id_in_assemblies(
+                            TypeId::TASK_OF_T,
+                            vec![ElementType::Object],
+                            self.metadatas,
+                        )?;
                     self.maybe_collect_garbage(call_stack, &[recv_ref])?;
                     let task_ref = self.state.heap.alloc_task(
                         closed_task_ty,

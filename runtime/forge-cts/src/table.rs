@@ -6,7 +6,8 @@ use std::collections::{HashMap, HashSet};
 use forge_foundation::{ForgeError, Result};
 use forge_gc::{ManagedValue, TypeId};
 use forge_metadata::{
-    ElementType, FieldSig, Metadata, MetadataToken, MethodSig, TableId, TypeSpecSig,
+    ElementType, FieldSig, Metadata, MetadataToken, MethodSig, TableId, TypeSpecSig, scope_token,
+    unscope_token,
 };
 
 use crate::layout::{
@@ -35,13 +36,29 @@ pub struct ExternalMethodImpl {
     pub body_token: MetadataToken,
 }
 
+/// Structured failure kind returned by [`TypeTable::parse_enum_value`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnumParseError {
+    /// Input string was empty or whitespace-only.
+    Empty,
+    /// Input string did not match any defined member or valid integer value.
+    InvalidValue,
+    /// Numeric value overflowed the enum's underlying integer type.
+    Overflow,
+}
+
 /// Complete resolved metadata and runtime layout descriptor for a managed reference type.
 #[derive(Debug, Clone)]
 pub struct TypeDescriptor {
     /// Assigned runtime [`TypeId`].
     pub id: TypeId,
-    /// `TypeDef` metadata token (`None` for built-in types like `System.Object`).
+    /// Scoped `TypeDef` metadata token (`None` for built-in types like `System.Object`).
     pub token: Option<MetadataToken>,
+    /// 0-based loaded assembly index (`0` for built-ins and the entry assembly, `1..` for
+    /// referenced sibling user assemblies).
+    pub assembly_index: usize,
+    /// Simple name of the assembly defining this type.
+    pub assembly_name: String,
     /// Type namespace (may be empty).
     pub namespace: String,
     /// Simple type name.
@@ -75,6 +92,13 @@ pub struct TypeDescriptor {
     pub generic_def: Option<TypeId>,
     /// Concrete generic type arguments if this descriptor is a closed generic instantiation.
     pub generic_type_args: Vec<ElementType>,
+    /// Underlying integer [`ElementType`] if this type is an `enum` (`System.Enum` subtype).
+    pub enum_underlying_type: Option<ElementType>,
+    /// Symbolic enum literal members (`(name, value)`) captured from `Field` (`Literal | Static`)
+    /// + `Constant` (`0x0B`) table rows in declaration order.
+    pub enum_members: Vec<(String, i64)>,
+    /// `true` if `[System.FlagsAttribute]` is applied to this enum type.
+    pub is_flags_enum: bool,
 }
 
 impl TypeDescriptor {
@@ -82,15 +106,23 @@ impl TypeDescriptor {
     pub const fn is_interface(&self) -> bool {
         (self.flags & TYPE_ATTR_INTERFACE) != 0
     }
+
+    /// Returns `true` if this type is a managed `enum` (derives from `System.Enum`).
+    pub const fn is_enum(&self) -> bool {
+        self.enum_underlying_type.is_some()
+    }
 }
 
-/// Complete Common Type System table for a loaded `ECMA-335` assembly.
+/// Complete Common Type System table for one or more loaded `ECMA-335` assemblies.
 #[derive(Debug, Clone)]
 pub struct TypeTable {
     types: Vec<TypeDescriptor>,
     by_id: HashMap<TypeId, usize>,
     by_token: HashMap<MetadataToken, TypeId>,
     by_full_name: HashMap<String, TypeId>,
+    by_assembly_and_full_name: HashMap<(String, String), TypeId>,
+    assembly_count: usize,
+    assembly_names: Vec<String>,
     fields_by_token: HashMap<MetadataToken, FieldDescriptor>,
     methods_by_token: HashMap<MetadataToken, MethodDescriptor>,
     external_method_impls: HashMap<TypeId, Vec<ExternalMethodImpl>>,
@@ -108,6 +140,9 @@ impl TypeTable {
             by_id: HashMap::new(),
             by_token: HashMap::new(),
             by_full_name: HashMap::new(),
+            by_assembly_and_full_name: HashMap::new(),
+            assembly_count: 1,
+            assembly_names: vec![String::from("System.Runtime")],
             fields_by_token: HashMap::new(),
             methods_by_token: HashMap::new(),
             external_method_impls: HashMap::new(),
@@ -118,34 +153,150 @@ impl TypeTable {
         table
     }
 
+    /// Returns the number of loaded user assemblies indexed by this [`TypeTable`] (at least `1`).
+    pub const fn assembly_count(&self) -> usize {
+        self.assembly_count
+    }
+
+    /// Returns the simple assembly name for `assembly_index`, if loaded.
+    pub fn assembly_name(&self, assembly_index: usize) -> Option<&str> {
+        self.assembly_names.get(assembly_index).map(String::as_str)
+    }
+
     /// Loads and resolves every `TypeDef` in `metadata` (skipping `<Module>`), constructing
-    /// inheritance chains, instance/static field layouts, `.cctor` references, and `VTable`s.
+    /// inheritance chains, instance/static field layouts, `.cctor` references, enum symbols,
+    /// and `VTable`s.
     ///
     /// # Errors
     ///
     /// Returns a [`ForgeError`] if metadata rows or signatures are malformed or if a circular
     /// inheritance cycle is detected in `TypeDef.Extends`.
-    #[allow(clippy::too_many_lines)]
     pub fn from_metadata(metadata: &Metadata<'_>) -> Result<Self> {
-        let mut table = Self::builtin_only();
-        let type_defs = metadata.type_defs()?;
+        Self::from_assemblies(&[metadata])
+    }
 
-        // Pass 1: Assign deterministic TypeIds to all non-<Module> TypeDef rows.
-        let mut ordered_defs = Vec::new();
-        for td in type_defs {
-            if td.row_index == 1 && td.type_name == "<Module>" {
-                continue;
-            }
-            let token = MetadataToken::for_table(TableId::TypeDef, td.row_index)?;
-            let type_id = table.alloc_type_id()?;
-            table.by_token.insert(token, type_id);
-            ordered_defs.push((type_id, token, td));
+    /// Loads and resolves every `TypeDef` across `assemblies` (`assemblies[0]` is the entry
+    /// assembly; `assemblies[1..]` are referenced sibling user assemblies), supporting
+    /// cross-assembly inheritance, virtual overrides, interface implementations, enum literal
+    /// constants, and canonicalized cross-assembly type references.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if metadata rows or signatures are malformed or if a circular
+    /// inheritance cycle is detected across `TypeDef.Extends`.
+    #[allow(clippy::too_many_lines)]
+    pub fn from_assemblies(assemblies: &[&Metadata<'_>]) -> Result<Self> {
+        let mut table = Self::builtin_only();
+        table.assembly_count = assemblies.len().max(1);
+        table.assembly_names = assemblies
+            .iter()
+            .enumerate()
+            .map(|(idx, md)| {
+                md.assembly()
+                    .ok()
+                    .flatten()
+                    .map_or_else(|| format!("Assembly{idx}"), |row| row.name.to_owned())
+            })
+            .collect();
+        if table.assembly_names.is_empty() {
+            table.assembly_names.push(String::from("System.Runtime"));
         }
 
-        // Pass 2: Topological sort so every intra-assembly base class is resolved before its
-        // derived classes, with explicit cycle detection.
+        // Precompute nested-class full names, Constant table values, and [Flags] markers per assembly.
+        let mut nested_enclosing_per_asm: Vec<HashMap<MetadataToken, MetadataToken>> =
+            Vec::with_capacity(assemblies.len());
+        let mut constants_per_asm: Vec<HashMap<MetadataToken, (u8, Vec<u8>)>> =
+            Vec::with_capacity(assemblies.len());
+        let mut flags_enums_per_asm: Vec<HashSet<MetadataToken>> =
+            Vec::with_capacity(assemblies.len());
+
+        for md in assemblies {
+            let mut nested_map = HashMap::new();
+            for nc in md.nested_classes()? {
+                nested_map.insert(nc.nested_class, nc.enclosing_class);
+            }
+            nested_enclosing_per_asm.push(nested_map);
+
+            let mut const_map = HashMap::new();
+            for row in md.constants()? {
+                if row.parent.table() == Some(TableId::Field) {
+                    const_map.insert(row.parent, (row.element_type, row.value.to_vec()));
+                }
+            }
+            constants_per_asm.push(const_map);
+
+            let mut flags_set = HashSet::new();
+            for ca in md.custom_attributes()? {
+                if ca.parent.table() == Some(TableId::TypeDef)
+                    && is_flags_attribute_ctor(ca.attribute_type, md)
+                {
+                    flags_set.insert(ca.parent);
+                }
+            }
+            flags_enums_per_asm.push(flags_set);
+        }
+
+        // Pass 1: Assign deterministic TypeIds to all non-<Module> TypeDef rows across all assemblies
+        // and index them early so cross-assembly base types & TypeRefs resolve cleanly.
+        let mut ordered_defs: Vec<(
+            usize,
+            TypeId,
+            MetadataToken,
+            String,
+            String,
+            String,
+            forge_metadata::TypeDefRow<'_>,
+        )> = Vec::new();
+        for (asm_idx, md) in assemblies.iter().enumerate() {
+            let asm_name_lower = table
+                .assembly_names
+                .get(asm_idx)
+                .map_or_else(String::new, |s| s.to_ascii_lowercase());
+            let type_defs = md.type_defs()?;
+            let mut raw_td_names: HashMap<MetadataToken, (&str, &str)> = HashMap::new();
+            for td in &type_defs {
+                if let Ok(tok) = MetadataToken::for_table(TableId::TypeDef, td.row_index) {
+                    raw_td_names.insert(tok, (td.type_namespace, td.type_name));
+                }
+            }
+            let nested_map = &nested_enclosing_per_asm[asm_idx];
+
+            for td in type_defs {
+                if td.row_index == 1 && td.type_name == "<Module>" {
+                    continue;
+                }
+                let raw_tok = MetadataToken::for_table(TableId::TypeDef, td.row_index)?;
+                let scoped_tok = scope_token(asm_idx, raw_tok)?;
+                let type_id = table.alloc_type_id()?;
+                let (ns, qualified_name) =
+                    resolve_nested_typedef_name(raw_tok, nested_map, &raw_td_names);
+                let full_name = format_full_name(&ns, &qualified_name);
+
+                table.by_token.insert(scoped_tok, type_id);
+                table
+                    .by_assembly_and_full_name
+                    .insert((asm_name_lower.clone(), full_name.clone()), type_id);
+                table
+                    .by_full_name
+                    .entry(full_name.clone())
+                    .or_insert(type_id);
+
+                ordered_defs.push((
+                    asm_idx,
+                    type_id,
+                    scoped_tok,
+                    ns,
+                    qualified_name,
+                    full_name,
+                    td,
+                ));
+            }
+        }
+
+        // Pass 2: Topological sort across ALL loaded assemblies so every base class (intra- or
+        // cross-assembly) is resolved before its derived classes, with explicit cycle detection.
         let mut def_index_by_id: HashMap<TypeId, usize> = HashMap::new();
-        for (idx, (type_id, _, _)) in ordered_defs.iter().enumerate() {
+        for (idx, (_, type_id, _, _, _, _, _)) in ordered_defs.iter().enumerate() {
             def_index_by_id.insert(*type_id, idx);
         }
 
@@ -168,7 +319,7 @@ impl TypeTable {
                     continue;
                 }
                 if state[idx] == 1 {
-                    let (_, tok, ref td) = ordered_defs[idx];
+                    let (_, _, tok, _, _, _, ref td) = ordered_defs[idx];
                     return Err(ForgeError::metadata(
                         290,
                         format!(
@@ -181,29 +332,39 @@ impl TypeTable {
                 state[idx] = 1;
                 stack.push((idx, true));
 
-                let extends = ordered_defs[idx].2.extends;
-                if extends.table() == Some(TableId::TypeDef) && !extends.is_null() {
-                    let base_id = *table.by_token.get(&extends).ok_or_else(|| {
-                        ForgeError::metadata(
-                            291,
-                            format!("TypeDef extends unknown intra-assembly token {extends}"),
-                        )
-                    })?;
-                    if let Some(&base_idx) = def_index_by_id.get(&base_id) {
-                        if state[base_idx] == 1 {
-                            let (_, tok, ref td) = ordered_defs[idx];
-                            return Err(ForgeError::metadata(
-                                290,
-                                format!(
-                                    "circular inheritance detected for TypeDef `{}`",
-                                    td.type_name
-                                ),
+                let (asm_idx, _, tok, _, _, _, ref td) = ordered_defs[idx];
+                let extends = td.extends;
+                let base_id_opt = match extends.table() {
+                    Some(TableId::TypeDef) if !extends.is_null() => {
+                        let scoped_base = scope_token(asm_idx, extends)?;
+                        let base_id = *table.by_token.get(&scoped_base).ok_or_else(|| {
+                            ForgeError::metadata(
+                                291,
+                                format!("TypeDef extends unknown intra-assembly token {extends}"),
                             )
-                            .with_context(format!("token={tok}, extends={extends}")));
-                        }
-                        if state[base_idx] == 0 {
-                            stack.push((base_idx, false));
-                        }
+                        })?;
+                        Some(base_id)
+                    }
+                    Some(TableId::TypeRef) if !extends.is_null() => {
+                        table.try_resolve_typeref_user_type(asm_idx, extends, assemblies)?
+                    }
+                    _ => None,
+                };
+                if let Some(base_id) = base_id_opt
+                    && let Some(&base_idx) = def_index_by_id.get(&base_id)
+                {
+                    if state[base_idx] == 1 {
+                        return Err(ForgeError::metadata(
+                            290,
+                            format!(
+                                "circular inheritance detected for TypeDef `{}`",
+                                td.type_name
+                            ),
+                        )
+                        .with_context(format!("token={tok}, extends={extends}")));
+                    }
+                    if state[base_idx] == 0 {
+                        stack.push((base_idx, false));
                     }
                 }
             }
@@ -211,9 +372,20 @@ impl TypeTable {
 
         // Pass 3: Construct each TypeDescriptor in base-before-derived topological order.
         for &idx in &topo_order {
-            let (type_id, token, ref td) = ordered_defs[idx];
+            let (asm_idx, type_id, scoped_token, ref ns, ref simple_name, ref full_name, ref td) =
+                ordered_defs[idx];
+            let metadata = assemblies[asm_idx];
+            let asm_name = table
+                .assembly_names
+                .get(asm_idx)
+                .cloned()
+                .unwrap_or_default();
+            let raw_td_token = MetadataToken::for_table(TableId::TypeDef, td.row_index)?;
+
             let (base_type, external_base) =
-                resolve_base_type(td.extends, metadata, &table.by_token)?;
+                table.resolve_base_type_multi(asm_idx, td.extends, assemblies)?;
+            let is_enum = base_type == Some(TypeId::ENUM);
+            let is_flags_enum = is_enum && flags_enums_per_asm[asm_idx].contains(&raw_td_token);
 
             let mut instance_fields = match base_type {
                 Some(base_id) => table.get(base_id)?.instance_fields.clone(),
@@ -225,14 +397,30 @@ impl TypeTable {
             };
 
             let mut static_fields = Vec::new();
+            let mut enum_underlying_type = if is_enum { Some(ElementType::I4) } else { None };
+            let mut enum_members = Vec::new();
+            let asm_constants = &constants_per_asm[asm_idx];
+
             for field_row_idx in td.fields.clone() {
                 let field_row = metadata.field(field_row_idx)?;
+                let raw_field_token = MetadataToken::for_table(TableId::Field, field_row_idx)?;
                 if (field_row.flags & FIELD_ATTR_LITERAL) != 0 {
+                    if is_enum
+                        && let Some((elem_tag, blob)) = asm_constants.get(&raw_field_token)
+                        && let Some(val) = decode_constant_i64(*elem_tag, blob)
+                    {
+                        enum_members.push((field_row.name.to_owned(), val));
+                    }
                     continue;
                 }
-                let field_token = MetadataToken::for_table(TableId::Field, field_row_idx)?;
+                let field_token = scope_token(asm_idx, raw_field_token)?;
                 let field_sig = FieldSig::parse(field_row.signature)?;
-                let default_value = default_value_for_element_type(&field_sig.field_type);
+                let field_type =
+                    table.canonicalize_element_type(asm_idx, &field_sig.field_type, assemblies)?;
+                if is_enum && field_row.name == "value__" {
+                    enum_underlying_type = Some(field_type.clone());
+                }
+                let default_value = default_value_for_element_type(&field_type);
                 let is_static = (field_row.flags & FIELD_ATTR_STATIC) != 0;
 
                 if is_static {
@@ -244,7 +432,7 @@ impl TypeTable {
                         flags: field_row.flags,
                         is_static: true,
                         slot_index,
-                        field_type: field_sig.field_type,
+                        field_type,
                         default_value,
                     };
                     table.fields_by_token.insert(field_token, desc.clone());
@@ -258,7 +446,7 @@ impl TypeTable {
                         flags: field_row.flags,
                         is_static: false,
                         slot_index,
-                        field_type: field_sig.field_type,
+                        field_type,
                         default_value,
                     };
                     table.fields_by_token.insert(field_token, desc.clone());
@@ -270,8 +458,10 @@ impl TypeTable {
             let mut cctor = None;
             for method_row_idx in td.methods.clone() {
                 let md_row = metadata.method_def(method_row_idx)?;
-                let method_token = md_row.token()?;
-                let sig = MethodSig::parse(md_row.signature)?;
+                let raw_method_token = md_row.token()?;
+                let method_token = scope_token(asm_idx, raw_method_token)?;
+                let parsed_sig = MethodSig::parse(md_row.signature)?;
+                let sig = table.canonicalize_method_sig(asm_idx, &parsed_sig, assemblies)?;
                 let is_static = (md_row.flags & METHOD_ATTR_STATIC) != 0;
                 let is_virtual = (md_row.flags & METHOD_ATTR_VIRTUAL) != 0;
                 let is_new_slot = (md_row.flags & METHOD_ATTR_NEW_SLOT) != 0;
@@ -287,7 +477,7 @@ impl TypeTable {
                 let vtable_slot = if is_virtual && !is_static {
                     let norm_sig =
                         NormalizedMethodSig::from_method_sig(&sig, Some(metadata), &|tok| {
-                            table.by_token.get(&tok).copied()
+                            table.resolve_scoped_type_token_opt(tok, assemblies)
                         });
                     let target = VTableTarget::MethodDef(method_token);
                     if is_new_slot {
@@ -316,12 +506,13 @@ impl TypeTable {
                 methods.push(m_desc);
             }
 
-            let full_name = format_full_name(td.type_namespace, td.type_name);
             let descriptor = TypeDescriptor {
                 id: type_id,
-                token: Some(token),
-                namespace: td.type_namespace.to_owned(),
-                name: td.type_name.to_owned(),
+                token: Some(scoped_token),
+                assembly_index: asm_idx,
+                assembly_name: asm_name,
+                namespace: ns.clone(),
+                name: simple_name.clone(),
                 full_name: full_name.clone(),
                 flags: td.flags,
                 base_type,
@@ -335,67 +526,87 @@ impl TypeTable {
                 cctor,
                 generic_def: None,
                 generic_type_args: Vec::new(),
+                enum_underlying_type,
+                enum_members,
+                is_flags_enum,
             };
 
             let vec_idx = table.types.len();
             table.types.push(descriptor);
             table.by_id.insert(type_id, vec_idx);
-            table.by_full_name.entry(full_name).or_insert(type_id);
         }
 
-        // Pass 4: Resolve `InterfaceImpl` rows, transitive interface closures (including base
-        // classes and super-interfaces), per-class interface method dispatch maps, and
-        // `MethodImpl` explicit interface mappings.
-        table.resolve_interfaces(metadata, &ordered_defs, &topo_order)?;
-        table.resolve_external_method_impls(metadata)?;
+        // Pass 4: Resolve `InterfaceImpl` rows, transitive interface closures (including cross-
+        // assembly base classes and super-interfaces), per-class interface method dispatch maps,
+        // and `MethodImpl` explicit interface mappings across all assemblies.
+        table.resolve_interfaces_multi(assemblies, &ordered_defs, &topo_order)?;
+        table.resolve_external_method_impls_multi(assemblies)?;
 
         Ok(table)
     }
 
-    fn resolve_external_method_impls(&mut self, metadata: &Metadata<'_>) -> Result<()> {
-        for row in metadata.method_impls()? {
-            let Some(&class_id) = self.by_token.get(&row.class) else {
-                continue;
-            };
-            if row.method_body.table() != Some(TableId::MethodDef) {
-                continue;
-            }
-            if row.method_declaration.table() != Some(TableId::MemberRef) {
-                continue;
-            }
-            let mr = metadata.member_ref(row.method_declaration.row_index())?;
-            let Ok(sig) = MethodSig::parse(mr.signature) else {
-                continue;
-            };
-            let iface_id = match mr.class.table() {
-                Some(TableId::TypeRef) => {
-                    let (ns, name) = resolve_type_ref_qualified_name(metadata, mr.class)?;
-                    builtin_type_id_by_name(&ns, &name)
+    fn resolve_external_method_impls_multi(&mut self, assemblies: &[&Metadata<'_>]) -> Result<()> {
+        for (asm_idx, metadata) in assemblies.iter().enumerate() {
+            for row in metadata.method_impls()? {
+                let scoped_class = scope_token(asm_idx, row.class)?;
+                let Some(&class_id) = self.by_token.get(&scoped_class) else {
+                    continue;
+                };
+                if row.method_body.table() != Some(TableId::MethodDef) {
+                    continue;
                 }
-                Some(TableId::TypeSpec) => {
-                    let ts = metadata.type_spec(mr.class.row_index())?;
-                    if let Ok(parsed) = TypeSpecSig::parse(ts.signature)
-                        && let ElementType::GenericInst { generic_type, .. } = parsed.element_type
-                        && generic_type.table() == Some(TableId::TypeRef)
-                    {
-                        let (ns, name) = resolve_type_ref_qualified_name(metadata, generic_type)?;
-                        builtin_type_id_by_name(&ns, &name)
-                    } else {
-                        None
+                let scoped_body = scope_token(asm_idx, row.method_body)?;
+                if row.method_declaration.table() != Some(TableId::MemberRef) {
+                    continue;
+                }
+                let mr = metadata.member_ref(row.method_declaration.row_index())?;
+                let Ok(sig) = MethodSig::parse(mr.signature) else {
+                    continue;
+                };
+                let iface_id = match mr.class.table() {
+                    Some(TableId::TypeRef) => {
+                        let (ns, name) = resolve_type_ref_qualified_name(metadata, mr.class)?;
+                        builtin_type_id_by_name(&ns, &name).or_else(|| {
+                            self.try_resolve_typeref_user_type(asm_idx, mr.class, assemblies)
+                                .ok()
+                                .flatten()
+                        })
                     }
+                    Some(TableId::TypeSpec) => {
+                        let ts = metadata.type_spec(mr.class.row_index())?;
+                        if let Ok(parsed) = TypeSpecSig::parse(ts.signature)
+                            && let ElementType::GenericInst { generic_type, .. } =
+                                parsed.element_type
+                            && generic_type.table() == Some(TableId::TypeRef)
+                        {
+                            let (ns, name) =
+                                resolve_type_ref_qualified_name(metadata, generic_type)?;
+                            builtin_type_id_by_name(&ns, &name).or_else(|| {
+                                self.try_resolve_typeref_user_type(
+                                    asm_idx,
+                                    generic_type,
+                                    assemblies,
+                                )
+                                .ok()
+                                .flatten()
+                            })
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(interface_id) = iface_id {
+                    self.external_method_impls
+                        .entry(class_id)
+                        .or_default()
+                        .push(ExternalMethodImpl {
+                            interface_id,
+                            method_name: mr.name.to_owned(),
+                            param_count: sig.params.len(),
+                            body_token: scoped_body,
+                        });
                 }
-                _ => None,
-            };
-            if let Some(interface_id) = iface_id {
-                self.external_method_impls
-                    .entry(class_id)
-                    .or_default()
-                    .push(ExternalMethodImpl {
-                        interface_id,
-                        method_name: mr.name.to_owned(),
-                        param_count: sig.params.len(),
-                        body_token: row.method_body,
-                    });
             }
         }
         Ok(())
@@ -503,55 +714,82 @@ impl TypeTable {
         None
     }
 
-    #[allow(clippy::too_many_lines)]
-    fn resolve_interfaces(
+    #[allow(clippy::too_many_lines, clippy::type_complexity)]
+    fn resolve_interfaces_multi(
         &mut self,
-        metadata: &Metadata<'_>,
-        ordered_defs: &[(TypeId, MetadataToken, forge_metadata::TypeDefRow<'_>)],
+        assemblies: &[&Metadata<'_>],
+        ordered_defs: &[(
+            usize,
+            TypeId,
+            MetadataToken,
+            String,
+            String,
+            String,
+            forge_metadata::TypeDefRow<'_>,
+        )],
         topo_order: &[usize],
     ) -> Result<()> {
         let mut direct_ifaces: HashMap<TypeId, Vec<TypeId>> = HashMap::new();
-        for row in metadata.interface_impls()? {
-            let Some(&class_id) = self.by_token.get(&row.class) else {
-                continue;
-            };
-            let resolved_iface = match row.interface.table() {
-                Some(TableId::TypeDef) => self.by_token.get(&row.interface).copied(),
-                Some(TableId::TypeRef) => {
-                    let (ns, name) = resolve_type_ref_qualified_name(metadata, row.interface)?;
-                    builtin_type_id_by_name(&ns, &name).or_else(|| {
-                        let full = format_full_name(&ns, &name);
-                        self.by_full_name.get(&full).copied()
-                    })
-                }
-                Some(TableId::TypeSpec) => {
-                    let ts = metadata.type_spec(row.interface.row_index())?;
-                    if let Ok(parsed) = TypeSpecSig::parse(ts.signature)
-                        && let ElementType::GenericInst { generic_type, .. } = parsed.element_type
-                    {
-                        match generic_type.table() {
-                            Some(TableId::TypeDef) => self.by_token.get(&generic_type).copied(),
-                            Some(TableId::TypeRef) => {
-                                let (ns, name) =
-                                    resolve_type_ref_qualified_name(metadata, generic_type)?;
-                                builtin_type_id_by_name(&ns, &name)
-                            }
-                            _ => None,
-                        }
-                    } else {
-                        None
+        for (asm_idx, metadata) in assemblies.iter().enumerate() {
+            for row in metadata.interface_impls()? {
+                let scoped_class = scope_token(asm_idx, row.class)?;
+                let Some(&class_id) = self.by_token.get(&scoped_class) else {
+                    continue;
+                };
+                let resolved_iface = match row.interface.table() {
+                    Some(TableId::TypeDef) => {
+                        let scoped = scope_token(asm_idx, row.interface)?;
+                        self.by_token.get(&scoped).copied()
                     }
+                    Some(TableId::TypeRef) => {
+                        let (ns, name) = resolve_type_ref_qualified_name(metadata, row.interface)?;
+                        builtin_type_id_by_name(&ns, &name).or_else(|| {
+                            self.try_resolve_typeref_user_type(asm_idx, row.interface, assemblies)
+                                .ok()
+                                .flatten()
+                        })
+                    }
+                    Some(TableId::TypeSpec) => {
+                        let ts = metadata.type_spec(row.interface.row_index())?;
+                        if let Ok(parsed) = TypeSpecSig::parse(ts.signature)
+                            && let ElementType::GenericInst { generic_type, .. } =
+                                parsed.element_type
+                        {
+                            match generic_type.table() {
+                                Some(TableId::TypeDef) => {
+                                    let scoped = scope_token(asm_idx, generic_type)?;
+                                    self.by_token.get(&scoped).copied()
+                                }
+                                Some(TableId::TypeRef) => {
+                                    let (ns, name) =
+                                        resolve_type_ref_qualified_name(metadata, generic_type)?;
+                                    builtin_type_id_by_name(&ns, &name).or_else(|| {
+                                        self.try_resolve_typeref_user_type(
+                                            asm_idx,
+                                            generic_type,
+                                            assemblies,
+                                        )
+                                        .ok()
+                                        .flatten()
+                                    })
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(iface_id) = resolved_iface {
+                    direct_ifaces.entry(class_id).or_default().push(iface_id);
                 }
-                _ => None,
-            };
-            if let Some(iface_id) = resolved_iface {
-                direct_ifaces.entry(class_id).or_default().push(iface_id);
             }
         }
 
         // Compute transitive interface closure in base-before-derived topological order.
         for &def_idx in topo_order {
-            let type_id = ordered_defs[def_idx].0;
+            let type_id = ordered_defs[def_idx].1;
             let base_ifaces = self
                 .get(type_id)?
                 .base_type
@@ -591,7 +829,7 @@ impl TypeTable {
 
         // Build per-class interface method dispatch maps for all concrete (non-interface) types.
         for &def_idx in topo_order {
-            let class_id = ordered_defs[def_idx].0;
+            let class_id = ordered_defs[def_idx].1;
             let (is_iface, class_ifaces) = {
                 let desc = self.get(class_id)?;
                 (desc.is_interface(), desc.interfaces.clone())
@@ -614,17 +852,16 @@ impl TypeTable {
                     if im.is_static() {
                         continue;
                     }
-                    let im_norm =
-                        NormalizedMethodSig::from_method_sig(&im.signature, Some(metadata), &|t| {
-                            self.by_token.get(&t).copied()
-                        });
+                    let im_norm = NormalizedMethodSig::from_method_sig(&im.signature, None, &|t| {
+                        self.resolve_scoped_type_token_opt(t, assemblies)
+                    });
                     if let Some(target) = self.find_interface_method_impl(
                         class_id,
                         &iface_name,
                         &iface_full_name,
                         im,
                         &im_norm,
-                        metadata,
+                        assemblies,
                     ) {
                         dispatch.insert(im.token, target);
                     }
@@ -646,7 +883,7 @@ impl TypeTable {
         iface_full_name: &str,
         iface_method: &MethodDescriptor,
         iface_norm_sig: &NormalizedMethodSig,
-        metadata: &Metadata<'_>,
+        assemblies: &[&Metadata<'_>],
     ) -> Option<VTableTarget> {
         let class_desc = self.get(class_id).ok()?;
         let explicit_full = format!("{iface_full_name}.{}", iface_method.name);
@@ -676,8 +913,8 @@ impl TypeTable {
                 !m.is_static()
                     && !m.is_abstract()
                     && (m.name == explicit_full || m.name == explicit_short)
-                    && NormalizedMethodSig::from_method_sig(&m.signature, Some(metadata), &|t| {
-                        self.by_token.get(&t).copied()
+                    && NormalizedMethodSig::from_method_sig(&m.signature, None, &|t| {
+                        self.resolve_scoped_type_token_opt(t, assemblies)
                     }) == *iface_norm_sig
             }) {
                 return Some(resolve_target(m));
@@ -687,8 +924,8 @@ impl TypeTable {
                 !m.is_static()
                     && !m.is_abstract()
                     && m.name == iface_method.name
-                    && NormalizedMethodSig::from_method_sig(&m.signature, Some(metadata), &|t| {
-                        self.by_token.get(&t).copied()
+                    && NormalizedMethodSig::from_method_sig(&m.signature, None, &|t| {
+                        self.resolve_scoped_type_token_opt(t, assemblies)
                     }) == *iface_norm_sig
             }) {
                 return Some(resolve_target(m));
@@ -723,6 +960,184 @@ impl TypeTable {
         }
 
         None
+    }
+
+    fn try_resolve_typeref_user_type(
+        &self,
+        asm_idx: usize,
+        raw_typeref: MetadataToken,
+        assemblies: &[&Metadata<'_>],
+    ) -> Result<Option<TypeId>> {
+        let Some(metadata) = assemblies.get(asm_idx) else {
+            return Ok(None);
+        };
+        let (ns, name) = resolve_type_ref_qualified_name(metadata, raw_typeref)?;
+        if builtin_type_id_by_name(&ns, &name).is_some() {
+            return Ok(None);
+        }
+        let full = format_full_name(&ns, &name);
+        if let Some(target_asm_name) = resolve_type_ref_assembly_name(metadata, raw_typeref)? {
+            let key = (target_asm_name.to_ascii_lowercase(), full.clone());
+            if let Some(&id) = self.by_assembly_and_full_name.get(&key) {
+                return Ok(Some(id));
+            }
+        }
+        Ok(self.by_full_name.get(&full).copied())
+    }
+
+    fn resolve_base_type_multi(
+        &self,
+        asm_idx: usize,
+        extends: MetadataToken,
+        assemblies: &[&Metadata<'_>],
+    ) -> Result<(Option<TypeId>, Option<String>)> {
+        if extends.is_null() {
+            return Ok((None, None));
+        }
+        match extends.table() {
+            Some(TableId::TypeDef) => {
+                let scoped = scope_token(asm_idx, extends)?;
+                let &base_id = self.by_token.get(&scoped).ok_or_else(|| {
+                    ForgeError::metadata(
+                        291,
+                        format!("TypeDef extends unknown intra-assembly TypeDef {extends}"),
+                    )
+                })?;
+                Ok((Some(base_id), None))
+            }
+            Some(TableId::TypeRef) => {
+                let metadata = assemblies[asm_idx];
+                let (ns, name) = resolve_type_ref_qualified_name(metadata, extends)?;
+                if let Some(builtin) = builtin_type_id_by_name(&ns, &name) {
+                    return Ok((Some(builtin), None));
+                }
+                if let Some(user_id) =
+                    self.try_resolve_typeref_user_type(asm_idx, extends, assemblies)?
+                {
+                    return Ok((Some(user_id), None));
+                }
+                Ok((Some(TypeId::OBJECT), Some(format_full_name(&ns, &name))))
+            }
+            _ => Ok((Some(TypeId::OBJECT), None)),
+        }
+    }
+
+    /// Canonicalizes an [`ElementType`] parsed from `assemblies[asm_idx]` so every embedded
+    /// metadata token is globally scoped (and any `TypeRef` pointing to a loaded user assembly
+    /// `TypeDef` is rewritten to that `TypeDef`'s canonical scoped token).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if token scoping or `TypeRef` resolution fails.
+    pub fn canonicalize_element_type(
+        &self,
+        asm_idx: usize,
+        ty: &ElementType,
+        assemblies: &[&Metadata<'_>],
+    ) -> Result<ElementType> {
+        match ty {
+            ElementType::Class(tok) => {
+                let scoped = self.canonicalize_type_token(asm_idx, *tok, assemblies)?;
+                Ok(ElementType::Class(scoped))
+            }
+            ElementType::ValueType(tok) => {
+                let scoped = self.canonicalize_type_token(asm_idx, *tok, assemblies)?;
+                Ok(ElementType::ValueType(scoped))
+            }
+            ElementType::SzArray(inner) => Ok(ElementType::SzArray(Box::new(
+                self.canonicalize_element_type(asm_idx, inner, assemblies)?,
+            ))),
+            ElementType::ByRef(inner) => Ok(ElementType::ByRef(Box::new(
+                self.canonicalize_element_type(asm_idx, inner, assemblies)?,
+            ))),
+            ElementType::Ptr(inner) => Ok(ElementType::Ptr(Box::new(
+                self.canonicalize_element_type(asm_idx, inner, assemblies)?,
+            ))),
+            ElementType::GenericInst {
+                is_value_type,
+                generic_type,
+                type_args,
+            } => {
+                let scoped_generic =
+                    self.canonicalize_type_token(asm_idx, *generic_type, assemblies)?;
+                let mut canonical_args = Vec::with_capacity(type_args.len());
+                for arg in type_args {
+                    canonical_args.push(self.canonicalize_element_type(asm_idx, arg, assemblies)?);
+                }
+                Ok(ElementType::GenericInst {
+                    is_value_type: *is_value_type,
+                    generic_type: scoped_generic,
+                    type_args: canonical_args,
+                })
+            }
+            other => Ok(other.clone()),
+        }
+    }
+
+    fn canonicalize_type_token(
+        &self,
+        asm_idx: usize,
+        raw_tok: MetadataToken,
+        assemblies: &[&Metadata<'_>],
+    ) -> Result<MetadataToken> {
+        match raw_tok.table() {
+            Some(TableId::TypeDef | TableId::TypeSpec) => scope_token(asm_idx, raw_tok),
+            Some(TableId::TypeRef) => {
+                if let Some(user_id) =
+                    self.try_resolve_typeref_user_type(asm_idx, raw_tok, assemblies)?
+                    && let Some(&canonical_tok) = self
+                        .by_token
+                        .iter()
+                        .find_map(|(tok, &id)| (id == user_id).then_some(tok))
+                {
+                    return Ok(canonical_tok);
+                }
+                scope_token(asm_idx, raw_tok)
+            }
+            _ => Ok(raw_tok),
+        }
+    }
+
+    fn canonicalize_method_sig(
+        &self,
+        asm_idx: usize,
+        sig: &MethodSig,
+        assemblies: &[&Metadata<'_>],
+    ) -> Result<MethodSig> {
+        let return_type = self.canonicalize_element_type(asm_idx, &sig.return_type, assemblies)?;
+        let mut params = Vec::with_capacity(sig.params.len());
+        for p in &sig.params {
+            params.push(self.canonicalize_element_type(asm_idx, p, assemblies)?);
+        }
+        Ok(MethodSig {
+            calling_convention: sig.calling_convention,
+            has_this: sig.has_this,
+            explicit_this: sig.explicit_this,
+            generic_param_count: sig.generic_param_count,
+            return_type,
+            params,
+        })
+    }
+
+    fn resolve_scoped_type_token_opt(
+        &self,
+        scoped_tok: MetadataToken,
+        assemblies: &[&Metadata<'_>],
+    ) -> Option<TypeId> {
+        match scoped_tok.table() {
+            Some(TableId::TypeDef) => self.by_token.get(&scoped_tok).copied(),
+            Some(TableId::TypeRef) => {
+                let (asm_idx, local_tok) = unscope_token(scoped_tok, self.assembly_count);
+                let md = assemblies.get(asm_idx)?;
+                let (ns, name) = resolve_type_ref_qualified_name(md, local_tok).ok()?;
+                builtin_type_id_by_name(&ns, &name).or_else(|| {
+                    self.try_resolve_typeref_user_type(asm_idx, local_tok, assemblies)
+                        .ok()
+                        .flatten()
+                })
+            }
+            _ => None,
+        }
     }
 
     /// Returns all registered [`TypeDescriptor`]s (built-ins followed by assembly types).
@@ -771,27 +1186,68 @@ impl TypeTable {
         token: MetadataToken,
         metadata: &Metadata<'_>,
     ) -> Result<TypeId> {
-        match token.table() {
-            Some(TableId::TypeDef) => self.by_token.get(&token).copied().ok_or_else(|| {
-                ForgeError::runtime(546, format!("unresolved TypeDef token {token}"))
+        self.resolve_type_token_in_assemblies(0, token, &[metadata])
+    }
+
+    /// Resolves a local `TypeDef` or `TypeRef` token from `assemblies[asm_idx]` to its
+    /// runtime [`TypeId`] across all loaded user assemblies and built-ins.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `token` cannot be resolved to a known type.
+    pub fn resolve_type_token_in_assemblies(
+        &self,
+        asm_idx: usize,
+        token: MetadataToken,
+        assemblies: &[&Metadata<'_>],
+    ) -> Result<TypeId> {
+        let scoped = scope_token(asm_idx, token)?;
+        self.resolve_scoped_type_token(scoped, assemblies)
+    }
+
+    /// Resolves an already-scoped `TypeDef` or `TypeRef` token to its runtime [`TypeId`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `scoped_token` cannot be resolved to a known type.
+    pub fn resolve_scoped_type_token(
+        &self,
+        scoped_token: MetadataToken,
+        assemblies: &[&Metadata<'_>],
+    ) -> Result<TypeId> {
+        match scoped_token.table() {
+            Some(TableId::TypeDef) => self.by_token.get(&scoped_token).copied().ok_or_else(|| {
+                ForgeError::runtime(546, format!("unresolved TypeDef token {scoped_token}"))
             }),
             Some(TableId::TypeRef) => {
-                let (ns, name) = resolve_type_ref_qualified_name(metadata, token)?;
+                let (asm_idx, local_tok) = unscope_token(scoped_token, self.assembly_count);
+                let metadata = assemblies.get(asm_idx).ok_or_else(|| {
+                    ForgeError::runtime(
+                        546,
+                        format!(
+                            "assembly index {asm_idx} out of bounds for TypeRef {scoped_token}"
+                        ),
+                    )
+                })?;
+                let (ns, name) = resolve_type_ref_qualified_name(metadata, local_tok)?;
                 if let Some(builtin) = builtin_type_id_by_name(&ns, &name) {
                     return Ok(builtin);
                 }
+                if let Some(user_id) =
+                    self.try_resolve_typeref_user_type(asm_idx, local_tok, assemblies)?
+                {
+                    return Ok(user_id);
+                }
                 let full = format_full_name(&ns, &name);
-                self.by_full_name.get(&full).copied().ok_or_else(|| {
-                    ForgeError::runtime(
-                        546,
-                        format!("unsupported or unresolved external TypeRef `{full}`"),
-                    )
-                    .with_context(format!("token={token}"))
-                })
+                Err(ForgeError::runtime(
+                    546,
+                    format!("unsupported or unresolved external TypeRef `{full}`"),
+                )
+                .with_context(format!("token={scoped_token}")))
             }
             _ => Err(ForgeError::runtime(
                 546,
-                format!("unsupported type metadata token {token}"),
+                format!("unsupported type metadata token {scoped_token}"),
             )),
         }
     }
@@ -809,21 +1265,48 @@ impl TypeTable {
         type_args: &[ElementType],
         method_args: &[ElementType],
     ) -> Result<ElementType> {
+        self.resolve_type_token_to_element_type_in_assemblies(
+            0,
+            token,
+            &[metadata],
+            type_args,
+            method_args,
+        )
+    }
+
+    /// Resolves a local `TypeDef`, `TypeRef`, or `TypeSpec` token from `assemblies[asm_idx]`
+    /// into a canonicalized, substituted [`ElementType`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the metadata token or `TypeSpec` signature is malformed.
+    pub fn resolve_type_token_to_element_type_in_assemblies(
+        &self,
+        asm_idx: usize,
+        token: MetadataToken,
+        assemblies: &[&Metadata<'_>],
+        type_args: &[ElementType],
+        method_args: &[ElementType],
+    ) -> Result<ElementType> {
+        let metadata = assemblies.get(asm_idx).ok_or_else(|| {
+            ForgeError::runtime(546, format!("assembly index {asm_idx} out of bounds"))
+        })?;
         match token.table() {
             Some(TableId::TypeDef) => {
-                if let Some(&id) = self.by_token.get(&token)
-                    && self
-                        .get(id)
-                        .is_ok_and(|d| d.base_type == Some(TypeId::VALUE_TYPE))
+                let scoped = scope_token(asm_idx, token)?;
+                if let Some(&id) = self.by_token.get(&scoped)
+                    && self.get(id).is_ok_and(|d| {
+                        d.base_type == Some(TypeId::VALUE_TYPE) || d.base_type == Some(TypeId::ENUM)
+                    })
                 {
-                    Ok(ElementType::ValueType(token))
+                    Ok(ElementType::ValueType(scoped))
                 } else {
-                    Ok(ElementType::Class(token))
+                    Ok(ElementType::Class(scoped))
                 }
             }
             Some(TableId::TypeRef) => {
-                let tr = metadata.type_ref(token.row_index())?;
-                Ok(match (tr.type_namespace, tr.type_name) {
+                let (ns, name) = resolve_type_ref_qualified_name(metadata, token)?;
+                Ok(match (ns.as_str(), name.as_str()) {
                     ("System", "Void") => ElementType::Void,
                     ("System", "Boolean") => ElementType::Boolean,
                     ("System", "Char") => ElementType::Char,
@@ -841,15 +1324,35 @@ impl TypeTable {
                     ("System", "UIntPtr") => ElementType::UIntPtr,
                     ("System", "String") => ElementType::String,
                     ("System", "Object") => ElementType::Object,
-                    (ns, name) => {
-                        if let Some(id) = builtin_type_id_by_name(ns, name)
-                            && self
-                                .get(id)
-                                .is_ok_and(|d| d.base_type == Some(TypeId::VALUE_TYPE))
+                    (ns_s, name_s) => {
+                        if let Some(id) = builtin_type_id_by_name(ns_s, name_s) {
+                            let scoped = scope_token(asm_idx, token)?;
+                            if self.get(id).is_ok_and(|d| {
+                                d.base_type == Some(TypeId::VALUE_TYPE)
+                                    || d.base_type == Some(TypeId::ENUM)
+                            }) {
+                                ElementType::ValueType(scoped)
+                            } else {
+                                ElementType::Class(scoped)
+                            }
+                        } else if let Some(user_id) =
+                            self.try_resolve_typeref_user_type(asm_idx, token, assemblies)?
                         {
-                            ElementType::ValueType(token)
+                            let canonical_tok = self
+                                .get(user_id)
+                                .ok()
+                                .and_then(|d| d.token)
+                                .unwrap_or(scope_token(asm_idx, token)?);
+                            if self.get(user_id).is_ok_and(|d| {
+                                d.base_type == Some(TypeId::VALUE_TYPE)
+                                    || d.base_type == Some(TypeId::ENUM)
+                            }) {
+                                ElementType::ValueType(canonical_tok)
+                            } else {
+                                ElementType::Class(canonical_tok)
+                            }
                         } else {
-                            ElementType::Class(token)
+                            ElementType::Class(scope_token(asm_idx, token)?)
                         }
                     }
                 })
@@ -857,7 +1360,9 @@ impl TypeTable {
             Some(TableId::TypeSpec) => {
                 let row = metadata.type_spec(token.row_index())?;
                 let parsed = TypeSpecSig::parse(row.signature)?;
-                substitute_element_type(&parsed.element_type, type_args, method_args)
+                let canonical =
+                    self.canonicalize_element_type(asm_idx, &parsed.element_type, assemblies)?;
+                substitute_element_type(&canonical, type_args, method_args)
             }
             _ => Err(ForgeError::runtime(
                 546,
@@ -879,16 +1384,42 @@ impl TypeTable {
         type_args: &[ElementType],
         method_args: &[ElementType],
     ) -> Result<TypeId> {
+        self.resolve_type_token_in_context_in_assemblies(
+            0,
+            token,
+            &[metadata],
+            type_args,
+            method_args,
+        )
+    }
+
+    /// Resolves a local `TypeDef`, `TypeRef`, or `TypeSpec` token from `assemblies[asm_idx]`
+    /// to a concrete runtime [`TypeId`], instantiating closed generic types on demand.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the token or generic arguments cannot be resolved.
+    pub fn resolve_type_token_in_context_in_assemblies(
+        &mut self,
+        asm_idx: usize,
+        token: MetadataToken,
+        assemblies: &[&Metadata<'_>],
+        type_args: &[ElementType],
+        method_args: &[ElementType],
+    ) -> Result<TypeId> {
         match token.table() {
-            Some(TableId::TypeDef | TableId::TypeRef) => self.resolve_type_token(token, metadata),
+            Some(TableId::TypeDef | TableId::TypeRef) => {
+                self.resolve_type_token_in_assemblies(asm_idx, token, assemblies)
+            }
             Some(TableId::TypeSpec) => {
-                let elem = self.resolve_type_token_to_element_type(
+                let elem = self.resolve_type_token_to_element_type_in_assemblies(
+                    asm_idx,
                     token,
-                    metadata,
+                    assemblies,
                     type_args,
                     method_args,
                 )?;
-                self.resolve_element_type_to_type_id(&elem, metadata)
+                self.resolve_element_type_to_type_id_in_assemblies(&elem, assemblies)
             }
             _ => Err(ForgeError::runtime(
                 546,
@@ -909,6 +1440,21 @@ impl TypeTable {
         ty: &ElementType,
         metadata: &Metadata<'_>,
     ) -> Result<TypeId> {
+        self.resolve_element_type_to_type_id_in_assemblies(ty, &[metadata])
+    }
+
+    /// Resolves a concrete canonicalized [`ElementType`] to its runtime [`TypeId`] across
+    /// all loaded `assemblies`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `ty` contains an unresolved open generic parameter or
+    /// unknown external type.
+    pub fn resolve_element_type_to_type_id_in_assemblies(
+        &mut self,
+        ty: &ElementType,
+        assemblies: &[&Metadata<'_>],
+    ) -> Result<TypeId> {
         match ty {
             ElementType::Boolean => Ok(TypeId::BOOLEAN),
             ElementType::Char => Ok(TypeId::CHAR),
@@ -928,13 +1474,17 @@ impl TypeTable {
             ElementType::Object => Ok(TypeId::OBJECT),
             ElementType::SzArray(_) => Ok(TypeId::ARRAY),
             ElementType::Class(tok) | ElementType::ValueType(tok) => {
-                self.resolve_type_token(*tok, metadata)
+                self.resolve_scoped_type_token(*tok, assemblies)
             }
             ElementType::GenericInst {
                 generic_type,
                 type_args,
                 ..
-            } => self.instantiate_generic_type(*generic_type, type_args.clone(), metadata),
+            } => self.instantiate_generic_type_in_assemblies(
+                *generic_type,
+                type_args.clone(),
+                assemblies,
+            ),
             other => Err(ForgeError::runtime(
                 546,
                 format!("cannot resolve ElementType {other:?} to a concrete runtime TypeId"),
@@ -945,63 +1495,84 @@ impl TypeTable {
     /// Returns (or instantiates and caches) the concrete closed generic [`TypeId`] for
     /// `generic_def_token` specialized with `type_args`.
     ///
-    /// All instance and static field types are substituted with `type_args` and assigned
-    /// matching type-safe default values so `GcHeap` tracing remains exact.
-    ///
     /// # Errors
     ///
     /// Returns a [`ForgeError`] if `generic_def_token` is not a known generic type definition
     /// or field type substitution fails.
-    #[allow(clippy::too_many_lines)]
     pub fn instantiate_generic_type(
         &mut self,
         generic_def_token: MetadataToken,
         type_args: Vec<ElementType>,
         metadata: &Metadata<'_>,
     ) -> Result<TypeId> {
+        self.instantiate_generic_type_in_assemblies(generic_def_token, type_args, &[metadata])
+    }
+
+    /// Multi-assembly variant of [`Self::instantiate_generic_type`] taking an already-scoped
+    /// `generic_def_token` and canonicalized `type_args`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `generic_def_token` is not a known generic type definition
+    /// or field type substitution fails.
+    #[allow(clippy::too_many_lines)]
+    pub fn instantiate_generic_type_in_assemblies(
+        &mut self,
+        generic_def_token: MetadataToken,
+        type_args: Vec<ElementType>,
+        assemblies: &[&Metadata<'_>],
+    ) -> Result<TypeId> {
         // Support built-in external generic delegates (`System.Action*` / `System.Func*`) as well.
         if generic_def_token.table() == Some(TableId::TypeRef) {
-            let tr = metadata.type_ref(generic_def_token.row_index())?;
-            if tr.type_namespace == "System"
-                && (tr.type_name.starts_with("Action`") || tr.type_name.starts_with("Func`"))
-            {
-                let key = (TypeId::MULTICAST_DELEGATE, type_args.clone());
-                if let Some(&existing) = self.generic_instantiations.get(&key) {
-                    return Ok(existing);
+            let (asm_idx, local_tok) = unscope_token(generic_def_token, self.assembly_count);
+            if let Some(metadata) = assemblies.get(asm_idx) {
+                let tr = metadata.type_ref(local_tok.row_index())?;
+                if tr.type_namespace == "System"
+                    && (tr.type_name.starts_with("Action`") || tr.type_name.starts_with("Func`"))
+                {
+                    let key = (TypeId::MULTICAST_DELEGATE, type_args.clone());
+                    if let Some(&existing) = self.generic_instantiations.get(&key) {
+                        return Ok(existing);
+                    }
+                    let id = self.alloc_type_id()?;
+                    let formatted_args = format_type_arg_list_multi(&type_args, self, assemblies);
+                    let full_name = format!("System.{}[{formatted_args}]", tr.type_name);
+                    let desc = TypeDescriptor {
+                        id,
+                        token: None,
+                        assembly_index: 0,
+                        assembly_name: String::from("System.Runtime"),
+                        namespace: String::from("System"),
+                        name: tr.type_name.to_owned(),
+                        full_name: full_name.clone(),
+                        flags: 0x0000_0101,
+                        base_type: Some(TypeId::MULTICAST_DELEGATE),
+                        external_base: None,
+                        instance_fields: FieldLayout::new(),
+                        static_fields: Vec::new(),
+                        methods: Vec::new(),
+                        vtable: VTable::system_object(),
+                        interfaces: Vec::new(),
+                        interface_dispatch: HashMap::new(),
+                        cctor: None,
+                        generic_def: Some(TypeId::MULTICAST_DELEGATE),
+                        generic_type_args: type_args,
+                        enum_underlying_type: None,
+                        enum_members: Vec::new(),
+                        is_flags_enum: false,
+                    };
+                    let idx = self.types.len();
+                    self.types.push(desc);
+                    self.by_id.insert(id, idx);
+                    self.by_full_name.entry(full_name).or_insert(id);
+                    self.generic_instantiations.insert(key, id);
+                    return Ok(id);
                 }
-                let id = self.alloc_type_id()?;
-                let formatted_args = format_type_arg_list(&type_args, self, metadata);
-                let full_name = format!("System.{}[{formatted_args}]", tr.type_name);
-                let desc = TypeDescriptor {
-                    id,
-                    token: None,
-                    namespace: String::from("System"),
-                    name: tr.type_name.to_owned(),
-                    full_name: full_name.clone(),
-                    flags: 0x0000_0101,
-                    base_type: Some(TypeId::MULTICAST_DELEGATE),
-                    external_base: None,
-                    instance_fields: FieldLayout::new(),
-                    static_fields: Vec::new(),
-                    methods: Vec::new(),
-                    vtable: VTable::system_object(),
-                    interfaces: Vec::new(),
-                    interface_dispatch: HashMap::new(),
-                    cctor: None,
-                    generic_def: Some(TypeId::MULTICAST_DELEGATE),
-                    generic_type_args: type_args,
-                };
-                let idx = self.types.len();
-                self.types.push(desc);
-                self.by_id.insert(id, idx);
-                self.by_full_name.entry(full_name).or_insert(id);
-                self.generic_instantiations.insert(key, id);
-                return Ok(id);
             }
         }
 
-        let def_id = self.resolve_type_token(generic_def_token, metadata)?;
-        self.instantiate_generic_type_by_id(def_id, type_args, metadata)
+        let def_id = self.resolve_scoped_type_token(generic_def_token, assemblies)?;
+        self.instantiate_generic_type_by_id_in_assemblies(def_id, type_args, assemblies)
     }
 
     /// Returns (or instantiates and caches) the concrete closed generic [`TypeId`] for an
@@ -1016,6 +1587,20 @@ impl TypeTable {
         def_id: TypeId,
         type_args: Vec<ElementType>,
         metadata: &Metadata<'_>,
+    ) -> Result<TypeId> {
+        self.instantiate_generic_type_by_id_in_assemblies(def_id, type_args, &[metadata])
+    }
+
+    /// Multi-assembly variant of [`Self::instantiate_generic_type_by_id`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `def_id` is unknown or field type substitution fails.
+    pub fn instantiate_generic_type_by_id_in_assemblies(
+        &mut self,
+        def_id: TypeId,
+        type_args: Vec<ElementType>,
+        assemblies: &[&Metadata<'_>],
     ) -> Result<TypeId> {
         let key = (def_id, type_args.clone());
         if let Some(&existing) = self.generic_instantiations.get(&key) {
@@ -1057,12 +1642,14 @@ impl TypeTable {
             });
         }
 
-        let formatted_args = format_type_arg_list(&type_args, self, metadata);
+        let formatted_args = format_type_arg_list_multi(&type_args, self, assemblies);
         let full_name = format!("{}[{formatted_args}]", template.full_name);
 
         let desc = TypeDescriptor {
             id: new_id,
             token: template.token,
+            assembly_index: template.assembly_index,
+            assembly_name: template.assembly_name,
             namespace: template.namespace,
             name: template.name,
             full_name: full_name.clone(),
@@ -1078,6 +1665,9 @@ impl TypeTable {
             cctor: template.cctor,
             generic_def: Some(def_id),
             generic_type_args: type_args,
+            enum_underlying_type: template.enum_underlying_type,
+            enum_members: template.enum_members,
+            is_flags_enum: template.is_flags_enum,
         };
 
         let idx = self.types.len();
@@ -1368,6 +1958,7 @@ impl TypeTable {
                     | TypeId::IENUMERATOR_OF_T
                     | TypeId::IDISPOSABLE
             ),
+            TypeId::STRING_COMPARER => target_def == TypeId::IEQUALITY_COMPARER_OF_T,
             _ => false,
         };
         if builtin_match {
@@ -1380,6 +1971,181 @@ impl TypeTable {
             return true;
         }
         false
+    }
+
+    /// Returns the symbolic members `(name, raw_value)` of an enum type sorted in `.NET`
+    /// `Enum.GetNames` / `Enum.GetValues` order (ascending unsigned bit-width value, preserving
+    /// declaration order for ties).
+    pub fn enum_sorted_members(&self, type_id: TypeId) -> Vec<(&str, i64)> {
+        let Ok(desc) = self.get(type_id) else {
+            return Vec::new();
+        };
+        let underlying = desc
+            .enum_underlying_type
+            .as_ref()
+            .unwrap_or(&ElementType::I4);
+        let mut indexed: Vec<(u64, usize, &str, i64)> = desc
+            .enum_members
+            .iter()
+            .enumerate()
+            .map(|(i, (name, val))| {
+                (
+                    enum_to_unsigned_bits(*val, underlying),
+                    i,
+                    name.as_str(),
+                    *val,
+                )
+            })
+            .collect();
+        indexed.sort_by_key(|&(uval, i, _, _)| (uval, i));
+        indexed
+            .into_iter()
+            .map(|(_, _, name, val)| (name, val))
+            .collect()
+    }
+
+    /// Returns the exact symbolic member name for `raw_value` on enum `type_id`, or `None` if
+    /// no declared enum member has that exact value.
+    pub fn enum_member_name(&self, type_id: TypeId, raw_value: i64) -> Option<&str> {
+        let desc = self.get(type_id).ok()?;
+        let underlying = desc
+            .enum_underlying_type
+            .as_ref()
+            .unwrap_or(&ElementType::I4);
+        let needle = enum_to_unsigned_bits(raw_value, underlying);
+        desc.enum_members
+            .iter()
+            .find(|(_, v)| enum_to_unsigned_bits(*v, underlying) == needle)
+            .map(|(name, _)| name.as_str())
+    }
+
+    /// Returns `true` if `raw_value` matches a declared enum member on `type_id`.
+    pub fn is_enum_value_defined(&self, type_id: TypeId, raw_value: i64) -> bool {
+        self.enum_member_name(type_id, raw_value).is_some()
+    }
+
+    /// Formats `raw_value` for enum `type_id` using `.NET 10` `Enum.ToString()` semantics
+    /// (symbolic name, `[Flags]` comma-separated combinations, or decimal integer fallback).
+    pub fn format_enum_value(&self, type_id: TypeId, raw_value: i64) -> String {
+        self.format_enum_value_with_spec(type_id, raw_value, None)
+    }
+
+    /// Formats `raw_value` for enum `type_id` honoring optional `.NET` enum format specifiers
+    /// (`"G"`/`"g"`, `"F"`/`"f"`, `"D"`/`"d"`, `"X"`/`"x"`).
+    pub fn format_enum_value_with_spec(
+        &self,
+        type_id: TypeId,
+        raw_value: i64,
+        format: Option<&str>,
+    ) -> String {
+        let Ok(desc) = self.get(type_id) else {
+            return raw_value.to_string();
+        };
+        let underlying = desc
+            .enum_underlying_type
+            .as_ref()
+            .unwrap_or(&ElementType::I4);
+        let spec = format.map_or("", str::trim);
+        if spec.eq_ignore_ascii_case("D") {
+            return format_enum_decimal(raw_value, underlying);
+        }
+        if spec.eq_ignore_ascii_case("X") {
+            let bits = enum_to_unsigned_bits(raw_value, underlying);
+            let width = enum_hex_width(underlying);
+            return if spec == "x" {
+                format!("{bits:0width$x}")
+            } else {
+                format!("{bits:0width$X}")
+            };
+        }
+        let treat_as_flags = desc.is_flags_enum || spec.eq_ignore_ascii_case("F");
+        if !treat_as_flags {
+            if let Some(name) = self.enum_member_name(type_id, raw_value) {
+                return name.to_owned();
+            }
+            return format_enum_decimal(raw_value, underlying);
+        }
+
+        let target = enum_to_unsigned_bits(raw_value, underlying);
+        if target == 0 {
+            if let Some(name) = self.enum_member_name(type_id, 0) {
+                return name.to_owned();
+            }
+            return String::from("0");
+        }
+
+        let sorted = self.enum_sorted_members(type_id);
+        let mut remaining = target;
+        let mut matched: Vec<&str> = Vec::new();
+        for &(name, val) in sorted.iter().rev() {
+            let bits = enum_to_unsigned_bits(val, underlying);
+            if bits == 0 {
+                break;
+            }
+            if (remaining & bits) == bits {
+                matched.push(name);
+                remaining &= !bits;
+                if remaining == 0 {
+                    break;
+                }
+            }
+        }
+        if remaining == 0 && !matched.is_empty() {
+            matched.reverse();
+            return matched.join(", ");
+        }
+        format_enum_decimal(raw_value, underlying)
+    }
+
+    /// Parses a symbolic name, comma-separated `[Flags]` expression, or numeric string into
+    /// the underlying integer value of enum `type_id`, matching `.NET 10` `Enum.Parse` rules.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EnumParseError`] if the input is empty, invalid, or overflows the underlying type.
+    pub fn parse_enum_value(
+        &self,
+        type_id: TypeId,
+        text: &str,
+        ignore_case: bool,
+    ) -> core::result::Result<i64, EnumParseError> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err(EnumParseError::Empty);
+        }
+        let Ok(desc) = self.get(type_id) else {
+            return Err(EnumParseError::InvalidValue);
+        };
+        let underlying = desc
+            .enum_underlying_type
+            .as_ref()
+            .unwrap_or(&ElementType::I4);
+
+        let mut acc: u64 = 0;
+        let mut any_part = false;
+        for raw_part in trimmed.split(',') {
+            let part = raw_part.trim();
+            if part.is_empty() {
+                return Err(EnumParseError::InvalidValue);
+            }
+            any_part = true;
+            if let Some((_, val)) = desc.enum_members.iter().find(|(name, _)| {
+                if ignore_case {
+                    name.eq_ignore_ascii_case(part) || name.to_lowercase() == part.to_lowercase()
+                } else {
+                    name == part
+                }
+            }) {
+                acc |= enum_to_unsigned_bits(*val, underlying);
+                continue;
+            }
+            let numeric = parse_enum_numeric_literal(part, underlying)?;
+            acc |= enum_to_unsigned_bits(numeric, underlying);
+        }
+        if !any_part {
+            return Err(EnumParseError::Empty);
+        }
+        Ok(enum_from_unsigned_bits(acc, underlying))
     }
 
     /// Returns the default-initialized instance field vector for allocating a new instance
@@ -1414,6 +2180,8 @@ impl TypeTable {
              instance_fields: FieldLayout| TypeDescriptor {
                 id,
                 token: None,
+                assembly_index: 0,
+                assembly_name: String::from("System.Runtime"),
                 namespace: String::from(namespace),
                 name: String::from(name),
                 full_name: format_full_name(namespace, name),
@@ -1429,6 +2197,9 @@ impl TypeTable {
                 cctor: None,
                 generic_def: None,
                 generic_type_args: Vec::new(),
+                enum_underlying_type: None,
+                enum_members: Vec::new(),
+                is_flags_enum: false,
             };
 
         let builtins = vec![
@@ -3056,12 +3827,53 @@ impl TypeTable {
                 "System.Reflection",
                 "BindingFlags",
                 0x0000_0101,
+                Some(TypeId::ENUM),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::ENUM,
+                "System",
+                "Enum",
+                0x0000_0081,
                 Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::ASSEMBLY,
+                "System.Reflection",
+                "Assembly",
+                0x0000_0081,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::ASSEMBLY_NAME,
+                "System.Reflection",
+                "AssemblyName",
+                0x0000_0101,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::STRING_COMPARER,
+                "System",
+                "StringComparer",
+                0x0000_0081,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::IEQUALITY_COMPARER_OF_T,
+                "System.Collections.Generic",
+                "IEqualityComparer`1",
+                TYPE_ATTR_INTERFACE | 0x0000_0081,
+                None,
                 FieldLayout::new(),
             ),
         ];
 
-        for desc in builtins {
+        for mut desc in builtins {
+            populate_builtin_enum_metadata(&mut desc);
             let idx = self.types.len();
             self.by_id.insert(desc.id, idx);
             self.by_full_name.insert(desc.full_name.clone(), desc.id);
@@ -3332,25 +4144,166 @@ fn builtin_type_id_by_name(namespace: &str, name: &str) -> Option<TypeId> {
         ("System.Reflection", "ConstructorInfo") => Some(TypeId::CONSTRUCTOR_INFO),
         ("System", "Activator") => Some(TypeId::ACTIVATOR),
         ("System.Reflection", "BindingFlags") => Some(TypeId::BINDING_FLAGS),
+        ("System", "Enum") => Some(TypeId::ENUM),
+        ("System.Reflection", "Assembly") => Some(TypeId::ASSEMBLY),
+        ("System.Reflection", "AssemblyName") => Some(TypeId::ASSEMBLY_NAME),
+        ("System", "StringComparer") => Some(TypeId::STRING_COMPARER),
+        ("System.Collections.Generic", "IEqualityComparer`1") => {
+            Some(TypeId::IEQUALITY_COMPARER_OF_T)
+        }
         _ => None,
     }
 }
 
-fn format_type_arg_list(
+#[allow(clippy::too_many_lines)]
+fn populate_builtin_enum_metadata(desc: &mut TypeDescriptor) {
+    let members: Option<(&[(&str, i64)], bool)> = match desc.id {
+        TypeId::DAY_OF_WEEK => Some((
+            &[
+                ("Sunday", 0),
+                ("Monday", 1),
+                ("Tuesday", 2),
+                ("Wednesday", 3),
+                ("Thursday", 4),
+                ("Friday", 5),
+                ("Saturday", 6),
+            ],
+            false,
+        )),
+        TypeId::DATE_TIME_KIND => Some((&[("Unspecified", 0), ("Utc", 1), ("Local", 2)], false)),
+        TypeId::JSON_VALUE_KIND => Some((
+            &[
+                ("Undefined", 0),
+                ("Object", 1),
+                ("Array", 2),
+                ("String", 3),
+                ("Number", 4),
+                ("True", 5),
+                ("False", 6),
+                ("Null", 7),
+            ],
+            false,
+        )),
+        TypeId::COMPRESSION_MODE => Some((&[("Decompress", 0), ("Compress", 1)], false)),
+        TypeId::COMPRESSION_LEVEL => Some((
+            &[
+                ("Optimal", 0),
+                ("Fastest", 1),
+                ("NoCompression", 2),
+                ("SmallestSize", 3),
+            ],
+            false,
+        )),
+        TypeId::STRING_COMPARISON => Some((
+            &[
+                ("CurrentCulture", 0),
+                ("CurrentCultureIgnoreCase", 1),
+                ("InvariantCulture", 2),
+                ("InvariantCultureIgnoreCase", 3),
+                ("Ordinal", 4),
+                ("OrdinalIgnoreCase", 5),
+            ],
+            false,
+        )),
+        TypeId::STRING_SPLIT_OPTIONS => Some((
+            &[("None", 0), ("RemoveEmptyEntries", 1), ("TrimEntries", 2)],
+            true,
+        )),
+        TypeId::MIDPOINT_ROUNDING => Some((
+            &[
+                ("ToEven", 0),
+                ("AwayFromZero", 1),
+                ("ToZero", 2),
+                ("ToNegativeInfinity", 3),
+                ("ToPositiveInfinity", 4),
+            ],
+            false,
+        )),
+        TypeId::SEEK_ORIGIN => Some((&[("Begin", 0), ("Current", 1), ("End", 2)], false)),
+        TypeId::URI_KIND => Some((
+            &[("RelativeOrAbsolute", 0), ("Absolute", 1), ("Relative", 2)],
+            false,
+        )),
+        TypeId::FILE_MODE => Some((
+            &[
+                ("CreateNew", 1),
+                ("Create", 2),
+                ("Open", 3),
+                ("OpenOrCreate", 4),
+                ("Truncate", 5),
+                ("Append", 6),
+            ],
+            false,
+        )),
+        TypeId::FILE_ACCESS => Some((&[("Read", 1), ("Write", 2), ("ReadWrite", 3)], true)),
+        TypeId::FILE_SHARE => Some((
+            &[
+                ("None", 0),
+                ("Read", 1),
+                ("Write", 2),
+                ("ReadWrite", 3),
+                ("Delete", 4),
+                ("Inheritable", 16),
+            ],
+            true,
+        )),
+        TypeId::REGEX_OPTIONS => Some((
+            &[
+                ("None", 0),
+                ("IgnoreCase", 1),
+                ("Multiline", 2),
+                ("ExplicitCapture", 4),
+                ("Compiled", 8),
+                ("Singleline", 16),
+                ("IgnorePatternWhitespace", 32),
+                ("RightToLeft", 64),
+                ("ECMAScript", 256),
+                ("CultureInvariant", 512),
+                ("NonBacktracking", 1024),
+            ],
+            true,
+        )),
+        TypeId::BINDING_FLAGS => Some((
+            &[
+                ("Default", 0),
+                ("IgnoreCase", 1),
+                ("DeclaredOnly", 2),
+                ("Instance", 4),
+                ("Static", 8),
+                ("Public", 16),
+                ("NonPublic", 32),
+                ("FlattenHierarchy", 64),
+            ],
+            true,
+        )),
+        _ => None,
+    };
+    if let Some((entries, is_flags)) = members {
+        desc.base_type = Some(TypeId::ENUM);
+        desc.enum_underlying_type = Some(ElementType::I4);
+        desc.enum_members = entries
+            .iter()
+            .map(|&(name, val)| (String::from(name), val))
+            .collect();
+        desc.is_flags_enum = is_flags;
+    }
+}
+
+fn format_type_arg_list_multi(
     args: &[ElementType],
     table: &TypeTable,
-    metadata: &Metadata<'_>,
+    assemblies: &[&Metadata<'_>],
 ) -> String {
     args.iter()
-        .map(|arg| format_element_type_name(arg, table, metadata))
+        .map(|arg| format_element_type_name_multi(arg, table, assemblies))
         .collect::<Vec<_>>()
         .join(",")
 }
 
-fn format_element_type_name(
+fn format_element_type_name_multi(
     ty: &ElementType,
     table: &TypeTable,
-    metadata: &Metadata<'_>,
+    assemblies: &[&Metadata<'_>],
 ) -> String {
     match ty {
         ElementType::Boolean => String::from("System.Boolean"),
@@ -3370,10 +4323,13 @@ fn format_element_type_name(
         ElementType::String => String::from("System.String"),
         ElementType::Object => String::from("System.Object"),
         ElementType::SzArray(inner) => {
-            format!("{}[]", format_element_type_name(inner, table, metadata))
+            format!(
+                "{}[]",
+                format_element_type_name_multi(inner, table, assemblies)
+            )
         }
         ElementType::Class(tok) | ElementType::ValueType(tok) => table
-            .resolve_type_token(*tok, metadata)
+            .resolve_scoped_type_token(*tok, assemblies)
             .ok()
             .and_then(|id| table.get(id).ok())
             .map_or_else(|| tok.to_string(), |d| d.full_name.clone()),
@@ -3383,14 +4339,176 @@ fn format_element_type_name(
             ..
         } => {
             let base = table
-                .resolve_type_token(*generic_type, metadata)
+                .resolve_scoped_type_token(*generic_type, assemblies)
                 .ok()
                 .and_then(|id| table.get(id).ok())
                 .map_or_else(|| generic_type.to_string(), |d| d.full_name.clone());
-            let inner = format_type_arg_list(type_args, table, metadata);
+            let inner = format_type_arg_list_multi(type_args, table, assemblies);
             format!("{base}[{inner}]")
         }
         other => format!("{other:?}"),
+    }
+}
+
+fn resolve_type_ref_assembly_name(
+    metadata: &Metadata<'_>,
+    token: MetadataToken,
+) -> Result<Option<String>> {
+    let mut current = token;
+    let mut depth = 0usize;
+    while current.table() == Some(TableId::TypeRef) {
+        if depth > 16 {
+            return Ok(None);
+        }
+        depth += 1;
+        let tr = metadata.type_ref(current.row_index())?;
+        match tr.resolution_scope.table() {
+            Some(TableId::TypeRef) => current = tr.resolution_scope,
+            Some(TableId::AssemblyRef) => {
+                let ar = metadata.assembly_ref(tr.resolution_scope.row_index())?;
+                return Ok(Some(ar.name.to_owned()));
+            }
+            _ => return Ok(None),
+        }
+    }
+    Ok(None)
+}
+
+fn resolve_nested_typedef_name(
+    raw_tok: MetadataToken,
+    nested_map: &HashMap<MetadataToken, MetadataToken>,
+    raw_td_names: &HashMap<MetadataToken, (&str, &str)>,
+) -> (String, String) {
+    let mut parts = Vec::new();
+    let mut cur = raw_tok;
+    let mut depth = 0usize;
+    let mut ns = String::new();
+
+    while depth <= 16 {
+        depth += 1;
+        if let Some(&(td_ns, td_name)) = raw_td_names.get(&cur) {
+            parts.push(td_name.to_owned());
+            if let Some(&enclosing) = nested_map.get(&cur)
+                && enclosing != cur
+            {
+                cur = enclosing;
+                continue;
+            }
+            td_ns.clone_into(&mut ns);
+        }
+        break;
+    }
+
+    parts.reverse();
+    (ns, parts.join("+"))
+}
+
+fn is_flags_attribute_ctor(attr_ctor: MetadataToken, metadata: &Metadata<'_>) -> bool {
+    match attr_ctor.table() {
+        Some(TableId::MemberRef) => {
+            let Ok(mr) = metadata.member_ref(attr_ctor.row_index()) else {
+                return false;
+            };
+            if mr.class.table() == Some(TableId::TypeRef)
+                && let Ok((ns, name)) = resolve_type_ref_qualified_name(metadata, mr.class)
+            {
+                return ns == "System" && name == "FlagsAttribute";
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn decode_constant_i64(element_type: u8, blob: &[u8]) -> Option<i64> {
+    match element_type {
+        0x04 if !blob.is_empty() => Some(i64::from(i8::from_le_bytes([blob[0]]))),
+        0x05 if !blob.is_empty() => Some(i64::from(blob[0])),
+        0x06 if blob.len() >= 2 => Some(i64::from(i16::from_le_bytes([blob[0], blob[1]]))),
+        0x07 if blob.len() >= 2 => Some(i64::from(u16::from_le_bytes([blob[0], blob[1]]))),
+        0x08 if blob.len() >= 4 => Some(i64::from(i32::from_le_bytes([
+            blob[0], blob[1], blob[2], blob[3],
+        ]))),
+        0x09 if blob.len() >= 4 => Some(i64::from(u32::from_le_bytes([
+            blob[0], blob[1], blob[2], blob[3],
+        ]))),
+        0x0A | 0x0B if blob.len() >= 8 => Some(i64::from_le_bytes([
+            blob[0], blob[1], blob[2], blob[3], blob[4], blob[5], blob[6], blob[7],
+        ])),
+        _ => None,
+    }
+}
+
+const fn enum_to_unsigned_bits(val: i64, underlying: &ElementType) -> u64 {
+    let raw = val.cast_unsigned();
+    match underlying {
+        ElementType::I1 | ElementType::U1 => raw & 0xFF,
+        ElementType::I2 | ElementType::U2 => raw & 0xFFFF,
+        ElementType::I4 | ElementType::U4 => raw & 0xFFFF_FFFF,
+        _ => raw,
+    }
+}
+
+#[allow(clippy::cast_possible_truncation)]
+const fn enum_from_unsigned_bits(bits: u64, underlying: &ElementType) -> i64 {
+    match underlying {
+        ElementType::I1 => (bits as u8).cast_signed() as i64,
+        ElementType::U1 => (bits & 0xFF).cast_signed(),
+        ElementType::I2 => (bits as u16).cast_signed() as i64,
+        ElementType::U2 => (bits & 0xFFFF).cast_signed(),
+        ElementType::I4 => (bits as u32).cast_signed() as i64,
+        ElementType::U4 => (bits & 0xFFFF_FFFF).cast_signed(),
+        _ => bits.cast_signed(),
+    }
+}
+
+const fn enum_hex_width(underlying: &ElementType) -> usize {
+    match underlying {
+        ElementType::I1 | ElementType::U1 => 2,
+        ElementType::I2 | ElementType::U2 => 4,
+        ElementType::I8 | ElementType::U8 => 16,
+        _ => 8,
+    }
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn format_enum_decimal(raw_value: i64, underlying: &ElementType) -> String {
+    let raw_u64 = raw_value.cast_unsigned();
+    match underlying {
+        ElementType::I1 => ((raw_u64 as u8).cast_signed()).to_string(),
+        ElementType::U1 => (raw_u64 as u8).to_string(),
+        ElementType::I2 => ((raw_u64 as u16).cast_signed()).to_string(),
+        ElementType::U2 => (raw_u64 as u16).to_string(),
+        ElementType::U4 => (raw_u64 as u32).to_string(),
+        ElementType::U8 => raw_u64.to_string(),
+        ElementType::I8 => raw_value.to_string(),
+        _ => (raw_value as i32).to_string(),
+    }
+}
+
+fn parse_enum_numeric_literal(
+    part: &str,
+    underlying: &ElementType,
+) -> core::result::Result<i64, EnumParseError> {
+    let first = part.as_bytes().first().copied().unwrap_or(0);
+    if !(first.is_ascii_digit() || first == b'+' || first == b'-') {
+        return Err(EnumParseError::InvalidValue);
+    }
+    let map_err = |e: core::num::ParseIntError| match e.kind() {
+        core::num::IntErrorKind::PosOverflow | core::num::IntErrorKind::NegOverflow => {
+            EnumParseError::Overflow
+        }
+        _ => EnumParseError::InvalidValue,
+    };
+    match underlying {
+        ElementType::I1 => part.parse::<i8>().map(i64::from).map_err(map_err),
+        ElementType::U1 => part.parse::<u8>().map(i64::from).map_err(map_err),
+        ElementType::I2 => part.parse::<i16>().map(i64::from).map_err(map_err),
+        ElementType::U2 => part.parse::<u16>().map(i64::from).map_err(map_err),
+        ElementType::U4 => part.parse::<u32>().map(i64::from).map_err(map_err),
+        ElementType::I8 => part.parse::<i64>().map_err(map_err),
+        ElementType::U8 => part.parse::<u64>().map(u64::cast_signed).map_err(map_err),
+        _ => part.parse::<i32>().map(i64::from).map_err(map_err),
     }
 }
 
@@ -3438,34 +4556,5 @@ fn format_full_name(namespace: &str, name: &str) -> String {
         name.to_owned()
     } else {
         format!("{namespace}.{name}")
-    }
-}
-
-fn resolve_base_type(
-    extends: MetadataToken,
-    metadata: &Metadata<'_>,
-    by_token: &HashMap<MetadataToken, TypeId>,
-) -> Result<(Option<TypeId>, Option<String>)> {
-    if extends.is_null() {
-        return Ok((None, None));
-    }
-    match extends.table() {
-        Some(TableId::TypeDef) => {
-            let &base_id = by_token.get(&extends).ok_or_else(|| {
-                ForgeError::metadata(
-                    291,
-                    format!("TypeDef extends unknown intra-assembly TypeDef {extends}"),
-                )
-            })?;
-            Ok((Some(base_id), None))
-        }
-        Some(TableId::TypeRef) => {
-            let (ns, name) = resolve_type_ref_qualified_name(metadata, extends)?;
-            if let Some(builtin) = builtin_type_id_by_name(&ns, &name) {
-                return Ok((Some(builtin), None));
-            }
-            Ok((Some(TypeId::OBJECT), Some(format_full_name(&ns, &name))))
-        }
-        _ => Ok((Some(TypeId::OBJECT), None)),
     }
 }

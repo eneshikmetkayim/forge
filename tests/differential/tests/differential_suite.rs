@@ -610,8 +610,9 @@ namespace DiffUnsupportedBcl
 }
 "#;
 
-    let unsupported_reflection_cs = r"using System;
+    let unsupported_reflection_cs = r#"using System;
 using System.Reflection;
+using System.Reflection.Emit;
 
 namespace DiffUnsupportedReflection
 {
@@ -619,13 +620,15 @@ namespace DiffUnsupportedReflection
     {
         public static int Main()
         {
-            Assembly asm = Assembly.GetExecutingAssembly();
-            Console.WriteLine(asm != null);
+            AssemblyBuilder ab = AssemblyBuilder.DefineDynamicAssembly(
+                new AssemblyName("ForgeDynamicTest"),
+                AssemblyBuilderAccess.Run);
+            Console.WriteLine(ab != null);
             return 0;
         }
     }
 }
-";
+"#;
 
     let runner = DifferentialRunner::new();
 
@@ -659,8 +662,9 @@ namespace DiffUnsupportedReflection
             );
         }
 
-        // Case 2: Unsupported reflection API (`System.Reflection.Assembly.GetExecutingAssembly`)
-        // — succeeds on .NET 10, explicitly rejected by ForgeCLR without panicking.
+        // Case 2: Unsupported reflection API (`System.Reflection.Emit.AssemblyBuilder.DefineDynamicAssembly`)
+        // — succeeds on .NET 10, explicitly rejected by ForgeCLR without panicking
+        // (`Assembly.GetExecutingAssembly()` was implemented in Phase 19C).
         let refl_compiled = runner.compile_csharp_source(
             "DiffUnsupportedReflection",
             unsupported_reflection_cs,
@@ -669,25 +673,26 @@ namespace DiffUnsupportedReflection
         let dotnet_refl = runner.run_dotnet(refl_compiled.dll_path())?;
         assert_eq!(
             dotnet_refl.exit_code, 0,
-            ".NET 10 should execute Assembly.GetExecutingAssembly() cleanly ({config})"
+            ".NET 10 should execute AssemblyBuilder.DefineDynamicAssembly cleanly ({config})"
         );
 
         let forge_refl_err = runner.run_forge_in_process(refl_compiled.dll_path()).err();
         assert!(
             forge_refl_err.is_some(),
-            "ForgeCLR must explicitly reject `Assembly.GetExecutingAssembly()` ({config})"
+            "ForgeCLR must explicitly reject `AssemblyBuilder.DefineDynamicAssembly` ({config})"
         );
         if let Some(err) = forge_refl_err {
             assert!(
                 matches!(err.domain(), ErrorDomain::Cil | ErrorDomain::Runtime),
-                "expected Cil or Runtime error domain for `Assembly.GetExecutingAssembly()`, got {:?} ({})",
+                "expected Cil or Runtime error domain for `AssemblyBuilder.DefineDynamicAssembly`, got {:?} ({})",
                 err.domain(),
                 err
             );
             assert!(
-                err.message().contains("GetExecutingAssembly")
-                    || err.message().contains("Assembly"),
-                "expected error naming `Assembly.GetExecutingAssembly`, got: {}",
+                err.message().contains("DefineDynamicAssembly")
+                    || err.message().contains("AssemblyBuilder")
+                    || err.message().contains("AssemblyName"),
+                "expected error naming `AssemblyBuilder` / `DefineDynamicAssembly`, got: {}",
                 err.message()
             );
         }

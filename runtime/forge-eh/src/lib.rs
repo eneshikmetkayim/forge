@@ -91,6 +91,7 @@ mod tests;
 pub use dispatcher::{
     ActiveCatch, EhFrameView, ExceptionDispatcher, LeavePlan, PendingHandler, ResolvedClause,
     ResolvedClauseKind, ThrowResolution, UnwindPlan, resolve_clauses,
+    resolve_clauses_in_assemblies,
 };
 pub use hierarchy::{
     BuiltInExceptionKind, allocate_exception, exception_message, is_exception_type,

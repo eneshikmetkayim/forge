@@ -483,7 +483,9 @@ fn serialize_heap_object_dynamic(
             out.push(']');
             Ok(Ok(()))
         }
-        HeapObject::Dictionary { type_id, entries } => {
+        HeapObject::Dictionary {
+            type_id, entries, ..
+        } => {
             let val_ty = types
                 .get(*type_id)
                 .ok()

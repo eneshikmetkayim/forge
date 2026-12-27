@@ -50,6 +50,12 @@ pub fn dispatch_reflection_static(
     if namespace == "System" && type_name == "Attribute" {
         return dispatch_attribute_static(ctx, reflection, method_name, sig, args);
     }
+    if namespace == "System" && type_name == "Enum" {
+        return crate::enum_ops::dispatch_enum_static(ctx, reflection, method_name, sig, args);
+    }
+    if namespace == "System.Reflection" && type_name == "Assembly" {
+        return dispatch_assembly_static(ctx, method_name, sig, args);
+    }
     if namespace != "System" || type_name != "Type" {
         return Ok(CoreLibOutcome::NotHandled);
     }
@@ -105,6 +111,196 @@ pub fn dispatch_reflection_static(
             };
             Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(i32::from(
                 flag,
+            )))))
+        }
+        _ => Ok(CoreLibOutcome::NotHandled),
+    }
+}
+
+fn dispatch_assembly_static(
+    ctx: &mut CoreLibContext<'_>,
+    method_name: &str,
+    sig: &MethodSig,
+    args: &[CoreValue],
+) -> Result<CoreLibOutcome> {
+    match (method_name, sig.params.as_slice()) {
+        ("GetExecutingAssembly", []) => {
+            let asm_idx = ctx.host.current_assembly_index();
+            let name = ctx
+                .types
+                .assembly_name(asm_idx)
+                .unwrap_or("Assembly")
+                .to_owned();
+            ctx.maybe_gc(&[])?;
+            let asm_ref = ctx.heap.alloc_runtime_assembly(asm_idx, name)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
+                asm_ref,
+            ))))
+        }
+        ("GetCallingAssembly", []) => {
+            let asm_idx = ctx.host.calling_assembly_index();
+            let name = ctx
+                .types
+                .assembly_name(asm_idx)
+                .unwrap_or("Assembly")
+                .to_owned();
+            ctx.maybe_gc(&[])?;
+            let asm_ref = ctx.heap.alloc_runtime_assembly(asm_idx, name)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
+                asm_ref,
+            ))))
+        }
+        ("GetEntryAssembly", []) => {
+            let name = ctx.types.assembly_name(0).unwrap_or("Assembly").to_owned();
+            ctx.maybe_gc(&[])?;
+            let asm_ref = ctx.heap.alloc_runtime_assembly(0, name)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
+                asm_ref,
+            ))))
+        }
+        ("op_Equality" | "op_Inequality", [_, _]) => {
+            let eq = match (require_arg(args, 0)?, require_arg(args, 1)?) {
+                (CoreValue::Null, CoreValue::Null) => true,
+                (CoreValue::ObjectRef(a), CoreValue::ObjectRef(b)) => {
+                    if let (Ok((i1, n1)), Ok((i2, n2))) = (
+                        ctx.heap.runtime_assembly_info(a),
+                        ctx.heap.runtime_assembly_info(b),
+                    ) {
+                        i1 == i2 && n1 == n2
+                    } else {
+                        a == b
+                    }
+                }
+                _ => false,
+            };
+            let flag = if method_name == "op_Equality" {
+                eq
+            } else {
+                !eq
+            };
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(i32::from(
+                flag,
+            )))))
+        }
+        _ => Ok(CoreLibOutcome::NotHandled),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn dispatch_assembly_instance(
+    ctx: &mut CoreLibContext<'_>,
+    reflection: &ReflectionRegistry,
+    type_name: &str,
+    method_name: &str,
+    sig: &MethodSig,
+    receiver: CoreValue,
+    args: &[CoreValue],
+) -> Result<CoreLibOutcome> {
+    let CoreValue::ObjectRef(recv_ref) = receiver else {
+        if receiver == CoreValue::Null {
+            return Ok(CoreLibOutcome::throw(
+                BuiltInExceptionKind::NullReferenceException,
+            ));
+        }
+        return Err(ForgeError::runtime(
+            509,
+            format!("expected {type_name} receiver for {method_name}, found {receiver}"),
+        ));
+    };
+
+    if type_name == "AssemblyName" {
+        let name = match ctx.heap.get(recv_ref)? {
+            HeapObject::AssemblyName { name } => name.clone(),
+            other => {
+                return Err(ForgeError::runtime(
+                    506,
+                    format!(
+                        "AssemblyName::{method_name} called on non-AssemblyName ({})",
+                        other.runtime_type_id()
+                    ),
+                ));
+            }
+        };
+        return match (method_name, sig.params.as_slice()) {
+            ("get_Name" | "get_FullName" | "ToString", []) => {
+                ctx.maybe_gc(&[recv_ref])?;
+                let s = ctx.heap.alloc_string(name)?;
+                Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(s))))
+            }
+            _ => Ok(CoreLibOutcome::NotHandled),
+        };
+    }
+
+    let (asm_idx, asm_name) = {
+        let (idx, name) = ctx.heap.runtime_assembly_info(recv_ref)?;
+        (idx, name.to_owned())
+    };
+    match (method_name, sig.params.as_slice()) {
+        ("GetName", []) => {
+            ctx.maybe_gc(&[recv_ref])?;
+            let an_ref = ctx.heap.alloc_assembly_name(asm_name)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(an_ref))))
+        }
+        ("get_FullName" | "ToString", []) => {
+            ctx.maybe_gc(&[recv_ref])?;
+            let s = ctx.heap.alloc_string(asm_name)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(s))))
+        }
+        ("GetTypes", []) => {
+            let type_ids: Vec<TypeId> = reflection
+                .types_in_assembly(asm_idx)
+                .into_iter()
+                .map(|rt| rt.type_id)
+                .collect();
+            ctx.maybe_gc(&[recv_ref])?;
+            let mut elems = Vec::with_capacity(type_ids.len());
+            for tid in type_ids {
+                let rt = runtime_type_for_id(ctx, reflection, tid)?;
+                elems.push(ManagedValue::Object(rt));
+            }
+            let arr = ctx
+                .heap
+                .alloc_array_with_elements(ArrayElementKind::Object(TypeId::TYPE), elems)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(arr))))
+        }
+        ("GetType", [ElementType::String]) => {
+            let target_name = match require_arg(args, 0)? {
+                CoreValue::Null => {
+                    return Ok(CoreLibOutcome::throw_with_message(
+                        BuiltInExceptionKind::ArgumentNullException,
+                        "Value cannot be null. (Parameter 'name')",
+                    ));
+                }
+                CoreValue::ObjectRef(s) => ctx.heap.get_string(s)?.to_owned(),
+                other => {
+                    return Err(ForgeError::runtime(
+                        509,
+                        format!("Assembly.GetType expected string, found {other}"),
+                    ));
+                }
+            };
+            let Some(found) = reflection.find_type_in_assembly(asm_idx, &target_name) else {
+                return Ok(CoreLibOutcome::Returned(Some(CoreValue::Null)));
+            };
+            let tid = found.type_id;
+            let roots = collect_roots(Some(receiver), args);
+            ctx.maybe_gc(&roots)?;
+            let rt = runtime_type_for_id(ctx, reflection, tid)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(rt))))
+        }
+        ("Equals", [ElementType::Object]) => {
+            let eq = match require_arg(args, 0)? {
+                CoreValue::ObjectRef(other) => {
+                    if let Ok((i2, n2)) = ctx.heap.runtime_assembly_info(other) {
+                        asm_idx == i2 && asm_name == n2
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            };
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(i32::from(
+                eq,
             )))))
         }
         _ => Ok(CoreLibOutcome::NotHandled),
@@ -346,10 +542,24 @@ pub fn dispatch_reflection_instance(
                     | "FieldInfo"
                     | "PropertyInfo"
                     | "ICustomAttributeProvider"
+                    | "Assembly"
+                    | "AssemblyName"
             )
     );
     if !is_reflection_type {
         return Ok(CoreLibOutcome::NotHandled);
+    }
+
+    if namespace == "System.Reflection" && matches!(type_name, "Assembly" | "AssemblyName") {
+        return dispatch_assembly_instance(
+            ctx,
+            reflection,
+            type_name,
+            method_name,
+            sig,
+            receiver,
+            args,
+        );
     }
 
     let recv_ref = match receiver {
@@ -450,6 +660,28 @@ pub fn dispatch_reflection_instance(
             Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(i32::from(
                 flag,
             )))))
+        }
+        ("get_IsEnum", []) => {
+            let (type_id, _) = ctx.heap.runtime_type_info(recv_ref)?;
+            let flag = ctx
+                .types
+                .get(type_id)
+                .is_ok_and(forge_cts::TypeDescriptor::is_enum);
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(i32::from(
+                flag,
+            )))))
+        }
+        ("get_Assembly", []) => {
+            let (type_id, _) = ctx.heap.runtime_type_info(recv_ref)?;
+            let (asm_idx, asm_name) = ctx.types.get(type_id).map_or_else(
+                |_| (0, String::from("System.Runtime")),
+                |d| (d.assembly_index, d.assembly_name.clone()),
+            );
+            ctx.maybe_gc(&[recv_ref])?;
+            let asm_ref = ctx.heap.alloc_runtime_assembly(asm_idx, asm_name)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
+                asm_ref,
+            ))))
         }
         ("get_BaseType", []) => {
             let (type_id, _) = ctx.heap.runtime_type_info(recv_ref)?;

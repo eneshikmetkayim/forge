@@ -142,7 +142,22 @@ pub fn default_object_to_string(ctx: &mut CoreLibContext<'_>, receiver: GcRef) -
         HeapObject::RegexMatchCollection { .. } => {
             String::from("System.Text.RegularExpressions.MatchCollection")
         }
-        HeapObject::Boxed { type_id, value } => format_boxed_value(*type_id, *value),
+        HeapObject::Boxed { type_id, value } => {
+            if ctx
+                .types
+                .get(*type_id)
+                .is_ok_and(forge_cts::TypeDescriptor::is_enum)
+            {
+                let raw = match *value {
+                    ManagedValue::I32(v) => i64::from(v),
+                    ManagedValue::I64(v) => v,
+                    _ => 0,
+                };
+                ctx.types.format_enum_value(*type_id, raw)
+            } else {
+                format_boxed_value(*type_id, *value)
+            }
+        }
         HeapObject::Decimal { lo, mid, hi, flags } => {
             ForgeDecimal::from_raw(*lo, *mid, *hi, *flags).format_invariant()
         }
@@ -196,6 +211,17 @@ pub fn default_object_to_string(ctx: &mut CoreLibContext<'_>, receiver: GcRef) -
             }
         }
         HeapObject::RuntimeType { full_name, .. } => full_name.clone(),
+        HeapObject::RuntimeAssembly { name, .. } | HeapObject::AssemblyName { name } => {
+            name.clone()
+        }
+        HeapObject::StringComparer { kind } => match kind {
+            forge_gc::StringComparerKind::OrdinalIgnoreCase => {
+                String::from("System.OrdinalIgnoreCaseComparer")
+            }
+            forge_gc::StringComparerKind::Default | forge_gc::StringComparerKind::Ordinal => {
+                String::from("System.OrdinalCaseSensitiveComparer")
+            }
+        },
         HeapObject::JsonProperty { name, .. }
         | HeapObject::MethodInfo { name, .. }
         | HeapObject::ConstructorInfo { name, .. }
@@ -390,6 +416,18 @@ fn managed_values_equal_impl(
                     Ok(HeapObject::RuntimeType { type_id: t1, .. }),
                     Ok(HeapObject::RuntimeType { type_id: t2, .. }),
                 ) => t1 == t2,
+                (
+                    Ok(HeapObject::RuntimeAssembly {
+                        assembly_index: a1, ..
+                    }),
+                    Ok(HeapObject::RuntimeAssembly {
+                        assembly_index: a2, ..
+                    }),
+                ) => a1 == a2,
+                (
+                    Ok(HeapObject::StringComparer { kind: k1 }),
+                    Ok(HeapObject::StringComparer { kind: k2 }),
+                ) => k1 == k2,
                 (
                     Ok(HeapObject::Instance {
                         type_id: t1,

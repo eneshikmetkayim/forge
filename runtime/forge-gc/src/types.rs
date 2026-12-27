@@ -404,8 +404,18 @@ impl TypeId {
     pub const ACTIVATOR: Self = Self(196);
     /// Built-in runtime type identifier for `System.Reflection.BindingFlags`.
     pub const BINDING_FLAGS: Self = Self(197);
+    /// Built-in runtime type identifier for `System.Enum`.
+    pub const ENUM: Self = Self(198);
+    /// Built-in runtime type identifier for `System.Reflection.Assembly`.
+    pub const ASSEMBLY: Self = Self(199);
+    /// Built-in runtime type identifier for `System.Reflection.AssemblyName`.
+    pub const ASSEMBLY_NAME: Self = Self(200);
+    /// Built-in runtime type identifier for `System.StringComparer`.
+    pub const STRING_COMPARER: Self = Self(201);
+    /// Built-in runtime type identifier for open generic `System.Collections.Generic.IEqualityComparer<T>`.
+    pub const IEQUALITY_COMPARER_OF_T: Self = Self(202);
     /// First runtime type identifier allocated for user-defined assembly `TypeDef` rows.
-    pub const FIRST_USER_TYPE_ID: u32 = 198;
+    pub const FIRST_USER_TYPE_ID: u32 = 203;
 
     /// Constructs a [`TypeId`] from a raw non-zero numeric identifier.
     pub const fn from_raw(raw: u32) -> Self {
@@ -648,6 +658,18 @@ pub enum TaskState {
     Canceled,
 }
 
+/// Built-in string equality/ordering mode represented by `System.StringComparer`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum StringComparerKind {
+    /// Default runtime equality (`EqualityComparer<T>.Default`).
+    #[default]
+    Default,
+    /// Case-sensitive ordinal (`StringComparer.Ordinal`).
+    Ordinal,
+    /// Case-insensitive ordinal (`StringComparer.OrdinalIgnoreCase`).
+    OrdinalIgnoreCase,
+}
+
 /// Character encoding kind represented by `System.Text.Encoding`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EncodingKind {
@@ -837,10 +859,12 @@ pub enum LinqSequenceKind {
         /// Number of leading elements to discard.
         count: usize,
     },
-    /// `source.Distinct()`.
+    /// `source.Distinct([comparer])`.
     Distinct {
         /// Upstream `IEnumerable<T>` handle.
         source: GcRef,
+        /// Optional `IEqualityComparer<T>` handle (`StringComparer`, etc.).
+        comparer: Option<GcRef>,
     },
     /// `source.Reverse()`.
     Reverse {
@@ -949,6 +973,8 @@ pub enum LinqEnumeratorState {
     Distinct {
         /// Upstream enumerator handle.
         source_enum: GcRef,
+        /// Optional `IEqualityComparer<T>` handle (`StringComparer`, etc.).
+        comparer: Option<GcRef>,
         /// Already-yielded unique elements.
         seen: Vec<ManagedValue>,
         /// Most recently yielded element.
@@ -1384,6 +1410,8 @@ pub enum HeapObject {
     Dictionary {
         /// Concrete closed generic [`TypeId`] of this `Dictionary<TKey, TValue>` instantiation.
         type_id: TypeId,
+        /// Optional `IEqualityComparer<TKey>` handle (`StringComparer`, etc.).
+        comparer: Option<GcRef>,
         /// Key-value entries traced during GC mark traversal (both keys and values).
         entries: Vec<(ManagedValue, ManagedValue)>,
     },
@@ -1523,6 +1551,8 @@ pub enum HeapObject {
         type_id: TypeId,
         /// Element classification of items stored in this set.
         element_kind: ArrayElementKind,
+        /// Optional `IEqualityComparer<T>` handle (`StringComparer`, etc.).
+        comparer: Option<GcRef>,
         /// Deduplicated insertion-ordered items traced during GC mark traversal.
         items: Vec<ManagedValue>,
     },
@@ -1968,6 +1998,23 @@ pub enum HeapObject {
         /// Constructor name (`".ctor"` or `".cctor"`).
         name: String,
     },
+    /// Managed `System.Reflection.Assembly` runtime reflection object.
+    RuntimeAssembly {
+        /// 0-based index of the loaded assembly (`0` = entry assembly, `1..` = sibling assemblies).
+        assembly_index: usize,
+        /// Simple assembly name from the `Assembly` (`0x20`) metadata table.
+        name: String,
+    },
+    /// Managed `System.Reflection.AssemblyName` runtime reflection object.
+    AssemblyName {
+        /// Simple assembly name.
+        name: String,
+    },
+    /// Managed `System.StringComparer` singleton/instance (`Ordinal`, `OrdinalIgnoreCase`).
+    StringComparer {
+        /// Active string comparison mode.
+        kind: StringComparerKind,
+    },
 }
 
 impl HeapObject {
@@ -2045,6 +2092,9 @@ impl HeapObject {
             Self::TcpClient { .. } => TypeId::TCP_CLIENT,
             Self::NetworkStream { .. } => TypeId::NETWORK_STREAM,
             Self::ConstructorInfo { .. } => TypeId::CONSTRUCTOR_INFO,
+            Self::RuntimeAssembly { .. } => TypeId::ASSEMBLY,
+            Self::AssemblyName { .. } => TypeId::ASSEMBLY_NAME,
+            Self::StringComparer { .. } => TypeId::STRING_COMPARER,
         }
     }
 }

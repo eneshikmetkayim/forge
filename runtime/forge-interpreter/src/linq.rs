@@ -10,8 +10,8 @@
 use core::cmp::Ordering;
 
 use forge_corelib::{
-    HashSetBulkOp, apply_hash_set_bulk_op, compare_managed_values, managed_values_equal,
-    managed_values_equal_with_types,
+    ForgeDecimal, HashSetBulkOp, apply_hash_set_bulk_op, compare_managed_values,
+    managed_values_equal, managed_values_equal_with_comparer,
 };
 use forge_eh::BuiltInExceptionKind;
 use forge_foundation::{ForgeError, Result};
@@ -34,6 +34,8 @@ pub enum NumericKind {
     F32,
     /// `System.Double`.
     F64,
+    /// `System.Decimal`.
+    Decimal,
 }
 
 /// Active state for a terminal `System.Linq.Enumerable` operator (`First`, `Last`, `Single`,
@@ -61,7 +63,7 @@ pub enum TerminalState {
         /// Accumulated items.
         items: Vec<ManagedValue>,
     },
-    /// `new HashSet<T>(IEnumerable<T>)` / `Enumerable.ToHashSet<T>(source)`.
+    /// `new HashSet<T>(IEnumerable<T>[, IEqualityComparer<T>])` / `Enumerable.ToHashSet<T>(source[, comparer])`.
     ToHashSet {
         /// Closed `HashSet<T>` runtime [`TypeId`].
         set_type_id: TypeId,
@@ -69,6 +71,8 @@ pub enum TerminalState {
         elem_type: ElementType,
         /// Element kind for `HeapObject::HashSet`.
         elem_kind: ArrayElementKind,
+        /// Optional `IEqualityComparer<T>` handle.
+        comparer: Option<GcRef>,
         /// Accumulated items.
         items: Vec<ManagedValue>,
     },
@@ -114,7 +118,7 @@ pub enum TerminalState {
         /// Accumulated items.
         items: Vec<ManagedValue>,
     },
-    /// `ToDictionary<TSource, TKey[, TElement]>(source, keySelector[, elemSelector])`.
+    /// `ToDictionary<TSource, TKey[, TElement]>(source, keySelector[, elemSelector][, comparer])`.
     ToDictionary {
         /// Closed `Dictionary<TKey, TElement>` runtime [`TypeId`].
         dict_type_id: TypeId,
@@ -126,6 +130,8 @@ pub enum TerminalState {
         key_selector: GcRef,
         /// Optional element selector delegate `Func<TSource, TElement>`.
         elem_selector: Option<GcRef>,
+        /// Optional `IEqualityComparer<TKey>` handle.
+        comparer: Option<GcRef>,
         /// Accumulated `(key, value)` entries.
         entries: Vec<(ManagedValue, ManagedValue)>,
     },
@@ -195,7 +201,7 @@ pub enum TerminalState {
         /// Running match count.
         count: i64,
     },
-    /// `Sum` over `int` / `long` / `float` / `double` (direct or via selector).
+    /// `Sum` over `int` / `long` / `float` / `double` / `decimal` (direct or via selector).
     Sum {
         /// Numeric accumulator kind.
         kind: NumericKind,
@@ -207,8 +213,10 @@ pub enum TerminalState {
         acc_i64: i64,
         /// Running 64-bit floating-point sum (also used for `float` matching `.NET 10`).
         acc_f64_bits: u64,
+        /// Running 128-bit `System.Decimal` sum.
+        acc_decimal: ForgeDecimal,
     },
-    /// `Average` over `int` / `long` / `float` / `double` (direct or via selector).
+    /// `Average` over `int` / `long` / `float` / `double` / `decimal` (direct or via selector).
     Average {
         /// Numeric accumulator kind.
         kind: NumericKind,
@@ -218,6 +226,8 @@ pub enum TerminalState {
         sum_i64: i64,
         /// Running 64-bit floating-point sum (for `F32`/`F64`).
         sum_f64_bits: u64,
+        /// Running 128-bit `System.Decimal` sum.
+        sum_decimal: ForgeDecimal,
         /// Number of elements seen.
         count: i64,
     },
@@ -249,10 +259,21 @@ impl TerminalState {
         match self {
             Self::ToList { items, .. }
             | Self::ToArray { items, .. }
-            | Self::ToHashSet { items, .. }
             | Self::ToQueue { items, .. }
             | Self::ToStack { items, .. }
             | Self::StringJoin { items, .. } => {
+                for v in items {
+                    if let ManagedValue::Object(r) = v {
+                        out.push(*r);
+                    }
+                }
+            }
+            Self::ToHashSet {
+                comparer, items, ..
+            } => {
+                if let Some(cmp) = comparer {
+                    out.push(*cmp);
+                }
                 for v in items {
                     if let ManagedValue::Object(r) = v {
                         out.push(*r);
@@ -270,12 +291,16 @@ impl TerminalState {
             Self::ToDictionary {
                 key_selector,
                 elem_selector,
+                comparer,
                 entries,
                 ..
             } => {
                 out.push(*key_selector);
                 if let Some(es) = elem_selector {
                     out.push(*es);
+                }
+                if let Some(cmp) = comparer {
+                    out.push(*cmp);
                 }
                 for (k, v) in entries {
                     if let ManagedValue::Object(r) = k {
@@ -439,7 +464,10 @@ pub enum LinqCont {
         count: usize,
     },
     /// Wrap upstream enumerator in `LinqEnumeratorState::Distinct`.
-    InitDistinct,
+    InitDistinct {
+        /// Optional `IEqualityComparer<T>` handle.
+        comparer: Option<GcRef>,
+    },
     /// Wrap first upstream enumerator in `LinqEnumeratorState::Concat`.
     InitConcat {
         /// Deferred second sequence.
@@ -650,9 +678,13 @@ impl LinqCont {
             | Self::AfterManagedCurrent
             | Self::InitTake { .. }
             | Self::InitSkip { .. }
-            | Self::InitDistinct
             | Self::MaterializeStart
             | Self::TerminalAggregateResult => {}
+            Self::InitDistinct { comparer } => {
+                if let Some(cmp) = comparer {
+                    out.push(*cmp);
+                }
+            }
             Self::DisposeThenReturn { enum_ref, result } => {
                 out.push(*enum_ref);
                 if let Some(Value::ObjectRef(r)) = result {
@@ -1257,8 +1289,8 @@ fn start_get_enumerator_step(
             task.stack.push(LinqCont::InitSkip { count });
             Ok(StepProgress::Recurse(DriveStart::GetEnumerator(source)))
         }
-        LinqSequenceKind::Distinct { source } => {
-            task.stack.push(LinqCont::InitDistinct);
+        LinqSequenceKind::Distinct { source, comparer } => {
+            task.stack.push(LinqCont::InitDistinct { comparer });
             Ok(StepProgress::Recurse(DriveStart::GetEnumerator(source)))
         }
         LinqSequenceKind::Concat { first, second } => {
@@ -1930,12 +1962,13 @@ fn handle_continuation(
                 Value::ObjectRef(enum_ref),
             ))))
         }
-        LinqCont::InitDistinct => {
+        LinqCont::InitDistinct { comparer } => {
             let source_enum = expect_enum_ref_from_signal(signal)?;
             let enum_ref = host.heap_mut().alloc_enumerator(
                 TypeId::LINQ_ENUMERATOR,
                 EnumeratorKind::LinqOperator(Box::new(LinqEnumeratorState::Distinct {
                     source_enum,
+                    comparer,
                     seen: Vec::new(),
                     current: ManagedValue::Null,
                     done: false,
@@ -2384,14 +2417,23 @@ fn handle_continuation(
                         return Err(ForgeError::runtime(506, "expected Distinct enumerator"));
                     };
                     let LinqEnumeratorState::Distinct {
-                        source_enum, seen, ..
+                        source_enum,
+                        comparer,
+                        seen,
+                        ..
                     } = st.as_ref()
                     else {
                         return Err(ForgeError::runtime(506, "expected Distinct state"));
                     };
-                    let found = seen
-                        .iter()
-                        .any(|&existing| managed_values_equal(host.heap(), existing, item));
+                    let found = seen.iter().any(|&existing| {
+                        managed_values_equal_with_comparer(
+                            host.heap(),
+                            host.types(),
+                            *comparer,
+                            existing,
+                            item,
+                        )
+                    });
                     (found, *source_enum)
                 };
                 if already_seen {
@@ -2821,14 +2863,21 @@ fn handle_continuation(
                     TerminalState::ToDictionary {
                         key_type,
                         elem_selector,
+                        comparer,
                         entries,
                         ..
                     } => {
                         let k =
                             coerce_managed_for_type(value_to_managed_generic(key_val), key_type)?;
-                        let dup = entries
-                            .iter()
-                            .any(|&(ek, _)| managed_values_equal(host.heap(), ek, k));
+                        let dup = entries.iter().any(|&(ek, _)| {
+                            managed_values_equal_with_comparer(
+                                host.heap(),
+                                host.types(),
+                                *comparer,
+                                ek,
+                                k,
+                            )
+                        });
                         (k, *elem_selector, dup)
                     }
                     _ => return Err(ForgeError::runtime(515, "expected ToDictionary state")),
@@ -3230,6 +3279,7 @@ fn handle_terminal_projected_value(
             acc_i32,
             acc_i64,
             acc_f64_bits,
+            acc_decimal,
             ..
         } => match kind {
             NumericKind::I32 => {
@@ -3288,11 +3338,47 @@ fn handle_terminal_projected_value(
                 let next = f64::from_bits(*acc_f64_bits) + f64::from_bits(b);
                 *acc_f64_bits = next.to_bits();
             }
+            NumericKind::Decimal => {
+                let d = match val {
+                    ManagedValue::Null => ForgeDecimal::from_i32(0),
+                    ManagedValue::Object(r) => match host.heap().get(r)? {
+                        HeapObject::Decimal { lo, mid, hi, flags } => {
+                            ForgeDecimal::from_raw(*lo, *mid, *hi, *flags)
+                        }
+                        other => {
+                            return Err(ForgeError::runtime(
+                                509,
+                                format!(
+                                    "Sum(decimal) expected System.Decimal, found {}",
+                                    other.runtime_type_id()
+                                ),
+                            ));
+                        }
+                    },
+                    other => {
+                        return Err(ForgeError::runtime(
+                            509,
+                            format!("Sum(decimal) expected System.Decimal, found {other}"),
+                        ));
+                    }
+                };
+                if let Some(next) = acc_decimal.checked_add(d) {
+                    *acc_decimal = next;
+                } else {
+                    return dispose_and_throw(
+                        task,
+                        enum_ref,
+                        BuiltInExceptionKind::OverflowException,
+                        None,
+                    );
+                }
+            }
         },
         TerminalState::Average {
             kind,
             sum_i64,
             sum_f64_bits,
+            sum_decimal,
             count,
             ..
         } => {
@@ -3344,6 +3430,41 @@ fn handle_terminal_projected_value(
                     };
                     let next = f64::from_bits(*sum_f64_bits) + f64::from_bits(b);
                     *sum_f64_bits = next.to_bits();
+                }
+                NumericKind::Decimal => {
+                    let d = match val {
+                        ManagedValue::Null => ForgeDecimal::from_i32(0),
+                        ManagedValue::Object(r) => match host.heap().get(r)? {
+                            HeapObject::Decimal { lo, mid, hi, flags } => {
+                                ForgeDecimal::from_raw(*lo, *mid, *hi, *flags)
+                            }
+                            other => {
+                                return Err(ForgeError::runtime(
+                                    509,
+                                    format!(
+                                        "Average(decimal) expected System.Decimal, found {}",
+                                        other.runtime_type_id()
+                                    ),
+                                ));
+                            }
+                        },
+                        other => {
+                            return Err(ForgeError::runtime(
+                                509,
+                                format!("Average(decimal) expected System.Decimal, found {other}"),
+                            ));
+                        }
+                    };
+                    if let Some(next) = sum_decimal.checked_add(d) {
+                        *sum_decimal = next;
+                    } else {
+                        return dispose_and_throw(
+                            task,
+                            enum_ref,
+                            BuiltInExceptionKind::OverflowException,
+                            None,
+                        );
+                    }
                 }
             }
         }
@@ -3420,6 +3541,7 @@ fn finish_terminal_on_end(
         TerminalState::ToHashSet {
             set_type_id,
             elem_kind,
+            comparer,
             items,
             ..
         } => {
@@ -3429,15 +3551,18 @@ fn finish_terminal_on_end(
                 let types = host.types();
                 for item in items {
                     if !dedup.iter().any(|&existing| {
-                        managed_values_equal_with_types(heap, types, existing, item)
+                        managed_values_equal_with_comparer(heap, types, comparer, existing, item)
                     }) {
                         dedup.push(item);
                     }
                 }
             }
-            let set_ref = host
-                .heap_mut()
-                .alloc_hash_set(set_type_id, elem_kind, dedup.len())?;
+            let set_ref = host.heap_mut().alloc_hash_set_with_comparer(
+                set_type_id,
+                elem_kind,
+                dedup.len(),
+                comparer,
+            )?;
             host.heap_mut().hash_set_items_mut(set_ref)?.1.extend(dedup);
             Ok(dispose_and_return(
                 task,
@@ -3507,12 +3632,15 @@ fn finish_terminal_on_end(
         }
         TerminalState::ToDictionary {
             dict_type_id,
+            comparer,
             entries,
             ..
         } => {
-            let dict_ref = host
-                .heap_mut()
-                .alloc_dictionary(dict_type_id, entries.len())?;
+            let dict_ref = host.heap_mut().alloc_dictionary_with_comparer(
+                dict_type_id,
+                entries.len(),
+                comparer,
+            )?;
             host.heap_mut()
                 .dictionary_entries_mut(dict_ref)?
                 .extend(entries);
@@ -3616,6 +3744,7 @@ fn finish_terminal_on_end(
             acc_i32,
             acc_i64,
             acc_f64_bits,
+            acc_decimal,
             ..
         } => {
             let val = match kind {
@@ -3623,6 +3752,11 @@ fn finish_terminal_on_end(
                 NumericKind::I64 => Value::I64(acc_i64),
                 NumericKind::F32 => Value::from_f32(f64::from_bits(acc_f64_bits) as f32),
                 NumericKind::F64 => Value::F64(acc_f64_bits),
+                NumericKind::Decimal => {
+                    let (lo, mid, hi, flags) = acc_decimal.to_raw();
+                    let dec_ref = host.heap_mut().alloc_decimal(lo, mid, hi, flags)?;
+                    Value::ObjectRef(dec_ref)
+                }
             };
             Ok(dispose_and_return(task, enum_ref, Some(val)))
         }
@@ -3630,6 +3764,7 @@ fn finish_terminal_on_end(
             kind,
             sum_i64,
             sum_f64_bits,
+            sum_decimal,
             count,
             ..
         } => {
@@ -3649,6 +3784,16 @@ fn finish_terminal_on_end(
                     Value::from_f32((f64::from_bits(sum_f64_bits) / (count as f64)) as f32)
                 }
                 NumericKind::F64 => Value::from_f64(f64::from_bits(sum_f64_bits) / (count as f64)),
+                NumericKind::Decimal => {
+                    match sum_decimal.checked_div(ForgeDecimal::from_i64(count)) {
+                        Ok(avg) => {
+                            let (lo, mid, hi, flags) = avg.to_raw();
+                            let dec_ref = host.heap_mut().alloc_decimal(lo, mid, hi, flags)?;
+                            Value::ObjectRef(dec_ref)
+                        }
+                        Err(kind) => return dispose_and_throw(task, enum_ref, kind, None),
+                    }
+                }
             };
             Ok(dispose_and_return(task, enum_ref, Some(val)))
         }
