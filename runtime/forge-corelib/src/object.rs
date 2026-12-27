@@ -5,6 +5,7 @@ use forge_gc::{ArrayElementKind, GcHeap, GcRef, HeapObject, ManagedValue, TypeId
 use forge_metadata::{ElementType, MethodSig};
 
 use crate::float::{format_f32_invariant, format_f64_invariant};
+use crate::span::format_span_to_string;
 use crate::{CoreLibContext, CoreLibOutcome, CoreValue, require_arg};
 
 /// Formats a boxed primitive [`ManagedValue`] according to `.NET 10` `ToString()` conventions.
@@ -41,11 +42,41 @@ pub fn default_object_to_string(ctx: &mut CoreLibContext<'_>, receiver: GcRef) -
     let display_name = match ctx.heap.get(receiver)? {
         HeapObject::String(_) => return Ok(receiver),
         HeapObject::StringBuilder { buffer } => buffer.clone(),
-        HeapObject::Instance { type_id, .. }
-        | HeapObject::Delegate { type_id, .. }
+        HeapObject::Instance { type_id, fields } => {
+            let desc = ctx.types.get(*type_id)?;
+            if desc.generic_def == Some(TypeId::KEY_VALUE_PAIR) && fields.len() == 2 {
+                let k = fields[0];
+                let v = fields[1];
+                let ks = format_core_value_to_string(ctx, CoreValue::from_managed(k))?;
+                let vs = format_core_value_to_string(ctx, CoreValue::from_managed(v))?;
+                format!("[{ks}, {vs}]")
+            } else {
+                desc.full_name.clone()
+            }
+        }
+        HeapObject::Span {
+            type_id,
+            is_readonly,
+            backing,
+            offset,
+            length,
+            ..
+        } => {
+            let elem_type = ctx
+                .types
+                .get(*type_id)?
+                .generic_type_args
+                .first()
+                .cloned()
+                .unwrap_or(ElementType::Object);
+            format_span_to_string(ctx, *is_readonly, &elem_type, *backing, *offset, *length)?
+        }
+        HeapObject::Delegate { type_id, .. }
         | HeapObject::List { type_id, .. }
         | HeapObject::Dictionary { type_id, .. }
-        | HeapObject::Task { type_id, .. } => ctx.types.get(*type_id)?.full_name.clone(),
+        | HeapObject::Task { type_id, .. }
+        | HeapObject::Enumerator { type_id, .. }
+        | HeapObject::LinqSequence { type_id, .. } => ctx.types.get(*type_id)?.full_name.clone(),
         HeapObject::Boxed { type_id, value } => format_boxed_value(*type_id, *value),
         HeapObject::RuntimeType { full_name, .. } => full_name.clone(),
         HeapObject::MethodInfo { name, .. }
@@ -102,7 +133,7 @@ pub(crate) fn format_core_value_to_string(
 /// semantics (content equality for strings and boxed primitives, reference equality for
 /// reference objects).
 #[allow(clippy::float_cmp)]
-pub(crate) fn managed_values_equal(heap: &GcHeap, lhs: ManagedValue, rhs: ManagedValue) -> bool {
+pub fn managed_values_equal(heap: &GcHeap, lhs: ManagedValue, rhs: ManagedValue) -> bool {
     match (lhs, rhs) {
         (ManagedValue::Null, ManagedValue::Null) => true,
         (ManagedValue::I32(a), ManagedValue::I32(b)) => a == b,

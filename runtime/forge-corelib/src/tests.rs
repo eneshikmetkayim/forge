@@ -4,16 +4,17 @@
 use forge_cts::TypeTable;
 use forge_eh::BuiltInExceptionKind;
 use forge_foundation::{ForgeError, Result};
-use forge_gc::{ArrayElementKind, GcHeap, GcPolicy, GcRef, TypeId};
+use forge_gc::{ArrayElementKind, GcHeap, GcPolicy, GcRef, ManagedValue, TypeId};
 use forge_metadata::{ElementType, MetadataToken, MethodSig};
 use forge_threading::{ManagedThreadId, MonitorTable};
 
 use crate::{
     ByRefTarget, CoreLibContext, CoreLibHost, CoreLibOutcome, CoreValue, PLATFORM_NEWLINE,
-    dispatch_builder_of_t_instance, dispatch_builder_of_t_static, dispatch_dictionary_method,
-    dispatch_dictionary_newobj, dispatch_instance_method, dispatch_list_method,
-    dispatch_list_newobj, dispatch_newobj, dispatch_static_method, dispatch_task_awaiter_instance,
-    dispatch_task_generic_static, dispatch_task_of_t_instance,
+    compare_managed_values, dispatch_builder_of_t_instance, dispatch_builder_of_t_static,
+    dispatch_dictionary_method, dispatch_dictionary_newobj, dispatch_enumerable_range,
+    dispatch_instance_method, dispatch_list_method, dispatch_list_newobj, dispatch_newobj,
+    dispatch_span_instance, dispatch_span_newobj, dispatch_static_method,
+    dispatch_task_awaiter_instance, dispatch_task_generic_static, dispatch_task_of_t_instance,
 };
 
 struct TestHost {
@@ -51,7 +52,8 @@ impl CoreLibHost for TestHost {
                 .ok_or_else(|| ForgeError::runtime(513, "slot out of bounds")),
             ByRefTarget::Field(_, _)
             | ByRefTarget::StaticField(_, _)
-            | ByRefTarget::ArrayElem(_, _) => Err(ForgeError::runtime(
+            | ByRefTarget::ArrayElem(_, _)
+            | ByRefTarget::StringChar(_, _) => Err(ForgeError::runtime(
                 515,
                 "field/elem byref handled by context",
             )),
@@ -70,7 +72,8 @@ impl CoreLibHost for TestHost {
             }
             ByRefTarget::Field(_, _)
             | ByRefTarget::StaticField(_, _)
-            | ByRefTarget::ArrayElem(_, _) => Err(ForgeError::runtime(
+            | ByRefTarget::ArrayElem(_, _)
+            | ByRefTarget::StringChar(_, _) => Err(ForgeError::runtime(
                 515,
                 "field/elem byref handled by context",
             )),
@@ -1051,7 +1054,7 @@ fn task_awaiter_and_async_builder_intrinsics() -> Result<()> {
         &mut ctx,
         "Create",
         TypeId::TASK_OF_T,
-        forge_gc::ManagedValue::I32(0),
+        ManagedValue::I32(0),
         &sig(false, vec![], ElementType::Object),
     )? {
         CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(r))) => r,
@@ -1452,5 +1455,169 @@ fn ieee754_math_single_double_and_bitconverter_intrinsics() -> Result<()> {
         other => return Err(ForgeError::runtime(599, format!("unexpected {other:?}"))),
     };
     assert_eq!(ctx.heap.get_string(neg_zero_str)?, "-0");
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn span_slicing_aliasing_bounds_and_enumerable_helpers_work() -> Result<()> {
+    let mut heap = GcHeap::new(GcPolicy::new().with_collection_threshold(None));
+    let types = TypeTable::builtin_only();
+    let monitors = MonitorTable::new();
+    let mut host = TestHost::new(0);
+    let mut ctx = CoreLibContext {
+        heap: &mut heap,
+        types: &types,
+        monitors: &monitors,
+        thread_id: ManagedThreadId::MAIN,
+        host: &mut host,
+    };
+
+    // Allocate backing int[] { 10, 20, 30, 40 }
+    let arr = ctx.heap.alloc_array_with_elements(
+        ArrayElementKind::I32,
+        vec![
+            ManagedValue::I32(10),
+            ManagedValue::I32(20),
+            ManagedValue::I32(30),
+            ManagedValue::I32(40),
+        ],
+    )?;
+
+    // Construct Span<int>(arr, 1, 2) -> [20, 30]
+    let span_ref = match dispatch_span_newobj(
+        &mut ctx,
+        TypeId::SPAN_OF_T,
+        false,
+        ArrayElementKind::I32,
+        &sig(
+            true,
+            vec![
+                ElementType::SzArray(Box::new(ElementType::I4)),
+                ElementType::I4,
+                ElementType::I4,
+            ],
+            ElementType::Void,
+        ),
+        &[
+            CoreValue::ObjectRef(arr),
+            CoreValue::I32(1),
+            CoreValue::I32(2),
+        ],
+    )? {
+        CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(r))) => r,
+        other => return Err(ForgeError::runtime(599, format!("unexpected {other:?}"))),
+    };
+
+    // get_Item(0) returns ByRefTarget::ArrayElem(arr, 1) (zero-copy alias!)
+    let item0 = dispatch_span_instance(
+        &mut ctx,
+        TypeId::SPAN_OF_T,
+        false,
+        TypeId::SPAN_ENUMERATOR,
+        &ElementType::I4,
+        ArrayElementKind::I32,
+        "get_Item",
+        &sig(
+            true,
+            vec![ElementType::I4],
+            ElementType::ByRef(Box::new(ElementType::I4)),
+        ),
+        CoreValue::ObjectRef(span_ref),
+        &[CoreValue::I32(0)],
+    )?;
+    assert_eq!(
+        item0,
+        CoreLibOutcome::Returned(Some(CoreValue::ByRef(ByRefTarget::ArrayElem(arr, 1))))
+    );
+
+    // Out-of-bounds get_Item(2) throws IndexOutOfRangeException
+    assert_eq!(
+        dispatch_span_instance(
+            &mut ctx,
+            TypeId::SPAN_OF_T,
+            false,
+            TypeId::SPAN_ENUMERATOR,
+            &ElementType::I4,
+            ArrayElementKind::I32,
+            "get_Item",
+            &sig(
+                true,
+                vec![ElementType::I4],
+                ElementType::ByRef(Box::new(ElementType::I4))
+            ),
+            CoreValue::ObjectRef(span_ref),
+            &[CoreValue::I32(2)],
+        )?,
+        CoreLibOutcome::throw(BuiltInExceptionKind::IndexOutOfRangeException)
+    );
+
+    // Invalid Slice(1, 5) throws ArgumentOutOfRangeException
+    assert_eq!(
+        dispatch_span_instance(
+            &mut ctx,
+            TypeId::SPAN_OF_T,
+            false,
+            TypeId::SPAN_ENUMERATOR,
+            &ElementType::I4,
+            ArrayElementKind::I32,
+            "Slice",
+            &sig(
+                true,
+                vec![ElementType::I4, ElementType::I4],
+                ElementType::Object
+            ),
+            CoreValue::ObjectRef(span_ref),
+            &[CoreValue::I32(1), CoreValue::I32(5)],
+        )?,
+        CoreLibOutcome::throw(BuiltInExceptionKind::ArgumentOutOfRangeException)
+    );
+
+    // Fill(99) mutates underlying arr[1] and arr[2] while leaving arr[0] and arr[3] untouched
+    assert_eq!(
+        dispatch_span_instance(
+            &mut ctx,
+            TypeId::SPAN_OF_T,
+            false,
+            TypeId::SPAN_ENUMERATOR,
+            &ElementType::I4,
+            ArrayElementKind::I32,
+            "Fill",
+            &sig(true, vec![ElementType::I4], ElementType::Void),
+            CoreValue::ObjectRef(span_ref),
+            &[CoreValue::I32(99)],
+        )?,
+        CoreLibOutcome::Returned(None)
+    );
+    assert_eq!(ctx.heap.get_array_element(arr, 0)?.1, ManagedValue::I32(10));
+    assert_eq!(ctx.heap.get_array_element(arr, 1)?.1, ManagedValue::I32(99));
+    assert_eq!(ctx.heap.get_array_element(arr, 2)?.1, ManagedValue::I32(99));
+    assert_eq!(ctx.heap.get_array_element(arr, 3)?.1, ManagedValue::I32(40));
+
+    // Enumerable.Range negative count throws ArgumentOutOfRangeException
+    assert_eq!(
+        dispatch_enumerable_range(&mut ctx, &[CoreValue::I32(1), CoreValue::I32(-1)])?,
+        CoreLibOutcome::throw(BuiltInExceptionKind::ArgumentOutOfRangeException)
+    );
+
+    // compare_managed_values ordering checks (NaN < finite, null < string, ordinal strings)
+    let sa = ctx.heap.alloc_string("alpha")?;
+    let sb = ctx.heap.alloc_string("beta")?;
+    assert_eq!(
+        compare_managed_values(
+            ctx.heap,
+            ManagedValue::from_f64(f64::NAN),
+            ManagedValue::from_f64(-100.0)
+        )?,
+        core::cmp::Ordering::Less
+    );
+    assert_eq!(
+        compare_managed_values(ctx.heap, ManagedValue::Null, ManagedValue::Object(sa))?,
+        core::cmp::Ordering::Less
+    );
+    assert_eq!(
+        compare_managed_values(ctx.heap, ManagedValue::Object(sa), ManagedValue::Object(sb))?,
+        core::cmp::Ordering::Less
+    );
     Ok(())
 }

@@ -4,7 +4,8 @@
 use forge_foundation::{ForgeError, Result};
 
 use crate::types::{
-    ArrayElementKind, GcRef, HeapObject, ManagedValue, MethodHandle, TaskState, TypeId,
+    ArrayElementKind, EnumeratorKind, GcRef, HeapObject, LinqEnumeratorState, LinqSequenceKind,
+    ManagedValue, MethodHandle, SpanBacking, TaskState, TypeId,
 };
 
 /// Default maximum number of live objects allowed in [`GcHeap`].
@@ -776,6 +777,134 @@ impl GcHeap {
         }
     }
 
+    /// Allocates a safe, GC-rooted `System.Span<T>` or `System.ReadOnlySpan<T>` handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_span(
+        &mut self,
+        type_id: TypeId,
+        is_readonly: bool,
+        element_kind: ArrayElementKind,
+        backing: SpanBacking,
+        offset: usize,
+        length: usize,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::Span {
+            type_id,
+            is_readonly,
+            element_kind,
+            backing,
+            offset,
+            length,
+        })
+    }
+
+    /// Reads `(type_id, is_readonly, element_kind, backing, offset, length)` from a managed
+    /// `Span<T>` or `ReadOnlySpan<T>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or not a [`HeapObject::Span`].
+    pub fn span_info(
+        &self,
+        r: GcRef,
+    ) -> Result<(TypeId, bool, ArrayElementKind, SpanBacking, usize, usize)> {
+        match self.get(r)? {
+            HeapObject::Span {
+                type_id,
+                is_readonly,
+                element_kind,
+                backing,
+                offset,
+                length,
+            } => Ok((
+                *type_id,
+                *is_readonly,
+                *element_kind,
+                *backing,
+                *offset,
+                *length,
+            )),
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a System.Span<T> or ReadOnlySpan<T>"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Allocates a managed built-in or LINQ enumerator object on the heap.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_enumerator(&mut self, type_id: TypeId, kind: EnumeratorKind) -> Result<GcRef> {
+        self.alloc(HeapObject::Enumerator { type_id, kind })
+    }
+
+    /// Returns shared access to `(type_id, kind)` for a managed [`HeapObject::Enumerator`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or not a [`HeapObject::Enumerator`].
+    pub fn enumerator(&self, r: GcRef) -> Result<(TypeId, &EnumeratorKind)> {
+        match self.get(r)? {
+            HeapObject::Enumerator { type_id, kind } => Ok((*type_id, kind)),
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a built-in enumerator"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Returns mutable access to `(type_id, kind)` for a managed [`HeapObject::Enumerator`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or not a [`HeapObject::Enumerator`].
+    pub fn enumerator_mut(&mut self, r: GcRef) -> Result<(TypeId, &mut EnumeratorKind)> {
+        match self.get_mut(r)? {
+            HeapObject::Enumerator { type_id, kind } => Ok((*type_id, kind)),
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a built-in enumerator"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Allocates a deferred `System.Linq.Enumerable` sequence object on the heap.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_linq_sequence(
+        &mut self,
+        type_id: TypeId,
+        kind: LinqSequenceKind,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::LinqSequence { type_id, kind })
+    }
+
+    /// Returns shared access to `(type_id, kind)` for a managed [`HeapObject::LinqSequence`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or not a [`HeapObject::LinqSequence`].
+    pub fn linq_sequence(&self, r: GcRef) -> Result<(TypeId, &LinqSequenceKind)> {
+        match self.get(r)? {
+            HeapObject::LinqSequence { type_id, kind } => Ok((*type_id, kind)),
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a System.Linq sequence"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
     /// Reads `(type_id, value)` from a boxed value-type object referenced by `r`.
     ///
     /// # Errors
@@ -1155,6 +1284,7 @@ impl GcHeap {
         Ok(idx)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn push_child_references(obj: &HeapObject, out: &mut Vec<GcRef>) {
         match obj {
             HeapObject::String(_)
@@ -1216,6 +1346,242 @@ impl GcHeap {
                     out.push(*ex);
                 }
             }
+            HeapObject::Span { backing, .. } => match backing {
+                SpanBacking::Empty => {}
+                SpanBacking::Array(r) | SpanBacking::String(r) => out.push(*r),
+            },
+            HeapObject::Enumerator { kind, .. } => match kind {
+                EnumeratorKind::Collection {
+                    source, current, ..
+                } => {
+                    out.push(*source);
+                    if let ManagedValue::Object(c) = current {
+                        out.push(*c);
+                    }
+                }
+                EnumeratorKind::Dictionary { dict, current, .. }
+                | EnumeratorKind::DictionaryProjection { dict, current, .. } => {
+                    out.push(*dict);
+                    if let ManagedValue::Object(c) = current {
+                        out.push(*c);
+                    }
+                }
+                EnumeratorKind::StringChars { string_ref, .. } => {
+                    out.push(*string_ref);
+                }
+                EnumeratorKind::Span { backing, .. } => match backing {
+                    SpanBacking::Empty => {}
+                    SpanBacking::Array(r) | SpanBacking::String(r) => out.push(*r),
+                },
+                EnumeratorKind::Range { .. } | EnumeratorKind::Empty => {}
+                EnumeratorKind::Repeat {
+                    element, current, ..
+                } => {
+                    if let ManagedValue::Object(e) = element {
+                        out.push(*e);
+                    }
+                    if let ManagedValue::Object(c) = current {
+                        out.push(*c);
+                    }
+                }
+                EnumeratorKind::LinqOperator(state) => match state.as_ref() {
+                    LinqEnumeratorState::Where {
+                        source_enum,
+                        predicate,
+                        current,
+                        ..
+                    } => {
+                        out.push(*source_enum);
+                        out.push(*predicate);
+                        if let ManagedValue::Object(c) = current {
+                            out.push(*c);
+                        }
+                    }
+                    LinqEnumeratorState::Select {
+                        source_enum,
+                        selector,
+                        current,
+                        ..
+                    } => {
+                        out.push(*source_enum);
+                        out.push(*selector);
+                        if let ManagedValue::Object(c) = current {
+                            out.push(*c);
+                        }
+                    }
+                    LinqEnumeratorState::SelectMany {
+                        outer_enum,
+                        inner_enum,
+                        collection_selector,
+                        result_selector,
+                        outer_current,
+                        current,
+                        ..
+                    } => {
+                        out.push(*outer_enum);
+                        if let Some(inner) = inner_enum {
+                            out.push(*inner);
+                        }
+                        out.push(*collection_selector);
+                        if let Some(res_sel) = result_selector {
+                            out.push(*res_sel);
+                        }
+                        if let ManagedValue::Object(o) = outer_current {
+                            out.push(*o);
+                        }
+                        if let ManagedValue::Object(c) = current {
+                            out.push(*c);
+                        }
+                    }
+                    LinqEnumeratorState::Take {
+                        source_enum,
+                        current,
+                        ..
+                    } => {
+                        if let Some(se) = source_enum {
+                            out.push(*se);
+                        }
+                        if let ManagedValue::Object(c) = current {
+                            out.push(*c);
+                        }
+                    }
+                    LinqEnumeratorState::Skip {
+                        source_enum,
+                        current,
+                        ..
+                    } => {
+                        out.push(*source_enum);
+                        if let ManagedValue::Object(c) = current {
+                            out.push(*c);
+                        }
+                    }
+                    LinqEnumeratorState::Distinct {
+                        source_enum,
+                        seen,
+                        current,
+                        ..
+                    } => {
+                        out.push(*source_enum);
+                        for v in seen {
+                            if let ManagedValue::Object(r) = v {
+                                out.push(*r);
+                            }
+                        }
+                        if let ManagedValue::Object(c) = current {
+                            out.push(*c);
+                        }
+                    }
+                    LinqEnumeratorState::Reverse {
+                        source,
+                        buffer,
+                        current,
+                        ..
+                    } => {
+                        out.push(*source);
+                        if let Some(buf) = buffer {
+                            for v in buf {
+                                if let ManagedValue::Object(r) = v {
+                                    out.push(*r);
+                                }
+                            }
+                        }
+                        if let ManagedValue::Object(c) = current {
+                            out.push(*c);
+                        }
+                    }
+                    LinqEnumeratorState::OrderBy {
+                        source,
+                        keys,
+                        buffer,
+                        current,
+                        ..
+                    } => {
+                        out.push(*source);
+                        for &(k_sel, _) in keys {
+                            out.push(k_sel);
+                        }
+                        if let Some(buf) = buffer {
+                            for v in buf {
+                                if let ManagedValue::Object(r) = v {
+                                    out.push(*r);
+                                }
+                            }
+                        }
+                        if let ManagedValue::Object(c) = current {
+                            out.push(*c);
+                        }
+                    }
+                    LinqEnumeratorState::Concat {
+                        first_enum,
+                        second_seq,
+                        second_enum,
+                        current,
+                        ..
+                    } => {
+                        if let Some(fe) = first_enum {
+                            out.push(*fe);
+                        }
+                        out.push(*second_seq);
+                        if let Some(se) = second_enum {
+                            out.push(*se);
+                        }
+                        if let ManagedValue::Object(c) = current {
+                            out.push(*c);
+                        }
+                    }
+                },
+            },
+            HeapObject::LinqSequence { kind, .. } => match kind {
+                LinqSequenceKind::Range { .. } | LinqSequenceKind::Empty => {}
+                LinqSequenceKind::Repeat { element, .. } => {
+                    if let ManagedValue::Object(e) = element {
+                        out.push(*e);
+                    }
+                }
+                LinqSequenceKind::Where {
+                    source, predicate, ..
+                } => {
+                    out.push(*source);
+                    out.push(*predicate);
+                }
+                LinqSequenceKind::Select {
+                    source, selector, ..
+                } => {
+                    out.push(*source);
+                    out.push(*selector);
+                }
+                LinqSequenceKind::SelectMany {
+                    source,
+                    collection_selector,
+                    result_selector,
+                } => {
+                    out.push(*source);
+                    out.push(*collection_selector);
+                    if let Some(res_sel) = result_selector {
+                        out.push(*res_sel);
+                    }
+                }
+                LinqSequenceKind::Take { source, .. }
+                | LinqSequenceKind::Skip { source, .. }
+                | LinqSequenceKind::Distinct { source }
+                | LinqSequenceKind::Reverse { source } => {
+                    out.push(*source);
+                }
+                LinqSequenceKind::OrderBy { source, keys } => {
+                    out.push(*source);
+                    for &(k_sel, _) in keys {
+                        out.push(k_sel);
+                    }
+                }
+                LinqSequenceKind::Concat { first, second } => {
+                    out.push(*first);
+                    out.push(*second);
+                }
+                LinqSequenceKind::DictionaryKeys { dict }
+                | LinqSequenceKind::DictionaryValues { dict } => {
+                    out.push(*dict);
+                }
+            },
         }
     }
 }
@@ -1712,6 +2078,68 @@ mod tests {
         assert!(!heap.is_live(fi));
         assert!(!heap.is_live(pi));
         assert!(!heap.is_live(client));
+        Ok(())
+    }
+
+    #[test]
+    fn traces_and_sweeps_spans_enumerators_and_linq_sequences() -> Result<()> {
+        let mut heap = GcHeap::new(
+            GcPolicy::new()
+                .with_max_heap_objects(1_024)
+                .with_collection_threshold(None),
+        );
+
+        let backed_arr = heap.alloc_array(ArrayElementKind::I32, 4)?;
+        let unrooted_arr = heap.alloc_array(ArrayElementKind::I32, 4)?;
+        let span = heap.alloc_span(
+            TypeId::SPAN_OF_T,
+            false,
+            ArrayElementKind::I32,
+            SpanBacking::Array(backed_arr),
+            1,
+            2,
+        )?;
+
+        let backed_str = heap.alloc_string("hello-span")?;
+        let ro_char_span = heap.alloc_span(
+            TypeId::READONLY_SPAN_OF_T,
+            true,
+            ArrayElementKind::I32,
+            SpanBacking::String(backed_str),
+            0,
+            5,
+        )?;
+
+        let list = heap.alloc_list(TypeId::LIST, ArrayElementKind::I32, 2)?;
+        let enumerator = heap.alloc_enumerator(
+            TypeId::LIST_ENUMERATOR,
+            EnumeratorKind::Collection {
+                source: list,
+                index: 0,
+                current: ManagedValue::I32(0),
+            },
+        )?;
+
+        let seq_item = heap.alloc_string("repeated")?;
+        let linq_seq = heap.alloc_linq_sequence(
+            TypeId::LINQ_SEQUENCE,
+            LinqSequenceKind::Repeat {
+                element: ManagedValue::Object(seq_item),
+                count: 3,
+            },
+        )?;
+
+        // Root only `span`, `ro_char_span`, `enumerator`, and `linq_seq`:
+        // their backing objects (`backed_arr`, `backed_str`, `list`, `seq_item`) MUST survive
+        // while `unrooted_arr` MUST be swept!
+        let report = heap.collect(&[span, ro_char_span, enumerator, linq_seq])?;
+        assert_eq!(report.marked_objects, 8);
+        assert_eq!(report.reclaimed_objects, 1);
+        assert!(heap.is_live(backed_arr));
+        assert!(heap.is_live(backed_str));
+        assert!(heap.is_live(list));
+        assert!(heap.is_live(seq_item));
+        assert!(!heap.is_live(unrooted_arr));
         Ok(())
     }
 }

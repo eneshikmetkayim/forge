@@ -39,6 +39,9 @@ pub enum Value {
     StaticFieldRef(TypeId, usize),
     /// Managed address of an array element (`ldelema`).
     ArrayElemRef(GcRef, usize),
+    /// Read-only managed address of a UTF-16 character inside a `System.String`
+    /// (returned by `ReadOnlySpan<char>.get_Item(int)`).
+    StringCharRef(GcRef, usize),
 }
 
 impl Value {
@@ -66,6 +69,7 @@ impl Value {
             CoreValue::ByRef(ByRefTarget::Field(obj, slot)) => Self::FieldRef(obj, slot),
             CoreValue::ByRef(ByRefTarget::StaticField(ty, slot)) => Self::StaticFieldRef(ty, slot),
             CoreValue::ByRef(ByRefTarget::ArrayElem(arr, idx)) => Self::ArrayElemRef(arr, idx),
+            CoreValue::ByRef(ByRefTarget::StringChar(s, idx)) => Self::StringCharRef(s, idx),
         }
     }
 
@@ -90,6 +94,7 @@ impl Value {
                 Ok(CoreValue::ByRef(ByRefTarget::StaticField(ty, slot)))
             }
             Self::ArrayElemRef(arr, idx) => Ok(CoreValue::ByRef(ByRefTarget::ArrayElem(arr, idx))),
+            Self::StringCharRef(s, idx) => Ok(CoreValue::ByRef(ByRefTarget::StringChar(s, idx))),
             Self::MethodPtr(h) => Err(ForgeError::runtime(
                 509,
                 format!("method pointer {h} cannot be passed as a CoreLib intrinsic argument"),
@@ -259,7 +264,8 @@ impl Value {
                     | Self::ArgRef(_)
                     | Self::FieldRef(_, _)
                     | Self::StaticFieldRef(_, _)
-                    | Self::ArrayElemRef(_, _),
+                    | Self::ArrayElemRef(_, _)
+                    | Self::StringCharRef(_, _),
                 ElementType::ByRef(_),
             ) | (
                 Self::Null | Self::ObjectRef(_),
@@ -379,7 +385,8 @@ impl Value {
             | Self::ArgRef(_)
             | Self::FieldRef(_, _)
             | Self::StaticFieldRef(_, _)
-            | Self::ArrayElemRef(_, _) => true,
+            | Self::ArrayElemRef(_, _)
+            | Self::StringCharRef(_, _) => true,
         }
     }
 }
@@ -399,6 +406,7 @@ impl fmt::Display for Value {
             Self::FieldRef(obj, slot) => write!(f, "&field({obj}#{slot})"),
             Self::StaticFieldRef(ty, slot) => write!(f, "&sfield({ty}#{slot})"),
             Self::ArrayElemRef(arr, idx) => write!(f, "&elem({arr}[{idx}])"),
+            Self::StringCharRef(s, idx) => write!(f, "&char({s}[{idx}])"),
         }
     }
 }

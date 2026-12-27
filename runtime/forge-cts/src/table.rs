@@ -19,6 +19,22 @@ use crate::vtable::{NormalizedMethodSig, ObjectIntrinsic, VTable, VTableTarget};
 /// `ECMA-335` II.23.1.15 `TypeAttributes::Interface` (`ClassSemanticsMask`).
 const TYPE_ATTR_INTERFACE: u32 = 0x0000_0020;
 
+/// Explicit external interface method implementation recorded from the `MethodImpl` (`0x19`)
+/// metadata table (for example Roslyn `yield return` iterator methods implementing
+/// `System.IDisposable.Dispose`, `System.Collections.Generic.IEnumerator<T>.get_Current`, or
+/// `System.Collections.Generic.IEnumerable<T>.GetEnumerator`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalMethodImpl {
+    /// Open or non-generic built-in interface [`TypeId`] declared by `MethodDeclaration`.
+    pub interface_id: TypeId,
+    /// Declared interface method name (for example `"Dispose"`, `"MoveNext"`, `"get_Current"`).
+    pub method_name: String,
+    /// Formal parameter count excluding `this`.
+    pub param_count: usize,
+    /// Implementing intra-assembly `MethodDef` metadata token.
+    pub body_token: MetadataToken,
+}
+
 /// Complete resolved metadata and runtime layout descriptor for a managed reference type.
 #[derive(Debug, Clone)]
 pub struct TypeDescriptor {
@@ -77,6 +93,7 @@ pub struct TypeTable {
     by_full_name: HashMap<String, TypeId>,
     fields_by_token: HashMap<MetadataToken, FieldDescriptor>,
     methods_by_token: HashMap<MetadataToken, MethodDescriptor>,
+    external_method_impls: HashMap<TypeId, Vec<ExternalMethodImpl>>,
     next_type_id: u32,
     generic_instantiations: HashMap<(TypeId, Vec<ElementType>), TypeId>,
 }
@@ -93,6 +110,7 @@ impl TypeTable {
             by_full_name: HashMap::new(),
             fields_by_token: HashMap::new(),
             methods_by_token: HashMap::new(),
+            external_method_impls: HashMap::new(),
             next_type_id: TypeId::FIRST_USER_TYPE_ID,
             generic_instantiations: HashMap::new(),
         };
@@ -326,12 +344,166 @@ impl TypeTable {
         }
 
         // Pass 4: Resolve `InterfaceImpl` rows, transitive interface closures (including base
-        // classes and super-interfaces), and per-class interface method dispatch maps.
+        // classes and super-interfaces), per-class interface method dispatch maps, and
+        // `MethodImpl` explicit interface mappings.
         table.resolve_interfaces(metadata, &ordered_defs, &topo_order)?;
+        table.resolve_external_method_impls(metadata)?;
 
         Ok(table)
     }
 
+    fn resolve_external_method_impls(&mut self, metadata: &Metadata<'_>) -> Result<()> {
+        for row in metadata.method_impls()? {
+            let Some(&class_id) = self.by_token.get(&row.class) else {
+                continue;
+            };
+            if row.method_body.table() != Some(TableId::MethodDef) {
+                continue;
+            }
+            if row.method_declaration.table() != Some(TableId::MemberRef) {
+                continue;
+            }
+            let mr = metadata.member_ref(row.method_declaration.row_index())?;
+            let Ok(sig) = MethodSig::parse(mr.signature) else {
+                continue;
+            };
+            let iface_id = match mr.class.table() {
+                Some(TableId::TypeRef) => {
+                    let (ns, name) = resolve_type_ref_qualified_name(metadata, mr.class)?;
+                    builtin_type_id_by_name(&ns, &name)
+                }
+                Some(TableId::TypeSpec) => {
+                    let ts = metadata.type_spec(mr.class.row_index())?;
+                    if let Ok(parsed) = TypeSpecSig::parse(ts.signature)
+                        && let ElementType::GenericInst { generic_type, .. } = parsed.element_type
+                        && generic_type.table() == Some(TableId::TypeRef)
+                    {
+                        let (ns, name) = resolve_type_ref_qualified_name(metadata, generic_type)?;
+                        builtin_type_id_by_name(&ns, &name)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if let Some(interface_id) = iface_id {
+                self.external_method_impls
+                    .entry(class_id)
+                    .or_default()
+                    .push(ExternalMethodImpl {
+                        interface_id,
+                        method_name: mr.name.to_owned(),
+                        param_count: sig.params.len(),
+                        body_token: row.method_body,
+                    });
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolves an external BCL interface method (such as `System.IDisposable::Dispose`,
+    /// `System.Collections.IEnumerator::MoveNext`,
+    /// `System.Collections.Generic.IEnumerator<T>::get_Current`, or
+    /// `System.Collections.Generic.IEnumerable<T>::GetEnumerator`) on a concrete user
+    /// class or Roslyn iterator state machine (`runtime_type`).
+    pub fn resolve_external_interface_method(
+        &self,
+        runtime_type: TypeId,
+        interface_id: TypeId,
+        method_name: &str,
+        param_count: usize,
+    ) -> Option<MetadataToken> {
+        let iface_def_id = self
+            .get(interface_id)
+            .ok()
+            .and_then(|d| d.generic_def)
+            .unwrap_or(interface_id);
+
+        // Pass 1: Exact `MethodImpl` (`0x19`) table lookup walking up inheritance chain
+        // (checking both closed type and its open generic definition).
+        let mut cursor = Some(runtime_type);
+        let mut steps = 0usize;
+        while let Some(cur) = cursor {
+            if steps > self.types.len() {
+                break;
+            }
+            steps += 1;
+            let desc = self.get(cur).ok()?;
+            let lookup_id = desc.generic_def.unwrap_or(cur);
+            if let Some(impls) = self
+                .external_method_impls
+                .get(&cur)
+                .or_else(|| self.external_method_impls.get(&lookup_id))
+                && let Some(found) = impls.iter().find(|e| {
+                    e.interface_id == iface_def_id
+                        && e.method_name == method_name
+                        && e.param_count == param_count
+                })
+            {
+                return Some(found.body_token);
+            }
+            cursor = desc.base_type;
+        }
+
+        // Pass 2: Explicit interface implementation naming convention (e.g.
+        // `System.IDisposable.Dispose`, `System.Collections.Generic.IEnumerator<...>.get_Current`).
+        let iface_prefix = self.get(iface_def_id).ok().map(|d| {
+            let base = d.full_name.split('`').next().unwrap_or(&d.full_name);
+            base.to_owned()
+        });
+        let mut cursor = Some(runtime_type);
+        let mut steps = 0usize;
+        while let Some(cur) = cursor {
+            if steps > self.types.len() {
+                break;
+            }
+            steps += 1;
+            let desc = self.get(cur).ok()?;
+            if let Some(ref prefix) = iface_prefix
+                && let Some(m) = desc.methods.iter().find(|m| {
+                    !m.is_static()
+                        && !m.is_abstract()
+                        && m.signature.params.len() == param_count
+                        && m.name.starts_with(prefix.as_str())
+                        && m.name.ends_with(&format!(".{method_name}"))
+                })
+            {
+                return Some(m.token);
+            }
+            cursor = desc.base_type;
+        }
+
+        // Pass 3: Implicit public instance method match walking inheritance chain.
+        let mut cursor = Some(runtime_type);
+        let mut steps = 0usize;
+        while let Some(cur) = cursor {
+            if steps > self.types.len() {
+                break;
+            }
+            steps += 1;
+            let desc = self.get(cur).ok()?;
+            if let Some(m) = desc.methods.iter().find(|m| {
+                !m.is_static()
+                    && !m.is_abstract()
+                    && m.name == method_name
+                    && m.signature.params.len() == param_count
+            }) {
+                if let Some(slot_idx) = m.vtable_slot
+                    && let Ok(rt_desc) = self.get(runtime_type)
+                    && let Some(slot) = rt_desc.vtable.get(slot_idx)
+                    && let VTableTarget::MethodDef(tok) = slot.target
+                {
+                    return Some(tok);
+                }
+                return Some(m.token);
+            }
+            cursor = desc.base_type;
+        }
+
+        None
+    }
+
+    #[allow(clippy::too_many_lines)]
     fn resolve_interfaces(
         &mut self,
         metadata: &Metadata<'_>,
@@ -346,11 +518,29 @@ impl TypeTable {
             let resolved_iface = match row.interface.table() {
                 Some(TableId::TypeDef) => self.by_token.get(&row.interface).copied(),
                 Some(TableId::TypeRef) => {
-                    let tr = metadata.type_ref(row.interface.row_index())?;
-                    builtin_type_id_by_name(tr.type_namespace, tr.type_name).or_else(|| {
-                        let full = format_full_name(tr.type_namespace, tr.type_name);
+                    let (ns, name) = resolve_type_ref_qualified_name(metadata, row.interface)?;
+                    builtin_type_id_by_name(&ns, &name).or_else(|| {
+                        let full = format_full_name(&ns, &name);
                         self.by_full_name.get(&full).copied()
                     })
+                }
+                Some(TableId::TypeSpec) => {
+                    let ts = metadata.type_spec(row.interface.row_index())?;
+                    if let Ok(parsed) = TypeSpecSig::parse(ts.signature)
+                        && let ElementType::GenericInst { generic_type, .. } = parsed.element_type
+                    {
+                        match generic_type.table() {
+                            Some(TableId::TypeDef) => self.by_token.get(&generic_type).copied(),
+                            Some(TableId::TypeRef) => {
+                                let (ns, name) =
+                                    resolve_type_ref_qualified_name(metadata, generic_type)?;
+                                builtin_type_id_by_name(&ns, &name)
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    }
                 }
                 _ => None,
             };
@@ -586,11 +776,11 @@ impl TypeTable {
                 ForgeError::runtime(546, format!("unresolved TypeDef token {token}"))
             }),
             Some(TableId::TypeRef) => {
-                let tr = metadata.type_ref(token.row_index())?;
-                if let Some(builtin) = builtin_type_id_by_name(tr.type_namespace, tr.type_name) {
+                let (ns, name) = resolve_type_ref_qualified_name(metadata, token)?;
+                if let Some(builtin) = builtin_type_id_by_name(&ns, &name) {
                     return Ok(builtin);
                 }
-                let full = format_full_name(tr.type_namespace, tr.type_name);
+                let full = format_full_name(&ns, &name);
                 self.by_full_name.get(&full).copied().ok_or_else(|| {
                     ForgeError::runtime(
                         546,
@@ -1068,8 +1258,78 @@ impl TypeTable {
         if self.is_subtype_of(source, target) {
             return true;
         }
-        if let Ok(desc) = self.get(source) {
-            return desc.interfaces.contains(&target);
+        let target_def = self
+            .get(target)
+            .ok()
+            .and_then(|d| d.generic_def)
+            .unwrap_or(target);
+        let source_def = self
+            .get(source)
+            .ok()
+            .and_then(|d| d.generic_def)
+            .unwrap_or(source);
+
+        // Built-in collection / enumerator / sequence interface assignability.
+        let builtin_match = match source_def {
+            TypeId::ARRAY => matches!(
+                target_def,
+                TypeId::IENUMERABLE
+                    | TypeId::IENUMERABLE_OF_T
+                    | TypeId::ICOLLECTION_OF_T
+                    | TypeId::ILIST_OF_T
+                    | TypeId::IREADONLY_COLLECTION_OF_T
+                    | TypeId::IREADONLY_LIST_OF_T
+            ),
+            TypeId::STRING => matches!(target_def, TypeId::IENUMERABLE | TypeId::IENUMERABLE_OF_T),
+            TypeId::LIST => matches!(
+                target_def,
+                TypeId::IENUMERABLE
+                    | TypeId::IENUMERABLE_OF_T
+                    | TypeId::ICOLLECTION_OF_T
+                    | TypeId::ILIST_OF_T
+                    | TypeId::IREADONLY_COLLECTION_OF_T
+                    | TypeId::IREADONLY_LIST_OF_T
+            ),
+            TypeId::DICTIONARY => matches!(
+                target_def,
+                TypeId::IENUMERABLE
+                    | TypeId::IENUMERABLE_OF_T
+                    | TypeId::ICOLLECTION_OF_T
+                    | TypeId::IREADONLY_COLLECTION_OF_T
+            ),
+            TypeId::DICTIONARY_KEY_COLLECTION | TypeId::DICTIONARY_VALUE_COLLECTION => matches!(
+                target_def,
+                TypeId::IENUMERABLE
+                    | TypeId::IENUMERABLE_OF_T
+                    | TypeId::ICOLLECTION_OF_T
+                    | TypeId::IREADONLY_COLLECTION_OF_T
+            ),
+            TypeId::LINQ_SEQUENCE | TypeId::IORDERED_ENUMERABLE_OF_T => matches!(
+                target_def,
+                TypeId::IENUMERABLE | TypeId::IENUMERABLE_OF_T | TypeId::IORDERED_ENUMERABLE_OF_T
+            ),
+            TypeId::LIST_ENUMERATOR
+            | TypeId::DICTIONARY_ENUMERATOR
+            | TypeId::DICTIONARY_KEY_COLLECTION_ENUMERATOR
+            | TypeId::DICTIONARY_VALUE_COLLECTION_ENUMERATOR
+            | TypeId::CHAR_ENUMERATOR
+            | TypeId::LINQ_ENUMERATOR => matches!(
+                target_def,
+                TypeId::IENUMERATOR | TypeId::IENUMERATOR_OF_T | TypeId::IDISPOSABLE
+            ),
+            TypeId::HTTP_CLIENT | TypeId::HTTP_RESPONSE_MESSAGE | TypeId::HTTP_CONTENT => {
+                target_def == TypeId::IDISPOSABLE
+            }
+            _ => false,
+        };
+        if builtin_match {
+            return true;
+        }
+
+        if let Ok(desc) = self.get(source)
+            && (desc.interfaces.contains(&target) || desc.interfaces.contains(&target_def))
+        {
+            return true;
         }
         false
     }
@@ -1322,7 +1582,228 @@ impl TypeTable {
                 "TargetInvocationException",
                 0x0000_0001,
                 Some(TypeId::EXCEPTION),
+                exception_fields.clone(),
+            ),
+            make_builtin(
+                TypeId::NOT_SUPPORTED_EXCEPTION,
+                "System",
+                "NotSupportedException",
+                0x0000_0001,
+                Some(TypeId::SYSTEM_EXCEPTION),
                 exception_fields,
+            ),
+            make_builtin(
+                TypeId::IDISPOSABLE,
+                "System",
+                "IDisposable",
+                TYPE_ATTR_INTERFACE | 0x0000_0081,
+                None,
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::IENUMERABLE,
+                "System.Collections",
+                "IEnumerable",
+                TYPE_ATTR_INTERFACE | 0x0000_0081,
+                None,
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::IENUMERATOR,
+                "System.Collections",
+                "IEnumerator",
+                TYPE_ATTR_INTERFACE | 0x0000_0081,
+                None,
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::IENUMERABLE_OF_T,
+                "System.Collections.Generic",
+                "IEnumerable`1",
+                TYPE_ATTR_INTERFACE | 0x0000_0081,
+                None,
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::IENUMERATOR_OF_T,
+                "System.Collections.Generic",
+                "IEnumerator`1",
+                TYPE_ATTR_INTERFACE | 0x0000_0081,
+                None,
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::IORDERED_ENUMERABLE_OF_T,
+                "System.Linq",
+                "IOrderedEnumerable`1",
+                TYPE_ATTR_INTERFACE | 0x0000_0081,
+                None,
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::ICOLLECTION_OF_T,
+                "System.Collections.Generic",
+                "ICollection`1",
+                TYPE_ATTR_INTERFACE | 0x0000_0081,
+                None,
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::ILIST_OF_T,
+                "System.Collections.Generic",
+                "IList`1",
+                TYPE_ATTR_INTERFACE | 0x0000_0081,
+                None,
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::IREADONLY_COLLECTION_OF_T,
+                "System.Collections.Generic",
+                "IReadOnlyCollection`1",
+                TYPE_ATTR_INTERFACE | 0x0000_0081,
+                None,
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::IREADONLY_LIST_OF_T,
+                "System.Collections.Generic",
+                "IReadOnlyList`1",
+                TYPE_ATTR_INTERFACE | 0x0000_0081,
+                None,
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::KEY_VALUE_PAIR,
+                "System.Collections.Generic",
+                "KeyValuePair`2",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::from_fields(vec![
+                    FieldDescriptor {
+                        token: MetadataToken::NULL,
+                        owner_type_id: TypeId::KEY_VALUE_PAIR,
+                        name: String::from("key"),
+                        flags: 0,
+                        is_static: false,
+                        slot_index: 0,
+                        field_type: ElementType::Var(0),
+                        default_value: ManagedValue::Null,
+                    },
+                    FieldDescriptor {
+                        token: MetadataToken::NULL,
+                        owner_type_id: TypeId::KEY_VALUE_PAIR,
+                        name: String::from("value"),
+                        flags: 0,
+                        is_static: false,
+                        slot_index: 1,
+                        field_type: ElementType::Var(1),
+                        default_value: ManagedValue::Null,
+                    },
+                ]),
+            ),
+            make_builtin(
+                TypeId::LIST_ENUMERATOR,
+                "System.Collections.Generic",
+                "List`1+Enumerator",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::DICTIONARY_ENUMERATOR,
+                "System.Collections.Generic",
+                "Dictionary`2+Enumerator",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::DICTIONARY_KEY_COLLECTION,
+                "System.Collections.Generic",
+                "Dictionary`2+KeyCollection",
+                0x0000_0101,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::DICTIONARY_KEY_COLLECTION_ENUMERATOR,
+                "System.Collections.Generic",
+                "Dictionary`2+KeyCollection+Enumerator",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::DICTIONARY_VALUE_COLLECTION,
+                "System.Collections.Generic",
+                "Dictionary`2+ValueCollection",
+                0x0000_0101,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::DICTIONARY_VALUE_COLLECTION_ENUMERATOR,
+                "System.Collections.Generic",
+                "Dictionary`2+ValueCollection+Enumerator",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::CHAR_ENUMERATOR,
+                "System",
+                "CharEnumerator",
+                0x0000_0101,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::SPAN_OF_T,
+                "System",
+                "Span`1",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::READONLY_SPAN_OF_T,
+                "System",
+                "ReadOnlySpan`1",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::SPAN_ENUMERATOR,
+                "System",
+                "Span`1+Enumerator",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::READONLY_SPAN_ENUMERATOR,
+                "System",
+                "ReadOnlySpan`1+Enumerator",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::LINQ_SEQUENCE,
+                "System.Linq",
+                "Enumerable+Iterator`1",
+                0x0000_0101,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::LINQ_ENUMERATOR,
+                "System.Linq",
+                "Enumerable+Enumerator`1",
+                0x0000_0101,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
             ),
             make_builtin(
                 TypeId::MEMBER_INFO,
@@ -1685,6 +2166,7 @@ impl TypeTable {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn builtin_type_id_by_name(namespace: &str, name: &str) -> Option<TypeId> {
     match (namespace, name) {
         ("System", "Object") => Some(TypeId::OBJECT),
@@ -1718,6 +2200,41 @@ fn builtin_type_id_by_name(namespace: &str, name: &str) -> Option<TypeId> {
         ("System.Reflection", "TargetInvocationException") => {
             Some(TypeId::TARGET_INVOCATION_EXCEPTION)
         }
+        ("System", "NotSupportedException") => Some(TypeId::NOT_SUPPORTED_EXCEPTION),
+        ("System", "IDisposable") => Some(TypeId::IDISPOSABLE),
+        ("System.Collections", "IEnumerable") => Some(TypeId::IENUMERABLE),
+        ("System.Collections", "IEnumerator") => Some(TypeId::IENUMERATOR),
+        ("System.Collections.Generic", "IEnumerable`1") => Some(TypeId::IENUMERABLE_OF_T),
+        ("System.Collections.Generic", "IEnumerator`1") => Some(TypeId::IENUMERATOR_OF_T),
+        ("System.Linq", "IOrderedEnumerable`1") => Some(TypeId::IORDERED_ENUMERABLE_OF_T),
+        ("System.Collections.Generic", "ICollection`1") => Some(TypeId::ICOLLECTION_OF_T),
+        ("System.Collections.Generic", "IList`1") => Some(TypeId::ILIST_OF_T),
+        ("System.Collections.Generic", "IReadOnlyCollection`1") => {
+            Some(TypeId::IREADONLY_COLLECTION_OF_T)
+        }
+        ("System.Collections.Generic", "IReadOnlyList`1") => Some(TypeId::IREADONLY_LIST_OF_T),
+        ("System.Collections.Generic", "KeyValuePair`2") => Some(TypeId::KEY_VALUE_PAIR),
+        ("System.Collections.Generic", "List`1+Enumerator") => Some(TypeId::LIST_ENUMERATOR),
+        ("System.Collections.Generic", "Dictionary`2+Enumerator") => {
+            Some(TypeId::DICTIONARY_ENUMERATOR)
+        }
+        ("System.Collections.Generic", "Dictionary`2+KeyCollection") => {
+            Some(TypeId::DICTIONARY_KEY_COLLECTION)
+        }
+        ("System.Collections.Generic", "Dictionary`2+KeyCollection+Enumerator") => {
+            Some(TypeId::DICTIONARY_KEY_COLLECTION_ENUMERATOR)
+        }
+        ("System.Collections.Generic", "Dictionary`2+ValueCollection") => {
+            Some(TypeId::DICTIONARY_VALUE_COLLECTION)
+        }
+        ("System.Collections.Generic", "Dictionary`2+ValueCollection+Enumerator") => {
+            Some(TypeId::DICTIONARY_VALUE_COLLECTION_ENUMERATOR)
+        }
+        ("System", "CharEnumerator") => Some(TypeId::CHAR_ENUMERATOR),
+        ("System", "Span`1") => Some(TypeId::SPAN_OF_T),
+        ("System", "ReadOnlySpan`1") => Some(TypeId::READONLY_SPAN_OF_T),
+        ("System", "Span`1+Enumerator") => Some(TypeId::SPAN_ENUMERATOR),
+        ("System", "ReadOnlySpan`1+Enumerator") => Some(TypeId::READONLY_SPAN_ENUMERATOR),
         ("System", "Type") => Some(TypeId::TYPE),
         ("System", "RuntimeTypeHandle") => Some(TypeId::RUNTIME_TYPE_HANDLE),
         ("System.Reflection", "MemberInfo") => Some(TypeId::MEMBER_INFO),
@@ -1826,6 +2343,45 @@ fn format_element_type_name(
     }
 }
 
+/// Resolves a `TypeRef` token (including nested `TypeRef` chains whose `ResolutionScope`
+/// points to an enclosing `TypeRef`) into `(outer_namespace, qualified_name)` where nested
+/// names are joined with `'+'` (for example `System.Collections.Generic` and
+/// `List` + `Enumerator` joined by `+`).
+///
+/// # Errors
+///
+/// Returns a [`ForgeError`] if any `TypeRef` row is invalid or a cycle is detected.
+pub fn resolve_type_ref_qualified_name(
+    metadata: &Metadata<'_>,
+    token: MetadataToken,
+) -> Result<(String, String)> {
+    let mut parts = Vec::new();
+    let mut current = token;
+    let mut depth = 0usize;
+    let mut namespace = String::new();
+
+    while current.table() == Some(TableId::TypeRef) {
+        if depth > 16 {
+            return Err(ForgeError::metadata(
+                292,
+                "nested TypeRef resolution_scope exceeded maximum depth",
+            ));
+        }
+        depth += 1;
+        let tr = metadata.type_ref(current.row_index())?;
+        parts.push(tr.type_name.to_owned());
+        if tr.resolution_scope.table() == Some(TableId::TypeRef) {
+            current = tr.resolution_scope;
+        } else {
+            tr.type_namespace.clone_into(&mut namespace);
+            break;
+        }
+    }
+
+    parts.reverse();
+    Ok((namespace, parts.join("+")))
+}
+
 fn format_full_name(namespace: &str, name: &str) -> String {
     if namespace.is_empty() {
         name.to_owned()
@@ -1853,14 +2409,11 @@ fn resolve_base_type(
             Ok((Some(base_id), None))
         }
         Some(TableId::TypeRef) => {
-            let tr = metadata.type_ref(extends.row_index())?;
-            if let Some(builtin) = builtin_type_id_by_name(tr.type_namespace, tr.type_name) {
+            let (ns, name) = resolve_type_ref_qualified_name(metadata, extends)?;
+            if let Some(builtin) = builtin_type_id_by_name(&ns, &name) {
                 return Ok((Some(builtin), None));
             }
-            Ok((
-                Some(TypeId::OBJECT),
-                Some(format_full_name(tr.type_namespace, tr.type_name)),
-            ))
+            Ok((Some(TypeId::OBJECT), Some(format_full_name(&ns, &name))))
         }
         _ => Ok((Some(TypeId::OBJECT), None)),
     }

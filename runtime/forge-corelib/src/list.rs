@@ -41,6 +41,7 @@ pub(crate) fn dispatch_ctor(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) fn dispatch_instance(
     ctx: &mut CoreLibContext<'_>,
     method_name: &str,
@@ -143,6 +144,18 @@ pub(crate) fn dispatch_instance(
             let (_, items) = ctx.heap.list_items_mut(list_ref)?;
             items.clear();
             Ok(CoreLibOutcome::Returned(None))
+        }
+        ("ToArray", 0) => {
+            let (elem_kind, snapshot) = {
+                let (k, items) = ctx.heap.list_items(list_ref)?;
+                (k, items.to_vec())
+            };
+            let roots = collect_roots(Some(receiver), args);
+            ctx.maybe_gc(&roots)?;
+            let arr_ref = ctx.heap.alloc_array_with_elements(elem_kind, snapshot)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
+                arr_ref,
+            ))))
         }
         _ => Ok(CoreLibOutcome::NotHandled),
     }

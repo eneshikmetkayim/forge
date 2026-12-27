@@ -47,8 +47,8 @@ pub use tables::{
     AssemblyRefRow, AssemblyRow, AssemblyVersion, FieldRow, FieldRvaRow, GenericParamRow,
     ImplMapRow, InterfaceImplRow, METHOD_ATTR_PINVOKE_IMPL, METHOD_SEMANTICS_GETTER,
     METHOD_SEMANTICS_OTHER, METHOD_SEMANTICS_SETTER, MemberRefRow, Metadata, MethodDefRow,
-    MethodSemanticsRow, MethodSpecRow, ModuleRefRow, ModuleRow, PInvokeCallConv, PInvokeCharSet,
-    PInvokeMap, ParamRow, PropertyMapRow, PropertyRow, ResolvedProperty, StandAloneSigRow,
-    TablesHeader, TypeDefRow, TypeRefRow, TypeSpecRow,
+    MethodImplRow, MethodSemanticsRow, MethodSpecRow, ModuleRefRow, ModuleRow, PInvokeCallConv,
+    PInvokeCharSet, PInvokeMap, ParamRow, PropertyMapRow, PropertyRow, ResolvedProperty,
+    StandAloneSigRow, TablesHeader, TypeDefRow, TypeRefRow, TypeSpecRow,
 };
 pub use token::{MetadataToken, TableId, USER_STRING_TABLE_ID, read_compressed_uint};

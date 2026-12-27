@@ -281,10 +281,16 @@ pub enum Instruction {
     LdFtn(MetadataToken),
     /// `0xFE 0x07`: Load virtual method function pointer for receiver (`ldvirtftn <method>`).
     LdVirtFtn(MetadataToken),
+    /// `0xFE 0x13`: Mark subsequent pointer/field operation as volatile (`volatile.`).
+    Volatile,
+    /// `0xFE 0x14`: Mark subsequent call as tail call (`tail.`).
+    Tail,
     /// `0xFE 0x15`: Initialize value at managed address to default value (`initobj <typeTok>`).
     InitObj(MetadataToken),
     /// `0xFE 0x16`: Constrain type of receiver for immediately following `callvirt` (`constrained.`).
     Constrained(MetadataToken),
+    /// `0xFE 0x1E`: Specify that subsequent array address operation performs no type check (`readonly.`).
+    ReadOnly,
 
     /// `0x2A`: Return from current method (`ret`).
     Ret,
@@ -444,8 +450,11 @@ impl fmt::Display for Instruction {
             Self::LdToken(tok) => write!(f, "ldtoken {tok}"),
             Self::LdFtn(tok) => write!(f, "ldftn {tok}"),
             Self::LdVirtFtn(tok) => write!(f, "ldvirtftn {tok}"),
+            Self::Volatile => f.write_str("volatile."),
+            Self::Tail => f.write_str("tail."),
             Self::InitObj(tok) => write!(f, "initobj {tok}"),
             Self::Constrained(tok) => write!(f, "constrained. {tok}"),
+            Self::ReadOnly => f.write_str("readonly."),
             Self::Ret => f.write_str("ret"),
         }
     }
@@ -955,6 +964,8 @@ fn decode_fe_prefixed(code: &[u8], offset: usize) -> Result<(Instruction, usize)
         0x0C => Ok((Instruction::LdLoc(read_u16_fe(code, offset, second)?), 4)),
         0x0D => Ok((Instruction::LdLocA(read_u16_fe(code, offset, second)?), 4)),
         0x0E => Ok((Instruction::StLoc(read_u16_fe(code, offset, second)?), 4)),
+        0x13 => Ok((Instruction::Volatile, 2)),
+        0x14 => Ok((Instruction::Tail, 2)),
         0x15 => Ok((
             Instruction::InitObj(read_token_fe(code, offset, second)?),
             6,
@@ -964,6 +975,7 @@ fn decode_fe_prefixed(code: &[u8], offset: usize) -> Result<(Instruction, usize)
             6,
         )),
         0x1A => Ok((Instruction::Rethrow, 2)),
+        0x1E => Ok((Instruction::ReadOnly, 2)),
         other => Err(ForgeError::cil(
             305,
             format!(
@@ -1523,6 +1535,21 @@ mod tests {
         assert_eq!(decoded[1].length, 9);
         assert!(CilDecoder::decode_all(&[0x22, 0x01, 0x02]).is_err());
         assert!(CilDecoder::decode_all(&[0x23, 0x01, 0x02, 0x03, 0x04]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn decodes_readonly_volatile_and_tail_prefix_opcodes() -> Result<()> {
+        let code = [0xFE, 0x13, 0xFE, 0x14, 0xFE, 0x1E, 0x2A];
+        let decoded = CilDecoder::decode_all(&code)?;
+        assert_eq!(decoded.len(), 4);
+        assert_eq!(decoded[0].instruction, Instruction::Volatile);
+        assert_eq!(decoded[1].instruction, Instruction::Tail);
+        assert_eq!(decoded[2].instruction, Instruction::ReadOnly);
+        assert_eq!(decoded[3].instruction, Instruction::Ret);
+        assert_eq!(decoded[0].instruction.to_string(), "volatile.");
+        assert_eq!(decoded[1].instruction.to_string(), "tail.");
+        assert_eq!(decoded[2].instruction.to_string(), "readonly.");
         Ok(())
     }
 
