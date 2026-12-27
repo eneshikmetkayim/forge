@@ -45,7 +45,9 @@ pub use layout::{
     default_value_for_element_type, substitute_element_type,
 };
 pub use statics::{CctorState, StaticStorage};
-pub use table::{ExternalMethodImpl, TypeDescriptor, TypeTable, resolve_type_ref_qualified_name};
+pub use table::{
+    EnumParseError, ExternalMethodImpl, TypeDescriptor, TypeTable, resolve_type_ref_qualified_name,
+};
 pub use vtable::{
     NormalizedMethodSig, NormalizedType, ObjectIntrinsic, VTable, VTableSlot, VTableTarget,
 };

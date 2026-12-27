@@ -421,10 +421,44 @@ impl GcHeap {
     /// Returns a [`ForgeError`] in [`forge_foundation::ErrorDomain::Runtime`] if the heap
     /// has reached [`GcPolicy::max_heap_objects`].
     pub fn alloc_dictionary(&mut self, type_id: TypeId, capacity: usize) -> Result<GcRef> {
+        self.alloc_dictionary_with_comparer(type_id, capacity, None)
+    }
+
+    /// Allocates a managed `System.Collections.Generic.Dictionary<TKey, TValue>` with
+    /// initial `capacity` and optional `IEqualityComparer<TKey>` handle `comparer`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] in [`forge_foundation::ErrorDomain::Runtime`] if the heap
+    /// has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_dictionary_with_comparer(
+        &mut self,
+        type_id: TypeId,
+        capacity: usize,
+        comparer: Option<GcRef>,
+    ) -> Result<GcRef> {
         self.alloc(HeapObject::Dictionary {
             type_id,
+            comparer,
             entries: Vec::with_capacity(capacity.min(65_536)),
         })
+    }
+
+    /// Returns the optional `IEqualityComparer<TKey>` handle configured on the
+    /// `Dictionary<TKey, TValue>` referenced by `r`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or is not a [`HeapObject::Dictionary`].
+    pub fn dictionary_comparer(&self, r: GcRef) -> Result<Option<GcRef>> {
+        match self.get(r)? {
+            HeapObject::Dictionary { comparer, .. } => Ok(*comparer),
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a System.Collections.Generic.Dictionary<K, V>"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
     }
 
     /// Returns `(type_id, count)` for the `Dictionary<TKey, TValue>` referenced by `r`.
@@ -434,7 +468,9 @@ impl GcHeap {
     /// Returns a [`ForgeError`] if `r` is invalid/stale or is not a [`HeapObject::Dictionary`].
     pub fn dictionary_info(&self, r: GcRef) -> Result<(TypeId, usize)> {
         match self.get(r)? {
-            HeapObject::Dictionary { type_id, entries } => Ok((*type_id, entries.len())),
+            HeapObject::Dictionary {
+                type_id, entries, ..
+            } => Ok((*type_id, entries.len())),
             other => Err(ForgeError::runtime(
                 506,
                 format!("managed object {r} is not a System.Collections.Generic.Dictionary<K, V>"),
@@ -1419,11 +1455,110 @@ impl GcHeap {
         element_kind: ArrayElementKind,
         capacity: usize,
     ) -> Result<GcRef> {
+        self.alloc_hash_set_with_comparer(type_id, element_kind, capacity, None)
+    }
+
+    /// Allocates a managed `System.Collections.Generic.HashSet<T>` with an optional
+    /// `IEqualityComparer<T>` handle `comparer`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_hash_set_with_comparer(
+        &mut self,
+        type_id: TypeId,
+        element_kind: ArrayElementKind,
+        capacity: usize,
+        comparer: Option<GcRef>,
+    ) -> Result<GcRef> {
         self.alloc(HeapObject::HashSet {
             type_id,
             element_kind,
+            comparer,
             items: Vec::with_capacity(capacity.min(65_536)),
         })
+    }
+
+    /// Returns the optional `IEqualityComparer<T>` handle configured on the `HashSet<T>`
+    /// referenced by `r`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or not a [`HeapObject::HashSet`].
+    pub fn hash_set_comparer(&self, r: GcRef) -> Result<Option<GcRef>> {
+        match self.get(r)? {
+            HeapObject::HashSet { comparer, .. } => Ok(*comparer),
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a System.Collections.Generic.HashSet<T>"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Allocates a managed `System.Reflection.Assembly` runtime object.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_runtime_assembly(
+        &mut self,
+        assembly_index: usize,
+        name: impl Into<String>,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::RuntimeAssembly {
+            assembly_index,
+            name: name.into(),
+        })
+    }
+
+    /// Returns `(assembly_index, name)` for the `System.Reflection.Assembly` referenced by `r`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or not a [`HeapObject::RuntimeAssembly`].
+    pub fn runtime_assembly_info(&self, r: GcRef) -> Result<(usize, &str)> {
+        match self.get(r)? {
+            HeapObject::RuntimeAssembly {
+                assembly_index,
+                name,
+            } => Ok((*assembly_index, name.as_str())),
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a System.Reflection.Assembly"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Allocates a managed `System.Reflection.AssemblyName` runtime object.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_assembly_name(&mut self, name: impl Into<String>) -> Result<GcRef> {
+        self.alloc(HeapObject::AssemblyName { name: name.into() })
+    }
+
+    /// Allocates a managed `System.StringComparer` instance.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_string_comparer(
+        &mut self,
+        kind: crate::types::StringComparerKind,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::StringComparer { kind })
+    }
+
+    /// Returns the [`crate::types::StringComparerKind`] if `r` references a
+    /// [`HeapObject::StringComparer`], or `None` otherwise.
+    pub fn string_comparer_kind(&self, r: GcRef) -> Option<crate::types::StringComparerKind> {
+        match self.get(r).ok()? {
+            HeapObject::StringComparer { kind } => Some(*kind),
+            _ => None,
+        }
     }
 
     /// Returns `(type_id, element_kind, count)` for the `HashSet<T>` referenced by `r`.
@@ -1437,6 +1572,7 @@ impl GcHeap {
                 type_id,
                 element_kind,
                 items,
+                ..
             } => Ok((*type_id, *element_kind, items.len())),
             other => Err(ForgeError::runtime(
                 506,
@@ -2752,7 +2888,10 @@ impl GcHeap {
             | HeapObject::TcpListener { .. }
             | HeapObject::TcpClient { .. }
             | HeapObject::NetworkStream { .. }
-            | HeapObject::ConstructorInfo { .. } => {}
+            | HeapObject::ConstructorInfo { .. }
+            | HeapObject::RuntimeAssembly { .. }
+            | HeapObject::AssemblyName { .. }
+            | HeapObject::StringComparer { .. } => {}
             HeapObject::BinaryWriter { stream, .. } | HeapObject::BinaryReader { stream, .. } => {
                 out.push(*stream);
             }
@@ -2783,9 +2922,19 @@ impl GcHeap {
             HeapObject::RegexMatchCollection { matches } => {
                 out.extend(matches.iter().copied());
             }
-            HeapObject::List { items, .. }
-            | HeapObject::HashSet { items, .. }
-            | HeapObject::Stack { items, .. } => {
+            HeapObject::List { items, .. } | HeapObject::Stack { items, .. } => {
+                for val in items {
+                    if let ManagedValue::Object(child) = val {
+                        out.push(*child);
+                    }
+                }
+            }
+            HeapObject::HashSet {
+                comparer, items, ..
+            } => {
+                if let Some(cmp) = comparer {
+                    out.push(*cmp);
+                }
                 for val in items {
                     if let ManagedValue::Object(child) = val {
                         out.push(*child);
@@ -2842,7 +2991,12 @@ impl GcHeap {
                     out.push(*child);
                 }
             }
-            HeapObject::Dictionary { entries, .. } => {
+            HeapObject::Dictionary {
+                comparer, entries, ..
+            } => {
+                if let Some(cmp) = comparer {
+                    out.push(*cmp);
+                }
                 for (key, val) in entries {
                     if let ManagedValue::Object(child) = key {
                         out.push(*child);
@@ -2998,11 +3152,15 @@ impl GcHeap {
                     }
                     LinqEnumeratorState::Distinct {
                         source_enum,
+                        comparer,
                         seen,
                         current,
                         ..
                     } => {
                         out.push(*source_enum);
+                        if let Some(cmp) = comparer {
+                            out.push(*cmp);
+                        }
                         for v in seen {
                             if let ManagedValue::Object(r) = v {
                                 out.push(*r);
@@ -3104,9 +3262,14 @@ impl GcHeap {
                 }
                 LinqSequenceKind::Take { source, .. }
                 | LinqSequenceKind::Skip { source, .. }
-                | LinqSequenceKind::Distinct { source }
                 | LinqSequenceKind::Reverse { source } => {
                     out.push(*source);
+                }
+                LinqSequenceKind::Distinct { source, comparer } => {
+                    out.push(*source);
+                    if let Some(cmp) = comparer {
+                        out.push(*cmp);
+                    }
                 }
                 LinqSequenceKind::OrderBy { source, keys } => {
                     out.push(*source);

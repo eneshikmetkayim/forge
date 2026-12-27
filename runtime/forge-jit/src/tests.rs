@@ -613,6 +613,11 @@ fn executes_static_field_load_store_helpers_with_win64_abi() -> Result<()> {
         cctor: None,
         generic_def: None,
         generic_type_args: Vec::new(),
+        assembly_index: 0,
+        assembly_name: String::new(),
+        enum_underlying_type: None,
+        enum_members: Vec::new(),
+        is_flags_enum: false,
     });
     let field_descs = [field0.clone(), field1.clone()];
 

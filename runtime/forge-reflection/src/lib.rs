@@ -32,7 +32,7 @@ mod registry;
 
 pub use custom_attribute::{
     CustomAttributeNamedArg, CustomAttributeValue, ReflectedCustomAttribute,
-    decode_custom_attribute, decode_custom_attribute_blob,
+    decode_custom_attribute, decode_custom_attribute_blob, decode_custom_attribute_in_assemblies,
 };
 pub use registry::{
     ReflectedField, ReflectedMethod, ReflectedProperty, ReflectedType, ReflectionRegistry,

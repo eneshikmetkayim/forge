@@ -50,6 +50,7 @@ mod datetime;
 mod decimal;
 mod dictionary;
 mod encoding;
+mod enum_ops;
 mod enumerable;
 mod environment;
 mod float;
@@ -72,6 +73,7 @@ mod stopwatch;
 mod streams;
 mod string;
 mod string_builder;
+mod string_comparer;
 mod task;
 mod uri;
 
@@ -104,6 +106,7 @@ pub use datetime::{
     MAX_DATETIME_TICKS, MIN_DATETIME_TICKS, UNIX_EPOCH_TICKS, format_datetime, format_timespan,
 };
 pub use decimal::{ForgeDecimal, MidpointRounding};
+pub use enum_ops::{dispatch_enum_generic_static, dispatch_enum_instance, dispatch_enum_static};
 pub use enumerable::{
     compare_managed_values, dispatch_builtin_enumerator_instance,
     dispatch_collection_get_enumerator, dispatch_dictionary_get_enumerator,
@@ -138,6 +141,10 @@ pub use stopwatch::{STOPWATCH_FREQUENCY, stopwatch_get_timestamp};
 pub use streams::{
     BinaryReadKind, NetworkStreamReadOp, dispose_managed_stream_object, encode_7bit_uint,
     write_bytes_to_local_stream,
+};
+pub use string_comparer::{
+    comparer_kind, dispatch_instance as dispatch_string_comparer_instance,
+    dispatch_static as dispatch_string_comparer_static, managed_values_equal_with_comparer,
 };
 pub use task::{
     dispatch_builder_of_t_instance, dispatch_builder_of_t_static, dispatch_task_awaiter_instance,
@@ -581,6 +588,17 @@ pub trait CoreLibHost {
         full_name: &str,
     ) -> Result<GcRef> {
         heap.alloc_runtime_type(type_id, full_name)
+    }
+
+    /// Returns the 0-based assembly index of the currently executing call frame (`0` = entry
+    /// assembly).
+    fn current_assembly_index(&self) -> usize {
+        0
+    }
+
+    /// Returns the 0-based assembly index of the calling frame (`0` = entry assembly).
+    fn calling_assembly_index(&self) -> usize {
+        0
     }
 }
 
@@ -1096,6 +1114,10 @@ pub fn dispatch_instance_method(
         ("System", "ValueType") => {
             object::dispatch_valuetype_instance(ctx, method_name, sig, receiver, args)
         }
+        ("System", "Enum") => dispatch_enum_instance(ctx, method_name, sig, receiver, args),
+        ("System", "StringComparer") => {
+            string_comparer::dispatch_instance(ctx, method_name, sig, receiver, args)
+        }
         (
             "System",
             "Int32" | "UInt32" | "Int64" | "UInt64" | "Boolean" | "Char" | "Byte" | "SByte"
@@ -1183,6 +1205,9 @@ pub fn dispatch_static_method(
         ("System", "Environment") => environment::dispatch_static(ctx, method_name, sig, args),
         ("System", "Console") => console::dispatch_static(ctx, method_name, sig, args),
         ("System", "Object") => object::dispatch_static(ctx, method_name, sig, args),
+        ("System", "StringComparer") => {
+            string_comparer::dispatch_static(ctx, method_name, sig, args)
+        }
         ("System.IO", "Path") => io::dispatch_path_static(ctx, method_name, sig, args),
         ("System.IO", "File") => io::dispatch_file_static(ctx, method_name, sig, args),
         ("System.IO", "Directory") => io::dispatch_directory_static(ctx, method_name, sig, args),

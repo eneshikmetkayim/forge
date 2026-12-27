@@ -18,21 +18,22 @@ use forge_corelib::{
     dispatch_concurrent_dict_keys_or_values, dispatch_concurrent_dict_method,
     dispatch_concurrent_dict_newobj, dispatch_dictionary_get_enumerator,
     dispatch_dictionary_keys_or_values, dispatch_dictionary_method, dispatch_dictionary_newobj,
-    dispatch_dictionary_projection_collection, dispatch_enumerable_empty,
-    dispatch_enumerable_range, dispatch_enumerable_repeat, dispatch_equality_comparer,
-    dispatch_hash_set_method, dispatch_hash_set_newobj, dispatch_http_client_instance,
-    dispatch_http_content_instance, dispatch_instance_method, dispatch_interpolated_append_generic,
-    dispatch_json_deserialize, dispatch_json_serialize, dispatch_kvp_instance, dispatch_kvp_newobj,
-    dispatch_list_method, dispatch_list_newobj, dispatch_memory_extensions_generic,
-    dispatch_memory_extensions_static, dispatch_newobj, dispatch_nullable_helper_generic,
-    dispatch_nullable_instance, dispatch_nullable_newobj, dispatch_nullable_static,
-    dispatch_queue_method, dispatch_queue_newobj, dispatch_reflection_instance,
-    dispatch_reflection_static, dispatch_span_enumerator_instance, dispatch_span_instance,
-    dispatch_span_newobj, dispatch_span_static, dispatch_stack_method, dispatch_stack_newobj,
-    dispatch_static_method, dispatch_task_awaiter_instance, dispatch_task_generic_static,
-    dispatch_task_of_t_instance, dispatch_value_task_of_t_ctor, dispose_managed_stream_object,
-    find_concurrent_dict_key, format_boxed_value, format_datetime, format_guid, format_timespan,
-    inspect_cancellation_token, managed_value_hash_code, managed_values_equal_with_types,
+    dispatch_dictionary_projection_collection, dispatch_enum_generic_static,
+    dispatch_enumerable_empty, dispatch_enumerable_range, dispatch_enumerable_repeat,
+    dispatch_equality_comparer, dispatch_hash_set_method, dispatch_hash_set_newobj,
+    dispatch_http_client_instance, dispatch_http_content_instance, dispatch_instance_method,
+    dispatch_interpolated_append_generic, dispatch_json_deserialize, dispatch_json_serialize,
+    dispatch_kvp_instance, dispatch_kvp_newobj, dispatch_list_method, dispatch_list_newobj,
+    dispatch_memory_extensions_generic, dispatch_memory_extensions_static, dispatch_newobj,
+    dispatch_nullable_helper_generic, dispatch_nullable_instance, dispatch_nullable_newobj,
+    dispatch_nullable_static, dispatch_queue_method, dispatch_queue_newobj,
+    dispatch_reflection_instance, dispatch_reflection_static, dispatch_span_enumerator_instance,
+    dispatch_span_instance, dispatch_span_newobj, dispatch_span_static, dispatch_stack_method,
+    dispatch_stack_newobj, dispatch_static_method, dispatch_string_comparer_instance,
+    dispatch_task_awaiter_instance, dispatch_task_generic_static, dispatch_task_of_t_instance,
+    dispatch_value_task_of_t_ctor, dispose_managed_stream_object, find_concurrent_dict_key,
+    format_boxed_value, format_datetime, format_guid, format_timespan, inspect_cancellation_token,
+    managed_value_hash_code, managed_values_equal_with_types,
 };
 use forge_cts::{
     CctorState, FieldDescriptor, ObjectIntrinsic, StaticStorage, TypeTable, VTableTarget,
@@ -40,8 +41,8 @@ use forge_cts::{
 };
 use forge_eh::{
     ActiveCatch, BuiltInExceptionKind, EhFrameView, ExceptionDispatcher, PendingHandler,
-    ThrowResolution, UnwindPlan, allocate_exception, exception_message, resolve_clauses,
-    set_exception_message,
+    ThrowResolution, UnwindPlan, allocate_exception, exception_message,
+    resolve_clauses_in_assemblies, set_exception_message,
 };
 use forge_foundation::{ForgeError, Result};
 use forge_gc::{
@@ -59,7 +60,7 @@ use forge_jit::{
 };
 use forge_metadata::{
     ElementType, ExceptionClause, LocalVarSig, Metadata, MetadataToken, MethodDefRow, MethodSig,
-    MethodSpecSig, PInvokeCharSet as MetadataPInvokeCharSet, TableId,
+    MethodSpecSig, PInvokeCharSet as MetadataPInvokeCharSet, TableId, scope_token, unscope_token,
 };
 use forge_pe::PeImage;
 use forge_reflection::ReflectionRegistry;
@@ -145,7 +146,7 @@ struct SharedRuntimeState {
     reflection: ReflectionRegistry,
     statics: StaticStorage,
     heap: GcHeap,
-    interned_strings: HashMap<MetadataToken, GcRef>,
+    interned_strings: HashMap<(usize, MetadataToken), GcRef>,
     interned_types: HashMap<TypeId, GcRef>,
     method_cache: HashMap<MetadataToken, CompiledMethod>,
     method_targets: Vec<ResolvedMethodTarget>,
@@ -241,12 +242,33 @@ impl SharedRuntimeState {
 
     fn ensure_compiled(
         &mut self,
-        pe: &PeImage<'_>,
-        metadata: &Metadata<'_>,
+        pes: &[PeImage<'_>],
+        metadatas: &[&Metadata<'_>],
         token: MetadataToken,
     ) -> Result<&CompiledMethod> {
         if let std::collections::hash_map::Entry::Vacant(entry) = self.method_cache.entry(token) {
-            let compiled = compile_method_body(pe, metadata, token)?;
+            let (asm_idx, local_tok) = unscope_token(token, pes.len());
+            let pe = pes.get(asm_idx).ok_or_else(|| {
+                ForgeError::runtime(
+                    536,
+                    format!("assembly index {asm_idx} out of bounds for {token}"),
+                )
+            })?;
+            let metadata = metadatas.get(asm_idx).copied().ok_or_else(|| {
+                ForgeError::runtime(
+                    536,
+                    format!("metadata index {asm_idx} out of bounds for {token}"),
+                )
+            })?;
+            let compiled = compile_method_body(
+                pe,
+                metadata,
+                token,
+                local_tok,
+                asm_idx,
+                &self.types,
+                metadatas,
+            )?;
             entry.insert(compiled);
         }
         self.compiled_method(token)
@@ -266,12 +288,13 @@ impl SharedRuntimeState {
     }
 }
 
-/// Clean-room `ECMA-335` stack-based `CIL` reference interpreter operating over a parsed
-/// [`PeImage`], [`Metadata`], [`TypeTable`], [`StaticStorage`], [`GcHeap`], and `forge-eh`.
+/// Clean-room `ECMA-335` stack-based `CIL` reference interpreter operating over one or more
+/// parsed [`PeImage`] and [`Metadata`] assemblies, [`TypeTable`], [`StaticStorage`], [`GcHeap`],
+/// and `forge-eh`.
 #[derive(Debug)]
 pub struct Interpreter<'a, H: HostIo> {
-    pe: &'a PeImage<'a>,
-    metadata: &'a Metadata<'a>,
+    pes: Vec<PeImage<'a>>,
+    metadatas: Vec<Metadata<'a>>,
     config: ExecutionConfig,
     state: SharedRuntimeState,
     monitors: MonitorTable,
@@ -315,12 +338,43 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         heap: GcHeap,
         host_io: H,
     ) -> Result<Self> {
-        let types = TypeTable::from_metadata(metadata)?;
-        let reflection = ReflectionRegistry::from_metadata(metadata, &types)?;
+        Self::with_assemblies(
+            vec![pe.clone()],
+            vec![metadata.clone()],
+            config,
+            heap,
+            host_io,
+        )
+    }
+
+    /// Creates a new [`Interpreter`] loading an entry assembly (`index 0`) together with any
+    /// referenced sibling user assemblies (`indices 1..`) into a unified [`TypeTable`],
+    /// [`ReflectionRegistry`], and [`StaticStorage`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `pes`/`metadatas` are empty, mismatched in length, or if
+    /// metadata loading fails.
+    pub fn with_assemblies(
+        pes: Vec<PeImage<'a>>,
+        metadatas: Vec<Metadata<'a>>,
+        config: ExecutionConfig,
+        heap: GcHeap,
+        host_io: H,
+    ) -> Result<Self> {
+        if pes.is_empty() || pes.len() != metadatas.len() {
+            return Err(ForgeError::runtime(
+                550,
+                "Interpreter::with_assemblies requires non-empty equal-length PE and Metadata sets",
+            ));
+        }
+        let metadata_refs: Vec<&Metadata<'a>> = metadatas.iter().collect();
+        let types = TypeTable::from_assemblies(&metadata_refs)?;
+        let reflection = ReflectionRegistry::from_assemblies(&metadata_refs, &types)?;
         let statics = StaticStorage::from_type_table(&types);
         Ok(Self {
-            pe,
-            metadata,
+            pes,
+            metadatas,
             config,
             state: SharedRuntimeState::new(types, reflection, statics, heap),
             monitors: MonitorTable::new(),
@@ -344,11 +398,41 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         statics: StaticStorage,
         host_io: H,
     ) -> Result<Self> {
-        let types = TypeTable::from_metadata(metadata)?;
-        let reflection = ReflectionRegistry::from_metadata(metadata, &types)?;
+        Self::with_assemblies_and_state(
+            vec![pe.clone()],
+            vec![metadata.clone()],
+            config,
+            heap,
+            statics,
+            host_io,
+        )
+    }
+
+    /// Multi-assembly variant of [`Self::with_state`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if metadata loading fails.
+    pub fn with_assemblies_and_state(
+        pes: Vec<PeImage<'a>>,
+        metadatas: Vec<Metadata<'a>>,
+        config: ExecutionConfig,
+        heap: GcHeap,
+        statics: StaticStorage,
+        host_io: H,
+    ) -> Result<Self> {
+        if pes.is_empty() || pes.len() != metadatas.len() {
+            return Err(ForgeError::runtime(
+                550,
+                "Interpreter::with_assemblies_and_state requires non-empty equal-length PE and Metadata sets",
+            ));
+        }
+        let metadata_refs: Vec<&Metadata<'a>> = metadatas.iter().collect();
+        let types = TypeTable::from_assemblies(&metadata_refs)?;
+        let reflection = ReflectionRegistry::from_assemblies(&metadata_refs, &types)?;
         Ok(Self {
-            pe,
-            metadata,
+            pes,
+            metadatas,
             config,
             state: SharedRuntimeState::new(types, reflection, statics, heap),
             monitors: MonitorTable::new(),
@@ -501,14 +585,15 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         let thread_ids = Arc::new(ThreadIdAllocator::new());
         let threads = Arc::new(ThreadRegistry::new());
         let monitors = self.monitors.clone();
-        let pe = self.pe;
-        let metadata = self.metadata;
+        let metadata_refs: Vec<&Metadata<'a>> = self.metadatas.iter().collect();
+        let pes: &[PeImage<'a>] = &self.pes;
+        let metadatas: &[&Metadata<'a>] = &metadata_refs;
         let config = self.config;
 
         let run_result = std::thread::scope(|scope| {
             let mut main_runner = ThreadRunner::new(
-                pe,
-                metadata,
+                pes,
+                metadatas,
                 config,
                 Arc::clone(&shared),
                 monitors.clone(),
@@ -584,11 +669,15 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         else {
             return Ok(None);
         };
+        if self.pes.len() > 1 {
+            return Ok(None);
+        }
 
         let (has_this, generic_count, is_cctor) = {
+            let metadata_refs: Vec<&Metadata<'a>> = self.metadatas.iter().collect();
             let compiled = self
                 .state
-                .ensure_compiled(self.pe, self.metadata, method_token)?;
+                .ensure_compiled(&self.pes, &metadata_refs, method_token)?;
             (
                 compiled.signature.has_this,
                 compiled.signature.generic_param_count,
@@ -631,7 +720,7 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
             };
             tiered
                 .cache
-                .prepare_call(key, tiered_cfg, self.pe, self.metadata)?
+                .prepare_call(key, tiered_cfg, &self.pes[0], &self.metadatas[0])?
         };
 
         if decision != TierDecision::ExecuteTier1 {
@@ -758,8 +847,8 @@ impl ActiveUnwind {
 /// Per-OS-thread managed execution runner sharing Level 1 [`SharedRuntimeState`],
 /// Level 2 [`MonitorTable`], and Level 3 [`ThreadRegistry`] across a `std::thread::scope`.
 struct ThreadRunner<'a, 'scope, 'env> {
-    pe: &'a PeImage<'a>,
-    metadata: &'a Metadata<'a>,
+    pes: &'env [PeImage<'a>],
+    metadatas: &'env [&'env Metadata<'a>],
     config: ExecutionConfig,
     shared: Arc<Mutex<SharedRuntimeState>>,
     monitors: MonitorTable,
@@ -769,7 +858,7 @@ struct ThreadRunner<'a, 'scope, 'env> {
     thread_id: ManagedThreadId,
     call_stack: Vec<CallFrame>,
     unwind_stack: Vec<ActiveUnwind>,
-    pending_constrained: Option<MetadataToken>,
+    pending_constrained: Option<(usize, MetadataToken)>,
     unhandled_exception: Option<GcRef>,
 }
 
@@ -779,8 +868,8 @@ where
 {
     #[allow(clippy::too_many_arguments)]
     fn new(
-        pe: &'a PeImage<'a>,
-        metadata: &'a Metadata<'a>,
+        pes: &'env [PeImage<'a>],
+        metadatas: &'env [&'env Metadata<'a>],
         config: ExecutionConfig,
         shared: Arc<Mutex<SharedRuntimeState>>,
         monitors: MonitorTable,
@@ -790,8 +879,8 @@ where
         thread_id: ManagedThreadId,
     ) -> Self {
         Self {
-            pe,
-            metadata,
+            pes,
+            metadatas,
             config,
             shared,
             monitors,
@@ -809,8 +898,8 @@ where
     fn prepare_root_call(&mut self, method_token: MetadataToken, args: Vec<Value>) -> Result<()> {
         let mut state = lock_unpoisoned(&self.shared);
         let mut exec = StepExec::new(
-            self.pe,
-            self.metadata,
+            self.pes,
+            self.metadatas,
             self.config,
             &mut state,
             &self.monitors,
@@ -872,7 +961,7 @@ where
                 })?;
 
             let callee_has_this = state
-                .ensure_compiled(self.pe, self.metadata, target.method_token)?
+                .ensure_compiled(self.pes, self.metadatas, target.method_token)?
                 .signature
                 .has_this;
 
@@ -910,8 +999,8 @@ where
             }
 
             let mut exec = StepExec::new(
-                self.pe,
-                self.metadata,
+                self.pes,
+                self.metadatas,
                 self.config,
                 &mut state,
                 &self.monitors,
@@ -1007,8 +1096,8 @@ where
                 }
 
                 let mut exec = StepExec::new(
-                    self.pe,
-                    self.metadata,
+                    self.pes,
+                    self.metadatas,
                     self.config,
                     &mut state,
                     &self.monitors,
@@ -1144,8 +1233,8 @@ where
                     if let Some(target) = lock_taken_target {
                         let mut state = lock_unpoisoned(&self.shared);
                         let mut exec = StepExec::new(
-                            self.pe,
-                            self.metadata,
+                            self.pes,
+                            self.metadatas,
                             self.config,
                             &mut state,
                             &self.monitors,
@@ -1187,8 +1276,8 @@ where
                     ThreadCompletion::UncaughtException(ex_ref) => {
                         let mut state = lock_unpoisoned(&self.shared);
                         let mut exec = StepExec::new(
-                            self.pe,
-                            self.metadata,
+                            self.pes,
+                            self.metadatas,
                             self.config,
                             &mut state,
                             &self.monitors,
@@ -1211,8 +1300,8 @@ where
                 let mut state = lock_unpoisoned(&self.shared);
                 let (_, task_state, _, exception) = state.heap.task_info(task_ref)?;
                 let mut exec = StepExec::new(
-                    self.pe,
-                    self.metadata,
+                    self.pes,
+                    self.metadatas,
                     self.config,
                     &mut state,
                     &self.monitors,
@@ -1258,8 +1347,8 @@ where
                 let mut state = lock_unpoisoned(&self.shared);
                 let (_, task_state, result, exception) = state.heap.task_info(task_ref)?;
                 let mut exec = StepExec::new(
-                    self.pe,
-                    self.metadata,
+                    self.pes,
+                    self.metadatas,
                     self.config,
                     &mut state,
                     &self.monitors,
@@ -1310,8 +1399,8 @@ where
                 let mut state = lock_unpoisoned(&self.shared);
                 let (_, task_state, result, exception) = state.heap.task_info(task_ref)?;
                 let mut exec = StepExec::new(
-                    self.pe,
-                    self.metadata,
+                    self.pes,
+                    self.metadatas,
                     self.config,
                     &mut state,
                     &self.monitors,
@@ -1373,8 +1462,8 @@ where
                 }
                 let mut state = lock_unpoisoned(&self.shared);
                 let mut exec = StepExec::new(
-                    self.pe,
-                    self.metadata,
+                    self.pes,
+                    self.metadatas,
                     self.config,
                     &mut state,
                     &self.monitors,
@@ -1434,8 +1523,8 @@ where
     fn throw_monitor_fault(&mut self, fault: MonitorFault) -> Result<()> {
         let mut state = lock_unpoisoned(&self.shared);
         let mut exec = StepExec::new(
-            self.pe,
-            self.metadata,
+            self.pes,
+            self.metadatas,
             self.config,
             &mut state,
             &self.monitors,
@@ -1461,8 +1550,8 @@ where
     }
 
     fn spawn_managed_thread(&self, thread_id: ManagedThreadId, delegate_ref: GcRef) {
-        let pe = self.pe;
-        let metadata = self.metadata;
+        let pes = self.pes;
+        let metadatas = self.metadatas;
         let config = self.config;
         let shared = Arc::clone(&self.shared);
         let monitors = self.monitors.clone();
@@ -1472,8 +1561,8 @@ where
 
         scope.spawn(move || {
             let mut worker = ThreadRunner::new(
-                pe,
-                metadata,
+                pes,
+                metadatas,
                 config,
                 Arc::clone(&shared),
                 monitors,
@@ -1514,8 +1603,8 @@ where
         result_type: Option<ElementType>,
         unwrap_inner_task: bool,
     ) {
-        let pe = self.pe;
-        let metadata = self.metadata;
+        let pes = self.pes;
+        let metadatas = self.metadatas;
         let config = self.config;
         let shared = Arc::clone(&self.shared);
         let monitors = self.monitors.clone();
@@ -1525,8 +1614,8 @@ where
 
         scope.spawn(move || {
             let mut worker = ThreadRunner::new(
-                pe,
-                metadata,
+                pes,
+                metadatas,
                 config,
                 Arc::clone(&shared),
                 monitors,
@@ -1677,8 +1766,8 @@ where
         input_tasks: Vec<GcRef>,
         result_element_type: Option<ElementType>,
     ) {
-        let pe = self.pe;
-        let metadata = self.metadata;
+        let pes = self.pes;
+        let metadatas = self.metadatas;
         let config = self.config;
         let shared = Arc::clone(&self.shared);
         let monitors = self.monitors.clone();
@@ -1713,7 +1802,7 @@ where
                 if host_err.is_none() {
                     let settle_res = settle_when_all_locked(
                         &mut state,
-                        metadata,
+                        metadatas,
                         combined_task_ref,
                         &input_tasks,
                         result_element_type.as_ref(),
@@ -1746,7 +1835,8 @@ where
 
             if !conts_to_spawn.is_empty() {
                 let spawner = ThreadRunner::new(
-                    pe, metadata, config, shared, monitors, thread_ids, threads, scope, worker_tid,
+                    pes, metadatas, config, shared, monitors, thread_ids, threads, scope,
+                    worker_tid,
                 );
                 spawner.spawn_continuations(conts_to_spawn);
             }
@@ -1756,7 +1846,7 @@ where
 
 fn settle_when_all_locked(
     state: &mut SharedRuntimeState,
-    metadata: &Metadata<'_>,
+    metadatas: &[&Metadata<'_>],
     combined_task_ref: GcRef,
     input_tasks: &[GcRef],
     result_element_type: Option<&ElementType>,
@@ -1811,7 +1901,8 @@ fn settle_when_all_locked(
         };
         state.heap.cancel_task(combined_task_ref, Some(ex_ref))?;
     } else if let Some(elem_ty) = result_element_type {
-        let elem_kind = element_type_to_array_kind_in_table(&mut state.types, metadata, elem_ty)?;
+        let elem_kind =
+            element_type_to_array_kind_in_table_multi(&mut state.types, metadatas, elem_ty)?;
         let arr_ref = state.heap.alloc_array_with_elements(elem_kind, results)?;
         state
             .heap
@@ -1827,8 +1918,8 @@ fn settle_when_all_locked(
 /// Short-lived execution view holding the Level 1 [`SharedRuntimeState`] lock for a single
 /// non-blocking `CIL` instruction step.
 struct StepExec<'a, 'b> {
-    pe: &'a PeImage<'a>,
-    metadata: &'a Metadata<'a>,
+    pes: &'b [PeImage<'a>],
+    metadatas: &'b [&'b Metadata<'a>],
     config: ExecutionConfig,
     state: &'b mut SharedRuntimeState,
     monitors: &'b MonitorTable,
@@ -1836,7 +1927,7 @@ struct StepExec<'a, 'b> {
     threads: &'b ThreadRegistry,
     thread_id: ManagedThreadId,
     unwind_stack: &'b mut Vec<ActiveUnwind>,
-    pending_constrained: &'b mut Option<MetadataToken>,
+    pending_constrained: &'b mut Option<(usize, MetadataToken)>,
     unhandled_exception: &'b mut Option<GcRef>,
     pending_step_override: Option<StepOutcome>,
     tiered: Option<&'b mut TieredAttachment<'a>>,
@@ -1845,8 +1936,8 @@ struct StepExec<'a, 'b> {
 impl<'a, 'b> StepExec<'a, 'b> {
     #[allow(clippy::too_many_arguments)]
     fn new(
-        pe: &'a PeImage<'a>,
-        metadata: &'a Metadata<'a>,
+        pes: &'b [PeImage<'a>],
+        metadatas: &'b [&'b Metadata<'a>],
         config: ExecutionConfig,
         state: &'b mut SharedRuntimeState,
         monitors: &'b MonitorTable,
@@ -1854,13 +1945,13 @@ impl<'a, 'b> StepExec<'a, 'b> {
         threads: &'b ThreadRegistry,
         thread_id: ManagedThreadId,
         unwind_stack: &'b mut Vec<ActiveUnwind>,
-        pending_constrained: &'b mut Option<MetadataToken>,
+        pending_constrained: &'b mut Option<(usize, MetadataToken)>,
         unhandled_exception: &'b mut Option<GcRef>,
         tiered: Option<&'b mut TieredAttachment<'a>>,
     ) -> Self {
         Self {
-            pe,
-            metadata,
+            pes,
+            metadatas,
             config,
             state,
             monitors,
@@ -1873,6 +1964,17 @@ impl<'a, 'b> StepExec<'a, 'b> {
             pending_step_override: None,
             tiered,
         }
+    }
+
+    fn current_asm_idx(&self, call_stack: &[CallFrame]) -> usize {
+        call_stack.last().map_or(0, |f| {
+            unscope_token(f.method_token(), self.metadatas.len()).0
+        })
+    }
+
+    fn current_metadata(&self, call_stack: &[CallFrame]) -> &'b Metadata<'a> {
+        let idx = self.current_asm_idx(call_stack);
+        self.metadatas[idx]
     }
 
     fn maybe_collect_garbage(
@@ -2336,7 +2438,8 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 self.execute_initobj(call_stack, token, offset)?;
             }
             Instruction::Constrained(token) => {
-                *self.pending_constrained = Some(token);
+                let asm_idx = self.current_asm_idx(call_stack);
+                *self.pending_constrained = Some((asm_idx, token));
             }
             Instruction::Ret => {
                 return self.execute_ret(call_stack);
@@ -2357,12 +2460,15 @@ impl<'a, 'b> StepExec<'a, 'b> {
         token: MetadataToken,
         offset: usize,
     ) -> Result<()> {
+        let asm_idx = self.current_asm_idx(call_stack);
+        let cur_metadata = self.metadatas[asm_idx];
         match token.table() {
             Some(TableId::MethodDef) => {
-                let type_id = self.state.types.method_owner(token).ok_or_else(|| {
+                let scoped_tok = scope_token(asm_idx, token)?;
+                let type_id = self.state.types.method_owner(scoped_tok).ok_or_else(|| {
                     ForgeError::runtime(
                         546,
-                        format!("newobj target {token} has no declaring TypeDef"),
+                        format!("newobj target {scoped_tok} has no declaring TypeDef"),
                     )
                     .with_context(format!("offset=0x{offset:04X}"))
                 })?;
@@ -2376,17 +2482,60 @@ impl<'a, 'b> StepExec<'a, 'b> {
                     call_stack,
                     caller_pc,
                     type_id,
-                    token,
+                    scoped_tok,
                     Vec::new(),
                     offset,
                 )
             }
             Some(TableId::MemberRef) => {
-                let member_ref = self.metadata.member_ref(token.row_index())?;
+                let member_ref = cur_metadata.member_ref(token.row_index())?;
                 let sig = MethodSig::parse(member_ref.signature)?;
                 match member_ref.class.table() {
                     Some(TableId::TypeRef) => {
-                        let tr = self.metadata.type_ref(member_ref.class.row_index())?;
+                        // Cross-assembly user class/struct/delegate constructor resolution!
+                        if let Ok(user_type_id) = self.state.types.resolve_type_token_in_assemblies(
+                            asm_idx,
+                            member_ref.class,
+                            self.metadatas,
+                        ) && self.state.types.get(user_type_id)?.token.is_some()
+                        {
+                            if self
+                                .state
+                                .types
+                                .is_subtype_of(user_type_id, TypeId::DELEGATE)
+                                && member_ref.name == ".ctor"
+                            {
+                                return self.execute_delegate_newobj(
+                                    call_stack,
+                                    user_type_id,
+                                    offset,
+                                );
+                            }
+                            let ctor_token = self
+                                .state
+                                .types
+                                .find_method_on_type(user_type_id, member_ref.name, &sig)
+                                .ok_or_else(|| {
+                                    ForgeError::runtime(
+                                        531,
+                                        format!(
+                                            "cannot resolve cross-assembly constructor `{}` on {user_type_id}",
+                                            member_ref.name
+                                        ),
+                                    )
+                                    .with_context(format!("token={token}, offset=0x{offset:04X}"))
+                                })?;
+                            return self.instantiate_and_call_ctor(
+                                call_stack,
+                                caller_pc,
+                                user_type_id,
+                                ctor_token,
+                                Vec::new(),
+                                offset,
+                            );
+                        }
+
+                        let tr = cur_metadata.type_ref(member_ref.class.row_index())?;
                         if tr.type_namespace == "System"
                             && tr.type_name == "Object"
                             && member_ref.name == ".ctor"
@@ -2465,7 +2614,7 @@ impl<'a, 'b> StepExec<'a, 'b> {
                                 sig.params.get(1),
                                 Some(ElementType::ValueType(tok))
                                     if matches!(
-                                        self.state.types.resolve_type_token(*tok, self.metadata),
+                                        self.state.types.resolve_type_token_in_assemblies(asm_idx, *tok, self.metadatas),
                                         Ok(TypeId::COMPRESSION_LEVEL)
                                     )
                             );
@@ -2508,12 +2657,16 @@ impl<'a, 'b> StepExec<'a, 'b> {
                             let frame = current_frame_mut(call_stack)?;
                             (frame.type_args().to_vec(), frame.method_args().to_vec())
                         };
-                        let owner_type_id = self.state.types.resolve_type_token_in_context(
-                            member_ref.class,
-                            self.metadata,
-                            &cur_type_args,
-                            &cur_method_args,
-                        )?;
+                        let owner_type_id = self
+                            .state
+                            .types
+                            .resolve_type_token_in_context_in_assemblies(
+                                asm_idx,
+                                member_ref.class,
+                                self.metadatas,
+                                &cur_type_args,
+                                &cur_method_args,
+                            )?;
                         self.state
                             .statics
                             .ensure_type(self.state.types.get(owner_type_id)?);
@@ -2538,11 +2691,14 @@ impl<'a, 'b> StepExec<'a, 'b> {
                                 .first()
                                 .cloned()
                                 .unwrap_or(ElementType::Object);
-                            let closed_task_id = self.state.types.instantiate_generic_type_by_id(
-                                TypeId::TASK_OF_T,
-                                vec![res_ty.clone()],
-                                self.metadata,
-                            )?;
+                            let closed_task_id = self
+                                .state
+                                .types
+                                .instantiate_generic_type_by_id_in_assemblies(
+                                    TypeId::TASK_OF_T,
+                                    vec![res_ty.clone()],
+                                    self.metadatas,
+                                )?;
                             let core_args = pop_core_args(call_stack, sig.params.len())?;
                             let outcome = self.run_corelib(call_stack, |ctx| {
                                 dispatch_value_task_of_t_ctor(
@@ -2615,8 +2771,29 @@ impl<'a, 'b> StepExec<'a, 'b> {
                                 .cloned()
                                 .unwrap_or(ElementType::Object);
                             let elem_kind = self.element_type_to_array_kind(&elem_ty)?;
-                            if matches!(sig.params.as_slice(), [ElementType::GenericInst { .. }]) {
-                                let seq_val = current_frame_mut(call_stack)?.pop()?;
+                            let first_is_enumerable = matches!(
+                                sig.params.first(),
+                                Some(ElementType::GenericInst { generic_type, .. })
+                                    if self
+                                        .state
+                                        .types
+                                        .resolve_type_token_in_assemblies(asm_idx, *generic_type, self.metadatas)
+                                        .ok()
+                                        == Some(TypeId::IENUMERABLE_OF_T)
+                            );
+                            if first_is_enumerable && matches!(sig.params.len(), 1 | 2) {
+                                let (seq_val, comparer_opt) = if sig.params.len() == 2 {
+                                    let caller = current_frame_mut(call_stack)?;
+                                    let cmp_val = caller.pop()?;
+                                    let seq = caller.pop()?;
+                                    let cmp = match cmp_val {
+                                        Value::ObjectRef(r) => Some(r),
+                                        _ => None,
+                                    };
+                                    (seq, cmp)
+                                } else {
+                                    (current_frame_mut(call_stack)?.pop()?, None)
+                                };
                                 let Value::ObjectRef(seq_ref) = seq_val else {
                                     return self.throw_builtin_with_message(
                                         call_stack,
@@ -2629,6 +2806,7 @@ impl<'a, 'b> StepExec<'a, 'b> {
                                         set_type_id: owner_type_id,
                                         elem_type: elem_ty,
                                         elem_kind,
+                                        comparer: comparer_opt,
                                         items: Vec::new(),
                                     },
                                 });
@@ -3172,13 +3350,15 @@ impl<'a, 'b> StepExec<'a, 'b> {
         is_static: bool,
         offset: usize,
     ) -> Result<FieldDescriptor> {
+        let asm_idx = self.current_asm_idx(call_stack);
         match token.table() {
             Some(TableId::Field) => {
-                let base = self.state.types.field_by_token(token)?.clone();
+                let scoped_tok = scope_token(asm_idx, token)?;
+                let base = self.state.types.field_by_token(scoped_tok)?.clone();
                 if !is_static
                     && let Some(rt) = receiver_type
                     && let Ok(rt_desc) = self.state.types.get(rt)
-                    && let Some(sub) = rt_desc.instance_fields.find_by_token(token)
+                    && let Some(sub) = rt_desc.instance_fields.find_by_token(scoped_tok)
                 {
                     return Ok(sub.clone());
                 }
@@ -3187,10 +3367,10 @@ impl<'a, 'b> StepExec<'a, 'b> {
                     if !type_args.is_empty()
                         && let Some(owner_tok) = self.state.types.get(base.owner_type_id)?.token
                     {
-                        let closed_id = self.state.types.instantiate_generic_type(
+                        let closed_id = self.state.types.instantiate_generic_type_in_assemblies(
                             owner_tok,
                             type_args.to_vec(),
-                            self.metadata,
+                            self.metadatas,
                         )?;
                         self.state
                             .statics
@@ -3201,7 +3381,7 @@ impl<'a, 'b> StepExec<'a, 'b> {
                             .get(closed_id)?
                             .static_fields
                             .iter()
-                            .find(|f| f.token == token)
+                            .find(|f| f.token == scoped_tok)
                         {
                             return Ok(sub.clone());
                         }
@@ -3210,17 +3390,22 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 Ok(base)
             }
             Some(TableId::MemberRef) => {
-                let member_ref = self.metadata.member_ref(token.row_index())?;
+                let cur_metadata = self.metadatas[asm_idx];
+                let member_ref = cur_metadata.member_ref(token.row_index())?;
                 let (type_args, method_args) = call_stack.last().map_or_else(
                     || (Vec::new(), Vec::new()),
                     |f| (f.type_args().to_vec(), f.method_args().to_vec()),
                 );
-                let owner_id = self.state.types.resolve_type_token_in_context(
-                    member_ref.class,
-                    self.metadata,
-                    &type_args,
-                    &method_args,
-                )?;
+                let owner_id = self
+                    .state
+                    .types
+                    .resolve_type_token_in_context_in_assemblies(
+                        asm_idx,
+                        member_ref.class,
+                        self.metadatas,
+                        &type_args,
+                        &method_args,
+                    )?;
                 let desc = self.state.types.get(owner_id)?.clone();
                 self.state.statics.ensure_type(&desc);
                 if is_static {
@@ -3613,16 +3798,21 @@ impl<'a, 'b> StepExec<'a, 'b> {
         let addr = current_frame_mut(call_stack)?.pop()?;
         let val = self.read_managed_address(call_stack, addr, offset)?;
         let copied = if val == Value::Null {
+            let asm_idx = self.current_asm_idx(call_stack);
             let (type_args, method_args) = {
                 let frame = current_frame_mut(call_stack)?;
                 (frame.type_args().to_vec(), frame.method_args().to_vec())
             };
-            let elem_ty = self.state.types.resolve_type_token_to_element_type(
-                token,
-                self.metadata,
-                &type_args,
-                &method_args,
-            )?;
+            let elem_ty = self
+                .state
+                .types
+                .resolve_type_token_to_element_type_in_assemblies(
+                    asm_idx,
+                    token,
+                    self.metadatas,
+                    &type_args,
+                    &method_args,
+                )?;
             self.default_value_for_element_type_alloc(&elem_ty)?
         } else {
             self.clone_value_type_if_needed(call_stack, val)?
@@ -3703,11 +3893,12 @@ impl<'a, 'b> StepExec<'a, 'b> {
         if token.table() != Some(TableId::MemberRef) {
             return Ok(None);
         }
-        let mr = self.metadata.member_ref(token.row_index())?;
+        let cur_metadata = self.current_metadata(call_stack);
+        let mr = cur_metadata.member_ref(token.row_index())?;
         if mr.class.table() != Some(TableId::TypeRef) {
             return Ok(None);
         }
-        let tr = self.metadata.type_ref(mr.class.row_index())?;
+        let tr = cur_metadata.type_ref(mr.class.row_index())?;
         match (tr.type_namespace, tr.type_name, mr.name) {
             ("System", "String", "Empty") => {
                 self.maybe_collect_garbage(call_stack, &[])?;
@@ -3839,13 +4030,18 @@ impl<'a, 'b> StepExec<'a, 'b> {
         match val {
             Value::Null => current_frame_mut(call_stack)?.push(Value::Null),
             Value::ObjectRef(obj_ref) => {
+                let asm_idx = self.current_asm_idx(call_stack);
                 let runtime_type = self.state.heap.object_type_id(obj_ref)?;
-                let target_type = self.state.types.resolve_type_token_in_context(
-                    token,
-                    self.metadata,
-                    &type_args,
-                    &method_args,
-                )?;
+                let target_type = self
+                    .state
+                    .types
+                    .resolve_type_token_in_context_in_assemblies(
+                        asm_idx,
+                        token,
+                        self.metadatas,
+                        &type_args,
+                        &method_args,
+                    )?;
                 if self.state.types.is_assignable_to(runtime_type, target_type) {
                     current_frame_mut(call_stack)?.push(Value::ObjectRef(obj_ref))
                 } else if throw_on_failure {
@@ -3904,12 +4100,17 @@ impl<'a, 'b> StepExec<'a, 'b> {
             .with_context(format!("offset=0x{offset:04X}")));
         }
 
-        let elem_ty = self.state.types.resolve_type_token_to_element_type(
-            token,
-            self.metadata,
-            &type_args,
-            &method_args,
-        )?;
+        let asm_idx = self.current_asm_idx(call_stack);
+        let elem_ty = self
+            .state
+            .types
+            .resolve_type_token_to_element_type_in_assemblies(
+                asm_idx,
+                token,
+                self.metadatas,
+                &type_args,
+                &method_args,
+            )?;
         let elem_kind = self.element_type_to_array_kind(&elem_ty)?;
         let arr_ref = if self.element_type_needs_value_alloc(&elem_ty) {
             let mut elems = Vec::with_capacity(len);
@@ -3927,7 +4128,7 @@ impl<'a, 'b> StepExec<'a, 'b> {
     }
 
     fn element_type_to_array_kind(&mut self, elem_ty: &ElementType) -> Result<ArrayElementKind> {
-        element_type_to_array_kind_in_table(&mut self.state.types, self.metadata, elem_ty)
+        element_type_to_array_kind_in_table_multi(&mut self.state.types, self.metadatas, elem_ty)
     }
 
     fn execute_ldelema(
@@ -4199,12 +4400,17 @@ impl<'a, 'b> StepExec<'a, 'b> {
         let Some(idx) = self.extract_array_index_or_throw(call_stack, idx_val, len, offset)? else {
             return Ok(());
         };
-        let _elem_ty = self.state.types.resolve_type_token_to_element_type(
-            token,
-            self.metadata,
-            &type_args,
-            &method_args,
-        )?;
+        let asm_idx = self.current_asm_idx(call_stack);
+        let _elem_ty = self
+            .state
+            .types
+            .resolve_type_token_to_element_type_in_assemblies(
+                asm_idx,
+                token,
+                self.metadatas,
+                &type_args,
+                &method_args,
+            )?;
         let (_, mv) = self.state.heap.get_array_element(arr_ref, idx)?;
         let val = self.clone_value_type_if_needed(call_stack, Value::from_managed(mv))?;
         current_frame_mut(call_stack)?.push(val)
@@ -4236,12 +4442,17 @@ impl<'a, 'b> StepExec<'a, 'b> {
         let Some(idx) = self.extract_array_index_or_throw(call_stack, idx_val, len, offset)? else {
             return Ok(());
         };
-        let elem_ty = self.state.types.resolve_type_token_to_element_type(
-            token,
-            self.metadata,
-            &type_args,
-            &method_args,
-        )?;
+        let asm_idx = self.current_asm_idx(call_stack);
+        let elem_ty = self
+            .state
+            .types
+            .resolve_type_token_to_element_type_in_assemblies(
+                asm_idx,
+                token,
+                self.metadatas,
+                &type_args,
+                &method_args,
+            )?;
         let mv = val.into_managed(&elem_ty)?;
         self.state.heap.set_array_element(arr_ref, idx, mv)
     }
@@ -4254,18 +4465,27 @@ impl<'a, 'b> StepExec<'a, 'b> {
         token: MetadataToken,
         offset: usize,
     ) -> Result<()> {
+        let asm_idx = self.current_asm_idx(call_stack);
         match token.table() {
             Some(TableId::MethodDef) => {
+                let scoped_tok = scope_token(asm_idx, token)?;
                 // Delegate `Invoke` via non-virtual `call` (rare, e.g. sealed delegate call).
-                if let Some(owner_type) = self.state.types.method_owner(token)
+                if let Some(owner_type) = self.state.types.method_owner(scoped_tok)
                     && self.state.types.is_subtype_of(owner_type, TypeId::DELEGATE)
-                    && let Some(desc) = self.state.types.method_descriptor(token)
+                    && let Some(desc) = self.state.types.method_descriptor(scoped_tok)
                     && desc.name == "Invoke"
                 {
                     let param_count = desc.signature.params.len();
                     return self.invoke_delegate(call_stack, caller_pc, param_count, offset);
                 }
-                self.invoke_method_def(call_stack, caller_pc, token, Vec::new(), Vec::new(), offset)
+                self.invoke_method_def(
+                    call_stack,
+                    caller_pc,
+                    scoped_tok,
+                    Vec::new(),
+                    Vec::new(),
+                    offset,
+                )
             }
             Some(TableId::MethodSpec) => {
                 if self.try_execute_external_method_spec(call_stack, token, offset)? {
@@ -4299,11 +4519,13 @@ impl<'a, 'b> StepExec<'a, 'b> {
         token: MetadataToken,
         offset: usize,
     ) -> Result<bool> {
-        let row = self.metadata.method_spec(token.row_index())?;
+        let asm_idx = self.current_asm_idx(call_stack);
+        let cur_metadata = self.metadatas[asm_idx];
+        let row = cur_metadata.method_spec(token.row_index())?;
         if row.method.table() != Some(TableId::MemberRef) {
             return Ok(false);
         }
-        let member_ref = self.metadata.member_ref(row.method.row_index())?;
+        let member_ref = cur_metadata.member_ref(row.method.row_index())?;
         let ms_sig = MethodSpecSig::parse(row.instantiation)?;
         let (cur_type_args, cur_method_args) = call_stack.last().map_or_else(
             || (Vec::new(), Vec::new()),
@@ -4311,8 +4533,12 @@ impl<'a, 'b> StepExec<'a, 'b> {
         );
         let mut method_args = Vec::with_capacity(ms_sig.type_args.len());
         for arg in &ms_sig.type_args {
+            let canonical =
+                self.state
+                    .types
+                    .canonicalize_element_type(asm_idx, arg, self.metadatas)?;
             method_args.push(substitute_element_type(
-                arg,
+                &canonical,
                 &cur_type_args,
                 &cur_method_args,
             )?);
@@ -4320,8 +4546,52 @@ impl<'a, 'b> StepExec<'a, 'b> {
 
         match member_ref.class.table() {
             Some(TableId::TypeRef) => {
-                let tr = self.metadata.type_ref(member_ref.class.row_index())?;
+                // If this TypeRef targets a loaded user assembly type (cross-assembly generic method!),
+                // let `resolve_method_spec` handle it as a managed MethodDef!
+                if let Ok(user_id) = self.state.types.resolve_type_token_in_assemblies(
+                    asm_idx,
+                    member_ref.class,
+                    self.metadatas,
+                ) && self.state.types.get(user_id)?.token.is_some()
+                {
+                    return Ok(false);
+                }
+                let tr = cur_metadata.type_ref(member_ref.class.row_index())?;
                 match (tr.type_namespace, tr.type_name, member_ref.name) {
+                    (
+                        "System",
+                        "Enum",
+                        "Parse" | "TryParse" | "GetNames" | "GetName" | "IsDefined" | "GetValues",
+                    ) => {
+                        let sig = MethodSig::parse(member_ref.signature)?;
+                        let enum_elem = method_args.first().cloned().ok_or_else(|| {
+                            ForgeError::runtime(
+                                546,
+                                format!(
+                                    "Enum.{}<TEnum> missing generic enum argument",
+                                    member_ref.name
+                                ),
+                            )
+                        })?;
+                        let enum_ty = self
+                            .state
+                            .types
+                            .resolve_element_type_to_type_id_in_assemblies(
+                                &enum_elem,
+                                self.metadatas,
+                            )?;
+                        let core_args = pop_core_args(call_stack, sig.params.len())?;
+                        let outcome = self.run_corelib(call_stack, |ctx| {
+                            dispatch_enum_generic_static(
+                                ctx,
+                                enum_ty,
+                                member_ref.name,
+                                &sig,
+                                &core_args,
+                            )
+                        })?;
+                        self.apply_corelib_outcome(call_stack, outcome)
+                    }
                     ("System.Threading.Tasks", "Task", "Run") => {
                         let sig = MethodSig::parse(member_ref.signature)?;
                         let result_ty = method_args.first().cloned().ok_or_else(|| {
@@ -4372,11 +4642,14 @@ impl<'a, 'b> StepExec<'a, 'b> {
                                 format!("Task.{}<T> missing generic argument", member_ref.name),
                             )
                         })?;
-                        let closed_task_id = self.state.types.instantiate_generic_type_by_id(
-                            TypeId::TASK_OF_T,
-                            vec![result_ty.clone()],
-                            self.metadata,
-                        )?;
+                        let closed_task_id = self
+                            .state
+                            .types
+                            .instantiate_generic_type_by_id_in_assemblies(
+                                TypeId::TASK_OF_T,
+                                vec![result_ty.clone()],
+                                self.metadatas,
+                            )?;
                         let core_args = pop_core_args(call_stack, 1)?;
                         let outcome = self.run_corelib(call_stack, |ctx| {
                             dispatch_task_generic_static(
@@ -4424,7 +4697,7 @@ impl<'a, 'b> StepExec<'a, 'b> {
                         let target_ty = method_args.first().cloned().unwrap_or(ElementType::Object);
                         let core_args = pop_core_args(call_stack, sig.params.len())?;
                         let val_arg = core_args.first().copied().unwrap_or(CoreValue::Null);
-                        let metadata = self.metadata;
+                        let metadata = self.metadatas[asm_idx];
                         let outcome =
                             self.run_corelib_with_reflection(call_stack, |ctx, reflection| {
                                 dispatch_json_serialize(
@@ -4444,7 +4717,7 @@ impl<'a, 'b> StepExec<'a, 'b> {
                             &mut self.state.heap,
                             &mut self.state.types,
                             &self.state.reflection,
-                            self.metadata,
+                            self.metadatas[asm_idx],
                             &target_ty,
                             json_arg,
                         )?;
@@ -4454,11 +4727,14 @@ impl<'a, 'b> StepExec<'a, 'b> {
                         let sig = MethodSig::parse(member_ref.signature)?;
                         let elem_ty = method_args.first().cloned().unwrap_or(ElementType::Object);
                         let elem_kind = self.element_type_to_array_kind(&elem_ty)?;
-                        let span_type_id = self.state.types.instantiate_generic_type_by_id(
-                            TypeId::SPAN_OF_T,
-                            vec![elem_ty.clone()],
-                            self.metadata,
-                        )?;
+                        let span_type_id = self
+                            .state
+                            .types
+                            .instantiate_generic_type_by_id_in_assemblies(
+                                TypeId::SPAN_OF_T,
+                                vec![elem_ty.clone()],
+                                self.metadatas,
+                            )?;
                         let core_args = pop_core_args(call_stack, sig.params.len())?;
                         let outcome = self.run_corelib(call_stack, |ctx| {
                             dispatch_memory_extensions_generic(
@@ -4531,12 +4807,16 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 }
             }
             Some(TableId::TypeSpec) => {
-                let owner_id = self.state.types.resolve_type_token_in_context(
-                    member_ref.class,
-                    self.metadata,
-                    &cur_type_args,
-                    &cur_method_args,
-                )?;
+                let owner_id = self
+                    .state
+                    .types
+                    .resolve_type_token_in_context_in_assemblies(
+                        asm_idx,
+                        member_ref.class,
+                        self.metadatas,
+                        &cur_type_args,
+                        &cur_method_args,
+                    )?;
                 if matches!(
                     self.state.types.get(owner_id)?.generic_def,
                     Some(
@@ -4731,7 +5011,8 @@ impl<'a, 'b> StepExec<'a, 'b> {
     ) -> Result<()> {
         // Intercept `[DllImport]` native P/Invoke methods (`MethodAttributes::PInvokeImpl`)
         // before attempting to parse a CIL body (`rva == 0`).
-        let md_row = self.metadata.method_def(token.row_index())?;
+        let (callee_asm_idx, local_token) = unscope_token(token, self.metadatas.len());
+        let md_row = self.metadatas[callee_asm_idx].method_def(local_token.row_index())?;
         if md_row.is_pinvoke() {
             return self.invoke_pinvoke_method(call_stack, caller_pc, token, &md_row, offset);
         }
@@ -4773,9 +5054,11 @@ impl<'a, 'b> StepExec<'a, 'b> {
         }
         args.reverse();
 
-        // Tiered hot-method promotion for non-generic static MethodDefs (single-threaded only).
+        // Tiered hot-method promotion for non-generic static MethodDefs (single-threaded, single-assembly).
         if !has_this
             && !is_cctor
+            && callee_asm_idx == 0
+            && self.metadatas.len() == 1
             && type_args.is_empty()
             && method_args.is_empty()
             && self.state.active_worker_threads == 0
@@ -4792,7 +5075,7 @@ impl<'a, 'b> StepExec<'a, 'b> {
                     };
                     tiered
                         .cache
-                        .prepare_call(key, tiered_cfg, self.pe, self.metadata)?
+                        .prepare_call(key, tiered_cfg, &self.pes[0], self.metadatas[0])?
                 };
                 if decision == TierDecision::ExecuteTier1 {
                     let needed_cctors = collect_uninitialized_cctor_owners(
@@ -4952,16 +5235,19 @@ impl<'a, 'b> StepExec<'a, 'b> {
             .with_context(format!("offset=0x{offset:04X}")));
         }
 
-        let pinvoke_map = self.metadata.find_pinvoke_map(token)?.ok_or_else(|| {
-            ForgeError::runtime(
-                533,
-                format!(
-                    "PInvokeImpl method `{}` ({token}) is missing an ImplMap metadata row",
-                    md_row.name
-                ),
-            )
-            .with_context(format!("offset=0x{offset:04X}"))
-        })?;
+        let (callee_asm_idx, local_token) = unscope_token(token, self.metadatas.len());
+        let pinvoke_map = self.metadatas[callee_asm_idx]
+            .find_pinvoke_map(local_token)?
+            .ok_or_else(|| {
+                ForgeError::runtime(
+                    533,
+                    format!(
+                        "PInvokeImpl method `{}` ({token}) is missing an ImplMap metadata row",
+                        md_row.name
+                    ),
+                )
+                .with_context(format!("offset=0x{offset:04X}"))
+            })?;
 
         let param_count = sig.params.len();
         let mut raw_args = Vec::with_capacity(param_count);
@@ -5102,26 +5388,29 @@ impl<'a, 'b> StepExec<'a, 'b> {
         offset: usize,
     ) -> Result<()> {
         let constrained_token = self.pending_constrained.take();
+        let asm_idx = self.current_asm_idx(call_stack);
 
         match token.table() {
             Some(TableId::MethodDef) => {
+                let scoped_tok = scope_token(asm_idx, token)?;
                 // Delegate `Invoke` via `callvirt` (`op(x, y)`).
-                if let Some(owner_type) = self.state.types.method_owner(token)
+                if let Some(owner_type) = self.state.types.method_owner(scoped_tok)
                     && self.state.types.is_subtype_of(owner_type, TypeId::DELEGATE)
-                    && let Some(desc) = self.state.types.method_descriptor(token)
+                    && let Some(desc) = self.state.types.method_descriptor(scoped_tok)
                     && desc.name == "Invoke"
                 {
                     let param_count = desc.signature.params.len();
                     return self.invoke_delegate(call_stack, caller_pc, param_count, offset);
                 }
 
-                let (has_this, param_count, declared_name) = self.method_def_call_info(token)?;
+                let (has_this, param_count, declared_name) =
+                    self.method_def_call_info(scoped_tok)?;
                 if !has_this {
                     return Err(ForgeError::runtime(
                         532,
                         format!("callvirt cannot target static method {declared_name}"),
                     )
-                    .with_context(format!("token={token}, offset=0x{offset:04X}")));
+                    .with_context(format!("token={scoped_tok}, offset=0x{offset:04X}")));
                 }
 
                 let total_args = param_count + 1;
@@ -5144,7 +5433,10 @@ impl<'a, 'b> StepExec<'a, 'b> {
                     return Ok(());
                 };
                 let runtime_type = self.state.heap.object_type_id(receiver_ref)?;
-                let target = self.state.types.resolve_virtual_call(runtime_type, token)?;
+                let target = self
+                    .state
+                    .types
+                    .resolve_virtual_call(runtime_type, scoped_tok)?;
                 let runtime_type_args = self
                     .state
                     .types
@@ -5336,8 +5628,9 @@ impl<'a, 'b> StepExec<'a, 'b> {
         &mut self,
         call_stack: &mut [CallFrame],
         addr_val: Value,
-        constrained_tok: MetadataToken,
+        constrained: (usize, MetadataToken),
     ) -> Result<Value> {
+        let (constrained_asm_idx, constrained_tok) = constrained;
         let (raw_val, type_args, method_args) = {
             let val = match addr_val {
                 Value::LocalRef(_)
@@ -5358,12 +5651,16 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 frame.method_args().to_vec(),
             )
         };
-        let elem = self.state.types.resolve_type_token_to_element_type(
-            constrained_tok,
-            self.metadata,
-            &type_args,
-            &method_args,
-        )?;
+        let elem = self
+            .state
+            .types
+            .resolve_type_token_to_element_type_in_assemblies(
+                constrained_asm_idx,
+                constrained_tok,
+                self.metadatas,
+                &type_args,
+                &method_args,
+            )?;
         if let Some(box_ty) = self.primitive_or_enum_box_type_id(&elem) {
             let mv = raw_val.into_managed(&elem)?;
             self.maybe_collect_garbage(call_stack, &[])?;
@@ -5373,7 +5670,7 @@ impl<'a, 'b> StepExec<'a, 'b> {
             && let Ok(ty_id) = self
                 .state
                 .types
-                .resolve_element_type_to_type_id(&elem, self.metadata)
+                .resolve_element_type_to_type_id_in_assemblies(&elem, self.metadatas)
             && self.state.types.get(ty_id)?.base_type == Some(TypeId::VALUE_TYPE)
         {
             let def_id = self.state.types.get(ty_id)?.generic_def.unwrap_or(ty_id);
@@ -5616,7 +5913,9 @@ impl<'a, 'b> StepExec<'a, 'b> {
         offset: usize,
     ) -> Result<()> {
         let constrained_token = self.pending_constrained.take();
-        let member_ref = self.metadata.member_ref(token.row_index())?;
+        let asm_idx = self.current_asm_idx(call_stack);
+        let cur_metadata = self.metadatas[asm_idx];
+        let member_ref = cur_metadata.member_ref(token.row_index())?;
         let sig = MethodSig::parse(member_ref.signature)?;
 
         // Intra-assembly generic or TypeDef MemberRef (`Box<int>::GetValue`, `Func<int, int>::Invoke`, etc.).
@@ -5628,12 +5927,16 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 let frame = current_frame_mut(call_stack)?;
                 (frame.type_args().to_vec(), frame.method_args().to_vec())
             };
-            let owner_type_id = self.state.types.resolve_type_token_in_context(
-                member_ref.class,
-                self.metadata,
-                &cur_type_args,
-                &cur_method_args,
-            )?;
+            let owner_type_id = self
+                .state
+                .types
+                .resolve_type_token_in_context_in_assemblies(
+                    asm_idx,
+                    member_ref.class,
+                    self.metadatas,
+                    &cur_type_args,
+                    &cur_method_args,
+                )?;
             self.state
                 .statics
                 .ensure_type(self.state.types.get(owner_type_id)?);
@@ -5653,11 +5956,14 @@ impl<'a, 'b> StepExec<'a, 'b> {
                         )
                     })?;
                 if member_ref.name == "GetEnumerator" && sig.params.is_empty() {
-                    let enum_type_id = self.state.types.instantiate_generic_type_by_id(
-                        TypeId::LIST_ENUMERATOR,
-                        vec![elem_ty.clone()],
-                        self.metadata,
-                    )?;
+                    let enum_type_id = self
+                        .state
+                        .types
+                        .instantiate_generic_type_by_id_in_assemblies(
+                            TypeId::LIST_ENUMERATOR,
+                            vec![elem_ty.clone()],
+                            self.metadatas,
+                        )?;
                     let (receiver, _) = pop_core_receiver_and_args(call_stack, 0)?;
                     let outcome = self.run_corelib(call_stack, |ctx| {
                         dispatch_collection_get_enumerator(ctx, enum_type_id, &elem_ty, receiver)
@@ -5694,16 +6000,22 @@ impl<'a, 'b> StepExec<'a, 'b> {
                     (key, val)
                 };
                 if member_ref.name == "GetEnumerator" && sig.params.is_empty() {
-                    let enum_type_id = self.state.types.instantiate_generic_type_by_id(
-                        TypeId::DICTIONARY_ENUMERATOR,
-                        vec![key_ty.clone(), val_ty.clone()],
-                        self.metadata,
-                    )?;
-                    let kvp_type_id = self.state.types.instantiate_generic_type_by_id(
-                        TypeId::KEY_VALUE_PAIR,
-                        vec![key_ty.clone(), val_ty.clone()],
-                        self.metadata,
-                    )?;
+                    let enum_type_id = self
+                        .state
+                        .types
+                        .instantiate_generic_type_by_id_in_assemblies(
+                            TypeId::DICTIONARY_ENUMERATOR,
+                            vec![key_ty.clone(), val_ty.clone()],
+                            self.metadatas,
+                        )?;
+                    let kvp_type_id = self
+                        .state
+                        .types
+                        .instantiate_generic_type_by_id_in_assemblies(
+                            TypeId::KEY_VALUE_PAIR,
+                            vec![key_ty.clone(), val_ty.clone()],
+                            self.metadatas,
+                        )?;
                     let (receiver, _) = pop_core_receiver_and_args(call_stack, 0)?;
                     let outcome = self.run_corelib(call_stack, |ctx| {
                         dispatch_dictionary_get_enumerator(ctx, enum_type_id, kvp_type_id, receiver)
@@ -5719,11 +6031,14 @@ impl<'a, 'b> StepExec<'a, 'b> {
                     } else {
                         TypeId::DICTIONARY_KEY_COLLECTION
                     };
-                    let coll_type_id = self.state.types.instantiate_generic_type_by_id(
-                        coll_def,
-                        vec![key_ty.clone(), val_ty.clone()],
-                        self.metadata,
-                    )?;
+                    let coll_type_id = self
+                        .state
+                        .types
+                        .instantiate_generic_type_by_id_in_assemblies(
+                            coll_def,
+                            vec![key_ty.clone(), val_ty.clone()],
+                            self.metadatas,
+                        )?;
                     let (receiver, _) = pop_core_receiver_and_args(call_stack, 0)?;
                     let outcome = self.run_corelib(call_stack, |ctx| {
                         dispatch_dictionary_keys_or_values(ctx, coll_type_id, is_values, receiver)
@@ -5822,6 +6137,26 @@ impl<'a, 'b> StepExec<'a, 'b> {
             }
 
             if self.state.types.get(owner_type_id)?.generic_def
+                == Some(TypeId::IEQUALITY_COMPARER_OF_T)
+                && sig.has_this
+            {
+                let (receiver, core_args) =
+                    pop_core_receiver_and_args(call_stack, sig.params.len())?;
+                let outcome = self.run_corelib(call_stack, |ctx| {
+                    dispatch_string_comparer_instance(
+                        ctx,
+                        member_ref.name,
+                        &sig,
+                        receiver,
+                        &core_args,
+                    )
+                })?;
+                if self.apply_corelib_outcome(call_stack, outcome)? {
+                    return Ok(());
+                }
+            }
+
+            if self.state.types.get(owner_type_id)?.generic_def
                 == Some(TypeId::EQUALITY_COMPARER_OF_T)
             {
                 let elem_ty = self
@@ -5832,25 +6167,53 @@ impl<'a, 'b> StepExec<'a, 'b> {
                     .first()
                     .cloned()
                     .unwrap_or(ElementType::Object);
-                let core_args = if sig.has_this {
-                    let (_receiver, args) =
+                if sig.has_this {
+                    let (receiver, core_args) =
                         pop_core_receiver_and_args(call_stack, sig.params.len())?;
-                    args
+                    if let CoreValue::ObjectRef(r) = receiver
+                        && self.state.heap.string_comparer_kind(r).is_some()
+                    {
+                        let outcome = self.run_corelib(call_stack, |ctx| {
+                            dispatch_string_comparer_instance(
+                                ctx,
+                                member_ref.name,
+                                &sig,
+                                receiver,
+                                &core_args,
+                            )
+                        })?;
+                        if self.apply_corelib_outcome(call_stack, outcome)? {
+                            return Ok(());
+                        }
+                    }
+                    let outcome = self.run_corelib(call_stack, |ctx| {
+                        dispatch_equality_comparer(
+                            ctx,
+                            owner_type_id,
+                            &elem_ty,
+                            member_ref.name,
+                            &sig,
+                            &core_args,
+                        )
+                    })?;
+                    if self.apply_corelib_outcome(call_stack, outcome)? {
+                        return Ok(());
+                    }
                 } else {
-                    pop_core_args(call_stack, sig.params.len())?
-                };
-                let outcome = self.run_corelib(call_stack, |ctx| {
-                    dispatch_equality_comparer(
-                        ctx,
-                        owner_type_id,
-                        &elem_ty,
-                        member_ref.name,
-                        &sig,
-                        &core_args,
-                    )
-                })?;
-                if self.apply_corelib_outcome(call_stack, outcome)? {
-                    return Ok(());
+                    let core_args = pop_core_args(call_stack, sig.params.len())?;
+                    let outcome = self.run_corelib(call_stack, |ctx| {
+                        dispatch_equality_comparer(
+                            ctx,
+                            owner_type_id,
+                            &elem_ty,
+                            member_ref.name,
+                            &sig,
+                            &core_args,
+                        )
+                    })?;
+                    if self.apply_corelib_outcome(call_stack, outcome)? {
+                        return Ok(());
+                    }
                 }
             }
 
@@ -5864,11 +6227,14 @@ impl<'a, 'b> StepExec<'a, 'b> {
                     .cloned()
                     .unwrap_or(ElementType::Object);
                 if member_ref.name == "GetEnumerator" && sig.params.is_empty() {
-                    let enum_type_id = self.state.types.instantiate_generic_type_by_id(
-                        TypeId::HASH_SET_ENUMERATOR,
-                        vec![elem_ty.clone()],
-                        self.metadata,
-                    )?;
+                    let enum_type_id = self
+                        .state
+                        .types
+                        .instantiate_generic_type_by_id_in_assemblies(
+                            TypeId::HASH_SET_ENUMERATOR,
+                            vec![elem_ty.clone()],
+                            self.metadatas,
+                        )?;
                     let (receiver, _) = pop_core_receiver_and_args(call_stack, 0)?;
                     let outcome = self.run_corelib(call_stack, |ctx| {
                         dispatch_collection_get_enumerator(ctx, enum_type_id, &elem_ty, receiver)
@@ -5947,11 +6313,14 @@ impl<'a, 'b> StepExec<'a, 'b> {
                     .cloned()
                     .unwrap_or(ElementType::Object);
                 if member_ref.name == "GetEnumerator" && sig.params.is_empty() {
-                    let enum_type_id = self.state.types.instantiate_generic_type_by_id(
-                        TypeId::QUEUE_ENUMERATOR,
-                        vec![elem_ty.clone()],
-                        self.metadata,
-                    )?;
+                    let enum_type_id = self
+                        .state
+                        .types
+                        .instantiate_generic_type_by_id_in_assemblies(
+                            TypeId::QUEUE_ENUMERATOR,
+                            vec![elem_ty.clone()],
+                            self.metadatas,
+                        )?;
                     let (receiver, _) = pop_core_receiver_and_args(call_stack, 0)?;
                     let outcome = self.run_corelib(call_stack, |ctx| {
                         dispatch_collection_get_enumerator(ctx, enum_type_id, &elem_ty, receiver)
@@ -5987,11 +6356,14 @@ impl<'a, 'b> StepExec<'a, 'b> {
                     .cloned()
                     .unwrap_or(ElementType::Object);
                 if member_ref.name == "GetEnumerator" && sig.params.is_empty() {
-                    let enum_type_id = self.state.types.instantiate_generic_type_by_id(
-                        TypeId::STACK_ENUMERATOR,
-                        vec![elem_ty.clone()],
-                        self.metadata,
-                    )?;
+                    let enum_type_id = self
+                        .state
+                        .types
+                        .instantiate_generic_type_by_id_in_assemblies(
+                            TypeId::STACK_ENUMERATOR,
+                            vec![elem_ty.clone()],
+                            self.metadatas,
+                        )?;
                     let (receiver, _) = pop_core_receiver_and_args(call_stack, 0)?;
                     let outcome = self.run_corelib(call_stack, |ctx| {
                         dispatch_collection_get_enumerator(ctx, enum_type_id, &elem_ty, receiver)
@@ -6028,11 +6400,14 @@ impl<'a, 'b> StepExec<'a, 'b> {
                     )
                 };
                 if member_ref.name == "GetEnumerator" && sig.params.is_empty() {
-                    let kvp_type_id = self.state.types.instantiate_generic_type_by_id(
-                        TypeId::KEY_VALUE_PAIR,
-                        vec![key_ty.clone(), val_ty.clone()],
-                        self.metadata,
-                    )?;
+                    let kvp_type_id = self
+                        .state
+                        .types
+                        .instantiate_generic_type_by_id_in_assemblies(
+                            TypeId::KEY_VALUE_PAIR,
+                            vec![key_ty.clone(), val_ty.clone()],
+                            self.metadatas,
+                        )?;
                     let (receiver, _) = pop_core_receiver_and_args(call_stack, 0)?;
                     let outcome = self.run_corelib(call_stack, |ctx| {
                         dispatch_concurrent_dict_get_enumerator(ctx, kvp_type_id, receiver)
@@ -6049,11 +6424,14 @@ impl<'a, 'b> StepExec<'a, 'b> {
                         key_ty.clone()
                     };
                     let elem_kind = self.element_type_to_array_kind(&item_ty)?;
-                    let list_type_id = self.state.types.instantiate_generic_type_by_id(
-                        TypeId::LIST,
-                        vec![item_ty],
-                        self.metadata,
-                    )?;
+                    let list_type_id = self
+                        .state
+                        .types
+                        .instantiate_generic_type_by_id_in_assemblies(
+                            TypeId::LIST,
+                            vec![item_ty],
+                            self.metadatas,
+                        )?;
                     let (receiver, _) = pop_core_receiver_and_args(call_stack, 0)?;
                     let outcome = self.run_corelib(call_stack, |ctx| {
                         dispatch_concurrent_dict_keys_or_values(
@@ -6172,11 +6550,14 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 } else {
                     TypeId::DICTIONARY_KEY_COLLECTION_ENUMERATOR
                 };
-                let enum_type_id = self.state.types.instantiate_generic_type_by_id(
-                    enum_def,
-                    gargs,
-                    self.metadata,
-                )?;
+                let enum_type_id = self
+                    .state
+                    .types
+                    .instantiate_generic_type_by_id_in_assemblies(
+                        enum_def,
+                        gargs,
+                        self.metadatas,
+                    )?;
                 let (receiver, _) = pop_core_receiver_and_args(call_stack, sig.params.len())?;
                 let outcome = self.run_corelib(call_stack, |ctx| {
                     dispatch_dictionary_projection_collection(
@@ -6214,11 +6595,14 @@ impl<'a, 'b> StepExec<'a, 'b> {
                     } else {
                         TypeId::SPAN_ENUMERATOR
                     };
-                    let enum_type_id = self.state.types.instantiate_generic_type_by_id(
-                        enum_def,
-                        vec![elem_ty.clone()],
-                        self.metadata,
-                    )?;
+                    let enum_type_id = self
+                        .state
+                        .types
+                        .instantiate_generic_type_by_id_in_assemblies(
+                            enum_def,
+                            vec![elem_ty.clone()],
+                            self.metadatas,
+                        )?;
                     let (receiver, core_args) =
                         pop_core_receiver_and_args(call_stack, sig.params.len())?;
                     let outcome = self.run_corelib(call_stack, |ctx| {
@@ -6239,11 +6623,14 @@ impl<'a, 'b> StepExec<'a, 'b> {
                         return Ok(());
                     }
                 } else {
-                    let ro_span_type_id = self.state.types.instantiate_generic_type_by_id(
-                        TypeId::READONLY_SPAN_OF_T,
-                        vec![elem_ty.clone()],
-                        self.metadata,
-                    )?;
+                    let ro_span_type_id = self
+                        .state
+                        .types
+                        .instantiate_generic_type_by_id_in_assemblies(
+                            TypeId::READONLY_SPAN_OF_T,
+                            vec![elem_ty.clone()],
+                            self.metadatas,
+                        )?;
                     let core_args = pop_core_args(call_stack, sig.params.len())?;
                     let outcome = self.run_corelib(call_stack, |ctx| {
                         dispatch_span_static(
@@ -6299,6 +6686,39 @@ impl<'a, 'b> StepExec<'a, 'b> {
                     offset,
                 )? {
                     return Ok(());
+                }
+            }
+
+            if self.state.types.get(owner_type_id)?.generic_def
+                == Some(TypeId::IEQUALITY_COMPARER_OF_T)
+                && sig.has_this
+            {
+                let (receiver, core_args) =
+                    pop_core_receiver_and_args(call_stack, sig.params.len())?;
+                if let Some(recv_ref) = receiver.as_gc_ref()
+                    && matches!(
+                        self.state.heap.get(recv_ref),
+                        Ok(HeapObject::StringComparer { .. })
+                    )
+                {
+                    let outcome = self.run_corelib(call_stack, |ctx| {
+                        dispatch_string_comparer_instance(
+                            ctx,
+                            member_ref.name,
+                            &sig,
+                            receiver,
+                            &core_args,
+                        )
+                    })?;
+                    if self.apply_corelib_outcome(call_stack, outcome)? {
+                        return Ok(());
+                    }
+                }
+                // Restore stack and fall through to user interface dispatch if not a built-in StringComparer.
+                let caller = current_frame_mut(call_stack)?;
+                caller.push(Value::from_core_value(receiver))?;
+                for a in core_args {
+                    caller.push(Value::from_core_value(a))?;
                 }
             }
 
@@ -6432,11 +6852,14 @@ impl<'a, 'b> StepExec<'a, 'b> {
                             "AsyncTaskMethodBuilder<T> missing generic type argument",
                         )
                     })?;
-                let closed_task_id = self.state.types.instantiate_generic_type_by_id(
-                    TypeId::TASK_OF_T,
-                    vec![result_ty.clone()],
-                    self.metadata,
-                )?;
+                let closed_task_id = self
+                    .state
+                    .types
+                    .instantiate_generic_type_by_id_in_assemblies(
+                        TypeId::TASK_OF_T,
+                        vec![result_ty.clone()],
+                        self.metadatas,
+                    )?;
                 let default_res = default_value_for_element_type(&result_ty);
                 if sig.has_this {
                     let (receiver, core_args) =
@@ -6587,10 +7010,110 @@ impl<'a, 'b> StepExec<'a, 'b> {
             .with_context(format!("token={token}, offset=0x{offset:04X}")));
         }
 
-        let type_ref = self.metadata.type_ref(member_ref.class.row_index())?;
+        // Cross-assembly user class/struct/interface/delegate method resolution!
+        if let Ok(owner_type_id) = self.state.types.resolve_type_token_in_assemblies(
+            asm_idx,
+            member_ref.class,
+            self.metadatas,
+        ) && self.state.types.get(owner_type_id)?.token.is_some()
+        {
+            if self
+                .state
+                .types
+                .is_subtype_of(owner_type_id, TypeId::DELEGATE)
+                && member_ref.name == "Invoke"
+            {
+                return self.invoke_delegate(call_stack, caller_pc, sig.params.len(), offset);
+            }
+            let target_method_tok = self
+                .state
+                .types
+                .find_method_on_type(owner_type_id, member_ref.name, &sig)
+                .ok_or_else(|| {
+                    ForgeError::runtime(
+                        531,
+                        format!(
+                            "cannot resolve cross-assembly MemberRef `{}` on type {owner_type_id}",
+                            member_ref.name
+                        ),
+                    )
+                    .with_context(format!("token={token}, offset=0x{offset:04X}"))
+                })?;
+
+            if !is_virtual || !sig.has_this {
+                return self.invoke_method_def(
+                    call_stack,
+                    caller_pc,
+                    target_method_tok,
+                    Vec::new(),
+                    Vec::new(),
+                    offset,
+                );
+            }
+
+            let total_args = sig.params.len() + 1;
+            let mut args = Vec::with_capacity(total_args);
+            {
+                let caller = current_frame_mut(call_stack)?;
+                for _ in 0..total_args {
+                    args.push(caller.pop()?);
+                }
+            }
+            args.reverse();
+            if let Some(ctok) = constrained_token {
+                args[0] = self.materialize_constrained_receiver(call_stack, args[0], ctok)?;
+            }
+            let Some(receiver_ref) =
+                self.expect_non_null_or_throw(call_stack, args[0], "callvirt")?
+            else {
+                return Ok(());
+            };
+            let runtime_type = self.state.heap.object_type_id(receiver_ref)?;
+            let runtime_type_args = self
+                .state
+                .types
+                .get(runtime_type)?
+                .generic_type_args
+                .clone();
+            match self
+                .state
+                .types
+                .resolve_virtual_call(runtime_type, target_method_tok)?
+            {
+                VTableTarget::MethodDef(resolved_tok) => {
+                    if call_stack.len() >= self.config.max_call_depth {
+                        return Err(ForgeError::runtime(
+                            514,
+                            format!(
+                                "maximum call depth ({}) exceeded calling {resolved_tok}",
+                                self.config.max_call_depth
+                            ),
+                        ));
+                    }
+                    let frame = self.prepare_frame_with_generics(
+                        resolved_tok,
+                        args,
+                        runtime_type_args,
+                        Vec::new(),
+                    )?;
+                    call_stack.push(frame);
+                    return Ok(());
+                }
+                VTableTarget::Intrinsic(intr) => {
+                    return self.execute_object_intrinsic(
+                        call_stack,
+                        intr,
+                        receiver_ref,
+                        &args[1..],
+                    );
+                }
+            }
+        }
+
+        let type_ref = cur_metadata.type_ref(member_ref.class.row_index())?;
         let nested_qual = if type_ref.resolution_scope.table() == Some(TableId::TypeRef) {
             Some(forge_cts::resolve_type_ref_qualified_name(
-                self.metadata,
+                cur_metadata,
                 member_ref.class,
             )?)
         } else {
@@ -7037,16 +7560,22 @@ impl<'a, 'b> StepExec<'a, 'b> {
             // `System.Net.Http.HttpClient` and `HttpContent` async methods need closed `Task<T>` TypeIds.
             if type_ref.type_namespace == "System.Net.Http" && type_ref.type_name == "HttpClient" {
                 let task_type_id = match member_ref.name {
-                    "GetStringAsync" => self.state.types.instantiate_generic_type_by_id(
-                        TypeId::TASK_OF_T,
-                        vec![ElementType::String],
-                        self.metadata,
-                    )?,
-                    "GetAsync" => self.state.types.instantiate_generic_type_by_id(
-                        TypeId::TASK_OF_T,
-                        vec![ElementType::Object],
-                        self.metadata,
-                    )?,
+                    "GetStringAsync" => self
+                        .state
+                        .types
+                        .instantiate_generic_type_by_id_in_assemblies(
+                            TypeId::TASK_OF_T,
+                            vec![ElementType::String],
+                            self.metadatas,
+                        )?,
+                    "GetAsync" => self
+                        .state
+                        .types
+                        .instantiate_generic_type_by_id_in_assemblies(
+                            TypeId::TASK_OF_T,
+                            vec![ElementType::Object],
+                            self.metadatas,
+                        )?,
                     _ => TypeId::TASK,
                 };
                 if let Some((receiver, core_args)) =
@@ -7069,11 +7598,14 @@ impl<'a, 'b> StepExec<'a, 'b> {
             }
 
             if type_ref.type_namespace == "System.Net.Http" && type_ref.type_name == "HttpContent" {
-                let task_string_id = self.state.types.instantiate_generic_type_by_id(
-                    TypeId::TASK_OF_T,
-                    vec![ElementType::String],
-                    self.metadata,
-                )?;
+                let task_string_id = self
+                    .state
+                    .types
+                    .instantiate_generic_type_by_id_in_assemblies(
+                        TypeId::TASK_OF_T,
+                        vec![ElementType::String],
+                        self.metadatas,
+                    )?;
                 if let Some((receiver, _core_args)) =
                     try_pop_core_receiver_and_args(call_stack, sig.params.len())?
                 {
@@ -7105,6 +7637,8 @@ impl<'a, 'b> StepExec<'a, 'b> {
                             | "FieldInfo"
                             | "PropertyInfo"
                             | "ICustomAttributeProvider"
+                            | "Assembly"
+                            | "AssemblyName"
                     )
             ) && let Some((receiver, core_args)) =
                 try_pop_core_receiver_and_args(call_stack, sig.params.len())?
@@ -7329,38 +7863,43 @@ impl<'a, 'b> StepExec<'a, 'b> {
                     }
                 };
                 let field_tok = MetadataToken::from_raw(field_tok_raw);
-                let rva = self.metadata.find_field_rva(field_tok)?.ok_or_else(|| {
+                let (field_asm_idx, local_field_tok) =
+                    unscope_token(field_tok, self.metadatas.len());
+                let field_md = self.metadatas[field_asm_idx];
+                let field_pe = &self.pes[field_asm_idx];
+                let rva = field_md.find_field_rva(local_field_tok)?.ok_or_else(|| {
                     ForgeError::runtime(
                         547,
                         format!("FieldRVA entry missing for RuntimeFieldHandle {field_tok}"),
                     )
                 })?;
-                let raw_data = self.pe.slice_from_rva(rva)?;
+                let raw_data = field_pe.slice_from_rva(rva)?;
                 let (elem_kind, len) = self.state.heap.array_info(arr_ref)?;
-                let field_blob_size: Option<usize> = if field_tok.table() == Some(TableId::Field) {
-                    self.metadata
-                        .field(field_tok.row_index())
-                        .ok()
-                        .and_then(|f| forge_metadata::FieldSig::parse(f.signature).ok())
-                        .and_then(|fs| match fs.field_type {
-                            ElementType::I1 | ElementType::U1 | ElementType::Boolean => Some(1),
-                            ElementType::I2 | ElementType::U2 | ElementType::Char => Some(2),
-                            ElementType::I4 | ElementType::U4 | ElementType::R4 => Some(4),
-                            ElementType::I8 | ElementType::U8 | ElementType::R8 => Some(8),
-                            ElementType::ValueType(tok) | ElementType::Class(tok)
-                                if tok.table() == Some(TableId::TypeDef) =>
-                            {
-                                self.metadata.type_def(tok.row_index()).ok().and_then(|td| {
-                                    td.type_name
-                                        .strip_prefix("__StaticArrayInitTypeSize=")
-                                        .and_then(|n| n.parse::<usize>().ok())
-                                })
-                            }
-                            _ => None,
-                        })
-                } else {
-                    None
-                };
+                let field_blob_size: Option<usize> =
+                    if local_field_tok.table() == Some(TableId::Field) {
+                        field_md
+                            .field(local_field_tok.row_index())
+                            .ok()
+                            .and_then(|f| forge_metadata::FieldSig::parse(f.signature).ok())
+                            .and_then(|fs| match fs.field_type {
+                                ElementType::I1 | ElementType::U1 | ElementType::Boolean => Some(1),
+                                ElementType::I2 | ElementType::U2 | ElementType::Char => Some(2),
+                                ElementType::I4 | ElementType::U4 | ElementType::R4 => Some(4),
+                                ElementType::I8 | ElementType::U8 | ElementType::R8 => Some(8),
+                                ElementType::ValueType(tok) | ElementType::Class(tok)
+                                    if tok.table() == Some(TableId::TypeDef) =>
+                                {
+                                    field_md.type_def(tok.row_index()).ok().and_then(|td| {
+                                        td.type_name
+                                            .strip_prefix("__StaticArrayInitTypeSize=")
+                                            .and_then(|n| n.parse::<usize>().ok())
+                                    })
+                                }
+                                _ => None,
+                            })
+                    } else {
+                        None
+                    };
                 match elem_kind {
                     ArrayElementKind::Bool => {
                         for idx in 0..len {
@@ -7496,8 +8035,13 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 return Ok(());
             }
 
-            if type_ref.type_namespace == "System"
-                && matches!(type_ref.type_name, "Type" | "Activator" | "Attribute")
+            if (type_ref.type_namespace == "System"
+                && matches!(
+                    type_ref.type_name,
+                    "Type" | "Activator" | "Attribute" | "Enum"
+                ))
+                || (type_ref.type_namespace == "System.Reflection"
+                    && type_ref.type_name == "Assembly")
             {
                 let core_args = try_pop_core_args(call_stack, sig.params.len())?;
                 let outcome = self.run_corelib_with_reflection(call_stack, |ctx, reflection| {
@@ -7523,7 +8067,7 @@ impl<'a, 'b> StepExec<'a, 'b> {
             {
                 let core_args = try_pop_core_args(call_stack, sig.params.len())?;
                 let val_arg = core_args.first().copied().unwrap_or(CoreValue::Null);
-                let metadata = self.metadata;
+                let metadata = self.metadatas[asm_idx];
                 let outcome = self.run_corelib_with_reflection(call_stack, |ctx, reflection| {
                     dispatch_json_serialize(
                         ctx,
@@ -7539,11 +8083,14 @@ impl<'a, 'b> StepExec<'a, 'b> {
             }
 
             if type_ref.type_namespace == "System" && type_ref.type_name == "MemoryExtensions" {
-                let ro_char_span_id = self.state.types.instantiate_generic_type_by_id(
-                    TypeId::READONLY_SPAN_OF_T,
-                    vec![ElementType::Char],
-                    self.metadata,
-                )?;
+                let ro_char_span_id = self
+                    .state
+                    .types
+                    .instantiate_generic_type_by_id_in_assemblies(
+                        TypeId::READONLY_SPAN_OF_T,
+                        vec![ElementType::Char],
+                        self.metadatas,
+                    )?;
                 let core_args = try_pop_core_args(call_stack, sig.params.len())?;
                 let outcome = self.run_corelib(call_stack, |ctx| {
                     dispatch_memory_extensions_static(
@@ -8009,7 +8556,8 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 desc.name.clone(),
             ));
         }
-        let row = self.metadata.method_def(token.row_index())?;
+        let (asm_idx, local_tok) = unscope_token(token, self.metadatas.len());
+        let row = self.metadatas[asm_idx].method_def(local_tok.row_index())?;
         let sig = MethodSig::parse(row.signature)?;
         Ok((sig.has_this, sig.params.len(), row.name.to_owned()))
     }
@@ -8031,13 +8579,14 @@ impl<'a, 'b> StepExec<'a, 'b> {
         call_stack: &[CallFrame],
         token: MetadataToken,
     ) -> Result<GcRef> {
-        if let Some(&existing) = self.state.interned_strings.get(&token) {
+        let asm_idx = self.current_asm_idx(call_stack);
+        if let Some(&existing) = self.state.interned_strings.get(&(asm_idx, token)) {
             return Ok(existing);
         }
         self.maybe_collect_garbage(call_stack, &[])?;
-        let decoded = self.metadata.user_string_by_token(token)?;
+        let decoded = self.metadatas[asm_idx].user_string_by_token(token)?;
         let gc_ref = self.state.heap.alloc_string(decoded)?;
-        self.state.interned_strings.insert(token, gc_ref);
+        self.state.interned_strings.insert((asm_idx, token), gc_ref);
         Ok(gc_ref)
     }
 
@@ -8379,6 +8928,7 @@ impl<'a, 'b> StepExec<'a, 'b> {
         token: MetadataToken,
         offset: usize,
     ) -> Result<()> {
+        let asm_idx = self.current_asm_idx(call_stack);
         let (val, type_args, method_args) = {
             let frame = current_frame_mut(call_stack)?;
             let val = frame.pop()?;
@@ -8388,19 +8938,23 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 frame.method_args().to_vec(),
             )
         };
-        let elem_ty = self.state.types.resolve_type_token_to_element_type(
-            token,
-            self.metadata,
-            &type_args,
-            &method_args,
-        )?;
+        let elem_ty = self
+            .state
+            .types
+            .resolve_type_token_to_element_type_in_assemblies(
+                asm_idx,
+                token,
+                self.metadatas,
+                &type_args,
+                &method_args,
+            )?;
 
         // ECMA-335 III.4.1: `box Nullable<T>` yields `null` when `!HasValue` and a boxed `T`
         // when `HasValue`!
         if let Ok(resolved_ty) = self
             .state
             .types
-            .resolve_element_type_to_type_id(&elem_ty, self.metadata)
+            .resolve_element_type_to_type_id_in_assemblies(&elem_ty, self.metadatas)
             && self.state.types.get(resolved_ty)?.generic_def == Some(TypeId::NULLABLE_OF_T)
         {
             let inner_ty = self
@@ -8474,6 +9028,7 @@ impl<'a, 'b> StepExec<'a, 'b> {
         token: MetadataToken,
         offset: usize,
     ) -> Result<()> {
+        let asm_idx = self.current_asm_idx(call_stack);
         let (val, type_args, method_args) = {
             let frame = current_frame_mut(call_stack)?;
             let val = frame.pop()?;
@@ -8483,19 +9038,23 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 frame.method_args().to_vec(),
             )
         };
-        let elem_ty = self.state.types.resolve_type_token_to_element_type(
-            token,
-            self.metadata,
-            &type_args,
-            &method_args,
-        )?;
+        let elem_ty = self
+            .state
+            .types
+            .resolve_type_token_to_element_type_in_assemblies(
+                asm_idx,
+                token,
+                self.metadatas,
+                &type_args,
+                &method_args,
+            )?;
 
         // ECMA-335 III.4.33: `unbox.any Nullable<T>` maps `null` -> `Nullable<T>(has_value=false)`
         // and boxed `T` -> `Nullable<T>(has_value=true, value)` (or throws `InvalidCastException`).
         if let Ok(resolved_ty) = self
             .state
             .types
-            .resolve_element_type_to_type_id(&elem_ty, self.metadata)
+            .resolve_element_type_to_type_id_in_assemblies(&elem_ty, self.metadatas)
             && self.state.types.get(resolved_ty)?.generic_def == Some(TypeId::NULLABLE_OF_T)
         {
             let inner_ty = self
@@ -8537,7 +9096,7 @@ impl<'a, 'b> StepExec<'a, 'b> {
                     let inner_type_id = self
                         .state
                         .types
-                        .resolve_element_type_to_type_id(&inner_ty, self.metadata)?;
+                        .resolve_element_type_to_type_id_in_assemblies(&inner_ty, self.metadatas)?;
                     let runtime_type = self.state.heap.object_type_id(obj_ref)?;
                     if runtime_type == inner_type_id {
                         let cloned =
@@ -8589,7 +9148,7 @@ impl<'a, 'b> StepExec<'a, 'b> {
                     let target_type = self
                         .state
                         .types
-                        .resolve_element_type_to_type_id(&elem_ty, self.metadata)?;
+                        .resolve_element_type_to_type_id_in_assemblies(&elem_ty, self.metadatas)?;
                     if runtime_type == target_type {
                         let cloned =
                             self.clone_value_type_if_needed(call_stack, Value::ObjectRef(obj_ref))?;
@@ -8613,7 +9172,7 @@ impl<'a, 'b> StepExec<'a, 'b> {
                     let target_type = self
                         .state
                         .types
-                        .resolve_element_type_to_type_id(&elem_ty, self.metadata)?;
+                        .resolve_element_type_to_type_id_in_assemblies(&elem_ty, self.metadatas)?;
                     if self.state.types.is_assignable_to(runtime_type, target_type) {
                         current_frame_mut(call_stack)?.push(Value::ObjectRef(obj_ref))
                     } else {
@@ -8635,22 +9194,31 @@ impl<'a, 'b> StepExec<'a, 'b> {
         token: MetadataToken,
         _offset: usize,
     ) -> Result<()> {
+        let asm_idx = self.current_asm_idx(call_stack);
         let handle_raw = match token.table() {
             Some(TableId::TypeDef | TableId::TypeRef | TableId::TypeSpec) => {
                 let (type_args, method_args) = {
                     let frame = current_frame_mut(call_stack)?;
                     (frame.type_args().to_vec(), frame.method_args().to_vec())
                 };
-                let type_id = self.state.types.resolve_type_token_in_context(
-                    token,
-                    self.metadata,
-                    &type_args,
-                    &method_args,
-                )?;
+                let type_id = self
+                    .state
+                    .types
+                    .resolve_type_token_in_context_in_assemblies(
+                        asm_idx,
+                        token,
+                        self.metadatas,
+                        &type_args,
+                        &method_args,
+                    )?;
                 self.state
                     .reflection
                     .ensure_type(&self.state.types, type_id);
                 i64::from(type_id.raw())
+            }
+            Some(TableId::Field | TableId::MethodDef) => {
+                let scoped = scope_token(asm_idx, token)?;
+                i64::from(scoped.raw())
             }
             _ => i64::from(token.raw()),
         };
@@ -8721,18 +9289,15 @@ impl<'a, 'b> StepExec<'a, 'b> {
             return Some(prim);
         }
         if let ElementType::ValueType(tok) = elem
-            && let Ok(ty_id) = self.state.types.resolve_type_token(*tok, self.metadata)
-            && matches!(
-                ty_id,
-                TypeId::DAY_OF_WEEK
-                    | TypeId::DATE_TIME_KIND
-                    | TypeId::STRING_COMPARISON
-                    | TypeId::STRING_SPLIT_OPTIONS
-                    | TypeId::MIDPOINT_ROUNDING
-                    | TypeId::JSON_VALUE_KIND
-                    | TypeId::COMPRESSION_MODE
-                    | TypeId::COMPRESSION_LEVEL
-            )
+            && let Ok(ty_id) = self
+                .state
+                .types
+                .resolve_scoped_type_token(*tok, self.metadatas)
+            && self
+                .state
+                .types
+                .get(ty_id)
+                .is_ok_and(forge_cts::TypeDescriptor::is_enum)
         {
             return Some(ty_id);
         }
@@ -8742,7 +9307,11 @@ impl<'a, 'b> StepExec<'a, 'b> {
     fn element_type_needs_value_alloc(&mut self, elem_ty: &ElementType) -> bool {
         match elem_ty {
             ElementType::ValueType(tok) => {
-                if let Ok(ty_id) = self.state.types.resolve_type_token(*tok, self.metadata) {
+                if let Ok(ty_id) = self
+                    .state
+                    .types
+                    .resolve_scoped_type_token(*tok, self.metadatas)
+                {
                     if matches!(
                         ty_id,
                         TypeId::DECIMAL
@@ -8758,8 +9327,8 @@ impl<'a, 'b> StepExec<'a, 'b> {
                     ) {
                         return true;
                     }
-                    if tok.table() == Some(TableId::TypeDef)
-                        && let Ok(desc) = self.state.types.get(ty_id)
+                    if let Ok(desc) = self.state.types.get(ty_id)
+                        && desc.token.is_some()
                         && desc.base_type == Some(TypeId::VALUE_TYPE)
                     {
                         return true;
@@ -8775,13 +9344,13 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 if let Ok(ty_id) = self
                     .state
                     .types
-                    .resolve_type_token(*generic_type, self.metadata)
+                    .resolve_scoped_type_token(*generic_type, self.metadatas)
                 {
                     if ty_id == TypeId::NULLABLE_OF_T {
                         return true;
                     }
-                    if generic_type.table() == Some(TableId::TypeDef)
-                        && let Ok(desc) = self.state.types.get(ty_id)
+                    if let Ok(desc) = self.state.types.get(ty_id)
+                        && desc.token.is_some()
                         && desc.base_type == Some(TypeId::VALUE_TYPE)
                     {
                         return true;
@@ -8834,7 +9403,19 @@ impl<'a, 'b> StepExec<'a, 'b> {
     ) -> Result<Value> {
         match elem_ty {
             ElementType::ValueType(tok) => {
-                if let Ok(type_id) = self.state.types.resolve_type_token(*tok, self.metadata) {
+                if let Ok(type_id) = self
+                    .state
+                    .types
+                    .resolve_scoped_type_token(*tok, self.metadatas)
+                {
+                    if let Ok(desc) = self.state.types.get(type_id)
+                        && desc.is_enum()
+                    {
+                        return Ok(match desc.enum_underlying_type {
+                            Some(ElementType::I8 | ElementType::U8) => Value::I64(0),
+                            _ => Value::I32(0),
+                        });
+                    }
                     match type_id {
                         TypeId::DECIMAL => {
                             let r = self.state.heap.alloc_decimal(0, 0, 0, 0)?;
@@ -8920,7 +9501,7 @@ impl<'a, 'b> StepExec<'a, 'b> {
                         | TypeId::COMPRESSION_LEVEL => {
                             return Ok(Value::I32(0));
                         }
-                        _ if tok.table() == Some(TableId::TypeDef)
+                        _ if self.state.types.get(type_id)?.token.is_some()
                             && self.state.types.get(type_id)?.base_type
                                 == Some(TypeId::VALUE_TYPE) =>
                         {
@@ -8940,13 +9521,16 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 if let Ok(def_id) = self
                     .state
                     .types
-                    .resolve_type_token(*generic_type, self.metadata)
+                    .resolve_scoped_type_token(*generic_type, self.metadatas)
                 {
                     if def_id == TypeId::NULLABLE_OF_T {
                         let closed_id = self
                             .state
                             .types
-                            .resolve_element_type_to_type_id(elem_ty, self.metadata)?;
+                            .resolve_element_type_to_type_id_in_assemblies(
+                                elem_ty,
+                                self.metadatas,
+                            )?;
                         let inner_ty = type_args.first().cloned().unwrap_or(ElementType::Object);
                         let def_inner = default_value_for_element_type(&inner_ty);
                         let r = self
@@ -8957,11 +9541,14 @@ impl<'a, 'b> StepExec<'a, 'b> {
                     }
                     if def_id == TypeId::VALUE_TASK_OF_T {
                         let inner_ty = type_args.first().cloned().unwrap_or(ElementType::Object);
-                        let closed_task_id = self.state.types.instantiate_generic_type_by_id(
-                            TypeId::TASK_OF_T,
-                            vec![inner_ty.clone()],
-                            self.metadata,
-                        )?;
+                        let closed_task_id = self
+                            .state
+                            .types
+                            .instantiate_generic_type_by_id_in_assemblies(
+                                TypeId::TASK_OF_T,
+                                vec![inner_ty.clone()],
+                                self.metadatas,
+                            )?;
                         let def_inner = default_value_for_element_type(&inner_ty);
                         let r = self.state.heap.alloc_task(
                             closed_task_id,
@@ -8971,11 +9558,14 @@ impl<'a, 'b> StepExec<'a, 'b> {
                         )?;
                         return Ok(Value::ObjectRef(r));
                     }
-                    if generic_type.table() == Some(TableId::TypeDef) {
+                    if self.state.types.get(def_id)?.token.is_some() {
                         let closed_id = self
                             .state
                             .types
-                            .resolve_element_type_to_type_id(elem_ty, self.metadata)?;
+                            .resolve_element_type_to_type_id_in_assemblies(
+                                elem_ty,
+                                self.metadatas,
+                            )?;
                         if self.state.types.get(closed_id)?.base_type == Some(TypeId::VALUE_TYPE) {
                             let fields =
                                 self.alloc_default_fields_for_type(closed_id, depth + 1)?;
@@ -9669,6 +10259,7 @@ impl<'a, 'b> StepExec<'a, 'b> {
         token: MetadataToken,
         offset: usize,
     ) -> Result<()> {
+        let asm_idx = self.current_asm_idx(call_stack);
         let (addr, type_args, method_args) = {
             let frame = current_frame_mut(call_stack)?;
             let addr = frame.pop()?;
@@ -9678,12 +10269,16 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 frame.method_args().to_vec(),
             )
         };
-        let elem_ty = self.state.types.resolve_type_token_to_element_type(
-            token,
-            self.metadata,
-            &type_args,
-            &method_args,
-        )?;
+        let elem_ty = self
+            .state
+            .types
+            .resolve_type_token_to_element_type_in_assemblies(
+                asm_idx,
+                token,
+                self.metadatas,
+                &type_args,
+                &method_args,
+            )?;
         let default_val = self.default_value_for_element_type_alloc(&elem_ty)?;
         self.write_managed_address(call_stack, addr, default_val, offset)
     }
@@ -9694,26 +10289,31 @@ impl<'a, 'b> StepExec<'a, 'b> {
         token: MetadataToken,
         offset: usize,
     ) -> Result<ResolvedMethodTarget> {
+        let asm_idx = self.current_asm_idx(call_stack);
         match token.table() {
             Some(TableId::MethodDef) => Ok(ResolvedMethodTarget {
-                method_token: token,
+                method_token: scope_token(asm_idx, token)?,
                 type_args: Vec::new(),
                 method_args: Vec::new(),
             }),
             Some(TableId::MethodSpec) => self.resolve_method_spec(call_stack, token, offset),
             Some(TableId::MemberRef) => {
-                let member_ref = self.metadata.member_ref(token.row_index())?;
+                let member_ref = self.metadatas[asm_idx].member_ref(token.row_index())?;
                 let sig = MethodSig::parse(member_ref.signature)?;
                 let (cur_type_args, cur_method_args) = call_stack.last().map_or_else(
                     || (Vec::new(), Vec::new()),
                     |f| (f.type_args().to_vec(), f.method_args().to_vec()),
                 );
-                let owner_id = self.state.types.resolve_type_token_in_context(
-                    member_ref.class,
-                    self.metadata,
-                    &cur_type_args,
-                    &cur_method_args,
-                )?;
+                let owner_id = self
+                    .state
+                    .types
+                    .resolve_type_token_in_context_in_assemblies(
+                        asm_idx,
+                        member_ref.class,
+                        self.metadatas,
+                        &cur_type_args,
+                        &cur_method_args,
+                    )?;
                 let method_token = self
                     .state
                     .types
@@ -9749,7 +10349,8 @@ impl<'a, 'b> StepExec<'a, 'b> {
         token: MetadataToken,
         offset: usize,
     ) -> Result<ResolvedMethodTarget> {
-        let row = self.metadata.method_spec(token.row_index())?;
+        let asm_idx = self.current_asm_idx(call_stack);
+        let row = self.metadatas[asm_idx].method_spec(token.row_index())?;
         let ms_sig = MethodSpecSig::parse(row.instantiation)?;
         let (cur_type_args, cur_method_args) = call_stack.last().map_or_else(
             || (Vec::new(), Vec::new()),
@@ -9757,8 +10358,12 @@ impl<'a, 'b> StepExec<'a, 'b> {
         );
         let mut callee_method_args = Vec::with_capacity(ms_sig.type_args.len());
         for arg in &ms_sig.type_args {
+            let canon = self
+                .state
+                .types
+                .canonicalize_element_type(asm_idx, arg, self.metadatas)?;
             callee_method_args.push(substitute_element_type(
-                arg,
+                &canon,
                 &cur_type_args,
                 &cur_method_args,
             )?);
@@ -9766,7 +10371,7 @@ impl<'a, 'b> StepExec<'a, 'b> {
 
         match row.method.table() {
             Some(TableId::MethodDef) => Ok(ResolvedMethodTarget {
-                method_token: row.method,
+                method_token: scope_token(asm_idx, row.method)?,
                 type_args: Vec::new(),
                 method_args: callee_method_args,
             }),
@@ -9892,10 +10497,12 @@ impl<'a, 'b> StepExec<'a, 'b> {
             local_defaults.push(self.default_value_for_element_type_alloc(&sub_ty)?);
         }
 
-        let resolved_clauses = resolve_clauses(
+        let (callee_asm_idx, _) = unscope_token(token, self.metadatas.len());
+        let resolved_clauses = resolve_clauses_in_assemblies(
+            callee_asm_idx,
             &compiled.exception_clauses,
             &mut self.state.types,
-            self.metadata,
+            self.metadatas,
             &type_args,
             &method_args,
         )?;
@@ -9916,7 +10523,7 @@ impl<'a, 'b> StepExec<'a, 'b> {
     }
 
     fn ensure_compiled(&mut self, token: MetadataToken) -> Result<&CompiledMethod> {
-        self.state.ensure_compiled(self.pe, self.metadata, token)
+        self.state.ensure_compiled(self.pes, self.metadatas, token)
     }
 
     fn execute_thread_newobj(
@@ -10259,11 +10866,13 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 inspect_cancellation_token(&self.state.heap, ct_val.to_core_value()?)?;
             if is_canceled {
                 let closed_task_id = if let Some(ref res_ty) = result_type {
-                    self.state.types.instantiate_generic_type_by_id(
-                        TypeId::TASK_OF_T,
-                        vec![res_ty.clone()],
-                        self.metadata,
-                    )?
+                    self.state
+                        .types
+                        .instantiate_generic_type_by_id_in_assemblies(
+                            TypeId::TASK_OF_T,
+                            vec![res_ty.clone()],
+                            self.metadatas,
+                        )?
                 } else {
                     TypeId::TASK
                 };
@@ -10316,7 +10925,7 @@ impl<'a, 'b> StepExec<'a, 'b> {
                     let is_task_of_t = self
                         .state
                         .types
-                        .resolve_type_token(*generic_type, self.metadata)
+                        .resolve_scoped_type_token(*generic_type, self.metadatas)
                         .ok()
                         == Some(TypeId::TASK_OF_T);
                     is_task_of_t && delegate_ret_ty != res_ty
@@ -10327,11 +10936,14 @@ impl<'a, 'b> StepExec<'a, 'b> {
         };
 
         let (closed_task_id, default_res) = if let Some(ref res_ty) = result_type {
-            let closed = self.state.types.instantiate_generic_type_by_id(
-                TypeId::TASK_OF_T,
-                vec![res_ty.clone()],
-                self.metadata,
-            )?;
+            let closed = self
+                .state
+                .types
+                .instantiate_generic_type_by_id_in_assemblies(
+                    TypeId::TASK_OF_T,
+                    vec![res_ty.clone()],
+                    self.metadatas,
+                )?;
             (closed, default_value_for_element_type(res_ty))
         } else {
             (TypeId::TASK, ManagedValue::Null)
@@ -10460,11 +11072,13 @@ impl<'a, 'b> StepExec<'a, 'b> {
         }
 
         let closed_task_id = if let Some(ref elem_ty) = result_element_type {
-            self.state.types.instantiate_generic_type_by_id(
-                TypeId::TASK_OF_T,
-                vec![ElementType::SzArray(Box::new(elem_ty.clone()))],
-                self.metadata,
-            )?
+            self.state
+                .types
+                .instantiate_generic_type_by_id_in_assemblies(
+                    TypeId::TASK_OF_T,
+                    vec![ElementType::SzArray(Box::new(elem_ty.clone()))],
+                    self.metadatas,
+                )?
         } else {
             TypeId::TASK
         };
@@ -10484,7 +11098,7 @@ impl<'a, 'b> StepExec<'a, 'b> {
         if !any_pending {
             settle_when_all_locked(
                 self.state,
-                self.metadata,
+                self.metadatas,
                 combined_task_ref,
                 &input_tasks,
                 result_element_type.as_ref(),
@@ -10625,7 +11239,7 @@ impl<'a, 'b> StepExec<'a, 'b> {
         iface_def: TypeId,
         method_name: &str,
         sig: &MethodSig,
-        constrained_token: Option<MetadataToken>,
+        constrained_token: Option<(usize, MetadataToken)>,
         offset: usize,
     ) -> Result<bool> {
         if !sig.has_this || !sig.params.is_empty() {
@@ -11044,7 +11658,7 @@ impl<'a, 'b> StepExec<'a, 'b> {
         let action = {
             let mut host = EngineLinqHost {
                 state: self.state,
-                metadata: self.metadata,
+                metadatas: self.metadatas,
             };
             drive_linq_task(&mut host, task, start)?
         };
@@ -11439,11 +12053,18 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 current_frame_mut(call_stack)?.push(Value::ObjectRef(seq))?;
                 return Ok(true);
             }
-            ("Distinct", 1) => {
+            ("Distinct", 1 | 2) => {
+                let comparer = args.get(1).and_then(|v| match *v {
+                    Value::ObjectRef(r) => Some(r),
+                    _ => None,
+                });
                 self.maybe_collect_garbage(call_stack, &extra_roots)?;
                 let seq = self.state.heap.alloc_linq_sequence(
                     TypeId::LINQ_SEQUENCE,
-                    LinqSequenceKind::Distinct { source: source_ref },
+                    LinqSequenceKind::Distinct {
+                        source: source_ref,
+                        comparer,
+                    },
                 )?;
                 current_frame_mut(call_stack)?.push(Value::ObjectRef(seq))?;
                 return Ok(true);
@@ -11556,11 +12177,14 @@ impl<'a, 'b> StepExec<'a, 'b> {
 
         let terminal_state = match (method_name, param_count) {
             ("ToList", 1) => {
-                let list_type_id = self.state.types.instantiate_generic_type_by_id(
-                    TypeId::LIST,
-                    vec![elem_ty.clone()],
-                    self.metadata,
-                )?;
+                let list_type_id = self
+                    .state
+                    .types
+                    .instantiate_generic_type_by_id_in_assemblies(
+                        TypeId::LIST,
+                        vec![elem_ty.clone()],
+                        self.metadatas,
+                    )?;
                 let elem_kind = self.element_type_to_array_kind(&elem_ty)?;
                 TerminalState::ToList {
                     list_type_id,
@@ -11577,21 +12201,29 @@ impl<'a, 'b> StepExec<'a, 'b> {
                     items: Vec::new(),
                 }
             }
-            ("ToHashSet", 1) => {
-                let set_type_id = self.state.types.instantiate_generic_type_by_id(
-                    TypeId::HASH_SET,
-                    vec![elem_ty.clone()],
-                    self.metadata,
-                )?;
+            ("ToHashSet", 1 | 2) => {
+                let comparer = args.get(1).and_then(|v| match *v {
+                    Value::ObjectRef(r) => Some(r),
+                    _ => None,
+                });
+                let set_type_id = self
+                    .state
+                    .types
+                    .instantiate_generic_type_by_id_in_assemblies(
+                        TypeId::HASH_SET,
+                        vec![elem_ty.clone()],
+                        self.metadatas,
+                    )?;
                 let elem_kind = self.element_type_to_array_kind(&elem_ty)?;
                 TerminalState::ToHashSet {
                     set_type_id,
                     elem_type: elem_ty,
                     elem_kind,
+                    comparer,
                     items: Vec::new(),
                 }
             }
-            ("ToDictionary", 2 | 3) => {
+            ("ToDictionary", 2..=4) => {
                 let key_sel = match require_delegate(args[1], "keySelector") {
                     Ok(r) => r,
                     Err(msg) => {
@@ -11603,7 +12235,11 @@ impl<'a, 'b> StepExec<'a, 'b> {
                         return Ok(true);
                     }
                 };
-                let elem_sel = if param_count == 3 {
+                // Distinguish 3-arg `(source, keySel, IEqualityComparer<TKey>)` (`method_args.len() == 2`)
+                // from `(source, keySel, elementSelector)` (`method_args.len() == 3`), and handle
+                // 4-arg `(source, keySel, elementSelector, IEqualityComparer<TKey>)`.
+                let has_elem_sel = param_count == 4 || (param_count == 3 && method_args.len() >= 3);
+                let elem_sel = if has_elem_sel {
                     match require_delegate(args[2], "elementSelector") {
                         Ok(r) => Some(r),
                         Err(msg) => {
@@ -11618,23 +12254,40 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 } else {
                     None
                 };
+                let comparer = if param_count == 4 {
+                    match args[3] {
+                        Value::ObjectRef(r) => Some(r),
+                        _ => None,
+                    }
+                } else if param_count == 3 && !has_elem_sel {
+                    match args[2] {
+                        Value::ObjectRef(r) => Some(r),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
                 let key_ty = method_args.get(1).cloned().unwrap_or(ElementType::Object);
-                let val_ty = if param_count == 3 {
+                let val_ty = if has_elem_sel {
                     method_args.get(2).cloned().unwrap_or(ElementType::Object)
                 } else {
                     elem_ty
                 };
-                let dict_type_id = self.state.types.instantiate_generic_type_by_id(
-                    TypeId::DICTIONARY,
-                    vec![key_ty.clone(), val_ty.clone()],
-                    self.metadata,
-                )?;
+                let dict_type_id = self
+                    .state
+                    .types
+                    .instantiate_generic_type_by_id_in_assemblies(
+                        TypeId::DICTIONARY,
+                        vec![key_ty.clone(), val_ty.clone()],
+                        self.metadatas,
+                    )?;
                 TerminalState::ToDictionary {
                     dict_type_id,
                     key_type: key_ty,
                     val_type: val_ty,
                     key_selector: key_sel,
                     elem_selector: elem_sel,
+                    comparer,
                     entries: Vec::new(),
                 }
             }
@@ -11797,7 +12450,8 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 } else {
                     None
                 };
-                let Some(kind) = numeric_kind_from_element(&sig.return_type) else {
+                let asm_idx = self.current_asm_idx(call_stack);
+                let Some(kind) = self.numeric_kind_from_element(asm_idx, &sig.return_type) else {
                     return Ok(false);
                 };
                 TerminalState::Sum {
@@ -11806,6 +12460,7 @@ impl<'a, 'b> StepExec<'a, 'b> {
                     acc_i32: 0,
                     acc_i64: 0,
                     acc_f64_bits: 0.0f64.to_bits(),
+                    acc_decimal: ForgeDecimal::from_i32(0),
                 }
             }
             ("Average", 1 | 2) => {
@@ -11824,7 +12479,8 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 } else {
                     None
                 };
-                let Some(kind) = detect_average_numeric_kind(sig) else {
+                let asm_idx = self.current_asm_idx(call_stack);
+                let Some(kind) = self.detect_average_numeric_kind(asm_idx, sig) else {
                     return Ok(false);
                 };
                 TerminalState::Average {
@@ -11832,6 +12488,7 @@ impl<'a, 'b> StepExec<'a, 'b> {
                     selector,
                     sum_i64: 0,
                     sum_f64_bits: 0.0f64.to_bits(),
+                    sum_decimal: ForgeDecimal::from_i32(0),
                     count: 0,
                 }
             }
@@ -11926,6 +12583,45 @@ impl<'a, 'b> StepExec<'a, 'b> {
         )?;
         Ok(true)
     }
+
+    fn numeric_kind_from_element(&self, asm_idx: usize, ty: &ElementType) -> Option<NumericKind> {
+        match ty {
+            ElementType::I4 => Some(NumericKind::I32),
+            ElementType::I8 => Some(NumericKind::I64),
+            ElementType::R4 => Some(NumericKind::F32),
+            ElementType::R8 => Some(NumericKind::F64),
+            ElementType::ValueType(tok) => {
+                if self
+                    .state
+                    .types
+                    .resolve_type_token_in_assemblies(asm_idx, *tok, self.metadatas)
+                    .ok()
+                    == Some(TypeId::DECIMAL)
+                {
+                    Some(NumericKind::Decimal)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn detect_average_numeric_kind(&self, asm_idx: usize, sig: &MethodSig) -> Option<NumericKind> {
+        if sig.params.len() == 2 {
+            if let ElementType::GenericInst { type_args, .. } = &sig.params[1]
+                && let Some(ret) = type_args.last()
+            {
+                return self.numeric_kind_from_element(asm_idx, ret);
+            }
+        } else if sig.params.len() == 1
+            && let ElementType::GenericInst { type_args, .. } = &sig.params[0]
+            && let Some(elem) = type_args.first()
+        {
+            return self.numeric_kind_from_element(asm_idx, elem);
+        }
+        self.numeric_kind_from_element(asm_idx, &sig.return_type)
+    }
 }
 
 fn is_indexed_func_param(param: &ElementType) -> bool {
@@ -11970,32 +12666,6 @@ fn parse_predicate_and_default(
     }
 }
 
-const fn numeric_kind_from_element(ty: &ElementType) -> Option<NumericKind> {
-    match ty {
-        ElementType::I4 => Some(NumericKind::I32),
-        ElementType::I8 => Some(NumericKind::I64),
-        ElementType::R4 => Some(NumericKind::F32),
-        ElementType::R8 => Some(NumericKind::F64),
-        _ => None,
-    }
-}
-
-fn detect_average_numeric_kind(sig: &MethodSig) -> Option<NumericKind> {
-    if sig.params.len() == 2 {
-        if let ElementType::GenericInst { type_args, .. } = &sig.params[1]
-            && let Some(ret) = type_args.last()
-        {
-            return numeric_kind_from_element(ret);
-        }
-    } else if sig.params.len() == 1
-        && let ElementType::GenericInst { type_args, .. } = &sig.params[0]
-        && let Some(elem) = type_args.first()
-    {
-        return numeric_kind_from_element(elem);
-    }
-    numeric_kind_from_element(&sig.return_type)
-}
-
 const fn is_value_type_element(ty: &ElementType) -> bool {
     matches!(
         ty,
@@ -12023,7 +12693,7 @@ const fn is_value_type_element(ty: &ElementType) -> bool {
 
 struct EngineLinqHost<'a, 'b> {
     state: &'b mut SharedRuntimeState,
-    metadata: &'a Metadata<'a>,
+    metadatas: &'b [&'b Metadata<'a>],
 }
 
 impl LinqDriverHost for EngineLinqHost<'_, '_> {
@@ -12038,22 +12708,38 @@ impl LinqDriverHost for EngineLinqHost<'_, '_> {
     ) -> Result<String> {
         match value {
             ManagedValue::Null => Ok(String::new()),
-            ManagedValue::I32(v) => match elem_type {
-                ElementType::Boolean => Ok(String::from(if v != 0 { "True" } else { "False" })),
-                ElementType::Char => {
-                    let ch = char::from_u32(u32::from(u16::try_from(v & 0xFFFF).unwrap_or(0)))
-                        .unwrap_or(char::REPLACEMENT_CHARACTER);
-                    Ok(ch.to_string())
+            ManagedValue::I32(v) => {
+                if let ElementType::ValueType(tok) = elem_type
+                    && let Ok(desc) = self.state.types.resolve_type_def(*tok)
+                    && desc.is_enum()
+                {
+                    return Ok(self.state.types.format_enum_value(desc.id, i64::from(v)));
                 }
-                ElementType::U1 | ElementType::U2 | ElementType::U4 => {
-                    Ok(v.cast_unsigned().to_string())
+                match elem_type {
+                    ElementType::Boolean => Ok(String::from(if v != 0 { "True" } else { "False" })),
+                    ElementType::Char => {
+                        let ch = char::from_u32(u32::from(u16::try_from(v & 0xFFFF).unwrap_or(0)))
+                            .unwrap_or(char::REPLACEMENT_CHARACTER);
+                        Ok(ch.to_string())
+                    }
+                    ElementType::U1 | ElementType::U2 | ElementType::U4 => {
+                        Ok(v.cast_unsigned().to_string())
+                    }
+                    _ => Ok(v.to_string()),
                 }
-                _ => Ok(v.to_string()),
-            },
-            ManagedValue::I64(v) => match elem_type {
-                ElementType::U8 | ElementType::UIntPtr => Ok(v.cast_unsigned().to_string()),
-                _ => Ok(v.to_string()),
-            },
+            }
+            ManagedValue::I64(v) => {
+                if let ElementType::ValueType(tok) = elem_type
+                    && let Ok(desc) = self.state.types.resolve_type_def(*tok)
+                    && desc.is_enum()
+                {
+                    return Ok(self.state.types.format_enum_value(desc.id, v));
+                }
+                match elem_type {
+                    ElementType::U8 | ElementType::UIntPtr => Ok(v.cast_unsigned().to_string()),
+                    _ => Ok(v.to_string()),
+                }
+            }
             ManagedValue::F32(b) => Ok(forge_corelib::format_f32_invariant(f32::from_bits(b))),
             ManagedValue::F64(b) => Ok(forge_corelib::format_f64_invariant(f64::from_bits(b))),
             ManagedValue::Bool(b) => Ok(String::from(if b { "True" } else { "False" })),
@@ -12068,7 +12754,23 @@ impl LinqDriverHost for EngineLinqHost<'_, '_> {
                 HeapObject::DateTime { ticks, kind } => Ok(format_datetime(ticks, kind, None)),
                 HeapObject::TimeSpan { ticks } => Ok(format_timespan(ticks)),
                 HeapObject::Guid { bytes } => Ok(format_guid(bytes, None).unwrap_or_default()),
-                HeapObject::Boxed { type_id, value } => Ok(format_boxed_value(type_id, value)),
+                HeapObject::Boxed { type_id, value } => {
+                    if self
+                        .state
+                        .types
+                        .get(type_id)
+                        .is_ok_and(forge_cts::TypeDescriptor::is_enum)
+                    {
+                        let raw = match value {
+                            ManagedValue::I32(v) => i64::from(v),
+                            ManagedValue::I64(v) => v,
+                            ManagedValue::Bool(b) => i64::from(b),
+                            _ => 0,
+                        };
+                        return Ok(self.state.types.format_enum_value(type_id, raw));
+                    }
+                    Ok(format_boxed_value(type_id, value))
+                }
                 HeapObject::Nullable {
                     has_value,
                     value,
@@ -12120,11 +12822,13 @@ impl LinqDriverHost for EngineLinqHost<'_, '_> {
             .clone();
         let key_ty = gargs.first().cloned().unwrap_or(ElementType::Object);
         let val_ty = gargs.get(1).cloned().unwrap_or(ElementType::Object);
-        self.state.types.instantiate_generic_type_by_id(
-            TypeId::KEY_VALUE_PAIR,
-            vec![key_ty, val_ty],
-            self.metadata,
-        )
+        self.state
+            .types
+            .instantiate_generic_type_by_id_in_assemblies(
+                TypeId::KEY_VALUE_PAIR,
+                vec![key_ty, val_ty],
+                self.metadatas,
+            )
     }
 
     fn has_managed_dispose(&self, instance_ref: GcRef) -> bool {
@@ -12206,9 +12910,9 @@ fn extract_nullable_object_ref(
     }
 }
 
-fn element_type_to_array_kind_in_table(
+pub(super) fn element_type_to_array_kind_in_table_multi(
     types: &mut TypeTable,
-    metadata: &Metadata<'_>,
+    metadatas: &[&Metadata<'_>],
     elem_ty: &ElementType,
 ) -> Result<ArrayElementKind> {
     match elem_ty {
@@ -12229,7 +12933,15 @@ fn element_type_to_array_kind_in_table(
         ElementType::Object => Ok(ArrayElementKind::Object(TypeId::OBJECT)),
         ElementType::SzArray(_) => Ok(ArrayElementKind::Object(TypeId::ARRAY)),
         ElementType::Class(_) | ElementType::ValueType(_) | ElementType::GenericInst { .. } => {
-            let id = types.resolve_element_type_to_type_id(elem_ty, metadata)?;
+            let id = types.resolve_element_type_to_type_id_in_assemblies(elem_ty, metadatas)?;
+            if let Ok(desc) = types.get(id)
+                && desc.is_enum()
+            {
+                return Ok(match desc.enum_underlying_type {
+                    Some(ElementType::I8 | ElementType::U8) => ArrayElementKind::I64,
+                    _ => ArrayElementKind::I32,
+                });
+            }
             Ok(ArrayElementKind::Object(id))
         }
         other => Err(ForgeError::runtime(
@@ -12287,16 +12999,20 @@ fn resolve_compiled_static_fields(
 fn compile_method_body(
     pe: &PeImage<'_>,
     metadata: &Metadata<'_>,
-    token: MetadataToken,
+    scoped_token: MetadataToken,
+    local_token: MetadataToken,
+    asm_idx: usize,
+    types: &TypeTable,
+    metadatas: &[&Metadata<'_>],
 ) -> Result<CompiledMethod> {
-    if token.table() != Some(TableId::MethodDef) || token.is_null() {
+    if local_token.table() != Some(TableId::MethodDef) || local_token.is_null() {
         return Err(ForgeError::runtime(
             537,
-            format!("expected non-null MethodDef token, got {token}"),
+            format!("expected non-null MethodDef token, got {scoped_token}"),
         ));
     }
 
-    let row = metadata.method_def(token.row_index())?;
+    let row = metadata.method_def(local_token.row_index())?;
     if row.rva == 0 {
         return Err(ForgeError::runtime(
             538,
@@ -12305,10 +13021,15 @@ fn compile_method_body(
                 row.name
             ),
         )
-        .with_context(format!("token={token}")));
+        .with_context(format!("token={scoped_token}")));
     }
 
-    let signature = MethodSig::parse(row.signature)?;
+    let mut signature = MethodSig::parse(row.signature)?;
+    signature.return_type =
+        types.canonicalize_element_type(asm_idx, &signature.return_type, metadatas)?;
+    for p in &mut signature.params {
+        *p = types.canonicalize_element_type(asm_idx, p, metadatas)?;
+    }
     let body = metadata.method_body(pe, row.rva)?;
     let decoded = CilDecoder::decode_all(body.code)?;
 
@@ -12331,7 +13052,7 @@ fn compile_method_body(
                             row.name, inst.offset
                         ),
                     )
-                    .with_context(format!("token={token}"))
+                    .with_context(format!("token={scoped_token}"))
                     .with_source(err)
                 })?
                 .ok_or_else(|| {
@@ -12346,7 +13067,7 @@ fn compile_method_body(
                         row.name
                     ),
                 )
-                .with_context(format!("token={token}, offset=0x{:04X}", inst.offset))
+                .with_context(format!("token={scoped_token}, offset=0x{:04X}", inst.offset))
             })?;
             Some(target_idx)
         } else {
@@ -12362,7 +13083,7 @@ fn compile_method_body(
                         row.name, inst.offset
                     ),
                 )
-                .with_context(format!("token={token}"))
+                .with_context(format!("token={scoped_token}"))
                 .with_source(err)
             })?;
             let start = switch_targets.len();
@@ -12375,7 +13096,7 @@ fn compile_method_body(
                             row.name
                         ),
                     )
-                    .with_context(format!("token={token}, offset=0x{:04X}", inst.offset))
+                    .with_context(format!("token={scoped_token}, offset=0x{:04X}", inst.offset))
                 })?;
                 switch_targets.push(target_idx);
             }
@@ -12403,14 +13124,19 @@ fn compile_method_body(
                     row.name, body.local_var_sig_token
                 ),
             )
-            .with_context(format!("token={token}")));
+            .with_context(format!("token={scoped_token}")));
         }
         let stand_alone = metadata.stand_alone_sig(body.local_var_sig_token.row_index())?;
-        LocalVarSig::parse(stand_alone.signature)?.locals
+        let raw_locals = LocalVarSig::parse(stand_alone.signature)?.locals;
+        let mut canon_locals = Vec::with_capacity(raw_locals.len());
+        for ty in &raw_locals {
+            canon_locals.push(types.canonicalize_element_type(asm_idx, ty, metadatas)?);
+        }
+        canon_locals
     };
 
     Ok(CompiledMethod {
-        token,
+        token: scoped_token,
         name: row.name.to_owned(),
         signature,
         max_stack: usize::from(body.max_stack),
@@ -12453,7 +13179,7 @@ struct InterpreterCoreHost<'a> {
     call_stack: &'a mut [CallFrame],
     types: &'a TypeTable,
     statics: &'a mut StaticStorage,
-    interned_strings: &'a HashMap<MetadataToken, GcRef>,
+    interned_strings: &'a HashMap<(usize, MetadataToken), GcRef>,
     interned_types: &'a mut HashMap<TypeId, GcRef>,
     thread_objects: &'a HashMap<ManagedThreadId, GcRef>,
     pinned_worker_roots: &'a HashMap<ManagedThreadId, Vec<GcRef>>,
@@ -12621,6 +13347,21 @@ impl CoreLibHost for InterpreterCoreHost<'_> {
         let rt_ref = heap.alloc_runtime_type(type_id, full_name)?;
         self.interned_types.insert(type_id, rt_ref);
         Ok(rt_ref)
+    }
+
+    fn current_assembly_index(&self) -> usize {
+        self.call_stack.last().map_or(0, |frame| {
+            unscope_token(frame.method_token(), self.types.assembly_count()).0
+        })
+    }
+
+    fn calling_assembly_index(&self) -> usize {
+        if self.call_stack.len() >= 2 {
+            let caller = &self.call_stack[self.call_stack.len() - 2];
+            unscope_token(caller.method_token(), self.types.assembly_count()).0
+        } else {
+            self.current_assembly_index()
+        }
     }
 }
 

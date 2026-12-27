@@ -185,24 +185,28 @@ fn normalize_class_token(
     metadata: Option<&Metadata<'_>>,
     resolve_def: &dyn Fn(MetadataToken) -> Option<TypeId>,
 ) -> NormalizedType {
-    if !is_value_type {
-        if let Some(id) = resolve_def(tok) {
-            return match id {
-                TypeId::OBJECT => NormalizedType::Object,
-                TypeId::STRING => NormalizedType::String,
-                other => NormalizedType::Type(other),
-            };
-        }
-        if tok.table() == Some(TableId::TypeRef)
-            && let Some(md) = metadata
-            && let Ok(tr) = md.type_ref(tok.row_index())
-        {
-            match (tr.type_namespace, tr.type_name) {
-                ("System", "Object") => return NormalizedType::Object,
-                ("System", "String") => return NormalizedType::String,
-                ("System", "Array") => return NormalizedType::Type(TypeId::ARRAY),
-                _ => {}
-            }
+    if let Some(id) = resolve_def(tok) {
+        return match id {
+            TypeId::OBJECT => NormalizedType::Object,
+            TypeId::STRING => NormalizedType::String,
+            other => NormalizedType::Type(other),
+        };
+    }
+    if tok.table() == Some(TableId::TypeRef)
+        && let Some(md) = metadata
+        && let Ok(tr) = md.type_ref(tok.row_index())
+    {
+        match (tr.type_namespace, tr.type_name) {
+            ("System", "Object") => return NormalizedType::Object,
+            ("System", "String") => return NormalizedType::String,
+            ("System", "Array") => return NormalizedType::Type(TypeId::ARRAY),
+            ("System", "Enum") => return NormalizedType::Type(TypeId::ENUM),
+            ("System", "ValueType") => return NormalizedType::Type(TypeId::VALUE_TYPE),
+            ("System", "Decimal") => return NormalizedType::Type(TypeId::DECIMAL),
+            ("System", "DateTime") => return NormalizedType::Type(TypeId::DATE_TIME),
+            ("System", "TimeSpan") => return NormalizedType::Type(TypeId::TIME_SPAN),
+            ("System", "Guid") => return NormalizedType::Type(TypeId::GUID),
+            _ => {}
         }
     }
     NormalizedType::ExternalToken {

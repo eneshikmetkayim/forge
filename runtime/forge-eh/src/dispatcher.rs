@@ -71,12 +71,35 @@ pub fn resolve_clauses(
     type_args: &[ElementType],
     method_args: &[ElementType],
 ) -> Result<Vec<ResolvedClause>> {
+    resolve_clauses_in_assemblies(0, clauses, types, &[metadata], type_args, method_args)
+}
+
+/// Multi-assembly variant of [`resolve_clauses`] resolving `Catch` type tokens from
+/// `assemblies[asm_idx]` across all loaded user assemblies.
+///
+/// # Errors
+///
+/// Returns a [`forge_foundation::ForgeError`] if a `Catch` clause references an unknown or
+/// unresolvable type token.
+pub fn resolve_clauses_in_assemblies(
+    asm_idx: usize,
+    clauses: &[ExceptionClause],
+    types: &mut TypeTable,
+    assemblies: &[&Metadata<'_>],
+    type_args: &[ElementType],
+    method_args: &[ElementType],
+) -> Result<Vec<ResolvedClause>> {
     let mut resolved = Vec::with_capacity(clauses.len());
     for clause in clauses {
         let kind = match clause.kind {
             ExceptionClauseKind::Catch(token) => {
-                let target_id =
-                    types.resolve_type_token_in_context(token, metadata, type_args, method_args)?;
+                let target_id = types.resolve_type_token_in_context_in_assemblies(
+                    asm_idx,
+                    token,
+                    assemblies,
+                    type_args,
+                    method_args,
+                )?;
                 ResolvedClauseKind::Catch(target_id)
             }
             ExceptionClauseKind::Finally => ResolvedClauseKind::Finally,

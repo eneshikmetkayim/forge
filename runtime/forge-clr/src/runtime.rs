@@ -281,21 +281,23 @@ impl ForgeClrRuntime {
         token: MetadataToken,
         args: &[Value],
     ) -> Result<Option<Value>> {
-        let pe = PeImage::parse(assembly.bytes())?;
-        let metadata = Metadata::from_pe(&pe)?;
+        let (pes, metadatas) = parse_assembly_images(assembly)?;
+        let is_single_assembly = pes.len() == 1;
 
         self.last_execution_used_jit = false;
         self.last_unwind_entry_verified = false;
         self.last_jit_fallback_reason = None;
 
         match self.execution_mode {
-            ExecutionMode::JitWithInterpreterFallback => {
+            ExecutionMode::JitWithInterpreterFallback if is_single_assembly => {
+                let pe = &pes[0];
+                let metadata = &metadatas[0];
                 if let Some(jit_args) = convert_to_jit_args(args) {
-                    match self.jit.try_compile_method(&pe, &metadata, token)? {
+                    match self.jit.try_compile_method(pe, metadata, token)? {
                         JitCompileOutcome::Compiled(compiled) => {
                             let unwind_ok = compiled.unwind_entry_verified();
                             let result = self.invoke_eager_compiled_with_context(
-                                &pe, &metadata, &compiled, &jit_args,
+                                pe, metadata, &compiled, &jit_args,
                             )?;
                             self.jit.record_invocation();
                             self.last_execution_used_jit = true;
@@ -315,23 +317,29 @@ impl ForgeClrRuntime {
                     ));
                 }
             }
-            ExecutionMode::TieredJit(tiered_cfg) => {
+            ExecutionMode::JitWithInterpreterFallback => {
+                self.jit.record_fallback();
+                self.last_jit_fallback_reason = Some(String::from(
+                    "multi-assembly execution falls back to forge-interpreter",
+                ));
+            }
+            ExecutionMode::TieredJit(tiered_cfg) if is_single_assembly => {
                 let fp = assembly_fingerprint(assembly.bytes());
                 let fresh_heap = GcHeap::new(self.config.gc_policy());
                 let mut interp = if self.statics_assembly_fp == Some(fp) {
                     let prev_statics = core::mem::take(&mut self.statics);
-                    Interpreter::with_state(
-                        &pe,
-                        &metadata,
+                    Interpreter::with_assemblies_and_state(
+                        pes,
+                        metadatas,
                         self.config,
                         fresh_heap,
                         prev_statics,
                         &mut *self.host_io,
                     )?
                 } else {
-                    Interpreter::with_heap(
-                        &pe,
-                        &metadata,
+                    Interpreter::with_assemblies(
+                        pes,
+                        metadatas,
                         self.config,
                         fresh_heap,
                         &mut *self.host_io,
@@ -353,12 +361,17 @@ impl ForgeClrRuntime {
                     self.jit_cache.last_fallback_reason().map(ToOwned::to_owned);
                 return Ok(outcome.return_value);
             }
-            ExecutionMode::InterpreterOnly => {}
+            ExecutionMode::InterpreterOnly | ExecutionMode::TieredJit(_) => {}
         }
 
         let fresh_heap = GcHeap::new(self.config.gc_policy());
-        let mut interp =
-            Interpreter::with_heap(&pe, &metadata, self.config, fresh_heap, &mut *self.host_io)?;
+        let mut interp = Interpreter::with_assemblies(
+            pes,
+            metadatas,
+            self.config,
+            fresh_heap,
+            &mut *self.host_io,
+        )?;
         let outcome = interp.execute_method(token, args.to_vec())?;
         let (heap, statics, _) = interp.into_parts();
         self.heap = heap;
@@ -400,9 +413,9 @@ impl ForgeClrRuntime {
             ));
         }
 
-        let pe = PeImage::parse(assembly.bytes())?;
-        let metadata = Metadata::from_pe(&pe)?;
-        let entry_row = metadata.method_def(entry_token.row_index())?;
+        let (pes, metadatas) = parse_assembly_images(assembly)?;
+        let is_single_assembly = pes.len() == 1;
+        let entry_row = metadatas[0].method_def(entry_token.row_index())?;
         let sig = MethodSig::parse(entry_row.signature)?;
 
         if sig.has_this || sig.generic_param_count > 0 {
@@ -455,13 +468,16 @@ impl ForgeClrRuntime {
         self.last_jit_fallback_reason = None;
 
         if self.execution_mode == ExecutionMode::JitWithInterpreterFallback {
-            if sig.params.is_empty() {
-                match self.jit.try_compile_method(&pe, &metadata, entry_token)? {
+            if is_single_assembly && sig.params.is_empty() {
+                match self
+                    .jit
+                    .try_compile_method(&pes[0], &metadatas[0], entry_token)?
+                {
                     JitCompileOutcome::Compiled(compiled) => {
                         let unwind_ok = compiled.unwind_entry_verified();
                         let jit_ret = self.invoke_eager_compiled_with_context(
-                            &pe,
-                            &metadata,
+                            &pes[0],
+                            &metadatas[0],
                             &compiled,
                             &[],
                         )?;
@@ -500,15 +516,17 @@ impl ForgeClrRuntime {
                 }
             } else {
                 self.jit.record_fallback();
-                self.last_jit_fallback_reason = Some(String::from(
-                    "entry point takes managed string[] args outside JIT ABI subset",
-                ));
+                self.last_jit_fallback_reason = Some(String::from(if is_single_assembly {
+                    "entry point takes managed string[] args outside JIT ABI subset"
+                } else {
+                    "multi-assembly execution falls back to forge-interpreter"
+                }));
             }
         }
 
         let tee = TeeHostIo::new(&mut *self.host_io);
-        let mut interp = Interpreter::with_heap(&pe, &metadata, self.config, heap, tee)?;
-        if let ExecutionMode::TieredJit(tiered_cfg) = self.execution_mode {
+        let mut interp = Interpreter::with_assemblies(pes, metadatas, self.config, heap, tee)?;
+        if is_single_assembly && let ExecutionMode::TieredJit(tiered_cfg) = self.execution_mode {
             interp = interp.with_tiered_jit(&mut self.jit_cache, tiered_cfg, assembly.bytes());
         }
         let outcome = interp.execute_method(entry_token, args)?;
@@ -614,6 +632,28 @@ impl ForgeClrRuntime {
         self.statics = statics;
         res
     }
+}
+
+fn parse_assembly_images(
+    assembly: &ManagedAssembly,
+) -> Result<(Vec<PeImage<'_>>, Vec<Metadata<'_>>)> {
+    let refs = assembly.referenced_assemblies();
+    let mut pes = Vec::with_capacity(refs.len() + 1);
+    let mut metadatas = Vec::with_capacity(refs.len() + 1);
+
+    let entry_pe = PeImage::parse(assembly.bytes())?;
+    let entry_meta = Metadata::from_pe(&entry_pe)?;
+    pes.push(entry_pe);
+    metadatas.push(entry_meta);
+
+    for dep in refs {
+        let pe = PeImage::parse(dep.bytes())?;
+        let meta = Metadata::from_pe(&pe)?;
+        pes.push(pe);
+        metadatas.push(meta);
+    }
+
+    Ok((pes, metadatas))
 }
 
 fn convert_to_jit_args(args: &[Value]) -> Option<Vec<JitValue>> {

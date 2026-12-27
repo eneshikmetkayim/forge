@@ -12,6 +12,7 @@ use forge_gc::{ArrayElementKind, EnumeratorKind, GcHeap, GcRef, ManagedValue, Ty
 use forge_metadata::{ElementType, MethodSig};
 
 use crate::object::managed_values_equal_with_types;
+use crate::string_comparer::managed_values_equal_with_comparer;
 use crate::{CoreLibContext, CoreLibOutcome, CoreValue, collect_roots, require_arg};
 
 /// Set-algebra bulk operations on `System.Collections.Generic.HashSet<T>` accepting an
@@ -68,6 +69,61 @@ pub fn dispatch_hash_set_newobj(
                 set_ref,
             ))))
         }
+        [ElementType::GenericInst { .. } | ElementType::Class(_)] => {
+            let comparer = match require_arg(args, 0)? {
+                CoreValue::Null => None,
+                CoreValue::ObjectRef(r) => Some(r),
+                other => {
+                    return Err(ForgeError::runtime(
+                        509,
+                        format!(
+                            "HashSet<T>..ctor(IEqualityComparer<T>) expected object ref or null, found {other}"
+                        ),
+                    ));
+                }
+            };
+            ctx.maybe_gc(&roots)?;
+            let set_ref =
+                ctx.heap
+                    .alloc_hash_set_with_comparer(set_type_id, elem_kind, 0, comparer)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
+                set_ref,
+            ))))
+        }
+        [
+            ElementType::I4,
+            ElementType::GenericInst { .. } | ElementType::Class(_),
+        ] => {
+            let cap =
+                require_arg(args, 0)?.expect_i32("HashSet<T>..ctor(int, IEqualityComparer<T>)")?;
+            let Ok(cap_usize) = usize::try_from(cap) else {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentOutOfRangeException,
+                ));
+            };
+            let comparer = match require_arg(args, 1)? {
+                CoreValue::Null => None,
+                CoreValue::ObjectRef(r) => Some(r),
+                other => {
+                    return Err(ForgeError::runtime(
+                        509,
+                        format!(
+                            "HashSet<T>..ctor(int, IEqualityComparer<T>) expected object ref or null, found {other}"
+                        ),
+                    ));
+                }
+            };
+            ctx.maybe_gc(&roots)?;
+            let set_ref = ctx.heap.alloc_hash_set_with_comparer(
+                set_type_id,
+                elem_kind,
+                cap_usize,
+                comparer,
+            )?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
+                set_ref,
+            ))))
+        }
         _ => Ok(CoreLibOutcome::NotHandled),
     }
 }
@@ -111,9 +167,11 @@ pub fn dispatch_hash_set_method(
         }
         ("Remove", 1) if sig.return_type == ElementType::Boolean => {
             let needle = require_arg(args, 0)?.into_managed(elem_type)?;
-            let idx = find_in_slice_with_types(
+            let comparer = ctx.heap.hash_set_comparer(set_ref)?;
+            let idx = find_in_slice_with_comparer(
                 ctx.heap,
                 ctx.types,
+                comparer,
                 ctx.heap.hash_set_items(set_ref)?.1,
                 needle,
             );
@@ -131,6 +189,17 @@ pub fn dispatch_hash_set_method(
             Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(i32::from(
                 found,
             )))))
+        }
+        ("get_Comparer", 0) => {
+            if let Some(cmp) = ctx.heap.hash_set_comparer(set_ref)? {
+                Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(cmp))))
+            } else {
+                ctx.maybe_gc(&[set_ref])?;
+                let cmp = ctx
+                    .heap
+                    .alloc_string_comparer(forge_gc::StringComparerKind::Default)?;
+                Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(cmp))))
+            }
         }
         ("get_Count", 0) if sig.return_type == ElementType::I4 => {
             let (_, _, count) = ctx.heap.hash_set_info(set_ref)?;
@@ -163,14 +232,16 @@ pub fn apply_hash_set_bulk_op(
     op: HashSetBulkOp,
     other_items: &[ManagedValue],
 ) -> Result<Option<bool>> {
+    let comparer = heap.hash_set_comparer(set_ref)?;
     match op {
         HashSetBulkOp::UnionWith => {
             let mut to_add = Vec::new();
             {
                 let (_, existing) = heap.hash_set_items(set_ref)?;
                 for &item in other_items {
-                    if find_in_slice_with_types(heap, types, existing, item).is_none()
-                        && find_in_slice_with_types(heap, types, &to_add, item).is_none()
+                    if find_in_slice_with_comparer(heap, types, comparer, existing, item).is_none()
+                        && find_in_slice_with_comparer(heap, types, comparer, &to_add, item)
+                            .is_none()
                     {
                         to_add.push(item);
                     }
@@ -187,7 +258,8 @@ pub fn apply_hash_set_bulk_op(
                     .iter()
                     .copied()
                     .filter(|&item| {
-                        find_in_slice_with_types(heap, types, other_items, item).is_some()
+                        find_in_slice_with_comparer(heap, types, comparer, other_items, item)
+                            .is_some()
                     })
                     .collect()
             };
@@ -202,7 +274,8 @@ pub fn apply_hash_set_bulk_op(
                     .iter()
                     .copied()
                     .filter(|&item| {
-                        find_in_slice_with_types(heap, types, other_items, item).is_none()
+                        find_in_slice_with_comparer(heap, types, comparer, other_items, item)
+                            .is_none()
                     })
                     .collect()
             };
@@ -212,20 +285,20 @@ pub fn apply_hash_set_bulk_op(
         }
         HashSetBulkOp::IsSubsetOf => {
             let (_, existing) = heap.hash_set_items(set_ref)?;
-            let is_subset = existing
-                .iter()
-                .all(|&item| find_in_slice_with_types(heap, types, other_items, item).is_some());
+            let is_subset = existing.iter().all(|&item| {
+                find_in_slice_with_comparer(heap, types, comparer, other_items, item).is_some()
+            });
             Ok(Some(is_subset))
         }
         HashSetBulkOp::SetEquals => {
             let (_, existing) = heap.hash_set_items(set_ref)?;
-            let all_self_in_other = existing
-                .iter()
-                .all(|&item| find_in_slice_with_types(heap, types, other_items, item).is_some());
+            let all_self_in_other = existing.iter().all(|&item| {
+                find_in_slice_with_comparer(heap, types, comparer, other_items, item).is_some()
+            });
             let all_other_in_self = all_self_in_other
-                && other_items
-                    .iter()
-                    .all(|&item| find_in_slice_with_types(heap, types, existing, item).is_some());
+                && other_items.iter().all(|&item| {
+                    find_in_slice_with_comparer(heap, types, comparer, existing, item).is_some()
+                });
             Ok(Some(all_other_in_self))
         }
     }
@@ -237,8 +310,24 @@ fn hash_set_contains_value(
     set_ref: GcRef,
     needle: ManagedValue,
 ) -> Result<bool> {
+    let comparer = heap.hash_set_comparer(set_ref)?;
     let (_, items) = heap.hash_set_items(set_ref)?;
-    Ok(find_in_slice_with_types(heap, types, items, needle).is_some())
+    Ok(find_in_slice_with_comparer(heap, types, comparer, items, needle).is_some())
+}
+
+fn find_in_slice_with_comparer(
+    heap: &GcHeap,
+    types: &forge_cts::TypeTable,
+    comparer: Option<GcRef>,
+    slice: &[ManagedValue],
+    needle: ManagedValue,
+) -> Option<usize> {
+    for (idx, &item) in slice.iter().enumerate() {
+        if managed_values_equal_with_comparer(heap, types, comparer, item, needle) {
+            return Some(idx);
+        }
+    }
+    None
 }
 
 fn find_in_slice_with_types(

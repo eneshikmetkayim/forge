@@ -7,9 +7,9 @@ use std::collections::HashMap;
 use forge_cts::{TypeDescriptor, TypeTable};
 use forge_foundation::Result;
 use forge_gc::TypeId;
-use forge_metadata::{ElementType, Metadata, MetadataToken, TableId};
+use forge_metadata::{ElementType, Metadata, MetadataToken, TableId, scope_token, unscope_token};
 
-use crate::custom_attribute::{ReflectedCustomAttribute, decode_custom_attribute};
+use crate::custom_attribute::{ReflectedCustomAttribute, decode_custom_attribute_in_assemblies};
 
 /// `ECMA-335` II.23.1.10 `MethodAttributes::MemberAccessMask`.
 const METHOD_ACCESS_MASK: u16 = 0x0007;
@@ -87,11 +87,16 @@ pub struct ReflectedProperty {
 
 /// Runtime reflection descriptor for a single managed type (built-in or `TypeDef`).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct ReflectedType {
     /// Assigned runtime [`TypeId`].
     pub type_id: TypeId,
-    /// `TypeDef` metadata token (`None` for built-ins).
+    /// Scoped `TypeDef` metadata token (`None` for built-ins).
     pub token: Option<MetadataToken>,
+    /// 0-based loaded assembly index (`0` for entry assembly / built-ins, `1..` for siblings).
+    pub assembly_index: usize,
+    /// Simple name of the defining assembly.
+    pub assembly_name: String,
     /// Simple type name (e.g., `"Int32"`, `"MyService"`).
     pub name: String,
     /// Type namespace (e.g., `"System"`, `"MyApp"`, or `""` for global namespace).
@@ -106,8 +111,10 @@ pub struct ReflectedType {
     pub is_class: bool,
     /// `true` for interfaces (`TypeAttributes::Interface`).
     pub is_interface: bool,
-    /// `true` for value types (structs and primitives deriving from `System.ValueType`).
+    /// `true` for value types (structs, enums, and primitives deriving from `System.ValueType`).
     pub is_value_type: bool,
+    /// `true` for managed `enum` types (deriving from `System.Enum`).
+    pub is_enum: bool,
     /// Methods declared directly on this type.
     pub methods: Vec<ReflectedMethod>,
     /// Fields declared directly on this type (instance fields followed by static fields).
@@ -136,7 +143,7 @@ impl ReflectionRegistry {
         let mut registry = Self::default();
         let empty_attrs = HashMap::new();
         for desc in type_table.types() {
-            let reflected = build_reflected_type(desc, type_table, None, Vec::new(), &empty_attrs);
+            let reflected = build_reflected_type(desc, type_table, &[], Vec::new(), &empty_attrs);
             registry.insert(desc.token, reflected);
         }
         registry
@@ -152,23 +159,52 @@ impl ReflectionRegistry {
     /// Returns a [`forge_foundation::ForgeError`] if metadata property or custom attribute
     /// tables are malformed.
     pub fn from_metadata(metadata: &Metadata<'_>, type_table: &TypeTable) -> Result<Self> {
+        Self::from_assemblies(&[metadata], type_table)
+    }
+
+    /// Multi-assembly variant of [`Self::from_metadata`] indexing all `TypeDef`s, properties,
+    /// and cross-assembly `CustomAttribute` rows across `assemblies`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`forge_foundation::ForgeError`] if metadata property or custom attribute
+    /// tables are malformed.
+    pub fn from_assemblies(assemblies: &[&Metadata<'_>], type_table: &TypeTable) -> Result<Self> {
         let mut attrs_by_parent: HashMap<MetadataToken, Vec<ReflectedCustomAttribute>> =
             HashMap::new();
-        for row in metadata.custom_attributes()? {
-            if let Some(decoded) = decode_custom_attribute(&row, metadata, type_table) {
-                attrs_by_parent.entry(row.parent).or_default().push(decoded);
+        for (asm_idx, metadata) in assemblies.iter().enumerate() {
+            for row in metadata.custom_attributes()? {
+                let scoped_parent = scope_token(asm_idx, row.parent)?;
+                if let Some(decoded) =
+                    decode_custom_attribute_in_assemblies(asm_idx, &row, assemblies, type_table)
+                {
+                    attrs_by_parent
+                        .entry(scoped_parent)
+                        .or_default()
+                        .push(decoded);
+                }
             }
         }
 
         let mut registry = Self::default();
         for desc in type_table.types() {
-            let properties = if let Some(tok) = desc.token
-                && tok.table() == Some(TableId::TypeDef)
+            let properties = if let Some(scoped_tok) = desc.token
+                && scoped_tok.table() == Some(TableId::TypeDef)
             {
-                let resolved_props = metadata.type_properties(tok.row_index())?;
-                resolved_props
-                    .into_iter()
-                    .map(|p| {
+                let (asm_idx, local_tok) = unscope_token(scoped_tok, type_table.assembly_count());
+                if let Some(metadata) = assemblies.get(asm_idx) {
+                    let resolved_props = metadata.type_properties(local_tok.row_index())?;
+                    let mut out_props = Vec::with_capacity(resolved_props.len());
+                    for p in resolved_props {
+                        let scoped_prop_tok = scope_token(asm_idx, p.token)?;
+                        let getter_tok = match p.getter {
+                            Some(g) => Some(scope_token(asm_idx, g)?),
+                            None => None,
+                        };
+                        let setter_tok = match p.setter {
+                            Some(s) => Some(scope_token(asm_idx, s)?),
+                            None => None,
+                        };
                         let backing_name = format!("<{}>k__BackingField", p.name);
                         let backing_field_slot = desc
                             .instance_fields
@@ -177,43 +213,42 @@ impl ReflectionRegistry {
                             .rev()
                             .find(|f| f.name == backing_name)
                             .map(|f| f.slot_index);
-                        let prop_elem_ty = p
-                            .getter
+                        let prop_elem_ty = getter_tok
                             .and_then(|g| type_table.method_descriptor(g))
                             .map(|m| m.signature.return_type.clone())
                             .or_else(|| {
-                                p.setter
+                                setter_tok
                                     .and_then(|s| type_table.method_descriptor(s))
                                     .and_then(|m| m.signature.params.last().cloned())
                             });
                         let property_type_id = prop_elem_ty
                             .as_ref()
-                            .and_then(|et| element_type_to_type_id(et, type_table, Some(metadata)));
-                        let custom_attributes =
-                            attrs_by_parent.get(&p.token).cloned().unwrap_or_default();
-                        ReflectedProperty {
-                            token: p.token,
+                            .and_then(|et| element_type_to_type_id(et, type_table, assemblies));
+                        let custom_attributes = attrs_by_parent
+                            .get(&scoped_prop_tok)
+                            .cloned()
+                            .unwrap_or_default();
+                        out_props.push(ReflectedProperty {
+                            token: scoped_prop_tok,
                             declaring_type: desc.id,
                             name: p.name.to_owned(),
-                            getter_token: p.getter,
-                            setter_token: p.setter,
+                            getter_token: getter_tok,
+                            setter_token: setter_tok,
                             backing_field_slot,
                             property_type_id,
                             custom_attributes,
-                        }
-                    })
-                    .collect()
+                        });
+                    }
+                    out_props
+                } else {
+                    Vec::new()
+                }
             } else {
                 Vec::new()
             };
 
-            let reflected = build_reflected_type(
-                desc,
-                type_table,
-                Some(metadata),
-                properties,
-                &attrs_by_parent,
-            );
+            let reflected =
+                build_reflected_type(desc, type_table, assemblies, properties, &attrs_by_parent);
             registry.insert(desc.token, reflected);
         }
         Ok(registry)
@@ -233,7 +268,7 @@ impl ReflectionRegistry {
             .and_then(|def_id| self.get_by_type_id(def_id))
             .map_or_default(|d| d.properties.clone());
         let empty_attrs = HashMap::new();
-        let reflected = build_reflected_type(desc, type_table, None, properties, &empty_attrs);
+        let reflected = build_reflected_type(desc, type_table, &[], properties, &empty_attrs);
         // Closed generic instantiations share the open generic's TypeDef token; do not
         // overwrite the open definition's `by_token` entry.
         let token = if desc.generic_def.is_some() {
@@ -242,6 +277,25 @@ impl ReflectionRegistry {
             desc.token
         };
         self.insert(token, reflected);
+    }
+
+    /// Returns all user-defined types belonging to `assembly_index`.
+    pub fn types_in_assembly(&self, assembly_index: usize) -> Vec<&ReflectedType> {
+        self.types
+            .iter()
+            .filter(|rt| rt.token.is_some() && rt.assembly_index == assembly_index)
+            .collect()
+    }
+
+    /// Finds a user-defined type by full name inside `assembly_index`.
+    pub fn find_type_in_assembly(
+        &self,
+        assembly_index: usize,
+        full_name: &str,
+    ) -> Option<&ReflectedType> {
+        self.types.iter().find(|rt| {
+            rt.token.is_some() && rt.assembly_index == assembly_index && rt.full_name == full_name
+        })
     }
 
     /// Returns all reflected types registered in this registry.
@@ -539,7 +593,7 @@ fn is_property_public(prop: &ReflectedProperty, type_table: &TypeTable) -> bool 
 fn element_type_to_type_id(
     ty: &ElementType,
     type_table: &TypeTable,
-    metadata: Option<&Metadata<'_>>,
+    assemblies: &[&Metadata<'_>],
 ) -> Option<TypeId> {
     match ty {
         ElementType::Boolean => Some(TypeId::BOOLEAN),
@@ -559,12 +613,13 @@ fn element_type_to_type_id(
         ElementType::String => Some(TypeId::STRING),
         ElementType::Object => Some(TypeId::OBJECT),
         ElementType::SzArray(_) => Some(TypeId::ARRAY),
-        ElementType::Class(tok) | ElementType::ValueType(tok) => metadata
-            .and_then(|m| type_table.resolve_type_token(*tok, m).ok())
+        ElementType::Class(tok) | ElementType::ValueType(tok) => type_table
+            .resolve_scoped_type_token(*tok, assemblies)
+            .ok()
             .or_else(|| type_table.resolve_type_def(*tok).ok().map(|d| d.id)),
-        ElementType::GenericInst { generic_type, .. } => {
-            metadata.and_then(|m| type_table.resolve_type_token(*generic_type, m).ok())
-        }
+        ElementType::GenericInst { generic_type, .. } => type_table
+            .resolve_scoped_type_token(*generic_type, assemblies)
+            .ok(),
         _ => None,
     }
 }
@@ -572,14 +627,16 @@ fn element_type_to_type_id(
 fn build_reflected_type(
     desc: &TypeDescriptor,
     type_table: &TypeTable,
-    metadata: Option<&Metadata<'_>>,
+    assemblies: &[&Metadata<'_>],
     properties: Vec<ReflectedProperty>,
     attrs_by_parent: &HashMap<MetadataToken, Vec<ReflectedCustomAttribute>>,
 ) -> ReflectedType {
     let is_interface = desc.is_interface();
+    let is_enum = desc.is_enum();
     let is_value_type = !is_interface
         && desc.id != TypeId::VALUE_TYPE
-        && desc.base_type == Some(TypeId::VALUE_TYPE);
+        && desc.id != TypeId::ENUM
+        && (desc.base_type == Some(TypeId::VALUE_TYPE) || desc.base_type == Some(TypeId::ENUM));
     let is_class = !is_interface && !is_value_type;
 
     let base_type_name = desc
@@ -602,7 +659,7 @@ fn build_reflected_type(
                 .signature
                 .params
                 .iter()
-                .map(|p| element_type_to_type_id(p, type_table, metadata))
+                .map(|p| element_type_to_type_id(p, type_table, assemblies))
                 .collect(),
             custom_attributes: attrs_by_parent.get(&m.token).cloned().unwrap_or_default(),
         })
@@ -618,7 +675,7 @@ fn build_reflected_type(
                 name: f.name.clone(),
                 is_static: false,
                 is_public: is_field_public(f.flags),
-                field_type_id: element_type_to_type_id(&f.field_type, type_table, metadata),
+                field_type_id: element_type_to_type_id(&f.field_type, type_table, assemblies),
                 custom_attributes: attrs_by_parent.get(&f.token).cloned().unwrap_or_default(),
             });
         }
@@ -631,7 +688,7 @@ fn build_reflected_type(
             name: f.name.clone(),
             is_static: true,
             is_public: is_field_public(f.flags),
-            field_type_id: element_type_to_type_id(&f.field_type, type_table, metadata),
+            field_type_id: element_type_to_type_id(&f.field_type, type_table, assemblies),
             custom_attributes: attrs_by_parent.get(&f.token).cloned().unwrap_or_default(),
         });
     }
@@ -645,6 +702,8 @@ fn build_reflected_type(
     ReflectedType {
         type_id: desc.id,
         token: desc.token,
+        assembly_index: desc.assembly_index,
+        assembly_name: desc.assembly_name.clone(),
         name: desc.name.clone(),
         namespace: desc.namespace.clone(),
         full_name: desc.full_name.clone(),
@@ -652,6 +711,7 @@ fn build_reflected_type(
         is_class,
         is_interface,
         is_value_type,
+        is_enum,
         methods,
         fields,
         properties,

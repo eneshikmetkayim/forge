@@ -10,9 +10,9 @@ use crate::heaps::{BlobHeap, GuidHeap, StringsHeap, UserStringsHeap};
 use crate::method_body::MethodBody;
 use crate::token::{
     MetadataToken, TableId, USER_STRING_TABLE_ID, decode_custom_attribute_type,
-    decode_has_custom_attribute, decode_has_semantics, decode_member_forwarded,
-    decode_member_ref_parent, decode_method_def_or_ref, decode_resolution_scope,
-    decode_type_def_or_ref, decode_type_or_method_def,
+    decode_has_constant, decode_has_custom_attribute, decode_has_semantics,
+    decode_member_forwarded, decode_member_ref_parent, decode_method_def_or_ref,
+    decode_resolution_scope, decode_type_def_or_ref, decode_type_or_method_def,
 };
 
 /// `ECMA-335` II.23.1.12 `MethodSemanticsAttributes::Setter` (`0x0001`).
@@ -767,6 +767,32 @@ pub struct MethodSpecRow<'a> {
     pub instantiation_blob_index: u32,
     /// Raw `MethodSpec` instantiation signature bytes from `#Blob`.
     pub instantiation: &'a [u8],
+}
+
+/// Decoded row from the `Constant` table (`0x0B`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConstantRow<'a> {
+    /// 1-based row index.
+    pub row_index: u32,
+    /// `ECMA-335` II.23.1.16 element type tag (`ELEMENT_TYPE_I4`, `ELEMENT_TYPE_STRING`, etc.).
+    pub element_type: u8,
+    /// Parent metadata token (`Field`, `Param`, or `Property`).
+    pub parent: MetadataToken,
+    /// Index of the constant value blob in `#Blob`.
+    pub value_blob_index: u32,
+    /// Raw little-endian constant value bytes from `#Blob`.
+    pub value: &'a [u8],
+}
+
+/// Decoded row from the `NestedClass` table (`0x29`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NestedClassRow {
+    /// 1-based row index.
+    pub row_index: u32,
+    /// Nested `TypeDef` metadata token (`0x02xxxxxx`).
+    pub nested_class: MetadataToken,
+    /// Enclosing `TypeDef` metadata token (`0x02xxxxxx`).
+    pub enclosing_class: MetadataToken,
 }
 
 /// Decoded row from the `Assembly` table (`0x20`).
@@ -1533,6 +1559,79 @@ impl<'a> Metadata<'a> {
         let mut rows = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
         for idx in 1..=count {
             rows.push(self.custom_attribute(idx)?);
+        }
+        Ok(rows)
+    }
+
+    /// Reads a 1-based row from the `Constant` (`0x0B`) table.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `row_index` is out of range or malformed.
+    pub fn constant(&self, row_index: u32) -> Result<ConstantRow<'a>> {
+        let mut cur = self.row_cursor(TableId::Constant, row_index)?;
+        let type_and_pad = cur.read_u16()?;
+        let element_type = (type_and_pad & 0xFF) as u8;
+        let parent_size = self
+            .header
+            .coded_index_size(&[TableId::Field, TableId::Param, TableId::Property], 2);
+        let parent = decode_has_constant(cur.read_index(parent_size)?)?;
+        let value_blob_index = cur.read_index(self.header.blob_index_size())?;
+        let value = if value_blob_index == 0 {
+            &[][..]
+        } else {
+            self.blobs.get(value_blob_index)?
+        };
+        Ok(ConstantRow {
+            row_index,
+            element_type,
+            parent,
+            value_blob_index,
+            value,
+        })
+    }
+
+    /// Reads all rows in the `Constant` (`0x0B`) table.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if any row is malformed.
+    pub fn constants(&self) -> Result<Vec<ConstantRow<'a>>> {
+        let count = self.row_count(TableId::Constant);
+        let mut rows = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
+        for idx in 1..=count {
+            rows.push(self.constant(idx)?);
+        }
+        Ok(rows)
+    }
+
+    /// Reads a 1-based row from the `NestedClass` (`0x29`) table.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `row_index` is out of range or malformed.
+    pub fn nested_class(&self, row_index: u32) -> Result<NestedClassRow> {
+        let mut cur = self.row_cursor(TableId::NestedClass, row_index)?;
+        let td_size = self.header.table_index_size(TableId::TypeDef);
+        let nested_row = cur.read_index(td_size)?;
+        let enclosing_row = cur.read_index(td_size)?;
+        Ok(NestedClassRow {
+            row_index,
+            nested_class: MetadataToken::for_table(TableId::TypeDef, nested_row)?,
+            enclosing_class: MetadataToken::for_table(TableId::TypeDef, enclosing_row)?,
+        })
+    }
+
+    /// Reads all rows in the `NestedClass` (`0x29`) table.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if any row is malformed.
+    pub fn nested_classes(&self) -> Result<Vec<NestedClassRow>> {
+        let count = self.row_count(TableId::NestedClass);
+        let mut rows = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
+        for idx in 1..=count {
+            rows.push(self.nested_class(idx)?);
         }
         Ok(rows)
     }

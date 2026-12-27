@@ -214,15 +214,26 @@ pub fn format_value_with_spec(
                 format,
             )),
             Some(ElementType::ValueType(tok)) => {
-                // Check well-known built-in enum types (`DayOfWeek`, `DateTimeKind`).
-                if let Ok(desc) = ctx.types.resolve_type_def(*tok) {
-                    return Ok(format_enum_by_type_id(desc.id, v));
+                if let Ok(desc) = ctx.types.resolve_type_def(*tok)
+                    && desc.is_enum()
+                {
+                    return Ok(ctx.types.format_enum_value_with_spec(
+                        desc.id,
+                        i64::from(v),
+                        format,
+                    ));
                 }
                 Ok(format_i64_with_spec(i64::from(v), false, format))
             }
             _ => Ok(format_i64_with_spec(i64::from(v), false, format)),
         },
         CoreValue::I64(v) => {
+            if let Some(ElementType::ValueType(tok)) = elem_hint
+                && let Ok(desc) = ctx.types.resolve_type_def(*tok)
+                && desc.is_enum()
+            {
+                return Ok(ctx.types.format_enum_value_with_spec(desc.id, v, format));
+            }
             let unsigned = matches!(elem_hint, Some(ElementType::U8 | ElementType::UIntPtr));
             Ok(format_i64_with_spec(v, unsigned, format))
         }
@@ -272,7 +283,20 @@ pub fn format_value_with_spec(
                 )
             }
             HeapObject::Boxed { type_id, value } => {
-                Ok(format_boxed_with_spec(type_id, value, format))
+                if ctx
+                    .types
+                    .get(type_id)
+                    .is_ok_and(forge_cts::TypeDescriptor::is_enum)
+                {
+                    let raw = match value {
+                        ManagedValue::I32(v) => i64::from(v),
+                        ManagedValue::I64(v) => v,
+                        _ => 0,
+                    };
+                    Ok(ctx.types.format_enum_value_with_spec(type_id, raw, format))
+                } else {
+                    Ok(format_boxed_with_spec(type_id, value, format))
+                }
             }
             HeapObject::Span {
                 type_id,

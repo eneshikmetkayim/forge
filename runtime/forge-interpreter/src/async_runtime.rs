@@ -26,7 +26,7 @@ use forge_threading::ManagedThreadId;
 
 use super::{
     BlockingAction, CallFrame, PendingContinuation, SharedRuntimeState, StepExec, StepOutcome,
-    ThreadRegistry, ThreadRunner, current_frame_mut, element_type_to_array_kind_in_table,
+    ThreadRegistry, ThreadRunner, current_frame_mut, element_type_to_array_kind_in_table_multi,
     lock_unpoisoned, pop_core_args, pop_core_receiver_and_args,
 };
 use crate::heap::Value;
@@ -397,8 +397,8 @@ where
 {
     pub(super) fn spawn_continuations(&self, conts: Vec<(ManagedThreadId, PendingContinuation)>) {
         for (worker_tid, cont) in conts {
-            let pe = self.pe;
-            let metadata = self.metadata;
+            let pes = self.pes;
+            let metadatas = self.metadatas;
             let config = self.config;
             let shared = Arc::clone(&self.shared);
             let monitors = self.monitors.clone();
@@ -408,8 +408,8 @@ where
 
             scope.spawn(move || {
                 let mut worker = ThreadRunner::new(
-                    pe,
-                    metadata,
+                    pes,
+                    metadatas,
                     config,
                     Arc::clone(&shared),
                     monitors,
@@ -421,8 +421,8 @@ where
                 let frame_res = {
                     let mut state = lock_unpoisoned(&shared);
                     let mut exec = StepExec::new(
-                        pe,
-                        metadata,
+                        pes,
+                        metadatas,
                         config,
                         &mut state,
                         &worker.monitors,
@@ -473,8 +473,8 @@ where
         timer_id: u64,
         delay_epoch: Arc<SignalEpoch>,
     ) {
-        let pe = self.pe;
-        let metadata = self.metadata;
+        let pes = self.pes;
+        let metadatas = self.metadatas;
         let config = self.config;
         let shared = Arc::clone(&self.shared);
         let monitors = self.monitors.clone();
@@ -562,7 +562,8 @@ where
 
             if !conts_to_spawn.is_empty() {
                 let spawner = ThreadRunner::new(
-                    pe, metadata, config, shared, monitors, thread_ids, threads, scope, worker_tid,
+                    pes, metadatas, config, shared, monitors, thread_ids, threads, scope,
+                    worker_tid,
                 );
                 spawner.spawn_continuations(conts_to_spawn);
             }
@@ -579,8 +580,8 @@ where
         timer_id: u64,
         timer_epoch: Arc<SignalEpoch>,
     ) {
-        let pe = self.pe;
-        let metadata = self.metadata;
+        let pes = self.pes;
+        let metadatas = self.metadatas;
         let config = self.config;
         let shared = Arc::clone(&self.shared);
         let monitors = self.monitors.clone();
@@ -650,8 +651,8 @@ where
 
             if !conts_to_spawn.is_empty() {
                 let spawner = ThreadRunner::new(
-                    pe,
-                    metadata,
+                    pes,
+                    metadatas,
                     config,
                     Arc::clone(&shared),
                     monitors.clone(),
@@ -666,8 +667,8 @@ where
             if !callbacks.is_empty() {
                 for cb_ref in callbacks {
                     let mut worker = ThreadRunner::new(
-                        pe,
-                        metadata,
+                        pes,
+                        metadatas,
                         config,
                         Arc::clone(&shared),
                         monitors.clone(),
@@ -756,8 +757,8 @@ where
                 };
                 if disposed {
                     let mut exec = StepExec::new(
-                        self.pe,
-                        self.metadata,
+                        self.pes,
+                        self.metadatas,
                         self.config,
                         &mut state,
                         &self.monitors,
@@ -776,8 +777,8 @@ where
                 }
                 if is_canceled {
                     let mut exec = StepExec::new(
-                        self.pe,
-                        self.metadata,
+                        self.pes,
+                        self.metadatas,
                         self.config,
                         &mut state,
                         &self.monitors,
@@ -1120,11 +1121,14 @@ impl StepExec<'_, '_> {
             .first()
             .cloned()
             .unwrap_or(ElementType::Object);
-        let closed_task_id = self.state.types.instantiate_generic_type_by_id(
-            TypeId::TASK_OF_T,
-            vec![res_ty.clone()],
-            self.metadata,
-        )?;
+        let closed_task_id = self
+            .state
+            .types
+            .instantiate_generic_type_by_id_in_assemblies(
+                TypeId::TASK_OF_T,
+                vec![res_ty.clone()],
+                self.metadatas,
+            )?;
         let default_res = default_value_for_element_type(&res_ty);
         self.maybe_collect_garbage(call_stack, &[])?;
         let task_ref =
@@ -1804,10 +1808,11 @@ impl StepExec<'_, '_> {
                             (Some(ms), None, true)
                         }
                         ([arg], [ElementType::ValueType(tok)]) => {
+                            let asm_idx = self.current_asm_idx(call_stack);
                             let ty = self
                                 .state
                                 .types
-                                .resolve_type_token(*tok, self.metadata)
+                                .resolve_type_token_in_assemblies(asm_idx, *tok, self.metadatas)
                                 .ok();
                             if ty == Some(TypeId::TIME_SPAN) {
                                 let ms_i64 = extract_delay_millis_from_value(
@@ -1908,10 +1913,11 @@ impl StepExec<'_, '_> {
                             (Some(ms), None, true)
                         }
                         ([arg], [ElementType::ValueType(tok)]) => {
+                            let asm_idx = self.current_asm_idx(call_stack);
                             let ty = self
                                 .state
                                 .types
-                                .resolve_type_token(*tok, self.metadata)
+                                .resolve_type_token_in_assemblies(asm_idx, *tok, self.metadatas)
                                 .ok();
                             if ty == Some(TypeId::TIME_SPAN) {
                                 let ms_i64 = extract_delay_millis_from_value(
@@ -1957,11 +1963,13 @@ impl StepExec<'_, '_> {
                 };
 
                 let task_type_id = if returns_bool {
-                    self.state.types.instantiate_generic_type_by_id(
-                        TypeId::TASK_OF_T,
-                        vec![ElementType::Boolean],
-                        self.metadata,
-                    )?
+                    self.state
+                        .types
+                        .instantiate_generic_type_by_id_in_assemblies(
+                            TypeId::TASK_OF_T,
+                            vec![ElementType::Boolean],
+                            self.metadatas,
+                        )?
                 } else {
                     TypeId::TASK
                 };
@@ -2310,11 +2318,14 @@ impl StepExec<'_, '_> {
         }
 
         let _ = result_element_type;
-        let closed_outer_task_id = self.state.types.instantiate_generic_type_by_id(
-            TypeId::TASK_OF_T,
-            vec![ElementType::Object],
-            self.metadata,
-        )?;
+        let closed_outer_task_id = self
+            .state
+            .types
+            .instantiate_generic_type_by_id_in_assemblies(
+                TypeId::TASK_OF_T,
+                vec![ElementType::Object],
+                self.metadatas,
+            )?;
 
         self.maybe_collect_garbage(call_stack, &input_tasks)?;
 
@@ -2402,13 +2413,19 @@ impl StepExec<'_, '_> {
             _ => return Ok(false),
         };
 
-        let elem_kind =
-            element_type_to_array_kind_in_table(&mut self.state.types, self.metadata, elem_ty)?;
-        let closed_channel_id = self.state.types.instantiate_generic_type_by_id(
-            TypeId::CHANNEL_OF_T,
-            vec![elem_ty.clone()],
-            self.metadata,
+        let elem_kind = element_type_to_array_kind_in_table_multi(
+            &mut self.state.types,
+            self.metadatas,
+            elem_ty,
         )?;
+        let closed_channel_id = self
+            .state
+            .types
+            .instantiate_generic_type_by_id_in_assemblies(
+                TypeId::CHANNEL_OF_T,
+                vec![elem_ty.clone()],
+                self.metadatas,
+            )?;
         self.maybe_collect_garbage(call_stack, &[])?;
         let completion_task = self.state.heap.alloc_task(
             TypeId::TASK,
@@ -2456,9 +2473,10 @@ impl StepExec<'_, '_> {
             "get_Writer" => false,
             "op_Implicit" => match &sig.return_type {
                 ElementType::GenericInst { generic_type, .. } => {
+                    let asm_idx = self.current_asm_idx(call_stack);
                     self.state
                         .types
-                        .resolve_type_token(*generic_type, self.metadata)
+                        .resolve_type_token_in_assemblies(asm_idx, *generic_type, self.metadatas)
                         .ok()
                         == Some(TypeId::CHANNEL_READER_OF_T)
                 }
@@ -2467,21 +2485,27 @@ impl StepExec<'_, '_> {
             _ => return Ok(false),
         };
         if is_reader {
-            let reader_id = self.state.types.instantiate_generic_type_by_id(
-                TypeId::CHANNEL_READER_OF_T,
-                vec![elem_ty],
-                self.metadata,
-            )?;
+            let reader_id = self
+                .state
+                .types
+                .instantiate_generic_type_by_id_in_assemblies(
+                    TypeId::CHANNEL_READER_OF_T,
+                    vec![elem_ty],
+                    self.metadatas,
+                )?;
             self.maybe_collect_garbage(call_stack, &[chan_ref])?;
             let reader_ref = self.state.heap.alloc_channel_reader(reader_id, chan_ref)?;
             current_frame_mut(call_stack)?.push(Value::ObjectRef(reader_ref))?;
             Ok(true)
         } else {
-            let writer_id = self.state.types.instantiate_generic_type_by_id(
-                TypeId::CHANNEL_WRITER_OF_T,
-                vec![elem_ty],
-                self.metadata,
-            )?;
+            let writer_id = self
+                .state
+                .types
+                .instantiate_generic_type_by_id_in_assemblies(
+                    TypeId::CHANNEL_WRITER_OF_T,
+                    vec![elem_ty],
+                    self.metadatas,
+                )?;
             self.maybe_collect_garbage(call_stack, &[chan_ref])?;
             let writer_ref = self.state.heap.alloc_channel_writer(writer_id, chan_ref)?;
             current_frame_mut(call_stack)?.push(Value::ObjectRef(writer_ref))?;
@@ -3013,11 +3037,14 @@ impl StepExec<'_, '_> {
                 } else {
                     (None, false)
                 };
-                let closed_task_id = self.state.types.instantiate_generic_type_by_id(
-                    TypeId::TASK_OF_T,
-                    vec![elem_ty.clone()],
-                    self.metadata,
-                )?;
+                let closed_task_id = self
+                    .state
+                    .types
+                    .instantiate_generic_type_by_id_in_assemblies(
+                        TypeId::TASK_OF_T,
+                        vec![elem_ty.clone()],
+                        self.metadatas,
+                    )?;
                 let mut roots = vec![chan_ref];
                 if let Some(c) = cts_ref {
                     roots.push(c);
@@ -3117,11 +3144,14 @@ impl StepExec<'_, '_> {
                 } else {
                     (None, false)
                 };
-                let bool_task_id = self.state.types.instantiate_generic_type_by_id(
-                    TypeId::TASK_OF_T,
-                    vec![ElementType::Boolean],
-                    self.metadata,
-                )?;
+                let bool_task_id = self
+                    .state
+                    .types
+                    .instantiate_generic_type_by_id_in_assemblies(
+                        TypeId::TASK_OF_T,
+                        vec![ElementType::Boolean],
+                        self.metadatas,
+                    )?;
                 let mut roots = vec![chan_ref];
                 if let Some(c) = cts_ref {
                     roots.push(c);

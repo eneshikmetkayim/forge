@@ -8,8 +8,69 @@ use forge_foundation::{ForgeError, Result};
 /// High byte of a `#US` user string token (`0x70`).
 pub const USER_STRING_TABLE_ID: u8 = 0x70;
 
+/// Bit shift separating the 8-bit assembly index from the 16-bit local row index inside a
+/// multi-assembly scoped [`MetadataToken`].
+pub const SCOPED_ASSEMBLY_SHIFT: u32 = 16;
+
+/// Mask extracting the 16-bit local row index inside a multi-assembly scoped [`MetadataToken`].
+pub const SCOPED_ROW_MASK: u32 = 0x0000_FFFF;
+
 /// Maximum 24-bit row index encodable in a [`MetadataToken`].
 const MAX_ROW_INDEX: u32 = 0x00FF_FFFF;
+
+/// Encodes an `(assembly_index, local_token)` pair into a globally unique [`MetadataToken`].
+///
+/// For `assembly_index == 0` (the entry assembly) or a null token (`row_index == 0`),
+/// `local_token` is returned unchanged so single-assembly tokens retain their full 24-bit
+/// row space.
+///
+/// # Errors
+///
+/// Returns a [`ForgeError`] if `assembly_index` exceeds `255` or if a non-entry assembly's
+/// row index exceeds `65_535`.
+pub fn scope_token(assembly_index: usize, local_token: MetadataToken) -> Result<MetadataToken> {
+    if assembly_index == 0 || local_token.is_null() {
+        return Ok(local_token);
+    }
+    let asm_u32 = u32::try_from(assembly_index).map_err(|_| {
+        ForgeError::metadata(208, "assembly index exceeds 8-bit scoped token limit")
+    })?;
+    if asm_u32 > 0xFF {
+        return Err(ForgeError::metadata(
+            208,
+            format!("assembly index {assembly_index} exceeds maximum supported assemblies (255)"),
+        ));
+    }
+    let local_row = local_token.row_index();
+    if local_row > SCOPED_ROW_MASK {
+        return Err(ForgeError::metadata(
+            208,
+            format!(
+                "row index {local_row} in sibling assembly #{assembly_index} exceeds 16-bit scoped token limit"
+            ),
+        ));
+    }
+    let scoped_row = (asm_u32 << SCOPED_ASSEMBLY_SHIFT) | local_row;
+    MetadataToken::new(local_token.table_id(), scoped_row)
+}
+
+/// Decodes a globally unique [`MetadataToken`] back into `(assembly_index, local_token)`.
+///
+/// When `assembly_count <= 1`, always returns `(0, token)` so single-assembly 24-bit row
+/// indices remain unrestricted.
+pub const fn unscope_token(token: MetadataToken, assembly_count: usize) -> (usize, MetadataToken) {
+    if assembly_count <= 1 || token.is_null() {
+        return (0, token);
+    }
+    let row = token.row_index();
+    let asm_idx = (row >> SCOPED_ASSEMBLY_SHIFT) as usize;
+    if asm_idx == 0 {
+        return (0, token);
+    }
+    let local_row = row & SCOPED_ROW_MASK;
+    let decoded_token = (token.raw() & 0xFF00_0000) | local_row;
+    (asm_idx, MetadataToken::from_raw(decoded_token))
+}
 
 /// Standard `ECMA-335` Partition II and Portable PDB metadata table identifiers (`0x00..=0x37`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -315,6 +376,27 @@ pub fn read_compressed_uint(bytes: &[u8]) -> Result<(u32, usize)> {
         ForgeError::metadata(204, "invalid compressed unsigned integer prefix")
             .with_context(format!("first_byte=0x{first:02X}")),
     )
+}
+
+/// Decodes a `HasConstant` coded index (`2` tag bits).
+pub(crate) fn decode_has_constant(encoded: u32) -> Result<MetadataToken> {
+    if encoded == 0 {
+        return Ok(MetadataToken::NULL);
+    }
+    let tag = encoded & 0x03;
+    let row = encoded >> 2;
+    let table = match tag {
+        0 => TableId::Field,
+        1 => TableId::Param,
+        2 => TableId::Property,
+        _ => {
+            return Err(
+                ForgeError::metadata(205, "invalid HasConstant coded index tag")
+                    .with_context(format!("encoded=0x{encoded:08X}, tag={tag}")),
+            );
+        }
+    };
+    MetadataToken::for_table(table, row)
 }
 
 /// Decodes a `TypeDefOrRef` coded index (`2` tag bits).
