@@ -21,7 +21,7 @@ All work MUST respect the accepted Architecture Decision Records in `architectur
 5. **No Runtime-to-UI Coupling:** Core runtime crates (`runtime/`) MUST NOT depend on desktop UI crates (`desktop/`).
 6. **Acyclic 6-Layer Crate Graph:** Dependencies across the 6 workspace layers (`crates` → `platforms` → `runtime` / `frameworks` → `desktop` / `tools`) MUST remain a strict DAG with zero circular dependencies. See `architecture/diagrams/crate-dependency-graph.md`.
 7. **No Speculative Placeholder Crates:** Do NOT create empty or stub crates for future phases. Only add crates required by the active vertical slice.
-8. **Honest Compatibility Reporting:** Never claim unimplemented .NET features or compatibility levels as completed. Current verified compatibility across L1–L4 is **0% (not yet started)** until backed by passing automated tests.
+8. **Honest Compatibility Reporting:** Never claim unimplemented .NET features or compatibility levels as completed. Use `docs/COMPATIBILITY.md` as the canonical compatibility matrix. L1 and L2 have verified, explicitly partial subsets; neither level is fully compatible. L3 is not started (0%). L4 remains 0% for full-level compatibility, although specific custom Tier 1/Tier 2 JIT subsets are verified. Only automated differential tests against the pinned `.NET 10 LTS` reference count as compatibility evidence.
 
 ## 3. Crate Boundaries & Safety Rules
 
