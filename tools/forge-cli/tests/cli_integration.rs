@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use forge_cli::{
-    BenchReport, BuildReport, CheckReport, CompatReport, DoctorReport, InspectReport, ProjectKind,
-    RunReport, ScaffoldReport, TemplateListReport, TestReport,
+    BenchReport, BuildReport, CheckReport, CompatReport, DoctorReport, InspectReport, PackReport,
+    ProjectKind, RunReport, ScaffoldReport, TemplateListReport, TestReport,
 };
 use forge_foundation::{CompatibilityLevel, ExecutionPlane};
 
@@ -599,7 +599,8 @@ fn cli_help_and_unknown_project_errors_for_build_and_test() -> Result<(), Box<dy
     assert_success("forge --help", &help_out);
     let help_text = String::from_utf8_lossy(&help_out.stdout);
     for cmd in [
-        "doctor", "compat", "new", "build", "test", "check", "bench", "inspect", "run", "help",
+        "doctor", "compat", "new", "build", "test", "check", "bench", "pack", "inspect", "run",
+        "help",
     ] {
         assert!(
             help_text.contains(cmd),
@@ -618,6 +619,17 @@ fn cli_help_and_unknown_project_errors_for_build_and_test() -> Result<(), Box<dy
     assert!(bench_help_text.contains("--filter"));
     assert!(bench_help_text.contains("--warmup"));
     assert!(bench_help_text.contains("--iterations"));
+
+    let pack_help = run_forge(&["help", "pack"])?;
+    assert_success("forge help pack", &pack_help);
+    let pack_help_text = String::from_utf8_lossy(&pack_help.stdout);
+    assert!(pack_help_text.contains("forge pack"));
+    assert!(pack_help_text.contains("--binary"));
+    assert!(pack_help_text.contains("--output-dir"));
+    assert!(pack_help_text.contains("--license-file"));
+    assert!(pack_help_text.contains("--third-party-notices"));
+    assert!(pack_help_text.contains("--msix-publisher"));
+    assert!(pack_help_text.contains("--msix-name"));
 
     // 2. Unknown project directory fails cleanly with structured ForgeError.
     let tmp = TempDir::new("workflows_unknown")?;
@@ -860,5 +872,95 @@ fn cli_bench_smoke_forwards_structured_release_results() -> Result<(), Box<dyn E
         .ok_or("expected kernels array in forge-bench JSON")?;
     assert_eq!(kernels.len(), 1);
     assert_eq!(kernels[0]["name"], "fib_iter");
+    Ok(())
+}
+
+#[test]
+fn cli_pack_stages_self_verified_release_bundle_end_to_end() -> Result<(), Box<dyn Error>> {
+    let repo_root = workspace_root()?;
+    let tmp = TempDir::new("pack_e2e")?;
+    let json_out_dir = tmp.path().join("json-release");
+    let json_out_str = json_out_dir.to_string_lossy().into_owned();
+
+    // Omit --license-file and --third-party-notices to prove workspace root auto-defaulting.
+    let pack_json_out = Command::new(forge_bin())
+        .args([
+            "pack",
+            "--binary",
+            forge_bin(),
+            "--output-dir",
+            &json_out_str,
+            "--name",
+            "forge-cli-e2e",
+            "--version",
+            "0.1.0",
+            "--msix-publisher",
+            "CN=FORGE Dev",
+            "--msix-name",
+            "Forge.CliE2E",
+            "--json",
+        ])
+        .current_dir(&repo_root)
+        .env("CARGO_NET_OFFLINE", "true")
+        .output()?;
+    assert_success("forge pack --json", &pack_json_out);
+
+    let report: PackReport = serde_json::from_slice(&pack_json_out.stdout)?;
+    assert!(report.success);
+    assert_eq!(report.exit_code, 0);
+    assert!(
+        report
+            .command
+            .windows(2)
+            .any(|pair| pair == ["-p", "forge-pack"])
+    );
+    assert!(report.command.iter().any(|arg| arg == "stage"));
+
+    let release = report
+        .release
+        .as_ref()
+        .ok_or("expected parsed StageReleaseReport JSON in PackReport::release")?;
+    assert_eq!(release["name"], "forge-cli-e2e");
+    assert_eq!(release["version"], "0.1.0");
+    assert_eq!(release["bundle_filename"], "forge-cli-e2e-0.1.0.zip");
+    assert_eq!(release["manifest_included"], true);
+    assert_eq!(release["verified"], true);
+    let staged_binaries = release["staged_binaries"]
+        .as_array()
+        .ok_or("expected staged_binaries array")?;
+    assert_eq!(staged_binaries.len(), 1);
+    let verified_count = release["verified_entry_count"]
+        .as_u64()
+        .ok_or("expected verified_entry_count")?;
+    assert!(verified_count >= 4);
+
+    assert!(json_out_dir.join("forge-cli-e2e-0.1.0.zip").is_file());
+    assert!(json_out_dir.join("SHA256SUMS.txt").is_file());
+
+    // Text mode smoke verification into a separate temp directory (cleaned up on drop).
+    let text_out_dir = tmp.path().join("text-release");
+    let text_out_str = text_out_dir.to_string_lossy().into_owned();
+    let pack_text_out = Command::new(forge_bin())
+        .args([
+            "pack",
+            "--binary",
+            forge_bin(),
+            "--output-dir",
+            &text_out_str,
+            "--name",
+            "forge-cli-text",
+            "--version",
+            "0.1.0",
+        ])
+        .current_dir(&repo_root)
+        .env("CARGO_NET_OFFLINE", "true")
+        .output()?;
+    assert_success("forge pack (text)", &pack_text_out);
+    let text = String::from_utf8_lossy(&pack_text_out.stdout);
+    assert!(text.contains("=== FORGE Pack ==="));
+    assert!(text.contains("SUCCEEDED"));
+    assert!(text.contains("Staged release bundle:"));
+    assert!(text_out_dir.join("forge-cli-text-0.1.0.zip").is_file());
+    assert!(text_out_dir.join("SHA256SUMS.txt").is_file());
     Ok(())
 }

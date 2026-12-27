@@ -11,9 +11,15 @@
 //!   `[A-Za-z_][A-Za-z0-9_]*` (length `1..=128`) before any SQL is constructed.
 //! - **Strictly Parameterized Query Builder:** [`QueryBuilder`] supports
 //!   [`SqlDialect::Ansi`], [`SqlDialect::Postgres`], [`SqlDialect::SqlServer`],
-//!   and [`SqlDialect::Sqlite`] with [`SelectBuilder`], [`InsertBuilder`],
-//!   [`UpdateBuilder`], and [`DeleteBuilder`]. Every user value is bound in
-//!   [`BuiltQuery::params`] and never interpolated into [`BuiltQuery::sql`].
+//!   and [`SqlDialect::Sqlite`] with [`SelectBuilder`] (including validated
+//!   `INNER JOIN` / `LEFT JOIN`, `WHERE IN`, `GROUP BY`, `HAVING`, and multi-column
+//!   `ORDER BY`), [`InsertBuilder`], [`UpdateBuilder`], and [`DeleteBuilder`]. Every
+//!   user value is bound in [`BuiltQuery::params`] and never interpolated into
+//!   [`BuiltQuery::sql`].
+//! - **Optimistic Concurrency Control:** [`RowVersion`], [`VersionedRecord`],
+//!   [`OptimisticStore`], [`update_with_version`], and [`build_optimistic_update`]
+//!   detect stale concurrent writes and reject them with [`ERR_DATA_CONCURRENCY_CONFLICT`]
+//!   while leaving newer committed state intact.
 //! - **Transactional In-Memory Store:** [`InMemoryDataStore`] implements [`DataStore`]
 //!   with [`InMemoryTx`] (implementing [`Transaction`]), providing atomic commits and
 //!   automatic rollback on explicit [`Transaction::rollback`] or on `Drop`.
@@ -48,6 +54,7 @@
 #![deny(missing_docs)]
 
 pub mod batch;
+pub mod concurrency;
 pub mod health;
 pub mod identifier;
 pub mod migration;
@@ -58,6 +65,9 @@ pub mod store;
 use forge_foundation::{ErrorCode, ErrorDomain};
 
 pub use batch::{BatchExecutor, BatchOperation, BatchReport, execute_batch_in_tx};
+pub use concurrency::{
+    OptimisticStore, RowVersion, VersionedRecord, build_optimistic_update, update_with_version,
+};
 pub use health::{DatabaseHealthProbe, DatabaseHealthReport, DatabaseHealthStatus};
 pub use identifier::{Identifier, MAX_IDENTIFIER_LEN};
 pub use migration::{MIGRATIONS_TABLE, Migration, MigrationReport, MigrationRunner};
@@ -65,8 +75,9 @@ pub use pagination::{
     DEFAULT_MAX_PAGE_SIZE, KeysetCursor, PageRequest, PageResponse, paginate_rows,
 };
 pub use query::{
-    BuiltQuery, DeleteBuilder, InsertBuilder, ParamValue, QueryBuilder, SelectBuilder,
-    SortDirection, SqlDialect, UpdateBuilder,
+    AggregateFunction, BuiltQuery, ColumnRef, ComparisonOp, DeleteBuilder, HavingExpr,
+    InsertBuilder, JoinClause, JoinSpec, JoinType, ParamValue, QueryBuilder, SelectBuilder,
+    SortDirection, SqlDialect, SqlValue, UpdateBuilder,
 };
 pub use store::{
     ColumnDef, ColumnType, DataStore, InMemoryDataStore, InMemoryTx, Row, TableSchema, Transaction,
@@ -105,3 +116,6 @@ pub const ERR_DATA_BATCH_FAILED: ErrorCode = ErrorCode::new(ErrorDomain::Foundat
 
 /// Error code when a [`DatabaseHealthProbe`] reports an unhealthy store state.
 pub const ERR_DATA_HEALTH_CHECK_FAILED: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 1110);
+
+/// Error code when an optimistic concurrency check detects a stale [`RowVersion`].
+pub const ERR_DATA_CONCURRENCY_CONFLICT: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 1111);

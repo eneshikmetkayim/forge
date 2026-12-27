@@ -18,6 +18,8 @@
 //!   (`cargo fmt --check` + `cargo clippy --all-targets -- -D warnings`, or `dotnet build --no-incremental --warnaserror`).
 //! - `forge bench [--smoke] [--filter <pattern>] [--warmup <n>] [--iterations <n>] [--json]` —
 //!   reproducible `ForgeCLR` Tier 0 vs Tier 1 vs Tier 2 x64 JIT benchmark execution via `forge-bench`.
+//! - `forge pack [--binary <path>] [--output-dir <dir>] [--name <bundle>] [--version <semver>] [--license-file <path>] [--third-party-notices <path>] [--msix-publisher <pub>] [--msix-name <id>] [--json]` —
+//!   deterministic release bundle staging, sealing, and self-verification via `forge-pack`.
 //!
 //! # Examples
 //!
@@ -44,6 +46,7 @@ pub mod cli;
 pub mod compat;
 pub mod doctor;
 pub mod inspect;
+pub mod pack;
 pub mod run;
 pub mod templates;
 pub mod workflow;
@@ -57,8 +60,8 @@ pub use bench::{
 };
 pub use cli::{
     BenchCliOptions, BuildCliOptions, CheckCliOptions, Command, CompatOptions, DoctorOptions,
-    HelpTopic, InspectCliOptions, NewAction, NewCreateOptions, RunCliOptions, TestCliOptions,
-    parse_args, render_help, render_version,
+    HelpTopic, InspectCliOptions, NewAction, NewCreateOptions, PackCliOptions, RunCliOptions,
+    TestCliOptions, parse_args, render_help, render_version,
 };
 pub use compat::{CompatReport, CompatibilityTierReport, build_compat_report, format_compat_text};
 pub use doctor::{
@@ -70,6 +73,12 @@ pub use inspect::{
     AssemblyIdentitySummary, AssemblyRefSummary, CliHeaderSummary, DisassembledInstruction,
     InspectReport, MetadataRootSummary, MethodDefSummary, MethodDisasmSummary, inspect_structured,
     inspect_structured_bytes, inspect_text,
+};
+pub use pack::{
+    DEFAULT_LICENSE_FILE, DEFAULT_PACK_NAME, DEFAULT_PACK_OUTPUT_DIR,
+    DEFAULT_THIRD_PARTY_NOTICES_FILE, PackCommandPlan, PackReport, find_pack_workspace_root_from,
+    format_pack_text, looks_like_pack_workspace, plan_pack_command, resolve_pack_workspace_root,
+    run_pack,
 };
 pub use run::{
     GcStatsReport, RunReport, TieredStatsReport, execution_mode_label, format_tiered_summary_text,
@@ -167,6 +176,10 @@ pub fn execute_command(command: Command) -> Result<CommandOutput> {
         Command::Bench(opts) => {
             let report = run_bench(&opts)?;
             render_with_code(&report, report.exit_code, opts.json, format_bench_text)
+        }
+        Command::Pack(opts) => {
+            let report = run_pack(&opts)?;
+            render_with_code(&report, report.exit_code, opts.json, format_pack_text)
         }
     }
 }

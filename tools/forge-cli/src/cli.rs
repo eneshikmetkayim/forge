@@ -30,6 +30,8 @@ pub enum HelpTopic {
     Check,
     /// `forge bench` help.
     Bench,
+    /// `forge pack` help.
+    Pack,
 }
 
 /// Options for `forge doctor`.
@@ -175,6 +177,29 @@ pub struct BenchCliOptions {
     pub json: bool,
 }
 
+/// Options for `forge pack [--binary <path>] [--output-dir <dir>] [--name <bundle>] [--version <semver>] [--license-file <path>] [--third-party-notices <path>] [--msix-publisher <pub>] [--msix-name <id>] [--json]`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PackCliOptions {
+    /// One or more executable binary paths to stage into `bin/<exe>`.
+    pub binaries: Vec<PathBuf>,
+    /// Destination directory where `<name>-<version>.zip` and `SHA256SUMS.txt` are written.
+    pub output_dir: Option<PathBuf>,
+    /// Release bundle package name.
+    pub name: Option<String>,
+    /// Release semantic version (e.g. `0.1.0`).
+    pub version: Option<String>,
+    /// Optional explicit `LICENSE` file path (defaults to `<workspace>/LICENSE`).
+    pub license_file: Option<PathBuf>,
+    /// Optional explicit `THIRD_PARTY_NOTICES.txt` path (defaults to `<workspace>/THIRD_PARTY_NOTICES.txt`).
+    pub third_party_notices: Option<PathBuf>,
+    /// Optional MSIX `Publisher` (`CN=...`); must be paired with `msix_name`.
+    pub msix_publisher: Option<String>,
+    /// Optional MSIX `Identity Name`; must be paired with `msix_publisher`.
+    pub msix_name: Option<String>,
+    /// Emit deterministic JSON output.
+    pub json: bool,
+}
+
 /// Parsed top-level `forge` CLI command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
@@ -200,9 +225,11 @@ pub enum Command {
     Check(CheckCliOptions),
     /// Run the `ForgeCLR` Tier 0 vs Tier 1 vs Tier 2 x64 JIT benchmark suite (`forge-bench`).
     Bench(BenchCliOptions),
+    /// Stage, seal, and self-verify a deterministic Windows 11 release bundle (`forge-pack`).
+    Pack(PackCliOptions),
 }
 
-const TOP_USAGE: &str = "usage: forge <doctor|compat|new|build|test|check|bench|inspect|run|help> [options] | forge --version";
+const TOP_USAGE: &str = "usage: forge <doctor|compat|new|build|test|check|bench|pack|inspect|run|help> [options] | forge --version";
 
 /// Parses command-line arguments (excluding `argv[0]`) into a typed [`Command`].
 ///
@@ -233,6 +260,7 @@ where
         "test" => parse_test_args(rest),
         "check" => parse_check_args(rest),
         "bench" => parse_bench_args(rest),
+        "pack" => parse_pack_args(rest),
         other => Err(
             ForgeError::tooling(700, format!("unrecognized command or option: {other}"))
                 .with_context(TOP_USAGE),
@@ -253,15 +281,16 @@ fn parse_help_args(args: &[String]) -> Result<Command> {
             "test" => Ok(Command::Help(HelpTopic::Test)),
             "check" => Ok(Command::Help(HelpTopic::Check)),
             "bench" => Ok(Command::Help(HelpTopic::Bench)),
+            "pack" => Ok(Command::Help(HelpTopic::Pack)),
             other => Err(
                 ForgeError::tooling(701, format!("unknown help topic: {other}")).with_context(
-                    "valid topics: doctor, compat, new, build, test, check, bench, inspect, run",
+                    "valid topics: doctor, compat, new, build, test, check, bench, pack, inspect, run",
                 ),
             ),
         },
         _ => Err(
             ForgeError::tooling(702, "too many arguments to `forge help`").with_context(
-                "usage: forge help [doctor|compat|new|build|test|check|bench|inspect|run]",
+                "usage: forge help [doctor|compat|new|build|test|check|bench|pack|inspect|run]",
             ),
         ),
     }
@@ -755,6 +784,117 @@ fn parse_non_empty_pattern(raw: &str, usage: &str) -> Result<String> {
     Ok(trimmed.to_owned())
 }
 
+fn parse_non_empty_pack_value(flag: &str, raw: &str, usage: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(
+            ForgeError::tooling(744, format!("{flag} requires a non-empty value"))
+                .with_context(usage),
+        );
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn take_pack_flag_value(
+    args: &[String],
+    idx: &mut usize,
+    flag: &str,
+    inline_value: Option<&str>,
+    usage: &str,
+) -> Result<String> {
+    let raw = if let Some(val) = inline_value {
+        val
+    } else {
+        *idx += 1;
+        args.get(*idx).map(String::as_str).ok_or_else(|| {
+            ForgeError::tooling(744, format!("{flag} requires a value")).with_context(usage)
+        })?
+    };
+    parse_non_empty_pack_value(flag, raw, usage)
+}
+
+fn parse_pack_args(args: &[String]) -> Result<Command> {
+    const USAGE: &str = "usage: forge pack [--binary <path>] [--output-dir <dir>] [--name <bundle>] [--version <semver>] [--license-file <path>] [--third-party-notices <path>] [--msix-publisher <pub>] [--msix-name <id>] [--json]";
+    let mut opts = PackCliOptions::default();
+    let mut idx = 0;
+
+    while let Some(arg) = args.get(idx) {
+        if matches!(arg.as_str(), "-h" | "--help") {
+            return Ok(Command::Help(HelpTopic::Pack));
+        }
+        if arg == "--json" {
+            opts.json = true;
+            idx += 1;
+            continue;
+        }
+
+        let (flag, inline_val) = match arg.split_once('=') {
+            Some((lhs, rhs)) => (lhs, Some(rhs)),
+            None => (arg.as_str(), None),
+        };
+        match flag {
+            "--binary" => {
+                opts.binaries.push(PathBuf::from(take_pack_flag_value(
+                    args, &mut idx, flag, inline_val, USAGE,
+                )?));
+            }
+            "--output-dir" => {
+                opts.output_dir = Some(PathBuf::from(take_pack_flag_value(
+                    args, &mut idx, flag, inline_val, USAGE,
+                )?));
+            }
+            "--name" => {
+                opts.name = Some(take_pack_flag_value(
+                    args, &mut idx, flag, inline_val, USAGE,
+                )?);
+            }
+            "--version" => {
+                opts.version = Some(take_pack_flag_value(
+                    args, &mut idx, flag, inline_val, USAGE,
+                )?);
+            }
+            "--license-file" => {
+                opts.license_file = Some(PathBuf::from(take_pack_flag_value(
+                    args, &mut idx, flag, inline_val, USAGE,
+                )?));
+            }
+            "--third-party-notices" => {
+                opts.third_party_notices = Some(PathBuf::from(take_pack_flag_value(
+                    args, &mut idx, flag, inline_val, USAGE,
+                )?));
+            }
+            "--msix-publisher" => {
+                opts.msix_publisher = Some(take_pack_flag_value(
+                    args, &mut idx, flag, inline_val, USAGE,
+                )?);
+            }
+            "--msix-name" => {
+                opts.msix_name = Some(take_pack_flag_value(
+                    args, &mut idx, flag, inline_val, USAGE,
+                )?);
+            }
+            _ => {
+                return Err(ForgeError::tooling(
+                    745,
+                    format!("unrecognized option or argument for `forge pack`: {arg}"),
+                )
+                .with_context(USAGE));
+            }
+        }
+        idx += 1;
+    }
+
+    if opts.msix_publisher.is_some() != opts.msix_name.is_some() {
+        return Err(ForgeError::tooling(
+            746,
+            "`--msix-publisher` and `--msix-name` must be supplied together for `forge pack`",
+        )
+        .with_context(USAGE));
+    }
+
+    Ok(Command::Pack(opts))
+}
+
 fn parse_workflow_flags(
     args: &[String],
     subcommand: &str,
@@ -957,6 +1097,25 @@ const HELP_BENCH: &str = "Usage:\n\
    --iterations <n>     Override timed measurement iterations per kernel (>= 1)\n\
    --json               Emit deterministic machine-readable JSON output\n";
 
+const HELP_PACK: &str = "Usage:\n\
+   forge pack [--binary <path>] [--output-dir <dir>] [--name <bundle>] [--version <semver>] [--license-file <path>] [--third-party-notices <path>] [--msix-publisher <pub>] [--msix-name <id>] [--json]\n\
+ \n\
+ Plans and invokes `cargo run -p forge-pack -- stage ...` from the FORGE\n\
+ workspace root to stage binaries, validate LICENSE/THIRD_PARTY_NOTICES.txt,\n\
+ optionally generate AppxManifest.xml, seal a deterministic .zip + SHA256SUMS.txt,\n\
+ and self-verify the release bundle.\n\
+ \n\
+ Options:\n\
+   --binary <path>               Executable binary to stage into bin/ (repeatable; defaults to current forge binary)\n\
+   --output-dir <dir>            Output directory for <name>-<version>.zip and SHA256SUMS.txt (default: <workspace>/dist)\n\
+   --name <bundle>               Release bundle package name (default: forge-win11-x64)\n\
+   --version <semver>            Release semantic version (default: workspace version)\n\
+   --license-file <path>         Authoritative LICENSE file (default: <workspace>/LICENSE)\n\
+   --third-party-notices <path>  Third-party notices file (default: <workspace>/THIRD_PARTY_NOTICES.txt)\n\
+   --msix-publisher <pub>        Optional MSIX Identity Publisher (CN=...; paired with --msix-name)\n\
+   --msix-name <id>              Optional MSIX Identity Name (paired with --msix-publisher)\n\
+   --json                        Emit deterministic machine-readable JSON output\n";
+
 /// Renders help text for the requested [`HelpTopic`].
 pub fn render_help(topic: HelpTopic) -> String {
     match topic {
@@ -976,6 +1135,7 @@ pub fn render_help(topic: HelpTopic) -> String {
                test     Auto-detect and run tests for a Rust-native (Cargo.toml) or managed .NET (*.csproj) project\n\
                check    Auto-detect and run formatting/lint verification (cargo fmt + clippy / dotnet warnaserror)\n\
                bench    Run the ForgeCLR Tier 0 vs Tier 1 vs Tier 2 x64 JIT benchmark suite (forge-bench)\n\
+               pack     Stage, seal, and self-verify a deterministic release bundle (forge-pack)\n\
                inspect  Inspect ECMA-335 PE/CLI metadata and optional CIL disassembly\n\
                run      Execute a managed .NET 10 assembly independently on ForgeCLR\n\
                help     Show detailed help for a subcommand\n\
@@ -992,6 +1152,7 @@ pub fn render_help(topic: HelpTopic) -> String {
         HelpTopic::Test => String::from(HELP_TEST),
         HelpTopic::Check => String::from(HELP_CHECK),
         HelpTopic::Bench => String::from(HELP_BENCH),
+        HelpTopic::Pack => String::from(HELP_PACK),
     }
 }
 
@@ -1259,6 +1420,43 @@ mod tests {
             parse_args(["help", "bench"])?,
             Command::Help(HelpTopic::Bench)
         );
+        assert_eq!(
+            parse_args(["help", "pack"])?,
+            Command::Help(HelpTopic::Pack)
+        );
+        assert_eq!(
+            parse_args(["pack"])?,
+            Command::Pack(PackCliOptions::default())
+        );
+        assert_eq!(
+            parse_args([
+                "pack",
+                "--binary",
+                "bin/forge.exe",
+                "--output-dir=dist/out",
+                "--name",
+                "forge-release",
+                "--version=0.2.0",
+                "--license-file",
+                "LICENSE",
+                "--third-party-notices=THIRD_PARTY_NOTICES.txt",
+                "--msix-publisher",
+                "CN=FORGE",
+                "--msix-name=Forge.App",
+                "--json"
+            ])?,
+            Command::Pack(PackCliOptions {
+                binaries: vec![PathBuf::from("bin/forge.exe")],
+                output_dir: Some(PathBuf::from("dist/out")),
+                name: Some(String::from("forge-release")),
+                version: Some(String::from("0.2.0")),
+                license_file: Some(PathBuf::from("LICENSE")),
+                third_party_notices: Some(PathBuf::from("THIRD_PARTY_NOTICES.txt")),
+                msix_publisher: Some(String::from("CN=FORGE")),
+                msix_name: Some(String::from("Forge.App")),
+                json: true,
+            })
+        );
         Ok(())
     }
 
@@ -1299,6 +1497,13 @@ mod tests {
         assert!(parse_args(["bench", "--warmup", "abc"]).is_err());
         assert!(parse_args(["bench", "--iterations", "0"]).is_err());
         assert!(parse_args(["bench", "--iterations=0"]).is_err());
+        assert!(parse_args(["pack", "--bogus"]).is_err());
+        assert!(parse_args(["pack", "--binary"]).is_err());
+        assert!(parse_args(["pack", "--binary="]).is_err());
+        assert!(parse_args(["pack", "--output-dir"]).is_err());
+        assert!(parse_args(["pack", "--name="]).is_err());
+        assert!(parse_args(["pack", "--msix-publisher", "CN=FORGE"]).is_err());
+        assert!(parse_args(["pack", "--msix-name", "Forge.App"]).is_err());
         assert!(parse_args(["help", "unknown"]).is_err());
     }
 
@@ -1311,7 +1516,8 @@ mod tests {
 
         let general = render_help(HelpTopic::General);
         for cmd in [
-            "doctor", "compat", "new", "build", "test", "check", "bench", "inspect", "run", "help",
+            "doctor", "compat", "new", "build", "test", "check", "bench", "pack", "inspect", "run",
+            "help",
         ] {
             assert!(
                 general.contains(cmd),
@@ -1330,6 +1536,7 @@ mod tests {
             HelpTopic::Test,
             HelpTopic::Check,
             HelpTopic::Bench,
+            HelpTopic::Pack,
         ] {
             let text = render_help(topic);
             assert!(text.contains("Usage:"));

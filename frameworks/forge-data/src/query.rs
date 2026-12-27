@@ -127,6 +127,314 @@ where
     }
 }
 
+/// Alias for [`ParamValue`] representing a strictly bound SQL parameter value.
+pub type SqlValue = ParamValue;
+
+/// A validated SQL column reference, either unqualified (`"col"`) or
+/// table/alias-qualified (`"tbl"."col"`).
+///
+/// Every component is a validated [`Identifier`], ensuring zero raw SQL string
+/// interpolation in `SELECT`, `JOIN ... ON`, `WHERE`, `GROUP BY`, `HAVING`, and
+/// `ORDER BY` clauses.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct ColumnRef {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    qualifier: Option<Identifier>,
+    column: Identifier,
+}
+
+impl ColumnRef {
+    /// Creates an unqualified column reference (`"column"`).
+    pub const fn unqualified(column: Identifier) -> Self {
+        Self {
+            qualifier: None,
+            column,
+        }
+    }
+
+    /// Creates a table- or alias-qualified column reference (`"qualifier"."column"`).
+    pub const fn qualified(qualifier: Identifier, column: Identifier) -> Self {
+        Self {
+            qualifier: Some(qualifier),
+            column,
+        }
+    }
+
+    /// Returns the optional table/alias qualifier.
+    pub const fn qualifier(&self) -> Option<&Identifier> {
+        self.qualifier.as_ref()
+    }
+
+    /// Returns the validated column [`Identifier`].
+    pub const fn column(&self) -> &Identifier {
+        &self.column
+    }
+
+    /// Formats this column reference with dialect-appropriate identifier quoting.
+    pub fn quote(&self, dialect: SqlDialect) -> String {
+        match &self.qualifier {
+            Some(qual) => format!("{}.{}", qual.quote(dialect), self.column.quote(dialect)),
+            None => self.column.quote(dialect),
+        }
+    }
+
+    fn matches_unqualified(&self, col: &Identifier) -> bool {
+        self.qualifier.is_none() && &self.column == col
+    }
+
+    fn display_label(&self) -> String {
+        match &self.qualifier {
+            Some(qual) => format!("{qual}.{}", self.column),
+            None => self.column.as_str().to_owned(),
+        }
+    }
+}
+
+impl From<Identifier> for ColumnRef {
+    fn from(column: Identifier) -> Self {
+        Self::unqualified(column)
+    }
+}
+
+impl From<(Identifier, Identifier)> for ColumnRef {
+    fn from((qualifier, column): (Identifier, Identifier)) -> Self {
+        Self::qualified(qualifier, column)
+    }
+}
+
+/// SQL `JOIN` strategy supported by [`SelectBuilder`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum JoinType {
+    /// `INNER JOIN`.
+    Inner,
+    /// `LEFT JOIN`.
+    Left,
+}
+
+impl JoinType {
+    const fn as_sql(self) -> &'static str {
+        match self {
+            Self::Inner => "INNER JOIN",
+            Self::Left => "LEFT JOIN",
+        }
+    }
+}
+
+/// A validated SQL `JOIN` clause with optional table alias and `ON` equality condition.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct JoinClause {
+    /// `INNER JOIN` or `LEFT JOIN`.
+    pub kind: JoinType,
+    /// Validated joined table name.
+    pub table: Identifier,
+    /// Optional validated table alias (`AS <alias>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<Identifier>,
+    /// Left-hand validated column reference in `ON <left_col> = <right_col>`.
+    pub left_col: ColumnRef,
+    /// Right-hand validated column reference in `ON <left_col> = <right_col>`.
+    pub right_col: ColumnRef,
+}
+
+/// Fluent builder for constructing a strictly validated [`JoinClause`] via `.on(left_col, right_col)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JoinSpec {
+    kind: JoinType,
+    table: Identifier,
+    alias: Option<Identifier>,
+}
+
+impl JoinSpec {
+    /// Starts an `INNER JOIN <table>` specification.
+    pub const fn inner(table: Identifier) -> Self {
+        Self {
+            kind: JoinType::Inner,
+            table,
+            alias: None,
+        }
+    }
+
+    /// Starts a `LEFT JOIN <table>` specification.
+    pub const fn left(table: Identifier) -> Self {
+        Self {
+            kind: JoinType::Left,
+            table,
+            alias: None,
+        }
+    }
+
+    /// Attaches a validated SQL alias (`AS <alias>`) to the joined table.
+    #[must_use]
+    pub fn alias(mut self, alias: Identifier) -> Self {
+        self.alias = Some(alias);
+        self
+    }
+
+    /// Completes the join with a validated `ON <left_col> = <right_col>` equality condition.
+    pub fn on(self, left_col: impl Into<ColumnRef>, right_col: impl Into<ColumnRef>) -> JoinClause {
+        JoinClause {
+            kind: self.kind,
+            table: self.table,
+            alias: self.alias,
+            left_col: left_col.into(),
+            right_col: right_col.into(),
+        }
+    }
+}
+
+/// Comparison operator for parameterized `HAVING` clauses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ComparisonOp {
+    /// Equality (`=`).
+    Eq,
+    /// Inequality (`<>`).
+    Ne,
+    /// Greater than (`>`).
+    Gt,
+    /// Greater than or equal (`>=`).
+    Gte,
+    /// Less than (`<`).
+    Lt,
+    /// Less than or equal (`<=`).
+    Lte,
+}
+
+impl ComparisonOp {
+    const fn as_sql(self) -> &'static str {
+        match self {
+            Self::Eq => "=",
+            Self::Ne => "<>",
+            Self::Gt => ">",
+            Self::Gte => ">=",
+            Self::Lt => "<",
+            Self::Lte => "<=",
+        }
+    }
+}
+
+/// Standard SQL aggregate function for validated `HAVING` expressions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AggregateFunction {
+    /// `COUNT(<col>)`.
+    Count,
+    /// `SUM(<col>)`.
+    Sum,
+    /// `AVG(<col>)`.
+    Avg,
+    /// `MIN(<col>)`.
+    Min,
+    /// `MAX(<col>)`.
+    Max,
+}
+
+impl AggregateFunction {
+    const fn as_sql(self) -> &'static str {
+        match self {
+            Self::Count => "COUNT",
+            Self::Sum => "SUM",
+            Self::Avg => "AVG",
+            Self::Min => "MIN",
+            Self::Max => "MAX",
+        }
+    }
+}
+
+/// Validated left-hand expression in a parameterized `HAVING` predicate.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum HavingExpr {
+    /// Unqualified or qualified column reference (`"col"` or `"tbl"."col"`).
+    Column(ColumnRef),
+    /// `COUNT(*)`.
+    CountAll,
+    /// Aggregate over a validated column reference (e.g., `SUM("o"."amount")`).
+    Aggregate {
+        /// SQL aggregate function.
+        func: AggregateFunction,
+        /// Validated column argument.
+        column: ColumnRef,
+    },
+}
+
+impl HavingExpr {
+    /// Constructs a column-reference `HAVING` expression.
+    pub fn column(col: impl Into<ColumnRef>) -> Self {
+        Self::Column(col.into())
+    }
+
+    /// Constructs a `COUNT(*)` `HAVING` expression.
+    pub const fn count_all() -> Self {
+        Self::CountAll
+    }
+
+    /// Constructs a `COUNT(<col>)` `HAVING` expression.
+    pub fn count(col: impl Into<ColumnRef>) -> Self {
+        Self::Aggregate {
+            func: AggregateFunction::Count,
+            column: col.into(),
+        }
+    }
+
+    /// Constructs a `SUM(<col>)` `HAVING` expression.
+    pub fn sum(col: impl Into<ColumnRef>) -> Self {
+        Self::Aggregate {
+            func: AggregateFunction::Sum,
+            column: col.into(),
+        }
+    }
+
+    /// Constructs a `AVG(<col>)` `HAVING` expression.
+    pub fn avg(col: impl Into<ColumnRef>) -> Self {
+        Self::Aggregate {
+            func: AggregateFunction::Avg,
+            column: col.into(),
+        }
+    }
+
+    /// Constructs a `MIN(<col>)` `HAVING` expression.
+    pub fn min(col: impl Into<ColumnRef>) -> Self {
+        Self::Aggregate {
+            func: AggregateFunction::Min,
+            column: col.into(),
+        }
+    }
+
+    /// Constructs a `MAX(<col>)` `HAVING` expression.
+    pub fn max(col: impl Into<ColumnRef>) -> Self {
+        Self::Aggregate {
+            func: AggregateFunction::Max,
+            column: col.into(),
+        }
+    }
+
+    fn format_sql(&self, dialect: SqlDialect) -> String {
+        match self {
+            Self::Column(col) => col.quote(dialect),
+            Self::CountAll => String::from("COUNT(*)"),
+            Self::Aggregate { func, column } => {
+                format!("{}({})", func.as_sql(), column.quote(dialect))
+            }
+        }
+    }
+}
+
+impl From<Identifier> for HavingExpr {
+    fn from(col: Identifier) -> Self {
+        Self::Column(ColumnRef::unqualified(col))
+    }
+}
+
+impl From<ColumnRef> for HavingExpr {
+    fn from(col: ColumnRef) -> Self {
+        Self::Column(col)
+    }
+}
+
+impl From<(Identifier, Identifier)> for HavingExpr {
+    fn from(pair: (Identifier, Identifier)) -> Self {
+        Self::Column(ColumnRef::from(pair))
+    }
+}
+
 /// Sort direction for `ORDER BY` clauses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SortDirection {
@@ -191,8 +499,12 @@ impl QueryBuilder {
         SelectBuilder {
             dialect: self.dialect,
             table,
+            table_alias: None,
             columns: Vec::new(),
+            joins: Vec::new(),
             predicates: Vec::new(),
+            group_by: Vec::new(),
+            having: Vec::new(),
             order_by: Vec::new(),
             limit: None,
             offset: None,
@@ -230,11 +542,18 @@ impl QueryBuilder {
 
 #[derive(Debug, Clone)]
 enum Predicate {
-    Eq(Identifier, ParamValue),
-    Ne(Identifier, ParamValue),
-    Gt(Identifier, ParamValue),
-    Lt(Identifier, ParamValue),
-    In(Identifier, Vec<ParamValue>),
+    Eq(ColumnRef, ParamValue),
+    Ne(ColumnRef, ParamValue),
+    Gt(ColumnRef, ParamValue),
+    Lt(ColumnRef, ParamValue),
+    In(ColumnRef, Vec<ParamValue>),
+}
+
+#[derive(Debug, Clone)]
+struct HavingPredicate {
+    expr: HavingExpr,
+    op: ComparisonOp,
+    value: ParamValue,
 }
 
 fn append_where_clause(
@@ -279,7 +598,7 @@ fn append_where_clause(
                         ERR_DATA_INVALID_QUERY,
                         "WHERE IN clause requires at least one bound value",
                     )
-                    .with_context(col.as_str()));
+                    .with_context(col.display_label()));
                 }
                 let mut placeholders = Vec::with_capacity(vals.len());
                 for val in vals {
@@ -306,76 +625,197 @@ enum LimitOffsetValue {
 }
 
 /// Builder for strictly parameterized `SELECT` queries.
+///
+/// Supports validated projections, `FROM` table aliases, `INNER JOIN` / `LEFT JOIN`,
+/// parameterized `WHERE` (including `IN`), `GROUP BY`, parameterized `HAVING`,
+/// multi-column `ORDER BY`, and literal or parameterized `LIMIT` / `OFFSET`.
 #[derive(Debug, Clone)]
 pub struct SelectBuilder {
     dialect: SqlDialect,
     table: Identifier,
-    columns: Vec<Identifier>,
+    table_alias: Option<Identifier>,
+    columns: Vec<ColumnRef>,
+    joins: Vec<JoinClause>,
     predicates: Vec<Predicate>,
-    order_by: Vec<(Identifier, SortDirection)>,
+    group_by: Vec<ColumnRef>,
+    having: Vec<HavingPredicate>,
+    order_by: Vec<(ColumnRef, SortDirection)>,
     limit: Option<LimitOffsetValue>,
     offset: Option<LimitOffsetValue>,
 }
 
 impl SelectBuilder {
-    /// Adds a single projected column to the `SELECT` list.
+    /// Attaches a validated table alias (`FROM "table" AS "alias"`) to the primary table.
     #[must_use]
-    pub fn column(mut self, col: Identifier) -> Self {
-        self.columns.push(col);
+    pub fn from_alias(mut self, alias: Identifier) -> Self {
+        self.table_alias = Some(alias);
+        self
+    }
+
+    /// Adds a single projected column (`Identifier` or qualified [`ColumnRef`]) to the `SELECT` list.
+    #[must_use]
+    pub fn column(mut self, col: impl Into<ColumnRef>) -> Self {
+        self.columns.push(col.into());
         self
     }
 
     /// Appends multiple projected columns to the `SELECT` list.
     #[must_use]
-    pub fn columns(mut self, cols: impl IntoIterator<Item = Identifier>) -> Self {
-        self.columns.extend(cols);
+    pub fn columns<C>(mut self, cols: impl IntoIterator<Item = C>) -> Self
+    where
+        C: Into<ColumnRef>,
+    {
+        self.columns.extend(cols.into_iter().map(Into::into));
+        self
+    }
+
+    /// Appends a pre-built validated [`JoinClause`] (for example from [`JoinSpec::inner`]
+    /// or [`JoinSpec::left`] followed by `.on(...)`).
+    #[must_use]
+    pub fn join(mut self, clause: JoinClause) -> Self {
+        self.joins.push(clause);
+        self
+    }
+
+    /// Appends a validated `INNER JOIN <table> [AS <alias>] ON <left_col> = <right_col>` clause.
+    #[must_use]
+    pub fn inner_join(
+        mut self,
+        table: Identifier,
+        alias: Option<Identifier>,
+        left_col: impl Into<ColumnRef>,
+        right_col: impl Into<ColumnRef>,
+    ) -> Self {
+        self.joins.push(JoinClause {
+            kind: JoinType::Inner,
+            table,
+            alias,
+            left_col: left_col.into(),
+            right_col: right_col.into(),
+        });
+        self
+    }
+
+    /// Appends a validated `LEFT JOIN <table> [AS <alias>] ON <left_col> = <right_col>` clause.
+    #[must_use]
+    pub fn left_join(
+        mut self,
+        table: Identifier,
+        alias: Option<Identifier>,
+        left_col: impl Into<ColumnRef>,
+        right_col: impl Into<ColumnRef>,
+    ) -> Self {
+        self.joins.push(JoinClause {
+            kind: JoinType::Left,
+            table,
+            alias,
+            left_col: left_col.into(),
+            right_col: right_col.into(),
+        });
         self
     }
 
     /// Adds a `column = <param>` predicate.
     #[must_use]
-    pub fn where_eq(mut self, col: Identifier, value: impl Into<ParamValue>) -> Self {
-        self.predicates.push(Predicate::Eq(col, value.into()));
+    pub fn where_eq(mut self, col: impl Into<ColumnRef>, value: impl Into<ParamValue>) -> Self {
+        self.predicates
+            .push(Predicate::Eq(col.into(), value.into()));
         self
     }
 
     /// Adds a `column <> <param>` predicate.
     #[must_use]
-    pub fn where_ne(mut self, col: Identifier, value: impl Into<ParamValue>) -> Self {
-        self.predicates.push(Predicate::Ne(col, value.into()));
+    pub fn where_ne(mut self, col: impl Into<ColumnRef>, value: impl Into<ParamValue>) -> Self {
+        self.predicates
+            .push(Predicate::Ne(col.into(), value.into()));
         self
     }
 
     /// Adds a `column > <param>` predicate.
     #[must_use]
-    pub fn where_gt(mut self, col: Identifier, value: impl Into<ParamValue>) -> Self {
-        self.predicates.push(Predicate::Gt(col, value.into()));
+    pub fn where_gt(mut self, col: impl Into<ColumnRef>, value: impl Into<ParamValue>) -> Self {
+        self.predicates
+            .push(Predicate::Gt(col.into(), value.into()));
         self
     }
 
     /// Adds a `column < <param>` predicate.
     #[must_use]
-    pub fn where_lt(mut self, col: Identifier, value: impl Into<ParamValue>) -> Self {
-        self.predicates.push(Predicate::Lt(col, value.into()));
+    pub fn where_lt(mut self, col: impl Into<ColumnRef>, value: impl Into<ParamValue>) -> Self {
+        self.predicates
+            .push(Predicate::Lt(col.into(), value.into()));
         self
     }
 
-    /// Adds a `column IN (<param1>, <param2>, ...)` predicate.
+    /// Adds a `column IN (<param1>, <param2>, ...)` predicate with strictly bound parameters.
+    ///
+    /// **Empty list behavior:** An empty `values` list is rejected deterministically during
+    /// [`SelectBuilder::build`] with [`ERR_DATA_INVALID_QUERY`] rather than emitting invalid
+    /// `IN ()` SQL.
     #[must_use]
     pub fn where_in(
         mut self,
-        col: Identifier,
+        col: impl Into<ColumnRef>,
         values: impl IntoIterator<Item = ParamValue>,
     ) -> Self {
         self.predicates
-            .push(Predicate::In(col, values.into_iter().collect()));
+            .push(Predicate::In(col.into(), values.into_iter().collect()));
         self
     }
 
-    /// Appends an `ORDER BY` term.
+    /// Appends one or more validated columns to the `GROUP BY` clause.
     #[must_use]
-    pub fn order_by(mut self, col: Identifier, direction: SortDirection) -> Self {
-        self.order_by.push((col, direction));
+    pub fn group_by<C>(mut self, cols: impl IntoIterator<Item = C>) -> Self
+    where
+        C: Into<ColumnRef>,
+    {
+        self.group_by.extend(cols.into_iter().map(Into::into));
+        self
+    }
+
+    /// Appends a single validated column to the `GROUP BY` clause.
+    #[must_use]
+    pub fn group_by_column(mut self, col: impl Into<ColumnRef>) -> Self {
+        self.group_by.push(col.into());
+        self
+    }
+
+    /// Appends a strictly parameterized `HAVING <expr> <op> <param>` predicate.
+    ///
+    /// Multiple `having` calls are combined with `AND`.
+    #[must_use]
+    pub fn having(
+        mut self,
+        expr: impl Into<HavingExpr>,
+        op: ComparisonOp,
+        value: impl Into<ParamValue>,
+    ) -> Self {
+        self.having.push(HavingPredicate {
+            expr: expr.into(),
+            op,
+            value: value.into(),
+        });
+        self
+    }
+
+    /// Appends an `ORDER BY` term. Can be called multiple times for multi-column sorting.
+    #[must_use]
+    pub fn order_by(mut self, col: impl Into<ColumnRef>, direction: SortDirection) -> Self {
+        self.order_by.push((col.into(), direction));
+        self
+    }
+
+    /// Appends multiple `(column, SortDirection)` terms to the `ORDER BY` clause.
+    #[must_use]
+    pub fn order_by_columns<C>(
+        mut self,
+        terms: impl IntoIterator<Item = (C, SortDirection)>,
+    ) -> Self
+    where
+        C: Into<ColumnRef>,
+    {
+        self.order_by
+            .extend(terms.into_iter().map(|(c, d)| (c.into(), d)));
         self
     }
 
@@ -415,9 +855,15 @@ impl SelectBuilder {
                     SortDirection::Desc => self.where_lt(cursor.column.clone(), after.clone()),
                 };
             }
-            if !self.order_by.iter().any(|(col, _)| col == &cursor.column) {
-                self.order_by
-                    .push((cursor.column.clone(), cursor.direction));
+            if !self
+                .order_by
+                .iter()
+                .any(|(col, _)| col.matches_unqualified(&cursor.column))
+            {
+                self.order_by.push((
+                    ColumnRef::unqualified(cursor.column.clone()),
+                    cursor.direction,
+                ));
             }
             self.limit = Some(LimitOffsetValue::Param(limit_i64));
             self.offset = None;
@@ -453,8 +899,53 @@ impl SelectBuilder {
         };
 
         let mut sql = format!("SELECT {projection} FROM {}", self.table.quote(dialect));
+        if let Some(alias) = &self.table_alias {
+            let _ = write!(sql, " AS {}", alias.quote(dialect));
+        }
+
+        for join in &self.joins {
+            let _ = write!(sql, " {} {}", join.kind.as_sql(), join.table.quote(dialect));
+            if let Some(alias) = &join.alias {
+                let _ = write!(sql, " AS {}", alias.quote(dialect));
+            }
+            let _ = write!(
+                sql,
+                " ON {} = {}",
+                join.left_col.quote(dialect),
+                join.right_col.quote(dialect)
+            );
+        }
+
         let mut params = Vec::new();
         append_where_clause(dialect, self.predicates, &mut sql, &mut params)?;
+
+        if !self.group_by.is_empty() {
+            sql.push_str(" GROUP BY ");
+            let grouped = self
+                .group_by
+                .iter()
+                .map(|col| col.quote(dialect))
+                .collect::<Vec<_>>()
+                .join(", ");
+            sql.push_str(&grouped);
+        }
+
+        if !self.having.is_empty() {
+            sql.push_str(" HAVING ");
+            for (idx, pred) in self.having.into_iter().enumerate() {
+                if idx > 0 {
+                    sql.push_str(" AND ");
+                }
+                params.push(pred.value);
+                let ph = dialect.placeholder(params.len());
+                let _ = write!(
+                    sql,
+                    "{} {} {ph}",
+                    pred.expr.format_sql(dialect),
+                    pred.op.as_sql()
+                );
+            }
+        }
 
         if !self.order_by.is_empty() {
             sql.push_str(" ORDER BY ");
@@ -467,65 +958,83 @@ impl SelectBuilder {
             sql.push_str(&terms);
         }
 
-        match dialect {
-            SqlDialect::Ansi | SqlDialect::Postgres | SqlDialect::Sqlite => {
-                match self.limit {
-                    Some(LimitOffsetValue::Literal(limit)) => {
-                        let _ = write!(sql, " LIMIT {limit}");
-                    }
-                    Some(LimitOffsetValue::Param(limit)) => {
-                        params.push(ParamValue::I64(limit));
-                        let ph = dialect.placeholder(params.len());
-                        let _ = write!(sql, " LIMIT {ph}");
-                    }
-                    None => {}
+        append_select_limit_offset(
+            dialect,
+            self.limit,
+            self.offset,
+            self.order_by.is_empty(),
+            &mut sql,
+            &mut params,
+        );
+
+        Ok(BuiltQuery { sql, params })
+    }
+}
+
+fn append_select_limit_offset(
+    dialect: SqlDialect,
+    limit: Option<LimitOffsetValue>,
+    offset: Option<LimitOffsetValue>,
+    order_by_empty: bool,
+    sql: &mut String,
+    params: &mut Vec<ParamValue>,
+) {
+    match dialect {
+        SqlDialect::Ansi | SqlDialect::Postgres | SqlDialect::Sqlite => {
+            match limit {
+                Some(LimitOffsetValue::Literal(val)) => {
+                    let _ = write!(sql, " LIMIT {val}");
                 }
-                match self.offset {
-                    Some(LimitOffsetValue::Literal(offset)) => {
-                        let _ = write!(sql, " OFFSET {offset}");
-                    }
-                    Some(LimitOffsetValue::Param(offset)) => {
-                        params.push(ParamValue::I64(offset));
-                        let ph = dialect.placeholder(params.len());
-                        let _ = write!(sql, " OFFSET {ph}");
-                    }
-                    None => {}
+                Some(LimitOffsetValue::Param(val)) => {
+                    params.push(ParamValue::I64(val));
+                    let ph = dialect.placeholder(params.len());
+                    let _ = write!(sql, " LIMIT {ph}");
                 }
+                None => {}
             }
-            SqlDialect::SqlServer => {
-                if self.limit.is_some() || self.offset.is_some() {
-                    if self.order_by.is_empty() {
-                        sql.push_str(" ORDER BY (SELECT NULL)");
+            match offset {
+                Some(LimitOffsetValue::Literal(val)) => {
+                    let _ = write!(sql, " OFFSET {val}");
+                }
+                Some(LimitOffsetValue::Param(val)) => {
+                    params.push(ParamValue::I64(val));
+                    let ph = dialect.placeholder(params.len());
+                    let _ = write!(sql, " OFFSET {ph}");
+                }
+                None => {}
+            }
+        }
+        SqlDialect::SqlServer => {
+            if limit.is_some() || offset.is_some() {
+                if order_by_empty {
+                    sql.push_str(" ORDER BY (SELECT NULL)");
+                }
+                match offset {
+                    Some(LimitOffsetValue::Literal(val)) => {
+                        let _ = write!(sql, " OFFSET {val} ROWS");
                     }
-                    match self.offset {
-                        Some(LimitOffsetValue::Literal(offset)) => {
-                            let _ = write!(sql, " OFFSET {offset} ROWS");
-                        }
-                        Some(LimitOffsetValue::Param(offset)) => {
-                            params.push(ParamValue::I64(offset));
-                            let ph = dialect.placeholder(params.len());
-                            let _ = write!(sql, " OFFSET {ph} ROWS");
-                        }
-                        None => {
-                            sql.push_str(" OFFSET 0 ROWS");
-                        }
+                    Some(LimitOffsetValue::Param(val)) => {
+                        params.push(ParamValue::I64(val));
+                        let ph = dialect.placeholder(params.len());
+                        let _ = write!(sql, " OFFSET {ph} ROWS");
                     }
-                    match self.limit {
-                        Some(LimitOffsetValue::Literal(limit)) => {
-                            let _ = write!(sql, " FETCH NEXT {limit} ROWS ONLY");
-                        }
-                        Some(LimitOffsetValue::Param(limit)) => {
-                            params.push(ParamValue::I64(limit));
-                            let ph = dialect.placeholder(params.len());
-                            let _ = write!(sql, " FETCH NEXT {ph} ROWS ONLY");
-                        }
-                        None => {}
+                    None => {
+                        sql.push_str(" OFFSET 0 ROWS");
                     }
+                }
+                match limit {
+                    Some(LimitOffsetValue::Literal(val)) => {
+                        let _ = write!(sql, " FETCH NEXT {val} ROWS ONLY");
+                    }
+                    Some(LimitOffsetValue::Param(val)) => {
+                        params.push(ParamValue::I64(val));
+                        let ph = dialect.placeholder(params.len());
+                        let _ = write!(sql, " FETCH NEXT {ph} ROWS ONLY");
+                    }
+                    None => {}
                 }
             }
         }
-
-        Ok(BuiltQuery { sql, params })
     }
 }
 
@@ -616,28 +1125,32 @@ impl UpdateBuilder {
     /// Adds a `column = <param>` predicate.
     #[must_use]
     pub fn where_eq(mut self, col: Identifier, value: impl Into<ParamValue>) -> Self {
-        self.predicates.push(Predicate::Eq(col, value.into()));
+        self.predicates
+            .push(Predicate::Eq(ColumnRef::unqualified(col), value.into()));
         self
     }
 
     /// Adds a `column <> <param>` predicate.
     #[must_use]
     pub fn where_ne(mut self, col: Identifier, value: impl Into<ParamValue>) -> Self {
-        self.predicates.push(Predicate::Ne(col, value.into()));
+        self.predicates
+            .push(Predicate::Ne(ColumnRef::unqualified(col), value.into()));
         self
     }
 
     /// Adds a `column > <param>` predicate.
     #[must_use]
     pub fn where_gt(mut self, col: Identifier, value: impl Into<ParamValue>) -> Self {
-        self.predicates.push(Predicate::Gt(col, value.into()));
+        self.predicates
+            .push(Predicate::Gt(ColumnRef::unqualified(col), value.into()));
         self
     }
 
     /// Adds a `column < <param>` predicate.
     #[must_use]
     pub fn where_lt(mut self, col: Identifier, value: impl Into<ParamValue>) -> Self {
-        self.predicates.push(Predicate::Lt(col, value.into()));
+        self.predicates
+            .push(Predicate::Lt(ColumnRef::unqualified(col), value.into()));
         self
     }
 
@@ -648,8 +1161,10 @@ impl UpdateBuilder {
         col: Identifier,
         values: impl IntoIterator<Item = ParamValue>,
     ) -> Self {
-        self.predicates
-            .push(Predicate::In(col, values.into_iter().collect()));
+        self.predicates.push(Predicate::In(
+            ColumnRef::unqualified(col),
+            values.into_iter().collect(),
+        ));
         self
     }
 
@@ -708,28 +1223,32 @@ impl DeleteBuilder {
     /// Adds a `column = <param>` predicate.
     #[must_use]
     pub fn where_eq(mut self, col: Identifier, value: impl Into<ParamValue>) -> Self {
-        self.predicates.push(Predicate::Eq(col, value.into()));
+        self.predicates
+            .push(Predicate::Eq(ColumnRef::unqualified(col), value.into()));
         self
     }
 
     /// Adds a `column <> <param>` predicate.
     #[must_use]
     pub fn where_ne(mut self, col: Identifier, value: impl Into<ParamValue>) -> Self {
-        self.predicates.push(Predicate::Ne(col, value.into()));
+        self.predicates
+            .push(Predicate::Ne(ColumnRef::unqualified(col), value.into()));
         self
     }
 
     /// Adds a `column > <param>` predicate.
     #[must_use]
     pub fn where_gt(mut self, col: Identifier, value: impl Into<ParamValue>) -> Self {
-        self.predicates.push(Predicate::Gt(col, value.into()));
+        self.predicates
+            .push(Predicate::Gt(ColumnRef::unqualified(col), value.into()));
         self
     }
 
     /// Adds a `column < <param>` predicate.
     #[must_use]
     pub fn where_lt(mut self, col: Identifier, value: impl Into<ParamValue>) -> Self {
-        self.predicates.push(Predicate::Lt(col, value.into()));
+        self.predicates
+            .push(Predicate::Lt(ColumnRef::unqualified(col), value.into()));
         self
     }
 
@@ -740,8 +1259,10 @@ impl DeleteBuilder {
         col: Identifier,
         values: impl IntoIterator<Item = ParamValue>,
     ) -> Self {
-        self.predicates
-            .push(Predicate::In(col, values.into_iter().collect()));
+        self.predicates.push(Predicate::In(
+            ColumnRef::unqualified(col),
+            values.into_iter().collect(),
+        ));
         self
     }
 
@@ -945,6 +1466,159 @@ mod tests {
             empty_in,
             Err(err) if err.code() == ERR_DATA_INVALID_QUERY
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn select_supports_joins_where_in_group_by_having_and_multi_order_by() -> Result<()> {
+        let orders = Identifier::new("orders")?;
+        let o = Identifier::new("o")?;
+        let users = Identifier::new("users")?;
+        let u = Identifier::new("u")?;
+        let profiles = Identifier::new("profiles")?;
+        let p = Identifier::new("p")?;
+
+        let built = QueryBuilder::new(SqlDialect::Postgres)
+            .select(orders)
+            .from_alias(o.clone())
+            .columns([
+                ColumnRef::qualified(u.clone(), Identifier::new("region")?),
+                ColumnRef::qualified(p.clone(), Identifier::new("tier")?),
+            ])
+            .inner_join(
+                users,
+                Some(u.clone()),
+                (o.clone(), Identifier::new("user_id")?),
+                (u.clone(), Identifier::new("id")?),
+            )
+            .join(JoinSpec::left(profiles).alias(p.clone()).on(
+                (u.clone(), Identifier::new("id")?),
+                (p.clone(), Identifier::new("user_id")?),
+            ))
+            .where_in(
+                (o.clone(), Identifier::new("status")?),
+                vec![SqlValue::from("paid"), SqlValue::from("shipped")],
+            )
+            .where_gt((o.clone(), Identifier::new("amount")?), 10_i64)
+            .group_by([
+                ColumnRef::qualified(u.clone(), Identifier::new("region")?),
+                ColumnRef::qualified(p.clone(), Identifier::new("tier")?),
+            ])
+            .having(
+                HavingExpr::sum((o, Identifier::new("amount")?)),
+                ComparisonOp::Gte,
+                500_i64,
+            )
+            .having(HavingExpr::count_all(), ComparisonOp::Gt, 2_i64)
+            .order_by_columns([
+                (
+                    ColumnRef::qualified(u, Identifier::new("region")?),
+                    SortDirection::Asc,
+                ),
+                (
+                    ColumnRef::qualified(p, Identifier::new("tier")?),
+                    SortDirection::Desc,
+                ),
+            ])
+            .limit(20)
+            .build()?;
+
+        assert_eq!(
+            built.sql,
+            "SELECT \"u\".\"region\", \"p\".\"tier\" \
+             FROM \"orders\" AS \"o\" \
+             INNER JOIN \"users\" AS \"u\" ON \"o\".\"user_id\" = \"u\".\"id\" \
+             LEFT JOIN \"profiles\" AS \"p\" ON \"u\".\"id\" = \"p\".\"user_id\" \
+             WHERE \"o\".\"status\" IN ($1, $2) AND \"o\".\"amount\" > $3 \
+             GROUP BY \"u\".\"region\", \"p\".\"tier\" \
+             HAVING SUM(\"o\".\"amount\") >= $4 AND COUNT(*) > $5 \
+             ORDER BY \"u\".\"region\" ASC, \"p\".\"tier\" DESC LIMIT 20"
+        );
+        assert_eq!(
+            built.params,
+            vec![
+                ParamValue::from("paid"),
+                ParamValue::from("shipped"),
+                ParamValue::I64(10),
+                ParamValue::I64(500),
+                ParamValue::I64(2),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn joins_group_by_having_and_where_in_quote_correctly_across_sql_server_and_sqlite()
+    -> Result<()> {
+        let mssql = QueryBuilder::new(SqlDialect::SqlServer)
+            .select(Identifier::new("invoices")?)
+            .column(ColumnRef::qualified(
+                Identifier::new("invoices")?,
+                Identifier::new("tenant_id")?,
+            ))
+            .left_join(
+                Identifier::new("tenants")?,
+                None,
+                (Identifier::new("invoices")?, Identifier::new("tenant_id")?),
+                (Identifier::new("tenants")?, Identifier::new("id")?),
+            )
+            .where_in(
+                Identifier::new("currency")?,
+                vec![SqlValue::from("USD"), SqlValue::from("EUR")],
+            )
+            .group_by_column(ColumnRef::qualified(
+                Identifier::new("invoices")?,
+                Identifier::new("tenant_id")?,
+            ))
+            .having(
+                HavingExpr::count(Identifier::new("id")?),
+                ComparisonOp::Lte,
+                100_i64,
+            )
+            .order_by(Identifier::new("tenant_id")?, SortDirection::Asc)
+            .order_by(Identifier::new("id")?, SortDirection::Desc)
+            .build()?;
+
+        assert_eq!(
+            mssql.sql,
+            "SELECT [invoices].[tenant_id] FROM [invoices] \
+             LEFT JOIN [tenants] ON [invoices].[tenant_id] = [tenants].[id] \
+             WHERE [currency] IN (@p1, @p2) \
+             GROUP BY [invoices].[tenant_id] \
+             HAVING COUNT([id]) <= @p3 \
+             ORDER BY [tenant_id] ASC, [id] DESC"
+        );
+        assert_eq!(
+            mssql.params,
+            vec![
+                ParamValue::from("USD"),
+                ParamValue::from("EUR"),
+                ParamValue::I64(100),
+            ]
+        );
+
+        let sqlite = QueryBuilder::new(SqlDialect::Sqlite)
+            .select(Identifier::new("events")?)
+            .where_in(
+                Identifier::new("kind")?,
+                vec![SqlValue::from("click"), SqlValue::from("view")],
+            )
+            .group_by([Identifier::new("kind")?])
+            .having(Identifier::new("kind")?, ComparisonOp::Ne, "bot")
+            .build()?;
+
+        assert_eq!(
+            sqlite.sql,
+            "SELECT * FROM \"events\" WHERE \"kind\" IN (?, ?) GROUP BY \"kind\" HAVING \"kind\" <> ?"
+        );
+        assert_eq!(
+            sqlite.params,
+            vec![
+                ParamValue::from("click"),
+                ParamValue::from("view"),
+                ParamValue::from("bot"),
+            ]
+        );
         Ok(())
     }
 }

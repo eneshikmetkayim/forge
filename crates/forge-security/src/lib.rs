@@ -21,6 +21,9 @@
 //! - **Constant-Time Password Hashing:** Salted PBKDF2-HMAC-SHA256 via [`PasswordHasher`]
 //!   and PHC-style [`PasswordHash`] encoding with a minimum iteration floor and
 //!   [`zeroize::Zeroizing`] derived key buffers.
+//! - **Authenticated Encryption (`SealBox`):** Domain-separated HKDF-SHA256 +
+//!   SHA-256-CTR + HMAC-SHA256 Encrypt-then-MAC sealing with verify-before-decrypt
+//!   constant-time tag authentication via [`SealBox`].
 //!
 //! # Examples
 //!
@@ -53,6 +56,7 @@
 pub mod crypto;
 pub mod kdf;
 pub mod password;
+pub mod seal;
 pub mod secret;
 
 use forge_foundation::{ErrorCode, ErrorDomain};
@@ -68,6 +72,10 @@ pub use kdf::{
 pub use password::{
     DEFAULT_PASSWORD_ITERATIONS, MIN_PASSWORD_ITERATIONS, MIN_PASSWORD_SALT_LEN, PASSWORD_HASH_LEN,
     PASSWORD_HASH_SCHEME, PasswordHash, PasswordHasher,
+};
+pub use seal::{
+    SEAL_KEY_LEN, SEAL_MAX_PLAINTEXT_LEN, SEAL_NONCE_LEN, SEAL_OVERHEAD_LEN, SEAL_TAG_LEN,
+    SEAL_VERSION_V1, SealBox,
 };
 pub use secret::{REDACTED_PLACEHOLDER, SecretBytes, SecretString, ct_eq_bytes};
 pub use zeroize::Zeroizing;
@@ -85,3 +93,7 @@ pub const ERR_SECURITY_INVALID_KDF_PARAMS: ErrorCode =
 /// Error code for malformed or policy-violating PHC password hashes.
 pub const ERR_SECURITY_INVALID_PASSWORD_HASH: ErrorCode =
     ErrorCode::new(ErrorDomain::Foundation, 1003);
+
+/// Error code when authenticated decryption fails tag, version, or integrity verification.
+pub const ERR_SECURITY_AUTHENTICATION_FAILED: ErrorCode =
+    ErrorCode::new(ErrorDomain::Foundation, 1004);
