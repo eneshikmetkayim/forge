@@ -1399,3 +1399,496 @@ fn opt_preserves_ieee754_nan_and_signed_zero_semantics() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn opt_phase16d_inlining_licm_strength_reduction_and_trapping_div_safety() -> Result<()> {
+    // 1. Small-leaf inlining: caller calls a pure single-block leaf helper and a pure
+    //    multi-block leaf helper; recursive function is NOT inlined.
+    let leaf_single = IrFunction {
+        name: String::from("ScalePlusOne"),
+        params: vec![IrType::I32],
+        return_type: Some(IrType::I32),
+        locals: Vec::new(),
+        value_types: vec![
+            IrType::I32,
+            IrType::I32,
+            IrType::I32,
+            IrType::I32,
+            IrType::I32,
+        ],
+        blocks: vec![BasicBlock {
+            id: BlockId(0),
+            il_start_offset: 0,
+            instructions: vec![
+                IrInst::LoadArg {
+                    dst: ValueId(0),
+                    index: 0,
+                    ty: IrType::I32,
+                },
+                IrInst::ConstI32 {
+                    dst: ValueId(1),
+                    value: 8,
+                },
+                IrInst::Mul {
+                    dst: ValueId(2),
+                    lhs: ValueId(0),
+                    rhs: ValueId(1),
+                    ty: IrType::I32,
+                },
+                IrInst::ConstI32 {
+                    dst: ValueId(3),
+                    value: 1,
+                },
+                IrInst::Add {
+                    dst: ValueId(4),
+                    lhs: ValueId(2),
+                    rhs: ValueId(3),
+                    ty: IrType::I32,
+                },
+            ],
+            terminator: Terminator::Ret(Some((ValueId(4), IrType::I32))),
+        }],
+        safepoints: Vec::new(),
+    };
+
+    let leaf_branch = IrFunction {
+        name: String::from("ClampNonNeg"),
+        params: vec![IrType::I32],
+        return_type: Some(IrType::I32),
+        locals: Vec::new(),
+        value_types: vec![IrType::I32, IrType::I32, IrType::I32],
+        blocks: vec![
+            BasicBlock {
+                id: BlockId(0),
+                il_start_offset: 0,
+                instructions: vec![
+                    IrInst::LoadArg {
+                        dst: ValueId(0),
+                        index: 0,
+                        ty: IrType::I32,
+                    },
+                    IrInst::ConstI32 {
+                        dst: ValueId(1),
+                        value: 0,
+                    },
+                ],
+                terminator: Terminator::CondBr {
+                    kind: CondBranchKind::Blt,
+                    lhs: ValueId(0),
+                    rhs: ValueId(1),
+                    operand_ty: IrType::I32,
+                    target: BlockId(1),
+                    fallthrough: BlockId(2),
+                },
+            },
+            BasicBlock {
+                id: BlockId(1),
+                il_start_offset: 8,
+                instructions: vec![IrInst::ConstI32 {
+                    dst: ValueId(2),
+                    value: 0,
+                }],
+                terminator: Terminator::Ret(Some((ValueId(2), IrType::I32))),
+            },
+            BasicBlock {
+                id: BlockId(2),
+                il_start_offset: 12,
+                instructions: Vec::new(),
+                terminator: Terminator::Ret(Some((ValueId(0), IrType::I32))),
+            },
+        ],
+        safepoints: Vec::new(),
+    };
+
+    let caller = IrFunction {
+        name: String::from("Caller"),
+        params: vec![IrType::I32],
+        return_type: Some(IrType::I32),
+        locals: Vec::new(),
+        value_types: vec![IrType::I32, IrType::I32, IrType::I32],
+        blocks: vec![BasicBlock {
+            id: BlockId(0),
+            il_start_offset: 0,
+            instructions: vec![
+                IrInst::LoadArg {
+                    dst: ValueId(0),
+                    index: 0,
+                    ty: IrType::I32,
+                },
+                IrInst::Call {
+                    dst: Some(ValueId(1)),
+                    callee_index: 1,
+                    args: vec![ValueId(0)],
+                    return_type: Some(IrType::I32),
+                },
+                IrInst::Call {
+                    dst: Some(ValueId(2)),
+                    callee_index: 2,
+                    args: vec![ValueId(1)],
+                    return_type: Some(IrType::I32),
+                },
+            ],
+            terminator: Terminator::Ret(Some((ValueId(2), IrType::I32))),
+        }],
+        safepoints: Vec::new(),
+    };
+
+    let mut module = IrModule {
+        functions: vec![caller, leaf_single, leaf_branch],
+        entry_index: 0,
+        method_tokens: Vec::new(),
+        static_fields: Vec::new(),
+    };
+    let mod_stats = crate::optimize_module(&mut module)?;
+    assert_eq!(mod_stats.functions_inlined, 2);
+    assert!(mod_stats.strength_reductions >= 1);
+    assert!(
+        !module.functions[0].blocks.iter().any(|b| b
+            .instructions
+            .iter()
+            .any(|i| matches!(i, IrInst::Call { .. }))),
+        "expected both leaf calls inlined out of Caller"
+    );
+
+    // 2. Recursive function must NOT be inlined into itself.
+    let rec_fn = IrFunction {
+        name: String::from("SelfRec"),
+        params: vec![IrType::I32],
+        return_type: Some(IrType::I32),
+        locals: Vec::new(),
+        value_types: vec![IrType::I32, IrType::I32],
+        blocks: vec![BasicBlock {
+            id: BlockId(0),
+            il_start_offset: 0,
+            instructions: vec![
+                IrInst::LoadArg {
+                    dst: ValueId(0),
+                    index: 0,
+                    ty: IrType::I32,
+                },
+                IrInst::Call {
+                    dst: Some(ValueId(1)),
+                    callee_index: 0,
+                    args: vec![ValueId(0)],
+                    return_type: Some(IrType::I32),
+                },
+            ],
+            terminator: Terminator::Ret(Some((ValueId(1), IrType::I32))),
+        }],
+        safepoints: Vec::new(),
+    };
+    let mut rec_mod = IrModule {
+        functions: vec![rec_fn],
+        entry_index: 0,
+        method_tokens: Vec::new(),
+        static_fields: Vec::new(),
+    };
+    assert_eq!(crate::inline_small_leaf_calls(&mut rec_mod)?, 0);
+
+    // 3. LICM hoists pure loop-invariant expressions into the preheader,
+    //    and NEVER hoists trapping integer Div!
+    // Preheader bb0 -> Header bb1 (loop: i < n) -> Body bb2 -> Header bb1, Exit bb3.
+    let mut licm_fn = IrFunction {
+        name: String::from("LicmLoop"),
+        params: vec![IrType::I32, IrType::I32, IrType::I32], // a, b, n
+        return_type: Some(IrType::I32),
+        locals: vec![IrType::I32, IrType::I32], // i, acc
+        value_types: vec![
+            IrType::I32, // v0: i
+            IrType::I32, // v1: n
+            IrType::I32, // v2: a (invariant)
+            IrType::I32, // v3: b (invariant)
+            IrType::I32, // v4: a * 3 (pure invariant -> HOIST!)
+            IrType::I32, // v5: 3
+            IrType::I32, // v6: v4 + b (pure invariant -> HOIST!)
+            IrType::I32, // v7: a / b (trapping! MUST NOT HOIST!)
+            IrType::I32, // v8: v6 + v7
+            IrType::I32, // v9: acc
+            IrType::I32, // v10: acc + v8
+            IrType::I32, // v11: i_body
+            IrType::I32, // v12: 1
+            IrType::I32, // v13: i + 1
+            IrType::I32, // v14: acc_ret
+        ],
+        blocks: vec![
+            BasicBlock {
+                id: BlockId(0),
+                il_start_offset: 0,
+                instructions: Vec::new(),
+                terminator: Terminator::Br { target: BlockId(1) },
+            },
+            BasicBlock {
+                id: BlockId(1),
+                il_start_offset: 4,
+                instructions: vec![
+                    IrInst::LoadLocal {
+                        dst: ValueId(0),
+                        index: 0,
+                        ty: IrType::I32,
+                    },
+                    IrInst::LoadArg {
+                        dst: ValueId(1),
+                        index: 2,
+                        ty: IrType::I32,
+                    },
+                ],
+                terminator: Terminator::CondBr {
+                    kind: CondBranchKind::Blt,
+                    lhs: ValueId(0),
+                    rhs: ValueId(1),
+                    operand_ty: IrType::I32,
+                    target: BlockId(2),
+                    fallthrough: BlockId(3),
+                },
+            },
+            BasicBlock {
+                id: BlockId(2),
+                il_start_offset: 12,
+                instructions: vec![
+                    IrInst::LoadArg {
+                        dst: ValueId(2),
+                        index: 0,
+                        ty: IrType::I32,
+                    },
+                    IrInst::LoadArg {
+                        dst: ValueId(3),
+                        index: 1,
+                        ty: IrType::I32,
+                    },
+                    IrInst::ConstI32 {
+                        dst: ValueId(5),
+                        value: 3,
+                    },
+                    IrInst::Mul {
+                        dst: ValueId(4),
+                        lhs: ValueId(2),
+                        rhs: ValueId(5),
+                        ty: IrType::I32,
+                    },
+                    IrInst::Add {
+                        dst: ValueId(6),
+                        lhs: ValueId(4),
+                        rhs: ValueId(3),
+                        ty: IrType::I32,
+                    },
+                    IrInst::Div {
+                        dst: ValueId(7),
+                        lhs: ValueId(2),
+                        rhs: ValueId(3),
+                        ty: IrType::I32,
+                    },
+                    IrInst::Add {
+                        dst: ValueId(8),
+                        lhs: ValueId(6),
+                        rhs: ValueId(7),
+                        ty: IrType::I32,
+                    },
+                    IrInst::LoadLocal {
+                        dst: ValueId(9),
+                        index: 1,
+                        ty: IrType::I32,
+                    },
+                    IrInst::Add {
+                        dst: ValueId(10),
+                        lhs: ValueId(9),
+                        rhs: ValueId(8),
+                        ty: IrType::I32,
+                    },
+                    IrInst::StoreLocal {
+                        index: 1,
+                        value: ValueId(10),
+                        ty: IrType::I32,
+                    },
+                    IrInst::LoadLocal {
+                        dst: ValueId(11),
+                        index: 0,
+                        ty: IrType::I32,
+                    },
+                    IrInst::ConstI32 {
+                        dst: ValueId(12),
+                        value: 1,
+                    },
+                    IrInst::Add {
+                        dst: ValueId(13),
+                        lhs: ValueId(11),
+                        rhs: ValueId(12),
+                        ty: IrType::I32,
+                    },
+                    IrInst::StoreLocal {
+                        index: 0,
+                        value: ValueId(13),
+                        ty: IrType::I32,
+                    },
+                ],
+                terminator: Terminator::Br { target: BlockId(1) },
+            },
+            BasicBlock {
+                id: BlockId(3),
+                il_start_offset: 40,
+                instructions: vec![IrInst::LoadLocal {
+                    dst: ValueId(14),
+                    index: 1,
+                    ty: IrType::I32,
+                }],
+                terminator: Terminator::Ret(Some((ValueId(14), IrType::I32))),
+            },
+        ],
+        safepoints: Vec::new(),
+    };
+
+    let licm_stats = crate::optimize_function(&mut licm_fn)?;
+    assert!(
+        licm_stats.loop_invariants_hoisted >= 2,
+        "expected Mul + Add hoisted into preheader, got {licm_stats:?}"
+    );
+    // Preheader bb0 must now contain Mul (a * 3) and must NOT contain trapping Div!
+    assert!(
+        licm_fn.blocks[0]
+            .instructions
+            .iter()
+            .any(|i| matches!(i, IrInst::Mul { .. })),
+        "expected loop-invariant Mul hoisted into bb0 preheader"
+    );
+    assert!(
+        !licm_fn.blocks[0]
+            .instructions
+            .iter()
+            .any(|i| matches!(i, IrInst::Div { .. })),
+        "trapping integer Div MUST NOT be hoisted into preheader!"
+    );
+    assert!(
+        licm_fn.blocks[2]
+            .instructions
+            .iter()
+            .any(|i| matches!(i, IrInst::Div { .. })),
+        "trapping integer Div must remain inside loop body bb2"
+    );
+
+    // 4. Strength reductions: x * 16, x << 0, x >> 0, x /_u 8, x %_u 16.
+    let mut sr_fn = IrFunction {
+        name: String::from("StrengthReductions"),
+        params: vec![IrType::I32],
+        return_type: Some(IrType::I32),
+        locals: Vec::new(),
+        value_types: vec![
+            IrType::I32, // v0: x
+            IrType::I32, // v1: 16
+            IrType::I32, // v2: 0
+            IrType::I32, // v3: 8
+            IrType::I32, // v4: x * 16 -> x << 4
+            IrType::I32, // v5: v4 << 0 -> v4
+            IrType::I32, // v6: v5 >> 0 -> v5
+            IrType::I32, // v7: v6 /_u 8 -> v6 >>> 3
+            IrType::I32, // v8: v7 %_u 16 -> v7 & 15
+        ],
+        blocks: vec![BasicBlock {
+            id: BlockId(0),
+            il_start_offset: 0,
+            instructions: vec![
+                IrInst::LoadArg {
+                    dst: ValueId(0),
+                    index: 0,
+                    ty: IrType::I32,
+                },
+                IrInst::ConstI32 {
+                    dst: ValueId(1),
+                    value: 16,
+                },
+                IrInst::ConstI32 {
+                    dst: ValueId(2),
+                    value: 0,
+                },
+                IrInst::ConstI32 {
+                    dst: ValueId(3),
+                    value: 8,
+                },
+                IrInst::Mul {
+                    dst: ValueId(4),
+                    lhs: ValueId(0),
+                    rhs: ValueId(1),
+                    ty: IrType::I32,
+                },
+                IrInst::Shl {
+                    dst: ValueId(5),
+                    lhs: ValueId(4),
+                    rhs: ValueId(2),
+                    ty: IrType::I32,
+                },
+                IrInst::Shr {
+                    dst: ValueId(6),
+                    lhs: ValueId(5),
+                    rhs: ValueId(2),
+                    ty: IrType::I32,
+                },
+                IrInst::DivUn {
+                    dst: ValueId(7),
+                    lhs: ValueId(6),
+                    rhs: ValueId(3),
+                    ty: IrType::I32,
+                },
+                IrInst::RemUn {
+                    dst: ValueId(8),
+                    lhs: ValueId(7),
+                    rhs: ValueId(1),
+                    ty: IrType::I32,
+                },
+            ],
+            terminator: Terminator::Ret(Some((ValueId(8), IrType::I32))),
+        }],
+        safepoints: Vec::new(),
+    };
+    let sr_stats = crate::optimize_function(&mut sr_fn)?;
+    assert!(
+        sr_stats.strength_reductions >= 5,
+        "expected >= 5 strength reductions, got {sr_stats:?}"
+    );
+    assert!(
+        !sr_fn.blocks[0].instructions.iter().any(|i| matches!(
+            i,
+            IrInst::Mul { .. } | IrInst::DivUn { .. } | IrInst::RemUn { .. }
+        )),
+        "expected Mul/DivUn/RemUn by powers of two strength-reduced away"
+    );
+
+    // 5. FMin / FMax validation and bit-exact IEEE-754-2019 constant folding.
+    let mut minmax_fn = IrFunction {
+        name: String::from("FMinMaxFold"),
+        params: Vec::new(),
+        return_type: Some(IrType::F64),
+        locals: Vec::new(),
+        value_types: vec![IrType::F64, IrType::F64, IrType::F64],
+        blocks: vec![BasicBlock {
+            id: BlockId(0),
+            il_start_offset: 0,
+            instructions: vec![
+                IrInst::ConstF64 {
+                    dst: ValueId(0),
+                    bits: 0.0f64.to_bits(),
+                },
+                IrInst::ConstF64 {
+                    dst: ValueId(1),
+                    bits: (-0.0f64).to_bits(),
+                },
+                IrInst::FMin {
+                    dst: ValueId(2),
+                    lhs: ValueId(0),
+                    rhs: ValueId(1),
+                    ty: IrType::F64,
+                },
+            ],
+            terminator: Terminator::Ret(Some((ValueId(2), IrType::F64))),
+        }],
+        safepoints: Vec::new(),
+    };
+    let mm_stats = crate::optimize_function(&mut minmax_fn)?;
+    assert!(mm_stats.constants_folded >= 1);
+    assert!(
+        minmax_fn.blocks[0].instructions.iter().any(|i| matches!(
+            i,
+            IrInst::ConstF64 { bits, .. } if *bits == (-0.0f64).to_bits()
+        )),
+        "expected FMin(+0.0, -0.0) to fold to bit-exact -0.0"
+    );
+    Ok(())
+}

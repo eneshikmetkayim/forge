@@ -206,6 +206,30 @@ pub enum IrInst {
         /// Floating-point operand and result type (`F32` or `F64`).
         ty: IrType,
     },
+    /// IEEE-754-2019 scalar minimum (`System.Math::Min` / `System.MathF::Min`), propagating
+    /// `NaN` (`lhs` then `rhs`) and ordering `-0.0 < +0.0` (SSE2 `minsd`/`minss` fast path).
+    FMin {
+        /// Destination `F32` or `F64` SSA value.
+        dst: ValueId,
+        /// Left-hand operand.
+        lhs: ValueId,
+        /// Right-hand operand.
+        rhs: ValueId,
+        /// Floating-point operand and result type (`F32` or `F64`).
+        ty: IrType,
+    },
+    /// IEEE-754-2019 scalar maximum (`System.Math::Max` / `System.MathF::Max`), propagating
+    /// `NaN` (`lhs` then `rhs`) and ordering `+0.0 > -0.0` (SSE2 `maxsd`/`maxss` fast path).
+    FMax {
+        /// Destination `F32` or `F64` SSA value.
+        dst: ValueId,
+        /// Left-hand operand.
+        lhs: ValueId,
+        /// Right-hand operand.
+        rhs: ValueId,
+        /// Floating-point operand and result type (`F32` or `F64`).
+        ty: IrType,
+    },
     /// Bitwise AND (`and`).
     And {
         /// Destination SSA value.
@@ -1154,6 +1178,24 @@ impl IrFunction {
                                 701,
                                 format!(
                                     "IR function `{}` float unary op requires matching F32/F64 types",
+                                    self.name
+                                ),
+                            ));
+                        }
+                    }
+                    IrInst::FMin { dst, lhs, rhs, ty } | IrInst::FMax { dst, lhs, rhs, ty } => {
+                        check_val(*dst, "float_minmax_dst")?;
+                        check_val(*lhs, "float_minmax_lhs")?;
+                        check_val(*rhs, "float_minmax_rhs")?;
+                        if !ty.is_float()
+                            || self.value_types[dst.0 as usize] != *ty
+                            || self.value_types[lhs.0 as usize] != *ty
+                            || self.value_types[rhs.0 as usize] != *ty
+                        {
+                            return Err(ForgeError::runtime(
+                                701,
+                                format!(
+                                    "IR function `{}` float min/max op requires matching F32/F64 types",
                                     self.name
                                 ),
                             ));

@@ -835,6 +835,26 @@ impl Assembler {
         self.emit_sse_rr(Some(0xF3), false, 0x51, dst, src);
     }
 
+    /// Emits `minsd dst, src` (`F2 0F 5D /r`).
+    pub fn minsd(&mut self, dst: Xmm, src: Xmm) {
+        self.emit_sse_rr(Some(0xF2), false, 0x5D, dst, src);
+    }
+
+    /// Emits `maxsd dst, src` (`F2 0F 5F /r`).
+    pub fn maxsd(&mut self, dst: Xmm, src: Xmm) {
+        self.emit_sse_rr(Some(0xF2), false, 0x5F, dst, src);
+    }
+
+    /// Emits `minss dst, src` (`F3 0F 5D /r`).
+    pub fn minss(&mut self, dst: Xmm, src: Xmm) {
+        self.emit_sse_rr(Some(0xF3), false, 0x5D, dst, src);
+    }
+
+    /// Emits `maxss dst, src` (`F3 0F 5F /r`).
+    pub fn maxss(&mut self, dst: Xmm, src: Xmm) {
+        self.emit_sse_rr(Some(0xF3), false, 0x5F, dst, src);
+    }
+
     /// Emits `xorpd dst, src` (`66 0F 57 /r`).
     pub fn xorpd(&mut self, dst: Xmm, src: Xmm) {
         self.emit_sse_rr(Some(0x66), false, 0x57, dst, src);
@@ -858,6 +878,16 @@ impl Assembler {
     /// Emits `andps dst, src` (`0F 54 /r`).
     pub fn andps(&mut self, dst: Xmm, src: Xmm) {
         self.emit_sse_rr(None, false, 0x54, dst, src);
+    }
+
+    /// Emits `orpd dst, src` (`66 0F 56 /r`).
+    pub fn orpd(&mut self, dst: Xmm, src: Xmm) {
+        self.emit_sse_rr(Some(0x66), false, 0x56, dst, src);
+    }
+
+    /// Emits `orps dst, src` (`0F 56 /r`).
+    pub fn orps(&mut self, dst: Xmm, src: Xmm) {
+        self.emit_sse_rr(None, false, 0x56, dst, src);
     }
 
     /// Emits `ucomisd lhs, rhs` (`66 0F 2E /r`).

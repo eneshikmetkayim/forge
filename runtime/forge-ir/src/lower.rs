@@ -106,6 +106,10 @@ enum MathIntrinsicKind {
     SqrtF32,
     AbsF64,
     AbsF32,
+    MinF64,
+    MaxF64,
+    MinF32,
+    MaxF32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -731,6 +735,18 @@ fn resolve_math_intrinsic(
             ("Math", "Abs", [ElementType::R8], ElementType::R8) => Some(MathIntrinsicKind::AbsF64),
             ("Math" | "MathF", "Abs", [ElementType::R4], ElementType::R4) => {
                 Some(MathIntrinsicKind::AbsF32)
+            }
+            ("Math", "Min", [ElementType::R8, ElementType::R8], ElementType::R8) => {
+                Some(MathIntrinsicKind::MinF64)
+            }
+            ("Math", "Max", [ElementType::R8, ElementType::R8], ElementType::R8) => {
+                Some(MathIntrinsicKind::MaxF64)
+            }
+            ("Math" | "MathF", "Min", [ElementType::R4, ElementType::R4], ElementType::R4) => {
+                Some(MathIntrinsicKind::MinF32)
+            }
+            ("Math" | "MathF", "Max", [ElementType::R4, ElementType::R4], ElementType::R4) => {
+                Some(MathIntrinsicKind::MaxF32)
             }
             _ => None,
         },
@@ -1760,20 +1776,54 @@ fn lower_verified_body(
                         continue;
                     }
                     if let Some(&intrinsic) = tables.math_intrinsics.get(&callee_tok) {
-                        let (src, _) = pop_val(&fn_name, decoded.offset, &mut sym_stack)?;
-                        let (ty, is_sqrt) = match intrinsic {
-                            MathIntrinsicKind::SqrtF64 => (IrType::F64, true),
-                            MathIntrinsicKind::SqrtF32 => (IrType::F32, true),
-                            MathIntrinsicKind::AbsF64 => (IrType::F64, false),
-                            MathIntrinsicKind::AbsF32 => (IrType::F32, false),
-                        };
-                        let dst = alloc_value(&mut value_types, ty)?;
-                        if is_sqrt {
-                            ir_insts.push(IrInst::Sqrt { dst, src, ty });
-                        } else {
-                            ir_insts.push(IrInst::FAbs { dst, src, ty });
+                        match intrinsic {
+                            MathIntrinsicKind::SqrtF64 | MathIntrinsicKind::SqrtF32 => {
+                                let ty = if intrinsic == MathIntrinsicKind::SqrtF64 {
+                                    IrType::F64
+                                } else {
+                                    IrType::F32
+                                };
+                                let (src, _) = pop_val(&fn_name, decoded.offset, &mut sym_stack)?;
+                                let dst = alloc_value(&mut value_types, ty)?;
+                                ir_insts.push(IrInst::Sqrt { dst, src, ty });
+                                sym_stack.push((dst, ty));
+                            }
+                            MathIntrinsicKind::AbsF64 | MathIntrinsicKind::AbsF32 => {
+                                let ty = if intrinsic == MathIntrinsicKind::AbsF64 {
+                                    IrType::F64
+                                } else {
+                                    IrType::F32
+                                };
+                                let (src, _) = pop_val(&fn_name, decoded.offset, &mut sym_stack)?;
+                                let dst = alloc_value(&mut value_types, ty)?;
+                                ir_insts.push(IrInst::FAbs { dst, src, ty });
+                                sym_stack.push((dst, ty));
+                            }
+                            MathIntrinsicKind::MinF64 | MathIntrinsicKind::MinF32 => {
+                                let ty = if intrinsic == MathIntrinsicKind::MinF64 {
+                                    IrType::F64
+                                } else {
+                                    IrType::F32
+                                };
+                                let (rhs, _) = pop_val(&fn_name, decoded.offset, &mut sym_stack)?;
+                                let (lhs, _) = pop_val(&fn_name, decoded.offset, &mut sym_stack)?;
+                                let dst = alloc_value(&mut value_types, ty)?;
+                                ir_insts.push(IrInst::FMin { dst, lhs, rhs, ty });
+                                sym_stack.push((dst, ty));
+                            }
+                            MathIntrinsicKind::MaxF64 | MathIntrinsicKind::MaxF32 => {
+                                let ty = if intrinsic == MathIntrinsicKind::MaxF64 {
+                                    IrType::F64
+                                } else {
+                                    IrType::F32
+                                };
+                                let (rhs, _) = pop_val(&fn_name, decoded.offset, &mut sym_stack)?;
+                                let (lhs, _) = pop_val(&fn_name, decoded.offset, &mut sym_stack)?;
+                                let dst = alloc_value(&mut value_types, ty)?;
+                                ir_insts.push(IrInst::FMax { dst, lhs, rhs, ty });
+                                sym_stack.push((dst, ty));
+                            }
                         }
-                        sym_stack.push((dst, ty));
                         continue;
                     }
                     let desc = tables.callees.get(&callee_tok).ok_or_else(|| {
@@ -2415,12 +2465,16 @@ fn simulate_type_step(
                 return Ok(TypeStepFlow::Continue);
             }
             if let Some(&intrinsic) = tables.math_intrinsics.get(&tok) {
-                let expected = match intrinsic {
-                    MathIntrinsicKind::SqrtF64 | MathIntrinsicKind::AbsF64 => IrType::F64,
-                    MathIntrinsicKind::SqrtF32 | MathIntrinsicKind::AbsF32 => IrType::F32,
+                let (expected, arity) = match intrinsic {
+                    MathIntrinsicKind::SqrtF64 | MathIntrinsicKind::AbsF64 => (IrType::F64, 1),
+                    MathIntrinsicKind::SqrtF32 | MathIntrinsicKind::AbsF32 => (IrType::F32, 1),
+                    MathIntrinsicKind::MinF64 | MathIntrinsicKind::MaxF64 => (IrType::F64, 2),
+                    MathIntrinsicKind::MinF32 | MathIntrinsicKind::MaxF32 => (IrType::F32, 2),
                 };
-                let actual = pop_ty(fn_name, off, stack, "math intrinsic")?;
-                check_ty_eq(fn_name, off, expected, actual, "math intrinsic")?;
+                for _ in 0..arity {
+                    let actual = pop_ty(fn_name, off, stack, "math intrinsic")?;
+                    check_ty_eq(fn_name, off, expected, actual, "math intrinsic")?;
+                }
                 stack.push(expected);
                 return Ok(TypeStepFlow::Continue);
             }
