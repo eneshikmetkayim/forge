@@ -51,6 +51,8 @@
 #![deny(missing_docs)]
 
 mod de;
+/// Thread-safe live-reloading options monitor (`OptionsMonitor<T>`).
+pub mod options;
 
 use core::fmt;
 use core::str::FromStr;
@@ -63,6 +65,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::de::{ConfigNode, deserialize_node};
+pub use crate::options::{ERR_OPTIONS_VALIDATION, OptionsMonitor, OptionsSubscription};
 
 /// Replacement string used for redacted sensitive configuration values.
 pub const REDACTED_VALUE: &str = "[REDACTED]";
@@ -788,6 +791,194 @@ mod tests {
                 max_retries: 7,
             }
         );
+        Ok(())
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+    struct TestWorkerOptions {
+        concurrency: u16,
+        queue_name: String,
+    }
+
+    fn validate_worker_options(opts: &TestWorkerOptions) -> Result<()> {
+        if opts.concurrency == 0 || opts.concurrency > 64 {
+            return Err(ForgeError::new(
+                ERR_OPTIONS_VALIDATION,
+                format!("concurrency {} must be in 1..=64", opts.concurrency),
+            )
+            .with_context("worker:concurrency"));
+        }
+        if opts.queue_name.trim().is_empty() {
+            return Err(
+                ForgeError::new(ERR_OPTIONS_VALIDATION, "queue_name must not be empty")
+                    .with_context("worker:queue_name"),
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn options_monitor_validates_initial_and_preserves_snapshot_on_invalid_reload() -> Result<()> {
+        let bad_init = OptionsMonitor::new(
+            TestWorkerOptions {
+                concurrency: 0,
+                queue_name: "jobs".to_owned(),
+            },
+            validate_worker_options,
+        );
+        let init_err = bad_init.err();
+        assert!(init_err.is_some());
+        if let Some(err) = init_err {
+            assert_eq!(err.domain(), ErrorDomain::Foundation);
+            assert_eq!(err.code(), ERR_OPTIONS_VALIDATION);
+        }
+
+        let initial = TestWorkerOptions {
+            concurrency: 4,
+            queue_name: "jobs".to_owned(),
+        };
+        let monitor = OptionsMonitor::new(initial.clone(), validate_worker_options)?;
+        assert_eq!(monitor.current(), initial);
+        assert_eq!(monitor.generation(), 0);
+
+        let updated = TestWorkerOptions {
+            concurrency: 12,
+            queue_name: "priority-jobs".to_owned(),
+        };
+        assert_eq!(monitor.reload(updated.clone())?, 1);
+        assert_eq!(monitor.current_with_generation(), (updated.clone(), 1));
+
+        // Invalid reload preserves last known-good snapshot and generation.
+        let invalid_reload = monitor.reload(TestWorkerOptions {
+            concurrency: 999,
+            queue_name: "broken".to_owned(),
+        });
+        assert_eq!(
+            invalid_reload.err().map(|e| e.code()),
+            Some(ERR_OPTIONS_VALIDATION)
+        );
+        assert_eq!(monitor.current(), updated);
+        assert_eq!(monitor.generation(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn options_monitor_notifies_and_unregisters_subscribers_cleanly() -> Result<()> {
+        use std::sync::{Arc, Mutex};
+
+        let monitor = OptionsMonitor::new(
+            TestWorkerOptions {
+                concurrency: 4,
+                queue_name: "jobs".to_owned(),
+            },
+            validate_worker_options,
+        )?;
+
+        let first_log: Arc<Mutex<Vec<(u16, u64)>>> = Arc::new(Mutex::new(Vec::new()));
+        let second_log: Arc<Mutex<Vec<(u16, u64)>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let first_capture = Arc::clone(&first_log);
+        let monitor_inside_cb = monitor.clone();
+        let first_sub = monitor.on_change(move |opts, generation| {
+            // Calling `current()` inside a subscriber must not deadlock.
+            assert_eq!(monitor_inside_cb.current(), *opts);
+            first_capture
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((opts.concurrency, generation));
+        });
+
+        let second_capture = Arc::clone(&second_log);
+        let second_sub = monitor.on_change(move |opts, generation| {
+            second_capture
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((opts.concurrency, generation));
+        });
+
+        assert_eq!(monitor.subscriber_count(), 2);
+        assert!(first_sub.is_active());
+        assert!(second_sub.is_active());
+
+        assert_eq!(
+            monitor.reload(TestWorkerOptions {
+                concurrency: 12,
+                queue_name: "priority-jobs".to_owned(),
+            })?,
+            1
+        );
+
+        // Explicit unsubscribe removes second_sub; drop removes first_sub.
+        second_sub.unsubscribe();
+        assert_eq!(monitor.subscriber_count(), 1);
+
+        let config_v2 = ConfigBuilder::new()
+            .add_memory([
+                ("worker:concurrency", "16"),
+                ("worker:queue_name", "batch-jobs"),
+            ])
+            .build()?;
+        assert_eq!(monitor.reload_from_config_section(&config_v2, "worker")?, 2);
+        assert_eq!(monitor.current().concurrency, 16);
+
+        drop(first_sub);
+        assert_eq!(monitor.subscriber_count(), 0);
+        assert_eq!(
+            monitor.reload(TestWorkerOptions {
+                concurrency: 8,
+                queue_name: "final-jobs".to_owned(),
+            })?,
+            3
+        );
+
+        assert_eq!(
+            *first_log
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            vec![(12, 1), (16, 2)]
+        );
+        assert_eq!(
+            *second_log
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            vec![(12, 1)]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn options_monitor_concurrent_reads_and_reloads_are_atomic() -> Result<()> {
+        let monitor = OptionsMonitor::new(1_u32, |value| {
+            if *value == 0 {
+                Err(ForgeError::new(ERR_OPTIONS_VALIDATION, "must be non-zero"))
+            } else {
+                Ok(())
+            }
+        })?;
+
+        let writer = monitor.clone();
+        let reader = monitor.clone();
+
+        let write_handle = std::thread::spawn(move || {
+            for next in 2_u32..=50 {
+                let _ = writer.reload(next);
+            }
+        });
+
+        let read_handle = std::thread::spawn(move || {
+            let mut last_gen = 0_u64;
+            for _ in 0..200 {
+                let (val, generation) = reader.current_with_generation();
+                assert!(val >= 1);
+                assert!(generation >= last_gen);
+                last_gen = generation;
+            }
+        });
+
+        assert!(write_handle.join().is_ok());
+        assert!(read_handle.join().is_ok());
+        assert_eq!(monitor.current(), 50);
+        assert_eq!(monitor.generation(), 49);
         Ok(())
     }
 }

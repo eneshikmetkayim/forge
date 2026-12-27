@@ -64,6 +64,9 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+/// Supervised background worker runner, restart policies, and reverse-order graceful shutdown.
+pub mod supervised;
+
 use core::fmt;
 use core::future::Future;
 use core::pin::Pin;
@@ -76,6 +79,11 @@ use forge_foundation::{ErrorCode, ErrorDomain, ForgeError, Result};
 use forge_logging::LogConfig;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
+
+pub use crate::supervised::{
+    BackoffSleeper, DeterministicSleeper, HostLifecycleReport, RestartPolicy, SupervisedHost,
+    SupervisedHostBuilder, TokioSleeper, WorkerLifecycleReport, WorkerTerminalState,
+};
 
 /// Error code returned when a host lifecycle transition is invalid for its current state.
 pub const ERR_HOST_INVALID_STATE: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 400);
@@ -836,5 +844,238 @@ mod tests {
 
         let completed = tokio::time::timeout(Duration::from_millis(50), token.cancelled()).await;
         assert!(completed.is_ok());
+    }
+
+    struct OrderedWorker {
+        name: &'static str,
+        fail_times: u32,
+        attempts: AtomicU32,
+        ready_tx: watch::Sender<bool>,
+        shutdown_log: Arc<std::sync::Mutex<Vec<String>>>,
+        complete_immediately: bool,
+    }
+
+    impl BackgroundService for OrderedWorker {
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        fn run(&self, ctx: ServiceContext) -> BoxFuture<'_, Result<()>> {
+            Box::pin(async move {
+                let attempt = self.attempts.fetch_add(1, Ordering::SeqCst);
+                if attempt < self.fail_times {
+                    return Err(ForgeError::foundation(
+                        491,
+                        format!("{} transient failure #{}", self.name, attempt + 1),
+                    ));
+                }
+                let _ = self.ready_tx.send(true);
+                if self.complete_immediately {
+                    return Ok(());
+                }
+                ctx.shutdown_token().cancelled().await;
+                self.shutdown_log
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(self.name.to_owned());
+                Ok(())
+            })
+        }
+    }
+
+    impl OrderedWorker {
+        fn new(
+            name: &'static str,
+            fail_times: u32,
+            ready_tx: watch::Sender<bool>,
+            shutdown_log: Arc<std::sync::Mutex<Vec<String>>>,
+            complete_immediately: bool,
+        ) -> Self {
+            Self {
+                name,
+                fail_times,
+                attempts: AtomicU32::new(0),
+                ready_tx,
+                shutdown_log,
+                complete_immediately,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn supervised_host_restarts_transient_worker_and_shuts_down_in_reverse_order()
+    -> Result<()> {
+        let sleeper = DeterministicSleeper::new();
+        let shutdown_log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (alpha_tx, _alpha_rx) = watch::channel(false);
+        let (flaky_tx, mut flaky_rx) = watch::channel(false);
+        let (oneshot_tx, mut oneshot_rx) = watch::channel(false);
+        let (omega_tx, mut omega_rx) = watch::channel(false);
+
+        let log_a = Arc::clone(&shutdown_log);
+        let log_b = Arc::clone(&shutdown_log);
+        let log_c = Arc::clone(&shutdown_log);
+
+        let mut host = SupervisedHostBuilder::new()
+            .with_sleeper(sleeper.clone())
+            .with_shutdown_timeout(Duration::from_secs(2))
+            .add_worker(RestartPolicy::Never, move |_sp| {
+                Ok(OrderedWorker::new("alpha", 0, alpha_tx, log_a, false))
+            })
+            .add_worker(
+                RestartPolicy::OnFailure {
+                    max_restarts: 3,
+                    backoff_ms: 40,
+                },
+                move |_sp| Ok(OrderedWorker::new("flaky-beta", 2, flaky_tx, log_b, false)),
+            )
+            .add_worker(RestartPolicy::Never, move |_sp| {
+                Ok(OrderedWorker::new(
+                    "gamma-oneshot",
+                    0,
+                    oneshot_tx,
+                    Arc::new(std::sync::Mutex::new(Vec::new())),
+                    true,
+                ))
+            })
+            .add_worker(RestartPolicy::Never, move |_sp| {
+                Ok(OrderedWorker::new("omega", 0, omega_tx, log_c, false))
+            })
+            .build()?;
+
+        let report = host
+            .run_until_shutdown(async move {
+                let _ = flaky_rx.wait_for(|ready| *ready).await;
+                let _ = oneshot_rx.wait_for(|ready| *ready).await;
+                let _ = omega_rx.wait_for(|ready| *ready).await;
+            })
+            .await?;
+
+        assert!(report.completed_cleanly());
+        assert!(!report.has_failures());
+        assert_eq!(host.state(), HostState::Stopped);
+        assert_eq!(
+            report.startup_order(),
+            &["alpha", "flaky-beta", "gamma-oneshot", "omega"]
+        );
+        assert_eq!(
+            report.shutdown_order(),
+            &["omega", "gamma-oneshot", "flaky-beta", "alpha"]
+        );
+        assert_eq!(
+            *shutdown_log
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            vec!["omega", "flaky-beta", "alpha"]
+        );
+        assert_eq!(
+            sleeper.recorded_delays(),
+            vec![Duration::from_millis(40), Duration::from_millis(40)]
+        );
+        let flaky = report.worker("flaky-beta");
+        assert!(flaky.is_some_and(|w| {
+            w.restart_count() == 2
+                && w.terminal_state() == WorkerTerminalState::Stopped
+                && w.last_error().is_none()
+        }));
+        let oneshot = report.worker("gamma-oneshot");
+        assert!(oneshot.is_some_and(|w| {
+            w.restart_count() == 0 && w.terminal_state() == WorkerTerminalState::Completed
+        }));
+        let _ = report.into_result()?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn supervised_host_immediately_surfaces_permanent_failure_past_budget() -> Result<()> {
+        let sleeper = DeterministicSleeper::new();
+        let shutdown_log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log_a = Arc::clone(&shutdown_log);
+        let log_c = Arc::clone(&shutdown_log);
+        let (first_tx, _first_rx) = watch::channel(false);
+        let (last_tx, _last_rx) = watch::channel(false);
+
+        let mut host = SupervisedHostBuilder::new()
+            .with_sleeper(sleeper.clone())
+            .with_shutdown_timeout(Duration::from_secs(2))
+            .add_worker(RestartPolicy::Never, move |_sp| {
+                Ok(OrderedWorker {
+                    name: "first-healthy",
+                    fail_times: 0,
+                    attempts: AtomicU32::new(0),
+                    ready_tx: first_tx,
+                    shutdown_log: log_a,
+                    complete_immediately: false,
+                })
+            })
+            .add_worker(
+                RestartPolicy::OnFailure {
+                    max_restarts: 2,
+                    backoff_ms: 15,
+                },
+                |_sp| Ok(FaultingService),
+            )
+            .add_worker(RestartPolicy::Never, move |_sp| {
+                Ok(OrderedWorker {
+                    name: "last-healthy",
+                    fail_times: 0,
+                    attempts: AtomicU32::new(0),
+                    ready_tx: last_tx,
+                    shutdown_log: log_c,
+                    complete_immediately: false,
+                })
+            })
+            .build()?;
+
+        // Trigger never fires — permanent failure past budget must interrupt immediately.
+        let report = host
+            .run_until_shutdown(std::future::pending::<()>())
+            .await?;
+
+        assert!(!report.completed_cleanly());
+        assert!(report.has_failures());
+        assert_eq!(host.state(), HostState::Faulted);
+        assert_eq!(report.final_state(), HostState::Faulted);
+        assert_eq!(
+            report.startup_order(),
+            &["first-healthy", "faulting-service", "last-healthy"]
+        );
+        assert_eq!(
+            report.shutdown_order(),
+            &["last-healthy", "faulting-service", "first-healthy"]
+        );
+        assert_eq!(
+            sleeper.recorded_delays(),
+            vec![Duration::from_millis(15), Duration::from_millis(15)]
+        );
+
+        let faulted = report.worker("faulting-service");
+        assert!(faulted.is_some());
+        if let Some(w) = faulted {
+            assert_eq!(w.restart_count(), 2);
+            assert_eq!(
+                w.terminal_state(),
+                WorkerTerminalState::RestartLimitExceeded
+            );
+            assert!(
+                w.last_error()
+                    .is_some_and(|msg| msg.contains("simulated service failure"))
+            );
+        }
+
+        // Healthy sibling workers were still gracefully shut down in reverse order.
+        let recorded_shutdown = shutdown_log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert_eq!(recorded_shutdown, vec!["last-healthy", "first-healthy"]);
+
+        let err = report.into_result().err();
+        assert!(err.is_some());
+        if let Some(err) = err {
+            assert_eq!(err.code(), ERR_HOST_SERVICE_FAULT);
+            assert!(err.message().contains("faulting-service"));
+        }
+        Ok(())
     }
 }

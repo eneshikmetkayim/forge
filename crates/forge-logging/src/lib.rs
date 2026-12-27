@@ -34,6 +34,9 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+/// Structured JSON log line formatting with correlation metadata and secret redaction.
+pub mod json_format;
+
 use core::fmt;
 use core::str::FromStr;
 use std::collections::BTreeMap;
@@ -46,6 +49,10 @@ use tracing::{Event, Level, Subscriber};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
+
+pub use crate::json_format::{
+    LogCorrelation, REDACTED_VALUE, format_json_log_line, is_sensitive_log_key, redact_log_fields,
+};
 
 /// Error code for invalid logging filter directives or configuration.
 pub const ERR_INVALID_LOG_CONFIG: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 200);
@@ -658,5 +665,71 @@ mod tests {
         assert_eq!(logs.len(), 1);
         assert_eq!(logs[0].level, LogLevel::Debug);
         assert_eq!(logs[0].message, "running helper");
+    }
+
+    #[test]
+    fn format_json_log_line_includes_correlation_and_redacts_secrets_case_insensitively() {
+        let ((), logs) = with_captured_logs(LogLevel::Info, || {
+            tracing::info!(
+                request_id = "req-42",
+                Password = "super-secret-password",
+                client_SECRET = "shhh-secret",
+                access_Token = "tok_live_999",
+                AUTHORIZATION = "Bearer jwt-value",
+                x_API_KEY = "ak_12345",
+                Cookie = "session=abc",
+                note = "line1\n\"quoted\"",
+                "request processed"
+            );
+        });
+
+        assert_eq!(logs.len(), 1);
+        let correlation = LogCorrelation::new()
+            .with_service("forge-gateway")
+            .with_trace_id("4bf92f3577b34da6a3ce929d0e0e4736")
+            .with_span_id("00f067aa0ba902b7");
+
+        let json_line = format_json_log_line(&logs[0], &correlation);
+
+        // Single-line valid JSON envelope with correlation metadata.
+        assert!(!json_line.contains('\n'));
+        assert!(json_line.starts_with('{') && json_line.ends_with('}'));
+        assert!(json_line.contains("\"level\":\"info\""));
+        assert!(json_line.contains("\"message\":\"request processed\""));
+        assert!(json_line.contains("\"service\":\"forge-gateway\""));
+        assert!(json_line.contains("\"trace_id\":\"4bf92f3577b34da6a3ce929d0e0e4736\""));
+        assert!(json_line.contains("\"span_id\":\"00f067aa0ba902b7\""));
+        assert!(json_line.contains("\"request_id\":\"req-42\""));
+        assert!(json_line.contains("\"note\":\"line1\\n\\\"quoted\\\"\""));
+
+        // All sensitive keys redacted, zero secret leakage.
+        for key in [
+            "Password",
+            "client_SECRET",
+            "access_Token",
+            "AUTHORIZATION",
+            "x_API_KEY",
+            "Cookie",
+        ] {
+            let expected = format!("\"{key}\":\"{REDACTED_VALUE}\"");
+            assert!(
+                json_line.contains(&expected),
+                "expected redacted pair {expected} in {json_line}"
+            );
+        }
+
+        for secret in [
+            "super-secret-password",
+            "shhh-secret",
+            "tok_live_999",
+            "Bearer jwt-value",
+            "ak_12345",
+            "session=abc",
+        ] {
+            assert!(
+                !json_line.contains(secret),
+                "secret '{secret}' leaked into JSON log line: {json_line}"
+            );
+        }
     }
 }

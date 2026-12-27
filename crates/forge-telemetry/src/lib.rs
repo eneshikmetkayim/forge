@@ -48,6 +48,9 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+/// W3C Trace Context Level 1 (`traceparent` and `tracestate`) support.
+pub mod w3c;
+
 use core::fmt;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -64,6 +67,8 @@ use opentelemetry_sdk::trace::{
     InMemorySpanExporter, SdkTracer, SdkTracerProvider, Span, SpanData,
 };
 use serde::{Deserialize, Serialize};
+
+pub use crate::w3c::{ERR_INVALID_TRACE_CONTEXT, W3cTraceParent, W3cTraceState};
 
 /// Error code for invalid telemetry configuration.
 pub const ERR_TELEMETRY_CONFIG: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 500);
@@ -809,6 +814,164 @@ mod tests {
         assert_eq!(provider.exported_spans()?.len(), 0);
 
         provider.shutdown()?;
+        Ok(())
+    }
+
+    #[test]
+    fn w3c_traceparent_parses_formats_and_creates_child_spans() -> Result<()> {
+        let raw = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        let parent = W3cTraceParent::parse(raw)?;
+        assert_eq!(parent.version(), 0x00);
+        assert_eq!(parent.trace_id(), "4bf92f3577b34da6a3ce929d0e0e4736");
+        assert_eq!(parent.parent_id(), "00f067aa0ba902b7");
+        assert_eq!(parent.trace_flags(), 0x01);
+        assert!(parent.is_sampled());
+        assert_eq!(parent.to_header_value(), raw);
+        assert_eq!(parent.to_string(), raw);
+
+        // Child span preserves trace_id and sampled flag while replacing parent_id.
+        let child = parent.new_child_span("b7ad6b7169203331")?;
+        assert_eq!(child.trace_id(), parent.trace_id());
+        assert_eq!(child.parent_id(), "b7ad6b7169203331");
+        assert!(child.is_sampled());
+        assert_eq!(
+            child.to_header_value(),
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-b7ad6b7169203331-01"
+        );
+
+        // Unsampled flag is also preserved on child spans.
+        let unsampled = W3cTraceParent::new(
+            "4bf92f3577b34da6a3ce929d0e0e4736",
+            "00f067aa0ba902b7",
+            false,
+        )?;
+        assert!(!unsampled.is_sampled());
+        let unsampled_child = unsampled.new_child_span("1111222233334444")?;
+        assert!(!unsampled_child.is_sampled());
+        assert_eq!(unsampled_child.trace_flags(), 0x00);
+        Ok(())
+    }
+
+    #[test]
+    fn w3c_traceparent_strictly_rejects_invalid_inputs() {
+        let invalid_cases = [
+            // Invalid version ff
+            "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+            // Version 00 with extra trailing field
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra",
+            // Too short
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7",
+            // Uppercase hex in trace_id
+            "00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01",
+            // Uppercase hex in parent_id
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00F067AA0BA902B7-01",
+            // Uppercase hex in flags
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-0A",
+            // Non-hex characters
+            "00-4bf92f3577b34da6a3ce929d0e0e473g-00f067aa0ba902b7-01",
+            // All-zero trace_id
+            "00-00000000000000000000000000000000-00f067aa0ba902b7-01",
+            // All-zero parent_id
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01",
+            // Wrong delimiter
+            "00_4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+            // Future version without '-' after byte 55
+            "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01extra",
+        ];
+
+        for case in invalid_cases {
+            let err = W3cTraceParent::parse(case).err();
+            assert!(err.is_some(), "expected rejection for traceparent '{case}'");
+            if let Some(err) = err {
+                assert_eq!(err.domain(), ErrorDomain::Foundation);
+                assert_eq!(err.code(), ERR_INVALID_TRACE_CONTEXT);
+            }
+        }
+
+        // All-zero child span id is rejected.
+        let valid =
+            W3cTraceParent::parse("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01");
+        assert!(valid.is_ok());
+        if let Ok(parent) = valid {
+            assert_eq!(
+                parent
+                    .new_child_span("0000000000000000")
+                    .err()
+                    .map(|e| e.code()),
+                Some(ERR_INVALID_TRACE_CONTEXT)
+            );
+        }
+    }
+
+    #[test]
+    fn w3c_tracestate_parses_validates_keys_and_enforces_32_entry_limit() -> Result<()> {
+        let mut state =
+            W3cTraceState::parse("rojo=00f067aa0ba902b7, , congo=t61rcWkgMzE , tenant1@forge=v1")?;
+        assert_eq!(state.len(), 3);
+        assert_eq!(state.get("rojo"), Some("00f067aa0ba902b7"));
+        assert_eq!(state.get("congo"), Some("t61rcWkgMzE"));
+        assert_eq!(state.get("tenant1@forge"), Some("v1"));
+        assert_eq!(
+            state.to_header_value(),
+            "rojo=00f067aa0ba902b7,congo=t61rcWkgMzE,tenant1@forge=v1"
+        );
+
+        // Updating an existing key moves it to the front per W3C Trace Context §3.3.1.2.
+        state.set("congo", "updated")?;
+        assert_eq!(
+            state.to_header_value(),
+            "congo=updated,rojo=00f067aa0ba902b7,tenant1@forge=v1"
+        );
+        assert_eq!(state.remove("rojo").as_deref(), Some("00f067aa0ba902b7"));
+        assert_eq!(state.len(), 2);
+
+        // Invalid keys and values are strictly rejected.
+        for bad in [
+            "Uppercase=1",
+            "1simple=1",
+            "bad key=1",
+            "a@b@c=1",
+            "@sys=1",
+            "tenant@1sys=1",
+            "vendor=",
+            "vendor=bad\tval",
+            "vendor=bad\x01val",
+            "vendor=a=b",
+            "dup=1,dup=2",
+            "noequals",
+        ] {
+            let err = W3cTraceState::parse(bad).err();
+            assert!(err.is_some(), "expected rejection for tracestate '{bad}'");
+            if let Some(err) = err {
+                assert_eq!(err.code(), ERR_INVALID_TRACE_CONTEXT);
+            }
+        }
+
+        // Programmatic `set` rejects trailing space in values as well.
+        assert_eq!(
+            state.set("vendor", "trailing ").err().map(|e| e.code()),
+            Some(ERR_INVALID_TRACE_CONTEXT)
+        );
+
+        // Enforce 32-entry limit on both `parse` and `set`.
+        let mut full = W3cTraceState::new();
+        for i in 0..W3cTraceState::MAX_ENTRIES {
+            full.set(format!("v{i}"), format!("val{i}"))?;
+        }
+        assert_eq!(full.len(), 32);
+        assert_eq!(
+            full.set("v32", "overflow").err().map(|e| e.code()),
+            Some(ERR_INVALID_TRACE_CONTEXT)
+        );
+
+        let too_many: String = (0..33)
+            .map(|i| format!("k{i}=v{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert_eq!(
+            W3cTraceState::parse(&too_many).err().map(|e| e.code()),
+            Some(ERR_INVALID_TRACE_CONTEXT)
+        );
         Ok(())
     }
 }
