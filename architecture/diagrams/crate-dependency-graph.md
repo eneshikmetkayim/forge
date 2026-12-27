@@ -3,7 +3,7 @@
 > **Baseline:** `260a60cfc5b29c0a30b67d3ab02278101daca201` (`main`, 2026-12-27).  
 > **Workspace:** 44 Cargo members. Nodes and edges in this diagram are derived from the workspace member manifests at the baseline above.
 
-This diagram shows **direct internal Cargo path dependencies only**. An arrow `A --> B` means crate A declares B as a path dependency. External crates, target-specific details, optional features, and transitive dependencies are omitted. The root `Cargo.toml` and each member's `Cargo.toml` are authoritative; this visualization must be regenerated or reviewed whenever manifests change.
+This diagram shows **direct internal Cargo path dependencies only**, derived directly from `cargo metadata --format-version 1 --no-deps`. A solid arrow `A --> B` means crate A declares B as a direct normal `[dependencies]` path dependency (149 edges); a dashed arrow `A -.-> B` means crate A declares B only under `[dev-dependencies]` (10 edges). External crates, target-specific details, optional features, and transitive dependencies are omitted. The root `Cargo.toml` and each member's `Cargo.toml` are authoritative; this visualization must be regenerated or reviewed whenever manifests change.
 
 ## Direct dependency graph
 
@@ -18,9 +18,9 @@ flowchart BT
     SEC["forge-security"]
     CFG --> FND
     LOG --> FND
-    LOG --> CFG
+    LOG -.-> CFG
     TEL --> FND
-    TEL --> CFG
+    TEL -.-> CFG
     INT --> FND
     SEC --> FND
   end
@@ -57,7 +57,7 @@ flowchart BT
     CTS --> FND
     CTS --> GC
     CTS --> META
-    CTS --> PE
+    CTS -.-> PE
     EH --> CTS
     EH --> FND
     EH --> GC
@@ -68,7 +68,7 @@ flowchart BT
     REFLECT --> FND
     REFLECT --> GC
     REFLECT --> META
-    REFLECT --> PE
+    REFLECT -.-> PE
     CORELIB --> CTS
     CORELIB --> EH
     CORELIB --> FND
@@ -173,11 +173,11 @@ flowchart BT
     PACK["forge-pack"]
     RUN["forge-run"]
     BENCH["forge-bench"]
-    DIFF["tests/differential"]
-    EXWIN["examples/native-window"]
-    EXFLUENT["examples/fluent-gallery"]
-    EXSERVICE["examples/native-service"]
-    EXWEB["examples/native-web"]
+    DIFF["forge-differential"]
+    EXWIN["forge-native-window"]
+    EXFLUENT["forge-fluent-gallery"]
+    EXSERVICE["forge-native-service"]
+    EXWEB["forge-native-web"]
 
     CLI --> CIL
     CLI --> CLR
@@ -201,13 +201,13 @@ flowchart BT
     BENCH --> META
     BENCH --> PE
     DIFF --> CLR
-    DIFF --> CIL
-    DIFF --> CTS
+    DIFF -.-> CIL
+    DIFF -.-> CTS
     DIFF --> FND
-    DIFF --> IR
-    DIFF --> JIT
-    DIFF --> META
-    DIFF --> PE
+    DIFF -.-> IR
+    DIFF -.-> JIT
+    DIFF -.-> META
+    DIFF -.-> PE
     EXWIN --> FND
     EXWIN --> WINDOWS
     EXFLUENT --> FND
@@ -244,7 +244,7 @@ flowchart BT
 | 3 — Managed runtime | `runtime/` (13) | `forge-pe`, `forge-metadata`, `forge-cil`, `forge-gc`, `forge-cts`, `forge-eh`, `forge-threading`, `forge-reflection`, `forge-corelib`, `forge-ir`, `forge-jit`, `forge-interpreter`, `forge-clr` |
 | 4 — Rust-native frameworks | `frameworks/` (9) | `forge-di`, `forge-hosting`, `forge-http`, `forge-web`, `forge-cache`, `forge-resilience`, `forge-data`, `forge-auth`, `forge-openapi` |
 | 5 — Desktop UI | `desktop/` (4) | `forge-ui-core`, `forge-ui-fluent`, `forge-ui-accessibility`, `forge-ui-d2d` |
-| 6 — Tools & validation | `tools/`, `benchmarks/`, `tests/`, `examples/` (10) | `forge-cli`, `forge-inspect`, `forge-pack`, `forge-run`, `forge-bench`, `differential`, `native-window`, `fluent-gallery`, `native-service`, `native-web` |
+| 6 — Tools & validation | `tools/`, `benchmarks/`, `tests/`, `examples/` (10) | `forge-cli`, `forge-inspect`, `forge-pack`, `forge-run`, `forge-bench`, `forge-differential`, `forge-native-window`, `forge-fluent-gallery`, `forge-native-service`, `forge-native-web` |
 
 ## Architectural constraints
 
@@ -260,7 +260,8 @@ flowchart BT
 Run from the workspace root:
 
 ```powershell
-cargo metadata --workspace --format-version 1
+cargo metadata --format-version 1 --no-deps
 cargo tree --workspace --edges normal
+cargo tree --workspace --edges normal,dev
 cargo tree --workspace --invert forge-foundation
 ```

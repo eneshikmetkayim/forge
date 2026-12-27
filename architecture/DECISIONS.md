@@ -87,14 +87,18 @@ This document records confirmed architectural decisions for **FORGE** and tracks
 
 ## ADR-006 — Public GitHub Repository Visibility
 
-- **Context:** ADR-001 originally selected private GitHub hosting during FORGE's foundational phase. The repository's live GitHub configuration is now verified as **Public** on the `main` branch.
-- **Problem:** How should the accepted historical private-hosting decision be reconciled with the repository's current public visibility without rewriting an accepted ADR?
-- **Decision:** Record the visibility transition as a superseding decision. The GitHub repository `eneshikmetkayim/forge` is **Public** as verified on 2026-12-27. ADR-001 remains unchanged as the historical decision and is superseded by this ADR **only for the GitHub visibility attribute**. Its single-monorepo layout and local ReFS Dev Drive path decision are not changed.
-- **Rationale:** The repository is already publicly accessible, and documenting the actual state avoids misleading contributors and automation. Reverting visibility is not required to preserve ADR history.
-- **Consequences:** Contributors must treat repository contents, issues, pull requests, commit metadata, and published artifacts as public information. No secrets, credentials, private customer data, or sensitive operational data may be committed. Public compatibility and performance claims must continue to follow the evidence policy in `docs/COMPATIBILITY.md` and benchmark documentation.
+- **Context:** ADR-001 originally selected private GitHub hosting during FORGE's foundational phase. The repository's live GitHub configuration is now verified as **Public** on the `main` branch (verified 2026-12-27).
+- **Problem:** How should the accepted historical private-hosting decision in ADR-001 be reconciled with the repository's current public visibility without rewriting an accepted ADR?
+- **Constraints:** Accepted ADRs (`ADR-001..ADR-005`) are immutable governance records and must not be retroactively edited; documentation and contributor guidance must accurately reflect live repository visibility and public-information hygiene; ADR-001's single-monorepo layout and canonical local ReFS Dev Drive path (`G:\Repos\forge`) must remain unchanged.
+- **Options:**
+  1. Retroactively edit ADR-001 to replace `Private` with `Public`.
+  2. Revert the GitHub repository visibility back to `Private`.
+  3. Record a superseding ADR (`ADR-006`) documenting **Public** visibility on GitHub `eneshikmetkayim/forge`, superseding ADR-001 **only** for the visibility attribute while preserving ADR-001 unchanged as the historical record.
+- **Trade-offs:** Option 1 violates ADR immutability governance. Option 2 disrupts already-public hosting without governance benefit. Option 3 preserves full historical auditability, aligns contributor and security guidance with reality (all repository contents, issues, pull requests, commit metadata, and published artifacts are public; no secrets, credentials, or sensitive operational data may be committed; public compatibility and performance claims must follow the evidence policy in `docs/COMPATIBILITY.md` and `benchmarks/RESULTS.md`), and cleanly narrows the supersession to visibility only.
+- **Recommendation:** Record and accept **Public** visibility for GitHub `eneshikmetkayim/forge` (verified 2026-12-27), superseding ADR-001 **only for the GitHub visibility attribute** while keeping ADR-001's single-monorepo structure and canonical local ReFS Dev Drive path (`G:\Repos\forge`) intact.
 - **Decision owner:** Repository Owner (`eneshikmetkayim`)
-- **Status:** Accepted by repository owner delegation for Phase 13 documentation reconciliation (2026-12-27).
-- **Supersedes:** ADR-001 visibility choice only; all other ADR-001 decisions remain in force.
+- **Status:** Accepted by repository owner delegation for Phase 13 documentation reconciliation (2026-12-27)
+- **Supersedes:** ADR-001 visibility attribute only (`Private` -> `Public`); all other ADR-001 decisions remain in force.
 
 ---
 
@@ -109,4 +113,4 @@ This document records confirmed architectural decisions for **FORGE** and tracks
 | **R-05** | **Windows x64 SEH / Unwind Table Mismatch** — Incorrect `UNWIND_INFO` or `RtlAddFunctionTable` registration breaking stack walks or exception handling in JIT code. | High | Medium | Strict Windows x64 ABI prologue/epilogue invariants in custom x64 emitter, dedicated unwind-table verification tests on Windows 11 x64. |
 | **R-06** | **Custom Direct2D / Fluent 2 UI Scope Creep** — Re-implementing complex text layout, accessibility (UI Automation), and high-DPI rendering in Phase 9. | Medium | High | Delay `desktop/` until Phase 9; leverage DirectWrite for text shaping and Windows Composition for compositing via `windows-rs` (`0.101.x`); scope Fluent 2 controls incrementally. |
 | **R-07** | **Workspace Crate Coupling / Layer Violations** — Windows types leaking into `runtime/` or circular crate dependencies forming as features grow. | Medium | Medium | Enforce 6-layer DAG (`architecture/diagrams/crate-dependency-graph.md`), isolate OS APIs in `platforms/`, reject speculative crates, review `Cargo.toml` diffs strictly. |
-| **R-08** | **Premature Compatibility Claims / Toolchain Churn** — Unverified metrics eroding trust or Rust/SDK updates breaking builds. | Medium | Low | Pin Rust `1.100.0` in `rust-toolchain.toml`, require CI-verified differential numbers in `docs/COMPATIBILITY.md`, maintain strict CI gates on `windows-latest`. |
+| **R-08** | **Premature Compatibility Claims / Toolchain Churn** — Unverified metrics eroding trust or Rust/SDK updates breaking builds. | Medium | Low | Pin Rust `1.100.0` in `rust-toolchain.toml`, require CI-verified differential numbers in `docs/COMPATIBILITY.md`, maintain strict CI gates on the self-hosted Windows 11 x64 runner (`[self-hosted, windows, X64]` / `forge-win11-local` in `.github/workflows/ci.yml`). |

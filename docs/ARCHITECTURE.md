@@ -9,7 +9,7 @@ FORGE strictly separates two execution environments:
 
 | Execution Plane | Workspace Directories | Memory Model | Error / Exception Model | Execution Engine |
 |---|---|---|---|---|
-| **Rust-Native Plane** | `crates/`, `platforms/`, `frameworks/`, `desktop/`, `tools/` | Rust ownership, borrowing, RAII, explicit arena/allocator control | `Result<T, ForgeError>` (structured domain errors; no panic-driven control flow) | Ahead-of-time compiled Rust (`x86_64-pc-windows-msvc`) |
+| **Rust-Native Plane** | `crates/`, `platforms/`, `frameworks/`, `desktop/`, `tools/`, `benchmarks/`, `tests/`, `examples/` | Rust ownership, borrowing, RAII, explicit arena/allocator control | `Result<T, ForgeError>` (structured domain errors; no panic-driven control flow) | Ahead-of-time compiled Rust (`x86_64-pc-windows-msvc`) |
 | **Managed CLR Plane (ForgeCLR)** | `runtime/` | Managed GC heap with precise root scanning & object headers (Phases 4–6+) | ECMA-335 structured exception handling (`try`/`catch`/`finally`/`fault` + Windows x64 SEH in JIT) | Interpreter-first (Phases 0–6), then custom Windows x64 JIT (Phase 7+) |
 
 ### Non-Negotiable Boundary Invariants
@@ -48,7 +48,8 @@ PE32+ Assembly (.dll/.exe)
   -> [Phases 0-6] Reference CIL Interpreter (exact ECMA-335 semantics, oracle-checked vs .NET 10 LTS)
   -> [Phase 7+]  Tiered Execution:
        Tier 0: Interpreter / fast baseline
-       Tier 1: Custom IR -> Custom Windows x64 Emitter -> Precise GC Stack Maps + RtlAddFunctionTable SEH
+       Tier 1: Custom IR -> Custom Windows x64 Baseline Emitter -> Precise GC Stack Maps + RtlAddFunctionTable SEH
+       Tier 2: Multi-Pass SSA IR Optimizer -> Linear-Scan / Loop-Weighted Register Allocator -> Optimizing Windows x64 Emitter + UWOP_PUSH_NONVOL SEH
 ```
 
 Starting interpreter-first decouples metadata loading, type layout, generics, exceptions, and GC correctness from x64 machine-code generation. Once L1–L2 semantics pass differential tests against `.NET 10 LTS`, the custom x64 JIT backend inherits a verified behavioral oracle and directly controls GC safepoints, write barriers, and Windows x64 unwind metadata.
