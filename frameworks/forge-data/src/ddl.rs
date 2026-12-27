@@ -785,6 +785,36 @@ impl CreateIndexBuilder {
         })
     }
 
+    /// Returns the target [`SqlDialect`].
+    pub const fn dialect(&self) -> SqlDialect {
+        self.dialect
+    }
+
+    /// Returns the validated index [`Identifier`].
+    pub const fn index_name(&self) -> &Identifier {
+        &self.index_name
+    }
+
+    /// Returns the validated target table [`Identifier`].
+    pub const fn table(&self) -> &Identifier {
+        &self.table
+    }
+
+    /// Returns whether this index is `UNIQUE`.
+    pub const fn is_unique(&self) -> bool {
+        self.unique
+    }
+
+    /// Returns whether `IF NOT EXISTS` creation semantics are enabled.
+    pub const fn is_if_not_exists(&self) -> bool {
+        self.if_not_exists
+    }
+
+    /// Returns the configured indexed columns in declaration order.
+    pub fn column_list(&self) -> &[Identifier] {
+        &self.columns
+    }
+
     /// Marks the index as `UNIQUE`.
     #[must_use]
     pub const fn unique(mut self) -> Self {
