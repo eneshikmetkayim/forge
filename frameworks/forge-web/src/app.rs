@@ -14,14 +14,17 @@ use forge_di::{ServiceCollection, ServiceProvider};
 use forge_foundation::{ForgeError, Result};
 use forge_hosting::{ShutdownToken, ctrl_c_trigger};
 use forge_http::{
-    BodyLimitMiddleware, BoxHttpFuture, CorsMiddleware, CorsPolicy, HttpRequest, HttpResponse,
-    HttpServer, HttpServerHandle, Method, RateLimitPolicy, RateLimiterMiddleware, RequestIdLayer,
-    TelemetryLayer,
+    BodyLimitMiddleware, BoxHttpFuture, CorsMiddleware, CorsPolicy, ERR_HTTP_BIND, HttpRequest,
+    HttpResponse, HttpServer, HttpServerHandle, Method, RateLimitPolicy, RateLimiterMiddleware,
+    RequestIdLayer, TelemetryLayer, WsConfig,
 };
 use forge_logging::LogConfig;
 use forge_telemetry::{PrometheusRegistry, TelemetryConfig, TelemetryProvider};
+use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
 use tower::{Layer, Service, ServiceBuilder};
 
+use crate::compression::{CompressionConfig, CompressionMiddleware};
 use crate::context::RequestContext;
 use crate::etag::ETagMiddleware;
 use crate::health::{
@@ -30,11 +33,16 @@ use crate::health::{
 use crate::observability::{
     DEFAULT_METRICS_PATH, ObservabilityMiddleware, ObservabilityState, prometheus_metrics_response,
 };
+use crate::request_id::{RequestIdConfig, RequestIdMiddleware};
 use crate::router::{
     CompiledRouter, RouteMatch, Router, method_not_allowed_response, not_found_response,
 };
 use crate::static_files::{
     StaticFilesConfig, normalize_mount_prefix, serve_static_file, strip_mount_prefix,
+};
+use crate::ws_route::{
+    CompiledWsRouter, MultiplexContext, ServerWsConnection, WsContext, WsRouteRegistry,
+    spawn_ws_multiplex_listener,
 };
 
 #[derive(Debug, Clone)]
@@ -56,6 +64,7 @@ pub struct WebAppBuilder {
     in_memory_telemetry: bool,
     service_callbacks: Vec<ServiceCallback>,
     router: Router,
+    ws_registry: WsRouteRegistry,
     health_checks: Vec<Arc<dyn HealthCheck>>,
     liveness_checks: Vec<Arc<dyn HealthCheck>>,
     health_endpoint: Option<String>,
@@ -66,6 +75,8 @@ pub struct WebAppBuilder {
     body_limit_middleware: Option<BodyLimitMiddleware>,
     rate_limiter_middleware: Option<RateLimiterMiddleware>,
     etag_middleware: Option<ETagMiddleware>,
+    compression_middleware: Option<CompressionMiddleware>,
+    request_id_middleware: Option<RequestIdMiddleware>,
     observability_state: Option<ObservabilityState>,
     observability_middleware: Option<ObservabilityMiddleware>,
     prometheus_registry: Option<Arc<PrometheusRegistry>>,
@@ -214,6 +225,47 @@ impl WebAppBuilder {
         self.route(Method::HEAD, pattern, handler)
     }
 
+    /// Registers an RFC 6455 WebSocket route handler for `pattern` (for example
+    /// `"/ws/events"` or `"/ws/rooms/:id"`) using default [`WsConfig::server`]
+    /// settings.
+    ///
+    /// Incoming HTTP/1.1 `Upgrade: websocket` requests matching `pattern` are
+    /// upgraded via [`forge_http::websocket::accept_websocket`] while regular
+    /// HTTP routes continue serving concurrently on the same bound listener.
+    #[must_use]
+    pub fn ws<F, Fut>(mut self, pattern: impl Into<String>, handler: F) -> Self
+    where
+        F: Fn(WsContext, ServerWsConnection) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<()>> + Send + 'static,
+    {
+        self.ws_registry = self.ws_registry.route(pattern, handler);
+        self
+    }
+
+    /// Registers an RFC 6455 WebSocket route handler for `pattern` with an
+    /// explicit [`WsConfig`].
+    #[must_use]
+    pub fn ws_with_config<F, Fut>(
+        mut self,
+        pattern: impl Into<String>,
+        config: WsConfig,
+        handler: F,
+    ) -> Self
+    where
+        F: Fn(WsContext, ServerWsConnection) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<()>> + Send + 'static,
+    {
+        self.ws_registry = self.ws_registry.route_with_config(pattern, config, handler);
+        self
+    }
+
+    /// Merges WebSocket routes from an existing [`WsRouteRegistry`].
+    #[must_use]
+    pub fn with_ws_registry(mut self, registry: WsRouteRegistry) -> Self {
+        self.ws_registry = self.ws_registry.merge(registry);
+        self
+    }
+
     /// Registers a [`HealthCheck`] implementation evaluated by the health
     /// endpoint configured via [`Self::add_health_endpoint`] and readiness
     /// probes configured via [`Self::add_health_probes`] / [`Self::add_readiness_endpoint`].
@@ -333,6 +385,37 @@ impl WebAppBuilder {
     #[must_use]
     pub const fn with_etag_middleware(mut self, middleware: ETagMiddleware) -> Self {
         self.etag_middleware = Some(middleware);
+        self
+    }
+
+    /// Attaches a pure-safe [`CompressionMiddleware`] configured by `config`
+    /// supporting RFC 1952 `gzip` and RFC 1950 `deflate` negotiation.
+    #[must_use]
+    pub fn with_compression(mut self, config: CompressionConfig) -> Self {
+        self.compression_middleware = Some(CompressionMiddleware::new(config));
+        self
+    }
+
+    /// Attaches a pre-constructed [`CompressionMiddleware`].
+    #[must_use]
+    pub fn with_compression_middleware(mut self, middleware: CompressionMiddleware) -> Self {
+        self.compression_middleware = Some(middleware);
+        self
+    }
+
+    /// Attaches a sanitizing [`RequestIdMiddleware`] configured by `config`
+    /// (replacing the basic [`RequestIdLayer`] with strict ASCII validation,
+    /// CRLF rejection, and error-response propagation).
+    #[must_use]
+    pub fn with_request_id(mut self, config: RequestIdConfig) -> Self {
+        self.request_id_middleware = Some(RequestIdMiddleware::new(config));
+        self
+    }
+
+    /// Attaches a pre-constructed [`RequestIdMiddleware`].
+    #[must_use]
+    pub fn with_request_id_middleware(mut self, middleware: RequestIdMiddleware) -> Self {
+        self.request_id_middleware = Some(middleware);
         self
     }
 
@@ -550,6 +633,7 @@ impl WebAppBuilder {
         }
 
         let compiled_router = self.router.compile()?;
+        let compiled_ws_router = self.ws_registry.compile()?;
 
         Ok(WebApp {
             config,
@@ -557,10 +641,13 @@ impl WebAppBuilder {
             telemetry,
             shutdown_token,
             router: compiled_router,
+            ws_router: compiled_ws_router,
             cors_middleware: self.cors_middleware,
             body_limit_middleware: self.body_limit_middleware,
             rate_limiter_middleware: self.rate_limiter_middleware,
             etag_middleware: self.etag_middleware,
+            compression_middleware: self.compression_middleware,
+            request_id_middleware: self.request_id_middleware,
             observability_state,
             observability_middleware,
             static_mounts: self.static_mounts,
@@ -591,10 +678,13 @@ pub struct WebApp {
     telemetry: TelemetryProvider,
     shutdown_token: ShutdownToken,
     router: CompiledRouter,
+    ws_router: CompiledWsRouter,
     cors_middleware: Option<CorsMiddleware>,
     body_limit_middleware: Option<BodyLimitMiddleware>,
     rate_limiter_middleware: Option<RateLimiterMiddleware>,
     etag_middleware: Option<ETagMiddleware>,
+    compression_middleware: Option<CompressionMiddleware>,
+    request_id_middleware: Option<RequestIdMiddleware>,
     observability_state: Option<ObservabilityState>,
     observability_middleware: Option<ObservabilityMiddleware>,
     static_mounts: Vec<StaticFilesMount>,
@@ -636,14 +726,13 @@ impl WebApp {
     ///
     /// Propagates [`forge_http::ERR_HTTP_BIND`] if binding the socket fails.
     pub async fn bind(self, addr: SocketAddr) -> Result<RunningWebApp> {
-        let mut server = HttpServer::bind(addr).await?;
-        if let Some(timeout) = self.drain_timeout {
-            server = server.with_drain_timeout(timeout);
-        }
-
-        let request_id_layer = match &self.request_id_prefix {
-            Some(prefix) => RequestIdLayer::with_prefix(prefix.clone()),
-            None => RequestIdLayer::new(),
+        let fallback_request_id_layer = if self.request_id_middleware.is_some() {
+            None
+        } else {
+            Some(match &self.request_id_prefix {
+                Some(prefix) => RequestIdLayer::with_prefix(prefix.clone()),
+                None => RequestIdLayer::new(),
+            })
         };
 
         let router_service = RouterService {
@@ -655,30 +744,87 @@ impl WebApp {
         };
 
         let service = ServiceBuilder::new()
-            .layer(request_id_layer)
+            .layer(OptionalLayer::new(self.request_id_middleware))
+            .layer(OptionalLayer::new(fallback_request_id_layer))
             .layer(RoutePatternLayer {
                 router: self.router,
             })
             .layer(TelemetryLayer::new(self.telemetry.clone()))
             .layer(OptionalLayer::new(self.observability_middleware))
+            .layer(OptionalLayer::new(self.compression_middleware))
             .layer(OptionalLayer::new(self.cors_middleware))
             .layer(OptionalLayer::new(self.body_limit_middleware))
             .layer(OptionalLayer::new(self.rate_limiter_middleware))
             .layer(OptionalLayer::new(self.etag_middleware))
             .service(router_service);
 
-        let handle = server.spawn(service, self.shutdown_token.clone());
-        let bound_addr = handle.local_addr();
+        if self.ws_router.is_empty() {
+            let mut server = HttpServer::bind(addr).await?;
+            if let Some(timeout) = self.drain_timeout {
+                server = server.with_drain_timeout(timeout);
+            }
+            let handle = server.spawn(service, self.shutdown_token.clone());
+            let bound_addr = handle.local_addr();
 
-        Ok(RunningWebApp {
-            addr: bound_addr,
-            shutdown: self.shutdown_token,
-            handle,
-            config: self.config,
-            services: self.services,
-            telemetry: self.telemetry,
-            observability_state: self.observability_state,
-        })
+            Ok(RunningWebApp {
+                addr: bound_addr,
+                shutdown: self.shutdown_token,
+                handle,
+                ws_listener_task: None,
+                config: self.config,
+                services: self.services,
+                telemetry: self.telemetry,
+                observability_state: self.observability_state,
+            })
+        } else {
+            let public_listener = TcpListener::bind(addr).await.map_err(|err| {
+                ForgeError::new(
+                    ERR_HTTP_BIND,
+                    format!("failed to bind WebApp listener on {addr}"),
+                )
+                .with_context(addr.to_string())
+                .with_source(err)
+            })?;
+            let bound_addr = public_listener.local_addr().map_err(|err| {
+                ForgeError::new(
+                    ERR_HTTP_BIND,
+                    "failed to query local address of bound WebApp listener",
+                )
+                .with_source(err)
+            })?;
+
+            let mut internal_server =
+                HttpServer::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
+            if let Some(timeout) = self.drain_timeout {
+                internal_server = internal_server.with_drain_timeout(timeout);
+            }
+            let internal_handle = internal_server.spawn(service, self.shutdown_token.clone());
+            let internal_http_addr = internal_handle.local_addr();
+
+            let ws_task = spawn_ws_multiplex_listener(
+                public_listener,
+                MultiplexContext {
+                    internal_http_addr,
+                    ws_router: self.ws_router,
+                    services: self.services.clone(),
+                    config: Arc::clone(&self.config),
+                    telemetry: self.telemetry.clone(),
+                    shutdown: self.shutdown_token.clone(),
+                    drain_timeout: self.drain_timeout.unwrap_or_else(|| Duration::from_secs(5)),
+                },
+            );
+
+            Ok(RunningWebApp {
+                addr: bound_addr,
+                shutdown: self.shutdown_token,
+                handle: internal_handle,
+                ws_listener_task: Some(ws_task),
+                config: self.config,
+                services: self.services,
+                telemetry: self.telemetry,
+                observability_state: self.observability_state,
+            })
+        }
     }
 
     /// Binds to `addr` and serves requests until `Ctrl+C` or
@@ -716,6 +862,7 @@ pub struct RunningWebApp {
     addr: SocketAddr,
     shutdown: ShutdownToken,
     handle: HttpServerHandle,
+    ws_listener_task: Option<JoinHandle<()>>,
     config: Arc<ConfigRoot>,
     services: ServiceProvider,
     telemetry: TelemetryProvider,
@@ -762,6 +909,9 @@ impl RunningWebApp {
     /// Propagates any server shutdown error from [`HttpServerHandle::shutdown`].
     pub async fn shutdown(self) -> Result<()> {
         self.shutdown.cancel();
+        if let Some(ws_task) = self.ws_listener_task {
+            let _ = ws_task.await;
+        }
         self.handle.shutdown().await
     }
 }
