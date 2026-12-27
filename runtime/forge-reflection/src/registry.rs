@@ -7,7 +7,9 @@ use std::collections::HashMap;
 use forge_cts::{TypeDescriptor, TypeTable};
 use forge_foundation::Result;
 use forge_gc::TypeId;
-use forge_metadata::{Metadata, MetadataToken, TableId};
+use forge_metadata::{ElementType, Metadata, MetadataToken, TableId};
+
+use crate::custom_attribute::{ReflectedCustomAttribute, decode_custom_attribute};
 
 /// `ECMA-335` II.23.1.10 `MethodAttributes::MemberAccessMask`.
 const METHOD_ACCESS_MASK: u16 = 0x0007;
@@ -34,6 +36,10 @@ pub struct ReflectedMethod {
     pub is_virtual: bool,
     /// Number of formal parameters (excluding implicit `this`).
     pub param_count: usize,
+    /// Resolved runtime [`TypeId`]s of formal parameters (for overload/constructor matching).
+    pub param_type_ids: Vec<Option<TypeId>>,
+    /// Decoded `ECMA-335` `CustomAttribute` (`0x0C`) entries attached to this method.
+    pub custom_attributes: Vec<ReflectedCustomAttribute>,
 }
 
 /// Runtime reflection descriptor for a single managed field (`Field`).
@@ -41,6 +47,8 @@ pub struct ReflectedMethod {
 pub struct ReflectedField {
     /// `Field` metadata token (`0x04xxxxxx`).
     pub token: MetadataToken,
+    /// Declaring runtime [`TypeId`].
+    pub declaring_type: TypeId,
     /// Deterministic 0-based slot index (within instance layout or static storage).
     pub slot: usize,
     /// Field simple name.
@@ -49,11 +57,19 @@ pub struct ReflectedField {
     pub is_static: bool,
     /// `true` if `FieldAttributes::Public` is set.
     pub is_public: bool,
+    /// Resolved runtime [`TypeId`] of this field's declared type (`FieldInfo.FieldType`).
+    pub field_type_id: Option<TypeId>,
+    /// Decoded `ECMA-335` `CustomAttribute` (`0x0C`) entries attached to this field.
+    pub custom_attributes: Vec<ReflectedCustomAttribute>,
 }
 
 /// Runtime reflection descriptor for a single managed property (`Property`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReflectedProperty {
+    /// `Property` metadata token (`0x17xxxxxx`).
+    pub token: MetadataToken,
+    /// Declaring runtime [`TypeId`].
+    pub declaring_type: TypeId,
     /// Property name.
     pub name: String,
     /// Associated getter `MethodDef` token (`get_<Name>`), if present.
@@ -63,6 +79,10 @@ pub struct ReflectedProperty {
     /// Instance field slot index of the compiler-generated auto-property backing field
     /// (`<Name>k__BackingField`), if present.
     pub backing_field_slot: Option<usize>,
+    /// Resolved runtime [`TypeId`] of this property's declared type (`PropertyInfo.PropertyType`).
+    pub property_type_id: Option<TypeId>,
+    /// Decoded `ECMA-335` `CustomAttribute` (`0x0C`) entries attached to this property.
+    pub custom_attributes: Vec<ReflectedCustomAttribute>,
 }
 
 /// Runtime reflection descriptor for a single managed type (built-in or `TypeDef`).
@@ -70,6 +90,8 @@ pub struct ReflectedProperty {
 pub struct ReflectedType {
     /// Assigned runtime [`TypeId`].
     pub type_id: TypeId,
+    /// `TypeDef` metadata token (`None` for built-ins).
+    pub token: Option<MetadataToken>,
     /// Simple type name (e.g., `"Int32"`, `"MyService"`).
     pub name: String,
     /// Type namespace (e.g., `"System"`, `"MyApp"`, or `""` for global namespace).
@@ -92,6 +114,8 @@ pub struct ReflectedType {
     pub fields: Vec<ReflectedField>,
     /// Properties declared directly on this type.
     pub properties: Vec<ReflectedProperty>,
+    /// Decoded `ECMA-335` `CustomAttribute` (`0x0C`) entries attached to this type.
+    pub custom_attributes: Vec<ReflectedCustomAttribute>,
 }
 
 /// Complete runtime reflection registry indexing all loaded `TypeDef`s and well-known
@@ -110,21 +134,32 @@ impl ReflectionRegistry {
     /// present in `type_table` (useful when no assembly metadata is loaded).
     pub fn builtin_only(type_table: &TypeTable) -> Self {
         let mut registry = Self::default();
+        let empty_attrs = HashMap::new();
         for desc in type_table.types() {
-            let reflected = build_reflected_type(desc, type_table, Vec::new());
+            let reflected = build_reflected_type(desc, type_table, None, Vec::new(), &empty_attrs);
             registry.insert(desc.token, reflected);
         }
         registry
     }
 
     /// Inspects every `TypeDef` in `metadata` along with all built-in core runtime types
-    /// registered in `type_table`, resolving declared methods, fields, and `PropertyMap` /
-    /// `Property` / `MethodSemantics` entries (including auto-property backing field slots).
+    /// registered in `type_table`, resolving declared methods, fields, `PropertyMap` /
+    /// `Property` / `MethodSemantics` entries (including auto-property backing field slots),
+    /// and `ECMA-335` `CustomAttribute` (`0x0C`) rows.
     ///
     /// # Errors
     ///
-    /// Returns a [`forge_foundation::ForgeError`] if metadata property tables are malformed.
+    /// Returns a [`forge_foundation::ForgeError`] if metadata property or custom attribute
+    /// tables are malformed.
     pub fn from_metadata(metadata: &Metadata<'_>, type_table: &TypeTable) -> Result<Self> {
+        let mut attrs_by_parent: HashMap<MetadataToken, Vec<ReflectedCustomAttribute>> =
+            HashMap::new();
+        for row in metadata.custom_attributes()? {
+            if let Some(decoded) = decode_custom_attribute(&row, metadata, type_table) {
+                attrs_by_parent.entry(row.parent).or_default().push(decoded);
+            }
+        }
+
         let mut registry = Self::default();
         for desc in type_table.types() {
             let properties = if let Some(tok) = desc.token
@@ -142,11 +177,29 @@ impl ReflectionRegistry {
                             .rev()
                             .find(|f| f.name == backing_name)
                             .map(|f| f.slot_index);
+                        let prop_elem_ty = p
+                            .getter
+                            .and_then(|g| type_table.method_descriptor(g))
+                            .map(|m| m.signature.return_type.clone())
+                            .or_else(|| {
+                                p.setter
+                                    .and_then(|s| type_table.method_descriptor(s))
+                                    .and_then(|m| m.signature.params.last().cloned())
+                            });
+                        let property_type_id = prop_elem_ty
+                            .as_ref()
+                            .and_then(|et| element_type_to_type_id(et, type_table, Some(metadata)));
+                        let custom_attributes =
+                            attrs_by_parent.get(&p.token).cloned().unwrap_or_default();
                         ReflectedProperty {
+                            token: p.token,
+                            declaring_type: desc.id,
                             name: p.name.to_owned(),
                             getter_token: p.getter,
                             setter_token: p.setter,
                             backing_field_slot,
+                            property_type_id,
+                            custom_attributes,
                         }
                     })
                     .collect()
@@ -154,7 +207,13 @@ impl ReflectionRegistry {
                 Vec::new()
             };
 
-            let reflected = build_reflected_type(desc, type_table, properties);
+            let reflected = build_reflected_type(
+                desc,
+                type_table,
+                Some(metadata),
+                properties,
+                &attrs_by_parent,
+            );
             registry.insert(desc.token, reflected);
         }
         Ok(registry)
@@ -173,7 +232,8 @@ impl ReflectionRegistry {
             .generic_def
             .and_then(|def_id| self.get_by_type_id(def_id))
             .map_or_default(|d| d.properties.clone());
-        let reflected = build_reflected_type(desc, type_table, properties);
+        let empty_attrs = HashMap::new();
+        let reflected = build_reflected_type(desc, type_table, None, properties, &empty_attrs);
         // Closed generic instantiations share the open generic's TypeDef token; do not
         // overwrite the open definition's `by_token` entry.
         let token = if desc.generic_def.is_some() {
@@ -336,6 +396,97 @@ impl ReflectionRegistry {
         None
     }
 
+    /// Returns all public instance constructors (`.ctor`) declared directly on `type_id`.
+    pub fn public_constructors(&self, type_id: TypeId) -> Vec<&ReflectedMethod> {
+        let Some(rt) = self.get_by_type_id(type_id) else {
+            return Vec::new();
+        };
+        rt.methods
+            .iter()
+            .filter(|m| m.is_public && !m.is_static && m.name == ".ctor")
+            .collect()
+    }
+
+    /// Finds a public instance constructor on `type_id` whose formal parameter types exactly
+    /// match `param_type_ids`.
+    pub fn find_constructor(
+        &self,
+        type_id: TypeId,
+        param_type_ids: &[TypeId],
+    ) -> Option<&ReflectedMethod> {
+        let rt = self.get_by_type_id(type_id)?;
+        rt.methods.iter().find(|m| {
+            m.is_public
+                && !m.is_static
+                && m.name == ".ctor"
+                && m.param_type_ids.len() == param_type_ids.len()
+                && m.param_type_ids
+                    .iter()
+                    .zip(param_type_ids)
+                    .all(|(declared, expected)| *declared == Some(*expected))
+        })
+    }
+
+    /// Collects custom attributes attached to `type_id` (and optionally its base classes
+    /// when `inherit` is `true`).
+    pub fn type_custom_attributes(
+        &self,
+        type_id: TypeId,
+        inherit: bool,
+        type_table: &TypeTable,
+    ) -> Vec<&ReflectedCustomAttribute> {
+        let mut out = Vec::new();
+        let mut cursor = Some(type_id);
+        let mut steps = 0usize;
+        while let Some(cur) = cursor {
+            if steps > self.types.len() + 1 {
+                break;
+            }
+            steps += 1;
+            if let Some(rt) = self.get_by_type_id(cur) {
+                out.extend(rt.custom_attributes.iter());
+            }
+            if !inherit {
+                break;
+            }
+            cursor = type_table.get(cur).ok().and_then(|d| d.base_type);
+        }
+        out
+    }
+
+    /// Returns the custom attributes attached to the method identified by `(declaring_type, token)`.
+    pub fn method_custom_attributes(
+        &self,
+        declaring_type: TypeId,
+        method_token: MetadataToken,
+    ) -> &[ReflectedCustomAttribute] {
+        self.get_by_type_id(declaring_type)
+            .and_then(|rt| rt.methods.iter().find(|m| m.token == method_token))
+            .map_or(&[], |m| m.custom_attributes.as_slice())
+    }
+
+    /// Returns the custom attributes attached to a field named `name` on `declaring_type`.
+    pub fn field_custom_attributes(
+        &self,
+        declaring_type: TypeId,
+        name: &str,
+        type_table: &TypeTable,
+    ) -> &[ReflectedCustomAttribute] {
+        self.find_field(declaring_type, name, type_table)
+            .map_or(&[], |f| f.custom_attributes.as_slice())
+    }
+
+    /// Returns the custom attributes attached to a property named `name` on `declaring_type`.
+    pub fn property_custom_attributes(
+        &self,
+        declaring_type: TypeId,
+        name: &str,
+        type_table: &TypeTable,
+    ) -> &[ReflectedCustomAttribute] {
+        self.find_property(declaring_type, name, type_table)
+            .map_or(&[], |p| p.custom_attributes.as_slice())
+    }
+
     fn inheritance_chain_base_first(&self, type_id: TypeId, type_table: &TypeTable) -> Vec<TypeId> {
         let mut chain = Vec::new();
         let mut cursor = Some(type_id);
@@ -385,10 +536,45 @@ fn is_property_public(prop: &ReflectedProperty, type_table: &TypeTable) -> bool 
     getter_public || setter_public
 }
 
+fn element_type_to_type_id(
+    ty: &ElementType,
+    type_table: &TypeTable,
+    metadata: Option<&Metadata<'_>>,
+) -> Option<TypeId> {
+    match ty {
+        ElementType::Boolean => Some(TypeId::BOOLEAN),
+        ElementType::Char => Some(TypeId::CHAR),
+        ElementType::I1 => Some(TypeId::SBYTE),
+        ElementType::U1 => Some(TypeId::BYTE),
+        ElementType::I2 => Some(TypeId::INT16),
+        ElementType::U2 => Some(TypeId::UINT16),
+        ElementType::I4 => Some(TypeId::INT32),
+        ElementType::U4 => Some(TypeId::UINT32),
+        ElementType::I8 => Some(TypeId::INT64),
+        ElementType::U8 => Some(TypeId::UINT64),
+        ElementType::R4 => Some(TypeId::SINGLE),
+        ElementType::R8 => Some(TypeId::DOUBLE),
+        ElementType::IntPtr => Some(TypeId::INT_PTR),
+        ElementType::UIntPtr => Some(TypeId::UINT_PTR),
+        ElementType::String => Some(TypeId::STRING),
+        ElementType::Object => Some(TypeId::OBJECT),
+        ElementType::SzArray(_) => Some(TypeId::ARRAY),
+        ElementType::Class(tok) | ElementType::ValueType(tok) => metadata
+            .and_then(|m| type_table.resolve_type_token(*tok, m).ok())
+            .or_else(|| type_table.resolve_type_def(*tok).ok().map(|d| d.id)),
+        ElementType::GenericInst { generic_type, .. } => {
+            metadata.and_then(|m| type_table.resolve_type_token(*generic_type, m).ok())
+        }
+        _ => None,
+    }
+}
+
 fn build_reflected_type(
     desc: &TypeDescriptor,
     type_table: &TypeTable,
+    metadata: Option<&Metadata<'_>>,
     properties: Vec<ReflectedProperty>,
+    attrs_by_parent: &HashMap<MetadataToken, Vec<ReflectedCustomAttribute>>,
 ) -> ReflectedType {
     let is_interface = desc.is_interface();
     let is_value_type = !is_interface
@@ -412,6 +598,13 @@ fn build_reflected_type(
             is_public: is_method_public(m.flags),
             is_virtual: m.is_virtual(),
             param_count: m.signature.params.len(),
+            param_type_ids: m
+                .signature
+                .params
+                .iter()
+                .map(|p| element_type_to_type_id(p, type_table, metadata))
+                .collect(),
+            custom_attributes: attrs_by_parent.get(&m.token).cloned().unwrap_or_default(),
         })
         .collect();
 
@@ -420,25 +613,38 @@ fn build_reflected_type(
         if f.owner_type_id == desc.id {
             fields.push(ReflectedField {
                 token: f.token,
+                declaring_type: desc.id,
                 slot: f.slot_index,
                 name: f.name.clone(),
                 is_static: false,
                 is_public: is_field_public(f.flags),
+                field_type_id: element_type_to_type_id(&f.field_type, type_table, metadata),
+                custom_attributes: attrs_by_parent.get(&f.token).cloned().unwrap_or_default(),
             });
         }
     }
     for f in &desc.static_fields {
         fields.push(ReflectedField {
             token: f.token,
+            declaring_type: desc.id,
             slot: f.slot_index,
             name: f.name.clone(),
             is_static: true,
             is_public: is_field_public(f.flags),
+            field_type_id: element_type_to_type_id(&f.field_type, type_table, metadata),
+            custom_attributes: attrs_by_parent.get(&f.token).cloned().unwrap_or_default(),
         });
     }
 
+    let custom_attributes = desc
+        .token
+        .and_then(|tok| attrs_by_parent.get(&tok))
+        .cloned()
+        .unwrap_or_default();
+
     ReflectedType {
         type_id: desc.id,
+        token: desc.token,
         name: desc.name.clone(),
         namespace: desc.namespace.clone(),
         full_name: desc.full_name.clone(),
@@ -449,6 +655,7 @@ fn build_reflected_type(
         methods,
         fields,
         properties,
+        custom_attributes,
     }
 }
 
@@ -658,6 +865,160 @@ mod tests {
         assert!(point.is_value_type);
         assert!(!point.is_class);
         assert!(!point.is_interface);
+
+        Ok(())
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn decodes_real_dotnet10_custom_attributes_and_constructors() -> Result<()> {
+        use crate::CustomAttributeValue;
+
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        static COUNTER: AtomicU64 = AtomicU64::new(100);
+        let dir = std::env::temp_dir().join(format!(
+            "forge_refl_attr_{}_{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _guard = TempDirGuard(dir.clone());
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| ForgeError::tooling(1, "failed creating temp dir").with_source(e))?;
+
+        let csproj = r"<Project Sdk='Microsoft.NET.Sdk'>
+  <PropertyGroup>
+    <OutputType>Library</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+  </PropertyGroup>
+</Project>
+";
+        let source = r#"using System;
+
+namespace AttrProbe
+{
+    public enum AccessMode { Read = 1, Write = 2 }
+
+    public sealed class TagAttribute : Attribute
+    {
+        public string Name { get; }
+        public int Priority { get; set; }
+        public AccessMode Mode;
+        public Type TargetType { get; set; }
+
+        public TagAttribute(string name) { Name = name; }
+    }
+
+    [Tag("widget", Priority = 3, Mode = AccessMode.Write, TargetType = typeof(string))]
+    public class Widget
+    {
+        [Tag("id_field", Priority = 1)]
+        public int Id;
+
+        [Tag("label_prop", Priority = 2)]
+        public string Label { get; set; }
+
+        public Widget() {}
+        public Widget(int id, string label) { Id = id; Label = label; }
+
+        [Tag("run_method", Priority = 4)]
+        public void Run() {}
+    }
+}
+"#;
+        std::fs::write(dir.join("AttrProbe.csproj"), csproj)
+            .map_err(|e| ForgeError::tooling(1, "failed writing csproj").with_source(e))?;
+        std::fs::write(dir.join("Probe.cs"), source)
+            .map_err(|e| ForgeError::tooling(1, "failed writing C# source").with_source(e))?;
+
+        let out_dir = dir.join("out");
+        let build = Command::new("dotnet")
+            .arg("build")
+            .arg(dir.join("AttrProbe.csproj"))
+            .arg("-c")
+            .arg("Release")
+            .arg("-o")
+            .arg(&out_dir)
+            .arg("--nologo")
+            .output()
+            .map_err(|e| ForgeError::tooling(2, "failed running dotnet build").with_source(e))?;
+        assert!(
+            build.status.success(),
+            "dotnet build failed: {}",
+            String::from_utf8_lossy(&build.stderr)
+        );
+
+        let dll = std::fs::read(out_dir.join("AttrProbe.dll"))
+            .map_err(|e| ForgeError::tooling(3, "failed reading dll").with_source(e))?;
+        let pe = PeImage::parse(&dll)?;
+        let metadata = Metadata::from_pe(&pe)?;
+        let type_table = TypeTable::from_metadata(&metadata)?;
+        let registry = ReflectionRegistry::from_metadata(&metadata, &type_table)?;
+
+        let widget = registry
+            .get_by_full_name("AttrProbe.Widget")
+            .ok_or_else(|| ForgeError::runtime(546, "missing Widget"))?;
+
+        // Constructors
+        assert_eq!(registry.public_constructors(widget.type_id).len(), 2);
+        assert!(registry.find_constructor(widget.type_id, &[]).is_some());
+        assert!(
+            registry
+                .find_constructor(widget.type_id, &[TypeId::INT32, TypeId::STRING])
+                .is_some()
+        );
+
+        // Class custom attribute (fixed string + named property int + named field enum + named Type)
+        let cls_tag = widget
+            .custom_attributes
+            .iter()
+            .find(|a| a.attribute_type_name == "AttrProbe.TagAttribute")
+            .ok_or_else(|| ForgeError::runtime(546, "missing TagAttribute on Widget"))?;
+        assert_eq!(
+            cls_tag.fixed_args,
+            vec![CustomAttributeValue::String(Some(String::from("widget")))]
+        );
+        assert_eq!(cls_tag.named_args.len(), 3);
+        assert!(cls_tag.named_args.iter().any(|n| n.is_property
+            && n.name == "Priority"
+            && n.value == CustomAttributeValue::I32(3)));
+        assert!(cls_tag.named_args.iter().any(|n| !n.is_property
+            && n.name == "Mode"
+            && matches!(n.value, CustomAttributeValue::Enum { raw_value: 2, .. })));
+        assert!(cls_tag.named_args.iter().any(|n| n.is_property
+            && n.name == "TargetType"
+            && matches!(
+                &n.value,
+                CustomAttributeValue::TypeName(Some(s)) if s.starts_with("System.String")
+            )));
+
+        // Field, Property, Method attributes
+        let field_attrs = registry.field_custom_attributes(widget.type_id, "Id", &type_table);
+        assert!(
+            field_attrs.iter().any(|a| a.fixed_args
+                == vec![CustomAttributeValue::String(Some(String::from("id_field")))])
+        );
+
+        let prop_attrs = registry.property_custom_attributes(widget.type_id, "Label", &type_table);
+        assert!(prop_attrs.iter().any(|a| a.fixed_args
+            == vec![CustomAttributeValue::String(Some(String::from(
+                "label_prop"
+            )))]));
+
+        let run = registry
+            .find_method(widget.type_id, "Run", &type_table)
+            .ok_or_else(|| ForgeError::runtime(546, "missing Run"))?;
+        assert!(run.custom_attributes.iter().any(|a| a.fixed_args
+            == vec![CustomAttributeValue::String(Some(String::from(
+                "run_method"
+            )))]));
 
         Ok(())
     }

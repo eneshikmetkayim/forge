@@ -1274,6 +1274,7 @@ impl TypeTable {
     /// Returns `true` if a value of runtime type `source` is assignable to `target`,
     /// covering exact identity, class single-inheritance, and implemented/inherited
     /// interfaces (`isinst` / `castclass` / array covariance / exception catch matching).
+    #[allow(clippy::too_many_lines)]
     pub fn is_assignable_to(&self, source: TypeId, target: TypeId) -> bool {
         if self.is_subtype_of(source, target) {
             return true;
@@ -1340,12 +1341,18 @@ impl TypeTable {
             | TypeId::HTTP_CONTENT
             | TypeId::STREAM
             | TypeId::MEMORY_STREAM
+            | TypeId::FILE_STREAM
+            | TypeId::NETWORK_STREAM
             | TypeId::GZIP_STREAM
             | TypeId::DEFLATE_STREAM
             | TypeId::TEXT_READER
             | TypeId::STREAM_READER
             | TypeId::TEXT_WRITER
             | TypeId::STREAM_WRITER
+            | TypeId::BINARY_READER
+            | TypeId::BINARY_WRITER
+            | TypeId::TCP_LISTENER
+            | TypeId::TCP_CLIENT
             | TypeId::JSON_DOCUMENT
             | TypeId::HASH_ALGORITHM
             | TypeId::KEYED_HASH_ALGORITHM
@@ -2868,6 +2875,190 @@ impl TypeTable {
                 Some(TypeId::STREAM),
                 FieldLayout::new(),
             ),
+            make_builtin(
+                TypeId::URI_FORMAT_EXCEPTION,
+                "System",
+                "UriFormatException",
+                0x0000_0001,
+                Some(TypeId::FORMAT_EXCEPTION),
+                exception_fields.clone(),
+            ),
+            make_builtin(
+                TypeId::END_OF_STREAM_EXCEPTION,
+                "System.IO",
+                "EndOfStreamException",
+                0x0000_0001,
+                Some(TypeId::IO_EXCEPTION),
+                exception_fields.clone(),
+            ),
+            make_builtin(
+                TypeId::SOCKET_EXCEPTION,
+                "System.Net.Sockets",
+                "SocketException",
+                0x0000_0001,
+                Some(TypeId::SYSTEM_EXCEPTION),
+                exception_fields.clone(),
+            ),
+            make_builtin(
+                TypeId::MISSING_METHOD_EXCEPTION,
+                "System",
+                "MissingMethodException",
+                0x0000_0001,
+                Some(TypeId::SYSTEM_EXCEPTION),
+                exception_fields,
+            ),
+            make_builtin(
+                TypeId::URI,
+                "System",
+                "Uri",
+                0x0000_0001,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::URI_BUILDER,
+                "System",
+                "UriBuilder",
+                0x0000_0001,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::URI_KIND,
+                "System",
+                "UriKind",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::FILE_STREAM,
+                "System.IO",
+                "FileStream",
+                0x0000_0001,
+                Some(TypeId::STREAM),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::FILE_MODE,
+                "System.IO",
+                "FileMode",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::FILE_ACCESS,
+                "System.IO",
+                "FileAccess",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::FILE_SHARE,
+                "System.IO",
+                "FileShare",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::BINARY_READER,
+                "System.IO",
+                "BinaryReader",
+                0x0000_0001,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::BINARY_WRITER,
+                "System.IO",
+                "BinaryWriter",
+                0x0000_0001,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::IP_ADDRESS,
+                "System.Net",
+                "IPAddress",
+                0x0000_0001,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::END_POINT,
+                "System.Net",
+                "EndPoint",
+                0x0000_0081,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::IP_END_POINT,
+                "System.Net",
+                "IPEndPoint",
+                0x0000_0001,
+                Some(TypeId::END_POINT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::TCP_LISTENER,
+                "System.Net.Sockets",
+                "TcpListener",
+                0x0000_0001,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::TCP_CLIENT,
+                "System.Net.Sockets",
+                "TcpClient",
+                0x0000_0001,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::NETWORK_STREAM,
+                "System.Net.Sockets",
+                "NetworkStream",
+                0x0000_0001,
+                Some(TypeId::STREAM),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::ATTRIBUTE,
+                "System",
+                "Attribute",
+                0x0000_0081,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::CONSTRUCTOR_INFO,
+                "System.Reflection",
+                "ConstructorInfo",
+                0x0000_0081,
+                Some(TypeId::METHOD_BASE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::ACTIVATOR,
+                "System",
+                "Activator",
+                0x0000_0181,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::BINDING_FLAGS,
+                "System.Reflection",
+                "BindingFlags",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
         ];
 
         for desc in builtins {
@@ -3118,6 +3309,29 @@ fn builtin_type_id_by_name(namespace: &str, name: &str) -> Option<TypeId> {
         ("System.IO.Compression", "CompressionLevel") => Some(TypeId::COMPRESSION_LEVEL),
         ("System.IO.Compression", "GZipStream") => Some(TypeId::GZIP_STREAM),
         ("System.IO.Compression", "DeflateStream") => Some(TypeId::DEFLATE_STREAM),
+        ("System", "UriFormatException") => Some(TypeId::URI_FORMAT_EXCEPTION),
+        ("System.IO", "EndOfStreamException") => Some(TypeId::END_OF_STREAM_EXCEPTION),
+        ("System.Net.Sockets", "SocketException") => Some(TypeId::SOCKET_EXCEPTION),
+        ("System", "MissingMethodException") => Some(TypeId::MISSING_METHOD_EXCEPTION),
+        ("System", "Uri") => Some(TypeId::URI),
+        ("System", "UriBuilder") => Some(TypeId::URI_BUILDER),
+        ("System", "UriKind") => Some(TypeId::URI_KIND),
+        ("System.IO", "FileStream") => Some(TypeId::FILE_STREAM),
+        ("System.IO", "FileMode") => Some(TypeId::FILE_MODE),
+        ("System.IO", "FileAccess") => Some(TypeId::FILE_ACCESS),
+        ("System.IO", "FileShare") => Some(TypeId::FILE_SHARE),
+        ("System.IO", "BinaryReader") => Some(TypeId::BINARY_READER),
+        ("System.IO", "BinaryWriter") => Some(TypeId::BINARY_WRITER),
+        ("System.Net", "IPAddress") => Some(TypeId::IP_ADDRESS),
+        ("System.Net", "EndPoint") => Some(TypeId::END_POINT),
+        ("System.Net", "IPEndPoint") => Some(TypeId::IP_END_POINT),
+        ("System.Net.Sockets", "TcpListener") => Some(TypeId::TCP_LISTENER),
+        ("System.Net.Sockets", "TcpClient") => Some(TypeId::TCP_CLIENT),
+        ("System.Net.Sockets", "NetworkStream") => Some(TypeId::NETWORK_STREAM),
+        ("System", "Attribute") => Some(TypeId::ATTRIBUTE),
+        ("System.Reflection", "ConstructorInfo") => Some(TypeId::CONSTRUCTOR_INFO),
+        ("System", "Activator") => Some(TypeId::ACTIVATOR),
+        ("System.Reflection", "BindingFlags") => Some(TypeId::BINDING_FLAGS),
         _ => None,
     }
 }

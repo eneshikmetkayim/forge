@@ -2598,3 +2598,52 @@ fn phase17b_rfc1951_deflate_and_rfc1952_gzip_unit_tests() -> Result<()> {
     assert!(gzip_decompress(&bad_magic).is_err());
     Ok(())
 }
+
+#[test]
+fn uri_rfc3986_parsing_escaping_and_7bit_varint() -> Result<()> {
+    use crate::{encode_7bit_uint, escape_data_string, parse_uri, unescape_data_string};
+
+    let map_str = |e: String| ForgeError::runtime(599, e);
+
+    let parsed = parse_uri("https://EXAMPLE.COM:443/a/b/../c?k=v%201#frag", 1).map_err(map_str)?;
+    assert!(parsed.is_absolute);
+    assert_eq!(parsed.scheme, "https");
+    assert_eq!(parsed.host, "example.com");
+    assert_eq!(parsed.port, 443);
+    assert!(parsed.is_default_port);
+    assert_eq!(parsed.absolute_path, "/a/c");
+    assert_eq!(parsed.query, "?k=v%201");
+    assert_eq!(parsed.fragment, "#frag");
+    assert_eq!(parsed.absolute_uri, "https://example.com/a/c?k=v%201#frag");
+
+    let custom = parse_uri("http://127.0.0.1:8080/health", 1).map_err(map_str)?;
+    assert_eq!(custom.port, 8080);
+    assert!(!custom.is_default_port);
+    assert_eq!(custom.absolute_uri, "http://127.0.0.1:8080/health");
+
+    let rel = parse_uri("/items/42", 2).map_err(map_str)?;
+    assert!(!rel.is_absolute);
+    assert_eq!(rel.original_string, "/items/42");
+
+    assert!(parse_uri("not a valid uri", 1).is_err());
+    assert!(parse_uri("http://example.com:70000/", 1).is_err());
+
+    let raw = "hello world & Kayım=100%~_.-";
+    let esc = escape_data_string(raw);
+    assert_eq!(esc, "hello%20world%20%26%20Kay%C4%B1m%3D100%25~_.-");
+    assert_eq!(unescape_data_string(&esc), raw);
+
+    let mut v1 = Vec::new();
+    encode_7bit_uint(0, &mut v1);
+    assert_eq!(v1, vec![0x00]);
+    let mut v2 = Vec::new();
+    encode_7bit_uint(127, &mut v2);
+    assert_eq!(v2, vec![0x7F]);
+    let mut v3 = Vec::new();
+    encode_7bit_uint(128, &mut v3);
+    assert_eq!(v3, vec![0x80, 0x01]);
+    let mut v4 = Vec::new();
+    encode_7bit_uint(16_384, &mut v4);
+    assert_eq!(v4, vec![0x80, 0x80, 0x01]);
+    Ok(())
+}

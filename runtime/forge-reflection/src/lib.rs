@@ -27,8 +27,13 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+mod custom_attribute;
 mod registry;
 
+pub use custom_attribute::{
+    CustomAttributeNamedArg, CustomAttributeValue, ReflectedCustomAttribute,
+    decode_custom_attribute, decode_custom_attribute_blob,
+};
 pub use registry::{
     ReflectedField, ReflectedMethod, ReflectedProperty, ReflectedType, ReflectionRegistry,
 };

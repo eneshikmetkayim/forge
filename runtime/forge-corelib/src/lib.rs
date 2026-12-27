@@ -62,6 +62,7 @@ mod json;
 mod list;
 mod math;
 mod monitor;
+mod net;
 mod nullable;
 mod object;
 mod reflection;
@@ -72,6 +73,7 @@ mod streams;
 mod string;
 mod string_builder;
 mod task;
+mod uri;
 
 #[cfg(test)]
 mod tests;
@@ -133,12 +135,16 @@ pub use span::{
     dispatch_span_static,
 };
 pub use stopwatch::{STOPWATCH_FREQUENCY, stopwatch_get_timestamp};
-pub use streams::dispose_managed_stream_object;
+pub use streams::{
+    BinaryReadKind, NetworkStreamReadOp, dispose_managed_stream_object, encode_7bit_uint,
+    write_bytes_to_local_stream,
+};
 pub use task::{
     dispatch_builder_of_t_instance, dispatch_builder_of_t_static, dispatch_task_awaiter_instance,
     dispatch_task_generic_static, dispatch_task_of_t_instance, dispatch_value_task_of_t_ctor,
     inspect_cancellation_token,
 };
+pub use uri::{ParsedUri, escape_data_string, parse_uri, unescape_data_string};
 
 /// Platform-native line terminator matching `.NET 10 LTS` (`System.Environment.NewLine`):
 /// `"\r\n"` on Windows and `"\n"` on Unix-like platforms.
@@ -453,6 +459,57 @@ pub enum CoreLibOutcome {
         /// Declared return [`ElementType`] of the invoked method (used to box primitives).
         return_type: ElementType,
     },
+    /// `System.Reflection.PropertyInfo::SetValue` requests invoking a property setter
+    /// `MethodDef` without pushing a return value.
+    InvokeReflectedVoidMethod {
+        /// Target setter `MethodDef` metadata token.
+        method_token: MetadataToken,
+        /// Optional instance receiver (`None` for static setters).
+        receiver: Option<GcRef>,
+        /// Unboxed formal parameter values matching the setter signature.
+        args: Vec<CoreValue>,
+    },
+    /// `ConstructorInfo::Invoke` or `Activator::CreateInstance` requests allocating an
+    /// instance of `target_type` and invoking `ctor_token` with `args`, returning the
+    /// constructed object.
+    InvokeReflectedConstructor {
+        /// Concrete managed type to instantiate.
+        target_type: TypeId,
+        /// Optional `.ctor` `MethodDef` token (`None` for default-initialized value types).
+        ctor_token: Option<MetadataToken>,
+        /// Unboxed formal arguments to pass to `ctor_token`.
+        args: Vec<CoreValue>,
+    },
+    /// `MemberInfo::GetCustomAttributes(...)` requests instantiating the matched
+    /// `ECMA-335` custom attribute instances (running each attribute's constructor and
+    /// named property/field setters) and returning an `object[]` array.
+    BuildCustomAttributes {
+        /// Ordered custom attributes to instantiate.
+        attributes: Vec<forge_reflection::ReflectedCustomAttribute>,
+    },
+    /// Blocking write to a `System.Net.Sockets.NetworkStream` executed in `forge-interpreter`
+    /// AFTER releasing the Level 1 runtime lock.
+    NetworkStreamWrite {
+        /// Active TCP stream handle ID in `SocketRegistry`.
+        stream_id: u64,
+        /// Bytes to transmit via `write_all`.
+        data: Vec<u8>,
+        /// Optional stream handle ID to shut down/close after writing finishes.
+        close_stream_id: Option<u64>,
+    },
+    /// Blocking read from a `System.Net.Sockets.NetworkStream` executed in `forge-interpreter`
+    /// AFTER releasing the Level 1 runtime lock.
+    NetworkStreamRead {
+        /// Active TCP stream handle ID in `SocketRegistry`.
+        stream_id: u64,
+        /// Specific read/decode operation to perform on the stream.
+        op: NetworkStreamReadOp,
+    },
+    /// Closes and shuts down the underlying OS TCP stream in `SocketRegistry`.
+    NetworkStreamClose {
+        /// Active TCP stream handle ID to close.
+        stream_id: u64,
+    },
 }
 
 impl CoreLibOutcome {
@@ -709,8 +766,14 @@ pub fn dispatch_newobj(
             interpolated::dispatch_ctor(ctx, sig, args)
         }
         ("System.IO", "MemoryStream") => streams::dispatch_memory_stream_ctor(ctx, sig, args),
+        ("System.IO", "FileStream") => streams::dispatch_file_stream_ctor(ctx, sig, args),
+        ("System.IO", "BinaryWriter") => streams::dispatch_binary_writer_ctor(ctx, sig, args),
+        ("System.IO", "BinaryReader") => streams::dispatch_binary_reader_ctor(ctx, sig, args),
         ("System.IO", "StreamWriter") => streams::dispatch_stream_writer_ctor(ctx, sig, args),
         ("System.IO", "StreamReader") => streams::dispatch_stream_reader_ctor(ctx, sig, args),
+        ("System", "Uri") => uri::dispatch_uri_ctor(ctx, sig, args),
+        ("System", "UriBuilder") => uri::dispatch_uri_builder_ctor(ctx, sig, args),
+        ("System.Net", "IPEndPoint") => net::dispatch_ip_endpoint_ctor(ctx, sig, args),
         ("System.Diagnostics", "Stopwatch") => stopwatch::dispatch_ctor(ctx, sig, args),
         ("System.Text.RegularExpressions", "Regex") => regex::dispatch_regex_ctor(ctx, sig, args),
         ("System.Threading", "CancellationToken") => {
@@ -864,7 +927,11 @@ pub fn dispatch_instance_method(
                     if matches!(
                         ctx.heap.get(r)?,
                         forge_gc::HeapObject::MemoryStream { .. }
+                            | forge_gc::HeapObject::FileStream { .. }
+                            | forge_gc::HeapObject::NetworkStream { .. }
                             | forge_gc::HeapObject::CompressionStream { .. }
+                            | forge_gc::HeapObject::BinaryWriter { .. }
+                            | forge_gc::HeapObject::BinaryReader { .. }
                             | forge_gc::HeapObject::StreamWriter { .. }
                             | forge_gc::HeapObject::StreamReader { .. }
                     ) =>
@@ -927,9 +994,26 @@ pub fn dispatch_instance_method(
         ("System.Text", "Encoding" | "UTF8Encoding" | "ASCIIEncoding") => {
             encoding::dispatch_encoding_instance(ctx, method_name, sig, receiver, args)
         }
-        ("System.IO", "MemoryStream" | "Stream")
+        ("System.IO", "MemoryStream" | "FileStream" | "Stream")
+        | ("System.Net.Sockets", "NetworkStream")
         | ("System.IO.Compression", "GZipStream" | "DeflateStream") => {
             streams::dispatch_memory_stream_instance(ctx, method_name, sig, receiver, args)
+        }
+        ("System.IO", "BinaryWriter") => {
+            streams::dispatch_binary_writer_instance(ctx, method_name, sig, receiver, args)
+        }
+        ("System.IO", "BinaryReader") => {
+            streams::dispatch_binary_reader_instance(ctx, method_name, sig, receiver, args)
+        }
+        ("System", "Uri") => uri::dispatch_uri_instance(ctx, method_name, sig, receiver, args),
+        ("System", "UriBuilder") => {
+            uri::dispatch_uri_builder_instance(ctx, method_name, sig, receiver, args)
+        }
+        ("System.Net", "IPAddress") => {
+            net::dispatch_ip_address_instance(ctx, method_name, sig, receiver, args)
+        }
+        ("System.Net", "IPEndPoint" | "EndPoint") => {
+            net::dispatch_ip_endpoint_instance(ctx, method_name, sig, receiver, args)
         }
         ("System.Numerics", "BigInteger") => {
             bigint::dispatch_instance(ctx, method_name, sig, receiver, args)
@@ -1176,6 +1260,8 @@ pub fn dispatch_static_method(
             crypto::dispatch_rng_static(ctx, method_name, sig, args)
         }
         ("System", "Random") => crypto::dispatch_random_static(ctx, method_name, sig, args),
+        ("System", "Uri") => uri::dispatch_uri_static(ctx, method_name, sig, args),
+        ("System.Net", "IPAddress") => net::dispatch_ip_address_static(ctx, method_name, sig, args),
         _ => Ok(CoreLibOutcome::NotHandled),
     }
 }

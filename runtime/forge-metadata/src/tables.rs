@@ -9,7 +9,8 @@ use forge_pe::{MetadataRoot, PeImage};
 use crate::heaps::{BlobHeap, GuidHeap, StringsHeap, UserStringsHeap};
 use crate::method_body::MethodBody;
 use crate::token::{
-    MetadataToken, TableId, USER_STRING_TABLE_ID, decode_has_semantics, decode_member_forwarded,
+    MetadataToken, TableId, USER_STRING_TABLE_ID, decode_custom_attribute_type,
+    decode_has_custom_attribute, decode_has_semantics, decode_member_forwarded,
     decode_member_ref_parent, decode_method_def_or_ref, decode_resolution_scope,
     decode_type_def_or_ref, decode_type_or_method_def,
 };
@@ -487,6 +488,21 @@ pub struct MemberRefRow<'a> {
     pub signature_blob_index: u32,
     /// Raw member signature bytes from `#Blob`.
     pub signature: &'a [u8],
+}
+
+/// Decoded row from the `CustomAttribute` table (`0x0C`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustomAttributeRow<'a> {
+    /// 1-based row index.
+    pub row_index: u32,
+    /// Target metadata item (`HasCustomAttribute` coded token).
+    pub parent: MetadataToken,
+    /// Attribute constructor (`MethodDef` or `MemberRef` decoded via `CustomAttributeType`).
+    pub attribute_type: MetadataToken,
+    /// Index of the encoded `ECMA-335` II.23.3 attribute value blob in `#Blob`.
+    pub value_blob_index: u32,
+    /// Raw attribute value bytes from `#Blob`.
+    pub value: &'a [u8],
 }
 
 /// Decoded row from the `StandAloneSig` table (`0x11`).
@@ -1451,6 +1467,92 @@ impl<'a> Metadata<'a> {
             rows.push(self.method_semantics(idx)?);
         }
         Ok(rows)
+    }
+
+    /// Reads the `CustomAttribute` (`0x0C`) row at 1-based `row_index`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `row_index` is out of range or malformed.
+    pub fn custom_attribute(&self, row_index: u32) -> Result<CustomAttributeRow<'a>> {
+        let mut cur = self.row_cursor(TableId::CustomAttribute, row_index)?;
+        let parent_size = self.header.coded_index_size(
+            &[
+                TableId::MethodDef,
+                TableId::Field,
+                TableId::TypeRef,
+                TableId::TypeDef,
+                TableId::Param,
+                TableId::InterfaceImpl,
+                TableId::MemberRef,
+                TableId::Module,
+                TableId::DeclSecurity,
+                TableId::Property,
+                TableId::Event,
+                TableId::StandAloneSig,
+                TableId::ModuleRef,
+                TableId::TypeSpec,
+                TableId::Assembly,
+                TableId::AssemblyRef,
+                TableId::File,
+                TableId::ExportedType,
+                TableId::ManifestResource,
+                TableId::GenericParam,
+                TableId::GenericParamConstraint,
+                TableId::MethodSpec,
+            ],
+            5,
+        );
+        let type_size = self
+            .header
+            .coded_index_size(&[TableId::MethodDef, TableId::MemberRef], 3);
+        let parent = decode_has_custom_attribute(cur.read_index(parent_size)?)?;
+        let attribute_type = decode_custom_attribute_type(cur.read_index(type_size)?)?;
+        let value_blob_index = cur.read_index(self.header.blob_index_size())?;
+        let value = if value_blob_index == 0 {
+            &[][..]
+        } else {
+            self.blobs.get(value_blob_index)?
+        };
+        Ok(CustomAttributeRow {
+            row_index,
+            parent,
+            attribute_type,
+            value_blob_index,
+            value,
+        })
+    }
+
+    /// Reads all rows in the `CustomAttribute` (`0x0C`) table.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if any row is malformed.
+    pub fn custom_attributes(&self) -> Result<Vec<CustomAttributeRow<'a>>> {
+        let count = self.row_count(TableId::CustomAttribute);
+        let mut rows = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
+        for idx in 1..=count {
+            rows.push(self.custom_attribute(idx)?);
+        }
+        Ok(rows)
+    }
+
+    /// Reads all `CustomAttribute` (`0x0C`) rows attached to `parent`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if any row is malformed.
+    pub fn custom_attributes_for(
+        &self,
+        parent: MetadataToken,
+    ) -> Result<Vec<CustomAttributeRow<'a>>> {
+        let mut out = Vec::new();
+        for row in self.custom_attributes()? {
+            if row.parent == parent {
+                out.push(row);
+            }
+        }
+        Ok(out)
     }
 
     /// Resolves all declared properties for the `TypeDef` at 1-based `type_def_row`,

@@ -1,6 +1,8 @@
 //! Explicit managed call frame and bounded `ECMA-335` evaluation stack with precise
 //! GC root enumeration, generic type/method specialization context, and EH state.
 
+use std::collections::VecDeque;
+
 use forge_eh::{ActiveCatch, LeavePlan, ResolvedClause};
 use forge_foundation::{ForgeError, Result};
 use forge_gc::{GcRef, ManagedValue, TypeId};
@@ -8,6 +10,94 @@ use forge_metadata::{ElementType, MetadataToken};
 
 use crate::heap::Value;
 use crate::linq::LinqTask;
+
+/// Single initialization step queued while instantiating `ECMA-335` custom attributes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingAttrStep {
+    /// Invoke the attribute's `.ctor` method with `this = instance` and `args`.
+    InvokeCtor {
+        /// Allocated attribute instance handle.
+        instance: GcRef,
+        /// Attribute `.ctor` `MethodDef` metadata token.
+        ctor_token: MetadataToken,
+        /// Unboxed positional constructor arguments (excluding `this`).
+        args: Vec<Value>,
+    },
+    /// Invoke a named property's setter method with `this = instance` and `value`.
+    InvokeSetter {
+        /// Allocated attribute instance handle.
+        instance: GcRef,
+        /// Property setter `MethodDef` metadata token.
+        setter_token: MetadataToken,
+        /// Unboxed property value.
+        value: Value,
+    },
+    /// Assign a named instance field directly on `instance`.
+    SetField {
+        /// Allocated attribute instance handle.
+        instance: GcRef,
+        /// Instance field slot index.
+        slot: usize,
+        /// Value to store into `slot`.
+        value: ManagedValue,
+    },
+}
+
+impl PendingAttrStep {
+    /// Appends all live [`GcRef`] handles owned by this step to `out`.
+    pub fn collect_roots(&self, out: &mut Vec<GcRef>) {
+        match self {
+            Self::InvokeCtor { instance, args, .. } => {
+                out.push(*instance);
+                for a in args {
+                    if let Value::ObjectRef(r) = *a {
+                        out.push(r);
+                    }
+                }
+            }
+            Self::InvokeSetter {
+                instance, value, ..
+            } => {
+                out.push(*instance);
+                if let Value::ObjectRef(r) = *value {
+                    out.push(r);
+                }
+            }
+            Self::SetField {
+                instance, value, ..
+            } => {
+                out.push(*instance);
+                if let ManagedValue::Object(r) = *value {
+                    out.push(r);
+                }
+            }
+        }
+    }
+}
+
+/// Continuation state driving multi-step instantiation of `ECMA-335` custom attribute
+/// objects (`MemberInfo.GetCustomAttributes`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustomAttributeBuildTask {
+    /// Allocated attribute instances to return in the final `object[]` array.
+    pub results: Vec<ManagedValue>,
+    /// Remaining constructor / property-setter / field-assignment steps.
+    pub pending_steps: VecDeque<PendingAttrStep>,
+}
+
+impl CustomAttributeBuildTask {
+    /// Appends all live [`GcRef`] handles owned by this task to `out`.
+    pub fn collect_roots(&self, out: &mut Vec<GcRef>) {
+        for mv in &self.results {
+            if let ManagedValue::Object(r) = *mv {
+                out.push(r);
+            }
+        }
+        for step in &self.pending_steps {
+            step.collect_roots(out);
+        }
+    }
+}
 
 /// Continuation state for delegate-invoking `ConcurrentDictionary<TKey, TValue>` methods
 /// (`GetOrAdd(K, Func<K, V>)` and `AddOrUpdate`) with lock-free per-entry CAS retry
@@ -129,6 +219,13 @@ pub enum FrameCompletion {
     /// `PropertyInfo.GetValue`) into `System.Object` (boxing primitives or pushing `null`
     /// for `void`).
     BoxReflectionReturn(ElementType),
+    /// Ignore the void return of a reflected setter invocation (`PropertyInfo.SetValue`).
+    IgnoreVoidReturn,
+    /// Push the constructed managed object reference onto the caller's stack when a
+    /// reflected `.ctor` finishes (`ConstructorInfo.Invoke` / `Activator.CreateInstance`).
+    ReturnConstructedObject(GcRef),
+    /// Drive the next step of a `MemberInfo.GetCustomAttributes` attribute construction pipeline.
+    CustomAttributeBuild(Box<CustomAttributeBuildTask>),
     /// Resume an active deferred `System.Linq.Enumerable` / `IEnumerable<T>` continuation
     /// task using this frame's return value.
     LinqTask(Box<LinqTask>),
@@ -348,6 +445,8 @@ impl CallFrame {
         match &self.completion {
             FrameCompletion::LinqTask(task) => task.collect_roots(out),
             FrameCompletion::ConcurrentDictOp(task) => task.collect_roots(out),
+            FrameCompletion::CustomAttributeBuild(task) => task.collect_roots(out),
+            FrameCompletion::ReturnConstructedObject(obj) => out.push(*obj),
             FrameCompletion::AppendToInterpolatedHandler { handler_ref, .. } => {
                 out.push(*handler_ref);
             }

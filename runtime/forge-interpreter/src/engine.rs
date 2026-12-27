@@ -80,6 +80,8 @@ use crate::threading::{
 
 #[path = "async_runtime.rs"]
 mod async_runtime;
+#[path = "sockets_reflection.rs"]
+mod sockets_reflection;
 
 /// Maximum single 1D array element count permitted to prevent host allocation panics on
 /// adversarial inputs.
@@ -1107,6 +1109,22 @@ where
                         timer_epoch,
                     );
                 }
+                StepOutcome::SpawnTcpAcceptAsync {
+                    worker_tid,
+                    listener_id,
+                    task_ref,
+                } => {
+                    self.spawn_tcp_accept_async(worker_tid, listener_id, task_ref);
+                }
+                StepOutcome::SpawnTcpConnectAsync {
+                    worker_tid,
+                    client_ref,
+                    host,
+                    port,
+                    task_ref,
+                } => {
+                    self.spawn_tcp_connect_async(worker_tid, client_ref, host, port, task_ref);
+                }
             }
         }
     }
@@ -1396,6 +1414,20 @@ where
                 cts_ref,
                 returns_bool,
             } => self.perform_semaphore_wait(sem_ref, timeout_ms, cts_ref, returns_bool),
+            BlockingAction::TcpAccept { listener_id } => self.perform_tcp_accept(listener_id),
+            BlockingAction::TcpConnect {
+                client_ref,
+                host,
+                port,
+            } => self.perform_tcp_connect(client_ref, &host, port),
+            BlockingAction::NetworkWrite {
+                stream_id,
+                data,
+                close_stream_id,
+            } => self.perform_network_write(stream_id, &data, close_stream_id),
+            BlockingAction::NetworkRead { stream_id, op } => {
+                self.perform_network_read(stream_id, op)
+            }
         }
     }
 
@@ -2397,6 +2429,17 @@ impl<'a, 'b> StepExec<'a, 'b> {
                                 &sig.params,
                                 offset,
                             );
+                        }
+                        if member_ref.name == ".ctor"
+                            && self.try_dispatch_tcp_newobj(
+                                call_stack,
+                                tr.type_namespace,
+                                tr.type_name,
+                                &sig,
+                                offset,
+                            )?
+                        {
+                            return Ok(());
                         }
                         if member_ref.name == ".ctor"
                             && self.try_dispatch_async_newobj(
@@ -3713,6 +3756,15 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 Ok(Some(Value::I64(STOPWATCH_FREQUENCY)))
             }
             ("System.Diagnostics", "Stopwatch", "IsHighResolution") => Ok(Some(Value::I32(1))),
+            ("System.Net", "IPAddress", field_name) => {
+                if let Some(addr) = sockets_reflection::lookup_ip_address_static_field(field_name) {
+                    self.maybe_collect_garbage(call_stack, &[])?;
+                    let r = self.state.heap.alloc_ip_address(addr)?;
+                    Ok(Some(Value::ObjectRef(r)))
+                } else {
+                    Ok(None)
+                }
+            }
             _ => Ok(None),
         }
     }
@@ -5514,6 +5566,23 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 }
                 return Ok(StepOutcome::Returned(Some(boxed_val)));
             }
+            FrameCompletion::IgnoreVoidReturn => {
+                if call_stack.is_empty() {
+                    return Ok(StepOutcome::Returned(None));
+                }
+                return Ok(StepOutcome::Continue);
+            }
+            FrameCompletion::ReturnConstructedObject(obj_ref) => {
+                let val = Value::ObjectRef(obj_ref);
+                if let Some(caller) = call_stack.last_mut() {
+                    caller.push(val)?;
+                    return Ok(StepOutcome::Continue);
+                }
+                return Ok(StepOutcome::Returned(Some(val)));
+            }
+            FrameCompletion::CustomAttributeBuild(task) => {
+                return self.advance_custom_attribute_build(call_stack, *task);
+            }
             FrameCompletion::LinqTask(task) => {
                 return self.drive_linq_continuation(
                     call_stack,
@@ -6705,7 +6774,7 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 sig.params.as_slice(),
                 &sig.return_type,
             ) {
-                ("System", "Object", ".ctor", [], ElementType::Void) => {
+                ("System", "Object" | "Attribute", ".ctor", [], ElementType::Void) => {
                     let _this = current_frame_mut(call_stack)?.pop()?;
                     return Ok(());
                 }
@@ -7029,11 +7098,56 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 ("System", "Type")
                     | (
                         "System.Reflection",
-                        "MemberInfo" | "MethodBase" | "MethodInfo" | "FieldInfo" | "PropertyInfo"
+                        "MemberInfo"
+                            | "MethodBase"
+                            | "MethodInfo"
+                            | "ConstructorInfo"
+                            | "FieldInfo"
+                            | "PropertyInfo"
+                            | "ICustomAttributeProvider"
                     )
             ) && let Some((receiver, core_args)) =
                 try_pop_core_receiver_and_args(call_stack, sig.params.len())?
             {
+                if matches!(member_ref.name, "GetValue" | "SetValue")
+                    && let Some(recv_ref) = receiver.as_gc_ref()
+                    && let Ok(HeapObject::FieldInfo {
+                        declaring_type,
+                        name,
+                        ..
+                    }) = self.state.heap.get(recv_ref)
+                {
+                    let decl_ty = *declaring_type;
+                    let is_static = self
+                        .state
+                        .reflection
+                        .find_field(decl_ty, name, &self.state.types)
+                        .is_some_and(|f| f.is_static);
+                    if is_static {
+                        self.state
+                            .statics
+                            .ensure_type(self.state.types.get(decl_ty)?);
+                        let caller_pc = current_frame_mut(call_stack)?.pc().saturating_sub(1);
+                        if self
+                            .state
+                            .statics
+                            .needs_cctor(&self.state.types, decl_ty)
+                            .is_some()
+                            || self.state.statics.cctor_state(decl_ty) == CctorState::Running
+                        {
+                            let caller = current_frame_mut(call_stack)?;
+                            caller.push(Value::from_core_value(receiver))?;
+                            for a in &core_args {
+                                caller.push(Value::from_core_value(*a))?;
+                            }
+                            if self.trigger_cctor_if_needed(call_stack, caller_pc, decl_ty, None)? {
+                                return Ok(());
+                            }
+                            // Re-pop if cctor was already running on this thread
+                            let _ = try_pop_core_receiver_and_args(call_stack, sig.params.len())?;
+                        }
+                    }
+                }
                 let outcome = self.run_corelib_with_reflection(call_stack, |ctx, reflection| {
                     dispatch_reflection_instance(
                         ctx,
@@ -7049,6 +7163,17 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 if self.apply_corelib_outcome(call_stack, outcome)? {
                     return Ok(());
                 }
+            }
+
+            if self.try_dispatch_tcp_instance(
+                call_stack,
+                type_ref.type_namespace,
+                type_ref.type_name,
+                member_ref.name,
+                &sig,
+                offset,
+            )? {
+                return Ok(());
             }
 
             if self.try_dispatch_async_instance(
@@ -7371,7 +7496,9 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 return Ok(());
             }
 
-            if type_ref.type_namespace == "System" && type_ref.type_name == "Type" {
+            if type_ref.type_namespace == "System"
+                && matches!(type_ref.type_name, "Type" | "Activator" | "Attribute")
+            {
                 let core_args = try_pop_core_args(call_stack, sig.params.len())?;
                 let outcome = self.run_corelib_with_reflection(call_stack, |ctx, reflection| {
                     dispatch_reflection_static(
@@ -7724,6 +7851,151 @@ impl<'a, 'b> StepExec<'a, 'b> {
                         .with_completion(FrameCompletion::MarkCctorInitialized(owner_type));
                     call_stack.push(cctor_frame);
                 }
+                Ok(true)
+            }
+            CoreLibOutcome::InvokeReflectedVoidMethod {
+                method_token,
+                receiver,
+                args,
+            } => {
+                if call_stack.len() >= self.config.max_call_depth {
+                    return Err(ForgeError::runtime(
+                        514,
+                        format!(
+                            "maximum call depth ({}) exceeded invoking reflected setter {method_token}",
+                            self.config.max_call_depth
+                        ),
+                    ));
+                }
+                let mut final_args =
+                    Vec::with_capacity(args.len() + usize::from(receiver.is_some()));
+                let (resolved_token, type_args) = if let Some(recv_ref) = receiver {
+                    let runtime_type = self.state.heap.object_type_id(recv_ref)?;
+                    let rt_type_args = self
+                        .state
+                        .types
+                        .get(runtime_type)?
+                        .generic_type_args
+                        .clone();
+                    match self
+                        .state
+                        .types
+                        .resolve_virtual_call(runtime_type, method_token)?
+                    {
+                        VTableTarget::MethodDef(tok) => {
+                            final_args.push(Value::ObjectRef(recv_ref));
+                            (tok, rt_type_args)
+                        }
+                        VTableTarget::Intrinsic(_) => {
+                            return Ok(true);
+                        }
+                    }
+                } else {
+                    (method_token, Vec::new())
+                };
+                for arg in args {
+                    final_args.push(Value::from_core_value(arg));
+                }
+                let frame = self
+                    .prepare_frame_with_generics(resolved_token, final_args, type_args, Vec::new())?
+                    .with_completion(FrameCompletion::IgnoreVoidReturn);
+                call_stack.push(frame);
+                if receiver.is_none()
+                    && let Some(owner_type) = self.state.types.method_owner(method_token)
+                {
+                    self.state
+                        .statics
+                        .ensure_type(self.state.types.get(owner_type)?);
+                    if let Some(cctor_tok) = self
+                        .state
+                        .statics
+                        .needs_cctor(&self.state.types, owner_type)
+                        && cctor_tok != method_token
+                    {
+                        self.state.statics.mark_cctor_running(owner_type);
+                        self.state.cctor_owners.insert(owner_type, self.thread_id);
+                        self.threads.register_cctor(owner_type);
+                        let cctor_frame = self
+                            .prepare_frame(cctor_tok, Vec::new())?
+                            .with_completion(FrameCompletion::MarkCctorInitialized(owner_type));
+                        call_stack.push(cctor_frame);
+                    }
+                }
+                Ok(true)
+            }
+            CoreLibOutcome::InvokeReflectedConstructor {
+                target_type,
+                ctor_token,
+                args,
+            } => {
+                self.state
+                    .statics
+                    .ensure_type(self.state.types.get(target_type)?);
+                let mut roots = Vec::new();
+                for a in &args {
+                    if let Some(r) = a.as_gc_ref() {
+                        roots.push(r);
+                    }
+                }
+                self.maybe_collect_garbage(call_stack, &roots)?;
+                let fields = self.state.types.default_instance_fields(target_type)?;
+                let inst_ref = self.state.heap.alloc_instance(target_type, fields)?;
+                if let Some(tok) = ctor_token {
+                    let rt_type_args = self.state.types.get(target_type)?.generic_type_args.clone();
+                    let mut final_args = Vec::with_capacity(args.len() + 1);
+                    final_args.push(Value::ObjectRef(inst_ref));
+                    for arg in args {
+                        final_args.push(Value::from_core_value(arg));
+                    }
+                    let frame = self
+                        .prepare_frame_with_generics(tok, final_args, rt_type_args, Vec::new())?
+                        .with_completion(FrameCompletion::ReturnConstructedObject(inst_ref));
+                    call_stack.push(frame);
+                } else {
+                    current_frame_mut(call_stack)?.push(Value::ObjectRef(inst_ref))?;
+                }
+                if let Some(cctor_tok) = self
+                    .state
+                    .statics
+                    .needs_cctor(&self.state.types, target_type)
+                {
+                    self.state.statics.mark_cctor_running(target_type);
+                    self.state.cctor_owners.insert(target_type, self.thread_id);
+                    self.threads.register_cctor(target_type);
+                    let cctor_frame = self
+                        .prepare_frame(cctor_tok, Vec::new())?
+                        .with_completion(FrameCompletion::MarkCctorInitialized(target_type));
+                    call_stack.push(cctor_frame);
+                }
+                Ok(true)
+            }
+            CoreLibOutcome::BuildCustomAttributes { attributes } => {
+                self.start_custom_attribute_build(call_stack, attributes)?;
+                Ok(true)
+            }
+            CoreLibOutcome::NetworkStreamWrite {
+                stream_id,
+                data,
+                close_stream_id,
+            } => {
+                self.pending_step_override =
+                    Some(StepOutcome::Block(BlockingAction::NetworkWrite {
+                        stream_id,
+                        data,
+                        close_stream_id,
+                    }));
+                Ok(true)
+            }
+            CoreLibOutcome::NetworkStreamRead { stream_id, op } => {
+                self.pending_step_override =
+                    Some(StepOutcome::Block(BlockingAction::NetworkRead {
+                        stream_id,
+                        op,
+                    }));
+                Ok(true)
+            }
+            CoreLibOutcome::NetworkStreamClose { stream_id } => {
+                self.threads.close_tcp_stream(stream_id);
                 Ok(true)
             }
         }
@@ -10377,13 +10649,52 @@ impl<'a, 'b> StepExec<'a, 'b> {
         match (iface_def, method_name) {
             (TypeId::IDISPOSABLE, "Dispose") => match self.state.heap.get(recv_ref)? {
                 HeapObject::MemoryStream { .. }
+                | HeapObject::FileStream { .. }
+                | HeapObject::NetworkStream { .. }
                 | HeapObject::CompressionStream { .. }
+                | HeapObject::BinaryWriter { .. }
+                | HeapObject::BinaryReader { .. }
                 | HeapObject::StreamWriter { .. }
                 | HeapObject::StreamReader { .. } => {
                     let outcome = self.run_corelib(call_stack, |ctx| {
                         dispose_managed_stream_object(ctx, recv_ref)
                     })?;
                     let _ = self.apply_corelib_outcome(call_stack, outcome)?;
+                    Ok(true)
+                }
+                HeapObject::TcpListener { .. } => {
+                    let lid_opt = match self.state.heap.get_mut(recv_ref)? {
+                        HeapObject::TcpListener {
+                            listener_id,
+                            started,
+                            disposed,
+                            ..
+                        } => {
+                            *started = false;
+                            *disposed = true;
+                            listener_id.take()
+                        }
+                        _ => None,
+                    };
+                    if let Some(lid) = lid_opt {
+                        self.threads.close_tcp_listener(lid);
+                    }
+                    Ok(true)
+                }
+                HeapObject::TcpClient { .. } => {
+                    let sid_opt = match self.state.heap.get_mut(recv_ref)? {
+                        HeapObject::TcpClient {
+                            stream_id,
+                            disposed,
+                        } => {
+                            *disposed = true;
+                            stream_id.take()
+                        }
+                        _ => None,
+                    };
+                    if let Some(sid) = sid_opt {
+                        self.threads.close_tcp_stream(sid);
+                    }
                     Ok(true)
                 }
                 HeapObject::JsonDocument { .. } => {
@@ -11862,6 +12173,18 @@ enum StepOutcome {
         generation: u64,
         timer_id: u64,
         timer_epoch: Arc<SignalEpoch>,
+    },
+    SpawnTcpAcceptAsync {
+        worker_tid: ManagedThreadId,
+        listener_id: u64,
+        task_ref: GcRef,
+    },
+    SpawnTcpConnectAsync {
+        worker_tid: ManagedThreadId,
+        client_ref: GcRef,
+        host: String,
+        port: u16,
+        task_ref: GcRef,
     },
 }
 

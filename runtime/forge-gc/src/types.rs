@@ -2,6 +2,7 @@
 
 use core::fmt;
 use std::collections::VecDeque;
+use std::net::IpAddr;
 use std::time::Instant;
 
 /// Runtime type identifier assigned by `forge-cts` (with reserved well-known built-in IDs).
@@ -357,8 +358,54 @@ impl TypeId {
     pub const GZIP_STREAM: Self = Self(173);
     /// Built-in runtime type identifier for `System.IO.Compression.DeflateStream`.
     pub const DEFLATE_STREAM: Self = Self(174);
+    /// Built-in runtime type identifier for `System.UriFormatException`.
+    pub const URI_FORMAT_EXCEPTION: Self = Self(175);
+    /// Built-in runtime type identifier for `System.IO.EndOfStreamException`.
+    pub const END_OF_STREAM_EXCEPTION: Self = Self(176);
+    /// Built-in runtime type identifier for `System.Net.Sockets.SocketException`.
+    pub const SOCKET_EXCEPTION: Self = Self(177);
+    /// Built-in runtime type identifier for `System.MissingMethodException`.
+    pub const MISSING_METHOD_EXCEPTION: Self = Self(178);
+    /// Built-in runtime type identifier for `System.Uri`.
+    pub const URI: Self = Self(179);
+    /// Built-in runtime type identifier for `System.UriBuilder`.
+    pub const URI_BUILDER: Self = Self(180);
+    /// Built-in runtime type identifier for `System.UriKind`.
+    pub const URI_KIND: Self = Self(181);
+    /// Built-in runtime type identifier for `System.IO.FileStream`.
+    pub const FILE_STREAM: Self = Self(182);
+    /// Built-in runtime type identifier for `System.IO.FileMode`.
+    pub const FILE_MODE: Self = Self(183);
+    /// Built-in runtime type identifier for `System.IO.FileAccess`.
+    pub const FILE_ACCESS: Self = Self(184);
+    /// Built-in runtime type identifier for `System.IO.FileShare`.
+    pub const FILE_SHARE: Self = Self(185);
+    /// Built-in runtime type identifier for `System.IO.BinaryReader`.
+    pub const BINARY_READER: Self = Self(186);
+    /// Built-in runtime type identifier for `System.IO.BinaryWriter`.
+    pub const BINARY_WRITER: Self = Self(187);
+    /// Built-in runtime type identifier for `System.Net.IPAddress`.
+    pub const IP_ADDRESS: Self = Self(188);
+    /// Built-in runtime type identifier for `System.Net.EndPoint`.
+    pub const END_POINT: Self = Self(189);
+    /// Built-in runtime type identifier for `System.Net.IPEndPoint`.
+    pub const IP_END_POINT: Self = Self(190);
+    /// Built-in runtime type identifier for `System.Net.Sockets.TcpListener`.
+    pub const TCP_LISTENER: Self = Self(191);
+    /// Built-in runtime type identifier for `System.Net.Sockets.TcpClient`.
+    pub const TCP_CLIENT: Self = Self(192);
+    /// Built-in runtime type identifier for `System.Net.Sockets.NetworkStream`.
+    pub const NETWORK_STREAM: Self = Self(193);
+    /// Built-in runtime type identifier for `System.Attribute`.
+    pub const ATTRIBUTE: Self = Self(194);
+    /// Built-in runtime type identifier for `System.Reflection.ConstructorInfo`.
+    pub const CONSTRUCTOR_INFO: Self = Self(195);
+    /// Built-in runtime type identifier for `System.Activator`.
+    pub const ACTIVATOR: Self = Self(196);
+    /// Built-in runtime type identifier for `System.Reflection.BindingFlags`.
+    pub const BINDING_FLAGS: Self = Self(197);
     /// First runtime type identifier allocated for user-defined assembly `TypeDef` rows.
-    pub const FIRST_USER_TYPE_ID: u32 = 175;
+    pub const FIRST_USER_TYPE_ID: u32 = 198;
 
     /// Constructs a [`TypeId`] from a raw non-zero numeric identifier.
     pub const fn from_raw(raw: u32) -> Self {
@@ -1560,6 +1607,135 @@ pub enum HeapObject {
         /// Whether `Dispose()` / `Close()` has been invoked.
         closed: bool,
     },
+    /// Managed `System.Uri` parsed RFC 3986 URI object.
+    Uri {
+        /// Exact original string supplied to the `Uri` constructor.
+        original_string: String,
+        /// `true` for absolute URIs, `false` for relative URIs.
+        is_absolute: bool,
+        /// Lowercased URI scheme (empty for relative URIs).
+        scheme: String,
+        /// Optional `user[:pass]` component without trailing `@`.
+        user_info: String,
+        /// Lowercased host component (or IPv6 bracketed host).
+        host: String,
+        /// Effective port number (`-1` when none/unknown).
+        port: i32,
+        /// Whether `port` equals the default port for `scheme`.
+        is_default_port: bool,
+        /// Normalized percent-encoded absolute path (starting with `/` for authority URIs).
+        absolute_path: String,
+        /// Query string including leading `?` (or empty).
+        query: String,
+        /// Fragment string including leading `#` (or empty).
+        fragment: String,
+        /// Canonical percent-encoded `AbsoluteUri`.
+        absolute_uri: String,
+        /// Canonical `.NET` `ToString()` representation.
+        display_string: String,
+    },
+    /// Managed mutable `System.UriBuilder` instance.
+    UriBuilder {
+        /// Scheme component (default `"http"`).
+        scheme: String,
+        /// Optional user name component.
+        user_name: String,
+        /// Optional password component.
+        password: String,
+        /// Host component (default `"localhost"`).
+        host: String,
+        /// Port component (`-1` means default port for scheme).
+        port: i32,
+        /// Path component (default `"/"`).
+        path: String,
+        /// Query component (with or without leading `?`).
+        query: String,
+        /// Fragment component (with or without leading `#`).
+        fragment: String,
+    },
+    /// Managed `System.IO.FileStream` referencing an open OS file handle ID.
+    FileStream {
+        /// Opaque OS file handle ID stored in the runtime's safe file handle table.
+        handle_id: u64,
+        /// Filesystem path opened by this stream.
+        path: String,
+        /// Whether reads are permitted.
+        can_read: bool,
+        /// Whether writes are permitted.
+        can_write: bool,
+        /// Whether `Dispose()` / `Close()` has been invoked.
+        closed: bool,
+    },
+    /// Managed `System.IO.BinaryWriter` wrapping any managed `System.IO.Stream`.
+    BinaryWriter {
+        /// Underlying managed stream handle (traced by GC).
+        stream: GcRef,
+        /// Character encoding used for string/char serialization.
+        encoding: EncodingKind,
+        /// Whether `Dispose()` leaves the underlying stream open.
+        leave_open: bool,
+        /// Whether `Dispose()` / `Close()` has been invoked.
+        closed: bool,
+    },
+    /// Managed `System.IO.BinaryReader` wrapping any managed `System.IO.Stream`.
+    BinaryReader {
+        /// Underlying managed stream handle (traced by GC).
+        stream: GcRef,
+        /// Character encoding used for string/char deserialization.
+        encoding: EncodingKind,
+        /// Whether `Dispose()` leaves the underlying stream open.
+        leave_open: bool,
+        /// Whether `Dispose()` / `Close()` has been invoked.
+        closed: bool,
+    },
+    /// Managed `System.Net.IPAddress` value.
+    IpAddress {
+        /// IPv4 or IPv6 address.
+        addr: IpAddr,
+    },
+    /// Managed `System.Net.IPEndPoint` pairing an `IPAddress` with a TCP/UDP port.
+    IpEndPoint {
+        /// Managed `IPAddress` handle (traced by GC).
+        address: GcRef,
+        /// Port number (`0..=65535`).
+        port: i32,
+    },
+    /// Managed `System.Net.Sockets.TcpListener` referencing a listener ID in `SocketRegistry`.
+    TcpListener {
+        /// Active listener handle ID when started (`None` before `Start()` or after `Stop()`).
+        listener_id: Option<u64>,
+        /// Configured bind IP address.
+        bind_ip: IpAddr,
+        /// Configured or OS-assigned bound local port.
+        bound_port: u16,
+        /// Whether the listener is currently active.
+        started: bool,
+        /// Whether `Dispose()` has been invoked.
+        disposed: bool,
+    },
+    /// Managed `System.Net.Sockets.TcpClient` referencing a connected stream ID in `SocketRegistry`.
+    TcpClient {
+        /// Active TCP stream handle ID when connected.
+        stream_id: Option<u64>,
+        /// Whether `Dispose()` / `Close()` has been invoked.
+        disposed: bool,
+    },
+    /// Managed `System.Net.Sockets.NetworkStream` polymorphic with `System.IO.Stream`.
+    NetworkStream {
+        /// Active TCP stream handle ID in `SocketRegistry`.
+        stream_id: u64,
+        /// Whether `Dispose()` / `Close()` has been invoked.
+        closed: bool,
+    },
+    /// Managed `System.Reflection.ConstructorInfo` reflection object.
+    ConstructorInfo {
+        /// Runtime [`TypeId`] of the declaring type.
+        declaring_type: TypeId,
+        /// Raw 32-bit `MethodDef` metadata token of the `.ctor`.
+        method_token: u32,
+        /// Constructor name (`".ctor"` or `".cctor"`).
+        name: String,
+    },
 }
 
 impl HeapObject {
@@ -1626,6 +1802,17 @@ impl HeapObject {
                 CompressionStreamKind::GZip => TypeId::GZIP_STREAM,
                 CompressionStreamKind::Deflate => TypeId::DEFLATE_STREAM,
             },
+            Self::Uri { .. } => TypeId::URI,
+            Self::UriBuilder { .. } => TypeId::URI_BUILDER,
+            Self::FileStream { .. } => TypeId::FILE_STREAM,
+            Self::BinaryWriter { .. } => TypeId::BINARY_WRITER,
+            Self::BinaryReader { .. } => TypeId::BINARY_READER,
+            Self::IpAddress { .. } => TypeId::IP_ADDRESS,
+            Self::IpEndPoint { .. } => TypeId::IP_END_POINT,
+            Self::TcpListener { .. } => TypeId::TCP_LISTENER,
+            Self::TcpClient { .. } => TypeId::TCP_CLIENT,
+            Self::NetworkStream { .. } => TypeId::NETWORK_STREAM,
+            Self::ConstructorInfo { .. } => TypeId::CONSTRUCTOR_INFO,
         }
     }
 }

@@ -438,6 +438,67 @@ pub(crate) fn decode_has_semantics(encoded: u32) -> Result<MetadataToken> {
     MetadataToken::for_table(table, row)
 }
 
+/// Decodes a `HasCustomAttribute` coded index (`5` tag bits, `ECMA-335` II.24.2.6).
+pub(crate) fn decode_has_custom_attribute(encoded: u32) -> Result<MetadataToken> {
+    if encoded == 0 {
+        return Ok(MetadataToken::NULL);
+    }
+    let tag = encoded & 0x1F;
+    let row = encoded >> 5;
+    let table = match tag {
+        0 => TableId::MethodDef,
+        1 => TableId::Field,
+        2 => TableId::TypeRef,
+        3 => TableId::TypeDef,
+        4 => TableId::Param,
+        5 => TableId::InterfaceImpl,
+        6 => TableId::MemberRef,
+        7 => TableId::Module,
+        8 => TableId::DeclSecurity,
+        9 => TableId::Property,
+        10 => TableId::Event,
+        11 => TableId::StandAloneSig,
+        12 => TableId::ModuleRef,
+        13 => TableId::TypeSpec,
+        14 => TableId::Assembly,
+        15 => TableId::AssemblyRef,
+        16 => TableId::File,
+        17 => TableId::ExportedType,
+        18 => TableId::ManifestResource,
+        19 => TableId::GenericParam,
+        20 => TableId::GenericParamConstraint,
+        21 => TableId::MethodSpec,
+        _ => {
+            return Err(
+                ForgeError::metadata(207, "invalid HasCustomAttribute coded index tag")
+                    .with_context(format!("encoded=0x{encoded:08X}, tag={tag}")),
+            );
+        }
+    };
+    MetadataToken::for_table(table, row)
+}
+
+/// Decodes a `CustomAttributeType` coded index (`3` tag bits, `ECMA-335` II.24.2.6:
+/// `2 => MethodDef`, `3 => MemberRef`).
+pub(crate) fn decode_custom_attribute_type(encoded: u32) -> Result<MetadataToken> {
+    if encoded == 0 {
+        return Ok(MetadataToken::NULL);
+    }
+    let tag = encoded & 0x07;
+    let row = encoded >> 3;
+    let table = match tag {
+        2 => TableId::MethodDef,
+        3 => TableId::MemberRef,
+        _ => {
+            return Err(
+                ForgeError::metadata(208, "invalid CustomAttributeType coded index tag")
+                    .with_context(format!("encoded=0x{encoded:08X}, tag={tag}")),
+            );
+        }
+    };
+    MetadataToken::for_table(table, row)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -478,6 +539,40 @@ mod tests {
         assert!(!token.is_null());
         assert_eq!(token.to_string(), "0x06000007");
         assert!(MetadataToken::new(0x06, 0x0100_0000).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn custom_attribute_coded_indices_decode_accurately() -> Result<()> {
+        // HasCustomAttribute: tag 3 => TypeDef, tag 0 => MethodDef, tag 1 => Field, tag 9 => Property
+        assert_eq!(
+            decode_has_custom_attribute((4 << 5) | 3)?,
+            MetadataToken::for_table(TableId::TypeDef, 4)?
+        );
+        assert_eq!(
+            decode_has_custom_attribute(7 << 5)?,
+            MetadataToken::for_table(TableId::MethodDef, 7)?
+        );
+        assert_eq!(
+            decode_has_custom_attribute((2 << 5) | 1)?,
+            MetadataToken::for_table(TableId::Field, 2)?
+        );
+        assert_eq!(
+            decode_has_custom_attribute((5 << 5) | 9)?,
+            MetadataToken::for_table(TableId::Property, 5)?
+        );
+        assert!(decode_has_custom_attribute((1 << 5) | 31).is_err());
+
+        // CustomAttributeType: tag 2 => MethodDef, tag 3 => MemberRef
+        assert_eq!(
+            decode_custom_attribute_type((9 << 3) | 2)?,
+            MetadataToken::for_table(TableId::MethodDef, 9)?
+        );
+        assert_eq!(
+            decode_custom_attribute_type((12 << 3) | 3)?,
+            MetadataToken::for_table(TableId::MemberRef, 12)?
+        );
+        assert!(decode_custom_attribute_type((1 << 3) | 1).is_err());
         Ok(())
     }
 }

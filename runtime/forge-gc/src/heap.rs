@@ -2,6 +2,7 @@
 //! precise reference tracing, and deterministic collection statistics.
 
 use std::collections::VecDeque;
+use std::net::IpAddr;
 use std::time::Instant;
 
 use forge_foundation::{ForgeError, Result};
@@ -1921,6 +1922,226 @@ impl GcHeap {
         })
     }
 
+    /// Allocates a managed `System.IO.FileStream` referencing an open OS file handle ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_file_stream(
+        &mut self,
+        handle_id: u64,
+        path: String,
+        can_read: bool,
+        can_write: bool,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::FileStream {
+            handle_id,
+            path,
+            can_read,
+            can_write,
+            closed: false,
+        })
+    }
+
+    /// Allocates a managed `System.IO.BinaryWriter`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_binary_writer(
+        &mut self,
+        stream: GcRef,
+        encoding: EncodingKind,
+        leave_open: bool,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::BinaryWriter {
+            stream,
+            encoding,
+            leave_open,
+            closed: false,
+        })
+    }
+
+    /// Allocates a managed `System.IO.BinaryReader`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_binary_reader(
+        &mut self,
+        stream: GcRef,
+        encoding: EncodingKind,
+        leave_open: bool,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::BinaryReader {
+            stream,
+            encoding,
+            leave_open,
+            closed: false,
+        })
+    }
+
+    /// Allocates a managed `System.Net.IPAddress`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_ip_address(&mut self, addr: IpAddr) -> Result<GcRef> {
+        self.alloc(HeapObject::IpAddress { addr })
+    }
+
+    /// Allocates a managed `System.Net.IPEndPoint`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_ip_endpoint(&mut self, address: GcRef, port: i32) -> Result<GcRef> {
+        self.alloc(HeapObject::IpEndPoint { address, port })
+    }
+
+    /// Allocates a managed `System.Net.Sockets.TcpListener`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_tcp_listener(&mut self, bind_ip: IpAddr, bound_port: u16) -> Result<GcRef> {
+        self.alloc(HeapObject::TcpListener {
+            listener_id: None,
+            bind_ip,
+            bound_port,
+            started: false,
+            disposed: false,
+        })
+    }
+
+    /// Allocates a managed `System.Net.Sockets.TcpClient`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_tcp_client(&mut self, stream_id: Option<u64>) -> Result<GcRef> {
+        self.alloc(HeapObject::TcpClient {
+            stream_id,
+            disposed: false,
+        })
+    }
+
+    /// Allocates a managed `System.Net.Sockets.NetworkStream`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_network_stream(&mut self, stream_id: u64) -> Result<GcRef> {
+        self.alloc(HeapObject::NetworkStream {
+            stream_id,
+            closed: false,
+        })
+    }
+
+    /// Allocates a managed `System.Reflection.ConstructorInfo` reflection handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_constructor_info(
+        &mut self,
+        declaring_type: TypeId,
+        method_token: u32,
+        name: impl Into<String>,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::ConstructorInfo {
+            declaring_type,
+            method_token,
+            name: name.into(),
+        })
+    }
+
+    /// Returns `(declaring_type, method_token, name)` for a [`HeapObject::ConstructorInfo`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid or is not a [`HeapObject::ConstructorInfo`].
+    pub fn constructor_info(&self, r: GcRef) -> Result<(TypeId, u32, &str)> {
+        match self.get(r)? {
+            HeapObject::ConstructorInfo {
+                declaring_type,
+                method_token,
+                name,
+            } => Ok((*declaring_type, *method_token, name.as_str())),
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a System.Reflection.ConstructorInfo"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Allocates a managed `System.Uri` object.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn alloc_uri(
+        &mut self,
+        original_string: String,
+        is_absolute: bool,
+        scheme: String,
+        user_info: String,
+        host: String,
+        port: i32,
+        is_default_port: bool,
+        absolute_path: String,
+        query: String,
+        fragment: String,
+        absolute_uri: String,
+        display_string: String,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::Uri {
+            original_string,
+            is_absolute,
+            scheme,
+            user_info,
+            host,
+            port,
+            is_default_port,
+            absolute_path,
+            query,
+            fragment,
+            absolute_uri,
+            display_string,
+        })
+    }
+
+    /// Allocates a managed `System.UriBuilder` object.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn alloc_uri_builder(
+        &mut self,
+        scheme: String,
+        user_name: String,
+        password: String,
+        host: String,
+        port: i32,
+        path: String,
+        query: String,
+        fragment: String,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::UriBuilder {
+            scheme,
+            user_name,
+            password,
+            host,
+            port,
+            path,
+            query,
+            fragment,
+        })
+    }
+
     /// Allocates a managed `System.IO.StreamWriter`.
     ///
     /// # Errors
@@ -2440,7 +2661,21 @@ impl GcHeap {
             | HeapObject::Sha256 { .. }
             | HeapObject::HmacSha256 { .. }
             | HeapObject::RandomNumberGenerator { .. }
-            | HeapObject::Random { .. } => {}
+            | HeapObject::Random { .. }
+            | HeapObject::Uri { .. }
+            | HeapObject::UriBuilder { .. }
+            | HeapObject::FileStream { .. }
+            | HeapObject::IpAddress { .. }
+            | HeapObject::TcpListener { .. }
+            | HeapObject::TcpClient { .. }
+            | HeapObject::NetworkStream { .. }
+            | HeapObject::ConstructorInfo { .. } => {}
+            HeapObject::BinaryWriter { stream, .. } | HeapObject::BinaryReader { stream, .. } => {
+                out.push(*stream);
+            }
+            HeapObject::IpEndPoint { address, .. } => {
+                out.push(*address);
+            }
             HeapObject::JsonElement { doc, .. }
             | HeapObject::JsonProperty { doc, .. }
             | HeapObject::JsonArrayEnumerator { doc, .. }
