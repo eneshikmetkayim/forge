@@ -461,6 +461,19 @@ pub struct InterfaceImplRow {
     pub interface: MetadataToken,
 }
 
+/// Decoded row from the `MethodImpl` table (`0x19`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MethodImplRow {
+    /// 1-based row index.
+    pub row_index: u32,
+    /// Declaring class (`TypeDef` metadata token).
+    pub class: MetadataToken,
+    /// Implementing method (`MethodDef` or `MemberRef` token decoded via `MethodDefOrRef`).
+    pub method_body: MetadataToken,
+    /// Overridden or interface method declaration (`MethodDef` or `MemberRef` token).
+    pub method_declaration: MetadataToken,
+}
+
 /// Decoded row from the `MemberRef` table (`0x0A`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemberRefRow<'a> {
@@ -1206,6 +1219,46 @@ impl<'a> Metadata<'a> {
         let mut rows = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
         for idx in 1..=count {
             rows.push(self.interface_impl(idx)?);
+        }
+        Ok(rows)
+    }
+
+    /// Reads a 1-based row from the `MethodImpl` (`0x19`) table.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `row_index` is out of range or malformed.
+    pub fn method_impl(&self, row_index: u32) -> Result<MethodImplRow> {
+        let mut cur = self.row_cursor(TableId::MethodImpl, row_index)?;
+        let class_idx = cur.read_index(self.header.table_index_size(TableId::TypeDef))?;
+        let class = if class_idx == 0 {
+            MetadataToken::NULL
+        } else {
+            MetadataToken::for_table(TableId::TypeDef, class_idx)?
+        };
+        let mdr_size = self
+            .header
+            .coded_index_size(&[TableId::MethodDef, TableId::MemberRef], 1);
+        let method_body = decode_method_def_or_ref(cur.read_index(mdr_size)?)?;
+        let method_declaration = decode_method_def_or_ref(cur.read_index(mdr_size)?)?;
+        Ok(MethodImplRow {
+            row_index,
+            class,
+            method_body,
+            method_declaration,
+        })
+    }
+
+    /// Reads all rows in the `MethodImpl` (`0x19`) table.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if any row is malformed.
+    pub fn method_impls(&self) -> Result<Vec<MethodImplRow>> {
+        let count = self.row_count(TableId::MethodImpl);
+        let mut rows = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
+        for idx in 1..=count {
+            rows.push(self.method_impl(idx)?);
         }
         Ok(rows)
     }

@@ -82,6 +82,20 @@ pub(crate) fn dispatch_instance(
                 .map_err(|_| ForgeError::runtime(541, "string length exceeds int32"))?;
             Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(len_i32))))
         }
+        ("GetEnumerator", [], _) => {
+            ctx.maybe_gc(&[this_ref])?;
+            let enum_ref = ctx.heap.alloc_enumerator(
+                forge_gc::TypeId::CHAR_ENUMERATOR,
+                forge_gc::EnumeratorKind::StringChars {
+                    string_ref: this_ref,
+                    index: 0,
+                    current: ManagedValue::I32(0),
+                },
+            )?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
+                enum_ref,
+            ))))
+        }
         ("get_Chars", [ElementType::I4], ElementType::Char) => {
             let index = require_arg(args, 0)?.expect_i32("System.String::get_Chars")?;
             let units: Vec<u16> = ctx.heap.get_string(this_ref)?.encode_utf16().collect();

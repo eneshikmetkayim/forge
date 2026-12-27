@@ -51,6 +51,8 @@ pub enum BuiltInExceptionKind {
     HttpRequestException,
     /// `System.Reflection.TargetInvocationException`.
     TargetInvocationException,
+    /// `System.NotSupportedException`.
+    NotSupportedException,
 }
 
 impl BuiltInExceptionKind {
@@ -79,6 +81,7 @@ impl BuiltInExceptionKind {
             Self::JsonException => TypeId::JSON_EXCEPTION,
             Self::HttpRequestException => TypeId::HTTP_REQUEST_EXCEPTION,
             Self::TargetInvocationException => TypeId::TARGET_INVOCATION_EXCEPTION,
+            Self::NotSupportedException => TypeId::NOT_SUPPORTED_EXCEPTION,
         }
     }
 
@@ -107,6 +110,7 @@ impl BuiltInExceptionKind {
             Self::JsonException => "System.Text.Json.JsonException",
             Self::HttpRequestException => "System.Net.Http.HttpRequestException",
             Self::TargetInvocationException => "System.Reflection.TargetInvocationException",
+            Self::NotSupportedException => "System.NotSupportedException",
         }
     }
 
@@ -145,6 +149,7 @@ impl BuiltInExceptionKind {
             Self::TargetInvocationException => {
                 "Exception has been thrown by the target of an invocation."
             }
+            Self::NotSupportedException => "Specified method is not supported.",
         }
     }
 
@@ -179,6 +184,7 @@ impl BuiltInExceptionKind {
             ("System.Reflection", "TargetInvocationException") => {
                 Some(Self::TargetInvocationException)
             }
+            ("System", "NotSupportedException") => Some(Self::NotSupportedException),
             _ => None,
         }
     }
@@ -208,6 +214,7 @@ impl BuiltInExceptionKind {
             TypeId::JSON_EXCEPTION => Some(Self::JsonException),
             TypeId::HTTP_REQUEST_EXCEPTION => Some(Self::HttpRequestException),
             TypeId::TARGET_INVOCATION_EXCEPTION => Some(Self::TargetInvocationException),
+            TypeId::NOT_SUPPORTED_EXCEPTION => Some(Self::NotSupportedException),
             _ => None,
         }
     }

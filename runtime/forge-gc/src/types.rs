@@ -137,8 +137,58 @@ impl TypeId {
     pub const SINGLE: Self = Self(64);
     /// Built-in runtime type identifier for `System.Double` (`double` / `r8`).
     pub const DOUBLE: Self = Self(65);
+    /// Built-in runtime type identifier for `System.NotSupportedException`.
+    pub const NOT_SUPPORTED_EXCEPTION: Self = Self(66);
+    /// Built-in runtime type identifier for `System.IDisposable`.
+    pub const IDISPOSABLE: Self = Self(67);
+    /// Built-in runtime type identifier for `System.Collections.IEnumerable`.
+    pub const IENUMERABLE: Self = Self(68);
+    /// Built-in runtime type identifier for `System.Collections.IEnumerator`.
+    pub const IENUMERATOR: Self = Self(69);
+    /// Built-in runtime type identifier for open generic `System.Collections.Generic.IEnumerable<T>`.
+    pub const IENUMERABLE_OF_T: Self = Self(70);
+    /// Built-in runtime type identifier for open generic `System.Collections.Generic.IEnumerator<T>`.
+    pub const IENUMERATOR_OF_T: Self = Self(71);
+    /// Built-in runtime type identifier for open generic `System.Linq.IOrderedEnumerable<T>`.
+    pub const IORDERED_ENUMERABLE_OF_T: Self = Self(72);
+    /// Built-in runtime type identifier for open generic `System.Collections.Generic.ICollection<T>`.
+    pub const ICOLLECTION_OF_T: Self = Self(73);
+    /// Built-in runtime type identifier for open generic `System.Collections.Generic.IList<T>`.
+    pub const ILIST_OF_T: Self = Self(74);
+    /// Built-in runtime type identifier for open generic `System.Collections.Generic.IReadOnlyCollection<T>`.
+    pub const IREADONLY_COLLECTION_OF_T: Self = Self(75);
+    /// Built-in runtime type identifier for open generic `System.Collections.Generic.IReadOnlyList<T>`.
+    pub const IREADONLY_LIST_OF_T: Self = Self(76);
+    /// Built-in runtime type identifier for open generic `System.Collections.Generic.KeyValuePair<TKey, TValue>`.
+    pub const KEY_VALUE_PAIR: Self = Self(77);
+    /// Built-in runtime type identifier for open generic `System.Collections.Generic.List<T>.Enumerator`.
+    pub const LIST_ENUMERATOR: Self = Self(78);
+    /// Built-in runtime type identifier for open generic `System.Collections.Generic.Dictionary<K, V>.Enumerator`.
+    pub const DICTIONARY_ENUMERATOR: Self = Self(79);
+    /// Built-in runtime type identifier for open generic `System.Collections.Generic.Dictionary<K, V>.KeyCollection`.
+    pub const DICTIONARY_KEY_COLLECTION: Self = Self(80);
+    /// Built-in runtime type identifier for open generic `System.Collections.Generic.Dictionary<K, V>.KeyCollection.Enumerator`.
+    pub const DICTIONARY_KEY_COLLECTION_ENUMERATOR: Self = Self(81);
+    /// Built-in runtime type identifier for open generic `System.Collections.Generic.Dictionary<K, V>.ValueCollection`.
+    pub const DICTIONARY_VALUE_COLLECTION: Self = Self(82);
+    /// Built-in runtime type identifier for open generic `System.Collections.Generic.Dictionary<K, V>.ValueCollection.Enumerator`.
+    pub const DICTIONARY_VALUE_COLLECTION_ENUMERATOR: Self = Self(83);
+    /// Built-in runtime type identifier for `System.CharEnumerator`.
+    pub const CHAR_ENUMERATOR: Self = Self(84);
+    /// Built-in runtime type identifier for open generic `System.Span<T>`.
+    pub const SPAN_OF_T: Self = Self(85);
+    /// Built-in runtime type identifier for open generic `System.ReadOnlySpan<T>`.
+    pub const READONLY_SPAN_OF_T: Self = Self(86);
+    /// Built-in runtime type identifier for open generic `System.Span<T>.Enumerator`.
+    pub const SPAN_ENUMERATOR: Self = Self(87);
+    /// Built-in runtime type identifier for open generic `System.ReadOnlySpan<T>.Enumerator`.
+    pub const READONLY_SPAN_ENUMERATOR: Self = Self(88);
+    /// Built-in runtime type identifier for internal deferred `System.Linq.Enumerable` sequences.
+    pub const LINQ_SEQUENCE: Self = Self(89);
+    /// Built-in runtime type identifier for internal deferred `System.Linq.Enumerable` enumerators.
+    pub const LINQ_ENUMERATOR: Self = Self(90);
     /// First runtime type identifier allocated for user-defined assembly `TypeDef` rows.
-    pub const FIRST_USER_TYPE_ID: u32 = 66;
+    pub const FIRST_USER_TYPE_ID: u32 = 91;
 
     /// Constructs a [`TypeId`] from a raw non-zero numeric identifier.
     pub const fn from_raw(raw: u32) -> Self {
@@ -379,6 +429,317 @@ pub enum TaskState {
     Faulted,
 }
 
+/// Safe, GC-rooted backing storage for `System.Span<T>` and `System.ReadOnlySpan<T>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SpanBacking {
+    /// Empty span (`Span<T>.Empty`, `default`, or constructed from `null`).
+    Empty,
+    /// Backed by a managed 1D array ([`HeapObject::Array`]).
+    Array(GcRef),
+    /// Backed by an immutable managed string ([`HeapObject::String`], UTF-16 code units).
+    String(GcRef),
+}
+
+/// Deferred `System.Linq.Enumerable` sequence representation on [`crate::GcHeap`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinqSequenceKind {
+    /// `Enumerable.Range(start, count)`.
+    Range {
+        /// Starting integer value.
+        start: i32,
+        /// Number of sequential integers to yield.
+        count: usize,
+    },
+    /// `Enumerable.Repeat<T>(element, count)`.
+    Repeat {
+        /// Repeated element value.
+        element: ManagedValue,
+        /// Number of repetitions.
+        count: usize,
+    },
+    /// `Enumerable.Empty<T>()`.
+    Empty,
+    /// `source.Where(predicate)`.
+    Where {
+        /// Upstream `IEnumerable<T>` handle.
+        source: GcRef,
+        /// Filter delegate (`Func<T, bool>` or `Func<T, int, bool>`).
+        predicate: GcRef,
+        /// Whether `predicate` accepts `(item, index)`.
+        indexed: bool,
+    },
+    /// `source.Select(selector)`.
+    Select {
+        /// Upstream `IEnumerable<T>` handle.
+        source: GcRef,
+        /// Projection delegate (`Func<T, U>` or `Func<T, int, U>`).
+        selector: GcRef,
+        /// Whether `selector` accepts `(item, index)`.
+        indexed: bool,
+    },
+    /// `source.SelectMany(collectionSelector[, resultSelector])`.
+    SelectMany {
+        /// Upstream `IEnumerable<T>` handle.
+        source: GcRef,
+        /// Delegate returning inner `IEnumerable<TCollection>` per outer element.
+        collection_selector: GcRef,
+        /// Optional result selector delegate `(outer, inner) => result`.
+        result_selector: Option<GcRef>,
+    },
+    /// `source.Take(count)`.
+    Take {
+        /// Upstream `IEnumerable<T>` handle.
+        source: GcRef,
+        /// Maximum elements to yield.
+        count: usize,
+    },
+    /// `source.Skip(count)`.
+    Skip {
+        /// Upstream `IEnumerable<T>` handle.
+        source: GcRef,
+        /// Number of leading elements to discard.
+        count: usize,
+    },
+    /// `source.Distinct()`.
+    Distinct {
+        /// Upstream `IEnumerable<T>` handle.
+        source: GcRef,
+    },
+    /// `source.Reverse()`.
+    Reverse {
+        /// Upstream `IEnumerable<T>` handle.
+        source: GcRef,
+    },
+    /// `source.OrderBy(...)` / `OrderByDescending(...)` (plus chained `ThenBy*`).
+    OrderBy {
+        /// Upstream `IEnumerable<T>` handle.
+        source: GcRef,
+        /// Ordered list of `(key_selector_delegate, descending)` sort criteria.
+        keys: Vec<(GcRef, bool)>,
+    },
+    /// `first.Concat(second)`.
+    Concat {
+        /// First upstream `IEnumerable<T>` handle.
+        first: GcRef,
+        /// Second upstream `IEnumerable<T>` handle.
+        second: GcRef,
+    },
+    /// `Dictionary<K, V>.Keys` live collection view.
+    DictionaryKeys {
+        /// Backing `Dictionary<K, V>` handle.
+        dict: GcRef,
+    },
+    /// `Dictionary<K, V>.Values` live collection view.
+    DictionaryValues {
+        /// Backing `Dictionary<K, V>` handle.
+        dict: GcRef,
+    },
+}
+
+/// Active deferred LINQ operator enumerator state stored on [`crate::GcHeap`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinqEnumeratorState {
+    /// Active `Where` enumerator.
+    Where {
+        /// Upstream enumerator handle.
+        source_enum: GcRef,
+        /// Filter delegate.
+        predicate: GcRef,
+        /// Whether `predicate` takes `(item, index)`.
+        indexed: bool,
+        /// Current 0-based upstream index.
+        index: i32,
+        /// Most recently matched element.
+        current: ManagedValue,
+        /// Terminal flag.
+        done: bool,
+    },
+    /// Active `Select` enumerator.
+    Select {
+        /// Upstream enumerator handle.
+        source_enum: GcRef,
+        /// Projection delegate.
+        selector: GcRef,
+        /// Whether `selector` takes `(item, index)`.
+        indexed: bool,
+        /// Current 0-based upstream index.
+        index: i32,
+        /// Most recently projected element.
+        current: ManagedValue,
+        /// Terminal flag.
+        done: bool,
+    },
+    /// Active `SelectMany` enumerator.
+    SelectMany {
+        /// Outer upstream enumerator handle.
+        outer_enum: GcRef,
+        /// Active inner enumerator handle, if any.
+        inner_enum: Option<GcRef>,
+        /// Collection selector delegate.
+        collection_selector: GcRef,
+        /// Optional result selector delegate.
+        result_selector: Option<GcRef>,
+        /// Most recent outer element (used when `result_selector` is present).
+        outer_current: ManagedValue,
+        /// Most recently yielded element.
+        current: ManagedValue,
+        /// Terminal flag.
+        done: bool,
+    },
+    /// Active `Take` enumerator.
+    Take {
+        /// Upstream enumerator handle (`None` when `remaining == 0` or disposed).
+        source_enum: Option<GcRef>,
+        /// Remaining elements allowed to be yielded.
+        remaining: usize,
+        /// Most recently yielded element.
+        current: ManagedValue,
+        /// Terminal flag.
+        done: bool,
+    },
+    /// Active `Skip` enumerator.
+    Skip {
+        /// Upstream enumerator handle.
+        source_enum: GcRef,
+        /// Remaining elements to discard before yielding.
+        remaining_to_skip: usize,
+        /// Most recently yielded element.
+        current: ManagedValue,
+        /// Terminal flag.
+        done: bool,
+    },
+    /// Active `Distinct` enumerator.
+    Distinct {
+        /// Upstream enumerator handle.
+        source_enum: GcRef,
+        /// Already-yielded unique elements.
+        seen: Vec<ManagedValue>,
+        /// Most recently yielded element.
+        current: ManagedValue,
+        /// Terminal flag.
+        done: bool,
+    },
+    /// Active `Reverse` enumerator (materializes lazily on first `MoveNext()`).
+    Reverse {
+        /// Upstream `IEnumerable<T>` handle.
+        source: GcRef,
+        /// Reversed element buffer once materialized.
+        buffer: Option<Vec<ManagedValue>>,
+        /// Cursor index inside `buffer`.
+        index: usize,
+        /// Most recently yielded element.
+        current: ManagedValue,
+        /// Terminal flag.
+        done: bool,
+    },
+    /// Active `OrderBy` / `OrderByDescending` enumerator (materializes lazily on first `MoveNext()`).
+    OrderBy {
+        /// Upstream `IEnumerable<T>` handle.
+        source: GcRef,
+        /// Ordered list of `(key_selector_delegate, descending)` sort criteria.
+        keys: Vec<(GcRef, bool)>,
+        /// Stable-sorted element buffer once materialized.
+        buffer: Option<Vec<ManagedValue>>,
+        /// Cursor index inside `buffer`.
+        index: usize,
+        /// Most recently yielded element.
+        current: ManagedValue,
+        /// Terminal flag.
+        done: bool,
+    },
+    /// Active `Concat` enumerator.
+    Concat {
+        /// Active enumerator for the first sequence (`None` once exhausted).
+        first_enum: Option<GcRef>,
+        /// Deferred second `IEnumerable<T>` handle.
+        second_seq: GcRef,
+        /// Active enumerator for the second sequence once opened.
+        second_enum: Option<GcRef>,
+        /// Most recently yielded element.
+        current: ManagedValue,
+        /// Terminal flag.
+        done: bool,
+    },
+}
+
+/// Built-in managed enumerator state stored on [`crate::GcHeap`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnumeratorKind {
+    /// Enumerator over a `HeapObject::List` or `HeapObject::Array`.
+    Collection {
+        /// Backing array or list handle.
+        source: GcRef,
+        /// Next element index to read.
+        index: usize,
+        /// Most recently read element.
+        current: ManagedValue,
+    },
+    /// Enumerator over `HeapObject::Dictionary` yielding `KeyValuePair<K, V>`.
+    Dictionary {
+        /// Backing dictionary handle.
+        dict: GcRef,
+        /// Closed `KeyValuePair<K, V>` runtime [`TypeId`].
+        kvp_type_id: TypeId,
+        /// Next entry index to read.
+        index: usize,
+        /// Most recently allocated `KeyValuePair<K, V>` instance.
+        current: ManagedValue,
+    },
+    /// Enumerator over `Dictionary<K, V>.Keys` or `Dictionary<K, V>.Values`.
+    DictionaryProjection {
+        /// Backing dictionary handle.
+        dict: GcRef,
+        /// `false` for keys, `true` for values.
+        is_values: bool,
+        /// Next entry index to read.
+        index: usize,
+        /// Most recently read key or value.
+        current: ManagedValue,
+    },
+    /// `System.CharEnumerator` / `IEnumerator<char>` over `HeapObject::String`.
+    StringChars {
+        /// Backing string handle.
+        string_ref: GcRef,
+        /// Next UTF-16 code unit index to read.
+        index: usize,
+        /// Most recently read UTF-16 code unit (`ManagedValue::I32`).
+        current: ManagedValue,
+    },
+    /// `Span<T>.Enumerator` / `ReadOnlySpan<T>.Enumerator`.
+    Span {
+        /// Backing storage of the span.
+        backing: SpanBacking,
+        /// Base offset within the backing storage.
+        offset: usize,
+        /// Element count of the span.
+        length: usize,
+        /// Signed cursor (`-1` before first `MoveNext()`).
+        cursor: isize,
+    },
+    /// Streaming `Enumerable.Range(start, count)` enumerator.
+    Range {
+        /// Next integer value to yield.
+        next_val: i32,
+        /// Remaining count to yield.
+        remaining: usize,
+        /// Most recently yielded value (`ManagedValue::I32`).
+        current: ManagedValue,
+    },
+    /// Streaming `Enumerable.Repeat<T>(element, count)` enumerator.
+    Repeat {
+        /// Element to yield on each step.
+        element: ManagedValue,
+        /// Remaining repetitions.
+        remaining: usize,
+        /// Most recently yielded value.
+        current: ManagedValue,
+    },
+    /// `Enumerable.Empty<T>()` enumerator.
+    Empty,
+    /// Deferred `System.Linq.Enumerable` operator enumerator.
+    LinqOperator(Box<LinqEnumeratorState>),
+}
+
 /// Managed object allocated inside [`crate::GcHeap`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HeapObject {
@@ -493,6 +854,37 @@ pub enum HeapObject {
         /// Decoded response body payload.
         body: String,
     },
+    /// Safe, bounds-checked, GC-rooted `System.Span<T>` or `System.ReadOnlySpan<T>` view.
+    Span {
+        /// Closed runtime [`TypeId`] (`Span<T>` or `ReadOnlySpan<T>`).
+        type_id: TypeId,
+        /// `true` for `ReadOnlySpan<T>`, `false` for mutable `Span<T>`.
+        is_readonly: bool,
+        /// Element classification of items addressed by this span.
+        element_kind: ArrayElementKind,
+        /// Backing GC-managed storage (empty, array, or string).
+        backing: SpanBacking,
+        /// Starting element offset inside `backing`.
+        offset: usize,
+        /// Number of accessible elements in this slice.
+        length: usize,
+    },
+    /// Managed built-in or LINQ enumerator (`List<T>.Enumerator`, `Dictionary<K, V>.Enumerator`,
+    /// `CharEnumerator`, `Span<T>.Enumerator`, or deferred `System.Linq` enumerator).
+    Enumerator {
+        /// Concrete runtime [`TypeId`] of this enumerator.
+        type_id: TypeId,
+        /// Active enumerator state machine payload.
+        kind: EnumeratorKind,
+    },
+    /// Deferred `System.Linq.Enumerable` sequence (`IEnumerable<T>` / `IOrderedEnumerable<T>`)
+    /// or `Dictionary<K, V>.KeyCollection` / `ValueCollection`.
+    LinqSequence {
+        /// Concrete runtime [`TypeId`] of this sequence.
+        type_id: TypeId,
+        /// Deferred sequence descriptor.
+        kind: LinqSequenceKind,
+    },
 }
 
 impl HeapObject {
@@ -505,7 +897,10 @@ impl HeapObject {
             | Self::Delegate { type_id, .. }
             | Self::List { type_id, .. }
             | Self::Dictionary { type_id, .. }
-            | Self::Task { type_id, .. } => *type_id,
+            | Self::Task { type_id, .. }
+            | Self::Span { type_id, .. }
+            | Self::Enumerator { type_id, .. }
+            | Self::LinqSequence { type_id, .. } => *type_id,
             Self::Array { .. } => TypeId::ARRAY,
             Self::StringBuilder { .. } => TypeId::STRING_BUILDER,
             Self::RuntimeType { .. } => TypeId::TYPE,

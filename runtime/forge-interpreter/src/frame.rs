@@ -7,6 +7,7 @@ use forge_gc::{GcRef, TypeId};
 use forge_metadata::{ElementType, MetadataToken};
 
 use crate::heap::Value;
+use crate::linq::LinqTask;
 
 /// Action executed by the interpreter when a [`CallFrame`] returns.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,6 +26,9 @@ pub enum FrameCompletion {
     /// `PropertyInfo.GetValue`) into `System.Object` (boxing primitives or pushing `null`
     /// for `void`).
     BoxReflectionReturn(ElementType),
+    /// Resume an active deferred `System.Linq.Enumerable` / `IEnumerable<T>` continuation
+    /// task using this frame's return value.
+    LinqTask(Box<LinqTask>),
 }
 
 /// Active activation record for a single managed method invocation.
@@ -210,7 +214,10 @@ impl CallFrame {
     pub fn collect_roots(&self, out: &mut Vec<GcRef>) {
         for val in self.args.iter().chain(&self.locals).chain(&self.stack) {
             match *val {
-                Value::ObjectRef(r) | Value::FieldRef(r, _) | Value::ArrayElemRef(r, _) => {
+                Value::ObjectRef(r)
+                | Value::FieldRef(r, _)
+                | Value::ArrayElemRef(r, _)
+                | Value::StringCharRef(r, _) => {
                     out.push(r);
                 }
                 _ => {}
@@ -218,6 +225,9 @@ impl CallFrame {
         }
         for catch in &self.active_catches {
             out.push(catch.exception_ref);
+        }
+        if let FrameCompletion::LinqTask(ref task) = self.completion {
+            task.collect_roots(out);
         }
     }
 

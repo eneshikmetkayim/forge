@@ -43,6 +43,7 @@
 
 mod console;
 mod dictionary;
+mod enumerable;
 mod environment;
 mod float;
 mod http;
@@ -54,6 +55,7 @@ mod math;
 mod monitor;
 mod object;
 mod reflection;
+mod span;
 mod string;
 mod string_builder;
 mod task;
@@ -70,12 +72,24 @@ use forge_gc::{ArrayElementKind, GcHeap, GcRef, ManagedValue, TypeId};
 use forge_metadata::{ElementType, MetadataToken, MethodSig};
 use forge_threading::{ManagedThreadId, MonitorTable};
 
+pub use enumerable::{
+    compare_managed_values, dispatch_builtin_enumerator_instance,
+    dispatch_collection_get_enumerator, dispatch_dictionary_get_enumerator,
+    dispatch_dictionary_keys_or_values, dispatch_dictionary_projection_collection,
+    dispatch_enumerable_empty, dispatch_enumerable_range, dispatch_enumerable_repeat,
+    dispatch_kvp_instance, dispatch_kvp_newobj,
+};
 pub use float::{format_f32_invariant, format_f64_invariant};
 pub use http::{dispatch_http_client_instance, dispatch_http_content_instance};
 pub use json::{dispatch_json_deserialize, dispatch_json_serialize};
-pub use object::{default_object_to_string, format_boxed_value};
+pub use object::{default_object_to_string, format_boxed_value, managed_values_equal};
 pub use reflection::{
     dispatch_reflection_instance, dispatch_reflection_static, runtime_type_for_id,
+};
+pub use span::{
+    dispatch_memory_extensions_generic, dispatch_memory_extensions_static,
+    dispatch_span_enumerator_instance, dispatch_span_instance, dispatch_span_newobj,
+    dispatch_span_static,
 };
 pub use task::{
     dispatch_builder_of_t_instance, dispatch_builder_of_t_static, dispatch_task_awaiter_instance,
@@ -100,6 +114,9 @@ pub enum ByRefTarget {
     StaticField(TypeId, usize),
     /// Array element slot on a managed 1D array (`ldelema`).
     ArrayElem(GcRef, usize),
+    /// Read-only UTF-16 character slot inside an immutable `System.String` (returned by
+    /// `ReadOnlySpan<char>.get_Item(int)`).
+    StringChar(GcRef, usize),
 }
 
 /// Evaluation-stack value passed across the `forge-interpreter` <-> `forge-corelib` boundary.
@@ -315,6 +332,7 @@ impl fmt::Display for CoreValue {
             Self::ByRef(ByRefTarget::Field(obj, slot)) => write!(f, "&field({obj}#{slot})"),
             Self::ByRef(ByRefTarget::StaticField(ty, slot)) => write!(f, "&sfield({ty}#{slot})"),
             Self::ByRef(ByRefTarget::ArrayElem(arr, idx)) => write!(f, "&elem({arr}[{idx}])"),
+            Self::ByRef(ByRefTarget::StringChar(s, idx)) => write!(f, "&char({s}[{idx}])"),
         }
     }
 }
@@ -474,6 +492,20 @@ impl CoreLibContext<'_> {
                 let (_, mv) = self.heap.get_array_element(arr_ref, idx)?;
                 Ok(CoreValue::from_managed(mv))
             }
+            ByRefTarget::StringChar(str_ref, idx) => {
+                let unit = self
+                    .heap
+                    .get_string(str_ref)?
+                    .encode_utf16()
+                    .nth(idx)
+                    .ok_or_else(|| {
+                        ForgeError::runtime(
+                            542,
+                            format!("string char ref index {idx} out of bounds"),
+                        )
+                    })?;
+                Ok(CoreValue::I32(i32::from(unit)))
+            }
         }
     }
 
@@ -519,6 +551,10 @@ impl CoreLibContext<'_> {
                 let mv = value.into_managed(&elem_ty)?;
                 self.heap.set_array_element(arr_ref, idx, mv)
             }
+            ByRefTarget::StringChar(_, _) => Err(ForgeError::runtime(
+                509,
+                "cannot mutate immutable System.String via ReadOnlySpan<char> reference",
+            )),
         }
     }
 }
@@ -533,7 +569,9 @@ pub(crate) fn collect_roots(receiver: Option<CoreValue>, args: &[CoreValue]) -> 
     let mut roots = Vec::with_capacity(args.len() + usize::from(receiver.is_some()));
     if let Some(
         CoreValue::ObjectRef(r)
-        | CoreValue::ByRef(ByRefTarget::Field(r, _) | ByRefTarget::ArrayElem(r, _)),
+        | CoreValue::ByRef(
+            ByRefTarget::Field(r, _) | ByRefTarget::ArrayElem(r, _) | ByRefTarget::StringChar(r, _),
+        ),
     ) = receiver
     {
         roots.push(r);
@@ -541,7 +579,11 @@ pub(crate) fn collect_roots(receiver: Option<CoreValue>, args: &[CoreValue]) -> 
     for arg in args {
         match *arg {
             CoreValue::ObjectRef(r)
-            | CoreValue::ByRef(ByRefTarget::Field(r, _) | ByRefTarget::ArrayElem(r, _)) => {
+            | CoreValue::ByRef(
+                ByRefTarget::Field(r, _)
+                | ByRefTarget::ArrayElem(r, _)
+                | ByRefTarget::StringChar(r, _),
+            ) => {
                 roots.push(r);
             }
             _ => {}
@@ -653,6 +695,9 @@ pub fn dispatch_instance_method(
     }
     match (namespace, type_name) {
         ("System", "String") => string::dispatch_instance(ctx, method_name, sig, receiver, args),
+        ("System", "CharEnumerator") => {
+            dispatch_builtin_enumerator_instance(ctx, method_name, sig, receiver)
+        }
         ("System.Text", "StringBuilder") => {
             string_builder::dispatch_instance(ctx, method_name, sig, receiver, args)
         }
