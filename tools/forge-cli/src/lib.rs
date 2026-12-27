@@ -21,7 +21,7 @@
 //!   and managed `.NET` (`dotnet test`) test execution with structured summaries.
 //! - `forge check [--path <dir>] [--json]` — auto-detected formatting/lint verification
 //!   (`cargo fmt --check` + `cargo clippy --all-targets -- -D warnings`, or `dotnet build --no-incremental --warnaserror`).
-//! - `forge bench [--smoke] [--filter <pattern>] [--warmup <n>] [--iterations <n>] [--json]` —
+//! - `forge bench [--smoke] [--filter <substring>] [--warmup <n>] [--iterations <n>] [--json]` —
 //!   reproducible `ForgeCLR` Tier 0 vs Tier 1 vs Tier 2 x64 JIT benchmark execution via `forge-bench`.
 //! - `forge pack [--binary <path>] [--output-dir <dir>] [--name <bundle>] [--version <semver>] [--license-file <path>] [--third-party-notices <path>] [--msix-publisher <pub>] [--msix-name <id>] [--json]` —
 //!   deterministic release bundle staging, sealing, and self-verification via `forge-pack`.

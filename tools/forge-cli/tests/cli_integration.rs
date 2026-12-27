@@ -350,28 +350,39 @@ fn cli_native_service_and_native_web_compile_offline() -> Result<(), Box<dyn Err
     assert!(svc_main_rs.contains("format_json_log_line"));
     verify_offline_cargo_check(&svc_dir, &repo_root, &shared_target)?;
 
-    // 2. native-web
+    // 2. native-web (including `--template native-web` form)
     let web_dir = tmp.path().join("demo-web");
     let web_dir_str = web_dir.to_string_lossy().into_owned();
     let web_out = run_forge(&[
         "new",
+        "--template",
         "native-web",
         &web_dir_str,
         "--forge-root",
         &repo_root_str,
         "--json",
     ])?;
-    assert_success("forge new native-web", &web_out);
+    assert_success("forge new --template native-web", &web_out);
     let web_report: ScaffoldReport = serde_json::from_slice(&web_out.stdout)?;
     assert_eq!(web_report.template, "native-web");
     assert_eq!(web_report.execution_plane, ExecutionPlane::RustNative);
     assert_eq!(web_report.project_name, "demo-web");
 
     let web_main_rs = fs::read_to_string(web_dir.join("src").join("main.rs"))?;
+    assert!(web_main_rs.contains("ObservabilityMiddleware"));
+    assert!(web_main_rs.contains("ObservabilityState"));
+    assert!(web_main_rs.contains("DEFAULT_METRICS_PATH"));
+    assert!(web_main_rs.contains("mount_metrics_endpoint"));
+    assert!(web_main_rs.contains("RequestIdMiddleware"));
+    assert!(web_main_rs.contains("CompressionMiddleware"));
+    assert!(web_main_rs.contains("with_gzip(true)"));
     assert!(web_main_rs.contains("HealthRegistry"));
     assert!(web_main_rs.contains("add_health_probes"));
     assert!(web_main_rs.contains("HEALTH_LIVE_PATH"));
     assert!(web_main_rs.contains("HEALTH_READY_PATH"));
+    assert!(web_main_rs.contains("/metrics"));
+    assert!(web_main_rs.contains("/health/live"));
+    assert!(web_main_rs.contains("/health/ready"));
     assert!(web_main_rs.contains("CorsPolicy"));
     assert!(web_main_rs.contains("with_cors"));
     verify_offline_cargo_check(&web_dir, &repo_root, &shared_target)?;
@@ -622,9 +633,31 @@ fn cli_help_and_unknown_project_errors_for_build_and_test() -> Result<(), Box<dy
     assert_success("forge bench --help", &bench_help);
     let bench_help_text = String::from_utf8_lossy(&bench_help.stdout);
     assert!(bench_help_text.contains("--smoke"));
-    assert!(bench_help_text.contains("--filter"));
-    assert!(bench_help_text.contains("--warmup"));
-    assert!(bench_help_text.contains("--iterations"));
+    assert!(bench_help_text.contains("--filter <substring>"));
+    assert!(bench_help_text.contains("--warmup <n>"));
+    assert!(bench_help_text.contains("--iterations <n>"));
+    assert!(bench_help_text.contains("--json"));
+
+    // Invalid `forge bench` CLI arguments surface clean structured tooling errors.
+    for bad_args in [
+        &["bench", "--iterations", "0"][..],
+        &["bench", "--warmup", "not_a_number"][..],
+        &["bench", "--filter", "   "][..],
+        &["bench", "--unknown-flag"][..],
+    ] {
+        let bad_bench = run_forge(bad_args)?;
+        assert!(
+            !bad_bench.status.success(),
+            "expected failure for `forge {}`",
+            bad_args.join(" ")
+        );
+        assert!(
+            String::from_utf8_lossy(&bad_bench.stderr).contains("FORGE-TOOL-"),
+            "expected structured FORGE-TOOL- error for `forge {}`, got:\n{}",
+            bad_args.join(" "),
+            String::from_utf8_lossy(&bad_bench.stderr)
+        );
+    }
 
     let pack_help = run_forge(&["help", "pack"])?;
     assert_success("forge help pack", &pack_help);
@@ -878,6 +911,8 @@ fn cli_bench_smoke_forwards_structured_release_results() -> Result<(), Box<dyn E
         .ok_or("expected kernels array in forge-bench JSON")?;
     assert_eq!(kernels.len(), 1);
     assert_eq!(kernels[0]["name"], "fib_iter");
+    assert!(kernels[0]["tier2_bounds_checks_eliminated"].is_u64());
+    assert!(kernels[0]["tier2_cse_eliminated"].is_u64());
     Ok(())
 }
 
