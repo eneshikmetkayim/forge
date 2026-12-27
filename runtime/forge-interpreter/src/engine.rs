@@ -12,14 +12,16 @@ use forge_corelib::{
     ByRefTarget, CoreLibContext, CoreLibHost, CoreLibOutcome, CoreValue, ForgeBigInt, ForgeDecimal,
     HashSetBulkOp, MAX_DATEONLY_DAY_NUMBER, MAX_DATETIME_TICKS, MAX_TIMEONLY_TICKS,
     MIN_DATEONLY_DAY_NUMBER, MIN_DATETIME_TICKS, MIN_TIMEONLY_TICKS, STOPWATCH_FREQUENCY,
-    UNIX_EPOCH_TICKS, apply_alignment, default_object_to_string as corelib_default_to_string,
-    dispatch_array_pool_instance, dispatch_array_segment_instance, dispatch_array_segment_newobj,
-    dispatch_array_segment_static, dispatch_builder_of_t_instance, dispatch_builder_of_t_static,
+    SortedSetBulkOp, UNIX_EPOCH_TICKS, apply_alignment, compare_managed_values_with_comparer,
+    default_object_to_string as corelib_default_to_string, dispatch_array_pool_instance,
+    dispatch_array_segment_instance, dispatch_array_segment_newobj, dispatch_array_segment_static,
+    dispatch_builder_of_t_instance, dispatch_builder_of_t_static,
     dispatch_builtin_enumerator_instance, dispatch_collection_get_enumerator,
-    dispatch_compression_stream_newobj, dispatch_concurrent_dict_get_enumerator,
-    dispatch_concurrent_dict_keys_or_values, dispatch_concurrent_dict_method,
-    dispatch_concurrent_dict_newobj, dispatch_dictionary_get_enumerator,
-    dispatch_dictionary_keys_or_values, dispatch_dictionary_method, dispatch_dictionary_newobj,
+    dispatch_comparer_instance, dispatch_comparer_static, dispatch_compression_stream_newobj,
+    dispatch_concurrent_dict_get_enumerator, dispatch_concurrent_dict_keys_or_values,
+    dispatch_concurrent_dict_method, dispatch_concurrent_dict_newobj,
+    dispatch_dictionary_get_enumerator, dispatch_dictionary_keys_or_values,
+    dispatch_dictionary_method, dispatch_dictionary_newobj,
     dispatch_dictionary_projection_collection, dispatch_enum_generic_static,
     dispatch_enumerable_empty, dispatch_enumerable_range, dispatch_enumerable_repeat,
     dispatch_equality_comparer, dispatch_hash_set_method, dispatch_hash_set_newobj,
@@ -30,21 +32,25 @@ use forge_corelib::{
     dispatch_immutable_list_builder_instance, dispatch_immutable_list_instance,
     dispatch_immutable_list_static_generic, dispatch_instance_method,
     dispatch_interpolated_append_generic, dispatch_json_deserialize, dispatch_json_serialize,
-    dispatch_kvp_instance, dispatch_kvp_newobj, dispatch_list_method, dispatch_list_newobj,
+    dispatch_kvp_instance, dispatch_kvp_newobj, dispatch_linked_list_get_enumerator,
+    dispatch_linked_list_method, dispatch_linked_list_newobj, dispatch_linked_list_node_method,
+    dispatch_linked_list_node_newobj, dispatch_list_method, dispatch_list_newobj,
     dispatch_memory_extensions_generic, dispatch_memory_extensions_static,
     dispatch_memory_instance, dispatch_memory_newobj, dispatch_memory_static, dispatch_newobj,
     dispatch_nullable_helper_generic, dispatch_nullable_instance, dispatch_nullable_newobj,
     dispatch_nullable_static, dispatch_priority_queue_method, dispatch_priority_queue_newobj,
     dispatch_queue_method, dispatch_queue_newobj, dispatch_range_instance,
     dispatch_reflection_instance, dispatch_reflection_static,
-    dispatch_runtime_helpers_get_sub_array, dispatch_span_enumerator_instance,
-    dispatch_span_instance, dispatch_span_newobj, dispatch_span_static, dispatch_stack_method,
-    dispatch_stack_newobj, dispatch_static_method, dispatch_string_comparer_instance,
-    dispatch_task_awaiter_instance, dispatch_task_generic_static, dispatch_task_of_t_instance,
-    dispatch_value_task_of_t_ctor, dispatch_value_tuple2_instance, dispatch_value_tuple2_newobj,
-    dispose_managed_stream_object, dispose_utf8_json_writer, find_concurrent_dict_key,
-    format_boxed_value, format_dateonly, format_datetime, format_datetime_offset, format_guid,
-    format_timeonly, format_timespan, inspect_cancellation_token, managed_value_hash_code,
+    dispatch_runtime_helpers_get_sub_array, dispatch_sorted_dict_method,
+    dispatch_sorted_dict_newobj, dispatch_sorted_set_method, dispatch_sorted_set_newobj,
+    dispatch_span_enumerator_instance, dispatch_span_instance, dispatch_span_newobj,
+    dispatch_span_static, dispatch_stack_method, dispatch_stack_newobj, dispatch_static_method,
+    dispatch_string_comparer_instance, dispatch_task_awaiter_instance,
+    dispatch_task_generic_static, dispatch_task_of_t_instance, dispatch_value_task_of_t_ctor,
+    dispatch_value_tuple2_instance, dispatch_value_tuple2_newobj, dispose_managed_stream_object,
+    dispose_utf8_json_writer, dispose_zip_archive, find_concurrent_dict_key, format_boxed_value,
+    format_dateonly, format_datetime, format_datetime_offset, format_guid, format_timeonly,
+    format_timespan, inspect_cancellation_token, is_builtin_comparer, managed_value_hash_code,
     managed_values_equal_with_types,
 };
 use forge_cts::{
@@ -59,8 +65,8 @@ use forge_eh::{
 use forge_foundation::{ForgeError, Result};
 use forge_gc::{
     ArrayElementKind, CompressionStreamKind, EnumeratorKind, GcCycleReport, GcHeap, GcRef, GcStats,
-    HeapObject, LinqEnumeratorState, LinqSequenceKind, ManagedValue, MethodHandle, TaskState,
-    TypeId,
+    HeapObject, LazyState, LinqEnumeratorState, LinqSequenceKind, ManagedValue, MethodHandle,
+    TaskState, TypeId,
 };
 use forge_interop::{
     PInvokeArg, PInvokeCharSet as InteropCharSet, PInvokeDispatcher, PInvokeError,
@@ -168,6 +174,7 @@ struct SharedRuntimeState {
     when_any_waiters: HashMap<GcRef, Vec<GcRef>>,
     thread_objects: HashMap<ManagedThreadId, GcRef>,
     cctor_owners: HashMap<TypeId, ManagedThreadId>,
+    lazy_owners: HashMap<GcRef, ManagedThreadId>,
     active_worker_threads: usize,
     pinned_worker_roots: HashMap<ManagedThreadId, Vec<GcRef>>,
     uncaught_thread_exceptions: Vec<GcRef>,
@@ -196,6 +203,7 @@ impl SharedRuntimeState {
             when_any_waiters: HashMap::new(),
             thread_objects: HashMap::new(),
             cctor_owners: HashMap::new(),
+            lazy_owners: HashMap::new(),
             active_worker_threads: 0,
             pinned_worker_roots: HashMap::new(),
             uncaught_thread_exceptions: Vec::new(),
@@ -299,6 +307,20 @@ impl SharedRuntimeState {
             self.cctor_owners.remove(&ty);
             self.statics.mark_cctor_initialized(ty);
             threads.mark_cctor_initialized(ty);
+        }
+        let owned_lazies: Vec<GcRef> = self
+            .lazy_owners
+            .iter()
+            .filter_map(|(&lazy_ref, &owner)| (owner == tid).then_some(lazy_ref))
+            .collect();
+        for lazy_ref in owned_lazies {
+            self.lazy_owners.remove(&lazy_ref);
+            if let Ok(HeapObject::Lazy { state, .. }) = self.heap.get_mut(lazy_ref)
+                && *state == LazyState::Initializing
+            {
+                *state = LazyState::Uninitialized;
+            }
+            threads.complete_lazy(lazy_ref);
         }
     }
 }
@@ -1511,6 +1533,14 @@ where
             }
             BlockingAction::WaitCctor { type_id, rewind_pc } => {
                 self.threads.wait_cctor(type_id);
+                current_frame_mut(&mut self.call_stack)?.set_pc(rewind_pc);
+                Ok(())
+            }
+            BlockingAction::WaitLazy {
+                lazy_ref,
+                rewind_pc,
+            } => {
+                self.threads.wait_lazy(lazy_ref);
                 current_frame_mut(&mut self.call_stack)?.set_pc(rewind_pc);
                 Ok(())
             }
@@ -3276,6 +3306,190 @@ impl<'a, 'b> StepExec<'a, 'b> {
                             if self.apply_corelib_outcome(call_stack, outcome)? {
                                 return Ok(());
                             }
+                        }
+
+                        if self.state.types.get(owner_type_id)?.generic_def
+                            == Some(TypeId::SORTED_DICTIONARY)
+                            && member_ref.name == ".ctor"
+                        {
+                            let core_args = pop_core_args(call_stack, sig.params.len())?;
+                            let outcome = self.run_corelib(call_stack, |ctx| {
+                                dispatch_sorted_dict_newobj(ctx, owner_type_id, &sig, &core_args)
+                            })?;
+                            if self.apply_corelib_outcome(call_stack, outcome)? {
+                                return Ok(());
+                            }
+                        }
+
+                        if self.state.types.get(owner_type_id)?.generic_def
+                            == Some(TypeId::SORTED_SET)
+                            && member_ref.name == ".ctor"
+                        {
+                            let elem_ty = self
+                                .state
+                                .types
+                                .get(owner_type_id)?
+                                .generic_type_args
+                                .first()
+                                .cloned()
+                                .unwrap_or(ElementType::Object);
+                            let elem_kind = self.element_type_to_array_kind(&elem_ty)?;
+                            let first_is_enumerable = matches!(
+                                sig.params.first(),
+                                Some(ElementType::GenericInst { generic_type, .. })
+                                    if self
+                                        .state
+                                        .types
+                                        .resolve_type_token_in_assemblies(asm_idx, *generic_type, self.metadatas)
+                                        .ok()
+                                        == Some(TypeId::IENUMERABLE_OF_T)
+                            );
+                            if first_is_enumerable && matches!(sig.params.len(), 1 | 2) {
+                                let (seq_val, comparer_opt) = if sig.params.len() == 2 {
+                                    let caller = current_frame_mut(call_stack)?;
+                                    let cmp_val = caller.pop()?;
+                                    let seq = caller.pop()?;
+                                    let cmp = match cmp_val {
+                                        Value::ObjectRef(r) => Some(r),
+                                        _ => None,
+                                    };
+                                    (seq, cmp)
+                                } else {
+                                    (current_frame_mut(call_stack)?.pop()?, None)
+                                };
+                                let Value::ObjectRef(seq_ref) = seq_val else {
+                                    return self.throw_builtin_with_message(
+                                        call_stack,
+                                        BuiltInExceptionKind::ArgumentNullException,
+                                        Some("Value cannot be null. (Parameter 'collection')"),
+                                    );
+                                };
+                                let task = LinqTask::with_root(LinqCont::TerminalStart {
+                                    state: TerminalState::ToSortedSet {
+                                        set_type_id: owner_type_id,
+                                        elem_type: elem_ty,
+                                        elem_kind,
+                                        comparer: comparer_opt,
+                                        items: Vec::new(),
+                                    },
+                                });
+                                let _ = self.drive_linq_continuation(
+                                    call_stack,
+                                    task,
+                                    DriveStart::GetEnumerator(seq_ref),
+                                )?;
+                                return Ok(());
+                            }
+                            let core_args = pop_core_args(call_stack, sig.params.len())?;
+                            let outcome = self.run_corelib(call_stack, |ctx| {
+                                dispatch_sorted_set_newobj(
+                                    ctx,
+                                    owner_type_id,
+                                    elem_kind,
+                                    &sig,
+                                    &core_args,
+                                )
+                            })?;
+                            if self.apply_corelib_outcome(call_stack, outcome)? {
+                                return Ok(());
+                            }
+                        }
+
+                        if self.state.types.get(owner_type_id)?.generic_def
+                            == Some(TypeId::LINKED_LIST)
+                            && member_ref.name == ".ctor"
+                        {
+                            let elem_ty = self
+                                .state
+                                .types
+                                .get(owner_type_id)?
+                                .generic_type_args
+                                .first()
+                                .cloned()
+                                .unwrap_or(ElementType::Object);
+                            let elem_kind = self.element_type_to_array_kind(&elem_ty)?;
+                            let node_type_id = self
+                                .state
+                                .types
+                                .instantiate_generic_type_by_id_in_assemblies(
+                                    TypeId::LINKED_LIST_NODE,
+                                    vec![elem_ty.clone()],
+                                    self.metadatas,
+                                )?;
+                            if matches!(sig.params.as_slice(), [ElementType::GenericInst { .. }]) {
+                                let seq_val = current_frame_mut(call_stack)?.pop()?;
+                                let Value::ObjectRef(seq_ref) = seq_val else {
+                                    return self.throw_builtin_with_message(
+                                        call_stack,
+                                        BuiltInExceptionKind::ArgumentNullException,
+                                        Some("Value cannot be null. (Parameter 'collection')"),
+                                    );
+                                };
+                                let task = LinqTask::with_root(LinqCont::TerminalStart {
+                                    state: TerminalState::ToLinkedList {
+                                        list_type_id: owner_type_id,
+                                        node_type_id,
+                                        elem_type: elem_ty,
+                                        elem_kind,
+                                        items: Vec::new(),
+                                    },
+                                });
+                                let _ = self.drive_linq_continuation(
+                                    call_stack,
+                                    task,
+                                    DriveStart::GetEnumerator(seq_ref),
+                                )?;
+                                return Ok(());
+                            }
+                            let core_args = pop_core_args(call_stack, sig.params.len())?;
+                            let outcome = self.run_corelib(call_stack, |ctx| {
+                                dispatch_linked_list_newobj(
+                                    ctx,
+                                    owner_type_id,
+                                    node_type_id,
+                                    elem_kind,
+                                    &sig,
+                                    &core_args,
+                                )
+                            })?;
+                            if self.apply_corelib_outcome(call_stack, outcome)? {
+                                return Ok(());
+                            }
+                        }
+
+                        if self.state.types.get(owner_type_id)?.generic_def
+                            == Some(TypeId::LINKED_LIST_NODE)
+                            && member_ref.name == ".ctor"
+                        {
+                            let elem_ty = self
+                                .state
+                                .types
+                                .get(owner_type_id)?
+                                .generic_type_args
+                                .first()
+                                .cloned()
+                                .unwrap_or(ElementType::Object);
+                            let core_args = pop_core_args(call_stack, sig.params.len())?;
+                            let outcome = self.run_corelib(call_stack, |ctx| {
+                                dispatch_linked_list_node_newobj(
+                                    ctx,
+                                    owner_type_id,
+                                    &elem_ty,
+                                    &sig,
+                                    &core_args,
+                                )
+                            })?;
+                            if self.apply_corelib_outcome(call_stack, outcome)? {
+                                return Ok(());
+                            }
+                        }
+
+                        if self.state.types.get(owner_type_id)?.generic_def
+                            == Some(TypeId::LAZY_OF_T)
+                            && member_ref.name == ".ctor"
+                        {
+                            self.execute_lazy_newobj(call_stack, asm_idx, owner_type_id, &sig)?;
+                            return Ok(());
                         }
 
                         if matches!(
@@ -6930,6 +7144,69 @@ impl<'a, 'b> StepExec<'a, 'b> {
             FrameCompletion::ConcurrentDictOp(task) => {
                 return self.complete_concurrent_dict_op(call_stack, *task, return_value);
             }
+            FrameCompletion::LazyInit {
+                lazy_ref,
+                elem_type,
+            } => {
+                let produced = match return_value {
+                    Some(v) => v.into_managed(&elem_type)?,
+                    None => default_value_for_element_type(&elem_type),
+                };
+                let final_val = match self.state.heap.get_mut(lazy_ref)? {
+                    HeapObject::Lazy {
+                        state,
+                        value_factory,
+                        value,
+                        ..
+                    } => {
+                        if *state != LazyState::Created {
+                            *state = LazyState::Created;
+                            *value = produced;
+                            *value_factory = None;
+                        }
+                        *value
+                    }
+                    _ => produced,
+                };
+                self.state.lazy_owners.remove(&lazy_ref);
+                self.threads.complete_lazy(lazy_ref);
+                let out_val = Value::from_managed(final_val);
+                if let Some(caller) = call_stack.last_mut() {
+                    caller.push(out_val)?;
+                    return Ok(StepOutcome::Continue);
+                }
+                return Ok(StepOutcome::Returned(Some(out_val)));
+            }
+            FrameCompletion::LazyDefaultCtor {
+                lazy_ref,
+                instance_ref,
+            } => {
+                let produced = ManagedValue::Object(instance_ref);
+                let final_val = match self.state.heap.get_mut(lazy_ref)? {
+                    HeapObject::Lazy {
+                        state,
+                        value_factory,
+                        value,
+                        ..
+                    } => {
+                        if *state != LazyState::Created {
+                            *state = LazyState::Created;
+                            *value = produced;
+                            *value_factory = None;
+                        }
+                        *value
+                    }
+                    _ => produced,
+                };
+                self.state.lazy_owners.remove(&lazy_ref);
+                self.threads.complete_lazy(lazy_ref);
+                let out_val = Value::from_managed(final_val);
+                if let Some(caller) = call_stack.last_mut() {
+                    caller.push(out_val)?;
+                    return Ok(StepOutcome::Continue);
+                }
+                return Ok(StepOutcome::Returned(Some(out_val)));
+            }
             FrameCompletion::Normal => {}
         }
 
@@ -7546,6 +7823,347 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 }
             }
 
+            if self.state.types.get(owner_type_id)?.generic_def == Some(TypeId::COMPARER_OF_T) {
+                let elem_ty = self
+                    .state
+                    .types
+                    .get(owner_type_id)?
+                    .generic_type_args
+                    .first()
+                    .cloned()
+                    .unwrap_or(ElementType::Object);
+                if sig.has_this {
+                    let (receiver, core_args) =
+                        pop_core_receiver_and_args(call_stack, sig.params.len())?;
+                    if member_ref.name == "Compare"
+                        && sig.params.len() == 2
+                        && let CoreValue::ObjectRef(cmp_ref) = receiver
+                        && !is_builtin_comparer(&self.state.heap, Some(cmp_ref))
+                    {
+                        let lhs = core_args[0].into_managed(&elem_ty)?;
+                        let rhs = core_args[1].into_managed(&elem_ty)?;
+                        if let Some(ord) = self.compare_with_custom_comparer_or_throw(
+                            call_stack,
+                            Some(cmp_ref),
+                            lhs,
+                            rhs,
+                        )? {
+                            let code = match ord {
+                                core::cmp::Ordering::Less => -1,
+                                core::cmp::Ordering::Equal => 0,
+                                core::cmp::Ordering::Greater => 1,
+                            };
+                            current_frame_mut(call_stack)?.push(Value::I32(code))?;
+                        }
+                        return Ok(());
+                    }
+                    let outcome = self.run_corelib(call_stack, |ctx| {
+                        dispatch_comparer_instance(
+                            ctx,
+                            &elem_ty,
+                            member_ref.name,
+                            &sig,
+                            receiver,
+                            &core_args,
+                        )
+                    })?;
+                    if self.apply_corelib_outcome(call_stack, outcome)? {
+                        return Ok(());
+                    }
+                } else {
+                    let core_args = pop_core_args(call_stack, sig.params.len())?;
+                    let outcome = self.run_corelib(call_stack, |ctx| {
+                        dispatch_comparer_static(
+                            ctx,
+                            owner_type_id,
+                            member_ref.name,
+                            &sig,
+                            &core_args,
+                        )
+                    })?;
+                    if self.apply_corelib_outcome(call_stack, outcome)? {
+                        return Ok(());
+                    }
+                }
+            }
+
+            if self.state.types.get(owner_type_id)?.generic_def == Some(TypeId::SORTED_DICTIONARY) {
+                let (key_ty, val_ty) = {
+                    let gargs = &self.state.types.get(owner_type_id)?.generic_type_args;
+                    (
+                        gargs.first().cloned().unwrap_or(ElementType::Object),
+                        gargs.get(1).cloned().unwrap_or(ElementType::Object),
+                    )
+                };
+                if member_ref.name == "GetEnumerator" && sig.params.is_empty() {
+                    let enum_type_id = self
+                        .state
+                        .types
+                        .instantiate_generic_type_by_id_in_assemblies(
+                            TypeId::SORTED_DICTIONARY_ENUMERATOR,
+                            vec![key_ty.clone(), val_ty.clone()],
+                            self.metadatas,
+                        )?;
+                    let kvp_type_id = self
+                        .state
+                        .types
+                        .instantiate_generic_type_by_id_in_assemblies(
+                            TypeId::KEY_VALUE_PAIR,
+                            vec![key_ty.clone(), val_ty.clone()],
+                            self.metadatas,
+                        )?;
+                    let (receiver, _) = pop_core_receiver_and_args(call_stack, 0)?;
+                    let outcome = self.run_corelib(call_stack, |ctx| {
+                        dispatch_dictionary_get_enumerator(ctx, enum_type_id, kvp_type_id, receiver)
+                    })?;
+                    if self.apply_corelib_outcome(call_stack, outcome)? {
+                        return Ok(());
+                    }
+                }
+                if matches!(member_ref.name, "get_Keys" | "get_Values") && sig.params.is_empty() {
+                    let is_values = member_ref.name == "get_Values";
+                    let coll_def = if is_values {
+                        TypeId::SORTED_DICTIONARY_VALUE_COLLECTION
+                    } else {
+                        TypeId::SORTED_DICTIONARY_KEY_COLLECTION
+                    };
+                    let coll_type_id = self
+                        .state
+                        .types
+                        .instantiate_generic_type_by_id_in_assemblies(
+                            coll_def,
+                            vec![key_ty.clone(), val_ty.clone()],
+                            self.metadatas,
+                        )?;
+                    let (receiver, _) = pop_core_receiver_and_args(call_stack, 0)?;
+                    let outcome = self.run_corelib(call_stack, |ctx| {
+                        dispatch_dictionary_keys_or_values(ctx, coll_type_id, is_values, receiver)
+                    })?;
+                    if self.apply_corelib_outcome(call_stack, outcome)? {
+                        return Ok(());
+                    }
+                }
+                let (receiver, core_args) =
+                    pop_core_receiver_and_args(call_stack, sig.params.len())?;
+                if let CoreValue::ObjectRef(dict_ref) = receiver
+                    && let Ok((_, cmp, _)) = self.state.heap.sorted_dictionary_info(dict_ref)
+                    && !is_builtin_comparer(&self.state.heap, cmp)
+                    && self.try_dispatch_sorted_dict_custom_comparer(
+                        call_stack,
+                        dict_ref,
+                        cmp,
+                        member_ref.name,
+                        &key_ty,
+                        &val_ty,
+                        &sig,
+                        &core_args,
+                    )?
+                {
+                    return Ok(());
+                }
+                let outcome = self.run_corelib(call_stack, |ctx| {
+                    dispatch_sorted_dict_method(
+                        ctx,
+                        member_ref.name,
+                        &key_ty,
+                        &val_ty,
+                        &sig,
+                        receiver,
+                        &core_args,
+                    )
+                })?;
+                if self.apply_corelib_outcome(call_stack, outcome)? {
+                    return Ok(());
+                }
+            }
+
+            if self.state.types.get(owner_type_id)?.generic_def == Some(TypeId::SORTED_SET) {
+                let elem_ty = self
+                    .state
+                    .types
+                    .get(owner_type_id)?
+                    .generic_type_args
+                    .first()
+                    .cloned()
+                    .unwrap_or(ElementType::Object);
+                if member_ref.name == "GetEnumerator" && sig.params.is_empty() {
+                    let enum_type_id = self
+                        .state
+                        .types
+                        .instantiate_generic_type_by_id_in_assemblies(
+                            TypeId::SORTED_SET_ENUMERATOR,
+                            vec![elem_ty.clone()],
+                            self.metadatas,
+                        )?;
+                    let (receiver, _) = pop_core_receiver_and_args(call_stack, 0)?;
+                    let outcome = self.run_corelib(call_stack, |ctx| {
+                        dispatch_collection_get_enumerator(ctx, enum_type_id, &elem_ty, receiver)
+                    })?;
+                    if self.apply_corelib_outcome(call_stack, outcome)? {
+                        return Ok(());
+                    }
+                }
+                if sig.params.len() == 1
+                    && let Some(bulk_op) = match member_ref.name {
+                        "UnionWith" => Some(SortedSetBulkOp::UnionWith),
+                        "IntersectWith" => Some(SortedSetBulkOp::IntersectWith),
+                        "ExceptWith" => Some(SortedSetBulkOp::ExceptWith),
+                        "SymmetricExceptWith" => Some(SortedSetBulkOp::SymmetricExceptWith),
+                        "IsSubsetOf" => Some(SortedSetBulkOp::IsSubsetOf),
+                        "IsSupersetOf" => Some(SortedSetBulkOp::IsSupersetOf),
+                        "IsProperSubsetOf" => Some(SortedSetBulkOp::IsProperSubsetOf),
+                        "IsProperSupersetOf" => Some(SortedSetBulkOp::IsProperSupersetOf),
+                        "Overlaps" => Some(SortedSetBulkOp::Overlaps),
+                        "SetEquals" => Some(SortedSetBulkOp::SetEquals),
+                        _ => None,
+                    }
+                {
+                    let (recv_val, other_val) = {
+                        let caller = current_frame_mut(call_stack)?;
+                        let other = caller.pop()?;
+                        let recv = caller.pop()?;
+                        (recv, other)
+                    };
+                    let Some(set_ref) =
+                        self.expect_non_null_or_throw(call_stack, recv_val, member_ref.name)?
+                    else {
+                        return Ok(());
+                    };
+                    let Value::ObjectRef(other_ref) = other_val else {
+                        return self.throw_builtin_with_message(
+                            call_stack,
+                            BuiltInExceptionKind::ArgumentNullException,
+                            Some("Value cannot be null. (Parameter 'other')"),
+                        );
+                    };
+                    let task = LinqTask::with_root(LinqCont::TerminalStart {
+                        state: TerminalState::SortedSetOp {
+                            set_ref,
+                            op: bulk_op,
+                            elem_type: elem_ty,
+                            items: Vec::new(),
+                        },
+                    });
+                    let _ = self.drive_linq_continuation(
+                        call_stack,
+                        task,
+                        DriveStart::GetEnumerator(other_ref),
+                    )?;
+                    return Ok(());
+                }
+                let (receiver, core_args) =
+                    pop_core_receiver_and_args(call_stack, sig.params.len())?;
+                if let CoreValue::ObjectRef(set_ref) = receiver
+                    && let Ok((_, _, cmp, _)) = self.state.heap.sorted_set_info(set_ref)
+                    && !is_builtin_comparer(&self.state.heap, cmp)
+                    && self.try_dispatch_sorted_set_custom_comparer(
+                        call_stack,
+                        set_ref,
+                        cmp,
+                        member_ref.name,
+                        &elem_ty,
+                        &sig,
+                        &core_args,
+                    )?
+                {
+                    return Ok(());
+                }
+                let outcome = self.run_corelib(call_stack, |ctx| {
+                    dispatch_sorted_set_method(
+                        ctx,
+                        member_ref.name,
+                        &elem_ty,
+                        &sig,
+                        receiver,
+                        &core_args,
+                    )
+                })?;
+                if self.apply_corelib_outcome(call_stack, outcome)? {
+                    return Ok(());
+                }
+            }
+
+            if self.state.types.get(owner_type_id)?.generic_def == Some(TypeId::LINKED_LIST) {
+                let elem_ty = self
+                    .state
+                    .types
+                    .get(owner_type_id)?
+                    .generic_type_args
+                    .first()
+                    .cloned()
+                    .unwrap_or(ElementType::Object);
+                if member_ref.name == "GetEnumerator" && sig.params.is_empty() {
+                    let enum_type_id = self
+                        .state
+                        .types
+                        .instantiate_generic_type_by_id_in_assemblies(
+                            TypeId::LINKED_LIST_ENUMERATOR,
+                            vec![elem_ty.clone()],
+                            self.metadatas,
+                        )?;
+                    let (receiver, _) = pop_core_receiver_and_args(call_stack, 0)?;
+                    let outcome = self.run_corelib(call_stack, |ctx| {
+                        dispatch_linked_list_get_enumerator(ctx, enum_type_id, &elem_ty, receiver)
+                    })?;
+                    if self.apply_corelib_outcome(call_stack, outcome)? {
+                        return Ok(());
+                    }
+                }
+                let (receiver, core_args) =
+                    pop_core_receiver_and_args(call_stack, sig.params.len())?;
+                let outcome = self.run_corelib(call_stack, |ctx| {
+                    dispatch_linked_list_method(
+                        ctx,
+                        member_ref.name,
+                        &elem_ty,
+                        &sig,
+                        receiver,
+                        &core_args,
+                    )
+                })?;
+                if self.apply_corelib_outcome(call_stack, outcome)? {
+                    return Ok(());
+                }
+            }
+
+            if self.state.types.get(owner_type_id)?.generic_def == Some(TypeId::LINKED_LIST_NODE) {
+                let elem_ty = self
+                    .state
+                    .types
+                    .get(owner_type_id)?
+                    .generic_type_args
+                    .first()
+                    .cloned()
+                    .unwrap_or(ElementType::Object);
+                let (receiver, core_args) =
+                    pop_core_receiver_and_args(call_stack, sig.params.len())?;
+                let outcome = self.run_corelib(call_stack, |ctx| {
+                    dispatch_linked_list_node_method(
+                        ctx,
+                        member_ref.name,
+                        &elem_ty,
+                        &sig,
+                        receiver,
+                        &core_args,
+                    )
+                })?;
+                if self.apply_corelib_outcome(call_stack, outcome)? {
+                    return Ok(());
+                }
+            }
+
+            if self.state.types.get(owner_type_id)?.generic_def == Some(TypeId::LAZY_OF_T)
+                && self.execute_lazy_instance(
+                    call_stack,
+                    caller_pc,
+                    owner_type_id,
+                    member_ref.name,
+                    &sig,
+                )?
+            {
+                return Ok(());
+            }
+
             if matches!(
                 self.state.types.get(owner_type_id)?.generic_def,
                 Some(
@@ -7559,6 +8177,11 @@ impl<'a, 'b> StepExec<'a, 'b> {
                         | TypeId::DICTIONARY_ENUMERATOR
                         | TypeId::DICTIONARY_KEY_COLLECTION_ENUMERATOR
                         | TypeId::DICTIONARY_VALUE_COLLECTION_ENUMERATOR
+                        | TypeId::SORTED_DICTIONARY_ENUMERATOR
+                        | TypeId::SORTED_DICTIONARY_KEY_COLLECTION_ENUMERATOR
+                        | TypeId::SORTED_DICTIONARY_VALUE_COLLECTION_ENUMERATOR
+                        | TypeId::SORTED_SET_ENUMERATOR
+                        | TypeId::LINKED_LIST_ENUMERATOR
                 )
             ) {
                 let (receiver, _) = pop_core_receiver_and_args(call_stack, sig.params.len())?;
@@ -7599,10 +8222,28 @@ impl<'a, 'b> StepExec<'a, 'b> {
 
             if matches!(
                 self.state.types.get(owner_type_id)?.generic_def,
-                Some(TypeId::DICTIONARY_KEY_COLLECTION | TypeId::DICTIONARY_VALUE_COLLECTION)
+                Some(
+                    TypeId::DICTIONARY_KEY_COLLECTION
+                        | TypeId::DICTIONARY_VALUE_COLLECTION
+                        | TypeId::SORTED_DICTIONARY_KEY_COLLECTION
+                        | TypeId::SORTED_DICTIONARY_VALUE_COLLECTION
+                )
             ) {
-                let is_values = self.state.types.get(owner_type_id)?.generic_def
-                    == Some(TypeId::DICTIONARY_VALUE_COLLECTION);
+                let generic_def = self.state.types.get(owner_type_id)?.generic_def;
+                let is_values = matches!(
+                    generic_def,
+                    Some(
+                        TypeId::DICTIONARY_VALUE_COLLECTION
+                            | TypeId::SORTED_DICTIONARY_VALUE_COLLECTION
+                    )
+                );
+                let is_sorted = matches!(
+                    generic_def,
+                    Some(
+                        TypeId::SORTED_DICTIONARY_KEY_COLLECTION
+                            | TypeId::SORTED_DICTIONARY_VALUE_COLLECTION
+                    )
+                );
                 let gargs = self
                     .state
                     .types
@@ -7614,10 +8255,11 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 } else {
                     gargs.first().cloned().unwrap_or(ElementType::Object)
                 };
-                let enum_def = if is_values {
-                    TypeId::DICTIONARY_VALUE_COLLECTION_ENUMERATOR
-                } else {
-                    TypeId::DICTIONARY_KEY_COLLECTION_ENUMERATOR
+                let enum_def = match (is_sorted, is_values) {
+                    (false, false) => TypeId::DICTIONARY_KEY_COLLECTION_ENUMERATOR,
+                    (false, true) => TypeId::DICTIONARY_VALUE_COLLECTION_ENUMERATOR,
+                    (true, false) => TypeId::SORTED_DICTIONARY_KEY_COLLECTION_ENUMERATOR,
+                    (true, true) => TypeId::SORTED_DICTIONARY_VALUE_COLLECTION_ENUMERATOR,
                 };
                 let enum_type_id = self
                     .state
@@ -10581,6 +11223,9 @@ impl<'a, 'b> StepExec<'a, 'b> {
                         return self.resume_unwind(call_stack);
                     }
                 }
+                while let Some(popped) = call_stack.pop() {
+                    self.cleanup_unwound_frame(&popped, exception_ref);
+                }
                 self.finish_unhandled_exception(exception_ref, exception_type)
             }
             ThrowResolution::Handled(plan) => {
@@ -10624,8 +11269,14 @@ impl<'a, 'b> StepExec<'a, 'b> {
         };
 
         if let Some(next_handler) = active.pop_next_handler() {
+            let ex_ref = match &active {
+                ActiveUnwind::Terminal { exception_ref, .. } => *exception_ref,
+                ActiveUnwind::Handled(plan) => plan.exception_ref,
+            };
             while call_stack.len() > next_handler.frame_index + 1 {
-                let _ = call_stack.pop();
+                if let Some(popped) = call_stack.pop() {
+                    self.cleanup_unwound_frame(&popped, ex_ref);
+                }
             }
             let target_token = call_stack
                 .get(next_handler.frame_index)
@@ -10648,11 +11299,18 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 exception_ref,
                 exception_type,
                 ..
-            } => self.finish_unhandled_exception(exception_ref, exception_type),
+            } => {
+                while let Some(popped) = call_stack.pop() {
+                    self.cleanup_unwound_frame(&popped, exception_ref);
+                }
+                self.finish_unhandled_exception(exception_ref, exception_type)
+            }
             ActiveUnwind::Handled(plan) => {
                 // All intervening `Finally`/`Fault` handlers have completed; enter the matched `Catch`!
                 while call_stack.len() > plan.catch_frame_index + 1 {
-                    let _ = call_stack.pop();
+                    if let Some(popped) = call_stack.pop() {
+                        self.cleanup_unwound_frame(&popped, plan.exception_ref);
+                    }
                 }
                 let catch_token = call_stack
                     .get(plan.catch_frame_index)
@@ -12059,6 +12717,1096 @@ impl<'a, 'b> StepExec<'a, 'b> {
         }
     }
 
+    fn cleanup_unwound_frame(&mut self, frame: &CallFrame, ex_ref: GcRef) {
+        match frame.completion() {
+            FrameCompletion::LazyInit { lazy_ref, .. }
+            | FrameCompletion::LazyDefaultCtor { lazy_ref, .. } => {
+                let lr = *lazy_ref;
+                if let Ok(HeapObject::Lazy {
+                    state,
+                    thread_safety_mode,
+                    value_factory,
+                    cached_exception,
+                    ..
+                }) = self.state.heap.get_mut(lr)
+                    && *state != LazyState::Created
+                {
+                    if *thread_safety_mode == 1 {
+                        // LazyThreadSafetyMode.PublicationOnly does not cache exceptions.
+                        *state = LazyState::Uninitialized;
+                    } else {
+                        *state = LazyState::Faulted;
+                        *cached_exception = Some(ex_ref);
+                        *value_factory = None;
+                    }
+                }
+                self.state.lazy_owners.remove(&lr);
+                self.threads.complete_lazy(lr);
+            }
+            _ => {}
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn execute_lazy_newobj(
+        &mut self,
+        call_stack: &mut Vec<CallFrame>,
+        asm_idx: usize,
+        owner_type_id: TypeId,
+        sig: &MethodSig,
+    ) -> Result<()> {
+        let elem_ty = self
+            .state
+            .types
+            .get(owner_type_id)?
+            .generic_type_args
+            .first()
+            .cloned()
+            .unwrap_or(ElementType::Object);
+        let default_mv = default_value_for_element_type(&elem_ty);
+
+        let is_func_param = |p: &ElementType| -> bool {
+            matches!(
+                p,
+                ElementType::GenericInst { generic_type, .. }
+                    if self
+                        .state
+                        .types
+                        .resolve_type_token_in_assemblies(asm_idx, *generic_type, self.metadatas)
+                        .ok()
+                        == Some(TypeId::FUNC_1)
+            )
+        };
+        let is_mode_param = |p: &ElementType| -> bool {
+            matches!(
+                p,
+                ElementType::ValueType(tok)
+                    if self
+                        .state
+                        .types
+                        .resolve_type_token_in_assemblies(asm_idx, *tok, self.metadatas)
+                        .ok()
+                        == Some(TypeId::LAZY_THREAD_SAFETY_MODE)
+            )
+        };
+
+        let (state, mode, factory_opt, init_val) = match sig.params.as_slice() {
+            [] => (LazyState::Uninitialized, 2u8, None, default_mv),
+            [ElementType::Boolean] => {
+                let raw = current_frame_mut(call_stack)?
+                    .pop()?
+                    .expect_i32("Lazy<T>..ctor(bool)")?;
+                let mode = if raw != 0 { 2u8 } else { 0u8 };
+                (LazyState::Uninitialized, mode, None, default_mv)
+            }
+            [p] if is_mode_param(p) => {
+                let raw = current_frame_mut(call_stack)?
+                    .pop()?
+                    .expect_i32("Lazy<T>..ctor(LazyThreadSafetyMode)")?;
+                let Ok(m) = u8::try_from(raw) else {
+                    return self.throw_builtin(
+                        call_stack,
+                        BuiltInExceptionKind::ArgumentOutOfRangeException,
+                    );
+                };
+                if m > 2 {
+                    return self.throw_builtin(
+                        call_stack,
+                        BuiltInExceptionKind::ArgumentOutOfRangeException,
+                    );
+                }
+                (LazyState::Uninitialized, m, None, default_mv)
+            }
+            [p] if is_func_param(p) => {
+                let factory_val = current_frame_mut(call_stack)?.pop()?;
+                let Value::ObjectRef(f_ref) = factory_val else {
+                    return self.throw_builtin_with_message(
+                        call_stack,
+                        BuiltInExceptionKind::ArgumentNullException,
+                        Some("Value cannot be null. (Parameter 'valueFactory')"),
+                    );
+                };
+                (LazyState::Uninitialized, 2u8, Some(f_ref), default_mv)
+            }
+            [p, ElementType::Boolean] if is_func_param(p) => {
+                let (factory_val, is_ts_val) = {
+                    let caller = current_frame_mut(call_stack)?;
+                    let is_ts = caller.pop()?;
+                    let f = caller.pop()?;
+                    (f, is_ts)
+                };
+                let Value::ObjectRef(f_ref) = factory_val else {
+                    return self.throw_builtin_with_message(
+                        call_stack,
+                        BuiltInExceptionKind::ArgumentNullException,
+                        Some("Value cannot be null. (Parameter 'valueFactory')"),
+                    );
+                };
+                let mode = if is_ts_val.expect_i32("Lazy<T>..ctor(Func<T>, bool)")? != 0 {
+                    2u8
+                } else {
+                    0u8
+                };
+                (LazyState::Uninitialized, mode, Some(f_ref), default_mv)
+            }
+            [p, m_param] if is_func_param(p) && is_mode_param(m_param) => {
+                let (factory_val, mode_val) = {
+                    let caller = current_frame_mut(call_stack)?;
+                    let mv = caller.pop()?;
+                    let f = caller.pop()?;
+                    (f, mv)
+                };
+                let Value::ObjectRef(f_ref) = factory_val else {
+                    return self.throw_builtin_with_message(
+                        call_stack,
+                        BuiltInExceptionKind::ArgumentNullException,
+                        Some("Value cannot be null. (Parameter 'valueFactory')"),
+                    );
+                };
+                let raw = mode_val.expect_i32("Lazy<T>..ctor(Func<T>, LazyThreadSafetyMode)")?;
+                let Ok(m) = u8::try_from(raw) else {
+                    return self.throw_builtin(
+                        call_stack,
+                        BuiltInExceptionKind::ArgumentOutOfRangeException,
+                    );
+                };
+                if m > 2 {
+                    return self.throw_builtin(
+                        call_stack,
+                        BuiltInExceptionKind::ArgumentOutOfRangeException,
+                    );
+                }
+                (LazyState::Uninitialized, m, Some(f_ref), default_mv)
+            }
+            [_] => {
+                // `.NET 6+` `new Lazy<T>(T value)` pre-created constructor.
+                let val = current_frame_mut(call_stack)?.pop()?;
+                let mv = val.into_managed(&elem_ty)?;
+                (LazyState::Created, 2u8, None, mv)
+            }
+            other => {
+                return Err(ForgeError::runtime(
+                    531,
+                    format!("unsupported System.Lazy<T>..ctor signature: {other:?}"),
+                ));
+            }
+        };
+
+        let mut extra = Vec::new();
+        if let Some(f) = factory_opt {
+            extra.push(f);
+        }
+        if let ManagedValue::Object(r) = init_val {
+            extra.push(r);
+        }
+        self.maybe_collect_garbage(call_stack, &extra)?;
+        let lazy_ref =
+            self.state
+                .heap
+                .alloc_lazy(owner_type_id, state, mode, factory_opt, init_val)?;
+        current_frame_mut(call_stack)?.push(Value::ObjectRef(lazy_ref))?;
+        Ok(())
+    }
+
+    fn push_lazy_delegate_frame(
+        &mut self,
+        call_stack: &mut Vec<CallFrame>,
+        delegate_ref: GcRef,
+        lazy_ref: GcRef,
+        elem_type: ElementType,
+    ) -> Result<()> {
+        let (_, bound_target, method_handle) = self.state.heap.get_delegate(delegate_ref)?;
+        let target = self
+            .state
+            .method_targets
+            .get(usize::try_from(method_handle.raw()).unwrap_or(usize::MAX))
+            .cloned()
+            .ok_or_else(|| {
+                ForgeError::runtime(
+                    531,
+                    format!("unresolved Lazy<T> valueFactory target {method_handle}"),
+                )
+            })?;
+        let callee_has_this = self
+            .ensure_compiled(target.method_token)?
+            .signature
+            .has_this;
+        if call_stack.len() >= self.config.max_call_depth {
+            return Err(ForgeError::runtime(
+                514,
+                format!(
+                    "maximum call depth ({}) exceeded invoking Lazy<T> valueFactory {}",
+                    self.config.max_call_depth, target.method_token
+                ),
+            ));
+        }
+        let mut final_args = Vec::with_capacity(usize::from(callee_has_this));
+        if callee_has_this {
+            match bound_target {
+                Some(t) => final_args.push(Value::ObjectRef(t)),
+                None => final_args.push(Value::Null),
+            }
+        }
+        let frame = self
+            .prepare_frame_with_generics(
+                target.method_token,
+                final_args,
+                target.type_args,
+                target.method_args,
+            )?
+            .with_completion(FrameCompletion::LazyInit {
+                lazy_ref,
+                elem_type,
+            });
+        call_stack.push(frame);
+        if !callee_has_this
+            && let Some(owner_type) = self.state.types.method_owner(target.method_token)
+            && let Some(cctor_tok) = self
+                .state
+                .statics
+                .needs_cctor(&self.state.types, owner_type)
+            && cctor_tok != target.method_token
+        {
+            self.state.statics.mark_cctor_running(owner_type);
+            self.state.cctor_owners.insert(owner_type, self.thread_id);
+            self.threads.register_cctor(owner_type);
+            let cctor_frame = self
+                .prepare_frame(cctor_tok, Vec::new())?
+                .with_completion(FrameCompletion::MarkCctorInitialized(owner_type));
+            call_stack.push(cctor_frame);
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn execute_lazy_instance(
+        &mut self,
+        call_stack: &mut Vec<CallFrame>,
+        caller_pc: usize,
+        owner_type_id: TypeId,
+        method_name: &str,
+        sig: &MethodSig,
+    ) -> Result<bool> {
+        if !sig.has_this || !sig.params.is_empty() {
+            return Ok(false);
+        }
+        match method_name {
+            "get_IsValueCreated" => {
+                let recv = current_frame_mut(call_stack)?.pop()?;
+                let Some(lazy_ref) =
+                    self.expect_non_null_or_throw(call_stack, recv, "Lazy<T>.IsValueCreated")?
+                else {
+                    return Ok(true);
+                };
+                let created = matches!(
+                    self.state.heap.get(lazy_ref)?,
+                    HeapObject::Lazy {
+                        state: LazyState::Created,
+                        ..
+                    }
+                );
+                current_frame_mut(call_stack)?.push(Value::I32(i32::from(created)))?;
+                Ok(true)
+            }
+            "ToString" => {
+                let (receiver, _) = pop_core_receiver_and_args(call_stack, 0)?;
+                let CoreValue::ObjectRef(lazy_ref) = receiver else {
+                    self.throw_builtin(call_stack, BuiltInExceptionKind::NullReferenceException)?;
+                    return Ok(true);
+                };
+                let outcome = self.run_corelib(call_stack, |ctx| {
+                    let s = corelib_default_to_string(ctx, lazy_ref)?;
+                    Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(s))))
+                })?;
+                let _ = self.apply_corelib_outcome(call_stack, outcome)?;
+                Ok(true)
+            }
+            "get_Value" => {
+                let recv = current_frame_mut(call_stack)?.pop()?;
+                let Some(lazy_ref) =
+                    self.expect_non_null_or_throw(call_stack, recv, "Lazy<T>.Value")?
+                else {
+                    return Ok(true);
+                };
+                let (state, mode, factory_opt, value, cached_ex) = match self
+                    .state
+                    .heap
+                    .get(lazy_ref)?
+                {
+                    HeapObject::Lazy {
+                        state,
+                        thread_safety_mode,
+                        value_factory,
+                        value,
+                        cached_exception,
+                        ..
+                    } => (
+                        *state,
+                        *thread_safety_mode,
+                        *value_factory,
+                        *value,
+                        *cached_exception,
+                    ),
+                    other => {
+                        return Err(ForgeError::runtime(
+                            506,
+                            format!("expected System.Lazy<T>, found {}", other.runtime_type_id()),
+                        ));
+                    }
+                };
+
+                match state {
+                    LazyState::Created => {
+                        current_frame_mut(call_stack)?.push(Value::from_managed(value))?;
+                        return Ok(true);
+                    }
+                    LazyState::Faulted => {
+                        if let Some(ex_ref) = cached_ex {
+                            self.dispatch_managed_exception(call_stack, ex_ref)?;
+                        } else {
+                            self.throw_builtin_with_message(
+                                call_stack,
+                                BuiltInExceptionKind::InvalidOperationException,
+                                Some("Lazy<T> initialization previously failed."),
+                            )?;
+                        }
+                        return Ok(true);
+                    }
+                    LazyState::Initializing => {
+                        if self.state.lazy_owners.get(&lazy_ref) == Some(&self.thread_id) {
+                            self.throw_builtin_with_message(
+                                call_stack,
+                                BuiltInExceptionKind::InvalidOperationException,
+                                Some(
+                                    "ValueFactory attempted to access the Value property of this instance.",
+                                ),
+                            )?;
+                            return Ok(true);
+                        }
+                        // Another OS thread is executing the factory under ExecutionAndPublication:
+                        // restore receiver onto stack and block outside Level 1 lock until settled.
+                        current_frame_mut(call_stack)?.push(Value::ObjectRef(lazy_ref))?;
+                        self.threads.register_lazy(lazy_ref);
+                        self.pending_step_override =
+                            Some(StepOutcome::Block(BlockingAction::WaitLazy {
+                                lazy_ref,
+                                rewind_pc: caller_pc,
+                            }));
+                        return Ok(true);
+                    }
+                    LazyState::Uninitialized => {}
+                }
+
+                let elem_ty = self
+                    .state
+                    .types
+                    .get(owner_type_id)?
+                    .generic_type_args
+                    .first()
+                    .cloned()
+                    .unwrap_or(ElementType::Object);
+
+                if mode != 1 {
+                    if let HeapObject::Lazy { state: st_mut, .. } =
+                        self.state.heap.get_mut(lazy_ref)?
+                    {
+                        *st_mut = LazyState::Initializing;
+                    }
+                    self.state.lazy_owners.insert(lazy_ref, self.thread_id);
+                    if mode == 2 {
+                        self.threads.register_lazy(lazy_ref);
+                    }
+                }
+
+                if let Some(factory_ref) = factory_opt {
+                    self.push_lazy_delegate_frame(call_stack, factory_ref, lazy_ref, elem_ty)?;
+                    return Ok(true);
+                }
+
+                // Parameterless `new Lazy<T>()` default activation.
+                if let Ok(target_ty) = self
+                    .state
+                    .types
+                    .resolve_element_type_to_type_id_in_assemblies(&elem_ty, self.metadatas)
+                {
+                    // Check for a user-defined class/struct with a parameterless `.ctor`.
+                    let ctor_tok_opt = self.state.types.get(target_ty).ok().and_then(|desc| {
+                        desc.methods
+                            .iter()
+                            .find(|m| {
+                                !m.is_static() && m.name == ".ctor" && m.signature.params.is_empty()
+                            })
+                            .map(|m| m.token)
+                    });
+                    if let Some(ctor_tok) = ctor_tok_opt {
+                        let fields = self
+                            .state
+                            .types
+                            .get(target_ty)?
+                            .instance_fields
+                            .default_values();
+                        let type_args = self.state.types.get(target_ty)?.generic_type_args.clone();
+                        self.maybe_collect_garbage(call_stack, &[lazy_ref])?;
+                        let inst_ref = self.state.heap.alloc_instance(target_ty, fields)?;
+                        let ctor_frame = self
+                            .prepare_frame_with_generics(
+                                ctor_tok,
+                                vec![Value::ObjectRef(inst_ref)],
+                                type_args,
+                                Vec::new(),
+                            )?
+                            .with_completion(FrameCompletion::LazyDefaultCtor {
+                                lazy_ref,
+                                instance_ref: inst_ref,
+                            });
+                        call_stack.push(ctor_frame);
+                        return Ok(true);
+                    }
+
+                    // Built-in default-constructible reference types.
+                    let builtin_inst: Option<GcRef> = match target_ty {
+                        TypeId::OBJECT => {
+                            self.maybe_collect_garbage(call_stack, &[lazy_ref])?;
+                            Some(self.state.heap.alloc_instance(TypeId::OBJECT, Vec::new())?)
+                        }
+                        TypeId::STRING_BUILDER => {
+                            self.maybe_collect_garbage(call_stack, &[lazy_ref])?;
+                            Some(self.state.heap.alloc_string_builder(String::new())?)
+                        }
+                        _ => match self
+                            .state
+                            .types
+                            .get(target_ty)
+                            .ok()
+                            .and_then(|d| d.generic_def)
+                        {
+                            Some(TypeId::LIST) => {
+                                let inner = self
+                                    .state
+                                    .types
+                                    .get(target_ty)?
+                                    .generic_type_args
+                                    .first()
+                                    .cloned()
+                                    .unwrap_or(ElementType::Object);
+                                let ek = self.element_type_to_array_kind(&inner)?;
+                                self.maybe_collect_garbage(call_stack, &[lazy_ref])?;
+                                Some(self.state.heap.alloc_list(target_ty, ek, 0)?)
+                            }
+                            Some(TypeId::DICTIONARY) => {
+                                self.maybe_collect_garbage(call_stack, &[lazy_ref])?;
+                                Some(self.state.heap.alloc_dictionary(target_ty, 0)?)
+                            }
+                            Some(TypeId::HASH_SET) => {
+                                let inner = self
+                                    .state
+                                    .types
+                                    .get(target_ty)?
+                                    .generic_type_args
+                                    .first()
+                                    .cloned()
+                                    .unwrap_or(ElementType::Object);
+                                let ek = self.element_type_to_array_kind(&inner)?;
+                                self.maybe_collect_garbage(call_stack, &[lazy_ref])?;
+                                Some(self.state.heap.alloc_hash_set(target_ty, ek, 0)?)
+                            }
+                            Some(TypeId::SORTED_DICTIONARY) => {
+                                self.maybe_collect_garbage(call_stack, &[lazy_ref])?;
+                                Some(self.state.heap.alloc_sorted_dictionary(target_ty, None)?)
+                            }
+                            Some(TypeId::SORTED_SET) => {
+                                let inner = self
+                                    .state
+                                    .types
+                                    .get(target_ty)?
+                                    .generic_type_args
+                                    .first()
+                                    .cloned()
+                                    .unwrap_or(ElementType::Object);
+                                let ek = self.element_type_to_array_kind(&inner)?;
+                                self.maybe_collect_garbage(call_stack, &[lazy_ref])?;
+                                Some(self.state.heap.alloc_sorted_set(target_ty, ek, None)?)
+                            }
+                            Some(TypeId::LINKED_LIST) => {
+                                let inner = self
+                                    .state
+                                    .types
+                                    .get(target_ty)?
+                                    .generic_type_args
+                                    .first()
+                                    .cloned()
+                                    .unwrap_or(ElementType::Object);
+                                let ek = self.element_type_to_array_kind(&inner)?;
+                                let node_ty = self
+                                    .state
+                                    .types
+                                    .instantiate_generic_type_by_id_in_assemblies(
+                                        TypeId::LINKED_LIST_NODE,
+                                        vec![inner],
+                                        self.metadatas,
+                                    )?;
+                                self.maybe_collect_garbage(call_stack, &[lazy_ref])?;
+                                Some(self.state.heap.alloc_linked_list(target_ty, node_ty, ek)?)
+                            }
+                            _ => None,
+                        },
+                    };
+
+                    if let Some(r) = builtin_inst {
+                        let mv = ManagedValue::Object(r);
+                        if let HeapObject::Lazy {
+                            state: st_mut,
+                            value: val_mut,
+                            ..
+                        } = self.state.heap.get_mut(lazy_ref)?
+                        {
+                            *st_mut = LazyState::Created;
+                            *val_mut = mv;
+                        }
+                        self.state.lazy_owners.remove(&lazy_ref);
+                        self.threads.complete_lazy(lazy_ref);
+                        current_frame_mut(call_stack)?.push(Value::ObjectRef(r))?;
+                        return Ok(true);
+                    }
+                }
+
+                // Value types / primitives without explicit parameterless `.ctor` initialize to default(T).
+                let is_value_type = !matches!(
+                    elem_ty,
+                    ElementType::String
+                        | ElementType::Object
+                        | ElementType::Class(_)
+                        | ElementType::SzArray(_)
+                ) && !matches!(
+                    elem_ty,
+                    ElementType::GenericInst {
+                        is_value_type: false,
+                        ..
+                    }
+                );
+                if is_value_type {
+                    let mv = default_value_for_element_type(&elem_ty);
+                    if let HeapObject::Lazy {
+                        state: st_mut,
+                        value: val_mut,
+                        ..
+                    } = self.state.heap.get_mut(lazy_ref)?
+                    {
+                        *st_mut = LazyState::Created;
+                        *val_mut = mv;
+                    }
+                    self.state.lazy_owners.remove(&lazy_ref);
+                    self.threads.complete_lazy(lazy_ref);
+                    current_frame_mut(call_stack)?.push(Value::from_managed(mv))?;
+                    return Ok(true);
+                }
+
+                // No parameterless constructor found for reference type T.
+                self.state.lazy_owners.remove(&lazy_ref);
+                self.threads.complete_lazy(lazy_ref);
+                self.throw_builtin_with_message(
+                    call_stack,
+                    BuiltInExceptionKind::MissingMethodException,
+                    Some("No parameterless constructor defined for type."),
+                )?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn compare_with_custom_comparer_or_throw(
+        &mut self,
+        call_stack: &mut Vec<CallFrame>,
+        comparer: Option<GcRef>,
+        lhs: ManagedValue,
+        rhs: ManagedValue,
+    ) -> Result<Option<core::cmp::Ordering>> {
+        if is_builtin_comparer(&self.state.heap, comparer) {
+            let ord = compare_managed_values_with_comparer(&self.state.heap, comparer, lhs, rhs)?;
+            return Ok(Some(ord));
+        }
+        let Some(cmp_ref) = comparer else {
+            let ord = compare_managed_values_with_comparer(&self.state.heap, None, lhs, rhs)?;
+            return Ok(Some(ord));
+        };
+
+        // Resolve either a `Comparer<T>` delegate (`Comparison<T>`) or a user `IComparer<T>.Compare(x, y)`.
+        let (method_token, args, type_args, method_args) = match self.state.heap.get(cmp_ref)? {
+            HeapObject::Comparer {
+                comparison: Some(del_ref),
+                ..
+            } => {
+                let (_, bound_target, method_handle) = self.state.heap.get_delegate(*del_ref)?;
+                let target = self
+                    .state
+                    .method_targets
+                    .get(usize::try_from(method_handle.raw()).unwrap_or(usize::MAX))
+                    .cloned()
+                    .ok_or_else(|| {
+                        ForgeError::runtime(
+                            531,
+                            format!("unresolved Comparison<T> delegate target {method_handle}"),
+                        )
+                    })?;
+                let callee_has_this = self
+                    .ensure_compiled(target.method_token)?
+                    .signature
+                    .has_this;
+                let mut f_args = Vec::with_capacity(2 + usize::from(callee_has_this));
+                if callee_has_this {
+                    f_args.push(bound_target.map_or(Value::Null, Value::ObjectRef));
+                }
+                f_args.push(Value::from_managed(lhs));
+                f_args.push(Value::from_managed(rhs));
+                (
+                    target.method_token,
+                    f_args,
+                    target.type_args,
+                    target.method_args,
+                )
+            }
+            HeapObject::Instance { type_id, .. } => {
+                let ty_id = *type_id;
+                let method_tok = self
+                    .state
+                    .types
+                    .resolve_external_interface_method(ty_id, TypeId::ICOMPARER_OF_T, "Compare", 2)
+                    .ok_or_else(|| {
+                        ForgeError::runtime(
+                            531,
+                            format!("IComparer<T> implementation {ty_id} missing Compare(T, T)"),
+                        )
+                    })?;
+                let t_args = self.state.types.get(ty_id)?.generic_type_args.clone();
+                (
+                    method_tok,
+                    vec![
+                        Value::ObjectRef(cmp_ref),
+                        Value::from_managed(lhs),
+                        Value::from_managed(rhs),
+                    ],
+                    t_args,
+                    Vec::new(),
+                )
+            }
+            _ => {
+                let ord = compare_managed_values_with_comparer(&self.state.heap, None, lhs, rhs)?;
+                return Ok(Some(ord));
+            }
+        };
+
+        let frame = self.prepare_frame_with_generics(method_token, args, type_args, method_args)?;
+        let mut mini_stack = vec![frame];
+        let mut mini_unwind = Vec::new();
+        let mut mini_constrained = None;
+        let mut mini_unhandled = None;
+        // Temporarily suppress automatic GC sweeps while executing the nested comparer frame
+        // so outer `call_stack` roots remain live without duplicating root enumeration.
+        self.state.active_worker_threads = self.state.active_worker_threads.saturating_add(1);
+        let res = {
+            let mut mini_exec = StepExec::new(
+                self.pes,
+                self.metadatas,
+                self.config,
+                self.state,
+                self.monitors,
+                self.thread_ids,
+                self.threads,
+                self.thread_id,
+                &mut mini_unwind,
+                &mut mini_constrained,
+                &mut mini_unhandled,
+                None,
+            );
+            let mut steps: u64 = 0;
+            loop {
+                steps += 1;
+                if steps > mini_exec.config.max_steps {
+                    break Err(ForgeError::runtime(
+                        515,
+                        "custom IComparer<T>.Compare exceeded instruction budget",
+                    ));
+                }
+                let Some(top_frame) = mini_stack.last() else {
+                    break Ok(None);
+                };
+                let cur_pc = top_frame.pc();
+                let cur_tok = top_frame.method_token();
+                let inst_opt = mini_exec
+                    .ensure_compiled(cur_tok)?
+                    .instructions
+                    .get(cur_pc)
+                    .copied();
+                let Some(compiled_inst) = inst_opt else {
+                    break Err(ForgeError::runtime(
+                        515,
+                        "custom IComparer<T>.Compare PC out of bounds",
+                    ));
+                };
+                if let Some(f) = mini_stack.last_mut() {
+                    f.set_last_inst_offset(compiled_inst.decoded.offset);
+                    f.set_pc(cur_pc + 1);
+                }
+                match mini_exec.step_instruction(&mut mini_stack, cur_pc, compiled_inst) {
+                    Ok(StepOutcome::Continue) => {}
+                    Ok(StepOutcome::Returned(ret)) => break Ok(ret),
+                    Ok(_) => {
+                        break Err(ForgeError::runtime(
+                            515,
+                            "custom IComparer<T>.Compare cannot perform blocking/spawn operations",
+                        ));
+                    }
+                    Err(e) => break Err(e),
+                }
+            }
+        };
+        self.state.active_worker_threads = self.state.active_worker_threads.saturating_sub(1);
+
+        if let Some(ex_ref) = mini_unhandled {
+            self.dispatch_managed_exception(call_stack, ex_ref)?;
+            return Ok(None);
+        }
+        let ret_val = res?;
+        let cmp_i32 = match ret_val {
+            Some(Value::I32(n)) => n,
+            _ => 0,
+        };
+        Ok(Some(cmp_i32.cmp(&0)))
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn try_dispatch_sorted_dict_custom_comparer(
+        &mut self,
+        call_stack: &mut Vec<CallFrame>,
+        dict_ref: GcRef,
+        comparer: Option<GcRef>,
+        method_name: &str,
+        key_type: &ElementType,
+        val_type: &ElementType,
+        sig: &MethodSig,
+        args: &[CoreValue],
+    ) -> Result<bool> {
+        let mut search_key = |this: &mut Self,
+                              key: ManagedValue|
+         -> Result<Option<core::result::Result<usize, usize>>> {
+            let entries: Vec<ManagedValue> = this
+                .state
+                .heap
+                .sorted_dictionary_entries(dict_ref)?
+                .iter()
+                .map(|&(k, _)| k)
+                .collect();
+            let mut lo = 0usize;
+            let mut hi = entries.len();
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                let Some(ord) = this.compare_with_custom_comparer_or_throw(
+                    call_stack,
+                    comparer,
+                    entries[mid],
+                    key,
+                )?
+                else {
+                    return Ok(None);
+                };
+                match ord {
+                    core::cmp::Ordering::Less => lo = mid + 1,
+                    core::cmp::Ordering::Greater => hi = mid,
+                    core::cmp::Ordering::Equal => return Ok(Some(Ok(mid))),
+                }
+            }
+            Ok(Some(Err(lo)))
+        };
+
+        match (method_name, sig.params.len()) {
+            ("Add", 2) => {
+                let key = args[0].into_managed(key_type)?;
+                if key.is_null() {
+                    self.throw_builtin_with_message(
+                        call_stack,
+                        BuiltInExceptionKind::ArgumentNullException,
+                        Some("Value cannot be null. (Parameter 'key')"),
+                    )?;
+                    return Ok(true);
+                }
+                let val = args[1].into_managed(val_type)?;
+                let Some(pos_res) = search_key(self, key)? else {
+                    return Ok(true);
+                };
+                match pos_res {
+                    Ok(_) => self.throw_builtin_with_message(
+                        call_stack,
+                        BuiltInExceptionKind::ArgumentException,
+                        Some("An item with the same key has already been added."),
+                    )?,
+                    Err(pos) => {
+                        self.state
+                            .heap
+                            .sorted_dictionary_entries_mut(dict_ref)?
+                            .insert(pos, (key, val));
+                    }
+                }
+                Ok(true)
+            }
+            ("set_Item", 2) => {
+                let key = args[0].into_managed(key_type)?;
+                if key.is_null() {
+                    self.throw_builtin_with_message(
+                        call_stack,
+                        BuiltInExceptionKind::ArgumentNullException,
+                        Some("Value cannot be null. (Parameter 'key')"),
+                    )?;
+                    return Ok(true);
+                }
+                let val = args[1].into_managed(val_type)?;
+                let Some(pos_res) = search_key(self, key)? else {
+                    return Ok(true);
+                };
+                match pos_res {
+                    Ok(idx) => {
+                        self.state.heap.sorted_dictionary_entries_mut(dict_ref)?[idx].1 = val;
+                    }
+                    Err(pos) => {
+                        self.state
+                            .heap
+                            .sorted_dictionary_entries_mut(dict_ref)?
+                            .insert(pos, (key, val));
+                    }
+                }
+                Ok(true)
+            }
+            ("get_Item", 1) => {
+                let key = args[0].into_managed(key_type)?;
+                if key.is_null() {
+                    self.throw_builtin_with_message(
+                        call_stack,
+                        BuiltInExceptionKind::ArgumentNullException,
+                        Some("Value cannot be null. (Parameter 'key')"),
+                    )?;
+                    return Ok(true);
+                }
+                let Some(pos_res) = search_key(self, key)? else {
+                    return Ok(true);
+                };
+                match pos_res {
+                    Ok(idx) => {
+                        let v = self.state.heap.sorted_dictionary_entries(dict_ref)?[idx].1;
+                        current_frame_mut(call_stack)?.push(Value::from_managed(v))?;
+                    }
+                    Err(_) => self.throw_builtin_with_message(
+                        call_stack,
+                        BuiltInExceptionKind::KeyNotFoundException,
+                        Some("The given key was not present in the dictionary."),
+                    )?,
+                }
+                Ok(true)
+            }
+            ("ContainsKey", 1) => {
+                let key = args[0].into_managed(key_type)?;
+                if key.is_null() {
+                    self.throw_builtin_with_message(
+                        call_stack,
+                        BuiltInExceptionKind::ArgumentNullException,
+                        Some("Value cannot be null. (Parameter 'key')"),
+                    )?;
+                    return Ok(true);
+                }
+                let Some(pos_res) = search_key(self, key)? else {
+                    return Ok(true);
+                };
+                current_frame_mut(call_stack)?.push(Value::I32(i32::from(pos_res.is_ok())))?;
+                Ok(true)
+            }
+            ("Remove", 1) => {
+                let key = args[0].into_managed(key_type)?;
+                if key.is_null() {
+                    self.throw_builtin_with_message(
+                        call_stack,
+                        BuiltInExceptionKind::ArgumentNullException,
+                        Some("Value cannot be null. (Parameter 'key')"),
+                    )?;
+                    return Ok(true);
+                }
+                let Some(pos_res) = search_key(self, key)? else {
+                    return Ok(true);
+                };
+                let removed = match pos_res {
+                    Ok(idx) => {
+                        let _ = self
+                            .state
+                            .heap
+                            .sorted_dictionary_entries_mut(dict_ref)?
+                            .remove(idx);
+                        true
+                    }
+                    Err(_) => false,
+                };
+                current_frame_mut(call_stack)?.push(Value::I32(i32::from(removed)))?;
+                Ok(true)
+            }
+            ("TryGetValue", 2) => {
+                let key = args[0].into_managed(key_type)?;
+                if key.is_null() {
+                    self.throw_builtin_with_message(
+                        call_stack,
+                        BuiltInExceptionKind::ArgumentNullException,
+                        Some("Value cannot be null. (Parameter 'key')"),
+                    )?;
+                    return Ok(true);
+                }
+                let out_target = args[1].expect_byref("SortedDictionary.TryGetValue(K, out V)")?;
+                let Some(pos_res) = search_key(self, key)? else {
+                    return Ok(true);
+                };
+                let (found, val) = match pos_res {
+                    Ok(idx) => (
+                        true,
+                        self.state.heap.sorted_dictionary_entries(dict_ref)?[idx].1,
+                    ),
+                    Err(_) => (false, default_value_for_element_type(val_type)),
+                };
+                let outcome = self.run_corelib(call_stack, |ctx| {
+                    ctx.store_byref(out_target, CoreValue::from_managed(val))?;
+                    Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(i32::from(
+                        found,
+                    )))))
+                })?;
+                let _ = self.apply_corelib_outcome(call_stack, outcome)?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn try_dispatch_sorted_set_custom_comparer(
+        &mut self,
+        call_stack: &mut Vec<CallFrame>,
+        set_ref: GcRef,
+        comparer: Option<GcRef>,
+        method_name: &str,
+        elem_type: &ElementType,
+        sig: &MethodSig,
+        args: &[CoreValue],
+    ) -> Result<bool> {
+        let mut search_item = |this: &mut Self,
+                               needle: ManagedValue|
+         -> Result<Option<core::result::Result<usize, usize>>> {
+            let items: Vec<ManagedValue> = this.state.heap.sorted_set_items(set_ref)?.1.to_vec();
+            let mut lo = 0usize;
+            let mut hi = items.len();
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                let Some(ord) = this.compare_with_custom_comparer_or_throw(
+                    call_stack, comparer, items[mid], needle,
+                )?
+                else {
+                    return Ok(None);
+                };
+                match ord {
+                    core::cmp::Ordering::Less => lo = mid + 1,
+                    core::cmp::Ordering::Greater => hi = mid,
+                    core::cmp::Ordering::Equal => return Ok(Some(Ok(mid))),
+                }
+            }
+            Ok(Some(Err(lo)))
+        };
+
+        match (method_name, sig.params.len()) {
+            ("Add", 1) => {
+                let item = args[0].into_managed(elem_type)?;
+                let Some(pos_res) = search_item(self, item)? else {
+                    return Ok(true);
+                };
+                let added = match pos_res {
+                    Ok(_) => false,
+                    Err(pos) => {
+                        self.state
+                            .heap
+                            .sorted_set_items_mut(set_ref)?
+                            .1
+                            .insert(pos, item);
+                        true
+                    }
+                };
+                current_frame_mut(call_stack)?.push(Value::I32(i32::from(added)))?;
+                Ok(true)
+            }
+            ("Remove", 1) => {
+                let item = args[0].into_managed(elem_type)?;
+                let Some(pos_res) = search_item(self, item)? else {
+                    return Ok(true);
+                };
+                let removed = match pos_res {
+                    Ok(idx) => {
+                        let _ = self.state.heap.sorted_set_items_mut(set_ref)?.1.remove(idx);
+                        true
+                    }
+                    Err(_) => false,
+                };
+                current_frame_mut(call_stack)?.push(Value::I32(i32::from(removed)))?;
+                Ok(true)
+            }
+            ("Contains", 1) => {
+                let item = args[0].into_managed(elem_type)?;
+                let Some(pos_res) = search_item(self, item)? else {
+                    return Ok(true);
+                };
+                current_frame_mut(call_stack)?.push(Value::I32(i32::from(pos_res.is_ok())))?;
+                Ok(true)
+            }
+            ("GetViewBetween", 2) => {
+                let lower = args[0].into_managed(elem_type)?;
+                let upper = args[1].into_managed(elem_type)?;
+                let Some(lu_ord) =
+                    self.compare_with_custom_comparer_or_throw(call_stack, comparer, lower, upper)?
+                else {
+                    return Ok(true);
+                };
+                if lu_ord == core::cmp::Ordering::Greater {
+                    self.throw_builtin_with_message(
+                        call_stack,
+                        BuiltInExceptionKind::ArgumentException,
+                        Some("Lower bound is greater than upper bound."),
+                    )?;
+                    return Ok(true);
+                }
+                let (set_ty, elem_kind, _, _) = self.state.heap.sorted_set_info(set_ref)?;
+                let items = self.state.heap.sorted_set_items(set_ref)?.1.to_vec();
+                let mut sub = Vec::new();
+                for it in items {
+                    let Some(c_lo) = self
+                        .compare_with_custom_comparer_or_throw(call_stack, comparer, it, lower)?
+                    else {
+                        return Ok(true);
+                    };
+                    if c_lo == core::cmp::Ordering::Less {
+                        continue;
+                    }
+                    let Some(c_hi) = self
+                        .compare_with_custom_comparer_or_throw(call_stack, comparer, it, upper)?
+                    else {
+                        return Ok(true);
+                    };
+                    if c_hi != core::cmp::Ordering::Greater {
+                        sub.push(it);
+                    }
+                }
+                self.maybe_collect_garbage(call_stack, &[set_ref])?;
+                let view_ref = self
+                    .state
+                    .heap
+                    .alloc_sorted_set(set_ty, elem_kind, comparer)?;
+                *self.state.heap.sorted_set_items_mut(view_ref)?.1 = sub;
+                current_frame_mut(call_stack)?.push(Value::ObjectRef(view_ref))?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
     fn try_dispatch_generic_collection_interface(
         &mut self,
@@ -12080,18 +13828,21 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 let count = match self.state.heap.get(obj_ref)? {
                     HeapObject::List { items, .. }
                     | HeapObject::HashSet { items, .. }
+                    | HeapObject::SortedSet { items, .. }
                     | HeapObject::Stack { items, .. }
                     | HeapObject::ImmutableArrayBuilder { items, .. }
                     | HeapObject::ImmutableList { items, .. }
                     | HeapObject::ImmutableListBuilder { items, .. } => items.len(),
+                    HeapObject::LinkedList { count, .. }
+                    | HeapObject::ArraySegment { count, .. } => *count,
                     HeapObject::ImmutableArray { backing, .. } => match *backing {
                         Some(arr_ref) => self.state.heap.array_info(arr_ref)?.1,
                         None => 0,
                     },
-                    HeapObject::ArraySegment { count, .. } => *count,
                     HeapObject::Queue { items, .. } => items.len(),
                     HeapObject::Array { elements, .. } => elements.len(),
                     HeapObject::Dictionary { entries, .. }
+                    | HeapObject::SortedDictionary { entries, .. }
                     | HeapObject::ImmutableDictionary { entries, .. }
                     | HeapObject::ImmutableDictionaryBuilder { entries, .. } => entries.len(),
                     HeapObject::ConcurrentDictionary { entries, .. } => entries.len(),
@@ -12121,6 +13872,16 @@ impl<'a, 'b> StepExec<'a, 'b> {
                     })?,
                     HeapObject::HashSet { .. } => self.run_corelib(call_stack, |ctx| {
                         dispatch_hash_set_method(
+                            ctx, "Contains", elem_ty, sig, receiver, &core_args,
+                        )
+                    })?,
+                    HeapObject::SortedSet { .. } => self.run_corelib(call_stack, |ctx| {
+                        dispatch_sorted_set_method(
+                            ctx, "Contains", elem_ty, sig, receiver, &core_args,
+                        )
+                    })?,
+                    HeapObject::LinkedList { .. } => self.run_corelib(call_stack, |ctx| {
+                        dispatch_linked_list_method(
                             ctx, "Contains", elem_ty, sig, receiver, &core_args,
                         )
                     })?,
@@ -13144,7 +14905,22 @@ impl<'a, 'b> StepExec<'a, 'b> {
             HeapObject::Array { elements, .. } => Ok(elements.to_managed_vec()),
             HeapObject::List { items, .. }
             | HeapObject::HashSet { items, .. }
+            | HeapObject::SortedSet { items, .. }
             | HeapObject::ImmutableList { items, .. } => Ok(items.clone()),
+            HeapObject::LinkedList { head, .. } => {
+                let mut out = Vec::new();
+                let mut cur = *head;
+                while let Some(node_ref) = cur {
+                    match self.state.heap.get(node_ref)? {
+                        HeapObject::LinkedListNode { value, next, .. } => {
+                            out.push(*value);
+                            cur = *next;
+                        }
+                        _ => break,
+                    }
+                }
+                Ok(out)
+            }
             HeapObject::Queue { items, .. } => Ok(items.iter().copied().collect()),
             HeapObject::Stack { items, .. } => Ok(items.iter().rev().copied().collect()),
             HeapObject::ImmutableArray { backing, .. } => {
@@ -13185,7 +14961,8 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 LinqSequenceKind::Repeat { element, count } => Ok(vec![*element; *count]),
                 LinqSequenceKind::Empty => Ok(Vec::new()),
                 LinqSequenceKind::DictionaryKeys { dict } => match self.state.heap.get(*dict)? {
-                    HeapObject::Dictionary { entries, .. } => {
+                    HeapObject::Dictionary { entries, .. }
+                    | HeapObject::SortedDictionary { entries, .. } => {
                         Ok(entries.iter().map(|(k, _)| *k).collect())
                     }
                     HeapObject::ConcurrentDictionary { entries, .. } => {
@@ -13194,7 +14971,8 @@ impl<'a, 'b> StepExec<'a, 'b> {
                     _ => Ok(Vec::new()),
                 },
                 LinqSequenceKind::DictionaryValues { dict } => match self.state.heap.get(*dict)? {
-                    HeapObject::Dictionary { entries, .. } => {
+                    HeapObject::Dictionary { entries, .. }
+                    | HeapObject::SortedDictionary { entries, .. } => {
                         Ok(entries.iter().map(|(_, v)| *v).collect())
                     }
                     HeapObject::ConcurrentDictionary { entries, .. } => {
@@ -13708,6 +15486,7 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 | HeapObject::FileStream { .. }
                 | HeapObject::NetworkStream { .. }
                 | HeapObject::CompressionStream { .. }
+                | HeapObject::ZipEntryStream { .. }
                 | HeapObject::BinaryWriter { .. }
                 | HeapObject::BinaryReader { .. }
                 | HeapObject::StreamWriter { .. }
@@ -13715,6 +15494,12 @@ impl<'a, 'b> StepExec<'a, 'b> {
                     let outcome = self.run_corelib(call_stack, |ctx| {
                         dispose_managed_stream_object(ctx, recv_ref)
                     })?;
+                    let _ = self.apply_corelib_outcome(call_stack, outcome)?;
+                    Ok(true)
+                }
+                HeapObject::ZipArchive { .. } => {
+                    let outcome =
+                        self.run_corelib(call_stack, |ctx| dispose_zip_archive(ctx, recv_ref))?;
                     let _ = self.apply_corelib_outcome(call_stack, outcome)?;
                     Ok(true)
                 }

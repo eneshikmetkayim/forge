@@ -47,7 +47,7 @@ pub use heap::{
 pub use types::{
     ArrayElementKind, ArrayStorage, CompressionModeKind, CompressionStreamKind, EncodingKind,
     EnumeratorKind, GcRef, HeapObject, JsonDomNode, JsonNamingPolicyKind, JsonWriterContainer,
-    LinqEnumeratorState, LinqSequenceKind, ManagedValue, MethodHandle, RandomStateKind,
+    LazyState, LinqEnumeratorState, LinqSequenceKind, ManagedValue, MethodHandle, RandomStateKind,
     RegexGroupData, SpanBacking, StreamWriterTarget, StringComparerKind, TaskState, TypeId,
-    XmlChild,
+    XmlChild, ZipArchiveModeKind,
 };

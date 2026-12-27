@@ -254,6 +254,7 @@ enum StreamWriteResult {
     NetworkWrite { stream_id: u64, data: Vec<u8> },
 }
 
+#[allow(clippy::too_many_lines)]
 fn write_bytes_to_managed_stream(
     ctx: &mut CoreLibContext<'_>,
     stream_ref: GcRef,
@@ -347,6 +348,34 @@ fn write_bytes_to_managed_stream(
                 ));
             }
             write_buffer.extend_from_slice(data);
+            Ok(StreamWriteResult::Done)
+        }
+        HeapObject::ZipEntryStream {
+            can_write,
+            buffer,
+            position,
+            dirty,
+            closed,
+            ..
+        } => {
+            if *closed {
+                return Ok(StreamWriteResult::Thrown(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ObjectDisposedException,
+                )));
+            }
+            if !*can_write {
+                return Ok(StreamWriteResult::Thrown(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::NotSupportedException,
+                )));
+            }
+            let pos = *position;
+            let end = pos.saturating_add(data.len());
+            if end > buffer.len() {
+                buffer.resize(end, 0);
+            }
+            buffer[pos..end].copy_from_slice(data);
+            *position = end;
+            *dirty = true;
             Ok(StreamWriteResult::Done)
         }
         other => Err(ForgeError::runtime(
@@ -451,6 +480,7 @@ fn ensure_compression_stream_decoded(
     Ok(Ok(()))
 }
 
+#[allow(clippy::too_many_lines)]
 fn read_bytes_from_managed_stream(
     ctx: &mut CoreLibContext<'_>,
     stream_ref: GcRef,
@@ -544,6 +574,32 @@ fn read_bytes_from_managed_stream(
                 Ok(Ok(slice))
             }
         }
+        HeapObject::ZipEntryStream {
+            can_read,
+            buffer,
+            position,
+            closed,
+            ..
+        } => {
+            if *closed {
+                return Ok(Err(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ObjectDisposedException,
+                )));
+            }
+            if !*can_read {
+                return Ok(Err(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::NotSupportedException,
+                )));
+            }
+            if *position >= buffer.len() || max_count == 0 {
+                Ok(Ok(Vec::new()))
+            } else {
+                let n = (buffer.len() - *position).min(max_count);
+                let slice = buffer[*position..*position + n].to_vec();
+                *position += n;
+                Ok(Ok(slice))
+            }
+        }
         other => Err(ForgeError::runtime(
             506,
             format!(
@@ -555,6 +611,7 @@ fn read_bytes_from_managed_stream(
 }
 
 /// Reads all remaining bytes from a managed stream (`MemoryStream`, `GZipStream`, `DeflateStream`).
+#[allow(clippy::too_many_lines)]
 pub(crate) fn read_all_from_managed_stream(
     ctx: &mut CoreLibContext<'_>,
     stream_ref: GcRef,
@@ -636,6 +693,31 @@ pub(crate) fn read_all_from_managed_stream(
             } else {
                 let slice = buf[*read_pos..].to_vec();
                 *read_pos = buf.len();
+                Ok(Ok(slice))
+            }
+        }
+        HeapObject::ZipEntryStream {
+            can_read,
+            buffer,
+            position,
+            closed,
+            ..
+        } => {
+            if *closed {
+                return Ok(Err(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ObjectDisposedException,
+                )));
+            }
+            if !*can_read {
+                return Ok(Err(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::NotSupportedException,
+                )));
+            }
+            if *position >= buffer.len() {
+                Ok(Ok(Vec::new()))
+            } else {
+                let slice = buffer[*position..].to_vec();
+                *position = buffer.len();
                 Ok(Ok(slice))
             }
         }
@@ -1002,6 +1084,9 @@ pub(crate) fn dispatch_memory_stream_instance(
                 | HeapObject::NetworkStream { closed, .. } => !*closed,
                 HeapObject::FileStream {
                     can_read, closed, ..
+                }
+                | HeapObject::ZipEntryStream {
+                    can_read, closed, ..
                 } => !*closed && *can_read,
                 HeapObject::CompressionStream { mode, closed, .. } => {
                     !*closed && *mode == CompressionModeKind::Decompress
@@ -1019,6 +1104,9 @@ pub(crate) fn dispatch_memory_stream_instance(
                 } => !*closed && *writable,
                 HeapObject::FileStream {
                     can_write, closed, ..
+                }
+                | HeapObject::ZipEntryStream {
+                    can_write, closed, ..
                 } => !*closed && *can_write,
                 HeapObject::NetworkStream { closed, .. } => !*closed,
                 HeapObject::CompressionStream { mode, closed, .. } => {
@@ -1035,6 +1123,9 @@ pub(crate) fn dispatch_memory_stream_instance(
                 HeapObject::MemoryStream { closed, .. } | HeapObject::FileStream { closed, .. } => {
                     !*closed
                 }
+                HeapObject::ZipEntryStream {
+                    can_seek, closed, ..
+                } => !*closed && *can_seek,
                 _ => false,
             };
             Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(i32::from(
@@ -1129,6 +1220,51 @@ pub(crate) fn dispatch_memory_stream_instance(
                         Err(err) => Ok(map_stream_io_error(&err, &p, false)),
                     }
                 }
+                HeapObject::ZipEntryStream {
+                    can_seek,
+                    buffer,
+                    position,
+                    closed,
+                    ..
+                } => {
+                    if *closed {
+                        return Ok(CoreLibOutcome::throw(
+                            BuiltInExceptionKind::ObjectDisposedException,
+                        ));
+                    }
+                    if !*can_seek {
+                        return Ok(CoreLibOutcome::throw(
+                            BuiltInExceptionKind::NotSupportedException,
+                        ));
+                    }
+                    let base: i64 = match origin {
+                        0 => 0,
+                        1 => i64::try_from(*position).unwrap_or(i64::MAX),
+                        2 => i64::try_from(buffer.len()).unwrap_or(i64::MAX),
+                        _ => {
+                            return Ok(CoreLibOutcome::throw_with_message(
+                                BuiltInExceptionKind::ArgumentException,
+                                "Invalid seek origin.",
+                            ));
+                        }
+                    };
+                    let Some(target) = base.checked_add(offset) else {
+                        return Ok(CoreLibOutcome::throw(BuiltInExceptionKind::IoException));
+                    };
+                    if target < 0 {
+                        return Ok(CoreLibOutcome::throw_with_message(
+                            BuiltInExceptionKind::IoException,
+                            "An attempt was made to move the position before the beginning of the stream.",
+                        ));
+                    }
+                    let Ok(target_usize) = usize::try_from(target) else {
+                        return Ok(CoreLibOutcome::throw(
+                            BuiltInExceptionKind::ArgumentOutOfRangeException,
+                        ));
+                    };
+                    *position = target_usize;
+                    Ok(CoreLibOutcome::Returned(Some(CoreValue::I64(target))))
+                }
                 HeapObject::NetworkStream { .. } | HeapObject::CompressionStream { .. } => Ok(
                     CoreLibOutcome::throw(BuiltInExceptionKind::NotSupportedException),
                 ),
@@ -1175,6 +1311,25 @@ pub(crate) fn dispatch_memory_stream_instance(
                     Err(err) => Ok(map_stream_io_error(&err, &p, false)),
                 }
             }
+            HeapObject::ZipEntryStream {
+                can_seek,
+                position,
+                closed,
+                ..
+            } => {
+                if *closed {
+                    return Ok(CoreLibOutcome::throw(
+                        BuiltInExceptionKind::ObjectDisposedException,
+                    ));
+                }
+                if !*can_seek {
+                    return Ok(CoreLibOutcome::throw(
+                        BuiltInExceptionKind::NotSupportedException,
+                    ));
+                }
+                let pos = i64::try_from(*position).unwrap_or(i64::MAX);
+                Ok(CoreLibOutcome::Returned(Some(CoreValue::I64(pos))))
+            }
             HeapObject::NetworkStream { .. } | HeapObject::CompressionStream { .. } => Ok(
                 CoreLibOutcome::throw(BuiltInExceptionKind::NotSupportedException),
             ),
@@ -1197,6 +1352,30 @@ pub(crate) fn dispatch_memory_stream_instance(
                     if *closed {
                         return Ok(CoreLibOutcome::throw(
                             BuiltInExceptionKind::ObjectDisposedException,
+                        ));
+                    }
+                    let Ok(pos_usize) = usize::try_from(new_pos) else {
+                        return Ok(CoreLibOutcome::throw(
+                            BuiltInExceptionKind::ArgumentOutOfRangeException,
+                        ));
+                    };
+                    *position = pos_usize;
+                    Ok(CoreLibOutcome::Returned(None))
+                }
+                HeapObject::ZipEntryStream {
+                    can_seek,
+                    position,
+                    closed,
+                    ..
+                } => {
+                    if *closed {
+                        return Ok(CoreLibOutcome::throw(
+                            BuiltInExceptionKind::ObjectDisposedException,
+                        ));
+                    }
+                    if !*can_seek {
+                        return Ok(CoreLibOutcome::throw(
+                            BuiltInExceptionKind::NotSupportedException,
                         ));
                     }
                     let Ok(pos_usize) = usize::try_from(new_pos) else {
@@ -1277,6 +1456,25 @@ pub(crate) fn dispatch_memory_stream_instance(
                     Err(err) => Ok(map_stream_io_error(&err, &p, false)),
                 }
             }
+            HeapObject::ZipEntryStream {
+                can_seek,
+                buffer,
+                closed,
+                ..
+            } => {
+                if *closed {
+                    return Ok(CoreLibOutcome::throw(
+                        BuiltInExceptionKind::ObjectDisposedException,
+                    ));
+                }
+                if !*can_seek {
+                    return Ok(CoreLibOutcome::throw(
+                        BuiltInExceptionKind::NotSupportedException,
+                    ));
+                }
+                let len = i64::try_from(buffer.len()).unwrap_or(i64::MAX);
+                Ok(CoreLibOutcome::Returned(Some(CoreValue::I64(len))))
+            }
             HeapObject::NetworkStream { .. } | HeapObject::CompressionStream { .. } => Ok(
                 CoreLibOutcome::throw(BuiltInExceptionKind::NotSupportedException),
             ),
@@ -1318,6 +1516,37 @@ pub(crate) fn dispatch_memory_stream_instance(
                     if *position > len_usize {
                         *position = len_usize;
                     }
+                    Ok(CoreLibOutcome::Returned(None))
+                }
+                HeapObject::ZipEntryStream {
+                    can_write,
+                    can_seek,
+                    buffer,
+                    position,
+                    dirty,
+                    closed,
+                    ..
+                } => {
+                    if *closed {
+                        return Ok(CoreLibOutcome::throw(
+                            BuiltInExceptionKind::ObjectDisposedException,
+                        ));
+                    }
+                    if !*can_write || !*can_seek {
+                        return Ok(CoreLibOutcome::throw(
+                            BuiltInExceptionKind::NotSupportedException,
+                        ));
+                    }
+                    let Ok(len_usize) = usize::try_from(new_len) else {
+                        return Ok(CoreLibOutcome::throw(
+                            BuiltInExceptionKind::ArgumentOutOfRangeException,
+                        ));
+                    };
+                    buffer.resize(len_usize, 0);
+                    if *position > len_usize {
+                        *position = len_usize;
+                    }
+                    *dirty = true;
                     Ok(CoreLibOutcome::Returned(None))
                 }
                 HeapObject::FileStream {
@@ -1377,9 +1606,14 @@ pub(crate) fn dispatch_memory_stream_instance(
         ("Flush", [] | [ElementType::Boolean]) => match ctx.heap.get(ms_ref)? {
             HeapObject::CompressionStream { closed: true, .. }
             | HeapObject::FileStream { closed: true, .. }
-            | HeapObject::NetworkStream { closed: true, .. } => Ok(CoreLibOutcome::throw(
+            | HeapObject::NetworkStream { closed: true, .. }
+            | HeapObject::ZipEntryStream { closed: true, .. } => Ok(CoreLibOutcome::throw(
                 BuiltInExceptionKind::ObjectDisposedException,
             )),
+            HeapObject::ZipEntryStream { closed: false, .. } => {
+                crate::zip::commit_zip_entry_stream(ctx, ms_ref)?;
+                Ok(CoreLibOutcome::Returned(None))
+            }
             HeapObject::FileStream {
                 handle_id, path, ..
             } => {
@@ -1634,6 +1868,19 @@ pub fn dispose_managed_stream_object(
         HeapObject::MemoryStream { .. } => {
             if let HeapObject::MemoryStream { closed, .. } = ctx.heap.get_mut(obj_ref)? {
                 *closed = true;
+            }
+            Ok(CoreLibOutcome::Returned(None))
+        }
+        HeapObject::ZipEntryStream { .. } => {
+            let already_closed = matches!(
+                ctx.heap.get(obj_ref)?,
+                HeapObject::ZipEntryStream { closed: true, .. }
+            );
+            if !already_closed {
+                crate::zip::commit_zip_entry_stream(ctx, obj_ref)?;
+                if let HeapObject::ZipEntryStream { closed, .. } = ctx.heap.get_mut(obj_ref)? {
+                    *closed = true;
+                }
             }
             Ok(CoreLibOutcome::Returned(None))
         }
@@ -2500,7 +2747,183 @@ pub(crate) fn dispatch_file_stream_ctor(
 // System.IO.BinaryWriter
 // ============================================================================
 
-fn check_stream_can_write(
+pub(crate) fn stream_read_all_from_start(
+    ctx: &mut CoreLibContext<'_>,
+    stream_ref: GcRef,
+) -> Result<core::result::Result<Vec<u8>, CoreLibOutcome>> {
+    match ctx.heap.get_mut(stream_ref)? {
+        HeapObject::MemoryStream {
+            buffer,
+            position,
+            closed,
+            ..
+        } => {
+            if *closed {
+                return Ok(Err(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ObjectDisposedException,
+                )));
+            }
+            let bytes = buffer.clone();
+            *position = bytes.len();
+            Ok(Ok(bytes))
+        }
+        HeapObject::FileStream {
+            handle_id,
+            path,
+            can_read,
+            closed,
+            ..
+        } => {
+            if *closed {
+                return Ok(Err(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ObjectDisposedException,
+                )));
+            }
+            if !*can_read {
+                return Ok(Err(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::NotSupportedException,
+                )));
+            }
+            let hid = *handle_id;
+            let p = path.clone();
+            let mut buf = Vec::new();
+            let Some(res) = with_file_handle(hid, |file| {
+                file.seek(SeekFrom::Start(0))?;
+                file.read_to_end(&mut buf)?;
+                Ok::<(), std::io::Error>(())
+            }) else {
+                return Ok(Err(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ObjectDisposedException,
+                )));
+            };
+            match res {
+                Ok(()) => Ok(Ok(buf)),
+                Err(err) => Ok(Err(map_stream_io_error(&err, &p, false))),
+            }
+        }
+        _ => read_all_from_managed_stream(ctx, stream_ref),
+    }
+}
+
+pub(crate) fn stream_overwrite_all(
+    ctx: &mut CoreLibContext<'_>,
+    stream_ref: GcRef,
+    data: &[u8],
+) -> Result<CoreLibOutcome> {
+    match ctx.heap.get_mut(stream_ref)? {
+        HeapObject::MemoryStream {
+            buffer,
+            position,
+            writable,
+            closed,
+        } => {
+            if *closed {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ObjectDisposedException,
+                ));
+            }
+            if !*writable {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::NotSupportedException,
+                ));
+            }
+            buffer.clear();
+            buffer.extend_from_slice(data);
+            *position = data.len();
+            Ok(CoreLibOutcome::Returned(None))
+        }
+        HeapObject::FileStream {
+            handle_id,
+            path,
+            can_write,
+            closed,
+            ..
+        } => {
+            if *closed {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ObjectDisposedException,
+                ));
+            }
+            if !*can_write {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::NotSupportedException,
+                ));
+            }
+            let hid = *handle_id;
+            let p = path.clone();
+            let Some(res) = with_file_handle(hid, |file| {
+                file.seek(SeekFrom::Start(0))?;
+                file.set_len(0)?;
+                file.write_all(data)?;
+                file.flush()?;
+                Ok::<(), std::io::Error>(())
+            }) else {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ObjectDisposedException,
+                ));
+            };
+            match res {
+                Ok(()) => Ok(CoreLibOutcome::Returned(None)),
+                Err(err) => Ok(map_stream_io_error(&err, &p, false)),
+            }
+        }
+        _ => write_bytes_to_local_stream(ctx, stream_ref, data),
+    }
+}
+
+pub(crate) fn open_file_stream_direct(
+    ctx: &mut CoreLibContext<'_>,
+    path: &str,
+    mode: i32,
+    access: i32,
+    roots: &[GcRef],
+) -> Result<core::result::Result<GcRef, CoreLibOutcome>> {
+    if path.is_empty() {
+        return Ok(Err(CoreLibOutcome::throw_with_message(
+            BuiltInExceptionKind::ArgumentException,
+            "Empty path name is not legal.",
+        )));
+    }
+    let can_read = (access & 1) != 0;
+    let can_write = (access & 2) != 0;
+    let mut opts = OpenOptions::new();
+    opts.read(can_read).write(can_write);
+    match mode {
+        1 => {
+            opts.create_new(true).write(true);
+        }
+        2 => {
+            opts.create(true).truncate(true).write(true);
+        }
+        3 => {}
+        4 => {
+            opts.create(true);
+        }
+        5 => {
+            opts.truncate(true).write(true);
+        }
+        6 => {
+            opts.create(true).append(true);
+        }
+        _ => {
+            return Ok(Err(CoreLibOutcome::throw(
+                BuiltInExceptionKind::ArgumentOutOfRangeException,
+            )));
+        }
+    }
+    let file = match opts.open(path) {
+        Ok(f) => f,
+        Err(err) => return Ok(Err(map_stream_io_error(&err, path, false))),
+    };
+    let hid = register_file_handle(file);
+    ctx.maybe_gc(roots)?;
+    let fs_ref = ctx
+        .heap
+        .alloc_file_stream(hid, path.to_owned(), can_read, can_write)?;
+    Ok(Ok(fs_ref))
+}
+
+pub(crate) fn check_stream_can_write(
     ctx: &CoreLibContext<'_>,
     stream_ref: GcRef,
 ) -> Result<core::result::Result<(), CoreLibOutcome>> {
@@ -2517,6 +2940,9 @@ fn check_stream_can_write(
             Ok(Ok(()))
         }
         HeapObject::FileStream {
+            can_write, closed, ..
+        }
+        | HeapObject::ZipEntryStream {
             can_write, closed, ..
         } => {
             if *closed || !*can_write {
@@ -2555,7 +2981,7 @@ fn check_stream_can_write(
     }
 }
 
-fn check_stream_can_read(
+pub(crate) fn check_stream_can_read(
     ctx: &CoreLibContext<'_>,
     stream_ref: GcRef,
 ) -> Result<core::result::Result<(), CoreLibOutcome>> {
@@ -2570,6 +2996,9 @@ fn check_stream_can_read(
             Ok(Ok(()))
         }
         HeapObject::FileStream {
+            can_read, closed, ..
+        }
+        | HeapObject::ZipEntryStream {
             can_read, closed, ..
         } => {
             if *closed || !*can_read {

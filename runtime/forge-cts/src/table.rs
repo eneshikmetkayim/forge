@@ -1906,7 +1906,12 @@ impl TypeTable {
             | TypeId::IMMUTABLE_DICTIONARY_BUILDER
             | TypeId::HASH_SET
             | TypeId::DICTIONARY_KEY_COLLECTION
-            | TypeId::DICTIONARY_VALUE_COLLECTION => matches!(
+            | TypeId::DICTIONARY_VALUE_COLLECTION
+            | TypeId::SORTED_DICTIONARY
+            | TypeId::SORTED_DICTIONARY_KEY_COLLECTION
+            | TypeId::SORTED_DICTIONARY_VALUE_COLLECTION
+            | TypeId::SORTED_SET
+            | TypeId::LINKED_LIST => matches!(
                 target_def,
                 TypeId::IENUMERABLE
                     | TypeId::IENUMERABLE_OF_T
@@ -1931,6 +1936,11 @@ impl TypeTable {
             | TypeId::DICTIONARY_ENUMERATOR
             | TypeId::DICTIONARY_KEY_COLLECTION_ENUMERATOR
             | TypeId::DICTIONARY_VALUE_COLLECTION_ENUMERATOR
+            | TypeId::SORTED_DICTIONARY_ENUMERATOR
+            | TypeId::SORTED_DICTIONARY_KEY_COLLECTION_ENUMERATOR
+            | TypeId::SORTED_DICTIONARY_VALUE_COLLECTION_ENUMERATOR
+            | TypeId::SORTED_SET_ENUMERATOR
+            | TypeId::LINKED_LIST_ENUMERATOR
             | TypeId::CHAR_ENUMERATOR
             | TypeId::LINQ_ENUMERATOR => matches!(
                 target_def,
@@ -1945,6 +1955,8 @@ impl TypeTable {
             | TypeId::NETWORK_STREAM
             | TypeId::GZIP_STREAM
             | TypeId::DEFLATE_STREAM
+            | TypeId::ZIP_ARCHIVE
+            | TypeId::ZIP_ENTRY_STREAM
             | TypeId::TEXT_READER
             | TypeId::STREAM_READER
             | TypeId::TEXT_WRITER
@@ -1969,7 +1981,11 @@ impl TypeTable {
                     | TypeId::IENUMERATOR_OF_T
                     | TypeId::IDISPOSABLE
             ),
-            TypeId::STRING_COMPARER => target_def == TypeId::IEQUALITY_COMPARER_OF_T,
+            TypeId::STRING_COMPARER => matches!(
+                target_def,
+                TypeId::IEQUALITY_COMPARER_OF_T | TypeId::ICOMPARER_OF_T
+            ),
+            TypeId::COMPARER_OF_T => target_def == TypeId::ICOMPARER_OF_T,
             _ => false,
         };
         if builtin_match {
@@ -4261,6 +4277,166 @@ impl TypeTable {
                 Some(TypeId::VALUE_TYPE),
                 FieldLayout::new(),
             ),
+            make_builtin(
+                TypeId::ZIP_ARCHIVE,
+                "System.IO.Compression",
+                "ZipArchive",
+                0x0000_0001,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::ZIP_ARCHIVE_ENTRY,
+                "System.IO.Compression",
+                "ZipArchiveEntry",
+                0x0000_0001,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::ZIP_ARCHIVE_MODE,
+                "System.IO.Compression",
+                "ZipArchiveMode",
+                0x0000_0101,
+                Some(TypeId::ENUM),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::ZIP_FILE,
+                "System.IO.Compression",
+                "ZipFile",
+                0x0000_0001,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::ZIP_ENTRY_STREAM,
+                "System.IO.Compression",
+                "ZipEntryStream",
+                0x0000_0001,
+                Some(TypeId::STREAM),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::ICOMPARER_OF_T,
+                "System.Collections.Generic",
+                "IComparer`1",
+                TYPE_ATTR_INTERFACE,
+                None,
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::COMPARER_OF_T,
+                "System.Collections.Generic",
+                "Comparer`1",
+                0x0000_0001,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::SORTED_DICTIONARY,
+                "System.Collections.Generic",
+                "SortedDictionary`2",
+                0x0000_0001,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::SORTED_DICTIONARY_ENUMERATOR,
+                "System.Collections.Generic",
+                "SortedDictionary`2+Enumerator",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::SORTED_DICTIONARY_KEY_COLLECTION,
+                "System.Collections.Generic",
+                "SortedDictionary`2+KeyCollection",
+                0x0000_0001,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::SORTED_DICTIONARY_KEY_COLLECTION_ENUMERATOR,
+                "System.Collections.Generic",
+                "SortedDictionary`2+KeyCollection+Enumerator",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::SORTED_DICTIONARY_VALUE_COLLECTION,
+                "System.Collections.Generic",
+                "SortedDictionary`2+ValueCollection",
+                0x0000_0001,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::SORTED_DICTIONARY_VALUE_COLLECTION_ENUMERATOR,
+                "System.Collections.Generic",
+                "SortedDictionary`2+ValueCollection+Enumerator",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::SORTED_SET,
+                "System.Collections.Generic",
+                "SortedSet`1",
+                0x0000_0001,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::SORTED_SET_ENUMERATOR,
+                "System.Collections.Generic",
+                "SortedSet`1+Enumerator",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::LINKED_LIST,
+                "System.Collections.Generic",
+                "LinkedList`1",
+                0x0000_0001,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::LINKED_LIST_NODE,
+                "System.Collections.Generic",
+                "LinkedListNode`1",
+                0x0000_0001,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::LINKED_LIST_ENUMERATOR,
+                "System.Collections.Generic",
+                "LinkedList`1+Enumerator",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::LAZY_OF_T,
+                "System",
+                "Lazy`1",
+                0x0000_0001,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::LAZY_THREAD_SAFETY_MODE,
+                "System.Threading",
+                "LazyThreadSafetyMode",
+                0x0000_0101,
+                Some(TypeId::ENUM),
+                FieldLayout::new(),
+            ),
         ];
 
         for mut desc in builtins {
@@ -4604,6 +4780,39 @@ fn builtin_type_id_by_name(namespace: &str, name: &str) -> Option<TypeId> {
         ("System.Threading.Tasks", "Parallel") => Some(TypeId::PARALLEL),
         ("System.Threading.Tasks", "ParallelOptions") => Some(TypeId::PARALLEL_OPTIONS),
         ("System.Threading.Tasks", "ParallelLoopResult") => Some(TypeId::PARALLEL_LOOP_RESULT),
+        ("System.IO.Compression", "ZipArchive") => Some(TypeId::ZIP_ARCHIVE),
+        ("System.IO.Compression", "ZipArchiveEntry") => Some(TypeId::ZIP_ARCHIVE_ENTRY),
+        ("System.IO.Compression", "ZipArchiveMode") => Some(TypeId::ZIP_ARCHIVE_MODE),
+        ("System.IO.Compression", "ZipFile") => Some(TypeId::ZIP_FILE),
+        ("System.Collections.Generic", "IComparer`1") => Some(TypeId::ICOMPARER_OF_T),
+        ("System.Collections.Generic", "Comparer`1") => Some(TypeId::COMPARER_OF_T),
+        ("System.Collections.Generic", "SortedDictionary`2") => Some(TypeId::SORTED_DICTIONARY),
+        ("System.Collections.Generic", "SortedDictionary`2+Enumerator") => {
+            Some(TypeId::SORTED_DICTIONARY_ENUMERATOR)
+        }
+        ("System.Collections.Generic", "SortedDictionary`2+KeyCollection") => {
+            Some(TypeId::SORTED_DICTIONARY_KEY_COLLECTION)
+        }
+        ("System.Collections.Generic", "SortedDictionary`2+KeyCollection+Enumerator") => {
+            Some(TypeId::SORTED_DICTIONARY_KEY_COLLECTION_ENUMERATOR)
+        }
+        ("System.Collections.Generic", "SortedDictionary`2+ValueCollection") => {
+            Some(TypeId::SORTED_DICTIONARY_VALUE_COLLECTION)
+        }
+        ("System.Collections.Generic", "SortedDictionary`2+ValueCollection+Enumerator") => {
+            Some(TypeId::SORTED_DICTIONARY_VALUE_COLLECTION_ENUMERATOR)
+        }
+        ("System.Collections.Generic", "SortedSet`1") => Some(TypeId::SORTED_SET),
+        ("System.Collections.Generic", "SortedSet`1+Enumerator") => {
+            Some(TypeId::SORTED_SET_ENUMERATOR)
+        }
+        ("System.Collections.Generic", "LinkedList`1") => Some(TypeId::LINKED_LIST),
+        ("System.Collections.Generic", "LinkedListNode`1") => Some(TypeId::LINKED_LIST_NODE),
+        ("System.Collections.Generic", "LinkedList`1+Enumerator") => {
+            Some(TypeId::LINKED_LIST_ENUMERATOR)
+        }
+        ("System", "Lazy`1") => Some(TypeId::LAZY_OF_T),
+        ("System.Threading", "LazyThreadSafetyMode") => Some(TypeId::LAZY_THREAD_SAFETY_MODE),
         _ => None,
     }
 }
@@ -4644,6 +4853,15 @@ fn populate_builtin_enum_metadata(desc: &mut TypeDescriptor) {
                 ("Fastest", 1),
                 ("NoCompression", 2),
                 ("SmallestSize", 3),
+            ],
+            false,
+        )),
+        TypeId::ZIP_ARCHIVE_MODE => Some((&[("Read", 0), ("Create", 1), ("Update", 2)], false)),
+        TypeId::LAZY_THREAD_SAFETY_MODE => Some((
+            &[
+                ("None", 0),
+                ("PublicationOnly", 1),
+                ("ExecutionAndPublication", 2),
             ],
             false,
         )),

@@ -352,7 +352,14 @@ pub fn dispatch_dictionary_projection_collection(
     };
     match (method_name, sig.params.len()) {
         ("get_Count", 0) => {
-            let (_, count) = ctx.heap.dictionary_info(dict_ref)?;
+            let count = match ctx.heap.get(dict_ref)? {
+                HeapObject::Dictionary { entries, .. }
+                | HeapObject::SortedDictionary { entries, .. }
+                | HeapObject::ImmutableDictionary { entries, .. }
+                | HeapObject::ImmutableDictionaryBuilder { entries, .. } => entries.len(),
+                HeapObject::ConcurrentDictionary { entries, .. } => entries.len(),
+                _ => ctx.heap.dictionary_info(dict_ref)?.1,
+            };
             let count_i32 = i32::try_from(count)
                 .map_err(|_| ForgeError::runtime(541, "Dictionary count exceeds int32"))?;
             Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(count_i32))))
@@ -433,6 +440,7 @@ pub fn dispatch_builtin_enumerator_instance(
                     let next_item = match ctx.heap.get(source)? {
                         HeapObject::List { items, .. }
                         | HeapObject::HashSet { items, .. }
+                        | HeapObject::SortedSet { items, .. }
                         | HeapObject::ImmutableArrayBuilder { items, .. }
                         | HeapObject::ImmutableList { items, .. }
                         | HeapObject::ImmutableListBuilder { items, .. } => {
@@ -509,6 +517,7 @@ pub fn dispatch_builtin_enumerator_instance(
                 } => {
                     let entry = match ctx.heap.get(dict)? {
                         HeapObject::Dictionary { entries, .. }
+                        | HeapObject::SortedDictionary { entries, .. }
                         | HeapObject::ImmutableDictionary { entries, .. }
                         | HeapObject::ImmutableDictionaryBuilder { entries, .. } => {
                             entries.get(index).copied()
@@ -548,6 +557,7 @@ pub fn dispatch_builtin_enumerator_instance(
                 } => {
                     let entry = match ctx.heap.get(dict)? {
                         HeapObject::Dictionary { entries, .. }
+                        | HeapObject::SortedDictionary { entries, .. }
                         | HeapObject::ImmutableDictionary { entries, .. }
                         | HeapObject::ImmutableDictionaryBuilder { entries, .. } => {
                             entries.get(index).copied()
@@ -674,6 +684,34 @@ pub fn dispatch_builtin_enumerator_instance(
                         Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(0))))
                     }
                 }
+                EnumeratorKind::LinkedList { next_node, .. } => {
+                    if let Some(node_ref) = next_node {
+                        let (val, next_after) = match ctx.heap.get(node_ref)? {
+                            HeapObject::LinkedListNode { value, next, .. } => (*value, *next),
+                            other => {
+                                return Err(ForgeError::runtime(
+                                    506,
+                                    format!(
+                                        "LinkedList enumerator expected LinkedListNode, found {}",
+                                        other.runtime_type_id()
+                                    ),
+                                ));
+                            }
+                        };
+                        let (_, kind_mut) = ctx.heap.enumerator_mut(enum_ref)?;
+                        if let EnumeratorKind::LinkedList {
+                            next_node: cur_next,
+                            current,
+                        } = kind_mut
+                        {
+                            *cur_next = next_after;
+                            *current = val;
+                        }
+                        Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(1))))
+                    } else {
+                        Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(0))))
+                    }
+                }
                 EnumeratorKind::Span { .. } | EnumeratorKind::LinqOperator(_) => {
                     Ok(CoreLibOutcome::NotHandled)
                 }
@@ -688,7 +726,8 @@ pub fn dispatch_builtin_enumerator_instance(
                 | EnumeratorKind::Range { current, .. }
                 | EnumeratorKind::Repeat { current, .. }
                 | EnumeratorKind::Snapshot { current, .. }
-                | EnumeratorKind::SnapshotKvp { current, .. } => *current,
+                | EnumeratorKind::SnapshotKvp { current, .. }
+                | EnumeratorKind::LinkedList { current, .. } => *current,
                 EnumeratorKind::Empty => ManagedValue::Null,
                 EnumeratorKind::Span { .. } | EnumeratorKind::LinqOperator(_) => {
                     return Ok(CoreLibOutcome::NotHandled);

@@ -9,9 +9,9 @@ use forge_foundation::{ForgeError, Result};
 
 use crate::types::{
     ArrayElementKind, ArrayStorage, CompressionModeKind, CompressionStreamKind, EncodingKind,
-    EnumeratorKind, GcRef, HeapObject, JsonDomNode, LinqEnumeratorState, LinqSequenceKind,
-    ManagedValue, MethodHandle, RandomStateKind, RegexGroupData, SpanBacking, StreamWriterTarget,
-    TaskState, TypeId,
+    EnumeratorKind, GcRef, HeapObject, JsonDomNode, LazyState, LinqEnumeratorState,
+    LinqSequenceKind, ManagedValue, MethodHandle, RandomStateKind, RegexGroupData, SpanBacking,
+    StreamWriterTarget, TaskState, TypeId, ZipArchiveModeKind,
 };
 
 /// Default maximum number of live objects allowed in [`GcHeap`].
@@ -3297,6 +3297,325 @@ impl GcHeap {
         }
     }
 
+    /// Allocates a managed `System.IO.Compression.ZipArchive` instance.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_zip_archive(
+        &mut self,
+        stream: GcRef,
+        mode: ZipArchiveModeKind,
+        leave_open: bool,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::ZipArchive {
+            stream,
+            mode,
+            leave_open,
+            entries: Vec::new(),
+            disposed: false,
+        })
+    }
+
+    /// Allocates a managed `System.IO.Compression.ZipArchiveEntry` instance.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn alloc_zip_archive_entry(
+        &mut self,
+        archive: GcRef,
+        full_name: String,
+        compression_method: u16,
+        crc32: u32,
+        uncompressed_length: u64,
+        compressed_length: u64,
+        compressed_data: Vec<u8>,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::ZipArchiveEntry {
+            archive,
+            full_name,
+            compression_method,
+            crc32,
+            uncompressed_length,
+            compressed_length,
+            compressed_data,
+            deleted: false,
+        })
+    }
+
+    /// Allocates a managed `System.IO.Stream` returned by `ZipArchiveEntry.Open()`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
+    pub fn alloc_zip_entry_stream(
+        &mut self,
+        entry: GcRef,
+        archive: GcRef,
+        can_read: bool,
+        can_write: bool,
+        can_seek: bool,
+        buffer: Vec<u8>,
+        dirty: bool,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::ZipEntryStream {
+            entry,
+            archive,
+            can_read,
+            can_write,
+            can_seek,
+            buffer,
+            position: 0,
+            dirty,
+            closed: false,
+        })
+    }
+
+    /// Allocates a managed `System.Collections.Generic.Comparer<T>` instance.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_comparer(&mut self, type_id: TypeId, comparison: Option<GcRef>) -> Result<GcRef> {
+        self.alloc(HeapObject::Comparer {
+            type_id,
+            comparison,
+        })
+    }
+
+    /// Allocates a managed `System.Collections.Generic.SortedDictionary<TKey, TValue>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_sorted_dictionary(
+        &mut self,
+        type_id: TypeId,
+        comparer: Option<GcRef>,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::SortedDictionary {
+            type_id,
+            comparer,
+            entries: Vec::new(),
+        })
+    }
+
+    /// Returns `(type_id, comparer, count)` for the `SortedDictionary<K, V>` referenced by `r`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or is not a [`HeapObject::SortedDictionary`].
+    pub fn sorted_dictionary_info(&self, r: GcRef) -> Result<(TypeId, Option<GcRef>, usize)> {
+        match self.get(r)? {
+            HeapObject::SortedDictionary {
+                type_id,
+                comparer,
+                entries,
+            } => Ok((*type_id, *comparer, entries.len())),
+            other => Err(ForgeError::runtime(
+                506,
+                format!(
+                    "managed object {r} is not a System.Collections.Generic.SortedDictionary<K, V>"
+                ),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Returns shared access to entries of the `SortedDictionary<K, V>` referenced by `r`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or is not a [`HeapObject::SortedDictionary`].
+    pub fn sorted_dictionary_entries(&self, r: GcRef) -> Result<&[(ManagedValue, ManagedValue)]> {
+        match self.get(r)? {
+            HeapObject::SortedDictionary { entries, .. } => Ok(entries.as_slice()),
+            other => Err(ForgeError::runtime(
+                506,
+                format!(
+                    "managed object {r} is not a System.Collections.Generic.SortedDictionary<K, V>"
+                ),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Returns mutable access to entries of the `SortedDictionary<K, V>` referenced by `r`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or is not a [`HeapObject::SortedDictionary`].
+    pub fn sorted_dictionary_entries_mut(
+        &mut self,
+        r: GcRef,
+    ) -> Result<&mut Vec<(ManagedValue, ManagedValue)>> {
+        match self.get_mut(r)? {
+            HeapObject::SortedDictionary { entries, .. } => Ok(entries),
+            other => Err(ForgeError::runtime(
+                506,
+                format!(
+                    "managed object {r} is not a System.Collections.Generic.SortedDictionary<K, V>"
+                ),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Allocates a managed `System.Collections.Generic.SortedSet<T>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_sorted_set(
+        &mut self,
+        type_id: TypeId,
+        element_kind: ArrayElementKind,
+        comparer: Option<GcRef>,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::SortedSet {
+            type_id,
+            element_kind,
+            comparer,
+            items: Vec::new(),
+        })
+    }
+
+    /// Returns `(type_id, element_kind, comparer, count)` for the `SortedSet<T>` referenced by `r`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or is not a [`HeapObject::SortedSet`].
+    pub fn sorted_set_info(
+        &self,
+        r: GcRef,
+    ) -> Result<(TypeId, ArrayElementKind, Option<GcRef>, usize)> {
+        match self.get(r)? {
+            HeapObject::SortedSet {
+                type_id,
+                element_kind,
+                comparer,
+                items,
+            } => Ok((*type_id, *element_kind, *comparer, items.len())),
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a System.Collections.Generic.SortedSet<T>"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Returns shared access to sorted items of the `SortedSet<T>` referenced by `r`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or is not a [`HeapObject::SortedSet`].
+    pub fn sorted_set_items(&self, r: GcRef) -> Result<(ArrayElementKind, &[ManagedValue])> {
+        match self.get(r)? {
+            HeapObject::SortedSet {
+                element_kind,
+                items,
+                ..
+            } => Ok((*element_kind, items.as_slice())),
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a System.Collections.Generic.SortedSet<T>"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Returns mutable access to sorted items of the `SortedSet<T>` referenced by `r`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or is not a [`HeapObject::SortedSet`].
+    pub fn sorted_set_items_mut(
+        &mut self,
+        r: GcRef,
+    ) -> Result<(ArrayElementKind, &mut Vec<ManagedValue>)> {
+        match self.get_mut(r)? {
+            HeapObject::SortedSet {
+                element_kind,
+                items,
+                ..
+            } => Ok((*element_kind, items)),
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a System.Collections.Generic.SortedSet<T>"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Allocates an empty managed `System.Collections.Generic.LinkedList<T>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_linked_list(
+        &mut self,
+        type_id: TypeId,
+        node_type_id: TypeId,
+        element_kind: ArrayElementKind,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::LinkedList {
+            type_id,
+            node_type_id,
+            element_kind,
+            head: None,
+            tail: None,
+            count: 0,
+        })
+    }
+
+    /// Allocates a managed `System.Collections.Generic.LinkedListNode<T>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_linked_list_node(
+        &mut self,
+        type_id: TypeId,
+        list: Option<GcRef>,
+        prev: Option<GcRef>,
+        next: Option<GcRef>,
+        value: ManagedValue,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::LinkedListNode {
+            type_id,
+            list,
+            prev,
+            next,
+            value,
+        })
+    }
+
+    /// Allocates a managed `System.Lazy<T>` instance.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_lazy(
+        &mut self,
+        type_id: TypeId,
+        state: LazyState,
+        thread_safety_mode: u8,
+        value_factory: Option<GcRef>,
+        value: ManagedValue,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::Lazy {
+            type_id,
+            state,
+            thread_safety_mode,
+            value_factory,
+            value,
+            cached_exception: None,
+        })
+    }
+
     /// Reads element `index` from the [`HeapObject::Array`] referenced by `r`.
     ///
     /// # Errors
@@ -3646,6 +3965,68 @@ impl GcHeap {
                     out.push(*ct);
                 }
             }
+            HeapObject::ZipArchive {
+                stream, entries, ..
+            } => {
+                out.push(*stream);
+                out.extend(entries.iter().copied());
+            }
+            HeapObject::ZipArchiveEntry { archive, .. } => {
+                out.push(*archive);
+            }
+            HeapObject::ZipEntryStream { entry, archive, .. } => {
+                out.push(*entry);
+                out.push(*archive);
+            }
+            HeapObject::Comparer { comparison, .. } => {
+                if let Some(del) = comparison {
+                    out.push(*del);
+                }
+            }
+            HeapObject::LinkedList { head, tail, .. } => {
+                if let Some(h) = head {
+                    out.push(*h);
+                }
+                if let Some(t) = tail {
+                    out.push(*t);
+                }
+            }
+            HeapObject::LinkedListNode {
+                list,
+                prev,
+                next,
+                value,
+                ..
+            } => {
+                if let Some(l) = list {
+                    out.push(*l);
+                }
+                if let Some(p) = prev {
+                    out.push(*p);
+                }
+                if let Some(n) = next {
+                    out.push(*n);
+                }
+                if let ManagedValue::Object(child) = value {
+                    out.push(*child);
+                }
+            }
+            HeapObject::Lazy {
+                value_factory,
+                value,
+                cached_exception,
+                ..
+            } => {
+                if let Some(f) = value_factory {
+                    out.push(*f);
+                }
+                if let ManagedValue::Object(child) = value {
+                    out.push(*child);
+                }
+                if let Some(ex) = cached_exception {
+                    out.push(*ex);
+                }
+            }
             HeapObject::Memory { backing, .. } => match backing {
                 SpanBacking::Empty => {}
                 SpanBacking::Array(r) | SpanBacking::String(r) => out.push(*r),
@@ -3754,6 +4135,9 @@ impl GcHeap {
             }
             HeapObject::HashSet {
                 comparer, items, ..
+            }
+            | HeapObject::SortedSet {
+                comparer, items, ..
             } => {
                 if let Some(cmp) = comparer {
                     out.push(*cmp);
@@ -3815,6 +4199,9 @@ impl GcHeap {
                 }
             }
             HeapObject::Dictionary {
+                comparer, entries, ..
+            }
+            | HeapObject::SortedDictionary {
                 comparer, entries, ..
             }
             | HeapObject::ImmutableDictionary {
@@ -3893,6 +4280,16 @@ impl GcHeap {
                         if let ManagedValue::Object(child) = v {
                             out.push(*child);
                         }
+                    }
+                    if let ManagedValue::Object(c) = current {
+                        out.push(*c);
+                    }
+                }
+                EnumeratorKind::LinkedList {
+                    next_node, current, ..
+                } => {
+                    if let Some(n) = next_node {
+                        out.push(*n);
                     }
                     if let ManagedValue::Object(c) = current {
                         out.push(*c);
@@ -5276,6 +5673,195 @@ mod tests {
             heap.array_primitive_raw_view(arr, ArrayElementKind::I64),
             Some((addr_before, 4))
         );
+        Ok(())
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines, clippy::similar_names)]
+    fn phase25a_zip_sorted_collections_linkedlist_and_lazy_traced_by_gc() -> Result<()> {
+        let mut heap = GcHeap::new(GcPolicy::new().with_collection_threshold(None));
+
+        // 1. ZipArchive -> backing stream + ZipArchiveEntry + ZipEntryStream
+        let zip_ms = heap.alloc_memory_stream(Vec::new(), true)?;
+        let zip_arch = heap.alloc_zip_archive(zip_ms, ZipArchiveModeKind::Update, true)?;
+        let zip_entry = heap.alloc_zip_archive_entry(
+            zip_arch,
+            String::from("docs/hello.txt"),
+            8,
+            0x1234_5678,
+            5,
+            5,
+            b"hello".to_vec(),
+        )?;
+        if let HeapObject::ZipArchive { entries, .. } = heap.get_mut(zip_arch)? {
+            entries.push(zip_entry);
+        }
+        let zip_entry_stream = heap.alloc_zip_entry_stream(
+            zip_entry,
+            zip_arch,
+            true,
+            true,
+            true,
+            b"hello".to_vec(),
+            false,
+        )?;
+
+        // 2. SortedDictionary -> comparer + keys + values
+        let sd_cmp =
+            heap.alloc_string_comparer(crate::types::StringComparerKind::OrdinalIgnoreCase)?;
+        let sd = heap.alloc_sorted_dictionary(TypeId::SORTED_DICTIONARY, Some(sd_cmp))?;
+        let sd_k = heap.alloc_string("Alpha")?;
+        let sd_v = heap.alloc_string("ValueA")?;
+        heap.sorted_dictionary_entries_mut(sd)?
+            .push((ManagedValue::Object(sd_k), ManagedValue::Object(sd_v)));
+
+        // 3. SortedSet -> comparer + items
+        let ss_cmp = heap.alloc_comparer(TypeId::COMPARER_OF_T, None)?;
+        let ss =
+            heap.alloc_sorted_set(TypeId::SORTED_SET, ArrayElementKind::String, Some(ss_cmp))?;
+        let ss_item = heap.alloc_string("sorted-item")?;
+        heap.sorted_set_items_mut(ss)?
+            .1
+            .push(ManagedValue::Object(ss_item));
+
+        // 4. LinkedList <-> doubly-linked LinkedListNode cycle + node values
+        let ll = heap.alloc_linked_list(
+            TypeId::LINKED_LIST,
+            TypeId::LINKED_LIST_NODE,
+            ArrayElementKind::String,
+        )?;
+        let ll_v1 = heap.alloc_string("node-1")?;
+        let ll_v2 = heap.alloc_string("node-2")?;
+        let n1 = heap.alloc_linked_list_node(
+            TypeId::LINKED_LIST_NODE,
+            Some(ll),
+            None,
+            None,
+            ManagedValue::Object(ll_v1),
+        )?;
+        let n2 = heap.alloc_linked_list_node(
+            TypeId::LINKED_LIST_NODE,
+            Some(ll),
+            Some(n1),
+            None,
+            ManagedValue::Object(ll_v2),
+        )?;
+        if let HeapObject::LinkedListNode { next, .. } = heap.get_mut(n1)? {
+            *next = Some(n2);
+        }
+        if let HeapObject::LinkedList {
+            head, tail, count, ..
+        } = heap.get_mut(ll)?
+        {
+            *head = Some(n1);
+            *tail = Some(n2);
+            *count = 2;
+        }
+
+        // Unreachable cyclic LinkedList that must be swept cleanly.
+        let dead_ll = heap.alloc_linked_list(
+            TypeId::LINKED_LIST,
+            TypeId::LINKED_LIST_NODE,
+            ArrayElementKind::String,
+        )?;
+        let dead_v = heap.alloc_string("dead-node")?;
+        let dead_n = heap.alloc_linked_list_node(
+            TypeId::LINKED_LIST_NODE,
+            Some(dead_ll),
+            None,
+            None,
+            ManagedValue::Object(dead_v),
+        )?;
+        if let HeapObject::LinkedList {
+            head, tail, count, ..
+        } = heap.get_mut(dead_ll)?
+        {
+            *head = Some(dead_n);
+            *tail = Some(dead_n);
+            *count = 1;
+        }
+
+        // 5. Lazy<T>: uninitialized with factory delegate, created with value, faulted with exception
+        let lazy_target = heap.alloc_string("closure-env")?;
+        let lazy_factory =
+            heap.alloc_delegate(TypeId::FUNC_1, Some(lazy_target), MethodHandle::from_raw(7))?;
+        let lazy_uninit = heap.alloc_lazy(
+            TypeId::LAZY_OF_T,
+            LazyState::Uninitialized,
+            2,
+            Some(lazy_factory),
+            ManagedValue::Null,
+        )?;
+
+        let lazy_val = heap.alloc_string("lazy-created-value")?;
+        let lazy_created = heap.alloc_lazy(
+            TypeId::LAZY_OF_T,
+            LazyState::Created,
+            2,
+            None,
+            ManagedValue::Object(lazy_val),
+        )?;
+
+        let lazy_ex_msg = heap.alloc_string("lazy-fault-msg")?;
+        let lazy_ex = heap.alloc_instance(
+            TypeId::INVALID_OPERATION_EXCEPTION,
+            vec![ManagedValue::Object(lazy_ex_msg)],
+        )?;
+        let lazy_faulted = heap.alloc_lazy(
+            TypeId::LAZY_OF_T,
+            LazyState::Faulted,
+            2,
+            None,
+            ManagedValue::Null,
+        )?;
+        if let HeapObject::Lazy {
+            cached_exception, ..
+        } = heap.get_mut(lazy_faulted)?
+        {
+            *cached_exception = Some(lazy_ex);
+        }
+
+        // Root ONLY top-level handles; all nested objects must survive while dead_ll cycle sweeps!
+        let report = heap.collect(&[
+            zip_entry_stream,
+            sd,
+            ss,
+            ll,
+            lazy_uninit,
+            lazy_created,
+            lazy_faulted,
+        ])?;
+        assert_eq!(report.reclaimed_objects, 3);
+        assert!(!heap.is_live(dead_ll));
+        assert!(!heap.is_live(dead_n));
+        assert!(!heap.is_live(dead_v));
+
+        for live in [
+            zip_ms,
+            zip_arch,
+            zip_entry,
+            zip_entry_stream,
+            sd_cmp,
+            sd_k,
+            sd_v,
+            ss_cmp,
+            ss_item,
+            n1,
+            n2,
+            ll_v1,
+            ll_v2,
+            lazy_target,
+            lazy_factory,
+            lazy_val,
+            lazy_ex,
+            lazy_ex_msg,
+        ] {
+            assert!(heap.is_live(live), "expected {live} to survive GC");
+        }
+
+        // Reclaiming all roots sweeps the entire cyclic graph down to 0 live objects.
+        let final_report = heap.collect(&[])?;
+        assert_eq!(final_report.live_after, 0);
         Ok(())
     }
 }
