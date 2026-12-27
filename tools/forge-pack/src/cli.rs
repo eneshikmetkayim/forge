@@ -27,6 +27,12 @@ pub struct BundleArgs {
     pub name: String,
     /// Package semantic version.
     pub version: String,
+    /// Optional path to `LICENSE` file to validate and stage at bundle root.
+    pub license_file: Option<PathBuf>,
+    /// Optional path to `THIRD_PARTY_NOTICES.txt` to validate and stage at bundle root.
+    pub third_party_notices: Option<PathBuf>,
+    /// Require a validated `LICENSE` or `LICENSE.txt` in the final bundle before sealing.
+    pub require_license: bool,
     /// Emit machine-readable JSON output.
     pub json: bool,
 }
@@ -180,6 +186,9 @@ fn execute_bundle(args: BundleArgs) -> Result<CliOutput> {
         output_dir: args.output,
         name: args.name,
         version: args.version,
+        license_file: args.license_file,
+        third_party_notices: args.third_party_notices,
+        require_license: args.require_license,
     };
     let report = create_portable_bundle(&spec)?;
     let stdout = if args.json {
@@ -307,6 +316,9 @@ fn parse_bundle_args(args: &[String]) -> Result<CliCommand> {
     let mut output: Option<PathBuf> = None;
     let mut name: Option<String> = None;
     let mut version: Option<String> = None;
+    let mut license_file: Option<PathBuf> = None;
+    let mut third_party_notices: Option<PathBuf> = None;
+    let mut require_license = false;
     let mut json = false;
 
     let mut i = 0;
@@ -317,6 +329,17 @@ fn parse_bundle_args(args: &[String]) -> Result<CliCommand> {
             "--output" => output = Some(PathBuf::from(take_value(args, &mut i, "--output")?)),
             "--name" => name = Some(take_value(args, &mut i, "--name")?),
             "--version" => version = Some(take_value(args, &mut i, "--version")?),
+            "--license-file" => {
+                license_file = Some(PathBuf::from(take_value(args, &mut i, "--license-file")?));
+            }
+            "--third-party-notices" => {
+                third_party_notices = Some(PathBuf::from(take_value(
+                    args,
+                    &mut i,
+                    "--third-party-notices",
+                )?));
+            }
+            "--require-license" => require_license = true,
             "--json" => json = true,
             other => {
                 return Err(ForgeError::new(
@@ -333,6 +356,9 @@ fn parse_bundle_args(args: &[String]) -> Result<CliCommand> {
         output: require_flag(output, "--output", "bundle")?,
         name: require_flag(name, "--name", "bundle")?,
         version: require_flag(version, "--version", "bundle")?,
+        license_file,
+        third_party_notices,
+        require_license,
         json,
     }))
 }
@@ -481,7 +507,8 @@ fn help_text() -> String {
     String::from(
         "forge-pack — Deterministic Windows 11 portable & MSIX manifest packaging tool\n\n\
 USAGE:\n\
-  forge-pack bundle   --input <dir> --output <dir> --name <pkg> --version <semver> [--json]\n\
+  forge-pack bundle   --input <dir> --output <dir> --name <pkg> --version <semver> \\\n\
+                      [--license-file <path>] [--third-party-notices <path>] [--require-license] [--json]\n\
   forge-pack verify   --bundle <zip> --checksums <SHA256SUMS.txt> [--json]\n\
   forge-pack extract  --bundle <zip> --checksums <SHA256SUMS.txt> --output <dir> [--json]\n\
   forge-pack manifest --name <id> --publisher <CN=...> --version <4-part> \\\n\

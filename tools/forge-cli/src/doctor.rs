@@ -197,6 +197,7 @@ pub fn format_doctor_text(report: &DoctorReport) -> String {
         report.workspace.reference_runtime,
         report.workspace.normative_spec
     );
+    let _ = writeln!(out, "{:<22} {}", "License:", report.workspace.license);
 
     let _ = writeln!(out, "\nToolchains:");
     let _ = writeln!(
@@ -331,6 +332,8 @@ mod tests {
 
         let text = format_doctor_text(&report);
         assert!(text.contains("FORGE Environment Doctor"));
+        assert!(text.contains("License:"));
+        assert!(text.contains("PolyForm-Noncommercial-1.0.0"));
         assert!(text.contains("rust_native"));
         assert!(text.contains("forge_clr"));
         Ok(())

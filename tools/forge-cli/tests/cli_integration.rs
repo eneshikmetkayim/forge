@@ -123,11 +123,15 @@ fn cli_doctor_and_compat_emit_honest_json_and_text() -> Result<(), Box<dyn Error
             .any(|p| p.plane == ExecutionPlane::ForgeClr && p.ready)
     );
 
+    assert_eq!(doctor.workspace.license, "PolyForm-Noncommercial-1.0.0");
+
     let doctor_text_out = run_forge(&["doctor"])?;
     assert_success("forge doctor", &doctor_text_out);
     let doctor_text = String::from_utf8_lossy(&doctor_text_out.stdout);
     assert!(doctor_text.contains("FORGE Environment Doctor"));
     assert!(doctor_text.contains("READY"));
+    assert!(doctor_text.contains("License:"));
+    assert!(doctor_text.contains("PolyForm-Noncommercial-1.0.0"));
 
     let compat_json_out = run_forge(&["compat", "--json"])?;
     assert_success("forge compat --json", &compat_json_out);
@@ -144,6 +148,8 @@ fn cli_doctor_and_compat_emit_honest_json_and_text() -> Result<(), Box<dyn Error
     for cap in [
         "Dictionary<K,V>",
         "System.IO.Path",
+        "System.MathF",
+        "BitConverter",
         "JsonSerializer",
         "forge-reflection",
         "HttpClient",
@@ -167,6 +173,8 @@ fn cli_doctor_and_compat_emit_honest_json_and_text() -> Result<(), Box<dyn Error
     for cap in [
         "Tier 2 optimizing JIT",
         "RtlAddFunctionTable",
+        "UWOP_SAVE_XMM128",
+        "SSE2",
         "write barriers",
     ] {
         assert!(

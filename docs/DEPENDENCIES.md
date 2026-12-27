@@ -1,6 +1,7 @@
 # FORGE Dependencies Policy & Evaluation Register
 
-> **Last Updated:** 2026-12-26 (`VS-001`)
+> **Last Updated:** 2026-12-27 (Phase 14 — Licensing Hardening & Docs Sync)  
+> **Third-Party Notices:** [THIRD_PARTY_NOTICES.txt](../THIRD_PARTY_NOTICES.txt) (`104` resolved third-party crates for `x86_64-pc-windows-msvc`, generated deterministically from `cargo metadata --offline --filter-platform x86_64-pc-windows-msvc --format-version 1`)
 
 ## 1. Dependency Governance Policy
 
@@ -10,25 +11,39 @@
 4. **Clean-Room Rule for `.NET`:** `dotnet/runtime` may ONLY be used as an external behavioral reference and differential test oracle (installed `.NET 10 LTS` SDK / public ECMA-335 specification). Never vendor or translate `dotnet/runtime` source files into FORGE crates.
 5. **Version Pinning & Supply Chain:** Keep `Cargo.lock` reviewed in PRs, restrict default features where practical, and avoid unmaintained crates.
 
-## 2. Active Workspace Dependencies (`VS-001`)
+## 2. Active Direct Workspace Dependencies (`[workspace.dependencies]`)
 
-| Crate | Version | License | Layer(s) | Purpose |
-|---|---|---|---|---|
-| `thiserror` | `2.0` | MIT OR Apache-2.0 | `crates/forge-foundation` | Ergonomic `std::error::Error` and `Display` derivations for `ForgeError`. |
-| `serde` | `1.0` (`derive`) | MIT OR Apache-2.0 | `crates/forge-foundation` | Serialization/deserialization of structured diagnostics and platform/runtime contracts. |
-| `serde_json` *(dev-only)* | `1.0` | MIT OR Apache-2.0 | `crates/forge-foundation` tests | JSON round-trip verification in unit and doc tests. |
+All **20** direct external crates declared in root [`Cargo.toml`](../Cargo.toml) are permissively licensed (zero copyleft/GPL/AGPL dependencies) and retain their original upstream licenses independently of FORGE's `PolyForm-Noncommercial-1.0.0` license.
 
-## 3. Evaluated Dependencies for Future Phases (Not Yet Added to `Cargo.toml`)
+| Crate | Declared Spec | Resolved Version (`Cargo.lock`) | License | Consuming Workspace Layer(s) | Purpose |
+|---|---|---|---|---|---|
+| `bytes` | `1.12` | `1.12.2` | `MIT` | `frameworks/forge-http` | Zero-copy byte buffers for Rust-native HTTP/1.1 & HTTP/2 payloads. |
+| `hmac` | `0.13` (`zeroize`) | `0.13.0` | `MIT OR Apache-2.0` | `crates/forge-security` | Audited RustCrypto RFC 4231 HMAC-SHA256 signing & HS256 JWT verification. |
+| `http` | `1.6` | `1.6.0` | `MIT OR Apache-2.0` | `frameworks/forge-http` | Typed HTTP request, response, method, status, and header primitives. |
+| `http-body-util` | `0.1` | `0.1.5` | `MIT` | `frameworks/forge-http` | Composable streaming body utilities for `hyper` `1.x`. |
+| `hyper` | `1.13` (`client`, `server`, `http1`, `http2`) | `1.13.1` | `MIT` | `frameworks/forge-http` | Rust-native HTTP/1.1 and HTTP/2 client/server transport engine. |
+| `hyper-util` | `0.1` (`tokio`, `server-auto`, `server-graceful`, `http1`, `http2`) | `0.1.22` | `MIT` | `frameworks/forge-http` | Tokio I/O adapters and graceful HTTP/1+HTTP/2 server lifecycle integration. |
+| `opentelemetry` | `0.33` (`trace`, `metrics`) | `0.33.1` | `Apache-2.0` | `crates/forge-telemetry` | Vendor-neutral distributed tracing and metrics APIs. |
+| `opentelemetry_sdk` | `0.33` (`trace`, `metrics`, `testing`) | `0.33.1` | `Apache-2.0` | `crates/forge-telemetry` | OpenTelemetry SDK providers, exporters, and deterministic in-memory test pipelines. |
+| `serde` | `1.0` (`derive`) | `1.0.230` | `MIT OR Apache-2.0` | `crates/`, `platforms/`, `runtime/forge-corelib`, `frameworks/`, `desktop/`, `tools/`, `benchmarks/`, `tests/`, `examples/` | Serialization and deserialization of structured diagnostics, contracts, config, and CLI JSON reports. |
+| `serde_json` | `1.0` | `1.0.157` | `MIT OR Apache-2.0` | `crates/` *(dev in `forge-foundation`, `forge-telemetry`)*, `runtime/forge-corelib`, `frameworks/`, `tools/`, `benchmarks/`, `tests/`, `examples/` | JSON codec for CLI `--json` contracts, OpenAPI 3.1.0, config/web endpoints, and `System.Text.Json`. |
+| `sha2` | `0.11` (`zeroize`) | `0.11.3` | `MIT OR Apache-2.0` | `crates/forge-security` | Audited RustCrypto NIST FIPS 180-4 SHA-256 hashing (`forge-pack` `SHA256SUMS.txt` and `forge-security`). |
+| `subtle` | `2.6` | `2.6.1` | `BSD-3-Clause` | `crates/forge-security` | Constant-time byte comparison (`ct_eq_bytes`) preventing timing side channels in HMAC/JWT and bundle verification. |
+| `thiserror` | `2.0` | `2.0.24` | `MIT OR Apache-2.0` | `crates/forge-foundation` | Ergonomic `std::error::Error` and `Display` derivations for `ForgeError`. |
+| `tokio` | `1` (`rt-multi-thread`, `macros`, `net`, `sync`, `time`, `signal`) | `1.55.0` | `MIT` | `frameworks/` (`forge-hosting`, `forge-http`, `forge-web`, `forge-resilience`), `examples/` (`native-service`, `native-web`) | Multi-threaded async runtime strictly for the Rust-native application/service plane (never conflated with ForgeCLR). |
+| `tower` | `0.5` (`util`) | `0.5.3` | `MIT` | `frameworks/` (`forge-http`, `forge-resilience`, `forge-web`) | Composable Rust-native service and middleware abstractions. |
+| `tracing` | `0.1` | `0.1.45` | `MIT` | `crates/forge-logging`, `frameworks/` (`forge-hosting`, `forge-http`, `forge-web`), `examples/` (`native-service`, `native-web`) | Structured diagnostic spans and events across the Rust-native plane. |
+| `tracing-subscriber` | `0.3` (`fmt`, `json`, `env-filter`) | `0.3.24` | `MIT` | `crates/forge-logging` *(dev in `forge-http`)* | Formatted/JSON log subscribers and `RUST_LOG`-style env filtering. |
+| `windows` | `0.101` | `0.101.0` | `MIT OR Apache-2.0` | `platforms/forge-win32` *(strictly isolated)* | Official Microsoft Win32, COM, DWM, Direct2D, DirectWrite, UIA, W^X, and SEH projections per ADR-004 & ADR-005. |
+| `windows-core` | `0.101` | `0.101.0` | `MIT OR Apache-2.0` | `platforms/forge-win32` *(strictly isolated)* | Core COM/HRESULT/interface runtime support for `windows-rs` (`0.101.x`). |
+| `zeroize` | `1.9` (`derive`) | `1.9.2` | `Apache-2.0 OR MIT` | `crates/forge-security` | Guaranteed memory zeroization on drop for `SecretString` and `SecretBytes`. |
 
-| Dependency | Target Version / Scope | License | Planned Layer / Phase | Decision & Rationale |
-|---|---|---|---|---|
-| **`windows` (`windows-rs`)** | `0.101.x` | MIT OR Apache-2.0 | `platforms/` (Phase 2 / `VS-006`, Phases 7–9) | **Approved (ADR-004).** Official Microsoft Rust projections for Win32, COM, Direct2D, DirectWrite, DXGI, and Windows Composition. Strictly isolated behind `platforms/`. |
-| **`tokio`** | `1.x` | MIT | `frameworks/` (Phase 8) | **Approved for Rust-native frameworks.** Mature multi-threaded async runtime for Rust-native services and I/O. MUST NOT be conflated with ForgeCLR managed thread pools. |
-| **`hyper`** | `1.x` | MIT | `frameworks/` (Phase 8) | **Approved for Rust-native HTTP.** Low-level HTTP/1 and HTTP/2 engine for Rust-native service frameworks. |
-| **`tower`** | `0.5.x` | MIT | `frameworks/` (Phase 8) | **Approved for Rust-native middleware.** Composable service/middleware traits pairing with `hyper` and `tokio`. |
-| **`serde`** | `1.0` | MIT OR Apache-2.0 | `crates/`, `frameworks/`, `tools/` (Active) | **Approved & Active.** Standard Rust serialization framework for contracts, test reports, and configuration. |
-| **`opentelemetry`** | Latest stable at Phase 8/11 | Apache-2.0 | `frameworks/`, `tools/` (Phase 8/11) | **Approved for observability.** Vendor-neutral traces, metrics, and structured telemetry for diagnostics and tooling. |
-| **`dotnet/runtime` (`.NET 10 LTS` SDK)** | `.NET 10 LTS` | MIT (external tool only) | `tools/` differential harness (`VS-002..VS-007` / Phases 3–4) | **Approved as Reference Oracle Only (ADR-003).** Used exclusively as an external compiler (`csc`/`dotnet build`) and behavioral reference runtime for automated differential testing. Never linked or copied into FORGE crates. |
+## 3. Complete Transitive Third-Party Inventory & External Reference Tooling
+
+- **Complete Third-Party Notices ([`THIRD_PARTY_NOTICES.txt`](../THIRD_PARTY_NOTICES.txt)):** Lists all **104** resolved third-party crates (`name`, `version`, `license`, `repository`, `authors`) for target `x86_64-pc-windows-msvc` across `MIT`, `MIT OR Apache-2.0`, `Apache-2.0`, `Apache-2.0 OR MIT`, `Apache-2.0 / MIT`, `BSD-3-Clause` (`subtle`), `BSD-2-Clause OR Apache-2.0 OR MIT`, `(MIT OR Apache-2.0) AND Unicode-3.0`, and `Unlicense OR MIT` — with **zero** GPL/AGPL/copyleft crates. All third-party components retain their original permissive licenses and are **not** relicensed under `PolyForm-Noncommercial-1.0.0`.
+- **Distribution Notice Requirement:** Every distributed portable release bundle created via `forge-pack bundle` MUST stage both the complete root [`LICENSE`](../LICENSE) (with exact `Required Notice:`) and [`THIRD_PARTY_NOTICES.txt`](../THIRD_PARTY_NOTICES.txt) via `--license-file LICENSE --third-party-notices THIRD_PARTY_NOTICES.txt --require-license`.
+- **External Build/Test Reference Oracle (Not a Cargo Dependency):**
+  - **`dotnet/runtime` / Microsoft `.NET 10 LTS` SDK (`10.0.405`, MIT — external tool only):** Approved strictly as an external C# compiler (`dotnet build`) and behavioral differential test oracle per **ADR-003**. Never linked, vendored, or translated into FORGE Rust crates.
 
 ## 4. Explicitly Rejected Dependencies (Per Owner ADRs)
 

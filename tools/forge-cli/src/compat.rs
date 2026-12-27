@@ -58,7 +58,7 @@ pub fn build_compat_report() -> CompatReport {
             "Full System.Net TLS/HTTPS, DNS, and raw sockets (only loopback HTTP/1.1 HttpClient is verified)",
         ),
         String::from(
-            "Full BCL coverage (LINQ, Span<T>, ref struct, floating-point/decimal, arbitrary user structs)",
+            "Full BCL coverage (LINQ, Span<T>, ref struct, decimal, arbitrary user structs)",
         ),
         String::from("Reflection.Emit / dynamic code generation"),
         String::from("COM ABI interop & Windows Runtime (WinRT) projections"),
@@ -135,7 +135,10 @@ fn l1_capabilities() -> Vec<String> {
             "Multi-threaded OS execution runtime with lock-ordered SharedRuntimeState, MonitorTable, and ThreadRegistry (forge-threading, forge-interpreter)",
         ),
         String::from(
-            "Custom Windows x64 Tier 1 baseline & Tier 2 optimizing JIT (forge-ir SSA passes + forge-jit register allocation, W^X, PE32+ SEH, JIT GC allocation/write barriers & JIT-to-managed EH unwinding)",
+            "IEEE-754 single/double floating-point (`float`/`double`, `r4`/`r8`) CIL arithmetic, comparisons, conversions, arrays, fields, and boxing",
+        ),
+        String::from(
+            "Custom Windows x64 Tier 1 baseline & Tier 2 optimizing JIT (forge-ir SSA passes + forge-jit GPR/SSE2 XMM register allocation, W^X, PE32+ SEH including UWOP_SAVE_XMM128, JIT GC allocation/write barriers & JIT-to-managed EH unwinding)",
         ),
     ]
 }
@@ -151,7 +154,7 @@ fn l2_capabilities() -> Vec<String> {
         String::from("System.Collections.Generic.List<T> and GC-traced Dictionary<K,V>"),
         String::from("System.IO.Path, System.IO.File, and System.IO.Directory"),
         String::from(
-            "System.Math (Abs, Min, Max, Clamp) and System.Environment (NewLine, CurrentManagedThreadId)",
+            "System.Math / System.MathF (Abs, Min, Max, Clamp, Sqrt, Pow, Floor, Ceiling, Round, Truncate, Sin/Cos/Tan/Exp/Log), System.Single/Double (IsNaN, IsInfinity), System.BitConverter, and System.Environment (NewLine, CurrentManagedThreadId)",
         ),
         String::from(
             "System.Text.Json.JsonSerializer (POCOs, List<T>, Dictionary<K,V>, arrays, string escaping, JsonException)",
@@ -178,7 +181,10 @@ fn l4_capabilities() -> Vec<String> {
             "Custom Windows x64 Tier 1 baseline & Tier 2 optimizing JIT per ADR-005 (forge-ir SSA optimizer + forge-jit linear-scan/loop-weighted register allocation, zero Cranelift)",
         ),
         String::from(
-            "Strict W^X executable code sealing (PAGE_READWRITE -> PAGE_EXECUTE_READ) & PE32+ RtlAddFunctionTable SEH unwind registration (including UWOP_PUSH_NONVOL)",
+            "Strict W^X executable code sealing (PAGE_READWRITE -> PAGE_EXECUTE_READ) & PE32+ RtlAddFunctionTable SEH unwind registration (including UWOP_PUSH_NONVOL and UWOP_SAVE_XMM128)",
+        ),
+        String::from(
+            "Scalar Windows x64 SSE2 floating-point (`float`/`double`) Tier 1 & Tier 2 JIT codegen, XMM register allocation, and Win64 entry-adapter thunk marshaling",
         ),
         String::from(
             "Tiered Tier 0 -> Tier 1 & Tier 2 hot-method promotion (JitCodeCache, forge run --tiered / --tier2), static field helpers, and live JIT-to-GC safepoint root preservation",
@@ -254,6 +260,8 @@ mod tests {
         for needle in [
             "Dictionary<K,V>",
             "System.IO.Path",
+            "System.MathF",
+            "BitConverter",
             "JsonSerializer",
             "forge-reflection",
             "HttpClient",
@@ -277,6 +285,8 @@ mod tests {
         for needle in [
             "Tier 2 optimizing JIT",
             "RtlAddFunctionTable",
+            "UWOP_SAVE_XMM128",
+            "SSE2",
             "write barriers",
         ] {
             assert!(
@@ -285,12 +295,20 @@ mod tests {
             );
         }
 
-        for needle in ["WinUI 3", "Cranelift", "Reflection.Emit", "COM ABI", "SIMD"] {
+        for needle in [
+            "WinUI 3",
+            "Cranelift",
+            "Reflection.Emit",
+            "COM ABI",
+            "SIMD",
+            "decimal",
+        ] {
             assert!(
                 contains_any(&report.unsupported_areas, needle),
                 "missing unsupported area `{needle}`"
             );
         }
+        assert!(!contains_any(&report.unsupported_areas, "floating-point"));
         assert!(!contains_any(
             &report.unsupported_areas,
             "Multi-threaded OS scheduler"

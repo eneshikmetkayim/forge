@@ -1,0 +1,554 @@
+FORGE Third-Party Software Notices
+==================================
+
+FORGE itself is source-available under the PolyForm Noncommercial License 1.0.0:
+  Required Notice: Copyright (c) 2026 Enes Hikmet Kayım (https://github.com/eneshikmetkayim/forge)
+  License URL:     https://polyformproject.org/licenses/noncommercial/1.0.0
+  Full Terms:      LICENSE
+
+IMPORTANT NOTICE ON THIRD-PARTY COMPONENTS
+------------------------------------------
+FORGE depends on the third-party Rust crates listed below (resolved for target
+`x86_64-pc-windows-msvc` from `Cargo.lock` via
+`cargo metadata --offline --filter-platform x86_64-pc-windows-msvc --format-version 1`).
+
+Every third-party dependency retains its own original permissive license and
+copyright notices. None of these third-party components are relicensed under
+`PolyForm-Noncommercial-1.0.0`; their original licenses continue to govern them
+independently of FORGE.
+
+Resolved Third-Party Crates: 104 (target: x86_64-pc-windows-msvc)
+License Distribution:
+  - (MIT OR Apache-2.0) AND Unicode-3.0: 1
+  - Apache-2.0: 3
+  - Apache-2.0 / MIT: 1
+  - Apache-2.0 OR MIT: 9
+  - BSD-2-Clause OR Apache-2.0 OR MIT: 1
+  - BSD-3-Clause: 1
+  - MIT: 26
+  - MIT OR Apache-2.0: 60
+  - Unlicense OR MIT: 2
+
+--------------------------------------------------------------------------------
+Complete Resolved Third-Party Crate Inventory
+--------------------------------------------------------------------------------
+
+aho-corasick 1.1.5
+  License:    Unlicense OR MIT
+  Repository: https://github.com/BurntSushi/aho-corasick
+  Authors:    Andrew Gallant <jamslam@gmail.com>
+
+atomic-waker 1.1.2
+  License:    Apache-2.0 OR MIT
+  Repository: https://github.com/smol-rs/atomic-waker
+  Authors:    Stjepan Glavina <stjepang@gmail.com>, Contributors to futures-rs
+
+block-buffer 0.12.3
+  License:    MIT OR Apache-2.0
+  Repository: https://github.com/RustCrypto/utils
+  Authors:    RustCrypto Developers
+
+bytes 1.12.2
+  License:    MIT
+  Repository: https://github.com/tokio-rs/bytes
+  Authors:    Carl Lerche <me@carllerche.com>, Sean McArthur <sean@seanmonstar.com>
+
+cfg-if 1.0.5
+  License:    MIT OR Apache-2.0
+  Repository: https://github.com/rust-lang/cfg-if
+  Authors:    Alex Crichton <alex@alexcrichton.com>
+
+cmov 0.5.4
+  License:    Apache-2.0 OR MIT
+  Repository: https://github.com/RustCrypto/utils
+  Authors:    RustCrypto Developers
+
+const-oid 0.10.3
+  License:    Apache-2.0 OR MIT
+  Repository: https://github.com/RustCrypto/formats
+  Authors:    RustCrypto Developers
+
+cpufeatures 0.3.2
+  License:    MIT OR Apache-2.0
+  Repository: https://github.com/RustCrypto/utils
+  Authors:    RustCrypto Developers
+
+crypto-common 0.2.2
+  License:    MIT OR Apache-2.0
+  Repository: https://github.com/RustCrypto/traits
+  Authors:    RustCrypto Developers
+
+ctutils 0.4.9
+  License:    Apache-2.0 OR MIT
+  Repository: https://github.com/RustCrypto/utils
+  Authors:    RustCrypto Developers
+
+digest 0.11.3
+  License:    MIT OR Apache-2.0
+  Repository: https://github.com/RustCrypto/traits
+  Authors:    RustCrypto Developers
+
+equivalent 1.0.3
+  License:    Apache-2.0 OR MIT
+  Repository: https://github.com/indexmap-rs/equivalent
+  Authors:    (see upstream repository)
+
+fnv 1.0.7
+  License:    Apache-2.0 / MIT
+  Repository: https://github.com/servo/rust-fnv
+  Authors:    Alex Crichton <alex@alexcrichton.com>
+
+futures-channel 0.3.34
+  License:    MIT OR Apache-2.0
+  Repository: https://github.com/rust-lang/futures-rs
+  Authors:    (see upstream repository)
+
+futures-core 0.3.34
+  License:    MIT OR Apache-2.0
+  Repository: https://github.com/rust-lang/futures-rs
+  Authors:    (see upstream repository)
+
+futures-executor 0.3.34
+  License:    MIT OR Apache-2.0
+  Repository: https://github.com/rust-lang/futures-rs
+  Authors:    (see upstream repository)
+
+futures-macro 0.3.34
+  License:    MIT OR Apache-2.0
+  Repository: https://github.com/rust-lang/futures-rs
+  Authors:    (see upstream repository)
+
+futures-sink 0.3.34
+  License:    MIT OR Apache-2.0
+  Repository: https://github.com/rust-lang/futures-rs
+  Authors:    (see upstream repository)
+
+futures-task 0.3.34
+  License:    MIT OR Apache-2.0
+  Repository: https://github.com/rust-lang/futures-rs
+  Authors:    (see upstream repository)
+
+futures-util 0.3.34
+  License:    MIT OR Apache-2.0
+  Repository: https://github.com/rust-lang/futures-rs
+  Authors:    (see upstream repository)
+
+getrandom 0.3.4
+  License:    MIT OR Apache-2.0
+  Repository: https://github.com/rust-random/getrandom
+  Authors:    The Rand Project Developers
+
+h2 0.4.21
+  License:    MIT
+  Repository: https://github.com/hyperium/h2
+  Authors:    Carl Lerche <me@carllerche.com>, Sean McArthur <sean@seanmonstar.com>
+
+hashbrown 0.17.2
+  License:    MIT OR Apache-2.0
+  Repository: https://github.com/rust-lang/hashbrown
+  Authors:    (see upstream repository)
+
+hmac 0.13.0
+  License:    MIT OR Apache-2.0
+  Repository: https://github.com/RustCrypto/MACs
+  Authors:    RustCrypto Developers
+
+http 1.6.0
+  License:    MIT OR Apache-2.0
+  Repository: https://github.com/hyperium/http
+  Authors:    Alex Crichton <alex@alexcrichton.com>, Carl Lerche <me@carllerche.com>, Sean McArthur <sean@seanmonstar.com>
+
+http-body 1.1.0
+  License:    MIT
+  Repository: https://github.com/hyperium/http-body
+  Authors:    Carl Lerche <me@carllerche.com>, Lucio Franco <luciofranco14@gmail.com>, Sean McArthur <sean@seanmonstar.com>
+
+http-body-util 0.1.5
+  License:    MIT
+  Repository: https://github.com/hyperium/http-body
+  Authors:    Carl Lerche <me@carllerche.com>, Lucio Franco <luciofranco14@gmail.com>, Sean McArthur <sean@seanmonstar.com>
+
+httparse 1.10.1
+  License:    MIT OR Apache-2.0
+  Repository: https://github.com/seanmonstar/httparse
+  Authors:    Sean McArthur <sean@seanmonstar.com>
+
+httpdate 1.0.4
+  License:    MIT OR Apache-2.0
+  Repository: https://github.com/pyfisch/httpdate
+  Authors:    Pyfisch <pyfisch@posteo.org>
+
+hybrid-array 0.4.16
+  License:    MIT OR Apache-2.0
+  Repository: https://github.com/RustCrypto/hybrid-array
+  Authors:    RustCrypto Developers
+
+hyper 1.13.1
+  License:    MIT
+  Repository: https://github.com/hyperium/hyper
+  Authors:    Sean McArthur <sean@seanmonstar.com>
+
+hyper-util 0.1.22
+  License:    MIT
+  Repository: https://github.com/hyperium/hyper-util
+  Authors:    Sean McArthur <sean@seanmonstar.com>
+
+indexmap 2.15.0
+  License:    Apache-2.0 OR MIT
+  Repository: https://github.com/indexmap-rs/indexmap
+  Authors:    (see upstream repository)
+
+itoa 1.0.19
+  License:    MIT OR Apache-2.0
+  Repository: https://github.com/dtolnay/itoa
+  Authors:    David Tolnay <dtolnay@gmail.com>
+
+lazy_static 1.5.1
+  License:    MIT OR Apache-2.0
+  Repository: https://github.com/rust-lang-nursery/lazy-static.rs
+  Authors:    Marvin Löbel <loebel.marvin@gmail.com>
+
+log 0.4.35
+  License:    MIT OR Apache-2.0
+  Repository: https://github.com/rust-lang/log
+  Authors:    The Rust Project Developers
+
+matchers 0.2.0
+  License:    MIT
+  Repository: https://github.com/hawkw/matchers
+  Authors:    Eliza Weisman <eliza@buoyant.io>
+
+memchr 2.8.4
+  License:    Unlicense OR MIT
+  Repository: https://github.com/BurntSushi/memchr
+  Authors:    Andrew Gallant <jamslam@gmail.com>, bluss
+
+mio 1.2.6
+  License:    MIT
+  Repository: https://github.com/tokio-rs/mio
+  Authors:    Carl Lerche <me@carllerche.com>, Thomas de Zeeuw <thomasdezeeuw@gmail.com>, Tokio Contributors <team@tokio.rs>
+
+nu-ansi-term 0.50.3
+  License:    MIT
+  Repository: https://github.com/nushell/nu-ansi-term
+  Authors:    ogham@bsago.me, Ryan Scheel (Havvy) <ryan.havvy@gmail.com>, Josh Triplett <josh@joshtriplett.org>, The Nushell Project Developers
+
+once_cell 1.21.4
+  License:    MIT OR Apache-2.0
+  Repository: https://github.com/matklad/once_cell
+  Authors:    Aleksey Kladov <aleksey.kladov@gmail.com>
+
+opentelemetry 0.33.1
+  License:    Apache-2.0
+  Repository: https://github.com/open-telemetry/opentelemetry-rust/tree/main/opentelemetry
+  Authors:    (see upstream repository)
+
+opentelemetry_sdk 0.33.1
+  License:    Apache-2.0
+  Repository: https://github.com/open-telemetry/opentelemetry-rust/tree/main/opentelemetry-sdk
+  Authors:    (see upstream repository)
+
+percent-encoding 2.3.2
+  License:    MIT OR Apache-2.0
+  Repository: https://github.com/servo/rust-url/
+  Authors:    The rust-url developers
+
+pin-project-lite 0.2.19
+  License:    Apache-2.0 OR MIT
+  Repository: https://github.com/taiki-e/pin-project-lite
+  Authors:    (see upstream repository)
+
+ppv-lite86 0.2.21
+  License:    MIT OR Apache-2.0
+  Repository: https://github.com/cryptocorrosion/cryptocorrosion
+  Authors:    The CryptoCorrosion Contributors
+
+proc-macro2 1.0.109
+  License:    MIT OR Apache-2.0
+  Repository: https://github.com/dtolnay/proc-macro2
+  Authors:    David Tolnay <dtolnay@gmail.com>, Alex Crichton <alex@alexcrichton.com>
+
+quote 1.0.47
+  License:    MIT OR Apache-2.0
+  Repository: https://github.com/dtolnay/quote
+  Authors:    David Tolnay <dtolnay@gmail.com>
+
+rand 0.9.5
+  License:    MIT OR Apache-2.0
+  Repository: https://github.com/rust-random/rand
+  Authors:    The Rand Project Developers, The Rust Project Developers
+
+rand_chacha 0.9.0
+  License:    MIT OR Apache-2.0
+  Repository: https://github.com/rust-random/rand
+  Authors:    The Rand Project Developers, The Rust Project Developers, The CryptoCorrosion Contributors
+
+rand_core 0.9.5
+  License:    MIT OR Apache-2.0
+  Repository: https://github.com/rust-random/rand
+  Authors:    The Rand Project Developers, The Rust Project Developers
+
+regex-automata 0.4.19
+  License:    MIT OR Apache-2.0
+  Repository: https://github.com/rust-lang/regex
+  Authors:    The Rust Project Developers, Andrew Gallant <jamslam@gmail.com>
+
+regex-syntax 0.8.12
+  License:    MIT OR Apache-2.0
+  Repository: https://github.com/rust-lang/regex
+  Authors:    The Rust Project Developers, Andrew Gallant <jamslam@gmail.com>
+
+serde 1.0.230
+  License:    MIT OR Apache-2.0
+  Repository: https://github.com/serde-rs/serde
+  Authors:    Erick Tryzelaar <erick.tryzelaar@gmail.com>, David Tolnay <dtolnay@gmail.com>
+
+serde_core 1.0.230
+  License:    MIT OR Apache-2.0
+  Repository: https://github.com/serde-rs/serde
+  Authors:    Erick Tryzelaar <erick.tryzelaar@gmail.com>, David Tolnay <dtolnay@gmail.com>
+
+serde_derive 1.0.230
+  License:    MIT OR Apache-2.0
+  Repository: https://github.com/serde-rs/serde
+  Authors:    Erick Tryzelaar <erick.tryzelaar@gmail.com>, David Tolnay <dtolnay@gmail.com>
+
+serde_json 1.0.157
+  License:    MIT OR Apache-2.0
+  Repository: https://github.com/serde-rs/json
+  Authors:    (see upstream repository)
+
+sha2 0.11.3
+  License:    MIT OR Apache-2.0
+  Repository: https://github.com/RustCrypto/hashes
+  Authors:    RustCrypto Developers
+
+sharded-slab 0.1.7
+  License:    MIT
+  Repository: https://github.com/hawkw/sharded-slab
+  Authors:    Eliza Weisman <eliza@buoyant.io>
+
+slab 0.4.12
+  License:    MIT
+  Repository: https://github.com/tokio-rs/slab
+  Authors:    Carl Lerche <me@carllerche.com>
+
+smallvec 1.16.7
+  License:    MIT OR Apache-2.0
+  Repository: https://github.com/smallvec/smallvec
+  Authors:    The Servo Project Developers
+
+socket2 0.6.7
+  License:    MIT OR Apache-2.0
+  Repository: https://github.com/rust-lang/socket2
+  Authors:    Alex Crichton <alex@alexcrichton.com>, Thomas de Zeeuw <thomasdezeeuw@gmail.com>
+
+subtle 2.6.1
+  License:    BSD-3-Clause
+  Repository: https://github.com/dalek-cryptography/subtle
+  Authors:    Isis Lovecruft <isis@patternsinthevoid.net>, Henry de Valence <hdevalence@hdevalence.ca>
+
+syn 2.0.119
+  License:    MIT OR Apache-2.0
+  Repository: https://github.com/dtolnay/syn
+  Authors:    David Tolnay <dtolnay@gmail.com>
+
+syn 3.0.10
+  License:    MIT OR Apache-2.0
+  Repository: https://github.com/dtolnay/syn
+  Authors:    David Tolnay <dtolnay@gmail.com>
+
+sync_wrapper 1.0.3
+  License:    Apache-2.0
+  Repository: https://github.com/Actyx/sync_wrapper
+  Authors:    Actyx AG <developer@actyx.io>
+
+thiserror 2.0.24
+  License:    MIT OR Apache-2.0
+  Repository: https://github.com/dtolnay/thiserror
+  Authors:    David Tolnay <dtolnay@gmail.com>
+
+thiserror-impl 2.0.24
+  License:    MIT OR Apache-2.0
+  Repository: https://github.com/dtolnay/thiserror
+  Authors:    David Tolnay <dtolnay@gmail.com>
+
+thread_local 1.1.10
+  License:    MIT OR Apache-2.0
+  Repository: https://github.com/Amanieu/thread_local-rs
+  Authors:    Amanieu d'Antras <amanieu@gmail.com>
+
+tokio 1.55.0
+  License:    MIT
+  Repository: https://github.com/tokio-rs/tokio
+  Authors:    Tokio Contributors <team@tokio.rs>
+
+tokio-macros 2.7.2
+  License:    MIT
+  Repository: https://github.com/tokio-rs/tokio
+  Authors:    Tokio Contributors <team@tokio.rs>
+
+tokio-util 0.7.20
+  License:    MIT
+  Repository: https://github.com/tokio-rs/tokio
+  Authors:    Tokio Contributors <team@tokio.rs>
+
+tower 0.5.3
+  License:    MIT
+  Repository: https://github.com/tower-rs/tower
+  Authors:    Tower Maintainers <team@tower-rs.com>
+
+tower-layer 0.3.3
+  License:    MIT
+  Repository: https://github.com/tower-rs/tower
+  Authors:    Tower Maintainers <team@tower-rs.com>
+
+tower-service 0.3.3
+  License:    MIT
+  Repository: https://github.com/tower-rs/tower
+  Authors:    Tower Maintainers <team@tower-rs.com>
+
+tracing 0.1.45
+  License:    MIT
+  Repository: https://github.com/tokio-rs/tracing
+  Authors:    Eliza Weisman <eliza@buoyant.io>, Tokio Contributors <team@tokio.rs>
+
+tracing-attributes 0.1.32
+  License:    MIT
+  Repository: https://github.com/tokio-rs/tracing
+  Authors:    Tokio Contributors <team@tokio.rs>, Eliza Weisman <eliza@buoyant.io>, David Barsky <dbarsky@amazon.com>
+
+tracing-core 0.1.37
+  License:    MIT
+  Repository: https://github.com/tokio-rs/tracing
+  Authors:    Tokio Contributors <team@tokio.rs>
+
+tracing-log 0.2.0
+  License:    MIT
+  Repository: https://github.com/tokio-rs/tracing
+  Authors:    Tokio Contributors <team@tokio.rs>
+
+tracing-serde 0.2.1
+  License:    MIT
+  Repository: https://github.com/tokio-rs/tracing
+  Authors:    Tokio Contributors <team@tokio.rs>
+
+tracing-subscriber 0.3.24
+  License:    MIT
+  Repository: https://github.com/tokio-rs/tracing
+  Authors:    Eliza Weisman <eliza@buoyant.io>, David Barsky <me@davidbarsky.com>, Tokio Contributors <team@tokio.rs>
+
+try-lock 0.2.5
+  License:    MIT
+  Repository: https://github.com/seanmonstar/try-lock
+  Authors:    Sean McArthur <sean@seanmonstar.com>
+
+typenum 1.20.1
+  License:    MIT OR Apache-2.0
+  Repository: https://github.com/paholg/typenum
+  Authors:    (see upstream repository)
+
+unicode-ident 1.0.27
+  License:    (MIT OR Apache-2.0) AND Unicode-3.0
+  Repository: https://github.com/dtolnay/unicode-ident
+  Authors:    David Tolnay <dtolnay@gmail.com>
+
+want 0.3.2
+  License:    MIT
+  Repository: https://github.com/seanmonstar/want
+  Authors:    Sean McArthur <sean@seanmonstar.com>
+
+windows 0.101.0
+  License:    MIT OR Apache-2.0
+  Repository: https://github.com/microsoft/windows-rs
+  Authors:    (see upstream repository)
+
+windows-collections 0.101.0
+  License:    MIT OR Apache-2.0
+  Repository: https://github.com/microsoft/windows-rs
+  Authors:    (see upstream repository)
+
+windows-core 0.101.0
+  License:    MIT OR Apache-2.0
+  Repository: https://github.com/microsoft/windows-rs
+  Authors:    (see upstream repository)
+
+windows-future 0.101.0
+  License:    MIT OR Apache-2.0
+  Repository: https://github.com/microsoft/windows-rs
+  Authors:    (see upstream repository)
+
+windows-implement 0.101.0
+  License:    MIT OR Apache-2.0
+  Repository: https://github.com/microsoft/windows-rs
+  Authors:    (see upstream repository)
+
+windows-interface 0.101.0
+  License:    MIT OR Apache-2.0
+  Repository: https://github.com/microsoft/windows-rs
+  Authors:    (see upstream repository)
+
+windows-link 0.101.0
+  License:    MIT OR Apache-2.0
+  Repository: https://github.com/microsoft/windows-rs
+  Authors:    (see upstream repository)
+
+windows-link 0.2.1
+  License:    MIT OR Apache-2.0
+  Repository: https://github.com/microsoft/windows-rs
+  Authors:    (see upstream repository)
+
+windows-numerics 0.101.0
+  License:    MIT OR Apache-2.0
+  Repository: https://github.com/microsoft/windows-rs
+  Authors:    (see upstream repository)
+
+windows-reference 0.101.0
+  License:    MIT OR Apache-2.0
+  Repository: https://github.com/microsoft/windows-rs
+  Authors:    (see upstream repository)
+
+windows-result 0.101.0
+  License:    MIT OR Apache-2.0
+  Repository: https://github.com/microsoft/windows-rs
+  Authors:    (see upstream repository)
+
+windows-strings 0.101.0
+  License:    MIT OR Apache-2.0
+  Repository: https://github.com/microsoft/windows-rs
+  Authors:    (see upstream repository)
+
+windows-sys 0.61.2
+  License:    MIT OR Apache-2.0
+  Repository: https://github.com/microsoft/windows-rs
+  Authors:    (see upstream repository)
+
+windows-threading 0.101.0
+  License:    MIT OR Apache-2.0
+  Repository: https://github.com/microsoft/windows-rs
+  Authors:    (see upstream repository)
+
+windows-time 0.101.0
+  License:    MIT OR Apache-2.0
+  Repository: https://github.com/microsoft/windows-rs
+  Authors:    (see upstream repository)
+
+zerocopy 0.8.66
+  License:    BSD-2-Clause OR Apache-2.0 OR MIT
+  Repository: https://github.com/google/zerocopy
+  Authors:    (see upstream repository)
+
+zeroize 1.9.2
+  License:    Apache-2.0 OR MIT
+  Repository: https://github.com/RustCrypto/utils
+  Authors:    The RustCrypto Project Developers
+
+zeroize_derive 1.5.0
+  License:    Apache-2.0 OR MIT
+  Repository: https://github.com/RustCrypto/utils
+  Authors:    The RustCrypto Project Developers
+
+zmij 1.0.23
+  License:    MIT
+  Repository: https://github.com/dtolnay/zmij
+  Authors:    David Tolnay <dtolnay@gmail.com>

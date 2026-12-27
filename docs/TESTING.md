@@ -1,15 +1,15 @@
 # Testing Strategy — FORGE
 
-> **Recorded Local Verification (P13-06 pre-sync head `163267d8053f2291f0711fd645935edad2c9aaa8`):** All **44 workspace crates** pass formatting, strict Clippy (`-D warnings`), and **`451` automated tests** (`399` unit/integration across `71` test binaries + `52` doc tests across `40` targets, `0` failed, `0` ignored). Automated `.NET 10 LTS` (`10.0.405`) differential testing (2-way, 3-way JIT, 4-way Tier 2 JIT, BCL, threading, and Phase 13 E2E managed workloads), adversarial fuzzing (2,400+ Phase 11A cases + Phase 13 adversarial EH/CIL/IR/JIT & concurrency/FFI stress suites in [docs/RELIABILITY.md](RELIABILITY.md)), and E2E packaging/install validation ([docs/RELEASE_READINESS.md](RELEASE_READINESS.md)) are active in CI. Honest L1–L4 compatibility posture is tracked in [docs/COMPATIBILITY.md](COMPATIBILITY.md) (L1 and L2 have verified partial subsets; L3 = `0%`; full L4 = `0%` with custom x64 Tier 1/Tier 2 JIT subsets verified).
+> **Recorded Local Verification (Phase 14 — Licensing Hardening & Post-Phase 14A Sync, base `692f3f037371d9a84928d3fdd116f19a01ec72a4`):** All **44 workspace crates** pass formatting, strict Clippy (`-D warnings`), and **`462` automated tests** (`410` unit/integration across `72` test binaries + `52` doc tests across `40` targets, `0` failed, `0` ignored). Automated `.NET 10 LTS` (`10.0.405`) differential testing (2-way, 3-way JIT, 4-way Tier 2 JIT, 4-way Phase 14A IEEE-754 `float`/`double` SSE2 JIT, BCL, threading, and Phase 13 E2E managed workloads), adversarial fuzzing (2,400+ Phase 11A cases + Phase 13 adversarial EH/CIL/IR/JIT & concurrency/FFI stress suites in [docs/RELIABILITY.md](RELIABILITY.md)), and E2E packaging/licensing/install validation ([docs/RELEASE_READINESS.md](RELEASE_READINESS.md)) are active in CI. Honest L1–L4 compatibility posture is tracked in [docs/COMPATIBILITY.md](COMPATIBILITY.md) (L1 and L2 have verified partial subsets; L3 = `0%`; full L4 = `0%` with custom x64 Tier 1/Tier 2 integer & scalar SSE2 JIT subsets verified).
 
 ## 1. Testing Pyramid
 
 1. **Unit & Integration Tests (`cargo test --workspace`):** Fast, deterministic tests verifying error taxonomy, contract invariants, metadata table decoders, signature parsers, CIL opcodes, CTS/GC/EH/threading/reflection/CoreLib semantics, custom x64 Tier 1/Tier 2 JIT compilation, Rust-native frameworks, Direct2D/Fluent 2 UI, packaging (`forge-pack`), and workspace `unsafe` boundary audits.
 2. **Documentation Tests (`cargo test --workspace --doc`):** Executable examples in rustdoc comments ensuring public API documentation across workspace library crates never rots.
-3. **Differential & E2E Workload Tests vs. `.NET 10 LTS` (Active — `VS-007` through Phase 13, ADR-003 / ADR-005):**
+3. **Differential & E2E Workload Tests vs. `.NET 10 LTS` (Active — `VS-007` through Phase 14A, ADR-003 / ADR-005):**
    - Compile real `net10.0` C# test programs in Debug and Release configurations with the installed `.NET 10 LTS` SDK (`10.0.405`).
-   - Execute each compiled assembly under both `dotnet` (`.NET 10 LTS` oracle) and ForgeCLR (Tier 0 interpreter, Tier 1 baseline x64 JIT, and Tier 2 optimizing x64 JIT).
-   - Assert exact parity on exit code, stdout, stderr, and exception type/message where normative (`differential_suite`, `jit_differential_suite`, `jit_tier2_suite`, `bcl_phase11b_suite`, `threading_phase11c_suite`, `e2e_managed_workloads_suite`).
+   - Execute each compiled assembly under both `dotnet` (`.NET 10 LTS` oracle) and ForgeCLR (Tier 0 interpreter, Tier 1 baseline x64 integer & SSE2 JIT, and Tier 2 optimizing x64 integer & SSE2 JIT).
+   - Assert exact parity on exit code, stdout, stderr, and exception type/message where normative (`differential_suite`, `jit_differential_suite`, `jit_tier2_suite`, `float_double_diff_suite`, `bcl_phase11b_suite`, `threading_phase11c_suite`, `e2e_managed_workloads_suite`).
    - Differential pass rates are the **sole** source of truth for managed runtime claims reported in [docs/COMPATIBILITY.md](COMPATIBILITY.md).
 4. **Malformed Input, Adversarial Fuzz & Reliability Stress Testing (Active — `VS-002`, Phase 11A & Phase 13 `P13-04`):**
    - Feed truncated, corrupted, and adversarial PE/ECMA-335 binaries, EH tables, CIL verification/type-confusion sequences, and IR graphs into decoders, verifiers, optimizer, and Tier 1/2 JIT (`adversarial_fuzz_suite`, 2,400+ cases; `phase13_adversarial_runtime`, `phase13_reliability_stress`, and `phase13_ffi_stress`, scalable via `FORGE_STRESS_SCALE` — see [docs/RELIABILITY.md](RELIABILITY.md)).
@@ -36,16 +36,14 @@ Every push and pull request targeting `main` runs [`.github/workflows/ci.yml`](.
 - Respect workspace Clippy lints (`unwrap_used = "deny"`, `expect_used = "deny"`, `panic = "deny"`)—prefer returning `Result<(), Box<dyn std::error::Error>>` with `?` in tests.
 - Never silently skip failing differential tests; track known gaps explicitly in [docs/COMPATIBILITY.md](COMPATIBILITY.md).
 
-## 4. Phase 13 Reproducible Verification Protocol & Baseline Record
+## 4. Phase 13–14 Reproducible Verification Protocol & Baseline Record
 
 ### Verified Baseline & Toolchain
 
 | Property | Verified Value |
 |---|---|
-| **P13-06 Source Snapshot** | `8221137523e28fd2c7910162d472f5bc9d4e1380` (pre-sync merge base) |
-| **Pre-Sync P13-06 Head** | `163267d8053f2291f0711fd645935edad2c9aaa8` (`phase-13/p13-06-closure-sync`) |
-| **Sync Target** | `1c7283bac281fb3d9725bb5b1956702ad5743cc6` (`main`, including the PolyForm Noncommercial transition) |
-| **Post-Sync Gate Status** | **Pending local re-validation** on the new sync commit |
+| **Base `origin/main` Commit** | `692f3f037371d9a84928d3fdd116f19a01ec72a4` (includes PR #35 platform vision, PR #36 PolyForm Noncommercial 1.0.0, PR #37 P13-06/`forge run --tier2`, PR #38 Phase 14A IEEE-754 float/double + SSE2 JIT) |
+| **Verification Branch** | `phase-14/licensing-hardening-and-sync` |
 | **Verification Date** | `2026-12-27` |
 | **Operating System** | Microsoft Windows 11 Pro (`Microsoft Windows NT 10.0.26300.0`, Build `26300`, x64) |
 | **CPU** | AMD Ryzen 7 8845HS w/ Radeon 780M Graphics (`8` physical cores / `16` logical processors, `3801 MHz` max clock) |
@@ -55,7 +53,7 @@ Every push and pull request targeting `main` runs [`.github/workflows/ci.yml`](.
 
 ### Exact Reproduction Commands
 
-Run from a clean checkout of `origin/main` in PowerShell on Windows x64:
+Run from a clean checkout in PowerShell on Windows x64:
 
 ```powershell
 # 1. Mandatory workspace verification gates
@@ -63,24 +61,24 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo test --workspace --doc
+cargo run --bin forge -- doctor
 
 # 2. Independent Release benchmark reproduction (see benchmarks/RESULTS.md)
 cargo run --release -p forge-bench -- --warmup 3 --iterations 25 --json
 cargo run --release -p forge-bench -- --smoke --json
 ```
 
-### Recorded Local Quality Gate Results (P13-06 Pre-Sync Head `163267d8053f2291f0711fd645935edad2c9aaa8`)
+### Recorded Local Quality Gate Results (Phase 14 Licensing Hardening & Post-Phase 14A Sync)
 
 | Gate | Command | Exit Code | Verified Result |
 |---|---|---:|---|
 | Format Check | `cargo fmt --all -- --check` | `0` | `0` formatting diffs |
 | Clippy Lint | `cargo clippy --workspace --all-targets -- -D warnings` | `0` | `0` warnings, `0` errors across all 44 crates |
-| Full Workspace Tests | `cargo test --workspace` | `0` | **`451` passed** (`399` unit/integration across `71` test binaries + `52` doc tests across `40` targets), `0` failed, `0` ignored |
+| Full Workspace Tests | `cargo test --workspace` | `0` | **`462` passed** (`410` unit/integration across `72` test binaries + `52` doc tests across `40` targets), `0` failed, `0` ignored |
 | Workspace Doc Tests | `cargo test --workspace --doc` | `0` | **`52` passed** (across `40` doc-test targets), `0` failed, `0` ignored |
+| Environment Doctor | `cargo run --bin forge -- doctor` | `0` | `READY`, prints `License: PolyForm-Noncommercial-1.0.0`, Rust `1.100.0`, `.NET 10.0.405` |
 
-*(Historical `P13-02` baseline on `e50d6d808121fc9e0087c9f2e5ce43aa7fedc446` passed `432` tests = `380` unit/integration + `52` doc tests; `P13-03..P13-06` added `+19` integration/stress/E2E/CLI tests across `forge-differential`, `forge-clr`, `forge-interop`, `forge-native-web`, `forge-pack`, and `forge-cli`.)*
-
-> **Sync boundary:** The results above describe the pre-sync P13-06 head `163267d8053f2291f0711fd645935edad2c9aaa8`. They do not validate the new commit that integrates current `main` and reconciles the README/roadmap. Re-run the four mandatory local gates against the updated PR head before merging.
+*(Historical progression: `P13-02` passed `432` tests = `380` unit/integration + `52` doc tests; `P13-03..P13-06` added `+19` tests to reach `451`; Phase 14A added `+9` IEEE-754/SSE2 JIT tests across `forge-corelib`, `forge-ir`, `forge-jit`, and `float_double_diff_suite.rs`, and Phase 14 licensing hardening added `+2` PolyForm bundle compliance tests in `tools/forge-pack/tests/pack_integration.rs` to reach `462`.)*
 
 ### Verified GitHub Actions `main` CI Runs
 
