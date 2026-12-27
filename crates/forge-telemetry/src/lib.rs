@@ -15,6 +15,10 @@
 //!   and [`TelemetryProvider::record_http_request`]) alongside snapshot inspection
 //!   ([`TelemetryProvider::exported_spans`], [`TelemetryProvider::exported_metrics`],
 //!   and [`TelemetryProvider::http_request_count`]).
+//! - [`prometheus::PrometheusRegistry`]: Prometheus 0.0.4 text exposition
+//!   registry with labeled counters, gauges, and cumulative histograms.
+//! - [`span_export::InMemorySpanExporter`]: bounded W3C Trace Context linked
+//!   span ring-buffer and deterministic JSON trace exporter.
 //!
 //! # Examples
 //!
@@ -48,6 +52,10 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+/// Prometheus 0.0.4 metrics registry and deterministic text exposition.
+pub mod prometheus;
+/// W3C Trace Context linked span ring-buffer and JSON trace exporter.
+pub mod span_export;
 /// W3C Trace Context Level 1 (`traceparent` and `tracestate`) support.
 pub mod w3c;
 
@@ -64,10 +72,18 @@ use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::metrics::data::ResourceMetrics;
 use opentelemetry_sdk::metrics::{InMemoryMetricExporter, PeriodicReader, SdkMeterProvider};
 use opentelemetry_sdk::trace::{
-    InMemorySpanExporter, SdkTracer, SdkTracerProvider, Span, SpanData,
+    InMemorySpanExporter as OtelInMemorySpanExporter, SdkTracer, SdkTracerProvider, Span, SpanData,
 };
 use serde::{Deserialize, Serialize};
 
+pub use crate::prometheus::{
+    DEFAULT_LATENCY_BUCKETS, ERR_INVALID_PROMETHEUS_NAME, ERR_INVALID_PROMETHEUS_OPERATION,
+    MetricType, PrometheusCounter, PrometheusGauge, PrometheusHistogram, PrometheusRegistry,
+    validate_label_name, validate_metric_name,
+};
+pub use crate::span_export::{
+    DEFAULT_MAX_SPANS, ERR_INVALID_SPAN_EXPORT, InMemorySpanExporter, SpanRecord, SpanStatus,
+};
 pub use crate::w3c::{ERR_INVALID_TRACE_CONTEXT, W3cTraceParent, W3cTraceState};
 
 /// Error code for invalid telemetry configuration.
@@ -316,9 +332,9 @@ impl fmt::Debug for SpanGuard {
 }
 
 struct InMemoryBackends {
-    span_exporter: InMemorySpanExporter,
+    span_exporter: OtelInMemorySpanExporter,
     metric_exporter: InMemoryMetricExporter,
-    // `InMemorySpanExporter` clears its buffer when `SdkTracerProvider::shutdown`
+    // `OtelInMemorySpanExporter` clears its buffer when `SdkTracerProvider::shutdown`
     // runs; capturing a snapshot right before shutdown preserves inspectability.
     shutdown_span_snapshot: Mutex<Option<Vec<ExportedSpan>>>,
 }
@@ -367,9 +383,8 @@ impl TelemetryProvider {
     }
 
     /// Creates a [`TelemetryProvider`] backed by OpenTelemetry
-    /// [`InMemorySpanExporter`] and [`InMemoryMetricExporter`] instances for
-    /// deterministic unit and integration testing without an external OTLP
-    /// collector.
+    /// in-memory span and metric exporters for deterministic unit and
+    /// integration testing without an external OTLP collector.
     ///
     /// # Errors
     ///
@@ -378,7 +393,7 @@ impl TelemetryProvider {
         config.validate()?;
         let resource = config.build_resource();
 
-        let span_exporter = InMemorySpanExporter::default();
+        let span_exporter = OtelInMemorySpanExporter::default();
         let metric_exporter = InMemoryMetricExporter::default();
 
         let tracer_provider = SdkTracerProvider::builder()

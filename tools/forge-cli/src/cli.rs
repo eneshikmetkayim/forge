@@ -7,6 +7,12 @@ use forge_clr::{
 };
 use forge_foundation::{ForgeError, Result, WorkspaceInfo};
 
+/// All 13 top-level subcommands exposed by the unified `forge` CLI.
+pub const ALL_SUBCOMMANDS: [&str; 13] = [
+    "doctor", "compat", "info", "audit", "new", "build", "test", "check", "bench", "pack",
+    "inspect", "run", "help",
+];
+
 /// Help topic requested by `--help` or `forge help [topic]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HelpTopic {
@@ -16,6 +22,10 @@ pub enum HelpTopic {
     Doctor,
     /// `forge compat` help.
     Compat,
+    /// `forge info` help.
+    Info,
+    /// `forge audit` help.
+    Audit,
     /// `forge inspect` help.
     Inspect,
     /// `forge run` help.
@@ -45,6 +55,24 @@ pub struct DoctorOptions {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CompatOptions {
     /// Emit deterministic JSON output instead of a human-readable report.
+    pub json: bool,
+}
+
+/// Options for `forge info [--path <dir>] [--json]`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct InfoCliOptions {
+    /// Optional explicit workspace directory (defaults to auto-discovered workspace root).
+    pub path: Option<PathBuf>,
+    /// Emit deterministic JSON output instead of human-readable text.
+    pub json: bool,
+}
+
+/// Options for `forge audit [--path <dir>] [--json]`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AuditCliOptions {
+    /// Optional explicit workspace directory (defaults to auto-discovered workspace root).
+    pub path: Option<PathBuf>,
+    /// Emit deterministic JSON output instead of human-readable text.
     pub json: bool,
 }
 
@@ -211,6 +239,10 @@ pub enum Command {
     Doctor(DoctorOptions),
     /// Report honest, evidence-backed FORGE compatibility coverage.
     Compat(CompatOptions),
+    /// Display fast structured FORGE workspace version, license, layer crate counts, and CLI subcommands.
+    Info(InfoCliOptions),
+    /// Run deterministic architectural and licensing compliance checks on a FORGE workspace.
+    Audit(AuditCliOptions),
     /// Inspect an ECMA-335 PE/CLI managed assembly.
     Inspect(InspectCliOptions),
     /// Execute a managed `.NET 10` assembly independently on `ForgeCLR`.
@@ -229,7 +261,7 @@ pub enum Command {
     Pack(PackCliOptions),
 }
 
-const TOP_USAGE: &str = "usage: forge <doctor|compat|new|build|test|check|bench|pack|inspect|run|help> [options] | forge --version";
+const TOP_USAGE: &str = "usage: forge <doctor|compat|info|audit|new|build|test|check|bench|pack|inspect|run|help> [options] | forge --version";
 
 /// Parses command-line arguments (excluding `argv[0]`) into a typed [`Command`].
 ///
@@ -253,6 +285,8 @@ where
         "help" => parse_help_args(rest),
         "doctor" => parse_doctor_args(rest),
         "compat" => parse_compat_args(rest),
+        "info" => parse_info_args(rest),
+        "audit" => parse_audit_args(rest),
         "inspect" => parse_inspect_args(rest),
         "run" => parse_run_args(rest),
         "new" => parse_new_args(rest),
@@ -274,6 +308,8 @@ fn parse_help_args(args: &[String]) -> Result<Command> {
         [topic] => match topic.as_str() {
             "doctor" => Ok(Command::Help(HelpTopic::Doctor)),
             "compat" => Ok(Command::Help(HelpTopic::Compat)),
+            "info" => Ok(Command::Help(HelpTopic::Info)),
+            "audit" => Ok(Command::Help(HelpTopic::Audit)),
             "inspect" => Ok(Command::Help(HelpTopic::Inspect)),
             "run" => Ok(Command::Help(HelpTopic::Run)),
             "new" => Ok(Command::Help(HelpTopic::New)),
@@ -282,15 +318,16 @@ fn parse_help_args(args: &[String]) -> Result<Command> {
             "check" => Ok(Command::Help(HelpTopic::Check)),
             "bench" => Ok(Command::Help(HelpTopic::Bench)),
             "pack" => Ok(Command::Help(HelpTopic::Pack)),
+            "help" => Ok(Command::Help(HelpTopic::General)),
             other => Err(
                 ForgeError::tooling(701, format!("unknown help topic: {other}")).with_context(
-                    "valid topics: doctor, compat, new, build, test, check, bench, pack, inspect, run",
+                    "valid topics: doctor, compat, info, audit, new, build, test, check, bench, pack, inspect, run, help",
                 ),
             ),
         },
         _ => Err(
             ForgeError::tooling(702, "too many arguments to `forge help`").with_context(
-                "usage: forge help [doctor|compat|new|build|test|check|bench|pack|inspect|run]",
+                "usage: forge help [doctor|compat|info|audit|new|build|test|check|bench|pack|inspect|run|help]",
             ),
         ),
     }
@@ -330,6 +367,85 @@ fn parse_compat_args(args: &[String]) -> Result<Command> {
         }
     }
     Ok(Command::Compat(CompatOptions { json }))
+}
+
+fn parse_info_args(args: &[String]) -> Result<Command> {
+    const USAGE: &str = "usage: forge info [--path <dir>] [--json]";
+    let Some((path, json)) = parse_optional_path_json_flags(args, "info", USAGE)? else {
+        return Ok(Command::Help(HelpTopic::Info));
+    };
+    Ok(Command::Info(InfoCliOptions { path, json }))
+}
+
+fn parse_audit_args(args: &[String]) -> Result<Command> {
+    const USAGE: &str = "usage: forge audit [--path <dir>] [--json]";
+    let Some((path, json)) = parse_optional_path_json_flags(args, "audit", USAGE)? else {
+        return Ok(Command::Help(HelpTopic::Audit));
+    };
+    Ok(Command::Audit(AuditCliOptions { path, json }))
+}
+
+fn parse_optional_path_json_flags(
+    args: &[String],
+    subcommand: &str,
+    usage: &str,
+) -> Result<Option<(Option<PathBuf>, bool)>> {
+    let mut path: Option<PathBuf> = None;
+    let mut json = false;
+    let mut idx = 0;
+
+    while let Some(arg) = args.get(idx) {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(None),
+            "--json" => json = true,
+            "--path" => {
+                idx += 1;
+                let value = args.get(idx).ok_or_else(|| {
+                    ForgeError::tooling(747, "--path requires a directory path argument")
+                        .with_context(usage)
+                })?;
+                if value.trim().is_empty() {
+                    return Err(ForgeError::tooling(
+                        747,
+                        "--path requires a non-empty directory path",
+                    )
+                    .with_context(usage));
+                }
+                path = Some(PathBuf::from(value));
+            }
+            other if other.starts_with("--path=") => {
+                let value = other.trim_start_matches("--path=");
+                if value.trim().is_empty() {
+                    return Err(ForgeError::tooling(
+                        747,
+                        "--path requires a non-empty directory path",
+                    )
+                    .with_context(usage));
+                }
+                path = Some(PathBuf::from(value));
+            }
+            flag if flag.starts_with('-') => {
+                return Err(ForgeError::tooling(
+                    748,
+                    format!("unrecognized option for `forge {subcommand}`: {flag}"),
+                )
+                .with_context(usage));
+            }
+            positional => {
+                if path.is_some() {
+                    return Err(ForgeError::tooling(
+                        749,
+                        format!("unexpected extra positional argument: {positional}"),
+                    )
+                    .with_context(usage));
+                }
+                path = Some(PathBuf::from(positional));
+            }
+        }
+        idx += 1;
+    }
+
+    Ok(Some((path, json)))
 }
 
 fn parse_inspect_args(args: &[String]) -> Result<Command> {
@@ -1012,6 +1128,29 @@ const HELP_COMPAT: &str = "Usage:\n\
  Reports FORGE's honest, evidence-backed compatibility coverage across\n\
  L1-L4 tiers and explicitly lists unsupported runtime areas.\n";
 
+const HELP_INFO: &str = "Usage:\n\
+   forge info [--path <dir>] [--json]\n\
+ \n\
+ Displays a fast structured overview of a FORGE workspace including version,\n\
+ license (PolyForm-Noncommercial-1.0.0), crate counts grouped by layer,\n\
+ and all available CLI subcommands.\n\
+ \n\
+ Options:\n\
+   --path <dir>  Target FORGE workspace directory (default: auto-discovered)\n\
+   --json        Emit deterministic machine-readable JSON output\n";
+
+const HELP_AUDIT: &str = "Usage:\n\
+   forge audit [--path <dir>] [--json]\n\
+ \n\
+ Runs deterministic licensing and architectural compliance checks on a FORGE\n\
+ workspace (root LICENSE & Required Notice, THIRD_PARTY_NOTICES.txt,\n\
+ workspace crate licenses, forge-win32 Windows isolation, runtime/desktop\n\
+ plane separation, and internal dependency edge metrics).\n\
+ \n\
+ Options:\n\
+   --path <dir>  Target FORGE workspace directory (default: auto-discovered)\n\
+   --json        Emit deterministic machine-readable JSON output\n";
+
 const HELP_INSPECT: &str = "Usage:\n\
    forge inspect <path-to-dll> [--disasm] [--json]\n\
  \n\
@@ -1130,6 +1269,8 @@ pub fn render_help(topic: HelpTopic) -> String {
              Commands:\n\
                doctor   Probe Rust, Cargo, .NET 10 SDK, and FORGE execution plane readiness\n\
                compat   Display honest, evidence-backed .NET 10 LTS compatibility coverage\n\
+               info     Display fast workspace version, license, layer crate counts, and CLI subcommands\n\
+               audit    Run deterministic licensing and architectural compliance checks on a FORGE workspace\n\
                new      List or scaffold managed and Rust-native FORGE project templates\n\
                build    Auto-detect and build a Rust-native (Cargo.toml) or managed .NET (*.csproj) project\n\
                test     Auto-detect and run tests for a Rust-native (Cargo.toml) or managed .NET (*.csproj) project\n\
@@ -1145,6 +1286,8 @@ pub fn render_help(topic: HelpTopic) -> String {
         ),
         HelpTopic::Doctor => String::from(HELP_DOCTOR),
         HelpTopic::Compat => String::from(HELP_COMPAT),
+        HelpTopic::Info => String::from(HELP_INFO),
+        HelpTopic::Audit => String::from(HELP_AUDIT),
         HelpTopic::Inspect => String::from(HELP_INSPECT),
         HelpTopic::Run => String::from(HELP_RUN),
         HelpTopic::New => String::from(HELP_NEW),
@@ -1461,6 +1604,45 @@ mod tests {
     }
 
     #[test]
+    fn parses_info_and_audit_subcommands() -> Result<()> {
+        assert_eq!(
+            parse_args(["help", "info"])?,
+            Command::Help(HelpTopic::Info)
+        );
+        assert_eq!(
+            parse_args(["help", "audit"])?,
+            Command::Help(HelpTopic::Audit)
+        );
+        assert_eq!(
+            parse_args(["help", "help"])?,
+            Command::Help(HelpTopic::General)
+        );
+        assert_eq!(
+            parse_args(["info"])?,
+            Command::Info(InfoCliOptions::default())
+        );
+        assert_eq!(
+            parse_args(["info", "--path", "repo/forge", "--json"])?,
+            Command::Info(InfoCliOptions {
+                path: Some(PathBuf::from("repo/forge")),
+                json: true,
+            })
+        );
+        assert_eq!(
+            parse_args(["audit"])?,
+            Command::Audit(AuditCliOptions::default())
+        );
+        assert_eq!(
+            parse_args(["audit", "--path=repo/forge", "--json"])?,
+            Command::Audit(AuditCliOptions {
+                path: Some(PathBuf::from("repo/forge")),
+                json: true,
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
     fn rejects_invalid_cli_invocations() {
         assert!(parse_args(["unknown-cmd"]).is_err());
         assert!(parse_args(["doctor", "--bogus"]).is_err());
@@ -1504,6 +1686,14 @@ mod tests {
         assert!(parse_args(["pack", "--name="]).is_err());
         assert!(parse_args(["pack", "--msix-publisher", "CN=FORGE"]).is_err());
         assert!(parse_args(["pack", "--msix-name", "Forge.App"]).is_err());
+        assert!(parse_args(["info", "--bogus"]).is_err());
+        assert!(parse_args(["info", "--path"]).is_err());
+        assert!(parse_args(["info", "--path="]).is_err());
+        assert!(parse_args(["info", "dir1", "dir2"]).is_err());
+        assert!(parse_args(["audit", "--bogus"]).is_err());
+        assert!(parse_args(["audit", "--path"]).is_err());
+        assert!(parse_args(["audit", "--path="]).is_err());
+        assert!(parse_args(["audit", "dir1", "dir2"]).is_err());
         assert!(parse_args(["help", "unknown"]).is_err());
     }
 
@@ -1515,10 +1705,7 @@ mod tests {
         assert!(ver.contains(".NET 10 LTS"));
 
         let general = render_help(HelpTopic::General);
-        for cmd in [
-            "doctor", "compat", "new", "build", "test", "check", "bench", "pack", "inspect", "run",
-            "help",
-        ] {
+        for cmd in ALL_SUBCOMMANDS {
             assert!(
                 general.contains(cmd),
                 "expected `{cmd}` in general forge --help output"
@@ -1529,6 +1716,8 @@ mod tests {
             HelpTopic::General,
             HelpTopic::Doctor,
             HelpTopic::Compat,
+            HelpTopic::Info,
+            HelpTopic::Audit,
             HelpTopic::Inspect,
             HelpTopic::Run,
             HelpTopic::New,

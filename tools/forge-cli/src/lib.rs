@@ -5,6 +5,11 @@
 //! - `forge doctor [--json]` — host OS/arch, Rust/Cargo, `.NET 10` SDK, and execution-plane
 //!   readiness diagnostics.
 //! - `forge compat [--json]` — honest, evidence-backed compatibility reporting across `L1`-`L4`.
+//! - `forge info [--path <dir>] [--json]` — fast structured workspace overview (version,
+//!   `PolyForm-Noncommercial-1.0.0` license, crate counts by layer, and CLI subcommands).
+//! - `forge audit [--path <dir>] [--json]` — deterministic licensing and architectural
+//!   compliance verification (`LICENSE`, `THIRD_PARTY_NOTICES.txt`, crate licenses,
+//!   `forge-win32` Windows isolation, `runtime/*` vs `desktop/*` separation, and graph edges).
 //! - `forge inspect <path-to-dll> [--disasm] [--json]` — ECMA-335 PE/CLI metadata and `CIL`
 //!   inspection reusing [`forge_inspect`], [`forge_pe`], [`forge_metadata`], and [`forge_cil`].
 //! - `forge run <path-to-dll> [--interpreter|--jit|--tiered|--tier2] [--hot-threshold <n>] [--max-steps <n>] [--max-depth <n>] [--json]` — independent
@@ -41,10 +46,12 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod audit;
 pub mod bench;
 pub mod cli;
 pub mod compat;
 pub mod doctor;
+pub mod info;
 pub mod inspect;
 pub mod pack;
 pub mod run;
@@ -54,20 +61,30 @@ pub mod workflow;
 use forge_foundation::{ForgeError, Result};
 use serde::Serialize;
 
+pub use audit::{
+    AuditCheck, AuditReport, EXPECTED_LICENSE_URL, EXPECTED_REQUIRED_NOTICE,
+    EXPECTED_WORKSPACE_LICENSE, audit_workspace, find_cargo_workspace_root_from, format_audit_text,
+    resolve_workspace_dir, run_audit,
+};
 pub use bench::{
     BenchCommandPlan, BenchReport, find_bench_workspace_root_from, format_bench_text,
     looks_like_bench_workspace, plan_bench_command, resolve_bench_workspace_root, run_bench,
 };
 pub use cli::{
-    BenchCliOptions, BuildCliOptions, CheckCliOptions, Command, CompatOptions, DoctorOptions,
-    HelpTopic, InspectCliOptions, NewAction, NewCreateOptions, PackCliOptions, RunCliOptions,
-    TestCliOptions, parse_args, render_help, render_version,
+    ALL_SUBCOMMANDS, AuditCliOptions, BenchCliOptions, BuildCliOptions, CheckCliOptions, Command,
+    CompatOptions, DoctorOptions, HelpTopic, InfoCliOptions, InspectCliOptions, NewAction,
+    NewCreateOptions, PackCliOptions, RunCliOptions, TestCliOptions, parse_args, render_help,
+    render_version,
 };
 pub use compat::{CompatReport, CompatibilityTierReport, build_compat_report, format_compat_text};
 pub use doctor::{
     DoctorReport, DoctorWorkspaceReport, DotnetSdkEntry, DotnetSdkReport, ExecutionPlaneReadiness,
     HostEnvironment, REQUIRED_RUST_MSRV, RustToolchainReport, format_doctor_text,
     is_dotnet_10_version, parse_dotnet_sdks, run_doctor,
+};
+pub use info::{
+    CANONICAL_LAYERS, InfoReport, LayerCrateSummary, collect_workspace_info, format_info_text,
+    run_info,
 };
 pub use inspect::{
     AssemblyIdentitySummary, AssemblyRefSummary, CliHeaderSummary, DisassembledInstruction,
@@ -131,6 +148,11 @@ pub fn execute_command(command: Command) -> Result<CommandOutput> {
         Command::Version => Ok(CommandOutput::ok(render_version())),
         Command::Doctor(opts) => render_ok(&run_doctor(), opts.json, format_doctor_text),
         Command::Compat(opts) => render_ok(&build_compat_report(), opts.json, format_compat_text),
+        Command::Info(opts) => render_ok(&run_info(&opts)?, opts.json, format_info_text),
+        Command::Audit(opts) => {
+            let report = run_audit(&opts)?;
+            render_with_code(&report, report.exit_code, opts.json, format_audit_text)
+        }
         Command::Inspect(opts) => {
             let text = if opts.json {
                 to_pretty_json(&inspect_structured(&opts.path, opts.disasm)?)?
@@ -240,6 +262,11 @@ mod tests {
         assert_eq!(list.exit_code, 0);
         assert!(list.stdout.contains("managed-console"));
         assert!(list.stdout.contains("native-desktop"));
+
+        let info = execute_command(parse_args(["info", "--json"])?)?;
+        assert_eq!(info.exit_code, 0);
+        assert!(info.stdout.contains("\"layer_counts\""));
+        assert!(info.stdout.contains("\"PolyForm-Noncommercial-1.0.0\""));
         Ok(())
     }
 }

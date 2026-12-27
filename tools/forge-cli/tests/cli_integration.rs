@@ -10,8 +10,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use forge_cli::{
-    BenchReport, BuildReport, CheckReport, CompatReport, DoctorReport, InspectReport, PackReport,
-    ProjectKind, RunReport, ScaffoldReport, TemplateListReport, TestReport,
+    ALL_SUBCOMMANDS, AuditReport, BenchReport, BuildReport, CANONICAL_LAYERS, CheckReport,
+    CompatReport, DoctorReport, InfoReport, InspectReport, PackReport, ProjectKind, RunReport,
+    ScaffoldReport, TemplateListReport, TestReport,
 };
 use forge_foundation::{CompatibilityLevel, ExecutionPlane};
 
@@ -594,19 +595,24 @@ fn cli_run_tier2_jit_promotes_hot_methods_in_json_and_text_modes() -> Result<(),
 
 #[test]
 fn cli_help_and_unknown_project_errors_for_build_and_test() -> Result<(), Box<dyn Error>> {
-    // 1. Verify `forge --help` lists all unified subcommands.
+    // 1. Verify `forge --help` lists all 13 unified subcommands.
     let help_out = run_forge(&["--help"])?;
     assert_success("forge --help", &help_out);
     let help_text = String::from_utf8_lossy(&help_out.stdout);
-    for cmd in [
-        "doctor", "compat", "new", "build", "test", "check", "bench", "pack", "inspect", "run",
-        "help",
-    ] {
+    for cmd in ALL_SUBCOMMANDS {
         assert!(
             help_text.contains(cmd),
             "expected `{cmd}` in `forge --help` output:\n{help_text}"
         );
     }
+
+    let info_help = run_forge(&["help", "info"])?;
+    assert_success("forge help info", &info_help);
+    assert!(String::from_utf8_lossy(&info_help.stdout).contains("forge info"));
+
+    let audit_help = run_forge(&["help", "audit"])?;
+    assert_success("forge help audit", &audit_help);
+    assert!(String::from_utf8_lossy(&audit_help.stdout).contains("forge audit"));
 
     let check_help = run_forge(&["check", "--help"])?;
     assert_success("forge check --help", &check_help);
@@ -962,5 +968,108 @@ fn cli_pack_stages_self_verified_release_bundle_end_to_end() -> Result<(), Box<d
     assert!(text.contains("Staged release bundle:"));
     assert!(text_out_dir.join("forge-cli-text-0.1.0.zip").is_file());
     assert!(text_out_dir.join("SHA256SUMS.txt").is_file());
+    Ok(())
+}
+
+#[test]
+fn cli_info_and_audit_verify_real_and_simulated_workspaces_end_to_end() -> Result<(), Box<dyn Error>>
+{
+    let repo_root = workspace_root()?;
+    let repo_root_str = repo_root.to_string_lossy().into_owned();
+
+    // 1. `forge info --path <repo_root> --json` and text mode.
+    let info_json_out = run_forge(&["info", "--path", &repo_root_str, "--json"])?;
+    assert_success("forge info --json", &info_json_out);
+    let info: InfoReport = serde_json::from_slice(&info_json_out.stdout)?;
+    assert_eq!(info.codename, "FORGE");
+    assert_eq!(info.license, "PolyForm-Noncommercial-1.0.0");
+    assert!(info.total_crates >= 40);
+    assert_eq!(info.subcommands.len(), 13);
+    for cmd in ALL_SUBCOMMANDS {
+        assert!(
+            info.subcommands.iter().any(|c| c == cmd),
+            "missing subcommand '{cmd}' in forge info"
+        );
+    }
+    for layer in CANONICAL_LAYERS {
+        assert!(
+            info.layer_counts.contains_key(layer),
+            "missing layer '{layer}' in forge info"
+        );
+    }
+
+    let info_text_out = run_forge(&["info", "--path", &repo_root_str])?;
+    assert_success("forge info", &info_text_out);
+    let info_text = String::from_utf8_lossy(&info_text_out.stdout);
+    assert!(info_text.contains("=== FORGE Workspace Info ==="));
+    assert!(info_text.contains("PolyForm-Noncommercial-1.0.0"));
+    assert!(info_text.contains("CLI Subcommands (13):"));
+
+    // 2. `forge audit --path <repo_root> --json` and text mode pass on real FORGE workspace.
+    let audit_json_out = run_forge(&["audit", "--path", &repo_root_str, "--json"])?;
+    assert_success("forge audit --json", &audit_json_out);
+    let audit: AuditReport = serde_json::from_slice(&audit_json_out.stdout)?;
+    assert!(
+        audit.passed,
+        "expected audit to pass on FORGE workspace: {audit:?}"
+    );
+    assert_eq!(audit.exit_code, 0);
+    assert_eq!(audit.workspace_crate_count, info.total_crates);
+    assert!(audit.normal_internal_edges > 0);
+    assert!(audit.checks.len() >= 6);
+    assert!(audit.checks.iter().all(|check| check.passed));
+
+    let audit_text_out = run_forge(&["audit", "--path", &repo_root_str])?;
+    assert_success("forge audit", &audit_text_out);
+    let audit_text = String::from_utf8_lossy(&audit_text_out.stdout);
+    assert!(audit_text.contains("=== FORGE Workspace Audit ==="));
+    assert!(audit_text.contains("PASSED"));
+
+    // 3. Simulated workspace missing LICENSE & THIRD_PARTY_NOTICES.txt with bad crate license
+    //    fails `forge audit --json` cleanly with non-zero exit code.
+    let tmp = TempDir::new("audit_bad_ws")?;
+    let bad_crate_src = tmp.path().join("crates").join("demo-bad").join("src");
+    fs::create_dir_all(&bad_crate_src)?;
+    fs::write(
+        tmp.path().join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"crates/demo-bad\"]\n",
+    )?;
+    fs::write(
+        tmp.path()
+            .join("crates")
+            .join("demo-bad")
+            .join("Cargo.toml"),
+        "[package]\nname = \"demo-bad\"\nversion = \"0.1.0\"\nedition = \"2024\"\nlicense = \"MIT\"\n",
+    )?;
+    fs::write(bad_crate_src.join("lib.rs"), "")?;
+
+    let bad_dir_str = tmp.path().to_string_lossy().into_owned();
+    let bad_audit_out = run_forge(&["audit", "--path", &bad_dir_str, "--json"])?;
+    assert!(
+        !bad_audit_out.status.success(),
+        "expected forge audit to exit non-zero on workspace missing LICENSE"
+    );
+    let bad_report: AuditReport = serde_json::from_slice(&bad_audit_out.stdout)?;
+    assert!(!bad_report.passed);
+    assert_eq!(bad_report.exit_code, 1);
+    assert_eq!(bad_report.workspace_crate_count, 1);
+    assert!(
+        bad_report
+            .checks
+            .iter()
+            .any(|c| c.name == "license_file" && !c.passed)
+    );
+    assert!(
+        bad_report
+            .checks
+            .iter()
+            .any(|c| c.name == "third_party_notices" && !c.passed)
+    );
+    assert!(
+        bad_report
+            .checks
+            .iter()
+            .any(|c| c.name == "workspace_crate_licenses" && !c.passed)
+    );
     Ok(())
 }
