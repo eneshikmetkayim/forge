@@ -61,6 +61,7 @@ pub mod context;
 pub mod etag;
 pub mod health;
 pub mod router;
+pub mod static_files;
 pub mod validation;
 
 use forge_foundation::{ErrorCode, ErrorDomain};
@@ -82,6 +83,10 @@ pub use health::{
     HealthRegistry, HealthReport, HealthStatus,
 };
 pub use router::{BoxHandler, Router, WebFuture};
+pub use static_files::{
+    StaticFilesConfig, StaticFilesMiddleware, StaticFilesService, detect_mime_type,
+    resolve_safe_static_path, serve_static_file,
+};
 pub use validation::{
     CONTENT_TYPE_PROBLEM_JSON, VALIDATION_PROBLEM_TYPE, ValidationProblemDetails,
 };
@@ -96,3 +101,7 @@ pub const ERR_WEB_MISSING_PARAM: ErrorCode = ErrorCode::new(ErrorDomain::Foundat
 pub const ERR_WEB_SERVER_START: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 703);
 /// Error code for malformed RFC 9110 `ETag` syntax.
 pub const ERR_WEB_INVALID_ETAG: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 704);
+/// Error code for blocked static file path traversal or symlink escape attempts.
+pub const ERR_WEB_PATH_TRAVERSAL: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 705);
+/// Error code for static file filesystem read or canonicalization I/O failures.
+pub const ERR_WEB_STATIC_IO: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 706);
