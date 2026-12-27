@@ -138,6 +138,42 @@ fn fluent_gallery_smoke_test_exits_zero_and_verifies_phase_9c_mica_animation_and
         "stdout:\n{stdout}"
     );
     assert!(
+        stdout.contains("FORGE Phase 26B Data & Pickers Smoke Test: PASS"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("p26b_page_selected=pickers"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("p26b_date_selected=2026-05-20"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("p26b_suggest_chosen=DataChart"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("p26b_color_hex=#FF0F7B0F"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("p26b_color_wcag_aa=true"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("p26b_charts_plotted_total=21"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("p26b_all_themes_ok=true"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("p26b_uia_roles_ok=true"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
         stdout.contains("resized_client=1040x740"),
         "stdout:\n{stdout}"
     );

@@ -12,6 +12,9 @@ use serde::{Deserialize, Serialize};
 use crate::manifest::{
     ManifestValidationReport, MsixManifestSpec, generate_appx_manifest, validate_appx_manifest,
 };
+use crate::sbom::{
+    DEFAULT_DETERMINISTIC_TIMESTAMP, DEFAULT_SBOM_FILENAME, SbomOptions, generate_spdx_sbom_json,
+};
 use crate::zip::{ZipEntry, normalize_archive_path, read_zip_archive, write_deterministic_zip};
 use crate::{ERR_PACK_INVALID_ARGUMENT, ERR_PACK_IO, ERR_PACK_VERIFICATION_FAILED};
 
@@ -737,8 +740,274 @@ fn is_valid_sha256_hex(s: &str) -> bool {
 }
 
 const APPX_MANIFEST_BUNDLE_ENTRY: &str = "AppxManifest.xml";
+const SHA256SUMS_FILENAME: &str = "SHA256SUMS.txt";
 
 static NEXT_STAGE_DIR_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Cryptographic SHA-256 digest record for a single file inside a staged bundle directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectoryFileDigest {
+    /// Normalized POSIX relative path inside the staged bundle directory.
+    pub path: String,
+    /// File byte length.
+    pub size_bytes: usize,
+    /// Lowercase 64-character SHA-256 digest.
+    pub sha256: String,
+}
+
+/// Structured report returned by [`write_directory_sha256sums`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectoryChecksumsReport {
+    /// Root directory scanned and checksummed.
+    pub bundle_dir: String,
+    /// Full path to the generated `SHA256SUMS.txt`.
+    pub checksums_path: String,
+    /// Sorted list of hashed files and their SHA-256 digests.
+    pub entries: Vec<DirectoryFileDigest>,
+}
+
+/// Structured report returned by [`verify_staged_bundle`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifyStagedBundleReport {
+    /// Verified staged bundle directory path.
+    pub bundle_dir: String,
+    /// Verified `SHA256SUMS.txt` path inside `bundle_dir`.
+    pub checksums_path: String,
+    /// Number of files validated against `SHA256SUMS.txt`.
+    pub verified_file_count: usize,
+    /// `true` iff every file listed in `SHA256SUMS.txt` matched its SHA-256 digest.
+    pub verified: bool,
+}
+
+/// Generates a deterministic, sorted `SHA256SUMS.txt` (`<64-hex-sha256>  <relative-posix-path>`)
+/// covering every regular file inside `bundle_dir` (excluding `SHA256SUMS.txt` itself).
+///
+/// # Errors
+///
+/// Returns [`ERR_PACK_INVALID_ARGUMENT`] if `bundle_dir` is not a directory or contains no
+/// payload files, or [`ERR_PACK_IO`] on filesystem errors.
+pub fn write_directory_sha256sums(bundle_dir: &Path) -> Result<DirectoryChecksumsReport> {
+    if !bundle_dir.is_dir() {
+        return Err(ForgeError::new(
+            ERR_PACK_INVALID_ARGUMENT,
+            format!(
+                "staged bundle path is not a directory: {}",
+                bundle_dir.display()
+            ),
+        ));
+    }
+
+    let mut collected = Vec::new();
+    collect_files_recursive(bundle_dir, bundle_dir, &mut collected)?;
+    collected.retain(|(rel_path, _)| rel_path != SHA256SUMS_FILENAME);
+    if collected.is_empty() {
+        return Err(ForgeError::new(
+            ERR_PACK_INVALID_ARGUMENT,
+            format!(
+                "staged bundle directory contains no files to checksum: {}",
+                bundle_dir.display()
+            ),
+        ));
+    }
+    collected.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut entries = Vec::with_capacity(collected.len());
+    let mut out = String::new();
+    out.push_str(SHA256SUMS_HEADER);
+    out.push('\n');
+
+    for (rel_path, full_path) in collected {
+        let bytes = fs::read(&full_path).map_err(|err| {
+            ForgeError::new(
+                ERR_PACK_IO,
+                format!("failed to read staged file `{}`", full_path.display()),
+            )
+            .with_source(err)
+        })?;
+        let digest = sha256_hex(&bytes);
+        out.push_str(&digest);
+        out.push_str("  ");
+        out.push_str(&rel_path);
+        out.push('\n');
+        entries.push(DirectoryFileDigest {
+            path: rel_path,
+            size_bytes: bytes.len(),
+            sha256: digest,
+        });
+    }
+
+    let checksums_path = bundle_dir.join(SHA256SUMS_FILENAME);
+    fs::write(&checksums_path, out.as_bytes()).map_err(|err| {
+        ForgeError::new(
+            ERR_PACK_IO,
+            format!(
+                "failed to write staged checksums manifest `{}`",
+                checksums_path.display()
+            ),
+        )
+        .with_source(err)
+    })?;
+
+    Ok(DirectoryChecksumsReport {
+        bundle_dir: bundle_dir.display().to_string(),
+        checksums_path: checksums_path.display().to_string(),
+        entries,
+    })
+}
+
+/// Verifies a staged bundle directory whenever `SHA256SUMS.txt` is present inside it:
+/// validates EVERY listed file's SHA-256 digest in constant time and fails deterministically
+/// if any file was modified, truncated, or missing.
+///
+/// Supports both flat staged directories (`<64-hex>  <relative-posix-path>`) and release
+/// output directories containing a sealed `.zip` + archive `SHA256SUMS.txt`.
+///
+/// # Errors
+///
+/// Returns [`ERR_PACK_INVALID_ARGUMENT`] if `bundle_dir` is not a directory, [`ERR_PACK_IO`]
+/// if files cannot be read, or [`ERR_PACK_VERIFICATION_FAILED`] if `SHA256SUMS.txt` is
+/// missing, malformed, or any listed file is missing, modified, or truncated.
+pub fn verify_staged_bundle(bundle_dir: &Path) -> Result<VerifyStagedBundleReport> {
+    if !bundle_dir.is_dir() {
+        return Err(ForgeError::new(
+            ERR_PACK_INVALID_ARGUMENT,
+            format!(
+                "staged bundle path does not exist or is not a directory: {}",
+                bundle_dir.display()
+            ),
+        ));
+    }
+
+    let checksums_path = bundle_dir.join(SHA256SUMS_FILENAME);
+    if !checksums_path.is_file() {
+        return Err(ForgeError::new(
+            ERR_PACK_VERIFICATION_FAILED,
+            format!(
+                "staged bundle directory `{}` is missing required `{SHA256SUMS_FILENAME}`",
+                bundle_dir.display()
+            ),
+        ));
+    }
+
+    let checksums_text = fs::read_to_string(&checksums_path).map_err(|err| {
+        ForgeError::new(
+            ERR_PACK_IO,
+            format!(
+                "failed to read checksums manifest `{}`",
+                checksums_path.display()
+            ),
+        )
+        .with_source(err)
+    })?;
+
+    // If this directory holds a sealed portable ZIP + archive SHA256SUMS.txt, verify it directly.
+    if let Ok(parsed_archive) = parse_sha256sums(&checksums_text) {
+        let zip_candidate = bundle_dir.join(&parsed_archive.archive_filename);
+        if zip_candidate.is_file() {
+            let report = verify_portable_bundle(&zip_candidate, &checksums_path)?;
+            return Ok(VerifyStagedBundleReport {
+                bundle_dir: bundle_dir.display().to_string(),
+                checksums_path: checksums_path.display().to_string(),
+                verified_file_count: report.verified_entry_count,
+                verified: report.verified,
+            });
+        }
+    }
+
+    let expected_files = parse_directory_sha256sums(&checksums_text)?;
+    if expected_files.is_empty() {
+        return Err(ForgeError::new(
+            ERR_PACK_VERIFICATION_FAILED,
+            format!("`{}` lists zero files to verify", checksums_path.display()),
+        ));
+    }
+
+    for (rel_path, expected_hex) in &expected_files {
+        let mut target_path = bundle_dir.to_path_buf();
+        for segment in rel_path.split('/') {
+            target_path.push(segment);
+        }
+        let meta = fs::symlink_metadata(&target_path).map_err(|_| {
+            ForgeError::new(
+                ERR_PACK_VERIFICATION_FAILED,
+                format!("missing staged file `{rel_path}` listed in {SHA256SUMS_FILENAME}"),
+            )
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(ForgeError::new(
+                ERR_PACK_VERIFICATION_FAILED,
+                format!(
+                    "staged file `{rel_path}` is not a regular file (symlinks and directories are rejected)"
+                ),
+            ));
+        }
+        let bytes = fs::read(&target_path).map_err(|err| {
+            ForgeError::new(
+                ERR_PACK_IO,
+                format!("failed to read staged file `{}`", target_path.display()),
+            )
+            .with_source(err)
+        })?;
+        let actual_hex = sha256_hex(&bytes);
+        if !ct_eq_bytes(actual_hex.as_bytes(), expected_hex.as_bytes()) {
+            return Err(ForgeError::new(
+                ERR_PACK_VERIFICATION_FAILED,
+                format!(
+                    "SHA-256 mismatch for staged file `{rel_path}`: expected {expected_hex}, got {actual_hex}"
+                ),
+            ));
+        }
+    }
+
+    Ok(VerifyStagedBundleReport {
+        bundle_dir: bundle_dir.display().to_string(),
+        checksums_path: checksums_path.display().to_string(),
+        verified_file_count: expected_files.len(),
+        verified: true,
+    })
+}
+
+fn parse_directory_sha256sums(text: &str) -> Result<BTreeMap<String, String>> {
+    let mut entries = BTreeMap::new();
+    for (line_idx, raw_line) in text.lines().enumerate() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((hex_part, path_part)) = line.split_once("  ") else {
+            return Err(ForgeError::new(
+                ERR_PACK_VERIFICATION_FAILED,
+                format!(
+                    "malformed SHA256SUMS line {} (expected `<64-hex>  <relative-posix-path>`)",
+                    line_idx + 1
+                ),
+            ));
+        };
+        if !is_valid_sha256_hex(hex_part) {
+            return Err(ForgeError::new(
+                ERR_PACK_VERIFICATION_FAILED,
+                format!("invalid SHA-256 hex digest on line {}", line_idx + 1),
+            ));
+        }
+        let norm = normalize_archive_path(path_part).map_err(|err| {
+            ForgeError::new(
+                ERR_PACK_VERIFICATION_FAILED,
+                format!(
+                    "unsafe relative path `{path_part}` on SHA256SUMS line {}",
+                    line_idx + 1
+                ),
+            )
+            .with_source(err)
+        })?;
+        if entries.insert(norm.clone(), hex_part.to_owned()).is_some() {
+            return Err(ForgeError::new(
+                ERR_PACK_VERIFICATION_FAILED,
+                format!("duplicate checksum entry `{norm}` in {SHA256SUMS_FILENAME}"),
+            ));
+        }
+    }
+    Ok(entries)
+}
 
 /// Input specification for [`stage_release_bundle`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -761,6 +1030,16 @@ pub struct StageReleaseSpec {
     pub msix_name: Option<String>,
     /// Optional MSIX application `DisplayName` (defaults to `name`).
     pub msix_display_name: Option<String>,
+    /// When `true`, generates a deterministic SPDX 2.3 `sbom.spdx.json` inside the staged
+    /// bundle and materializes a self-verified `<output_dir>/<name>-<version>/` staged
+    /// directory with sorted `SHA256SUMS.txt`.
+    pub with_sbom: bool,
+    /// Optional Cargo workspace root used for SPDX SBOM generation when `with_sbom` is `true`
+    /// (inferred automatically from `license_file` or current directory when omitted).
+    pub sbom_workspace_root: Option<PathBuf>,
+    /// Optional deterministic UTC ISO-8601 timestamp (`YYYY-MM-DDTHH:MM:SSZ`) for SPDX SBOM
+    /// generation (defaults to [`DEFAULT_DETERMINISTIC_TIMESTAMP`]).
+    pub sbom_deterministic_timestamp: Option<String>,
 }
 
 /// Structured report returned by [`stage_release_bundle`].
@@ -787,6 +1066,16 @@ pub struct StageReleaseReport {
     /// Validated MSIX manifest report when `AppxManifest.xml` was generated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manifest: Option<ManifestValidationReport>,
+    /// Whether a deterministic SPDX 2.3 `sbom.spdx.json` was generated and staged.
+    #[serde(default)]
+    pub sbom_included: bool,
+    /// Number of resolved packages recorded in `sbom.spdx.json` when `sbom_included` is `true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sbom_package_count: Option<usize>,
+    /// Path to the materialized staged bundle directory with `SHA256SUMS.txt` when
+    /// `--with-sbom` was enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staged_bundle_dir: Option<String>,
     /// Sorted list of all packaged entries and their digests.
     pub entries: Vec<BundleEntryDigest>,
     /// Number of entries confirmed by immediate post-seal [`verify_portable_bundle`].
@@ -870,9 +1159,21 @@ pub fn stage_release_bundle(spec: &StageReleaseSpec) -> Result<StageReleaseRepor
     let notices_bytes = read_validated_notices(&spec.third_party_notices)?;
     let validated_binaries = read_and_validate_binaries(&spec.binaries)?;
 
-    // 2. Optionally generate & validate Windows 11 AppxManifest.xml.
+    // 2. Optionally generate & validate Windows 11 AppxManifest.xml and deterministic SPDX 2.3 SBOM.
     let (manifest_xml, manifest_report) =
         build_optional_stage_manifest(spec, &validated_binaries[0].0)?;
+    let (sbom_json, sbom_package_count) = if spec.with_sbom {
+        let workspace_root = resolve_sbom_workspace_root(spec)?;
+        let sbom_opts = SbomOptions::with_timestamp(
+            spec.sbom_deterministic_timestamp
+                .as_deref()
+                .unwrap_or(DEFAULT_DETERMINISTIC_TIMESTAMP),
+        );
+        let (doc, json) = generate_spdx_sbom_json(&workspace_root, &sbom_opts)?;
+        (Some(json), Some(doc.packages.len()))
+    } else {
+        (None, None)
+    };
 
     // 3. Stage into a clean RAII directory, seal deterministic bundle, and self-verify.
     let staging = StagingDirGuard::create()?;
@@ -882,6 +1183,7 @@ pub fn stage_release_bundle(spec: &StageReleaseSpec) -> Result<StageReleaseRepor
         &license_bytes,
         &notices_bytes,
         manifest_xml.as_deref(),
+        sbom_json.as_deref(),
     )?;
 
     let bundle_report = create_portable_bundle(&PortableBundleSpec {
@@ -910,6 +1212,19 @@ pub fn stage_release_bundle(spec: &StageReleaseSpec) -> Result<StageReleaseRepor
         ));
     }
 
+    let staged_bundle_dir = if spec.with_sbom {
+        Some(materialize_verified_staged_dir(
+            spec,
+            &validated_binaries,
+            &license_bytes,
+            &notices_bytes,
+            manifest_xml.as_deref(),
+            sbom_json.as_deref(),
+        )?)
+    } else {
+        None
+    };
+
     Ok(StageReleaseReport {
         name: bundle_report.name,
         version: bundle_report.version,
@@ -921,10 +1236,79 @@ pub fn stage_release_bundle(spec: &StageReleaseSpec) -> Result<StageReleaseRepor
         staged_binaries,
         manifest_included: manifest_report.is_some(),
         manifest: manifest_report,
+        sbom_included: sbom_json.is_some(),
+        sbom_package_count,
+        staged_bundle_dir,
         entries: bundle_report.entries,
         verified_entry_count: verify_report.verified_entry_count,
         verified: verify_report.verified,
     })
+}
+
+fn materialize_verified_staged_dir(
+    spec: &StageReleaseSpec,
+    validated_binaries: &[(String, Vec<u8>)],
+    license_bytes: &[u8],
+    notices_bytes: &[u8],
+    manifest_xml: Option<&str>,
+    sbom_json: Option<&str>,
+) -> Result<String> {
+    let unpacked_dir = spec
+        .output_dir
+        .join(format!("{}-{}", spec.name, spec.version));
+    if unpacked_dir.exists() {
+        fs::remove_dir_all(&unpacked_dir).map_err(|err| {
+            ForgeError::new(
+                ERR_PACK_IO,
+                format!(
+                    "failed to clean prior staged bundle directory `{}`",
+                    unpacked_dir.display()
+                ),
+            )
+            .with_source(err)
+        })?;
+    }
+    let _ = populate_staging_directory(
+        &unpacked_dir,
+        validated_binaries,
+        license_bytes,
+        notices_bytes,
+        manifest_xml,
+        sbom_json,
+    )?;
+    let _ = write_directory_sha256sums(&unpacked_dir)?;
+    let staged_verify = verify_staged_bundle(&unpacked_dir)?;
+    if !staged_verify.verified {
+        return Err(ForgeError::new(
+            ERR_PACK_VERIFICATION_FAILED,
+            "post-stage directory SHA256SUMS verification failed",
+        ));
+    }
+    Ok(unpacked_dir.display().to_string())
+}
+
+fn resolve_sbom_workspace_root(spec: &StageReleaseSpec) -> Result<PathBuf> {
+    if let Some(root) = &spec.sbom_workspace_root {
+        return Ok(root.clone());
+    }
+    if let Some(parent) = spec.license_file.parent()
+        && parent.join("Cargo.lock").is_file()
+    {
+        return Ok(parent.to_path_buf());
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        let mut cursor = Some(cwd.as_path());
+        while let Some(dir) = cursor {
+            if dir.join("Cargo.lock").is_file() {
+                return Ok(dir.to_path_buf());
+            }
+            cursor = dir.parent();
+        }
+    }
+    Err(ForgeError::new(
+        ERR_PACK_INVALID_ARGUMENT,
+        "could not locate workspace root containing Cargo.lock for `--with-sbom` (pass `--sbom-workspace <dir>`)",
+    ))
 }
 
 fn build_optional_stage_manifest(
@@ -959,6 +1343,7 @@ fn populate_staging_directory(
     license_bytes: &[u8],
     notices_bytes: &[u8],
     manifest_xml: Option<&str>,
+    sbom_json: Option<&str>,
 ) -> Result<Vec<String>> {
     let bin_dir = staging_root.join("bin");
     fs::create_dir_all(&bin_dir).map_err(|err| {
@@ -1001,6 +1386,13 @@ fn populate_staging_directory(
             &staging_root.join(APPX_MANIFEST_BUNDLE_ENTRY),
             xml.as_bytes(),
             APPX_MANIFEST_BUNDLE_ENTRY,
+        )?;
+    }
+    if let Some(sbom) = sbom_json {
+        write_staged_file(
+            &staging_root.join(DEFAULT_SBOM_FILENAME),
+            sbom.as_bytes(),
+            DEFAULT_SBOM_FILENAME,
         )?;
     }
 
