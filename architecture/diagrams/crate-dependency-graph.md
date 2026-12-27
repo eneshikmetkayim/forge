@@ -1,162 +1,241 @@
 # FORGE Cargo Workspace Dependency Graph
 
 > **Baseline:** `260a60cfc5b29c0a30b67d3ab02278101daca201` (`main`, 2026-12-27).  
-> **Workspace:** 44 Cargo members across six architectural layers. Node membership below is reconciled against the root `Cargo.toml`; direct dependency declarations remain authoritative in each crate's manifest.
+> **Workspace:** 44 Cargo members. Nodes and edges in this diagram are derived from the workspace member manifests at the baseline above.
 
-This diagram is a readable architectural overview, not a replacement for Cargo's full dependency resolver output. Arrows show representative direct internal dependencies and integration paths. For exact transitive edges, inspect the relevant member `Cargo.toml` files or run `cargo tree --workspace`.
+This diagram shows **direct internal Cargo path dependencies only**. An arrow `A --> B` means crate A declares B as a path dependency. External crates, target-specific details, optional features, and transitive dependencies are omitted. The root `Cargo.toml` and each member's `Cargo.toml` are authoritative; this visualization must be regenerated or reviewed whenever manifests change.
 
-## Workspace membership
+## Direct dependency graph
 
 ```mermaid
-flowchart TB
-  subgraph L6["Layer 6 — Tools, Verification, Benchmarks & Examples (10)"]
-    CLI["tools/forge-cli"]
-    INSPECT["tools/forge-inspect"]
-    PACK["tools/forge-pack"]
-    RUN["tools/forge-run"]
-    BENCH["benchmarks/forge-bench"]
+flowchart BT
+  subgraph FOUNDATION["Shared foundation"]
+    FND["forge-foundation"]
+    CFG["forge-config"]
+    LOG["forge-logging"]
+    TEL["forge-telemetry"]
+    INT["forge-interop"]
+    SEC["forge-security"]
+    CFG --> FND
+    LOG --> FND
+    LOG --> CFG
+    TEL --> FND
+    TEL --> CFG
+    INT --> FND
+    SEC --> FND
+  end
+
+  subgraph PLATFORM["Windows platform"]
+    WIN32["forge-win32"]
+    WINDOWS["forge-windows"]
+    WIN32 --> FND
+    WINDOWS --> FND
+    WINDOWS --> WIN32
+  end
+
+  subgraph RUNTIME["ForgeCLR managed runtime"]
+    PE["forge-pe"]
+    META["forge-metadata"]
+    CIL["forge-cil"]
+    GC["forge-gc"]
+    CTS["forge-cts"]
+    EH["forge-eh"]
+    THREAD["forge-threading"]
+    REFLECT["forge-reflection"]
+    CORELIB["forge-corelib"]
+    IR["forge-ir"]
+    JIT["forge-jit"]
+    INTERP["forge-interpreter"]
+    CLR["forge-clr"]
+
+    PE --> FND
+    META --> FND
+    META --> PE
+    CIL --> FND
+    CIL --> META
+    GC --> FND
+    CTS --> FND
+    CTS --> GC
+    CTS --> META
+    CTS --> PE
+    EH --> CTS
+    EH --> FND
+    EH --> GC
+    EH --> META
+    THREAD --> FND
+    THREAD --> GC
+    REFLECT --> CTS
+    REFLECT --> FND
+    REFLECT --> GC
+    REFLECT --> META
+    REFLECT --> PE
+    CORELIB --> CTS
+    CORELIB --> EH
+    CORELIB --> FND
+    CORELIB --> GC
+    CORELIB --> META
+    CORELIB --> REFLECT
+    CORELIB --> THREAD
+    IR --> CIL
+    IR --> FND
+    IR --> META
+    IR --> PE
+    JIT --> CIL
+    JIT --> CTS
+    JIT --> FND
+    JIT --> GC
+    JIT --> IR
+    JIT --> META
+    JIT --> PE
+    JIT --> WINDOWS
+    INTERP --> CIL
+    INTERP --> CORELIB
+    INTERP --> CTS
+    INTERP --> EH
+    INTERP --> FND
+    INTERP --> GC
+    INTERP --> INT
+    INTERP --> JIT
+    INTERP --> META
+    INTERP --> PE
+    INTERP --> REFLECT
+    INTERP --> THREAD
+    CLR --> CIL
+    CLR --> CTS
+    CLR --> FND
+    CLR --> GC
+    CLR --> INTERP
+    CLR --> IR
+    CLR --> JIT
+    CLR --> META
+    CLR --> PE
+  end
+
+  subgraph FRAMEWORKS["Rust-native frameworks"]
+    DI["forge-di"]
+    HOST["forge-hosting"]
+    HTTP["forge-http"]
+    WEB["forge-web"]
+    CACHE["forge-cache"]
+    RES["forge-resilience"]
+    DATA["forge-data"]
+    AUTH["forge-auth"]
+    OPENAPI["forge-openapi"]
+
+    DI --> FND
+    HOST --> CFG
+    HOST --> DI
+    HOST --> FND
+    HOST --> LOG
+    HTTP --> FND
+    HTTP --> HOST
+    HTTP --> LOG
+    HTTP --> TEL
+    WEB --> CFG
+    WEB --> DI
+    WEB --> FND
+    WEB --> HOST
+    WEB --> HTTP
+    WEB --> LOG
+    WEB --> TEL
+    CACHE --> FND
+    RES --> FND
+    DATA --> FND
+    DATA --> SEC
+    AUTH --> FND
+    AUTH --> HTTP
+    AUTH --> SEC
+    OPENAPI --> FND
+    OPENAPI --> HTTP
+  end
+
+  subgraph DESKTOP["Desktop UI"]
+    UICORE["forge-ui-core"]
+    UIFLUENT["forge-ui-fluent"]
+    UIACCESS["forge-ui-accessibility"]
+    UID2D["forge-ui-d2d"]
+
+    UICORE --> FND
+    UIFLUENT --> UICORE
+    UIACCESS --> FND
+    UIACCESS --> UICORE
+    UIACCESS --> WINDOWS
+    UID2D --> FND
+    UID2D --> UIACCESS
+    UID2D --> UICORE
+    UID2D --> UIFLUENT
+    UID2D --> WINDOWS
+  end
+
+  subgraph TOOLING["Tools, tests, benchmarks and examples"]
+    CLI["forge-cli"]
+    INSPECT["forge-inspect"]
+    PACK["forge-pack"]
+    RUN["forge-run"]
+    BENCH["forge-bench"]
     DIFF["tests/differential"]
-    EX1["examples/native-window"]
-    EX2["examples/fluent-gallery"]
-    EX3["examples/native-service"]
-    EX4["examples/native-web"]
+    EXWIN["examples/native-window"]
+    EXFLUENT["examples/fluent-gallery"]
+    EXSERVICE["examples/native-service"]
+    EXWEB["examples/native-web"]
+
+    CLI --> CIL
+    CLI --> CLR
+    CLI --> FND
+    CLI --> INSPECT
+    CLI --> META
+    CLI --> PE
+    CLI --> RUN
+    INSPECT --> CIL
+    INSPECT --> FND
+    INSPECT --> META
+    INSPECT --> PE
+    PACK --> FND
+    PACK --> SEC
+    RUN --> CLR
+    RUN --> FND
+    BENCH --> CLR
+    BENCH --> FND
+    BENCH --> INTERP
+    BENCH --> JIT
+    BENCH --> META
+    BENCH --> PE
+    DIFF --> CLR
+    DIFF --> CIL
+    DIFF --> CTS
+    DIFF --> FND
+    DIFF --> IR
+    DIFF --> JIT
+    DIFF --> META
+    DIFF --> PE
+    EXWIN --> FND
+    EXWIN --> WINDOWS
+    EXFLUENT --> FND
+    EXFLUENT --> UIACCESS
+    EXFLUENT --> UICORE
+    EXFLUENT --> UID2D
+    EXFLUENT --> UIFLUENT
+    EXFLUENT --> WINDOWS
+    EXSERVICE --> CFG
+    EXSERVICE --> DI
+    EXSERVICE --> FND
+    EXSERVICE --> HOST
+    EXSERVICE --> LOG
+    EXWEB --> AUTH
+    EXWEB --> CFG
+    EXWEB --> DI
+    EXWEB --> FND
+    EXWEB --> HOST
+    EXWEB --> HTTP
+    EXWEB --> LOG
+    EXWEB --> OPENAPI
+    EXWEB --> SEC
+    EXWEB --> TEL
+    EXWEB --> WEB
   end
-
-  subgraph L5["Layer 5 — Desktop UI (4)"]
-    UICORE["desktop/forge-ui-core"]
-    UIFLUENT["desktop/forge-ui-fluent"]
-    UIACCESS["desktop/forge-ui-accessibility"]
-    UID2D["desktop/forge-ui-d2d"]
-  end
-
-  subgraph L4["Layer 4 — Rust-Native Frameworks (9)"]
-    DI["frameworks/forge-di"]
-    HOST["frameworks/forge-hosting"]
-    HTTP["frameworks/forge-http"]
-    WEB["frameworks/forge-web"]
-    CACHE["frameworks/forge-cache"]
-    RES["frameworks/forge-resilience"]
-    DATA["frameworks/forge-data"]
-    AUTH["frameworks/forge-auth"]
-    OPENAPI["frameworks/forge-openapi"]
-  end
-
-  subgraph L3["Layer 3 — ForgeCLR Managed Runtime (13)"]
-    PE["runtime/forge-pe"]
-    META["runtime/forge-metadata"]
-    CIL["runtime/forge-cil"]
-    GC["runtime/forge-gc"]
-    CTS["runtime/forge-cts"]
-    EH["runtime/forge-eh"]
-    THREAD["runtime/forge-threading"]
-    REFLECT["runtime/forge-reflection"]
-    CORELIB["runtime/forge-corelib"]
-    IR["runtime/forge-ir"]
-    JIT["runtime/forge-jit"]
-    INTERP["runtime/forge-interpreter"]
-    CLR["runtime/forge-clr"]
-  end
-
-  subgraph L2["Layer 2 — Windows Platform (2)"]
-    WIN32["platforms/forge-win32"]
-    WINDOWS["platforms/forge-windows"]
-  end
-
-  subgraph L1["Layer 1 — Shared Foundation (6)"]
-    FOUNDATION["crates/forge-foundation"]
-    CONFIG["crates/forge-config"]
-    LOGGING["crates/forge-logging"]
-    TELEMETRY["crates/forge-telemetry"]
-    INTEROP["crates/forge-interop"]
-    SECURITY["crates/forge-security"]
-  end
-
-  %% Shared foundation and platform boundary
-  CONFIG --> FOUNDATION
-  LOGGING --> CONFIG
-  LOGGING --> FOUNDATION
-  TELEMETRY --> CONFIG
-  TELEMETRY --> FOUNDATION
-  INTEROP --> FOUNDATION
-  SECURITY --> FOUNDATION
-  WIN32 --> FOUNDATION
-  WINDOWS --> WIN32
-  WINDOWS --> FOUNDATION
-
-  %% ForgeCLR metadata, execution and JIT pipeline
-  META --> PE
-  META --> FOUNDATION
-  CIL --> META
-  CIL --> FOUNDATION
-  CTS --> META
-  CTS --> PE
-  CTS --> GC
-  EH --> CTS
-  EH --> GC
-  REFLECT --> CTS
-  REFLECT --> META
-  CORELIB --> CTS
-  CORELIB --> EH
-  CORELIB --> REFLECT
-  CORELIB --> THREAD
-  IR --> CIL
-  IR --> META
-  JIT --> IR
-  JIT --> WINDOWS
-  JIT --> GC
-  INTERP --> CIL
-  INTERP --> CORELIB
-  INTERP --> JIT
-  INTERP --> EH
-  CLR --> INTERP
-  CLR --> JIT
-
-  %% Rust-native framework composition
-  HOST --> DI
-  HOST --> CONFIG
-  HOST --> LOGGING
-  HTTP --> HOST
-  HTTP --> TELEMETRY
-  WEB --> HTTP
-  WEB --> HOST
-  WEB --> DI
-  AUTH --> HTTP
-  AUTH --> SECURITY
-  OPENAPI --> HTTP
-  DATA --> SECURITY
-  RES --> FOUNDATION
-  CACHE --> FOUNDATION
-
-  %% Desktop UI composition
-  UIFLUENT --> UICORE
-  UIACCESS --> UICORE
-  UIACCESS --> WINDOWS
-  UID2D --> UICORE
-  UID2D --> UIFLUENT
-  UID2D --> UIACCESS
-  UID2D --> WINDOWS
-
-  %% Executables, tools and verification harnesses
-  INSPECT --> CIL
-  INSPECT --> META
-  INSPECT --> PE
-  RUN --> CLR
-  CLI --> CLR
-  CLI --> INSPECT
-  CLI --> RUN
-  PACK --> SECURITY
-  BENCH --> CLR
-  BENCH --> INTERP
-  BENCH --> JIT
-  DIFF --> CLR
-  DIFF --> JIT
-  EX1 --> WINDOWS
-  EX2 --> UID2D
-  EX3 --> HOST
-  EX4 --> WEB
 ```
 
-## Layer membership
+## Workspace membership
 
 | Layer | Directory | Members |
 |---|---|---|
@@ -165,22 +244,23 @@ flowchart TB
 | 3 — Managed runtime | `runtime/` (13) | `forge-pe`, `forge-metadata`, `forge-cil`, `forge-gc`, `forge-cts`, `forge-eh`, `forge-threading`, `forge-reflection`, `forge-corelib`, `forge-ir`, `forge-jit`, `forge-interpreter`, `forge-clr` |
 | 4 — Rust-native frameworks | `frameworks/` (9) | `forge-di`, `forge-hosting`, `forge-http`, `forge-web`, `forge-cache`, `forge-resilience`, `forge-data`, `forge-auth`, `forge-openapi` |
 | 5 — Desktop UI | `desktop/` (4) | `forge-ui-core`, `forge-ui-fluent`, `forge-ui-accessibility`, `forge-ui-d2d` |
-| 6 — Tools & validation | `tools/`, `benchmarks/`, `tests/`, `examples/` (10) | `forge-cli`, `forge-inspect`, `forge-pack`, `forge-run`, `forge-bench`, `forge-differential`, `forge-native-window`, `forge-fluent-gallery`, `forge-native-service`, `forge-native-web` |
+| 6 — Tools & validation | `tools/`, `benchmarks/`, `tests/`, `examples/` (10) | `forge-cli`, `forge-inspect`, `forge-pack`, `forge-run`, `forge-bench`, `differential`, `native-window`, `fluent-gallery`, `native-service`, `native-web` |
 
-## Mandatory dependency rules
+## Architectural constraints
 
-1. **Strict DAG:** Circular crate or layer dependencies are forbidden.
-2. **Shared foundation:** `crates/` must not depend on higher workspace layers.
-3. **Platform isolation:** Direct Windows API bindings belong in `platforms/`; higher layers consume explicit platform abstractions.
-4. **Managed runtime boundary:** `runtime/` may depend on shared foundation and required platform primitives, but must never depend on `desktop/` or graphics crates.
-5. **Rust-native / managed separation:** Rust-native frameworks and desktop components are not managed CLR framework compatibility. Cross-plane calls require explicit C ABI, COM ABI, or P/Invoke contracts.
-6. **No speculative crates:** Every workspace member must have an implementation purpose; do not add empty placeholders.
-7. **Manifest authority:** The root `Cargo.toml` defines workspace membership. Each member `Cargo.toml` defines direct dependencies. If this overview and manifests disagree, manifests win.
+1. **Strict DAG:** Circular crate dependencies are forbidden. The graph must remain acyclic.
+2. **Foundation isolation:** `crates/` must not depend on higher workspace layers.
+3. **Platform boundary:** Direct Windows API bindings belong in `platforms/`; higher layers consume explicit platform abstractions.
+4. **Runtime/UI separation:** `runtime/` must not depend on `desktop/` or graphics crates.
+5. **Execution-plane separation:** Rust-native frameworks and desktop components are not managed CLR compatibility. Cross-plane calls require explicit C ABI, COM ABI, or P/Invoke contracts.
+6. **Manifest authority:** This graph is a generated/reviewed view, not a source of truth. Cargo manifests define the actual direct dependencies.
 
-## Verification commands
+## Verification
+
+Run from the workspace root:
 
 ```powershell
-cargo tree --workspace
-cargo tree --workspace --edges normal
 cargo metadata --workspace --format-version 1
+cargo tree --workspace --edges normal
+cargo tree --workspace --invert forge-foundation
 ```
