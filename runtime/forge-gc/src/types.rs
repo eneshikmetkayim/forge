@@ -1097,6 +1097,238 @@ pub enum EnumeratorKind {
     LinqOperator(Box<LinqEnumeratorState>),
 }
 
+/// Contiguous element storage backing a [`HeapObject::Array`].
+///
+/// `I32`, `F32`, and `F64` arrays store packed native primitive elements (`Vec<i32>`,
+/// `Vec<u32>`, `Vec<u64>`) so JIT fast-path loops can read and write elements directly via
+/// x86-64/SSE2 indexed memory operands (`[base + idx*4]` / `[base + idx*8]`) while
+/// preserving exact `Eq` semantics, IEEE-754 bit patterns, and O(1) GC tracing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArrayStorage {
+    /// Packed 32-bit integer elements (`int[]`, `uint[]`, `byte[]`, `char[]`, etc.).
+    I32(Vec<i32>),
+    /// Packed 32-bit IEEE-754 single-precision float bit patterns (`float[]`).
+    F32(Vec<u32>),
+    /// Packed 64-bit IEEE-754 double-precision float bit patterns (`double[]`).
+    F64(Vec<u64>),
+    /// General tagged managed values (`bool[]`, `long[]`, `string[]`, `object[]`, `T[]`).
+    Generic(Vec<ManagedValue>),
+}
+
+impl ArrayStorage {
+    /// Creates zero/default-initialized storage for `element_kind` and `length`.
+    pub fn with_default(element_kind: ArrayElementKind, length: usize) -> Self {
+        match element_kind {
+            ArrayElementKind::I32 => Self::I32(vec![0i32; length]),
+            ArrayElementKind::F32 => Self::F32(vec![0u32; length]),
+            ArrayElementKind::F64 => Self::F64(vec![0u64; length]),
+            ArrayElementKind::Bool
+            | ArrayElementKind::I64
+            | ArrayElementKind::String
+            | ArrayElementKind::Object(_) => {
+                Self::Generic(vec![element_kind.default_value(); length])
+            }
+        }
+    }
+
+    /// Creates storage from a `Vec<ManagedValue>`, packing `I32`/`F32`/`F64` arrays into
+    /// contiguous primitive buffers when every element matches `element_kind`.
+    pub fn from_managed(element_kind: ArrayElementKind, elements: Vec<ManagedValue>) -> Self {
+        match element_kind {
+            ArrayElementKind::I32 => {
+                let mut packed = Vec::with_capacity(elements.len());
+                for &v in &elements {
+                    match v {
+                        ManagedValue::I32(x) => packed.push(x),
+                        ManagedValue::Bool(b) => packed.push(i32::from(b)),
+                        _ => return Self::Generic(elements),
+                    }
+                }
+                Self::I32(packed)
+            }
+            ArrayElementKind::F32 => {
+                let mut packed = Vec::with_capacity(elements.len());
+                for &v in &elements {
+                    match v {
+                        ManagedValue::F32(bits) => packed.push(bits),
+                        _ => return Self::Generic(elements),
+                    }
+                }
+                Self::F32(packed)
+            }
+            ArrayElementKind::F64 => {
+                let mut packed = Vec::with_capacity(elements.len());
+                for &v in &elements {
+                    match v {
+                        ManagedValue::F64(bits) => packed.push(bits),
+                        _ => return Self::Generic(elements),
+                    }
+                }
+                Self::F64(packed)
+            }
+            ArrayElementKind::Bool
+            | ArrayElementKind::I64
+            | ArrayElementKind::String
+            | ArrayElementKind::Object(_) => Self::Generic(elements),
+        }
+    }
+
+    /// Returns the number of elements in this array storage.
+    pub const fn len(&self) -> usize {
+        match self {
+            Self::I32(v) => v.len(),
+            Self::F32(v) => v.len(),
+            Self::F64(v) => v.len(),
+            Self::Generic(v) => v.len(),
+        }
+    }
+
+    /// Returns `true` if this array has zero elements.
+    pub const fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Returns the element at `index` as a [`ManagedValue`], or `None` if out of bounds.
+    pub fn get(&self, index: usize) -> Option<ManagedValue> {
+        match self {
+            Self::I32(v) => v.get(index).copied().map(ManagedValue::I32),
+            Self::F32(v) => v.get(index).copied().map(ManagedValue::F32),
+            Self::F64(v) => v.get(index).copied().map(ManagedValue::F64),
+            Self::Generic(v) => v.get(index).copied(),
+        }
+    }
+
+    /// Sets the element at `index` to `value`, returning `false` if `index` is out of bounds.
+    ///
+    /// If a packed primitive array receives a non-matching [`ManagedValue`] variant (e.g.
+    /// untyped object storage), it seamlessly demotes to [`Self::Generic`].
+    pub fn set(&mut self, index: usize, value: ManagedValue) -> bool {
+        if index >= self.len() {
+            return false;
+        }
+        match (self, value) {
+            (Self::I32(v), ManagedValue::I32(x)) => {
+                v[index] = x;
+                true
+            }
+            (Self::I32(v), ManagedValue::Bool(b)) => {
+                v[index] = i32::from(b);
+                true
+            }
+            (Self::F32(v), ManagedValue::F32(bits)) => {
+                v[index] = bits;
+                true
+            }
+            (Self::F64(v), ManagedValue::F64(bits)) => {
+                v[index] = bits;
+                true
+            }
+            (Self::Generic(v), val) => {
+                v[index] = val;
+                true
+            }
+            (storage, val) => {
+                let mut generic = storage.to_managed_vec();
+                generic[index] = val;
+                *storage = Self::Generic(generic);
+                true
+            }
+        }
+    }
+
+    /// Materializes all elements as a newly allocated `Vec<ManagedValue>`.
+    pub fn to_managed_vec(&self) -> Vec<ManagedValue> {
+        match self {
+            Self::I32(v) => v.iter().copied().map(ManagedValue::I32).collect(),
+            Self::F32(v) => v.iter().copied().map(ManagedValue::F32).collect(),
+            Self::F64(v) => v.iter().copied().map(ManagedValue::F64).collect(),
+            Self::Generic(v) => v.clone(),
+        }
+    }
+
+    /// Materializes elements in `start..end` (clamped to `len()`) as a `Vec<ManagedValue>`.
+    pub fn slice_to_managed_vec(&self, start: usize, end: usize) -> Vec<ManagedValue> {
+        let clamped_end = end.min(self.len());
+        let clamped_start = start.min(clamped_end);
+        match self {
+            Self::I32(v) => v[clamped_start..clamped_end]
+                .iter()
+                .copied()
+                .map(ManagedValue::I32)
+                .collect(),
+            Self::F32(v) => v[clamped_start..clamped_end]
+                .iter()
+                .copied()
+                .map(ManagedValue::F32)
+                .collect(),
+            Self::F64(v) => v[clamped_start..clamped_end]
+                .iter()
+                .copied()
+                .map(ManagedValue::F64)
+                .collect(),
+            Self::Generic(v) => v[clamped_start..clamped_end].to_vec(),
+        }
+    }
+
+    /// Returns a lazy iterator yielding each element as a [`ManagedValue`].
+    pub fn iter_managed(&self) -> impl ExactSizeIterator<Item = ManagedValue> + '_ {
+        (0..self.len()).map(move |idx| match self {
+            Self::I32(v) => ManagedValue::I32(v[idx]),
+            Self::F32(v) => ManagedValue::F32(v[idx]),
+            Self::F64(v) => ManagedValue::F64(v[idx]),
+            Self::Generic(v) => v[idx],
+        })
+    }
+
+    /// Returns a shared slice of packed `i32` elements if this array uses [`Self::I32`].
+    pub fn as_i32_slice(&self) -> Option<&[i32]> {
+        match self {
+            Self::I32(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
+    /// Returns a mutable slice of packed `i32` elements if this array uses [`Self::I32`].
+    pub fn as_i32_mut_slice(&mut self) -> Option<&mut [i32]> {
+        match self {
+            Self::I32(v) => Some(v.as_mut_slice()),
+            _ => None,
+        }
+    }
+
+    /// Returns a shared slice of packed `f32` bit patterns if this array uses [`Self::F32`].
+    pub fn as_f32_bits_slice(&self) -> Option<&[u32]> {
+        match self {
+            Self::F32(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
+    /// Returns a mutable slice of packed `f32` bit patterns if this array uses [`Self::F32`].
+    pub fn as_f32_bits_mut_slice(&mut self) -> Option<&mut [u32]> {
+        match self {
+            Self::F32(v) => Some(v.as_mut_slice()),
+            _ => None,
+        }
+    }
+
+    /// Returns a shared slice of packed `f64` bit patterns if this array uses [`Self::F64`].
+    pub fn as_f64_bits_slice(&self) -> Option<&[u64]> {
+        match self {
+            Self::F64(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
+    /// Returns a mutable slice of packed `f64` bit patterns if this array uses [`Self::F64`].
+    pub fn as_f64_bits_mut_slice(&mut self) -> Option<&mut [u64]> {
+        match self {
+            Self::F64(v) => Some(v.as_mut_slice()),
+            _ => None,
+        }
+    }
+}
+
 /// Managed object allocated inside [`crate::GcHeap`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HeapObject {
@@ -1113,8 +1345,8 @@ pub enum HeapObject {
     Array {
         /// Element kind of this array.
         element_kind: ArrayElementKind,
-        /// Element storage slots.
-        elements: Vec<ManagedValue>,
+        /// Contiguous element storage (packed native buffers for `I32`/`F32`/`F64`).
+        elements: ArrayStorage,
     },
     /// Managed boxed value-type instance (`box <T>`).
     Boxed {

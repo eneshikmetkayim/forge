@@ -9,6 +9,7 @@
 #![deny(missing_docs)]
 
 use core::mem::offset_of;
+use std::collections::BTreeMap;
 
 use forge_foundation::{ForgeError, Result};
 use forge_ir::{
@@ -20,9 +21,10 @@ use forge_windows::{UnwindFunctionEntry, UnwindRegionSpec};
 use crate::compiler::{
     CompiledCodeArtifact, FloatCmpKind, GcStackMap, GcStackMapEntry, OptLevel,
     RuntimeCodegenBindings, TRAP_ARITHMETIC_OVERFLOW, TRAP_DIVIDE_BY_ZERO, TRAP_HELPER_ERROR,
-    emit_entry_thunk_if_needed, emit_float_abs, emit_float_cmp_setcc, emit_float_cond_br,
-    emit_float_minmax, emit_float_neg, emit_float_to_i32, emit_float_to_i64, emit_float_to_u32,
-    emit_float_to_u64, emit_load_xmm_slot, emit_store_xmm_slot, emit_u64_to_f64,
+    TRAP_INDEX_OUT_OF_RANGE, TRAP_NULL_REFERENCE, emit_entry_thunk_if_needed, emit_float_abs,
+    emit_float_cmp_setcc, emit_float_cond_br, emit_float_minmax, emit_float_neg, emit_float_to_i32,
+    emit_float_to_i64, emit_float_to_u32, emit_float_to_u64, emit_load_xmm_slot,
+    emit_store_xmm_slot, emit_u64_to_f64,
 };
 use crate::regalloc::{
     RegAllocPlan, SlotLocation, ValueLocation, allocate_registers, inst_dst, visit_inst_uses,
@@ -161,6 +163,8 @@ impl Tier2FrameLayout {
                     | IrInst::StoreArrayElemF32 { .. }
                     | IrInst::LoadArrayElemF64 { .. }
                     | IrInst::StoreArrayElemF64 { .. }
+                    | IrInst::ResolveArrayDataPtr { .. }
+                    | IrInst::ResolveArrayLen { .. }
                     | IrInst::LoadFieldI32 { .. }
                     | IrInst::StoreFieldI32 { .. }
                     | IrInst::LoadFieldF32 { .. }
@@ -413,6 +417,8 @@ fn function_needs_runtime_ctx(func: &IrFunction) -> bool {
                 | IrInst::StoreArrayElemF32 { .. }
                 | IrInst::LoadArrayElemF64 { .. }
                 | IrInst::StoreArrayElemF64 { .. }
+                | IrInst::ResolveArrayDataPtr { .. }
+                | IrInst::ResolveArrayLen { .. }
                 | IrInst::AllocInstance { .. }
                 | IrInst::LoadFieldI32 { .. }
                 | IrInst::StoreFieldI32 { .. }
@@ -1088,10 +1094,15 @@ fn emit_function_tier2(
     let epilogue_label = asm.create_label();
     let trap_div_zero_label = asm.create_label();
     let trap_overflow_label = asm.create_label();
+    let trap_null_ref_label = asm.create_label();
+    let trap_index_oob_label = asm.create_label();
     let trap_helper_fault_label = asm.create_label();
     let mut needs_div_zero_stub = false;
     let mut needs_overflow_stub = false;
+    let mut needs_null_ref_stub = false;
+    let mut needs_index_oob_stub = false;
     let mut needs_helper_fault_stub = false;
+    let mut null_or_oob_stubs: BTreeMap<u8, (Reg, Label)> = BTreeMap::new();
     let mut safepoint_entries = Vec::new();
 
     let helper_load_static_off = helper_offset(offset_of!(JitHelperTable, load_static_i64))?;
@@ -1120,6 +1131,8 @@ fn emit_function_tier2(
     let helper_store_field_ref_off = helper_offset(offset_of!(JitHelperTable, store_field_ref))?;
     let helper_frem_f32_off = helper_offset(offset_of!(JitHelperTable, frem_f32))?;
     let helper_frem_f64_off = helper_offset(offset_of!(JitHelperTable, frem_f64))?;
+    let helper_resolve_array_view_off =
+        helper_offset(offset_of!(JitHelperTable, resolve_array_view))?;
 
     let mut emitter = OptEmitter {
         asm,
@@ -2383,6 +2396,234 @@ fn emit_function_tier2(
                     emitter.asm.test_rr32(Reg::Rax, Reg::Rax);
                     emitter.asm.jcc(Cond::Ne, epilogue_label);
                 }
+                IrInst::ResolveArrayDataPtr {
+                    dst,
+                    array,
+                    elem_kind,
+                } => {
+                    needs_helper_fault_stub = true;
+                    emitter.emit_guard_runtime_context(trap_helper_fault_label);
+                    emitter.load_ctx_ptr(Reg::Rcx);
+                    emitter.load_val(Reg::Rdx, array, IrType::GC_REF)?;
+                    emitter
+                        .asm
+                        .mov_ri32(Reg::R8, elem_kind.data_ptr_query_code().cast_signed());
+                    emitter.call_helper(helper_resolve_array_view_off);
+                    emitter.store_val(dst, Reg::Rax, IrType::RAW_PTR)?;
+                }
+                IrInst::ResolveArrayLen {
+                    dst,
+                    array,
+                    elem_kind,
+                } => {
+                    needs_helper_fault_stub = true;
+                    emitter.emit_guard_runtime_context(trap_helper_fault_label);
+                    emitter.load_ctx_ptr(Reg::Rcx);
+                    emitter.load_val(Reg::Rdx, array, IrType::GC_REF)?;
+                    emitter
+                        .asm
+                        .mov_ri32(Reg::R8, elem_kind.len_query_code().cast_signed());
+                    emitter.call_helper(helper_resolve_array_view_off);
+                    emitter.asm.mov_rr32(Reg::Rax, Reg::Rax);
+                    emitter.store_val(dst, Reg::Rax, IrType::I32)?;
+                }
+                IrInst::FastLoadArrayLen {
+                    dst, data_ptr, len, ..
+                } => {
+                    needs_null_ref_stub = true;
+                    let base_reg = if let Some(r) = plan.value_reg(data_ptr) {
+                        r
+                    } else {
+                        emitter.load_val(Reg::Rdx, data_ptr, IrType::RAW_PTR)?;
+                        Reg::Rdx
+                    };
+                    emitter.asm.test_rr64(base_reg, base_reg);
+                    emitter.asm.jcc(Cond::E, trap_null_ref_label);
+                    let target = fused_target
+                        .or_else(|| plan.value_reg(dst))
+                        .unwrap_or(Reg::Rax);
+                    emitter.load_val(target, len, IrType::I32)?;
+                    if fused_target.is_none() && plan.value_reg(dst).is_none() {
+                        emitter.store_val(dst, target, IrType::I32)?;
+                    }
+                    consumed_next = fused_target.is_some();
+                }
+                IrInst::FastLoadArrayElemI32 {
+                    dst,
+                    data_ptr,
+                    len,
+                    index,
+                    ..
+                } => {
+                    needs_null_ref_stub = true;
+                    needs_index_oob_stub = true;
+                    let base_reg = if let Some(r) = plan.value_reg(data_ptr) {
+                        r
+                    } else {
+                        emitter.load_val(Reg::Rdx, data_ptr, IrType::RAW_PTR)?;
+                        Reg::Rdx
+                    };
+                    emitter.load_val(Reg::Rax, index, IrType::I32)?;
+                    let trap_label = null_or_oob_stubs
+                        .entry(base_reg.code())
+                        .or_insert_with(|| (base_reg, emitter.asm.create_label()))
+                        .1;
+                    if let Some(len_r) = plan.value_reg(len) {
+                        emitter.asm.cmp_rr32(Reg::Rax, len_r);
+                    } else {
+                        emitter.load_val(Reg::Rcx, len, IrType::I32)?;
+                        emitter.asm.cmp_rr32(Reg::Rax, Reg::Rcx);
+                    }
+                    emitter.asm.jcc(Cond::Ae, trap_label);
+                    let target = fused_target
+                        .or_else(|| plan.value_reg(dst))
+                        .unwrap_or(Reg::Rcx);
+                    emitter
+                        .asm
+                        .mov_rm32_indexed(target, base_reg, Reg::Rax, 4)?;
+                    if fused_target.is_none() && plan.value_reg(dst).is_none() {
+                        emitter.store_val(dst, target, IrType::I32)?;
+                    }
+                    consumed_next = fused_target.is_some();
+                }
+                IrInst::FastStoreArrayElemI32 {
+                    data_ptr,
+                    len,
+                    index,
+                    value,
+                    ..
+                } => {
+                    needs_null_ref_stub = true;
+                    needs_index_oob_stub = true;
+                    let base_reg = if let Some(r) = plan.value_reg(data_ptr) {
+                        r
+                    } else {
+                        emitter.load_val(Reg::Rdx, data_ptr, IrType::RAW_PTR)?;
+                        Reg::Rdx
+                    };
+                    emitter.load_val(Reg::Rax, index, IrType::I32)?;
+                    let trap_label = null_or_oob_stubs
+                        .entry(base_reg.code())
+                        .or_insert_with(|| (base_reg, emitter.asm.create_label()))
+                        .1;
+                    if let Some(len_r) = plan.value_reg(len) {
+                        emitter.asm.cmp_rr32(Reg::Rax, len_r);
+                    } else {
+                        emitter.load_val(Reg::Rcx, len, IrType::I32)?;
+                        emitter.asm.cmp_rr32(Reg::Rax, Reg::Rcx);
+                    }
+                    emitter.asm.jcc(Cond::Ae, trap_label);
+                    let val_r = if let Some(vr) = plan.value_reg(value) {
+                        vr
+                    } else {
+                        emitter.load_val(Reg::Rcx, value, IrType::I32)?;
+                        Reg::Rcx
+                    };
+                    emitter.asm.mov_mr32_indexed(base_reg, Reg::Rax, 4, val_r)?;
+                }
+                IrInst::FastLoadArrayElemF32 {
+                    dst,
+                    data_ptr,
+                    len,
+                    index,
+                    ..
+                }
+                | IrInst::FastLoadArrayElemF64 {
+                    dst,
+                    data_ptr,
+                    len,
+                    index,
+                    ..
+                } => {
+                    needs_null_ref_stub = true;
+                    needs_index_oob_stub = true;
+                    let is_f64 = matches!(inst, IrInst::FastLoadArrayElemF64 { .. });
+                    let elem_ty = if is_f64 { IrType::F64 } else { IrType::F32 };
+                    let base_reg = if let Some(r) = plan.value_reg(data_ptr) {
+                        r
+                    } else {
+                        emitter.load_val(Reg::Rdx, data_ptr, IrType::RAW_PTR)?;
+                        Reg::Rdx
+                    };
+                    emitter.load_val(Reg::Rax, index, IrType::I32)?;
+                    let trap_label = null_or_oob_stubs
+                        .entry(base_reg.code())
+                        .or_insert_with(|| (base_reg, emitter.asm.create_label()))
+                        .1;
+                    if let Some(len_r) = plan.value_reg(len) {
+                        emitter.asm.cmp_rr32(Reg::Rax, len_r);
+                    } else {
+                        emitter.load_val(Reg::Rcx, len, IrType::I32)?;
+                        emitter.asm.cmp_rr32(Reg::Rax, Reg::Rcx);
+                    }
+                    emitter.asm.jcc(Cond::Ae, trap_label);
+                    let target = fused_xmm_target
+                        .or_else(|| plan.value_xmm(dst))
+                        .unwrap_or(Xmm::Xmm0);
+                    if is_f64 {
+                        emitter
+                            .asm
+                            .movsd_rm_indexed(target, base_reg, Reg::Rax, 8)?;
+                    } else {
+                        emitter
+                            .asm
+                            .movss_rm_indexed(target, base_reg, Reg::Rax, 4)?;
+                    }
+                    if fused_xmm_target.is_none() && plan.value_xmm(dst).is_none() {
+                        emitter.store_xmm(dst, target, elem_ty)?;
+                    }
+                    consumed_next = fused_xmm_target.is_some();
+                }
+                IrInst::FastStoreArrayElemF32 {
+                    data_ptr,
+                    len,
+                    index,
+                    value,
+                    ..
+                }
+                | IrInst::FastStoreArrayElemF64 {
+                    data_ptr,
+                    len,
+                    index,
+                    value,
+                    ..
+                } => {
+                    needs_null_ref_stub = true;
+                    needs_index_oob_stub = true;
+                    let is_f64 = matches!(inst, IrInst::FastStoreArrayElemF64 { .. });
+                    let elem_ty = if is_f64 { IrType::F64 } else { IrType::F32 };
+                    // Resolve float value BEFORE loading index into RAX, because materializing
+                    // a non-zero InlineConstF32/F64 into XMM0 uses RAX as scratch!
+                    let val_x = if let Some(vx) = plan.value_xmm(value) {
+                        vx
+                    } else {
+                        emitter.load_xmm(Xmm::Xmm0, value, elem_ty)?;
+                        Xmm::Xmm0
+                    };
+                    let base_reg = if let Some(r) = plan.value_reg(data_ptr) {
+                        r
+                    } else {
+                        emitter.load_val(Reg::Rdx, data_ptr, IrType::RAW_PTR)?;
+                        Reg::Rdx
+                    };
+                    emitter.load_val(Reg::Rax, index, IrType::I32)?;
+                    let trap_label = null_or_oob_stubs
+                        .entry(base_reg.code())
+                        .or_insert_with(|| (base_reg, emitter.asm.create_label()))
+                        .1;
+                    if let Some(len_r) = plan.value_reg(len) {
+                        emitter.asm.cmp_rr32(Reg::Rax, len_r);
+                    } else {
+                        emitter.load_val(Reg::Rcx, len, IrType::I32)?;
+                        emitter.asm.cmp_rr32(Reg::Rax, Reg::Rcx);
+                    }
+                    emitter.asm.jcc(Cond::Ae, trap_label);
+                    if is_f64 {
+                        emitter.asm.movsd_mr_indexed(base_reg, Reg::Rax, 8, val_x)?;
+                    } else {
+                        emitter.asm.movss_mr_indexed(base_reg, Reg::Rax, 4, val_x)?;
+                    }
+                }
                 IrInst::AllocInstance {
                     dst,
                     type_id,
@@ -2579,12 +2820,18 @@ fn emit_function_tier2(
 
                         let skip_poll = emitter.asm.create_label();
                         if let Some(ctx_r) = plan.ctx_reg {
-                            // Fast path: 2 instructions, ZERO memory reads!
+                            // Fast path: skip if ctx unbound OR ActiveHelperContext::gc_poll_needed == 0.
                             emitter.asm.test_rr64(ctx_r, ctx_r);
+                            emitter.asm.jcc(Cond::E, skip_poll);
+                            emitter.asm.mov_rm32(Reg::Rax, ctx_r, 0);
+                            emitter.asm.test_rr32(Reg::Rax, Reg::Rax);
                             emitter.asm.jcc(Cond::E, skip_poll);
                         } else if let Some(disp) = layout.ctx_disp {
                             emitter.asm.mov_rm64(Reg::Rax, Reg::Rbp, disp);
                             emitter.asm.test_rr64(Reg::Rax, Reg::Rax);
+                            emitter.asm.jcc(Cond::E, skip_poll);
+                            emitter.asm.mov_rm32(Reg::Rax, Reg::Rax, 0);
+                            emitter.asm.test_rr32(Reg::Rax, Reg::Rax);
                             emitter.asm.jcc(Cond::E, skip_poll);
                         }
 
@@ -2728,6 +2975,38 @@ fn emit_function_tier2(
     emitter.asm.ret();
 
     // --- Runtime Trap Stubs ---
+    for &(base_reg, stub_label) in null_or_oob_stubs.values() {
+        emitter.asm.bind_label(stub_label)?;
+        emitter.asm.test_rr64(base_reg, base_reg);
+        emitter.asm.jcc(Cond::E, trap_null_ref_label);
+        emitter.asm.jmp(trap_index_oob_label);
+    }
+    if needs_null_ref_stub {
+        emitter.asm.bind_label(trap_null_ref_label)?;
+        if trap_slot_addr != 0 {
+            emitter
+                .asm
+                .mov_ri64(Reg::Rcx, (trap_slot_addr as u64).cast_signed());
+            emitter
+                .asm
+                .mov_mi32(Reg::Rcx, 0, TRAP_NULL_REFERENCE.cast_signed());
+        }
+        emitter.asm.xor_rr32(Reg::Rax, Reg::Rax);
+        emitter.asm.jmp(epilogue_label);
+    }
+    if needs_index_oob_stub {
+        emitter.asm.bind_label(trap_index_oob_label)?;
+        if trap_slot_addr != 0 {
+            emitter
+                .asm
+                .mov_ri64(Reg::Rcx, (trap_slot_addr as u64).cast_signed());
+            emitter
+                .asm
+                .mov_mi32(Reg::Rcx, 0, TRAP_INDEX_OUT_OF_RANGE.cast_signed());
+        }
+        emitter.asm.xor_rr32(Reg::Rax, Reg::Rax);
+        emitter.asm.jmp(epilogue_label);
+    }
     if needs_div_zero_stub {
         emitter.asm.bind_label(trap_div_zero_label)?;
         if trap_slot_addr != 0 {
@@ -2814,6 +3093,8 @@ fn detect_fused_store_target(
             | IrInst::ConvU2 { .. }
             | IrInst::ConvU4 { .. }
             | IrInst::ConvU8 { .. }
+            | IrInst::FastLoadArrayLen { .. }
+            | IrInst::FastLoadArrayElemI32 { .. }
             | IrInst::Call { .. }
     );
     if !fusable {
@@ -2862,7 +3143,11 @@ fn detect_fused_xmm_store_target(
             if ty.is_float()
     ) || matches!(
         inst,
-        IrInst::ConvR4 { .. } | IrInst::ConvR8 { .. } | IrInst::ConvRUn { .. }
+        IrInst::ConvR4 { .. }
+            | IrInst::ConvR8 { .. }
+            | IrInst::ConvRUn { .. }
+            | IrInst::FastLoadArrayElemF32 { .. }
+            | IrInst::FastLoadArrayElemF64 { .. }
     ) || matches!(
         inst,
         IrInst::Call {

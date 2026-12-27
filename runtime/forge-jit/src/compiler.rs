@@ -19,6 +19,10 @@ use crate::x64::{Assembler, Cond, Label, Reg, Xmm};
 pub(crate) const TRAP_DIVIDE_BY_ZERO: u32 = JitFaultKind::DivideByZero.as_u32();
 /// Runtime trap code stored into the module's trap slot on signed `MIN / -1` overflow.
 pub(crate) const TRAP_ARITHMETIC_OVERFLOW: u32 = JitFaultKind::ArithmeticOverflow.as_u32();
+/// Runtime trap code stored into the module's trap slot on inline null reference trap.
+pub(crate) const TRAP_NULL_REFERENCE: u32 = JitFaultKind::NullReference.as_u32();
+/// Runtime trap code stored into the module's trap slot on inline array bounds trap.
+pub(crate) const TRAP_INDEX_OUT_OF_RANGE: u32 = JitFaultKind::IndexOutOfRange.as_u32();
 /// Runtime trap code stored into the module's trap slot when a JIT runtime helper fails.
 pub(crate) const TRAP_HELPER_ERROR: u32 = JitFaultKind::RuntimeError.as_u32();
 
@@ -369,6 +373,7 @@ struct FrameLayout {
 }
 
 impl FrameLayout {
+    #[allow(clippy::too_many_lines)]
     fn compute(func: &IrFunction) -> Result<Self> {
         let param_count = func.params.len();
         let local_count = func.locals.len();
@@ -413,6 +418,8 @@ impl FrameLayout {
                     | IrInst::StoreArrayElemF32 { .. }
                     | IrInst::LoadArrayElemF64 { .. }
                     | IrInst::StoreArrayElemF64 { .. }
+                    | IrInst::ResolveArrayDataPtr { .. }
+                    | IrInst::ResolveArrayLen { .. }
                     | IrInst::LoadFieldI32 { .. }
                     | IrInst::StoreFieldI32 { .. }
                     | IrInst::LoadFieldF32 { .. }
@@ -658,9 +665,15 @@ fn emit_function(
     let epilogue_label = asm.create_label();
     let trap_div_zero_label = asm.create_label();
     let trap_overflow_label = asm.create_label();
+    let trap_null_ref_label = asm.create_label();
+    let trap_index_oob_label = asm.create_label();
+    let trap_null_or_oob_rdx_label = asm.create_label();
     let trap_helper_fault_label = asm.create_label();
     let mut needs_div_zero_stub = false;
     let mut needs_overflow_stub = false;
+    let mut needs_null_ref_stub = false;
+    let mut needs_index_oob_stub = false;
+    let mut needs_null_or_oob_rdx_stub = false;
     let mut needs_helper_fault_stub = false;
     let mut safepoint_entries = Vec::new();
 
@@ -688,6 +701,8 @@ fn emit_function(
     let helper_array_store_f64_off = helper_offset(offset_of!(JitHelperTable, array_store_f64))?;
     let helper_load_field_f32_off = helper_offset(offset_of!(JitHelperTable, load_field_f32))?;
     let helper_store_field_f32_off = helper_offset(offset_of!(JitHelperTable, store_field_f32))?;
+    let helper_resolve_array_view_off =
+        helper_offset(offset_of!(JitHelperTable, resolve_array_view))?;
     let helper_load_field_f64_off = helper_offset(offset_of!(JitHelperTable, load_field_f64))?;
     let helper_store_field_f64_off = helper_offset(offset_of!(JitHelperTable, store_field_f64))?;
 
@@ -1494,6 +1509,153 @@ fn emit_function(
                     asm.test_rr32(Reg::Rax, Reg::Rax);
                     asm.jcc(Cond::Ne, epilogue_label);
                 }
+                IrInst::ResolveArrayDataPtr {
+                    dst,
+                    array,
+                    elem_kind,
+                } => {
+                    needs_helper_fault_stub = true;
+                    emit_guard_runtime_context(asm, trap_helper_fault_label);
+                    asm.mov_rr64(Reg::Rcx, Reg::R12);
+                    asm.mov_rm64(Reg::Rdx, Reg::Rbp, layout.value_disp(*array)?);
+                    asm.mov_ri32(Reg::R8, elem_kind.data_ptr_query_code().cast_signed());
+                    asm.mov_rm64(Reg::Rax, Reg::R13, helper_resolve_array_view_off);
+                    asm.call_reg(Reg::Rax);
+                    asm.mov_mr64(Reg::Rbp, layout.value_disp(*dst)?, Reg::Rax);
+                }
+                IrInst::ResolveArrayLen {
+                    dst,
+                    array,
+                    elem_kind,
+                } => {
+                    needs_helper_fault_stub = true;
+                    emit_guard_runtime_context(asm, trap_helper_fault_label);
+                    asm.mov_rr64(Reg::Rcx, Reg::R12);
+                    asm.mov_rm64(Reg::Rdx, Reg::Rbp, layout.value_disp(*array)?);
+                    asm.mov_ri32(Reg::R8, elem_kind.len_query_code().cast_signed());
+                    asm.mov_rm64(Reg::Rax, Reg::R13, helper_resolve_array_view_off);
+                    asm.call_reg(Reg::Rax);
+                    asm.mov_rr32(Reg::Rax, Reg::Rax);
+                    asm.mov_mr64(Reg::Rbp, layout.value_disp(*dst)?, Reg::Rax);
+                }
+                IrInst::FastLoadArrayLen {
+                    dst, data_ptr, len, ..
+                } => {
+                    needs_null_ref_stub = true;
+                    asm.mov_rm64(Reg::Rdx, Reg::Rbp, layout.value_disp(*data_ptr)?);
+                    asm.test_rr64(Reg::Rdx, Reg::Rdx);
+                    asm.jcc(Cond::E, trap_null_ref_label);
+                    asm.mov_rm32(Reg::Rax, Reg::Rbp, layout.value_disp(*len)?);
+                    asm.mov_mr64(Reg::Rbp, layout.value_disp(*dst)?, Reg::Rax);
+                }
+                IrInst::FastLoadArrayElemI32 {
+                    dst,
+                    data_ptr,
+                    len,
+                    index,
+                    ..
+                } => {
+                    needs_null_ref_stub = true;
+                    needs_index_oob_stub = true;
+                    needs_null_or_oob_rdx_stub = true;
+                    asm.mov_rm64(Reg::Rdx, Reg::Rbp, layout.value_disp(*data_ptr)?);
+                    asm.mov_rm32(Reg::Rax, Reg::Rbp, layout.value_disp(*index)?);
+                    asm.mov_rm32(Reg::Rcx, Reg::Rbp, layout.value_disp(*len)?);
+                    asm.cmp_rr32(Reg::Rax, Reg::Rcx);
+                    asm.jcc(Cond::Ae, trap_null_or_oob_rdx_label);
+                    asm.mov_rm32_indexed(Reg::Rcx, Reg::Rdx, Reg::Rax, 4)?;
+                    asm.mov_mr64(Reg::Rbp, layout.value_disp(*dst)?, Reg::Rcx);
+                }
+                IrInst::FastStoreArrayElemI32 {
+                    data_ptr,
+                    len,
+                    index,
+                    value,
+                    ..
+                } => {
+                    needs_null_ref_stub = true;
+                    needs_index_oob_stub = true;
+                    needs_null_or_oob_rdx_stub = true;
+                    asm.mov_rm64(Reg::Rdx, Reg::Rbp, layout.value_disp(*data_ptr)?);
+                    asm.mov_rm32(Reg::Rax, Reg::Rbp, layout.value_disp(*index)?);
+                    asm.mov_rm32(Reg::Rcx, Reg::Rbp, layout.value_disp(*len)?);
+                    asm.cmp_rr32(Reg::Rax, Reg::Rcx);
+                    asm.jcc(Cond::Ae, trap_null_or_oob_rdx_label);
+                    asm.mov_rm32(Reg::Rcx, Reg::Rbp, layout.value_disp(*value)?);
+                    asm.mov_mr32_indexed(Reg::Rdx, Reg::Rax, 4, Reg::Rcx)?;
+                }
+                IrInst::FastLoadArrayElemF32 {
+                    dst,
+                    data_ptr,
+                    len,
+                    index,
+                    ..
+                } => {
+                    needs_null_ref_stub = true;
+                    needs_index_oob_stub = true;
+                    needs_null_or_oob_rdx_stub = true;
+                    asm.mov_rm64(Reg::Rdx, Reg::Rbp, layout.value_disp(*data_ptr)?);
+                    asm.mov_rm32(Reg::Rax, Reg::Rbp, layout.value_disp(*index)?);
+                    asm.mov_rm32(Reg::Rcx, Reg::Rbp, layout.value_disp(*len)?);
+                    asm.cmp_rr32(Reg::Rax, Reg::Rcx);
+                    asm.jcc(Cond::Ae, trap_null_or_oob_rdx_label);
+                    asm.movss_rm_indexed(Xmm::Xmm0, Reg::Rdx, Reg::Rax, 4)?;
+                    emit_store_xmm_slot(asm, layout.value_disp(*dst)?, Xmm::Xmm0, IrType::F32);
+                }
+                IrInst::FastStoreArrayElemF32 {
+                    data_ptr,
+                    len,
+                    index,
+                    value,
+                    ..
+                } => {
+                    needs_null_ref_stub = true;
+                    needs_index_oob_stub = true;
+                    needs_null_or_oob_rdx_stub = true;
+                    emit_load_xmm_slot(asm, Xmm::Xmm0, layout.value_disp(*value)?, IrType::F32);
+                    asm.mov_rm64(Reg::Rdx, Reg::Rbp, layout.value_disp(*data_ptr)?);
+                    asm.mov_rm32(Reg::Rax, Reg::Rbp, layout.value_disp(*index)?);
+                    asm.mov_rm32(Reg::Rcx, Reg::Rbp, layout.value_disp(*len)?);
+                    asm.cmp_rr32(Reg::Rax, Reg::Rcx);
+                    asm.jcc(Cond::Ae, trap_null_or_oob_rdx_label);
+                    asm.movss_mr_indexed(Reg::Rdx, Reg::Rax, 4, Xmm::Xmm0)?;
+                }
+                IrInst::FastLoadArrayElemF64 {
+                    dst,
+                    data_ptr,
+                    len,
+                    index,
+                    ..
+                } => {
+                    needs_null_ref_stub = true;
+                    needs_index_oob_stub = true;
+                    needs_null_or_oob_rdx_stub = true;
+                    asm.mov_rm64(Reg::Rdx, Reg::Rbp, layout.value_disp(*data_ptr)?);
+                    asm.mov_rm32(Reg::Rax, Reg::Rbp, layout.value_disp(*index)?);
+                    asm.mov_rm32(Reg::Rcx, Reg::Rbp, layout.value_disp(*len)?);
+                    asm.cmp_rr32(Reg::Rax, Reg::Rcx);
+                    asm.jcc(Cond::Ae, trap_null_or_oob_rdx_label);
+                    asm.movsd_rm_indexed(Xmm::Xmm0, Reg::Rdx, Reg::Rax, 8)?;
+                    emit_store_xmm_slot(asm, layout.value_disp(*dst)?, Xmm::Xmm0, IrType::F64);
+                }
+                IrInst::FastStoreArrayElemF64 {
+                    data_ptr,
+                    len,
+                    index,
+                    value,
+                    ..
+                } => {
+                    needs_null_ref_stub = true;
+                    needs_index_oob_stub = true;
+                    needs_null_or_oob_rdx_stub = true;
+                    emit_load_xmm_slot(asm, Xmm::Xmm0, layout.value_disp(*value)?, IrType::F64);
+                    asm.mov_rm64(Reg::Rdx, Reg::Rbp, layout.value_disp(*data_ptr)?);
+                    asm.mov_rm32(Reg::Rax, Reg::Rbp, layout.value_disp(*index)?);
+                    asm.mov_rm32(Reg::Rcx, Reg::Rbp, layout.value_disp(*len)?);
+                    asm.cmp_rr32(Reg::Rax, Reg::Rcx);
+                    asm.jcc(Cond::Ae, trap_null_or_oob_rdx_label);
+                    asm.movsd_mr_indexed(Reg::Rdx, Reg::Rax, 8, Xmm::Xmm0)?;
+                }
                 IrInst::AllocInstance {
                     dst,
                     type_id,
@@ -1796,6 +1958,30 @@ fn emit_function(
     asm.ret();
 
     // --- Clean Runtime Trap Stubs (never trigger OS hardware #DE) ---
+    if needs_null_or_oob_rdx_stub {
+        asm.bind_label(trap_null_or_oob_rdx_label)?;
+        asm.test_rr64(Reg::Rdx, Reg::Rdx);
+        asm.jcc(Cond::E, trap_null_ref_label);
+        asm.jmp(trap_index_oob_label);
+    }
+    if needs_null_ref_stub {
+        asm.bind_label(trap_null_ref_label)?;
+        if trap_slot_addr != 0 {
+            asm.mov_ri64(Reg::Rcx, (trap_slot_addr as u64).cast_signed());
+            asm.mov_mi32(Reg::Rcx, 0, TRAP_NULL_REFERENCE.cast_signed());
+        }
+        asm.xor_rr32(Reg::Rax, Reg::Rax);
+        asm.jmp(epilogue_label);
+    }
+    if needs_index_oob_stub {
+        asm.bind_label(trap_index_oob_label)?;
+        if trap_slot_addr != 0 {
+            asm.mov_ri64(Reg::Rcx, (trap_slot_addr as u64).cast_signed());
+            asm.mov_mi32(Reg::Rcx, 0, TRAP_INDEX_OUT_OF_RANGE.cast_signed());
+        }
+        asm.xor_rr32(Reg::Rax, Reg::Rax);
+        asm.jmp(epilogue_label);
+    }
     if needs_div_zero_stub {
         asm.bind_label(trap_div_zero_label)?;
         if trap_slot_addr != 0 {
@@ -2022,6 +2208,12 @@ const fn inst_dst(inst: &IrInst) -> Option<ValueId> {
         | IrInst::LoadArrayElemI32 { dst, .. }
         | IrInst::LoadArrayElemF32 { dst, .. }
         | IrInst::LoadArrayElemF64 { dst, .. }
+        | IrInst::ResolveArrayDataPtr { dst, .. }
+        | IrInst::ResolveArrayLen { dst, .. }
+        | IrInst::FastLoadArrayLen { dst, .. }
+        | IrInst::FastLoadArrayElemI32 { dst, .. }
+        | IrInst::FastLoadArrayElemF32 { dst, .. }
+        | IrInst::FastLoadArrayElemF64 { dst, .. }
         | IrInst::AllocInstance { dst, .. }
         | IrInst::LoadFieldI32 { dst, .. }
         | IrInst::LoadFieldF32 { dst, .. }
@@ -2037,6 +2229,9 @@ const fn inst_dst(inst: &IrInst) -> Option<ValueId> {
         | IrInst::StoreArrayElemI32 { .. }
         | IrInst::StoreArrayElemF32 { .. }
         | IrInst::StoreArrayElemF64 { .. }
+        | IrInst::FastStoreArrayElemI32 { .. }
+        | IrInst::FastStoreArrayElemF32 { .. }
+        | IrInst::FastStoreArrayElemF64 { .. }
         | IrInst::StoreFieldI32 { .. }
         | IrInst::StoreFieldF32 { .. }
         | IrInst::StoreFieldF64 { .. }
@@ -2101,7 +2296,72 @@ fn visit_inst_uses(inst: &IrInst, mut f: impl FnMut(ValueId)) {
         IrInst::AllocArrayI32 { length, .. }
         | IrInst::AllocArrayF32 { length, .. }
         | IrInst::AllocArrayF64 { length, .. } => f(*length),
-        IrInst::LoadArrayLen { array, .. } => f(*array),
+        IrInst::LoadArrayLen { array, .. }
+        | IrInst::ResolveArrayDataPtr { array, .. }
+        | IrInst::ResolveArrayLen { array, .. } => f(*array),
+        IrInst::FastLoadArrayLen {
+            array,
+            data_ptr,
+            len,
+            ..
+        } => {
+            f(*array);
+            f(*data_ptr);
+            f(*len);
+        }
+        IrInst::FastLoadArrayElemI32 {
+            array,
+            data_ptr,
+            len,
+            index,
+            ..
+        }
+        | IrInst::FastLoadArrayElemF32 {
+            array,
+            data_ptr,
+            len,
+            index,
+            ..
+        }
+        | IrInst::FastLoadArrayElemF64 {
+            array,
+            data_ptr,
+            len,
+            index,
+            ..
+        } => {
+            f(*array);
+            f(*data_ptr);
+            f(*len);
+            f(*index);
+        }
+        IrInst::FastStoreArrayElemI32 {
+            array,
+            data_ptr,
+            len,
+            index,
+            value,
+        }
+        | IrInst::FastStoreArrayElemF32 {
+            array,
+            data_ptr,
+            len,
+            index,
+            value,
+        }
+        | IrInst::FastStoreArrayElemF64 {
+            array,
+            data_ptr,
+            len,
+            index,
+            value,
+        } => {
+            f(*array);
+            f(*data_ptr);
+            f(*len);
+            f(*index);
+            f(*value);
+        }
         IrInst::LoadArrayElemI32 { array, index, .. }
         | IrInst::LoadArrayElemF32 { array, index, .. }
         | IrInst::LoadArrayElemF64 { array, index, .. } => {

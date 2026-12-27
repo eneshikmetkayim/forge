@@ -74,7 +74,7 @@ fn extract_task_list_from_arg(
     match val {
         Value::Null => Ok(None),
         Value::ObjectRef(r) => match state.heap.get(r)? {
-            HeapObject::Array { elements, .. } => Ok(Some(elements.clone())),
+            HeapObject::Array { elements, .. } => Ok(Some(elements.to_managed_vec())),
             HeapObject::List { items, .. } => Ok(Some(items.clone())),
             HeapObject::Span {
                 backing,
@@ -86,7 +86,7 @@ fn extract_task_list_from_arg(
                 SpanBacking::Array(arr_ref) => match state.heap.get(arr_ref)? {
                     HeapObject::Array { elements, .. } => {
                         let end = offset.saturating_add(*length).min(elements.len());
-                        Ok(Some(elements[*offset..end].to_vec()))
+                        Ok(Some(elements.slice_to_managed_vec(*offset, end)))
                     }
                     other => Err(ForgeError::runtime(
                         509,
@@ -1318,7 +1318,7 @@ impl StepExec<'_, '_> {
                 }
                 Value::ObjectRef(arr_ref) => {
                     if let HeapObject::Array { elements, .. } = self.state.heap.get(arr_ref)? {
-                        for mv in elements.clone() {
+                        for mv in elements.to_managed_vec() {
                             token_vals.push(Value::from_managed(mv));
                         }
                     }

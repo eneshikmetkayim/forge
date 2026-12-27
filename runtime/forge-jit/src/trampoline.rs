@@ -94,6 +94,10 @@ pub struct JitHelperTable {
     pub load_field_f64: extern "win64" fn(*mut OpaqueJitContext, u64, u32) -> u64,
     /// Stores a `double` instance field (raw `u64` bits).
     pub store_field_f64: extern "win64" fn(*mut OpaqueJitContext, u64, u32, u64) -> i32,
+    /// Non-throwing fast-path primitive array view resolver (`query_kind`: `0..=2` returns
+    /// backing data pointer for `I32`/`F32`/`F64`, `3..=5` returns element length; returns
+    /// `0` if the array is null or does not match the expected packed primitive kind).
+    pub resolve_array_view: extern "win64" fn(*mut OpaqueJitContext, u64, u32) -> u64,
 }
 
 impl JitHelperTable {
@@ -127,6 +131,7 @@ impl JitHelperTable {
             store_field_f32: helper_store_field_f32,
             load_field_f64: helper_load_field_f64,
             store_field_f64: helper_store_field_f64,
+            resolve_array_view: helper_resolve_array_view,
         }
     }
 }
@@ -139,10 +144,25 @@ impl Default for JitHelperTable {
 
 /// Stack-pinned binding active exclusively during a synchronous [`invoke_sealed_with_context`]
 /// call under `CompiledModule::invoke_lock`.
+///
+/// `#[repr(C)]` pins `gc_poll_needed` at byte offset `0` so Tier 2 native loops can test
+/// `dword ptr [ctx_ptr + 0]` inline and skip the Win64 FFI safepoint helper call unless a
+/// GC cycle is actually pending (`force_collect_once` or `GcHeap::should_collect()`).
+#[repr(C)]
 struct ActiveHelperContext<'a, 'b> {
+    gc_poll_needed: u32,
     ctx: &'b mut JitRuntimeContext<'a>,
     trap_slot: &'b AtomicU32,
 }
+
+impl ActiveHelperContext<'_, '_> {
+    fn sync_gc_poll_flag(&mut self) {
+        self.gc_poll_needed = u32::from(self.ctx.needs_safepoint_poll());
+    }
+}
+
+const _: () =
+    assert!(core::mem::offset_of!(ActiveHelperContext<'static, 'static>, gc_poll_needed) == 0);
 
 /// RAII guard clearing the module's `ctx_slot` back to `0` on every exit path.
 struct CtxSlotGuard<'a> {
@@ -282,13 +302,15 @@ extern "win64" fn helper_safepoint_poll(
     let Some(frame_roots) = decode_raw_roots(active, roots_ptr, roots_len) else {
         return 1;
     };
-    match active.ctx.poll_safepoint(&frame_roots) {
+    let res = match active.ctx.poll_safepoint(&frame_roots) {
         Ok(()) => 0,
         Err(err) => {
             record_helper_fault(active, err);
             1
         }
-    }
+    };
+    active.sync_gc_poll_flag();
+    res
 }
 
 /// Audited `extern "win64"` helper pushing caller JIT frame GC roots onto the shadow root
@@ -345,13 +367,15 @@ extern "win64" fn helper_alloc_array_i32(
     let Some(frame_roots) = decode_raw_roots(active, roots_ptr, roots_len) else {
         return 0;
     };
-    match active.ctx.alloc_array_i32(length, &frame_roots) {
+    let res = match active.ctx.alloc_array_i32(length, &frame_roots) {
         Ok(handle) => handle,
         Err(err) => {
             record_helper_fault(active, err);
             0
         }
-    }
+    };
+    active.sync_gc_poll_flag();
+    res
 }
 
 /// Audited `extern "win64"` helper reading a 1D managed array's length with null check.
@@ -434,7 +458,7 @@ extern "win64" fn helper_alloc_instance(
     let Some(frame_roots) = decode_raw_roots(active, roots_ptr, roots_len) else {
         return 0;
     };
-    match active
+    let res = match active
         .ctx
         .alloc_instance(type_id, field_count, &frame_roots)
     {
@@ -443,7 +467,9 @@ extern "win64" fn helper_alloc_instance(
             record_helper_fault(active, err);
             0
         }
-    }
+    };
+    active.sync_gc_poll_flag();
+    res
 }
 
 /// Audited `extern "win64"` helper reading a 32-bit integer instance field with null check.
@@ -561,13 +587,15 @@ extern "win64" fn helper_alloc_array_f32(
     let Some(frame_roots) = decode_raw_roots(active, roots_ptr, roots_len) else {
         return 0;
     };
-    match active.ctx.alloc_array_f32(length, &frame_roots) {
+    let res = match active.ctx.alloc_array_f32(length, &frame_roots) {
         Ok(handle) => handle,
         Err(err) => {
             record_helper_fault(active, err);
             0
         }
-    }
+    };
+    active.sync_gc_poll_flag();
+    res
 }
 
 extern "win64" fn helper_alloc_array_f64(
@@ -585,13 +613,15 @@ extern "win64" fn helper_alloc_array_f64(
     let Some(frame_roots) = decode_raw_roots(active, roots_ptr, roots_len) else {
         return 0;
     };
-    match active.ctx.alloc_array_f64(length, &frame_roots) {
+    let res = match active.ctx.alloc_array_f64(length, &frame_roots) {
         Ok(handle) => handle,
         Err(err) => {
             record_helper_fault(active, err);
             0
         }
-    }
+    };
+    active.sync_gc_poll_flag();
+    res
 }
 
 extern "win64" fn helper_array_load_f32(
@@ -756,6 +786,24 @@ extern "win64" fn helper_store_field_f64(
             1
         }
     }
+}
+
+/// Non-throwing audited `extern "win64"` helper resolving a packed 1D primitive array's
+/// backing buffer pointer (`query_kind` in `0..=2`) or element length (`query_kind` in
+/// `3..=5`). Returns `0` on null or mismatched kind without recording a trap so Tier 2 can
+/// hoist view resolution into loop preheaders even for zero-trip loops.
+extern "win64" fn helper_resolve_array_view(
+    ctx: *mut OpaqueJitContext,
+    array_handle: u64,
+    query_kind: u32,
+) -> u64 {
+    if ctx.is_null() {
+        return 0;
+    }
+    // SAFETY: `ctx` points to the active stack-pinned `ActiveHelperContext` exclusively
+    // borrowed for this synchronous Win64 helper call under `CompiledModule::invoke_lock`.
+    let active = unsafe { &mut *ctx.cast::<ActiveHelperContext<'_, '_>>() };
+    active.ctx.try_resolve_array_view(array_handle, query_kind)
 }
 
 /// Converts a raw `i64` passed from native x64 JIT code into a typed [`ManagedValue`]
@@ -1047,7 +1095,12 @@ pub(crate) fn invoke_sealed_with_context(
     trap_slot: &AtomicU32,
     ctx: &mut JitRuntimeContext<'_>,
 ) -> Result<Option<i64>> {
-    let mut active = ActiveHelperContext { ctx, trap_slot };
+    let gc_poll_needed = u32::from(ctx.needs_safepoint_poll());
+    let mut active = ActiveHelperContext {
+        gc_poll_needed,
+        ctx,
+        trap_slot,
+    };
     let active_addr = (&raw mut active).addr();
     ctx_slot.store(active_addr, Ordering::Release);
     let _guard = CtxSlotGuard { slot: ctx_slot };

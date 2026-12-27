@@ -264,7 +264,7 @@ fn serialize_managed_value(
                 )));
             };
             out.push('[');
-            for (idx, elem) in elements.iter().enumerate() {
+            for (idx, elem) in elements.iter_managed().enumerate() {
                 if idx > 0 {
                     out.push(',');
                 }
@@ -274,7 +274,7 @@ fn serialize_managed_value(
                     reflection,
                     metadata,
                     inner,
-                    *elem,
+                    elem,
                     out,
                     depth + 1,
                 )? {
@@ -432,7 +432,7 @@ fn serialize_heap_object_dynamic(
         } => {
             let elem_ty = element_type_for_array_kind(*element_kind);
             out.push('[');
-            for (idx, elem) in elements.iter().enumerate() {
+            for (idx, elem) in elements.iter_managed().enumerate() {
                 if idx > 0 {
                     out.push(',');
                 }
@@ -442,7 +442,7 @@ fn serialize_heap_object_dynamic(
                     reflection,
                     metadata,
                     &elem_ty,
-                    *elem,
+                    elem,
                     out,
                     depth + 1,
                 )? {

@@ -300,6 +300,11 @@ impl<'a> JitRuntimeContext<'a> {
         Ok(())
     }
 
+    /// Returns `true` if a GC safepoint collection is currently requested or thresholded.
+    pub(crate) const fn needs_safepoint_poll(&self) -> bool {
+        self.force_collect_once || self.heap.should_collect()
+    }
+
     pub(crate) fn poll_safepoint(&mut self, jit_frame_roots: &[GcRef]) -> Result<()> {
         self.safepoint_polls += 1;
         self.maybe_collect_with_frame_roots(jit_frame_roots)
@@ -343,6 +348,36 @@ impl<'a> JitRuntimeContext<'a> {
         let (_, len) = self.heap.array_info(arr_ref)?;
         i64::try_from(len)
             .map_err(|_| ForgeError::runtime(541, "array length exceeds i64 range in JIT"))
+    }
+
+    /// Non-throwing primitive array view resolver for Tier 2 hoisted loops.
+    ///
+    /// - `query_kind` `0` / `1` / `2`: returns backing buffer address for `I32` / `F32` / `F64`
+    /// - `query_kind` `3` / `4` / `5`: returns element count (`u32`) for `I32` / `F32` / `F64`
+    ///
+    /// Returns `0` when `array_handle == 0` (null), stale, or not a packed primitive array of
+    /// the expected kind.
+    pub(crate) fn try_resolve_array_view(&mut self, array_handle: u64, query_kind: u32) -> u64 {
+        let Some(arr_ref) = GcRef::from_raw_u64(array_handle) else {
+            return 0;
+        };
+        let (expected_kind, want_len) = match query_kind {
+            0 => (ArrayElementKind::I32, false),
+            1 => (ArrayElementKind::F32, false),
+            2 => (ArrayElementKind::F64, false),
+            3 => (ArrayElementKind::I32, true),
+            4 => (ArrayElementKind::F32, true),
+            5 => (ArrayElementKind::F64, true),
+            _ => return 0,
+        };
+        let Some((addr, len)) = self.heap.array_primitive_raw_view(arr_ref, expected_kind) else {
+            return 0;
+        };
+        if want_len {
+            u64::try_from(len).unwrap_or(0)
+        } else {
+            addr as u64
+        }
     }
 
     pub(crate) fn array_load_i32(&mut self, array_handle: u64, index: i32) -> Result<i64> {

@@ -8,10 +8,10 @@ use std::time::Instant;
 use forge_foundation::{ForgeError, Result};
 
 use crate::types::{
-    ArrayElementKind, CompressionModeKind, CompressionStreamKind, EncodingKind, EnumeratorKind,
-    GcRef, HeapObject, JsonDomNode, LinqEnumeratorState, LinqSequenceKind, ManagedValue,
-    MethodHandle, RandomStateKind, RegexGroupData, SpanBacking, StreamWriterTarget, TaskState,
-    TypeId,
+    ArrayElementKind, ArrayStorage, CompressionModeKind, CompressionStreamKind, EncodingKind,
+    EnumeratorKind, GcRef, HeapObject, JsonDomNode, LinqEnumeratorState, LinqSequenceKind,
+    ManagedValue, MethodHandle, RandomStateKind, RegexGroupData, SpanBacking, StreamWriterTarget,
+    TaskState, TypeId,
 };
 
 /// Default maximum number of live objects allowed in [`GcHeap`].
@@ -215,7 +215,7 @@ impl GcHeap {
     /// Returns a [`ForgeError`] in [`forge_foundation::ErrorDomain::Runtime`] if the heap
     /// has reached [`GcPolicy::max_heap_objects`].
     pub fn alloc_array(&mut self, element_kind: ArrayElementKind, length: usize) -> Result<GcRef> {
-        let elements = vec![element_kind.default_value(); length];
+        let elements = ArrayStorage::with_default(element_kind, length);
         self.alloc(HeapObject::Array {
             element_kind,
             elements,
@@ -232,6 +232,25 @@ impl GcHeap {
         &mut self,
         element_kind: ArrayElementKind,
         elements: Vec<ManagedValue>,
+    ) -> Result<GcRef> {
+        let storage = ArrayStorage::from_managed(element_kind, elements);
+        self.alloc(HeapObject::Array {
+            element_kind,
+            elements: storage,
+        })
+    }
+
+    /// Allocates a zero-based 1D managed array from an existing [`ArrayStorage`] buffer
+    /// (preserving packed primitive representation without re-boxing).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] in [`forge_foundation::ErrorDomain::Runtime`] if the heap
+    /// has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_array_with_storage(
+        &mut self,
+        element_kind: ArrayElementKind,
+        elements: ArrayStorage,
     ) -> Result<GcRef> {
         self.alloc(HeapObject::Array {
             element_kind,
@@ -2435,7 +2454,7 @@ impl GcHeap {
                 element_kind,
                 elements,
             } => {
-                let val = elements.get(index).copied().ok_or_else(|| {
+                let val = elements.get(index).ok_or_else(|| {
                     ForgeError::runtime(
                         542,
                         format!(
@@ -2463,22 +2482,86 @@ impl GcHeap {
         match self.get_mut(r)? {
             HeapObject::Array { elements, .. } => {
                 let len = elements.len();
-                let slot = elements.get_mut(index).ok_or_else(|| {
-                    ForgeError::runtime(
+                if !elements.set(index, value) {
+                    return Err(ForgeError::runtime(
                         542,
                         format!(
                             "System.IndexOutOfRangeException: array index {index} out of bounds (length={len})"
                         ),
                     )
-                    .with_context(format!("array={r}"))
-                })?;
-                *slot = value;
+                    .with_context(format!("array={r}")));
+                }
                 Ok(())
             }
             other => Err(
                 ForgeError::runtime(506, format!("managed object {r} is not an array"))
                     .with_context(format!("actual_type={}", other.runtime_type_id())),
             ),
+        }
+    }
+
+    /// Returns a safe mutable backing-buffer pointer and element count `(ptr, len)` for a
+    /// live packed `int[]` array (`ArrayElementKind::I32` with [`ArrayStorage::I32`]), or
+    /// `None` if `r` is stale, not an array, or has a different element kind/storage.
+    pub fn array_i32_mut_view(&mut self, r: GcRef) -> Option<(*mut i32, usize)> {
+        match self.get_mut(r).ok()? {
+            HeapObject::Array {
+                element_kind: ArrayElementKind::I32,
+                elements: ArrayStorage::I32(buf),
+            } => Some((buf.as_mut_ptr(), buf.len())),
+            _ => None,
+        }
+    }
+
+    /// Returns a safe mutable backing-buffer pointer and element count `(ptr, len)` for a
+    /// live packed `float[]` array (`ArrayElementKind::F32` with [`ArrayStorage::F32`]), or
+    /// `None` if `r` is stale, not an array, or has a different element kind/storage.
+    pub fn array_f32_bits_mut_view(&mut self, r: GcRef) -> Option<(*mut u32, usize)> {
+        match self.get_mut(r).ok()? {
+            HeapObject::Array {
+                element_kind: ArrayElementKind::F32,
+                elements: ArrayStorage::F32(buf),
+            } => Some((buf.as_mut_ptr(), buf.len())),
+            _ => None,
+        }
+    }
+
+    /// Returns a safe mutable backing-buffer pointer and element count `(ptr, len)` for a
+    /// live packed `double[]` array (`ArrayElementKind::F64` with [`ArrayStorage::F64`]), or
+    /// `None` if `r` is stale, not an array, or has a different element kind/storage.
+    pub fn array_f64_bits_mut_view(&mut self, r: GcRef) -> Option<(*mut u64, usize)> {
+        match self.get_mut(r).ok()? {
+            HeapObject::Array {
+                element_kind: ArrayElementKind::F64,
+                elements: ArrayStorage::F64(buf),
+            } => Some((buf.as_mut_ptr(), buf.len())),
+            _ => None,
+        }
+    }
+
+    /// Returns the raw backing-buffer base address and element count `(addr, len)` for a
+    /// live packed primitive array (`I32`, `F32`, or `F64`) matching `expected_kind`, or
+    /// `None` if `r` is stale, not an array, or does not match `expected_kind`.
+    ///
+    /// Because [`GcHeap`] is non-moving mark-sweep and managed arrays have fixed length
+    /// (their backing `Vec` buffers are never reallocated or resized), the returned address
+    /// remains valid for as long as `r` stays rooted and is not collected.
+    pub fn array_primitive_raw_view(
+        &mut self,
+        r: GcRef,
+        expected_kind: ArrayElementKind,
+    ) -> Option<(usize, usize)> {
+        match expected_kind {
+            ArrayElementKind::I32 => self
+                .array_i32_mut_view(r)
+                .map(|(ptr, len)| (ptr.addr(), len)),
+            ArrayElementKind::F32 => self
+                .array_f32_bits_mut_view(r)
+                .map(|(ptr, len)| (ptr.addr(), len)),
+            ArrayElementKind::F64 => self
+                .array_f64_bits_mut_view(r)
+                .map(|(ptr, len)| (ptr.addr(), len)),
+            _ => None,
         }
     }
 
@@ -2741,9 +2824,11 @@ impl GcHeap {
                 }
             }
             HeapObject::Array { elements, .. } => {
-                for val in elements {
-                    if let ManagedValue::Object(child) = val {
-                        out.push(*child);
+                if let ArrayStorage::Generic(items) = elements {
+                    for val in items {
+                        if let ManagedValue::Object(child) = val {
+                            out.push(*child);
+                        }
                     }
                 }
             }
@@ -3850,6 +3935,92 @@ mod tests {
             assert!(heap.is_live(live), "expected {live} to survive GC");
         }
         assert!(!heap.is_live(garbage));
+        Ok(())
+    }
+
+    #[test]
+    fn packed_primitive_array_views_enforce_kind_liveness_and_gc_stability() -> Result<()> {
+        let mut heap = GcHeap::new(GcPolicy::new().with_collection_threshold(None));
+        let i32_arr = heap.alloc_array(ArrayElementKind::I32, 4)?;
+        let f32_arr = heap.alloc_array(ArrayElementKind::F32, 3)?;
+        let f64_arr = heap.alloc_array(ArrayElementKind::F64, 2)?;
+        let empty_f64 = heap.alloc_array(ArrayElementKind::F64, 0)?;
+        let str_arr = heap.alloc_array(ArrayElementKind::String, 2)?;
+        let garbage_f64 = heap.alloc_array(ArrayElementKind::F64, 8)?;
+
+        heap.set_array_element(i32_arr, 2, ManagedValue::I32(-77))?;
+        heap.set_array_element(f32_arr, 1, ManagedValue::from_f32(3.5))?;
+        heap.set_array_element(f64_arr, 0, ManagedValue::from_f64(-12.25))?;
+
+        let (int_ptr, int_len) = heap
+            .array_primitive_raw_view(i32_arr, ArrayElementKind::I32)
+            .ok_or_else(|| ForgeError::runtime(599, "expected packed i32[] view"))?;
+        let (single_ptr, single_len) = heap
+            .array_primitive_raw_view(f32_arr, ArrayElementKind::F32)
+            .ok_or_else(|| ForgeError::runtime(599, "expected packed f32[] view"))?;
+        let (double_ptr, double_len) = heap
+            .array_primitive_raw_view(f64_arr, ArrayElementKind::F64)
+            .ok_or_else(|| ForgeError::runtime(599, "expected packed f64[] view"))?;
+        let (empty_ptr, empty_len) = heap
+            .array_primitive_raw_view(empty_f64, ArrayElementKind::F64)
+            .ok_or_else(|| ForgeError::runtime(599, "expected packed empty f64[] view"))?;
+
+        assert_ne!(int_ptr, 0);
+        assert_eq!(int_len, 4);
+        assert_ne!(single_ptr, 0);
+        assert_eq!(single_len, 3);
+        assert_ne!(double_ptr, 0);
+        assert_eq!(double_len, 2);
+        // Empty packed Vec still exposes a non-zero dangling pointer so null vs empty is distinct!
+        assert_ne!(empty_ptr, 0);
+        assert_eq!(empty_len, 0);
+
+        // Wrong element kind or reference array returns None.
+        assert!(
+            heap.array_primitive_raw_view(i32_arr, ArrayElementKind::F64)
+                .is_none()
+        );
+        assert!(
+            heap.array_primitive_raw_view(f64_arr, ArrayElementKind::F32)
+                .is_none()
+        );
+        assert!(
+            heap.array_primitive_raw_view(str_arr, ArrayElementKind::I32)
+                .is_none()
+        );
+
+        // Non-moving GC keeps rooted packed arrays at the exact same backing address while
+        // reclaiming unrooted arrays and rejecting stale handles!
+        let report = heap.collect(&[i32_arr, f32_arr, f64_arr, empty_f64])?;
+        assert_eq!(report.reclaimed_objects, 2);
+        assert_eq!(
+            heap.array_primitive_raw_view(i32_arr, ArrayElementKind::I32),
+            Some((int_ptr, 4))
+        );
+        assert_eq!(
+            heap.array_primitive_raw_view(f32_arr, ArrayElementKind::F32),
+            Some((single_ptr, 3))
+        );
+        assert_eq!(
+            heap.array_primitive_raw_view(f64_arr, ArrayElementKind::F64),
+            Some((double_ptr, 2))
+        );
+        assert!(
+            heap.array_primitive_raw_view(garbage_f64, ArrayElementKind::F64)
+                .is_none()
+        );
+        assert_eq!(
+            heap.get_array_element(i32_arr, 2)?,
+            (ArrayElementKind::I32, ManagedValue::I32(-77))
+        );
+        assert_eq!(
+            heap.get_array_element(f32_arr, 1)?,
+            (ArrayElementKind::F32, ManagedValue::from_f32(3.5))
+        );
+        assert_eq!(
+            heap.get_array_element(f64_arr, 0)?,
+            (ArrayElementKind::F64, ManagedValue::from_f64(-12.25))
+        );
         Ok(())
     }
 }

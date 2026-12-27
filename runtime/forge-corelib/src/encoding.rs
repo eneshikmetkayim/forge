@@ -181,7 +181,7 @@ pub(crate) fn read_byte_array(ctx: &CoreLibContext<'_>, arr_ref: GcRef) -> Resul
     match ctx.heap.get(arr_ref)? {
         HeapObject::Array { elements, .. } => {
             let mut out = Vec::with_capacity(elements.len());
-            for &mv in elements {
+            for mv in elements.iter_managed() {
                 let b = match mv {
                     ManagedValue::I32(v) => v.to_le_bytes()[0],
                     ManagedValue::Bool(b) => u8::from(b),

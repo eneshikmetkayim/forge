@@ -1064,7 +1064,7 @@ pub fn dispatch_instance_method(
                     }
                 };
                 ctx.maybe_gc(&[arr_ref])?;
-                let copy = ctx.heap.alloc_array_with_elements(kind, cloned_elems)?;
+                let copy = ctx.heap.alloc_array_with_storage(kind, cloned_elems)?;
                 Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(copy))))
             }
             other => Err(ForgeError::runtime(

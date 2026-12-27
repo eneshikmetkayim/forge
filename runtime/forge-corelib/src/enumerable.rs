@@ -423,7 +423,7 @@ pub fn dispatch_builtin_enumerator_instance(
                         HeapObject::List { items, .. } | HeapObject::HashSet { items, .. } => {
                             items.get(index).copied()
                         }
-                        HeapObject::Array { elements, .. } => elements.get(index).copied(),
+                        HeapObject::Array { elements, .. } => elements.get(index),
                         HeapObject::Queue { items, .. } => items.get(index).copied(),
                         HeapObject::Stack { items, .. } => {
                             if index < items.len() {

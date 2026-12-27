@@ -1293,7 +1293,7 @@ fn start_pull_next_step(
                 HeapObject::List { items, .. } | HeapObject::HashSet { items, .. } => {
                     items.get(index).copied()
                 }
-                HeapObject::Array { elements, .. } => elements.get(index).copied(),
+                HeapObject::Array { elements, .. } => elements.get(index),
                 HeapObject::Queue { items, .. } => items.get(index).copied(),
                 HeapObject::Stack { items, .. } => {
                     if index < items.len() {
