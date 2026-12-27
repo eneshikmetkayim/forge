@@ -64,6 +64,8 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+/// Deterministic 5-field cron parser and fault-isolated job scheduler.
+pub mod scheduler;
 /// Supervised background worker runner, restart policies, and reverse-order graceful shutdown.
 pub mod supervised;
 
@@ -80,6 +82,10 @@ use forge_logging::LogConfig;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
+pub use crate::scheduler::{
+    CronSchedule, JobHandler, JobRunSummary, JobScheduler, JobTrigger, ManualSchedulerClock,
+    ScheduledJob, SchedulerClock, SystemSchedulerClock, TickReport, UtcDateTime,
+};
 pub use crate::supervised::{
     BackoffSleeper, DeterministicSleeper, HostLifecycleReport, RestartPolicy, SupervisedHost,
     SupervisedHostBuilder, TokioSleeper, WorkerLifecycleReport, WorkerTerminalState,
@@ -91,6 +97,10 @@ pub const ERR_HOST_INVALID_STATE: ErrorCode = ErrorCode::new(ErrorDomain::Founda
 pub const ERR_HOST_SHUTDOWN_TIMEOUT: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 401);
 /// Error code returned when one or more hosted services fail during execution or shutdown.
 pub const ERR_HOST_SERVICE_FAULT: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 402);
+/// Error code returned when a 5-field cron expression or UTC date/time is invalid.
+pub const ERR_SCHEDULER_INVALID_CRON: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 403);
+/// Error code returned when a scheduled job registration or scheduler configuration is invalid.
+pub const ERR_SCHEDULER_INVALID_JOB: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 404);
 
 const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 

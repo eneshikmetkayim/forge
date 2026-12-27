@@ -13,8 +13,9 @@
 //! - Graceful async [`HttpServer`] binding [`std::net::SocketAddr`] (including
 //!   ephemeral `127.0.0.1:0` ports) with HTTP/1.1 + HTTP/2 auto-detection and
 //!   cooperative shutdown via [`forge_hosting::ShutdownToken`].
-//! - Lightweight loopback HTTP/1.1 client helper ([`client::send_http1_request`])
-//!   for deterministic integration and smoke testing.
+//! - Rust-native async HTTP/1.1 [`ForgeHttpClient`] with strict URL/header
+//!   validation, timeout enforcement, and bounded response streaming, plus the
+//!   lightweight loopback helper [`client::send_http1_request`].
 //!
 //! # Examples
 //!
@@ -46,6 +47,10 @@ use forge_foundation::{ErrorCode, ErrorDomain};
 
 pub use body_limit::{BodyLimitMiddleware, BodyLimitService};
 pub use bytes::Bytes;
+pub use client::{
+    DEFAULT_CLIENT_TIMEOUT_MS, DEFAULT_MAX_RESPONSE_BYTES, ForgeHttpClient, HttpClientConfig,
+    HttpClientRequestBuilder, HttpClientResponse, send_http1_request,
+};
 pub use cors::{CorsMiddleware, CorsPolicy, CorsPolicyBuilder, CorsService};
 pub use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header};
 pub use middleware::{
@@ -107,3 +112,12 @@ pub const ERR_HTTP_WEBSOCKET_PROTOCOL: ErrorCode = ErrorCode::new(ErrorDomain::F
 pub const ERR_HTTP_MULTIPART_INVALID: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 616);
 /// Error code for HTTP 403 Forbidden responses.
 pub const ERR_HTTP_FORBIDDEN: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 617);
+/// Error code for invalid or disallowed HTTP client URLs.
+pub const ERR_HTTP_CLIENT_INVALID_URL: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 618);
+/// Error code for HTTP client request timeout expiration.
+pub const ERR_HTTP_CLIENT_TIMEOUT: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 619);
+/// Error code for HTTP client responses exceeding `max_response_bytes`.
+pub const ERR_HTTP_CLIENT_RESPONSE_TOO_LARGE: ErrorCode =
+    ErrorCode::new(ErrorDomain::Foundation, 620);
+/// Error code for invalid [`HttpClientConfig`] settings.
+pub const ERR_HTTP_CLIENT_INVALID_CONFIG: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 621);

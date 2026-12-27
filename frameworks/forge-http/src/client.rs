@@ -1,17 +1,47 @@
-//! Lightweight HTTP/1.1 client helper built directly on [`hyper`] for
-//! loopback integration tests and smoke-test verification.
+//! Rust-native async HTTP/1.1 client ([`ForgeHttpClient`]) and lightweight
+//! loopback helper ([`send_http1_request`]) built directly on [`hyper`].
+//!
+//! Provides:
+//! - Configurable [`HttpClientConfig`] (`timeout_ms`, `max_response_bytes`,
+//!   `default_headers`, optional `base_url`).
+//! - Ergonomic [`HttpClientRequestBuilder`] supporting `GET`, `POST`, `PUT`,
+//!   `DELETE`, and `HEAD`, custom headers, Bearer authentication, JSON/raw
+//!   bodies, and per-request timeouts.
+//! - Strict URL validation (`http://host[:port]/path[?query]`) rejecting
+//!   non-HTTP schemes, missing hosts, invalid ports, userinfo spoofing, and
+//!   control-character / CRLF header injection with structured [`ForgeError`]s.
+//! - End-to-end request timeout enforcement via [`tokio::time::timeout`] and
+//!   streaming chunk-by-chunk `max_response_bytes` enforcement to prevent
+//!   unbounded memory allocation.
 
+use core::time::Duration;
 use std::net::SocketAddr;
 
 use bytes::Bytes;
 use forge_foundation::{ForgeError, Result};
-use http::header;
-use http_body_util::Full;
+use http::header::{self, HeaderName, HeaderValue};
+use http::{HeaderMap, Method, StatusCode, Uri};
+use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 use tokio::net::TcpStream;
+use tokio::task::JoinHandle;
 
-use crate::ERR_HTTP_CLIENT;
 use crate::types::{HttpRequest, HttpResponse};
+use crate::{
+    ERR_HTTP_BODY_PARSE, ERR_HTTP_CLIENT, ERR_HTTP_CLIENT_INVALID_CONFIG,
+    ERR_HTTP_CLIENT_INVALID_URL, ERR_HTTP_CLIENT_RESPONSE_TOO_LARGE, ERR_HTTP_CLIENT_TIMEOUT,
+    ERR_HTTP_INVALID_HEADER,
+};
+
+/// Default HTTP client request timeout in milliseconds (30 seconds).
+pub const DEFAULT_CLIENT_TIMEOUT_MS: u64 = 30_000;
+
+/// Default maximum HTTP response body size in bytes (4 MiB `DoS` cap).
+pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+const CONTENT_TYPE_JSON: &str = "application/json";
 
 /// Sends a single HTTP/1.1 request to `addr` over TCP and returns the
 /// collected [`HttpResponse`].
@@ -52,7 +82,7 @@ pub async fn send_http1_request(addr: SocketAddr, request: HttpRequest) -> Resul
     if let Some(headers) = builder.headers_mut() {
         *headers = request.headers().clone();
         if !headers.contains_key(header::HOST)
-            && let Ok(host_val) = http::HeaderValue::from_str(&addr.to_string())
+            && let Ok(host_val) = HeaderValue::from_str(&addr.to_string())
         {
             headers.insert(header::HOST, host_val);
         }
@@ -78,4 +108,1115 @@ pub async fn send_http1_request(addr: SocketAddr, request: HttpRequest) -> Resul
     drop(sender);
     let _ = conn_task.await;
     Ok(response)
+}
+
+/// Configuration for [`ForgeHttpClient`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpClientConfig {
+    /// Default per-request timeout in milliseconds (default: `30_000`).
+    pub timeout_ms: u64,
+    /// Maximum response body size in bytes before aborting the stream (default: `4 MiB`).
+    pub max_response_bytes: usize,
+    /// Default HTTP headers attached to every outgoing request.
+    pub default_headers: Vec<(String, String)>,
+    /// Optional base URL (`http://host[:port][/prefix]`) used to resolve relative request paths.
+    pub base_url: Option<String>,
+}
+
+impl HttpClientConfig {
+    /// Creates an [`HttpClientConfig`] with production-safe defaults
+    /// (`timeout_ms = 30_000`, `max_response_bytes = 4 MiB`).
+    pub const fn new() -> Self {
+        Self {
+            timeout_ms: DEFAULT_CLIENT_TIMEOUT_MS,
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+            default_headers: Vec::new(),
+            base_url: None,
+        }
+    }
+
+    /// Overrides the default request timeout in milliseconds.
+    #[must_use]
+    pub const fn with_timeout_ms(mut self, timeout_ms: u64) -> Self {
+        self.timeout_ms = timeout_ms;
+        self
+    }
+
+    /// Overrides the default request timeout using a [`Duration`].
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+        self
+    }
+
+    /// Overrides the maximum allowed response body size in bytes.
+    #[must_use]
+    pub const fn with_max_response_bytes(mut self, max_response_bytes: usize) -> Self {
+        self.max_response_bytes = max_response_bytes;
+        self
+    }
+
+    /// Appends a default header applied to every request sent by the client.
+    #[must_use]
+    pub fn with_default_header(
+        mut self,
+        name: impl Into<String>,
+        value: impl Into<String>,
+    ) -> Self {
+        self.default_headers.push((name.into(), value.into()));
+        self
+    }
+
+    /// Sets the base URL (`http://host[:port][/prefix]`) used to resolve relative paths.
+    #[must_use]
+    pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.base_url = Some(base_url.into());
+        self
+    }
+}
+
+impl Default for HttpClientConfig {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Response returned by [`HttpClientRequestBuilder::send`].
+#[derive(Debug, Clone)]
+pub struct HttpClientResponse {
+    status: StatusCode,
+    headers: HeaderMap,
+    body: Bytes,
+}
+
+impl HttpClientResponse {
+    /// Returns the numeric HTTP status code (for example `200`, `304`, `401`, `422`).
+    pub const fn status(&self) -> u16 {
+        self.status.as_u16()
+    }
+
+    /// Returns the typed [`StatusCode`].
+    pub const fn status_code(&self) -> StatusCode {
+        self.status
+    }
+
+    /// Returns `true` if the status code is in the `2xx` success range (`200..=299`).
+    pub fn is_success(&self) -> bool {
+        self.status.is_success()
+    }
+
+    /// Returns the string value of response header `name` (case-insensitive), if present
+    /// and valid ASCII/UTF-8.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.get(name).and_then(|val| val.to_str().ok())
+    }
+
+    /// Returns all response headers.
+    pub const fn headers(&self) -> &HeaderMap {
+        &self.headers
+    }
+
+    /// Returns the raw response body bytes.
+    pub fn body_bytes(&self) -> &[u8] {
+        &self.body
+    }
+
+    /// Decodes the response body as a UTF-8 [`String`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ERR_HTTP_BODY_PARSE`] if the body bytes are not valid UTF-8.
+    pub fn text(&self) -> Result<String> {
+        String::from_utf8(self.body.to_vec()).map_err(|err| {
+            ForgeError::new(
+                ERR_HTTP_BODY_PARSE,
+                "HTTP client response body is not valid UTF-8",
+            )
+            .with_source(err)
+        })
+    }
+
+    /// Deserializes the response body as JSON into `T`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ERR_HTTP_BODY_PARSE`] if JSON deserialization fails.
+    pub fn json<T: DeserializeOwned>(&self) -> Result<T> {
+        serde_json::from_slice(&self.body).map_err(|err| {
+            ForgeError::new(
+                ERR_HTTP_BODY_PARSE,
+                format!(
+                    "failed to deserialize HTTP client JSON response into {}",
+                    core::any::type_name::<T>()
+                ),
+            )
+            .with_source(err)
+        })
+    }
+}
+
+/// Rust-native async HTTP/1.1 client with strict URL/header validation,
+/// timeout enforcement, and bounded response streaming.
+#[derive(Debug, Clone)]
+pub struct ForgeHttpClient {
+    config: HttpClientConfig,
+    parsed_default_headers: Vec<(HeaderName, HeaderValue)>,
+    normalized_base_url: Option<String>,
+}
+
+impl ForgeHttpClient {
+    /// Creates a validated [`ForgeHttpClient`] from `config`.
+    ///
+    /// # Errors
+    ///
+    /// - [`ERR_HTTP_CLIENT_INVALID_CONFIG`] if `timeout_ms` is `0`.
+    /// - [`ERR_HTTP_INVALID_HEADER`] if any default header contains invalid
+    ///   syntax or control/CRLF characters.
+    /// - [`ERR_HTTP_CLIENT_INVALID_URL`] if `base_url` is present and invalid.
+    pub fn new(config: HttpClientConfig) -> Result<Self> {
+        if config.timeout_ms == 0 {
+            return Err(ForgeError::new(
+                ERR_HTTP_CLIENT_INVALID_CONFIG,
+                "HttpClientConfig timeout_ms must be greater than zero",
+            ));
+        }
+
+        let mut parsed_default_headers = Vec::with_capacity(config.default_headers.len());
+        for (name, value) in &config.default_headers {
+            parsed_default_headers.push(parse_validated_header(name, value)?);
+        }
+
+        let normalized_base_url = match &config.base_url {
+            Some(base) => {
+                let parsed = parse_http_url(base)?;
+                if parsed.has_query {
+                    return Err(ForgeError::new(
+                        ERR_HTTP_CLIENT_INVALID_URL,
+                        "HttpClientConfig base_url must not contain a query string",
+                    )
+                    .with_context(base.clone()));
+                }
+                Some(base.trim_end_matches('/').to_owned())
+            }
+            None => None,
+        };
+
+        Ok(Self {
+            config,
+            parsed_default_headers,
+            normalized_base_url,
+        })
+    }
+
+    /// Creates a [`ForgeHttpClient`] using [`HttpClientConfig::default`].
+    pub const fn with_defaults() -> Self {
+        Self {
+            config: HttpClientConfig::new(),
+            parsed_default_headers: Vec::new(),
+            normalized_base_url: None,
+        }
+    }
+
+    /// Creates a [`ForgeHttpClient`] configured with a validated `base_url`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ERR_HTTP_CLIENT_INVALID_URL`] if `base_url` is not a valid `http://` URL.
+    pub fn with_base_url(base_url: impl Into<String>) -> Result<Self> {
+        Self::new(HttpClientConfig::new().with_base_url(base_url))
+    }
+
+    /// Returns the [`HttpClientConfig`] backing this client.
+    pub const fn config(&self) -> &HttpClientConfig {
+        &self.config
+    }
+
+    /// Starts building a request with an arbitrary HTTP [`Method`] and `url`.
+    pub fn request(&self, method: Method, url: impl Into<String>) -> HttpClientRequestBuilder<'_> {
+        HttpClientRequestBuilder {
+            client: self,
+            method,
+            url: url.into(),
+            headers: Vec::new(),
+            body: Bytes::new(),
+            timeout_override: None,
+            max_response_bytes_override: None,
+            pending_error: None,
+        }
+    }
+
+    /// Starts building an HTTP `GET` request targeting `url`.
+    pub fn get(&self, url: impl Into<String>) -> HttpClientRequestBuilder<'_> {
+        self.request(Method::GET, url)
+    }
+
+    /// Starts building an HTTP `POST` request targeting `url`.
+    pub fn post(&self, url: impl Into<String>) -> HttpClientRequestBuilder<'_> {
+        self.request(Method::POST, url)
+    }
+
+    /// Starts building an HTTP `PUT` request targeting `url`.
+    pub fn put(&self, url: impl Into<String>) -> HttpClientRequestBuilder<'_> {
+        self.request(Method::PUT, url)
+    }
+
+    /// Starts building an HTTP `DELETE` request targeting `url`.
+    pub fn delete(&self, url: impl Into<String>) -> HttpClientRequestBuilder<'_> {
+        self.request(Method::DELETE, url)
+    }
+
+    /// Starts building an HTTP `HEAD` request targeting `url`.
+    pub fn head(&self, url: impl Into<String>) -> HttpClientRequestBuilder<'_> {
+        self.request(Method::HEAD, url)
+    }
+
+    fn resolve_url(&self, raw_url: &str) -> Result<ParsedHttpUrl> {
+        if raw_url.is_empty() {
+            return Err(ForgeError::new(
+                ERR_HTTP_CLIENT_INVALID_URL,
+                "request URL must not be empty",
+            ));
+        }
+
+        if contains_url_control_or_whitespace(raw_url) {
+            return Err(ForgeError::new(
+                ERR_HTTP_CLIENT_INVALID_URL,
+                "request URL contains forbidden control characters or whitespace",
+            ));
+        }
+
+        let is_absolute_or_schemed = raw_url.contains("://")
+            || raw_url.split_once(':').is_some_and(|(prefix, _)| {
+                !prefix.is_empty()
+                    && !prefix.contains('/')
+                    && prefix
+                        .bytes()
+                        .all(|b| b.is_ascii_alphabetic() || matches!(b, b'+' | b'-' | b'.'))
+            });
+
+        if is_absolute_or_schemed {
+            return parse_http_url(raw_url);
+        }
+
+        let Some(base) = &self.normalized_base_url else {
+            return Err(ForgeError::new(
+                ERR_HTTP_CLIENT_INVALID_URL,
+                format!(
+                    "relative URL '{raw_url}' requires HttpClientConfig::base_url or an explicit http:// URL"
+                ),
+            )
+            .with_context(raw_url));
+        };
+
+        let combined = if raw_url.starts_with('/') || raw_url.starts_with('?') {
+            format!("{base}{raw_url}")
+        } else {
+            format!("{base}/{raw_url}")
+        };
+
+        parse_http_url(&combined)
+    }
+}
+
+impl Default for ForgeHttpClient {
+    fn default() -> Self {
+        Self::with_defaults()
+    }
+}
+
+/// Fluent builder for an outgoing request constructed by [`ForgeHttpClient`].
+#[derive(Debug)]
+pub struct HttpClientRequestBuilder<'a> {
+    client: &'a ForgeHttpClient,
+    method: Method,
+    url: String,
+    headers: Vec<(HeaderName, HeaderValue)>,
+    body: Bytes,
+    timeout_override: Option<Duration>,
+    max_response_bytes_override: Option<usize>,
+    pending_error: Option<ForgeError>,
+}
+
+impl HttpClientRequestBuilder<'_> {
+    /// Attaches an HTTP header `(name, value)` to the request.
+    ///
+    /// Rejects invalid header names/values and CRLF/control-character injection
+    /// when [`Self::send`] is awaited.
+    #[must_use]
+    pub fn header(mut self, name: impl AsRef<str>, value: impl AsRef<str>) -> Self {
+        if self.pending_error.is_none() {
+            match parse_validated_header(name.as_ref(), value.as_ref()) {
+                Ok(pair) => self.headers.push(pair),
+                Err(err) => self.pending_error = Some(err),
+            }
+        }
+        self
+    }
+
+    /// Attaches an `Authorization: Bearer <token>` header to the request.
+    ///
+    /// Rejects empty tokens and tokens containing whitespace or control
+    /// characters when [`Self::send`] is awaited.
+    #[must_use]
+    pub fn bearer_auth(mut self, token: impl AsRef<str>) -> Self {
+        if self.pending_error.is_none() {
+            let tok = token.as_ref();
+            if tok.is_empty()
+                || tok
+                    .bytes()
+                    .any(|b| b <= 0x20 || b == 0x7F || b == b'\r' || b == b'\n')
+            {
+                self.pending_error = Some(ForgeError::new(
+                    ERR_HTTP_INVALID_HEADER,
+                    "bearer authentication token must be non-empty and free of whitespace/control characters",
+                ));
+            } else {
+                let value = format!("Bearer {tok}");
+                match parse_validated_header("authorization", &value) {
+                    Ok(pair) => self.headers.push(pair),
+                    Err(err) => self.pending_error = Some(err),
+                }
+            }
+        }
+        self
+    }
+
+    /// Serializes `payload` as JSON, sets the request body, and attaches
+    /// `Content-Type: application/json`.
+    #[must_use]
+    pub fn json_body<T: Serialize>(mut self, payload: &T) -> Self {
+        if self.pending_error.is_none() {
+            match serde_json::to_vec(payload) {
+                Ok(encoded) => {
+                    self.body = Bytes::from(encoded);
+                    self.headers.push((
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static(CONTENT_TYPE_JSON),
+                    ));
+                }
+                Err(err) => {
+                    self.pending_error = Some(
+                        ForgeError::new(
+                            ERR_HTTP_BODY_PARSE,
+                            "failed to serialize JSON HTTP client request payload",
+                        )
+                        .with_source(err),
+                    );
+                }
+            }
+        }
+        self
+    }
+
+    /// Replaces the raw request body bytes.
+    #[must_use]
+    pub fn body(mut self, bytes: impl Into<Bytes>) -> Self {
+        self.body = bytes.into();
+        self
+    }
+
+    /// Overrides the client's default timeout for this single request.
+    #[must_use]
+    pub const fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout_override = Some(timeout);
+        self
+    }
+
+    /// Overrides the client's default `max_response_bytes` cap for this single request.
+    #[must_use]
+    pub const fn max_response_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_response_bytes_override = Some(max_bytes);
+        self
+    }
+
+    /// Validates the request, executes it over HTTP/1.1 with strict timeout and
+    /// bounded streaming response limits, and returns [`HttpClientResponse`].
+    ///
+    /// # Errors
+    ///
+    /// - [`ERR_HTTP_INVALID_HEADER`] for invalid headers or CRLF injection attempts.
+    /// - [`ERR_HTTP_CLIENT_INVALID_URL`] for malformed or non-`http://` URLs.
+    /// - [`ERR_HTTP_CLIENT_INVALID_CONFIG`] if a zero-duration timeout was supplied.
+    /// - [`ERR_HTTP_CLIENT_TIMEOUT`] if the operation exceeds its timeout.
+    /// - [`ERR_HTTP_CLIENT_RESPONSE_TOO_LARGE`] if the response body exceeds `max_response_bytes`.
+    /// - [`ERR_HTTP_CLIENT`] or [`ERR_HTTP_BODY_PARSE`] for transport/protocol failures.
+    pub async fn send(self) -> Result<HttpClientResponse> {
+        if let Some(err) = self.pending_error {
+            return Err(err);
+        }
+
+        let effective_timeout = self
+            .timeout_override
+            .unwrap_or_else(|| Duration::from_millis(self.client.config.timeout_ms));
+        if effective_timeout.is_zero() {
+            return Err(ForgeError::new(
+                ERR_HTTP_CLIENT_INVALID_CONFIG,
+                "request timeout must be greater than zero",
+            ));
+        }
+
+        let max_response_bytes = self
+            .max_response_bytes_override
+            .unwrap_or(self.client.config.max_response_bytes);
+
+        let parsed_url = self.client.resolve_url(&self.url)?;
+
+        let mut header_map = HeaderMap::new();
+        for (name, value) in &self.client.parsed_default_headers {
+            header_map.insert(name.clone(), value.clone());
+        }
+        for (name, value) in self.headers {
+            header_map.insert(name, value);
+        }
+        if !header_map.contains_key(header::HOST) {
+            let host_val = HeaderValue::from_str(&parsed_url.host_header).map_err(|err| {
+                ForgeError::new(ERR_HTTP_INVALID_HEADER, "invalid derived Host header value")
+                    .with_context(parsed_url.host_header.clone())
+                    .with_source(err)
+            })?;
+            header_map.insert(header::HOST, host_val);
+        }
+
+        let method = self.method;
+        let body = self.body;
+        let url_context = parsed_url.display_target();
+
+        let fut = execute_http1_request(parsed_url, method, header_map, body, max_response_bytes);
+
+        match tokio::time::timeout(effective_timeout, fut).await {
+            Ok(result) => result,
+            Err(_elapsed) => Err(ForgeError::new(
+                ERR_HTTP_CLIENT_TIMEOUT,
+                format!(
+                    "HTTP client request to '{url_context}' timed out after {} ms",
+                    effective_timeout.as_millis()
+                ),
+            )
+            .with_context(url_context)),
+        }
+    }
+}
+
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+async fn execute_http1_request(
+    parsed_url: ParsedHttpUrl,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+    max_response_bytes: usize,
+) -> Result<HttpClientResponse> {
+    let target_label = parsed_url.display_target();
+    let stream = TcpStream::connect((parsed_url.host.as_str(), parsed_url.port))
+        .await
+        .map_err(|err| {
+            ForgeError::new(
+                ERR_HTTP_CLIENT,
+                format!("failed to connect HTTP client to {target_label}"),
+            )
+            .with_context(target_label.clone())
+            .with_source(err)
+        })?;
+
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+        .await
+        .map_err(|err| {
+            ForgeError::new(ERR_HTTP_CLIENT, "HTTP/1.1 client handshake failed")
+                .with_context(target_label.clone())
+                .with_source(err)
+        })?;
+
+    let _conn_guard = AbortOnDrop(tokio::spawn(async move {
+        if let Err(err) = conn.await {
+            tracing::debug!(error = %err, "HTTP/1.1 client connection closed with error");
+        }
+    }));
+
+    let is_head = method == Method::HEAD;
+    let mut builder = hyper::Request::builder()
+        .method(method)
+        .uri(parsed_url.path_and_query);
+    if let Some(req_headers) = builder.headers_mut() {
+        *req_headers = headers;
+    }
+
+    let hyper_req = builder.body(Full::new(body)).map_err(|err| {
+        ForgeError::new(ERR_HTTP_CLIENT, "failed to construct HTTP client request").with_source(err)
+    })?;
+
+    let hyper_resp = sender.send_request(hyper_req).await.map_err(|err| {
+        ForgeError::new(
+            ERR_HTTP_CLIENT,
+            format!("failed to send HTTP client request to {target_label}"),
+        )
+        .with_context(target_label.clone())
+        .with_source(err)
+    })?;
+
+    let (parts, mut incoming) = hyper_resp.into_parts();
+
+    // Fast-fail before allocating when Content-Length already exceeds the configured DoS cap.
+    if !is_head
+        && let Some(content_len) = parts
+            .headers
+            .get(header::CONTENT_LENGTH)
+            .and_then(|val| val.to_str().ok())
+            .and_then(|s| s.trim().parse::<usize>().ok())
+        && content_len > max_response_bytes
+    {
+        return Err(ForgeError::new(
+            ERR_HTTP_CLIENT_RESPONSE_TOO_LARGE,
+            format!(
+                "HTTP response Content-Length ({content_len} bytes) exceeds max_response_bytes limit of {max_response_bytes} bytes"
+            ),
+        )
+        .with_context(format!("limit={max_response_bytes}")));
+    }
+
+    let mut body_buf = Vec::new();
+    while let Some(frame_result) = incoming.frame().await {
+        let frame = frame_result.map_err(|err| {
+            ForgeError::new(
+                ERR_HTTP_BODY_PARSE,
+                "failed to stream HTTP client response body",
+            )
+            .with_context(target_label.clone())
+            .with_source(err)
+        })?;
+        if let Ok(data) = frame.into_data() {
+            let new_len = body_buf.len().saturating_add(data.len());
+            if new_len > max_response_bytes {
+                return Err(ForgeError::new(
+                    ERR_HTTP_CLIENT_RESPONSE_TOO_LARGE,
+                    format!(
+                        "HTTP response body exceeded max_response_bytes limit of {max_response_bytes} bytes"
+                    ),
+                )
+                .with_context(format!("limit={max_response_bytes}")));
+            }
+            body_buf.extend_from_slice(&data);
+        }
+    }
+
+    Ok(HttpClientResponse {
+        status: parts.status,
+        headers: parts.headers,
+        body: Bytes::from(body_buf),
+    })
+}
+
+#[derive(Debug, Clone)]
+struct ParsedHttpUrl {
+    host: String,
+    port: u16,
+    is_ipv6: bool,
+    host_header: String,
+    path_and_query: Uri,
+    has_query: bool,
+}
+
+impl ParsedHttpUrl {
+    fn display_target(&self) -> String {
+        if self.is_ipv6 {
+            format!("[{}]:{}", self.host, self.port)
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+}
+
+fn contains_url_control_or_whitespace(input: &str) -> bool {
+    input
+        .bytes()
+        .any(|b| b <= 0x20 || b == 0x7F || b == b'\r' || b == b'\n')
+}
+
+fn parse_http_url(raw: &str) -> Result<ParsedHttpUrl> {
+    if raw.is_empty() {
+        return Err(ForgeError::new(
+            ERR_HTTP_CLIENT_INVALID_URL,
+            "URL must not be empty",
+        ));
+    }
+
+    if contains_url_control_or_whitespace(raw) {
+        return Err(ForgeError::new(
+            ERR_HTTP_CLIENT_INVALID_URL,
+            "URL contains forbidden control characters or whitespace",
+        ));
+    }
+
+    if raw.contains('#') {
+        return Err(ForgeError::new(
+            ERR_HTTP_CLIENT_INVALID_URL,
+            "URL fragments ('#') are not permitted in HTTP client requests",
+        )
+        .with_context(raw));
+    }
+
+    let Some((scheme, rest)) = raw.split_once("://") else {
+        return Err(ForgeError::new(
+            ERR_HTTP_CLIENT_INVALID_URL,
+            format!("invalid URL '{raw}': missing 'http://' scheme"),
+        )
+        .with_context(raw));
+    };
+
+    if !scheme.eq_ignore_ascii_case("http") {
+        return Err(ForgeError::new(
+            ERR_HTTP_CLIENT_INVALID_URL,
+            format!("unsupported URL scheme '{scheme}'; only 'http://' is supported"),
+        )
+        .with_context(scheme));
+    }
+
+    let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let remainder = &rest[authority_end..];
+
+    if authority.is_empty() {
+        return Err(ForgeError::new(
+            ERR_HTTP_CLIENT_INVALID_URL,
+            format!("invalid URL '{raw}': missing host"),
+        )
+        .with_context(raw));
+    }
+
+    if authority.contains('@') {
+        return Err(ForgeError::new(
+            ERR_HTTP_CLIENT_INVALID_URL,
+            format!("invalid URL '{raw}': userinfo ('@') is not allowed in authority"),
+        )
+        .with_context(raw));
+    }
+
+    let (host, port, is_ipv6) = parse_authority(authority, raw)?;
+
+    let (path_and_query_str, has_query) = if remainder.is_empty() {
+        ("/".to_owned(), false)
+    } else if remainder.starts_with('?') {
+        (format!("/{remainder}"), true)
+    } else {
+        (remainder.to_owned(), remainder.contains('?'))
+    };
+
+    let path_and_query: Uri = path_and_query_str.parse().map_err(|err| {
+        ForgeError::new(
+            ERR_HTTP_CLIENT_INVALID_URL,
+            format!("invalid HTTP request target '{path_and_query_str}'"),
+        )
+        .with_context(raw)
+        .with_source(err)
+    })?;
+
+    let host_header = if is_ipv6 {
+        if port == 80 {
+            format!("[{host}]")
+        } else {
+            format!("[{host}]:{port}")
+        }
+    } else if port == 80 {
+        host.clone()
+    } else {
+        format!("{host}:{port}")
+    };
+
+    Ok(ParsedHttpUrl {
+        host,
+        port,
+        is_ipv6,
+        host_header,
+        path_and_query,
+        has_query,
+    })
+}
+
+fn parse_authority(authority: &str, raw_url: &str) -> Result<(String, u16, bool)> {
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((ipv6_host, after_close)) = after_open.split_once(']') else {
+            return Err(ForgeError::new(
+                ERR_HTTP_CLIENT_INVALID_URL,
+                format!("invalid URL '{raw_url}': unclosed IPv6 host bracket"),
+            )
+            .with_context(raw_url));
+        };
+
+        if ipv6_host.is_empty()
+            || !ipv6_host
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+        {
+            return Err(ForgeError::new(
+                ERR_HTTP_CLIENT_INVALID_URL,
+                format!("invalid URL '{raw_url}': invalid IPv6 host '{ipv6_host}'"),
+            )
+            .with_context(raw_url));
+        }
+
+        let port = if after_close.is_empty() {
+            80
+        } else if let Some(port_str) = after_close.strip_prefix(':') {
+            parse_port(port_str, raw_url)?
+        } else {
+            return Err(ForgeError::new(
+                ERR_HTTP_CLIENT_INVALID_URL,
+                format!("invalid URL '{raw_url}': unexpected characters after IPv6 host"),
+            )
+            .with_context(raw_url));
+        };
+
+        return Ok((ipv6_host.to_owned(), port, true));
+    }
+
+    let (host, port) = match authority.split_once(':') {
+        Some((h, port_str)) => (h, parse_port(port_str, raw_url)?),
+        None => (authority, 80),
+    };
+
+    if host.is_empty()
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.contains("..")
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+    {
+        return Err(ForgeError::new(
+            ERR_HTTP_CLIENT_INVALID_URL,
+            format!("invalid URL '{raw_url}': invalid host '{host}'"),
+        )
+        .with_context(raw_url));
+    }
+
+    Ok((host.to_owned(), port, false))
+}
+
+fn parse_port(port_str: &str, raw_url: &str) -> Result<u16> {
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(ForgeError::new(
+            ERR_HTTP_CLIENT_INVALID_URL,
+            format!("invalid URL '{raw_url}': invalid port '{port_str}'"),
+        )
+        .with_context(raw_url));
+    }
+
+    let port = port_str.parse::<u16>().map_err(|err| {
+        ForgeError::new(
+            ERR_HTTP_CLIENT_INVALID_URL,
+            format!("invalid URL '{raw_url}': port '{port_str}' out of range (1..=65535)"),
+        )
+        .with_context(raw_url)
+        .with_source(err)
+    })?;
+
+    if port == 0 {
+        return Err(ForgeError::new(
+            ERR_HTTP_CLIENT_INVALID_URL,
+            format!("invalid URL '{raw_url}': port 0 is not a valid client target"),
+        )
+        .with_context(raw_url));
+    }
+
+    Ok(port)
+}
+
+fn parse_validated_header(name: &str, value: &str) -> Result<(HeaderName, HeaderValue)> {
+    if name.is_empty()
+        || name
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7F || b == b'\r' || b == b'\n')
+    {
+        return Err(ForgeError::new(
+            ERR_HTTP_INVALID_HEADER,
+            "HTTP header name is empty or contains forbidden control/whitespace characters",
+        ));
+    }
+
+    if value
+        .bytes()
+        .any(|b| (b < 0x20 && b != b'\t') || b == 0x7F || b == b'\r' || b == b'\n')
+    {
+        return Err(ForgeError::new(
+            ERR_HTTP_INVALID_HEADER,
+            format!("HTTP header value for '{name}' contains forbidden control/CRLF characters"),
+        )
+        .with_context(name));
+    }
+
+    let header_name = HeaderName::from_bytes(name.as_bytes()).map_err(|err| {
+        ForgeError::new(
+            ERR_HTTP_INVALID_HEADER,
+            format!("invalid HTTP header name '{name}'"),
+        )
+        .with_context(name)
+        .with_source(err)
+    })?;
+
+    let header_value = HeaderValue::from_str(value).map_err(|err| {
+        ForgeError::new(
+            ERR_HTTP_INVALID_HEADER,
+            format!("invalid HTTP header value for '{name}'"),
+        )
+        .with_context(name)
+        .with_source(err)
+    })?;
+
+    Ok((header_name, header_value))
+}
+
+#[cfg(test)]
+mod tests {
+    use forge_hosting::ShutdownToken;
+    use serde::Deserialize;
+    use tower::service_fn;
+
+    use crate::server::HttpServer;
+
+    use super::*;
+
+    #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+    struct EchoPayload {
+        method: String,
+        path: String,
+        body: String,
+        auth: Option<String>,
+        custom: Option<String>,
+    }
+
+    #[test]
+    fn url_validation_accepts_valid_http_and_rejects_malformed_or_non_http() -> Result<()> {
+        let parsed = parse_http_url("http://127.0.0.1:8080/api/items?limit=10")?;
+        assert_eq!(parsed.host, "127.0.0.1");
+        assert_eq!(parsed.port, 8080);
+        assert_eq!(parsed.host_header, "127.0.0.1:8080");
+        assert_eq!(parsed.path_and_query.to_string(), "/api/items?limit=10");
+
+        let default_port = parse_http_url("http://localhost")?;
+        assert_eq!(default_port.port, 80);
+        assert_eq!(default_port.host_header, "localhost");
+        assert_eq!(default_port.path_and_query.to_string(), "/");
+
+        let ipv6 = parse_http_url("http://[::1]:9090/health")?;
+        assert_eq!(ipv6.host, "::1");
+        assert_eq!(ipv6.port, 9090);
+        assert_eq!(ipv6.host_header, "[::1]:9090");
+
+        let rejected_urls = [
+            "",
+            "https://127.0.0.1:8080/secure",
+            "ftp://127.0.0.1/file",
+            "file:///etc/passwd",
+            "http:///missing-host",
+            "http://:8080/missing-host",
+            "http://127.0.0.1:/empty-port",
+            "http://127.0.0.1:0/zero-port",
+            "http://127.0.0.1:70000/overflow-port",
+            "http://127.0.0.1:abc/non-numeric-port",
+            "http://user:pass@127.0.0.1:8080/userinfo",
+            "http://127.0.0.1:8080/path\r\nX-Injected: yes",
+            "http://127.0.0.1:8080/path with space",
+            "http://127.0.0.1:8080/path#fragment",
+            "http://[::1/unclosed",
+        ];
+
+        for bad in rejected_urls {
+            let err = parse_http_url(bad).err();
+            assert!(err.is_some(), "expected URL '{bad}' to be rejected");
+            if let Some(err) = err {
+                assert_eq!(err.code(), ERR_HTTP_CLIENT_INVALID_URL, "bad url: {bad}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn config_rejects_zero_timeout_invalid_base_url_and_crlf_default_headers() {
+        let zero_timeout = ForgeHttpClient::new(HttpClientConfig::new().with_timeout_ms(0));
+        assert!(matches!(
+            zero_timeout,
+            Err(ref e) if e.code() == ERR_HTTP_CLIENT_INVALID_CONFIG
+        ));
+
+        let crlf_header = ForgeHttpClient::new(
+            HttpClientConfig::new().with_default_header("x-test", "ok\r\nX-Evil: 1"),
+        );
+        assert!(matches!(
+            crlf_header,
+            Err(ref e) if e.code() == ERR_HTTP_INVALID_HEADER
+        ));
+
+        let bad_base = ForgeHttpClient::with_base_url("https://127.0.0.1:8080");
+        assert!(matches!(
+            bad_base,
+            Err(ref e) if e.code() == ERR_HTTP_CLIENT_INVALID_URL
+        ));
+    }
+
+    #[tokio::test]
+    async fn client_executes_methods_base_url_headers_size_cap_and_timeout_over_loopback()
+    -> Result<()> {
+        let shutdown = ShutdownToken::new();
+        let server_shutdown = shutdown.clone();
+        let svc = service_fn(move |req: HttpRequest| {
+            let token = server_shutdown.clone();
+            async move {
+                match req.path() {
+                    "/slow" => {
+                        tokio::select! {
+                            () = tokio::time::sleep(Duration::from_secs(5)) => {}
+                            () = token.cancelled() => {}
+                        }
+                        Ok::<HttpResponse, ForgeError>(HttpResponse::text(StatusCode::OK, "late"))
+                    }
+                    "/large" => {
+                        let big = "A".repeat(4096);
+                        Ok(HttpResponse::text(StatusCode::OK, big))
+                    }
+                    _ => {
+                        let payload = EchoPayload {
+                            method: req.method().as_str().to_owned(),
+                            path: req.uri().to_string(),
+                            body: req.body_text().unwrap_or_default().to_owned(),
+                            auth: req.header("authorization").map(ToOwned::to_owned),
+                            custom: req.header("x-default").map(ToOwned::to_owned),
+                        };
+                        if *req.method() == Method::HEAD {
+                            Ok(HttpResponse::new(StatusCode::NO_CONTENT)
+                                .try_with_header("x-head-ok", "true")?)
+                        } else {
+                            HttpResponse::json(StatusCode::OK, &payload)
+                        }
+                    }
+                }
+            }
+        });
+
+        let server = HttpServer::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
+        let addr = server.local_addr();
+        let handle = server.spawn(svc, shutdown);
+
+        let client = ForgeHttpClient::new(
+            HttpClientConfig::new()
+                .with_base_url(format!("http://{addr}"))
+                .with_default_header("x-default", "from-config")
+                .with_max_response_bytes(1024),
+        )?;
+
+        // GET with relative path resolved via base_url
+        let get_resp = client
+            .get("/echo?k=1")
+            .bearer_auth("secret-tok")
+            .send()
+            .await?;
+        assert_eq!(get_resp.status(), 200);
+        assert!(get_resp.is_success());
+        let echoed: EchoPayload = get_resp.json()?;
+        assert_eq!(echoed.method, "GET");
+        assert_eq!(echoed.path, "/echo?k=1");
+        assert_eq!(echoed.auth.as_deref(), Some("Bearer secret-tok"));
+        assert_eq!(echoed.custom.as_deref(), Some("from-config"));
+
+        // POST JSON, PUT raw body, DELETE, HEAD
+        let post_resp = client
+            .post("/submit")
+            .json_body(&serde_json::json!({ "ok": true }))
+            .send()
+            .await?;
+        assert_eq!(post_resp.json::<EchoPayload>()?.method, "POST");
+
+        let put_resp = client.put("/item/1").body("updated").send().await?;
+        let put_echo: EchoPayload = put_resp.json()?;
+        assert_eq!(put_echo.method, "PUT");
+        assert_eq!(put_echo.body, "updated");
+
+        let del_resp = client.delete("/item/1").send().await?;
+        assert_eq!(del_resp.json::<EchoPayload>()?.method, "DELETE");
+
+        let head_resp = client.head("/ping").send().await?;
+        assert_eq!(head_resp.status(), 204);
+        assert_eq!(head_resp.header("x-head-ok"), Some("true"));
+        assert_eq!(head_resp.body_bytes(), b"");
+
+        // Header CRLF injection rejected before network I/O
+        let crlf_err = client
+            .get("/echo")
+            .header("x-bad", "val\r\nEvil: 1")
+            .send()
+            .await;
+        assert!(matches!(
+            crlf_err,
+            Err(ref e) if e.code() == ERR_HTTP_INVALID_HEADER
+        ));
+
+        // Oversized response rejected cleanly by max_response_bytes (1024 < 4096)
+        let large_err = client.get("/large").send().await;
+        assert!(matches!(
+            large_err,
+            Err(ref e) if e.code() == ERR_HTTP_CLIENT_RESPONSE_TOO_LARGE
+        ));
+
+        // Stalled handler rejected cleanly by per-request timeout
+        let slow_err = client
+            .get("/slow")
+            .timeout(Duration::from_millis(60))
+            .send()
+            .await;
+        assert!(matches!(
+            slow_err,
+            Err(ref e) if e.code() == ERR_HTTP_CLIENT_TIMEOUT
+        ));
+
+        handle.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn client_enforces_max_response_bytes_on_chunked_stream_without_content_length()
+    -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .map_err(|err| ForgeError::new(ERR_HTTP_CLIENT, "bind failed").with_source(err))?;
+        let addr = listener.local_addr().map_err(|err| {
+            ForgeError::new(ERR_HTTP_CLIENT, "local_addr failed").with_source(err)
+        })?;
+
+        let server_task = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut req_buf = [0_u8; 512];
+                let _ = socket.read(&mut req_buf).await;
+                let chunk = "B".repeat(256);
+                let header = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+                let _ = socket.write_all(header.as_bytes()).await;
+                for _ in 0..4 {
+                    let frame = format!("{:x}\r\n{chunk}\r\n", chunk.len());
+                    if socket.write_all(frame.as_bytes()).await.is_err() {
+                        break;
+                    }
+                }
+                let _ = socket.write_all(b"0\r\n\r\n").await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        // 4 * 256 = 1024 bytes streamed across chunks; cap at 500 bytes must reject mid-stream.
+        let client = ForgeHttpClient::new(HttpClientConfig::new().with_max_response_bytes(500))?;
+        let err = client.get(format!("http://{addr}/stream")).send().await;
+        assert!(matches!(
+            err,
+            Err(ref e) if e.code() == ERR_HTTP_CLIENT_RESPONSE_TOO_LARGE
+        ));
+
+        let _ = server_task.await;
+        Ok(())
+    }
 }
