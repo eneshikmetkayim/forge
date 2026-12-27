@@ -7,7 +7,8 @@ This file defines mandatory engineering, architectural, and workflow rules for a
 All work MUST respect the accepted Architecture Decision Records in `architecture/DECISIONS.md`:
 
 - **ADR-001 (Repository & GitHub):** Local `G:\Repos\forge` (ReFS Dev Drive), GitHub `eneshikmetkayim/forge` (currently Public; visibility transition recorded by ADR-006).
-- **ADR-002 (License):** Dual **MIT / Apache-2.0** (`LICENSE`, `LICENSE-MIT`, `LICENSE-APACHE`).
+- **ADR-002 (Historical License):** Original dual **MIT / Apache-2.0** grant. Superseded prospectively by ADR-007; it remains valid for historical versions already distributed under those terms.
+- **ADR-007 (Current License):** **PolyForm Noncommercial 1.0.0** (`LICENSE`, `docs/LICENSING.md`). FORGE is source-available, not OSI-approved open source. Noncommercial use and derivative projects are permitted under the license; commercial use of FORGE or FORGE-based products is not.
 - **ADR-003 (Reference Runtime & First Vertical Slice):** Target reference runtime is **`.NET 10 LTS`** with **ECMA-335 6th Edition** as the normative specification. Vertical slices `VS-001..VS-007` are verified via automated differential testing against `.NET 10 LTS`.
 - **ADR-004 (Windows 11 Native & Desktop UI Backend):** Use `windows-rs` (`0.101.x`) for Win32, COM, Direct2D, DirectWrite, DXGI, and Windows Composition. For the Phase 9 desktop UI framework, build a **custom Direct2D / DirectWrite rendering & Fluent 2 engine**. **DO NOT** introduce WinUI 3 or `windows-reactor`.
 - **ADR-005 (ForgeCLR Execution & JIT Backend):** Interpreter-first (Phase 0–6 correctness reference). For Phase 7+ native JIT, build a **custom Windows x64 JIT backend** (custom IR + custom x64 machine code emitter + precise GC stack maps + Windows x64 SEH via `RtlAddFunctionTable`). **DO NOT** introduce Cranelift.
