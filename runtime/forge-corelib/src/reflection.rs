@@ -1,14 +1,15 @@
-//! Runtime reflection intrinsics (`System.Type`, `System.Reflection.MemberInfo`,
-//! `MethodBase`, `MethodInfo`, `FieldInfo`, `PropertyInfo`) backed by
-//! [`forge_reflection::ReflectionRegistry`] and [`forge_gc::GcHeap`].
+//! Runtime reflection intrinsics (`System.Type`, `System.Activator`, `System.Attribute`,
+//! `System.Reflection.MemberInfo`, `MethodBase`, `MethodInfo`, `ConstructorInfo`,
+//! `FieldInfo`, `PropertyInfo`) backed by [`forge_reflection::ReflectionRegistry`] and
+//! [`forge_gc::GcHeap`].
 
 use forge_eh::BuiltInExceptionKind;
 use forge_foundation::{ForgeError, Result};
 use forge_gc::{ArrayElementKind, GcRef, HeapObject, ManagedValue, TypeId};
 use forge_metadata::{ElementType, MetadataToken, MethodSig};
-use forge_reflection::ReflectionRegistry;
+use forge_reflection::{ReflectedCustomAttribute, ReflectionRegistry};
 
-use crate::{CoreLibContext, CoreLibOutcome, CoreValue, collect_roots, require_arg};
+use crate::{ByRefTarget, CoreLibContext, CoreLibOutcome, CoreValue, collect_roots, require_arg};
 
 /// Returns the interned `System.Type` ([`HeapObject::RuntimeType`]) handle for `type_id`.
 ///
@@ -28,12 +29,12 @@ pub fn runtime_type_for_id(
     ctx.host.intern_runtime_type(ctx.heap, type_id, &full_name)
 }
 
-/// Dispatches static methods on `System.Type` (`GetTypeFromHandle`, `op_Equality`,
-/// `op_Inequality`).
+/// Dispatches static methods on `System.Type`, `System.Activator`, and `System.Attribute`.
 ///
 /// # Errors
 ///
 /// Returns a [`ForgeError`] if argument types mismatch or heap allocation fails.
+#[allow(clippy::too_many_lines)]
 pub fn dispatch_reflection_static(
     ctx: &mut CoreLibContext<'_>,
     reflection: &ReflectionRegistry,
@@ -43,6 +44,12 @@ pub fn dispatch_reflection_static(
     sig: &MethodSig,
     args: &[CoreValue],
 ) -> Result<CoreLibOutcome> {
+    if namespace == "System" && type_name == "Activator" {
+        return dispatch_activator_static(ctx, reflection, method_name, sig, args);
+    }
+    if namespace == "System" && type_name == "Attribute" {
+        return dispatch_attribute_static(ctx, reflection, method_name, sig, args);
+    }
     if namespace != "System" || type_name != "Type" {
         return Ok(CoreLibOutcome::NotHandled);
     }
@@ -104,8 +111,214 @@ pub fn dispatch_reflection_static(
     }
 }
 
+#[allow(clippy::too_many_lines)]
+fn dispatch_activator_static(
+    ctx: &mut CoreLibContext<'_>,
+    reflection: &ReflectionRegistry,
+    method_name: &str,
+    sig: &MethodSig,
+    args: &[CoreValue],
+) -> Result<CoreLibOutcome> {
+    if method_name != "CreateInstance" {
+        return Ok(CoreLibOutcome::NotHandled);
+    }
+    match sig.params.as_slice() {
+        [ElementType::Class(_)] => {
+            let CoreValue::ObjectRef(type_ref) = require_arg(args, 0)? else {
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::ArgumentNullException,
+                    "Value cannot be null. (Parameter 'type')",
+                ));
+            };
+            let (target_type, _) = ctx.heap.runtime_type_info(type_ref)?;
+            if let Some(ctor) = reflection.find_constructor(target_type, &[]) {
+                return Ok(CoreLibOutcome::InvokeReflectedConstructor {
+                    target_type,
+                    ctor_token: Some(ctor.token),
+                    args: Vec::new(),
+                });
+            }
+            if reflection
+                .get_by_type_id(target_type)
+                .is_some_and(|rt| rt.is_value_type)
+            {
+                return Ok(CoreLibOutcome::InvokeReflectedConstructor {
+                    target_type,
+                    ctor_token: None,
+                    args: Vec::new(),
+                });
+            }
+            Ok(CoreLibOutcome::throw_with_message(
+                BuiltInExceptionKind::MissingMethodException,
+                "Cannot dynamically create an instance of type without a parameterless constructor.",
+            ))
+        }
+        [ElementType::Class(_), ElementType::SzArray(_)] => {
+            let CoreValue::ObjectRef(type_ref) = require_arg(args, 0)? else {
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::ArgumentNullException,
+                    "Value cannot be null. (Parameter 'type')",
+                ));
+            };
+            let (target_type, _) = ctx.heap.runtime_type_info(type_ref)?;
+            let raw_elements = extract_object_array_elements(ctx, require_arg(args, 1)?)?;
+            if raw_elements.is_empty() {
+                if let Some(ctor) = reflection.find_constructor(target_type, &[]) {
+                    return Ok(CoreLibOutcome::InvokeReflectedConstructor {
+                        target_type,
+                        ctor_token: Some(ctor.token),
+                        args: Vec::new(),
+                    });
+                }
+                if reflection
+                    .get_by_type_id(target_type)
+                    .is_some_and(|rt| rt.is_value_type)
+                {
+                    return Ok(CoreLibOutcome::InvokeReflectedConstructor {
+                        target_type,
+                        ctor_token: None,
+                        args: Vec::new(),
+                    });
+                }
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::MissingMethodException,
+                    "Cannot dynamically create an instance of type without a matching constructor.",
+                ));
+            }
+
+            let ctors = reflection.public_constructors(target_type);
+            let mut matched_ctor = None;
+            for ctor in ctors {
+                if ctor.param_count != raw_elements.len() {
+                    continue;
+                }
+                let compatible = ctor
+                    .param_type_ids
+                    .iter()
+                    .zip(&raw_elements)
+                    .all(|(param_tid, elem)| is_managed_value_compatible(ctx, *elem, *param_tid));
+                if compatible {
+                    matched_ctor = Some(ctor.token);
+                    break;
+                }
+            }
+            let Some(ctor_token) = matched_ctor else {
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::MissingMethodException,
+                    "Constructor on target type not found.",
+                ));
+            };
+            let ctor_desc = ctx.types.method_descriptor(ctor_token).ok_or_else(|| {
+                ForgeError::runtime(546, format!("unknown constructor token {ctor_token}"))
+            })?;
+            let mut unboxed = Vec::with_capacity(raw_elements.len());
+            for (elem, param_ty) in raw_elements.iter().zip(&ctor_desc.signature.params) {
+                match unmarshal_reflected_arg(ctx, *elem, param_ty) {
+                    Ok(v) => unboxed.push(v),
+                    Err(outcome) => return Ok(outcome),
+                }
+            }
+            Ok(CoreLibOutcome::InvokeReflectedConstructor {
+                target_type,
+                ctor_token: Some(ctor_token),
+                args: unboxed,
+            })
+        }
+        _ => Ok(CoreLibOutcome::NotHandled),
+    }
+}
+
+fn dispatch_attribute_static(
+    ctx: &mut CoreLibContext<'_>,
+    reflection: &ReflectionRegistry,
+    method_name: &str,
+    sig: &MethodSig,
+    args: &[CoreValue],
+) -> Result<CoreLibOutcome> {
+    match (method_name, sig.params.as_slice()) {
+        ("IsDefined", [ElementType::Class(_), ElementType::Class(_)]) => {
+            let member = require_arg(args, 0)?;
+            let attr_ty = require_arg(args, 1)?;
+            let CoreValue::ObjectRef(member_ref) = member else {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentNullException,
+                ));
+            };
+            dispatch_member_is_defined(ctx, reflection, member_ref, attr_ty, true)
+        }
+        (
+            "IsDefined",
+            [
+                ElementType::Class(_),
+                ElementType::Class(_),
+                ElementType::Boolean,
+            ],
+        ) => {
+            let member = require_arg(args, 0)?;
+            let attr_ty = require_arg(args, 1)?;
+            let inherit = require_arg(args, 2)?.expect_i32("Attribute.IsDefined")? != 0;
+            let CoreValue::ObjectRef(member_ref) = member else {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentNullException,
+                ));
+            };
+            dispatch_member_is_defined(ctx, reflection, member_ref, attr_ty, inherit)
+        }
+        ("GetCustomAttributes", [ElementType::Class(_)]) => {
+            let CoreValue::ObjectRef(member_ref) = require_arg(args, 0)? else {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentNullException,
+                ));
+            };
+            dispatch_member_get_custom_attributes(ctx, reflection, member_ref, None, true)
+        }
+        ("GetCustomAttributes", [ElementType::Class(_), ElementType::Boolean]) => {
+            let CoreValue::ObjectRef(member_ref) = require_arg(args, 0)? else {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentNullException,
+                ));
+            };
+            let inherit = require_arg(args, 1)?.expect_i32("Attribute.GetCustomAttributes")? != 0;
+            dispatch_member_get_custom_attributes(ctx, reflection, member_ref, None, inherit)
+        }
+        ("GetCustomAttributes", [ElementType::Class(_), ElementType::Class(_)]) => {
+            let CoreValue::ObjectRef(member_ref) = require_arg(args, 0)? else {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentNullException,
+                ));
+            };
+            let attr_ty = require_arg(args, 1)?;
+            dispatch_member_get_custom_attributes(ctx, reflection, member_ref, Some(attr_ty), true)
+        }
+        (
+            "GetCustomAttributes",
+            [
+                ElementType::Class(_),
+                ElementType::Class(_),
+                ElementType::Boolean,
+            ],
+        ) => {
+            let CoreValue::ObjectRef(member_ref) = require_arg(args, 0)? else {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentNullException,
+                ));
+            };
+            let attr_ty = require_arg(args, 1)?;
+            let inherit = require_arg(args, 2)?.expect_i32("Attribute.GetCustomAttributes")? != 0;
+            dispatch_member_get_custom_attributes(
+                ctx,
+                reflection,
+                member_ref,
+                Some(attr_ty),
+                inherit,
+            )
+        }
+        _ => Ok(CoreLibOutcome::NotHandled),
+    }
+}
+
 /// Dispatches instance methods on `System.Type`, `System.Reflection.MemberInfo`,
-/// `MethodBase`, `MethodInfo`, `FieldInfo`, and `PropertyInfo`.
+/// `MethodBase`, `MethodInfo`, `ConstructorInfo`, `FieldInfo`, and `PropertyInfo`.
 ///
 /// # Errors
 ///
@@ -126,7 +339,13 @@ pub fn dispatch_reflection_instance(
         ("System", "Type")
             | (
                 "System.Reflection",
-                "MemberInfo" | "MethodBase" | "MethodInfo" | "FieldInfo" | "PropertyInfo"
+                "MemberInfo"
+                    | "MethodBase"
+                    | "MethodInfo"
+                    | "ConstructorInfo"
+                    | "FieldInfo"
+                    | "PropertyInfo"
+                    | "ICustomAttributeProvider"
             )
     );
     if !is_reflection_type {
@@ -161,6 +380,7 @@ pub fn dispatch_reflection_instance(
                         ForgeError::runtime(546, format!("unknown reflected TypeId {type_id}"))
                     })?,
                 HeapObject::MethodInfo { name, .. }
+                | HeapObject::ConstructorInfo { name, .. }
                 | HeapObject::FieldInfo { name, .. }
                 | HeapObject::PropertyInfo { name, .. } => name.clone(),
                 other => {
@@ -246,6 +466,7 @@ pub fn dispatch_reflection_instance(
         ("get_DeclaringType", []) => {
             let declaring = match ctx.heap.get(recv_ref)? {
                 HeapObject::MethodInfo { declaring_type, .. }
+                | HeapObject::ConstructorInfo { declaring_type, .. }
                 | HeapObject::FieldInfo { declaring_type, .. }
                 | HeapObject::PropertyInfo { declaring_type, .. } => *declaring_type,
                 _ => return Ok(CoreLibOutcome::Returned(Some(CoreValue::Null))),
@@ -253,6 +474,124 @@ pub fn dispatch_reflection_instance(
             ctx.maybe_gc(&[recv_ref])?;
             let rt_ref = runtime_type_for_id(ctx, reflection, declaring)?;
             Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(rt_ref))))
+        }
+        ("get_IsStatic", []) => {
+            let is_static = match ctx.heap.get(recv_ref)? {
+                HeapObject::FieldInfo {
+                    declaring_type,
+                    name,
+                    ..
+                } => reflection
+                    .find_field(*declaring_type, name, ctx.types)
+                    .is_some_and(|f| f.is_static),
+                HeapObject::MethodInfo {
+                    declaring_type,
+                    method_token,
+                    ..
+                }
+                | HeapObject::ConstructorInfo {
+                    declaring_type,
+                    method_token,
+                    ..
+                } => {
+                    let tok = MetadataToken::from_raw(*method_token);
+                    reflection
+                        .get_by_type_id(*declaring_type)
+                        .and_then(|rt| rt.methods.iter().find(|m| m.token == tok))
+                        .is_some_and(|m| m.is_static)
+                }
+                _ => false,
+            };
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(i32::from(
+                is_static,
+            )))))
+        }
+        ("get_IsPublic", []) => {
+            let is_public = match ctx.heap.get(recv_ref)? {
+                HeapObject::FieldInfo {
+                    declaring_type,
+                    name,
+                    ..
+                } => reflection
+                    .find_field(*declaring_type, name, ctx.types)
+                    .is_some_and(|f| f.is_public),
+                HeapObject::MethodInfo {
+                    declaring_type,
+                    method_token,
+                    ..
+                }
+                | HeapObject::ConstructorInfo {
+                    declaring_type,
+                    method_token,
+                    ..
+                } => {
+                    let tok = MetadataToken::from_raw(*method_token);
+                    reflection
+                        .get_by_type_id(*declaring_type)
+                        .and_then(|rt| rt.methods.iter().find(|m| m.token == tok))
+                        .is_some_and(|m| m.is_public)
+                }
+                _ => false,
+            };
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(i32::from(
+                is_public,
+            )))))
+        }
+        ("get_IsConstructor", []) => {
+            let is_ctor = matches!(ctx.heap.get(recv_ref)?, HeapObject::ConstructorInfo { .. });
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(i32::from(
+                is_ctor,
+            )))))
+        }
+        ("get_FieldType", []) => {
+            let (declaring_type, field_name) = {
+                let (ty, _, name) = ctx.heap.field_info(recv_ref)?;
+                (ty, name.to_owned())
+            };
+            let field_ty = reflection
+                .find_field(declaring_type, &field_name, ctx.types)
+                .and_then(|f| f.field_type_id)
+                .unwrap_or(TypeId::OBJECT);
+            ctx.maybe_gc(&[recv_ref])?;
+            let rt_ref = runtime_type_for_id(ctx, reflection, field_ty)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(rt_ref))))
+        }
+        ("get_PropertyType", []) => {
+            let (declaring_type, prop_name) = {
+                let (ty, name) = ctx.heap.property_info(recv_ref)?;
+                (ty, name.to_owned())
+            };
+            let prop_ty = reflection
+                .find_property(declaring_type, &prop_name, ctx.types)
+                .and_then(|p| p.property_type_id)
+                .unwrap_or(TypeId::OBJECT);
+            ctx.maybe_gc(&[recv_ref])?;
+            let rt_ref = runtime_type_for_id(ctx, reflection, prop_ty)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(rt_ref))))
+        }
+        ("get_CanRead", []) => {
+            let (declaring_type, prop_name) = {
+                let (ty, name) = ctx.heap.property_info(recv_ref)?;
+                (ty, name.to_owned())
+            };
+            let can = reflection
+                .find_property(declaring_type, &prop_name, ctx.types)
+                .is_some_and(|p| p.getter_token.is_some());
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(i32::from(
+                can,
+            )))))
+        }
+        ("get_CanWrite", []) => {
+            let (declaring_type, prop_name) = {
+                let (ty, name) = ctx.heap.property_info(recv_ref)?;
+                (ty, name.to_owned())
+            };
+            let can = reflection
+                .find_property(declaring_type, &prop_name, ctx.types)
+                .is_some_and(|p| p.setter_token.is_some());
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(i32::from(
+                can,
+            )))))
         }
         ("GetMethod", [ElementType::String]) => {
             let (type_id, _) = ctx.heap.runtime_type_info(recv_ref)?;
@@ -306,17 +645,79 @@ pub fn dispatch_reflection_instance(
                 .alloc_array_with_elements(ArrayElementKind::Object(TypeId::METHOD_INFO), elems)?;
             Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(arr))))
         }
+        ("GetConstructors", []) => {
+            let (type_id, _) = ctx.heap.runtime_type_info(recv_ref)?;
+            let ctors: Vec<(u32, String)> = reflection
+                .public_constructors(type_id)
+                .into_iter()
+                .map(|c| (c.token.raw(), c.name.clone()))
+                .collect();
+            ctx.maybe_gc(&[recv_ref])?;
+            let mut elems = Vec::with_capacity(ctors.len());
+            for (tok_raw, name) in ctors {
+                let ci = ctx.heap.alloc_constructor_info(type_id, tok_raw, name)?;
+                elems.push(ManagedValue::Object(ci));
+            }
+            let arr = ctx.heap.alloc_array_with_elements(
+                ArrayElementKind::Object(TypeId::CONSTRUCTOR_INFO),
+                elems,
+            )?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(arr))))
+        }
+        ("GetConstructor", [ElementType::SzArray(_)]) => {
+            let (type_id, _) = ctx.heap.runtime_type_info(recv_ref)?;
+            let CoreValue::ObjectRef(types_arr_ref) = require_arg(args, 0)? else {
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::ArgumentNullException,
+                    "Value cannot be null. (Parameter 'types')",
+                ));
+            };
+            let raw_elems = match ctx.heap.get(types_arr_ref)? {
+                HeapObject::Array { elements, .. } => elements.clone(),
+                other => {
+                    return Err(ForgeError::runtime(
+                        506,
+                        format!(
+                            "Type.GetConstructor expected Type[], found {}",
+                            other.runtime_type_id()
+                        ),
+                    ));
+                }
+            };
+            let mut param_type_ids = Vec::with_capacity(raw_elems.len());
+            for elem in raw_elems {
+                let ManagedValue::Object(tr) = elem else {
+                    return Ok(CoreLibOutcome::throw_with_message(
+                        BuiltInExceptionKind::ArgumentNullException,
+                        "Type array element cannot be null.",
+                    ));
+                };
+                let (tid, _) = ctx.heap.runtime_type_info(tr)?;
+                param_type_ids.push(tid);
+            }
+            let Some(found) = reflection.find_constructor(type_id, &param_type_ids) else {
+                return Ok(CoreLibOutcome::Returned(Some(CoreValue::Null)));
+            };
+            let tok_raw = found.token.raw();
+            let ctor_name = found.name.clone();
+            let roots = collect_roots(Some(receiver), args);
+            ctx.maybe_gc(&roots)?;
+            let ci_ref = ctx
+                .heap
+                .alloc_constructor_info(type_id, tok_raw, ctor_name)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(ci_ref))))
+        }
         ("GetProperties", []) => {
             let (type_id, _) = ctx.heap.runtime_type_info(recv_ref)?;
-            let props: Vec<String> = reflection
+            let props: Vec<(TypeId, String)> = reflection
                 .public_properties(type_id, ctx.types)
                 .into_iter()
-                .map(|p| p.name.clone())
+                .map(|p| (p.declaring_type, p.name.clone()))
                 .collect();
             ctx.maybe_gc(&[recv_ref])?;
             let mut elems = Vec::with_capacity(props.len());
-            for name in props {
-                let pi = ctx.heap.alloc_property_info(type_id, name)?;
+            for (declaring, name) in props {
+                let pi = ctx.heap.alloc_property_info(declaring, name)?;
                 elems.push(ManagedValue::Object(pi));
             }
             let arr = ctx.heap.alloc_array_with_elements(
@@ -346,23 +747,24 @@ pub fn dispatch_reflection_instance(
             let Some(found) = reflection.find_property(type_id, &target_name, ctx.types) else {
                 return Ok(CoreLibOutcome::Returned(Some(CoreValue::Null)));
             };
+            let declaring = found.declaring_type;
             let prop_name = found.name.clone();
             let roots = collect_roots(Some(receiver), args);
             ctx.maybe_gc(&roots)?;
-            let pi_ref = ctx.heap.alloc_property_info(type_id, prop_name)?;
+            let pi_ref = ctx.heap.alloc_property_info(declaring, prop_name)?;
             Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(pi_ref))))
         }
         ("GetFields", []) => {
             let (type_id, _) = ctx.heap.runtime_type_info(recv_ref)?;
-            let fields: Vec<(usize, String)> = reflection
+            let fields: Vec<(TypeId, usize, String)> = reflection
                 .public_fields(type_id, ctx.types)
                 .into_iter()
-                .map(|f| (f.slot, f.name.clone()))
+                .map(|f| (f.declaring_type, f.slot, f.name.clone()))
                 .collect();
             ctx.maybe_gc(&[recv_ref])?;
             let mut elems = Vec::with_capacity(fields.len());
-            for (slot, name) in fields {
-                let fi = ctx.heap.alloc_field_info(type_id, slot, name)?;
+            for (declaring, slot, name) in fields {
+                let fi = ctx.heap.alloc_field_info(declaring, slot, name)?;
                 elems.push(ManagedValue::Object(fi));
             }
             let arr = ctx
@@ -391,28 +793,306 @@ pub fn dispatch_reflection_instance(
             let Some(found) = reflection.find_field(type_id, &target_name, ctx.types) else {
                 return Ok(CoreLibOutcome::Returned(Some(CoreValue::Null)));
             };
+            let declaring = found.declaring_type;
             let slot = found.slot;
             let field_name = found.name.clone();
             let roots = collect_roots(Some(receiver), args);
             ctx.maybe_gc(&roots)?;
-            let fi_ref = ctx.heap.alloc_field_info(type_id, slot, field_name)?;
+            let fi_ref = ctx.heap.alloc_field_info(declaring, slot, field_name)?;
             Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(fi_ref))))
+        }
+        ("Invoke", [ElementType::SzArray(_)])
+            if matches!(ctx.heap.get(recv_ref)?, HeapObject::ConstructorInfo { .. }) =>
+        {
+            dispatch_constructor_invoke(ctx, recv_ref, args)
         }
         ("Invoke", [ElementType::Object, ElementType::SzArray(_)]) => {
             dispatch_method_base_invoke(ctx, recv_ref, args)
         }
-        ("GetValue", [ElementType::Object])
+        ("GetValue", [ElementType::Object] | [ElementType::Object, ElementType::SzArray(_)])
             if matches!(ctx.heap.get(recv_ref)?, HeapObject::PropertyInfo { .. }) =>
         {
             dispatch_property_get_value(ctx, reflection, recv_ref, args)
         }
+        (
+            "SetValue",
+            [ElementType::Object, ElementType::Object]
+            | [
+                ElementType::Object,
+                ElementType::Object,
+                ElementType::SzArray(_),
+            ],
+        ) if matches!(ctx.heap.get(recv_ref)?, HeapObject::PropertyInfo { .. }) => {
+            dispatch_property_set_value(ctx, reflection, recv_ref, args)
+        }
         ("GetValue", [ElementType::Object])
             if matches!(ctx.heap.get(recv_ref)?, HeapObject::FieldInfo { .. }) =>
         {
-            dispatch_field_get_value(ctx, recv_ref, args)
+            dispatch_field_get_value(ctx, reflection, recv_ref, args)
+        }
+        ("SetValue", [ElementType::Object, ElementType::Object])
+            if matches!(ctx.heap.get(recv_ref)?, HeapObject::FieldInfo { .. }) =>
+        {
+            dispatch_field_set_value(ctx, reflection, recv_ref, args)
+        }
+        ("IsDefined", [ElementType::Class(_), ElementType::Boolean]) => {
+            let attr_ty = require_arg(args, 0)?;
+            let inherit = require_arg(args, 1)?.expect_i32("MemberInfo.IsDefined")? != 0;
+            dispatch_member_is_defined(ctx, reflection, recv_ref, attr_ty, inherit)
+        }
+        ("GetCustomAttributes", [ElementType::Boolean]) => {
+            let inherit = require_arg(args, 0)?.expect_i32("MemberInfo.GetCustomAttributes")? != 0;
+            dispatch_member_get_custom_attributes(ctx, reflection, recv_ref, None, inherit)
+        }
+        ("GetCustomAttributes", [ElementType::Class(_), ElementType::Boolean]) => {
+            let attr_ty = require_arg(args, 0)?;
+            let inherit = require_arg(args, 1)?.expect_i32("MemberInfo.GetCustomAttributes")? != 0;
+            dispatch_member_get_custom_attributes(ctx, reflection, recv_ref, Some(attr_ty), inherit)
         }
         _ => Ok(CoreLibOutcome::NotHandled),
     }
+}
+
+fn collect_member_custom_attributes<'a>(
+    ctx: &CoreLibContext<'_>,
+    reflection: &'a ReflectionRegistry,
+    member_ref: GcRef,
+    inherit: bool,
+) -> Result<Vec<&'a ReflectedCustomAttribute>> {
+    match ctx.heap.get(member_ref)? {
+        HeapObject::RuntimeType { type_id, .. } => {
+            Ok(reflection.type_custom_attributes(*type_id, inherit, ctx.types))
+        }
+        HeapObject::MethodInfo {
+            declaring_type,
+            method_token,
+            ..
+        }
+        | HeapObject::ConstructorInfo {
+            declaring_type,
+            method_token,
+            ..
+        } => Ok(reflection
+            .method_custom_attributes(*declaring_type, MetadataToken::from_raw(*method_token))
+            .iter()
+            .collect()),
+        HeapObject::FieldInfo {
+            declaring_type,
+            name,
+            ..
+        } => Ok(reflection
+            .field_custom_attributes(*declaring_type, name, ctx.types)
+            .iter()
+            .collect()),
+        HeapObject::PropertyInfo {
+            declaring_type,
+            name,
+            ..
+        } => Ok(reflection
+            .property_custom_attributes(*declaring_type, name, ctx.types)
+            .iter()
+            .collect()),
+        other => Err(ForgeError::runtime(
+            506,
+            format!(
+                "expected reflection MemberInfo, found {}",
+                other.runtime_type_id()
+            ),
+        )),
+    }
+}
+
+fn dispatch_member_is_defined(
+    ctx: &CoreLibContext<'_>,
+    reflection: &ReflectionRegistry,
+    member_ref: GcRef,
+    attr_type_val: CoreValue,
+    inherit: bool,
+) -> Result<CoreLibOutcome> {
+    let CoreValue::ObjectRef(attr_type_ref) = attr_type_val else {
+        return Ok(CoreLibOutcome::throw_with_message(
+            BuiltInExceptionKind::ArgumentNullException,
+            "Value cannot be null. (Parameter 'attributeType')",
+        ));
+    };
+    let (filter_tid, filter_name) = ctx.heap.runtime_type_info(attr_type_ref)?;
+    let attrs = collect_member_custom_attributes(ctx, reflection, member_ref, inherit)?;
+    let found = attrs.iter().any(|a| {
+        a.attribute_type_id
+            .is_some_and(|tid| ctx.types.is_subtype_of(tid, filter_tid))
+            || a.attribute_type_name == filter_name
+    });
+    Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(i32::from(
+        found,
+    )))))
+}
+
+fn dispatch_member_get_custom_attributes(
+    ctx: &mut CoreLibContext<'_>,
+    reflection: &ReflectionRegistry,
+    member_ref: GcRef,
+    attr_type_filter: Option<CoreValue>,
+    inherit: bool,
+) -> Result<CoreLibOutcome> {
+    let filter = match attr_type_filter {
+        Some(CoreValue::ObjectRef(tr)) => {
+            let (tid, name) = ctx.heap.runtime_type_info(tr)?;
+            Some((tid, name.to_owned()))
+        }
+        Some(CoreValue::Null) => {
+            return Ok(CoreLibOutcome::throw_with_message(
+                BuiltInExceptionKind::ArgumentNullException,
+                "Value cannot be null. (Parameter 'attributeType')",
+            ));
+        }
+        Some(other) => {
+            return Err(ForgeError::runtime(
+                509,
+                format!("GetCustomAttributes expected System.Type, found {other}"),
+            ));
+        }
+        None => None,
+    };
+
+    let all = collect_member_custom_attributes(ctx, reflection, member_ref, inherit)?;
+    let matched: Vec<ReflectedCustomAttribute> = all
+        .into_iter()
+        .filter(|a| {
+            // Only instantiate attributes whose class & constructor are defined in the loaded
+            // assembly (skipping compiler-internal BCL metadata attributes when unfiltered).
+            if a.attribute_type_id.is_none() || a.ctor_token.is_none() {
+                return false;
+            }
+            match &filter {
+                Some((filter_tid, filter_name)) => {
+                    a.attribute_type_id
+                        .is_some_and(|tid| ctx.types.is_subtype_of(tid, *filter_tid))
+                        || a.attribute_type_name == *filter_name
+                }
+                None => true,
+            }
+        })
+        .cloned()
+        .collect();
+
+    if matched.is_empty() {
+        ctx.maybe_gc(&[member_ref])?;
+        let arr = ctx
+            .heap
+            .alloc_array(ArrayElementKind::Object(TypeId::OBJECT), 0)?;
+        return Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(arr))));
+    }
+
+    Ok(CoreLibOutcome::BuildCustomAttributes {
+        attributes: matched,
+    })
+}
+
+fn extract_object_array_elements(
+    ctx: &CoreLibContext<'_>,
+    params_arr: CoreValue,
+) -> Result<Vec<ManagedValue>> {
+    match params_arr {
+        CoreValue::Null => Ok(Vec::new()),
+        CoreValue::ObjectRef(arr_ref) => match ctx.heap.get(arr_ref)? {
+            HeapObject::Array { elements, .. } => Ok(elements.clone()),
+            other => Err(ForgeError::runtime(
+                506,
+                format!(
+                    "expected object[] parameters array, found {}",
+                    other.runtime_type_id()
+                ),
+            )),
+        },
+        other => Err(ForgeError::runtime(
+            509,
+            format!("expected object[] parameters, found {other}"),
+        )),
+    }
+}
+
+fn is_managed_value_compatible(
+    ctx: &CoreLibContext<'_>,
+    elem: ManagedValue,
+    expected_tid: Option<TypeId>,
+) -> bool {
+    let Some(target) = expected_tid else {
+        return true;
+    };
+    if target == TypeId::OBJECT {
+        return true;
+    }
+    match elem {
+        ManagedValue::Null => !matches!(
+            target,
+            TypeId::BOOLEAN
+                | TypeId::CHAR
+                | TypeId::SBYTE
+                | TypeId::BYTE
+                | TypeId::INT16
+                | TypeId::UINT16
+                | TypeId::INT32
+                | TypeId::UINT32
+                | TypeId::INT64
+                | TypeId::UINT64
+                | TypeId::SINGLE
+                | TypeId::DOUBLE
+        ),
+        ManagedValue::Bool(_) => target == TypeId::BOOLEAN,
+        ManagedValue::I32(_) => matches!(
+            target,
+            TypeId::INT32
+                | TypeId::UINT32
+                | TypeId::INT16
+                | TypeId::UINT16
+                | TypeId::SBYTE
+                | TypeId::BYTE
+                | TypeId::CHAR
+                | TypeId::BOOLEAN
+        ),
+        ManagedValue::I64(_) => matches!(target, TypeId::INT64 | TypeId::UINT64),
+        ManagedValue::F32(_) => target == TypeId::SINGLE,
+        ManagedValue::F64(_) => target == TypeId::DOUBLE,
+        ManagedValue::Object(r) => match ctx.heap.get(r) {
+            Ok(HeapObject::Boxed { type_id, .. }) => ctx.types.is_subtype_of(*type_id, target),
+            Ok(other) => ctx.types.is_assignable_to(other.runtime_type_id(), target),
+            Err(_) => false,
+        },
+    }
+}
+
+fn dispatch_constructor_invoke(
+    ctx: &mut CoreLibContext<'_>,
+    ctor_info_ref: GcRef,
+    args: &[CoreValue],
+) -> Result<CoreLibOutcome> {
+    let (declaring_type, method_token_raw, _) = ctx.heap.constructor_info(ctor_info_ref)?;
+    let ctor_token = MetadataToken::from_raw(method_token_raw);
+    let ctor_desc = ctx.types.method_descriptor(ctor_token).ok_or_else(|| {
+        ForgeError::runtime(
+            546,
+            format!("ConstructorInfo references unknown MethodDef token {ctor_token}"),
+        )
+    })?;
+    let raw_elements = extract_object_array_elements(ctx, require_arg(args, 0)?)?;
+    if raw_elements.len() != ctor_desc.signature.params.len() {
+        return Ok(CoreLibOutcome::throw_with_message(
+            BuiltInExceptionKind::ArgumentException,
+            "Parameter count mismatch.",
+        ));
+    }
+    let mut unboxed_args = Vec::with_capacity(raw_elements.len());
+    for (elem, param_ty) in raw_elements.iter().zip(&ctor_desc.signature.params) {
+        match unmarshal_reflected_arg(ctx, *elem, param_ty) {
+            Ok(v) => unboxed_args.push(v),
+            Err(outcome) => return Ok(outcome),
+        }
+    }
+    Ok(CoreLibOutcome::InvokeReflectedConstructor {
+        target_type: declaring_type,
+        ctor_token: Some(ctor_token),
+        args: unboxed_args,
+    })
 }
 
 fn dispatch_method_base_invoke(
@@ -452,28 +1132,7 @@ fn dispatch_method_base_invoke(
         None
     };
 
-    let raw_elements: Vec<ManagedValue> = match params_arr {
-        CoreValue::Null => Vec::new(),
-        CoreValue::ObjectRef(arr_ref) => match ctx.heap.get(arr_ref)? {
-            HeapObject::Array { elements, .. } => elements.clone(),
-            other => {
-                return Err(ForgeError::runtime(
-                    506,
-                    format!(
-                        "MethodBase.Invoke parameters argument is not an array ({})",
-                        other.runtime_type_id()
-                    ),
-                ));
-            }
-        },
-        other => {
-            return Err(ForgeError::runtime(
-                509,
-                format!("MethodBase.Invoke expected object[] parameters, found {other}"),
-            ));
-        }
-    };
-
+    let raw_elements = extract_object_array_elements(ctx, params_arr)?;
     if raw_elements.len() != method_desc.signature.params.len() {
         return Ok(CoreLibOutcome::throw_with_message(
             BuiltInExceptionKind::ArgumentException,
@@ -542,6 +1201,11 @@ fn unmarshal_reflected_arg(
             }),
             other => Ok(CoreValue::from_managed(other)),
         }
+    } else if matches!(param_ty, ElementType::ValueType(_))
+        && let ManagedValue::Object(boxed_ref) = elem
+        && let Ok((_, inner)) = ctx.heap.get_boxed(boxed_ref)
+    {
+        Ok(CoreValue::from_managed(inner))
     } else {
         Ok(CoreValue::from_managed(elem))
     }
@@ -601,38 +1265,86 @@ fn dispatch_property_get_value(
     ))
 }
 
-fn dispatch_field_get_value(
+fn dispatch_property_set_value(
     ctx: &mut CoreLibContext<'_>,
-    field_info_ref: GcRef,
+    reflection: &ReflectionRegistry,
+    prop_info_ref: GcRef,
     args: &[CoreValue],
 ) -> Result<CoreLibOutcome> {
-    let (declaring_type, field_slot, _) = ctx.heap.field_info(field_info_ref)?;
-    let target = require_arg(args, 0)?;
-    let obj_ref = match target {
-        CoreValue::ObjectRef(r) => r,
-        CoreValue::Null => {
-            return Ok(CoreLibOutcome::throw_with_message(
-                BuiltInExceptionKind::InvalidOperationException,
-                "Non-static field requires a target.",
-            ));
-        }
-        other => {
-            return Err(ForgeError::runtime(
-                509,
-                format!("FieldInfo.GetValue expected object target, found {other}"),
-            ));
-        }
+    let (declaring_type, prop_name) = {
+        let (ty, name) = ctx.heap.property_info(prop_info_ref)?;
+        (ty, name.to_owned())
     };
-    let field_ty = ctx
-        .types
-        .get(declaring_type)?
-        .instance_fields
-        .get(field_slot)
-        .ok_or_else(|| ForgeError::runtime(507, "FieldInfo slot out of bounds"))?
-        .field_type
-        .clone();
-    let mv = ctx.heap.get_field(obj_ref, field_slot)?;
-    let box_ty = match field_ty {
+    let Some(prop) = reflection.find_property(declaring_type, &prop_name, ctx.types) else {
+        return Ok(CoreLibOutcome::throw_with_message(
+            BuiltInExceptionKind::ArgumentException,
+            format!("Property '{prop_name}' was not found."),
+        ));
+    };
+
+    let target = require_arg(args, 0)?;
+    let value_arg = require_arg(args, 1)?;
+    if let Some(setter_tok) = prop.setter_token
+        && let Some(setter_desc) = ctx.types.method_descriptor(setter_tok)
+    {
+        let receiver = if setter_desc.signature.has_this {
+            match target {
+                CoreValue::ObjectRef(r) => Some(r),
+                CoreValue::Null => {
+                    return Ok(CoreLibOutcome::throw_with_message(
+                        BuiltInExceptionKind::InvalidOperationException,
+                        "Non-static property requires a target.",
+                    ));
+                }
+                other => {
+                    return Err(ForgeError::runtime(
+                        509,
+                        format!("PropertyInfo.SetValue expected object target, found {other}"),
+                    ));
+                }
+            }
+        } else {
+            None
+        };
+        let Some(param_ty) = setter_desc.signature.params.last() else {
+            return Ok(CoreLibOutcome::throw_with_message(
+                BuiltInExceptionKind::ArgumentException,
+                format!("Property '{prop_name}' setter has invalid signature."),
+            ));
+        };
+        let mv = match value_arg {
+            CoreValue::Null => ManagedValue::Null,
+            CoreValue::ObjectRef(r) => ManagedValue::Object(r),
+            CoreValue::I32(v) => ManagedValue::I32(v),
+            CoreValue::I64(v) => ManagedValue::I64(v),
+            CoreValue::F32(b) => ManagedValue::F32(b),
+            CoreValue::F64(b) => ManagedValue::F64(b),
+            other @ CoreValue::ByRef(_) => {
+                return Err(ForgeError::runtime(
+                    509,
+                    format!("PropertyInfo.SetValue invalid value {other}"),
+                ));
+            }
+        };
+        let unboxed = match unmarshal_reflected_arg(ctx, mv, param_ty) {
+            Ok(v) => v,
+            Err(outcome) => return Ok(outcome),
+        };
+        return Ok(CoreLibOutcome::InvokeReflectedVoidMethod {
+            method_token: setter_tok,
+            receiver,
+            args: vec![unboxed],
+        });
+    }
+
+    Ok(CoreLibOutcome::throw_with_message(
+        BuiltInExceptionKind::ArgumentException,
+        format!("Property '{prop_name}' has no setter."),
+    ))
+}
+
+fn box_type_for_element_type(ty: &ElementType) -> Option<TypeId> {
+    match ty {
         ElementType::Boolean => Some(TypeId::BOOLEAN),
         ElementType::Char => Some(TypeId::CHAR),
         ElementType::I1 => Some(TypeId::SBYTE),
@@ -643,15 +1355,157 @@ fn dispatch_field_get_value(
         ElementType::U4 => Some(TypeId::UINT32),
         ElementType::I8 => Some(TypeId::INT64),
         ElementType::U8 => Some(TypeId::UINT64),
+        ElementType::R4 => Some(TypeId::SINGLE),
+        ElementType::R8 => Some(TypeId::DOUBLE),
         ElementType::IntPtr => Some(TypeId::INT_PTR),
         ElementType::UIntPtr => Some(TypeId::UINT_PTR),
         _ => None,
+    }
+}
+
+fn dispatch_field_get_value(
+    ctx: &mut CoreLibContext<'_>,
+    reflection: &ReflectionRegistry,
+    field_info_ref: GcRef,
+    args: &[CoreValue],
+) -> Result<CoreLibOutcome> {
+    let (declaring_type, field_slot, field_name) = {
+        let (ty, slot, name) = ctx.heap.field_info(field_info_ref)?;
+        (ty, slot, name.to_owned())
     };
-    if let Some(bt) = box_ty {
-        ctx.maybe_gc(&[field_info_ref, obj_ref])?;
+    let is_static = reflection
+        .find_field(declaring_type, &field_name, ctx.types)
+        .is_some_and(|f| f.is_static);
+
+    let (field_ty, mv, roots) = if is_static {
+        let field_ty = ctx
+            .types
+            .get(declaring_type)?
+            .static_fields
+            .get(field_slot)
+            .ok_or_else(|| ForgeError::runtime(507, "static FieldInfo slot out of bounds"))?
+            .field_type
+            .clone();
+        let cv = ctx.load_byref(ByRefTarget::StaticField(declaring_type, field_slot))?;
+        let mv = cv.into_managed(&field_ty)?;
+        (field_ty, mv, vec![field_info_ref])
+    } else {
+        let target = require_arg(args, 0)?;
+        let obj_ref = match target {
+            CoreValue::ObjectRef(r) => r,
+            CoreValue::Null => {
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::InvalidOperationException,
+                    "Non-static field requires a target.",
+                ));
+            }
+            other => {
+                return Err(ForgeError::runtime(
+                    509,
+                    format!("FieldInfo.GetValue expected object target, found {other}"),
+                ));
+            }
+        };
+        let field_ty = ctx
+            .types
+            .get(declaring_type)?
+            .instance_fields
+            .get(field_slot)
+            .ok_or_else(|| ForgeError::runtime(507, "FieldInfo slot out of bounds"))?
+            .field_type
+            .clone();
+        let mv = ctx.heap.get_field(obj_ref, field_slot)?;
+        (field_ty, mv, vec![field_info_ref, obj_ref])
+    };
+
+    if let Some(bt) = box_type_for_element_type(&field_ty) {
+        ctx.maybe_gc(&roots)?;
         let boxed = ctx.heap.alloc_boxed(bt, mv)?;
         Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(boxed))))
     } else {
         Ok(CoreLibOutcome::Returned(Some(CoreValue::from_managed(mv))))
+    }
+}
+
+fn dispatch_field_set_value(
+    ctx: &mut CoreLibContext<'_>,
+    reflection: &ReflectionRegistry,
+    field_info_ref: GcRef,
+    args: &[CoreValue],
+) -> Result<CoreLibOutcome> {
+    let (declaring_type, field_slot, field_name) = {
+        let (ty, slot, name) = ctx.heap.field_info(field_info_ref)?;
+        (ty, slot, name.to_owned())
+    };
+    let is_static = reflection
+        .find_field(declaring_type, &field_name, ctx.types)
+        .is_some_and(|f| f.is_static);
+
+    let target = require_arg(args, 0)?;
+    let value_arg = require_arg(args, 1)?;
+    let raw_mv = match value_arg {
+        CoreValue::Null => ManagedValue::Null,
+        CoreValue::ObjectRef(r) => ManagedValue::Object(r),
+        CoreValue::I32(v) => ManagedValue::I32(v),
+        CoreValue::I64(v) => ManagedValue::I64(v),
+        CoreValue::F32(b) => ManagedValue::F32(b),
+        CoreValue::F64(b) => ManagedValue::F64(b),
+        other @ CoreValue::ByRef(_) => {
+            return Err(ForgeError::runtime(
+                509,
+                format!("FieldInfo.SetValue invalid value {other}"),
+            ));
+        }
+    };
+
+    if is_static {
+        let field_ty = ctx
+            .types
+            .get(declaring_type)?
+            .static_fields
+            .get(field_slot)
+            .ok_or_else(|| ForgeError::runtime(507, "static FieldInfo slot out of bounds"))?
+            .field_type
+            .clone();
+        let unboxed = match unmarshal_reflected_arg(ctx, raw_mv, &field_ty) {
+            Ok(v) => v,
+            Err(outcome) => return Ok(outcome),
+        };
+        ctx.store_byref(
+            ByRefTarget::StaticField(declaring_type, field_slot),
+            unboxed,
+        )?;
+        Ok(CoreLibOutcome::Returned(None))
+    } else {
+        let obj_ref = match target {
+            CoreValue::ObjectRef(r) => r,
+            CoreValue::Null => {
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::InvalidOperationException,
+                    "Non-static field requires a target.",
+                ));
+            }
+            other => {
+                return Err(ForgeError::runtime(
+                    509,
+                    format!("FieldInfo.SetValue expected object target, found {other}"),
+                ));
+            }
+        };
+        let field_ty = ctx
+            .types
+            .get(declaring_type)?
+            .instance_fields
+            .get(field_slot)
+            .ok_or_else(|| ForgeError::runtime(507, "FieldInfo slot out of bounds"))?
+            .field_type
+            .clone();
+        let unboxed = match unmarshal_reflected_arg(ctx, raw_mv, &field_ty) {
+            Ok(v) => v,
+            Err(outcome) => return Ok(outcome),
+        };
+        let mv = unboxed.into_managed(&field_ty)?;
+        ctx.heap.set_field(obj_ref, field_slot, mv)?;
+        Ok(CoreLibOutcome::Returned(None))
     }
 }

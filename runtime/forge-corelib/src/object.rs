@@ -12,8 +12,10 @@ use crate::float::{format_f32_invariant, format_f64_invariant};
 use crate::guid::{format_guid, hash_guid};
 use crate::interpolated::format_enum_by_type_id;
 use crate::json::format_json_element_to_string;
+use crate::net::{format_ip_address, format_ip_endpoint, ip_addresses_equal, ip_endpoints_equal};
 use crate::nullable::format_nullable_inner;
 use crate::span::format_span_to_string;
+use crate::uri::uris_equal;
 use crate::{CoreLibContext, CoreLibOutcome, CoreValue, require_arg};
 
 /// Formats a boxed primitive [`ManagedValue`] according to `.NET 10` `ToString()` conventions.
@@ -108,8 +110,26 @@ pub fn default_object_to_string(ctx: &mut CoreLibContext<'_>, receiver: GcRef) -
             forge_gc::EncodingKind::Ascii => String::from("System.Text.ASCIIEncoding"),
         },
         HeapObject::MemoryStream { .. } => String::from("System.IO.MemoryStream"),
+        HeapObject::FileStream { .. } => String::from("System.IO.FileStream"),
+        HeapObject::NetworkStream { .. } => String::from("System.Net.Sockets.NetworkStream"),
+        HeapObject::BinaryWriter { .. } => String::from("System.IO.BinaryWriter"),
+        HeapObject::BinaryReader { .. } => String::from("System.IO.BinaryReader"),
         HeapObject::StreamWriter { .. } => String::from("System.IO.StreamWriter"),
         HeapObject::StreamReader { .. } => String::from("System.IO.StreamReader"),
+        HeapObject::Uri { display_string, .. } => display_string.clone(),
+        HeapObject::UriBuilder { .. } => String::from("System.UriBuilder"),
+        HeapObject::IpAddress { addr } => format_ip_address(*addr),
+        HeapObject::IpEndPoint { address, port } => {
+            let port_val = *port;
+            let addr_ref = *address;
+            if let Ok(HeapObject::IpAddress { addr }) = ctx.heap.get(addr_ref) {
+                format_ip_endpoint(*addr, port_val)
+            } else {
+                String::from("System.Net.IPEndPoint")
+            }
+        }
+        HeapObject::TcpListener { .. } => String::from("System.Net.Sockets.TcpListener"),
+        HeapObject::TcpClient { .. } => String::from("System.Net.Sockets.TcpClient"),
         HeapObject::Stopwatch { .. } => String::from("System.Diagnostics.Stopwatch"),
         HeapObject::Regex { pattern, .. } => pattern.clone(),
         HeapObject::RegexMatch { groups, .. } => {
@@ -178,6 +198,7 @@ pub fn default_object_to_string(ctx: &mut CoreLibContext<'_>, receiver: GcRef) -
         HeapObject::RuntimeType { full_name, .. } => full_name.clone(),
         HeapObject::JsonProperty { name, .. }
         | HeapObject::MethodInfo { name, .. }
+        | HeapObject::ConstructorInfo { name, .. }
         | HeapObject::FieldInfo { name, .. }
         | HeapObject::PropertyInfo { name, .. } => name.clone(),
         HeapObject::HttpClient { .. } => String::from("System.Net.Http.HttpClient"),
@@ -341,6 +362,13 @@ fn managed_values_equal_impl(
                 ) => t1 == t2,
                 (Ok(HeapObject::Guid { bytes: b1 }), Ok(HeapObject::Guid { bytes: b2 })) => {
                     b1 == b2
+                }
+                (Ok(HeapObject::Uri { .. }), Ok(HeapObject::Uri { .. })) => uris_equal(heap, a, b),
+                (Ok(HeapObject::IpAddress { .. }), Ok(HeapObject::IpAddress { .. })) => {
+                    ip_addresses_equal(heap, a, b)
+                }
+                (Ok(HeapObject::IpEndPoint { .. }), Ok(HeapObject::IpEndPoint { .. })) => {
+                    ip_endpoints_equal(heap, a, b)
                 }
                 (
                     Ok(HeapObject::Nullable {

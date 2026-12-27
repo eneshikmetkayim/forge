@@ -19,11 +19,12 @@
 //!    been dropped.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use forge_corelib::ByRefTarget;
+use forge_corelib::{ByRefTarget, NetworkStreamReadOp};
 use forge_foundation::{ForgeError, Result};
 use forge_gc::{GcRef, TypeId};
 use forge_metadata::{ElementType, MetadataToken};
@@ -145,6 +146,26 @@ pub(crate) enum BlockingAction {
         timeout_ms: Option<i32>,
         cts_ref: Option<GcRef>,
         returns_bool: bool,
+    },
+    /// Blocking `TcpListener.AcceptTcpClient()` executed outside Level 1 lock.
+    TcpAccept { listener_id: u64 },
+    /// Blocking `TcpClient..ctor(host, port)` or `TcpClient.Connect(...)` outside Level 1 lock.
+    TcpConnect {
+        /// `None` for `new TcpClient(host, port)`, `Some(r)` for `client.Connect(...)`.
+        client_ref: Option<GcRef>,
+        host: String,
+        port: u16,
+    },
+    /// Blocking `NetworkStream` / `BinaryWriter` / `StreamWriter` write outside Level 1 lock.
+    NetworkWrite {
+        stream_id: u64,
+        data: Vec<u8>,
+        close_stream_id: Option<u64>,
+    },
+    /// Blocking `NetworkStream` / `BinaryReader` / `StreamReader` read outside Level 1 lock.
+    NetworkRead {
+        stream_id: u64,
+        op: NetworkStreamReadOp,
     },
 }
 
@@ -300,12 +321,57 @@ pub(crate) struct ThreadRegistry {
     cts_linked_epochs: Mutex<HashMap<GcRef, Vec<Arc<SignalEpoch>>>>,
     active_timer_epochs: Mutex<HashMap<u64, Arc<SignalEpoch>>>,
     next_timer_id: Mutex<u64>,
+    next_socket_id: AtomicU64,
+    tcp_listeners: Mutex<HashMap<u64, Arc<TcpListener>>>,
+    tcp_streams: Mutex<HashMap<u64, Arc<TcpStream>>>,
     shutdown: AtomicBool,
 }
 
 impl ThreadRegistry {
     pub(crate) fn new() -> Self {
-        Self::default()
+        Self {
+            next_socket_id: AtomicU64::new(1),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn register_tcp_listener(&self, listener: TcpListener) -> u64 {
+        let id = self.next_socket_id.fetch_add(1, Ordering::Relaxed);
+        let mut map = lock_unpoisoned(&self.tcp_listeners);
+        map.insert(id, Arc::new(listener));
+        id
+    }
+
+    pub(crate) fn get_tcp_listener(&self, id: u64) -> Option<Arc<TcpListener>> {
+        let map = lock_unpoisoned(&self.tcp_listeners);
+        map.get(&id).cloned()
+    }
+
+    pub(crate) fn close_tcp_listener(&self, id: u64) {
+        let mut map = lock_unpoisoned(&self.tcp_listeners);
+        let _ = map.remove(&id);
+    }
+
+    pub(crate) fn register_tcp_stream(&self, stream: TcpStream) -> u64 {
+        let id = self.next_socket_id.fetch_add(1, Ordering::Relaxed);
+        let mut map = lock_unpoisoned(&self.tcp_streams);
+        map.insert(id, Arc::new(stream));
+        id
+    }
+
+    pub(crate) fn get_tcp_stream(&self, id: u64) -> Option<Arc<TcpStream>> {
+        let map = lock_unpoisoned(&self.tcp_streams);
+        map.get(&id).cloned()
+    }
+
+    pub(crate) fn close_tcp_stream(&self, id: u64) {
+        let removed = {
+            let mut map = lock_unpoisoned(&self.tcp_streams);
+            map.remove(&id)
+        };
+        if let Some(stream) = removed {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
     }
 
     pub(crate) fn is_shutdown(&self) -> bool {
@@ -322,6 +388,17 @@ impl ThreadRegistry {
         };
         for ep in epochs {
             ep.bump();
+        }
+        let streams: Vec<Arc<TcpStream>> = {
+            let mut map = lock_unpoisoned(&self.tcp_streams);
+            map.drain().map(|(_, s)| s).collect()
+        };
+        for s in streams {
+            let _ = s.shutdown(Shutdown::Both);
+        }
+        {
+            let mut map = lock_unpoisoned(&self.tcp_listeners);
+            map.clear();
         }
     }
 

@@ -1,9 +1,13 @@
-//! `System.IO.MemoryStream`, `System.IO.StreamReader`, and `System.IO.StreamWriter`
-//! clean-room BCL intrinsics (`Phase 15C`).
+//! `System.IO.MemoryStream`, `System.IO.FileStream`, `System.IO.BinaryReader`,
+//! `System.IO.BinaryWriter`, `System.IO.StreamReader`, and `System.IO.StreamWriter`
+//! clean-room BCL intrinsics (`Phase 15C` & `Phase 18A`).
 
-use std::fs::{self, OpenOptions};
-use std::io::Write as _;
+use std::collections::HashMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use forge_eh::BuiltInExceptionKind;
 use forge_foundation::{ForgeError, Result};
@@ -21,6 +25,175 @@ use crate::object::format_core_value_to_string;
 use crate::{
     CoreLibContext, CoreLibOutcome, CoreValue, PLATFORM_NEWLINE, collect_roots, require_arg,
 };
+
+/// Kind of fixed-width little-endian primitive read performed by `System.IO.BinaryReader`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinaryReadKind {
+    /// `ReadBoolean()` (1 byte).
+    Bool,
+    /// `ReadByte()` (1 byte unsigned).
+    Byte,
+    /// `ReadSByte()` (1 byte signed).
+    SByte,
+    /// `ReadInt16()` (2 bytes LE signed).
+    Int16,
+    /// `ReadUInt16()` (2 bytes LE unsigned).
+    UInt16,
+    /// `ReadInt32()` (4 bytes LE signed).
+    Int32,
+    /// `ReadUInt32()` (4 bytes LE unsigned).
+    UInt32,
+    /// `ReadInt64()` (8 bytes LE signed).
+    Int64,
+    /// `ReadUInt64()` (8 bytes LE unsigned).
+    UInt64,
+    /// `ReadSingle()` (4 bytes LE IEEE-754 float32).
+    Single,
+    /// `ReadDouble()` (8 bytes LE IEEE-754 float64).
+    Double,
+}
+
+impl BinaryReadKind {
+    /// Returns the exact number of bytes required for this primitive read.
+    pub const fn byte_len(self) -> usize {
+        match self {
+            Self::Bool | Self::Byte | Self::SByte => 1,
+            Self::Int16 | Self::UInt16 => 2,
+            Self::Int32 | Self::UInt32 | Self::Single => 4,
+            Self::Int64 | Self::UInt64 | Self::Double => 8,
+        }
+    }
+
+    /// Decodes `bytes` (whose length MUST equal [`Self::byte_len`]) into a [`CoreValue`].
+    pub fn decode(self, bytes: &[u8]) -> CoreValue {
+        match self {
+            Self::Bool => CoreValue::I32(i32::from(bytes[0] != 0)),
+            Self::Byte => CoreValue::I32(i32::from(bytes[0])),
+            Self::SByte => CoreValue::I32(i32::from(i8::from_le_bytes([bytes[0]]))),
+            Self::Int16 => CoreValue::I32(i32::from(i16::from_le_bytes([bytes[0], bytes[1]]))),
+            Self::UInt16 => CoreValue::I32(i32::from(u16::from_le_bytes([bytes[0], bytes[1]]))),
+            Self::Int32 => {
+                CoreValue::I32(i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+            }
+            Self::UInt32 => CoreValue::I32(
+                u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]).cast_signed(),
+            ),
+            Self::Int64 => CoreValue::I64(i64::from_le_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ])),
+            Self::UInt64 => CoreValue::I64(
+                u64::from_le_bytes([
+                    bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+                ])
+                .cast_signed(),
+            ),
+            Self::Single => {
+                CoreValue::F32(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+            }
+            Self::Double => CoreValue::F64(u64::from_le_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ])),
+        }
+    }
+}
+
+/// Blocking read operation requested on a `System.Net.Sockets.NetworkStream`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NetworkStreamReadOp {
+    /// `Stream.Read(byte[], int, int)` into `arr_ref[offset..offset + count]`.
+    IntoArray {
+        /// Target managed `byte[]` handle.
+        arr_ref: GcRef,
+        /// Starting element offset.
+        offset: usize,
+        /// Maximum byte count to read.
+        count: usize,
+    },
+    /// `Stream.Read(Span<byte>)` into `backing[offset..offset + length]`.
+    IntoSpan {
+        /// Backing array/empty span target.
+        backing: SpanBacking,
+        /// Starting offset in `backing`.
+        offset: usize,
+        /// Maximum byte count to read.
+        length: usize,
+    },
+    /// `Stream.ReadByte()` returning byte (`0..=255`) or `-1` on EOF.
+    ReadByte,
+    /// `BinaryReader.Read*()` fixed-size little-endian primitive read.
+    BinaryFixed(BinaryReadKind),
+    /// `BinaryReader.ReadBytes(int)` reading up to `count` bytes into a new `byte[]`.
+    BinaryBytes {
+        /// Maximum byte count to read.
+        count: usize,
+    },
+    /// `BinaryReader.ReadString()` reading a 7-bit length prefix followed by encoded bytes.
+    BinaryString {
+        /// Character encoding of the `BinaryReader`.
+        encoding: EncodingKind,
+    },
+    /// `Stream.CopyTo(Stream)` reading until EOF and writing into `dest_stream`.
+    CopyTo {
+        /// Destination managed stream handle.
+        dest_stream: GcRef,
+    },
+    /// `StreamReader.ReadLine()` reading bytes from `NetworkStream` until `\n` or EOF.
+    StreamReaderLine {
+        /// Owning `StreamReader` handle.
+        sr_ref: GcRef,
+        /// Character encoding.
+        encoding: EncodingKind,
+    },
+    /// `StreamReader.ReadToEnd()` reading bytes from `NetworkStream` until EOF.
+    StreamReaderToEnd {
+        /// Owning `StreamReader` handle.
+        sr_ref: GcRef,
+        /// Character encoding.
+        encoding: EncodingKind,
+    },
+}
+
+/// Encodes `value` using `.NET`'s 7-bit unsigned integer varint format (LEB128) used by
+/// `BinaryWriter.Write7BitEncodedInt` and `BinaryWriter.Write(string)`.
+pub fn encode_7bit_uint(mut value: u32, out: &mut Vec<u8>) {
+    while value >= 0x80 {
+        #[allow(clippy::cast_possible_truncation)]
+        out.push(((value & 0x7F) as u8) | 0x80);
+        value >>= 7;
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    out.push(value as u8);
+}
+
+static NEXT_FILE_HANDLE_ID: AtomicU64 = AtomicU64::new(1);
+static OPEN_FILE_HANDLES: OnceLock<Mutex<HashMap<u64, File>>> = OnceLock::new();
+
+fn file_table() -> &'static Mutex<HashMap<u64, File>> {
+    OPEN_FILE_HANDLES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn register_file_handle(file: File) -> u64 {
+    let id = NEXT_FILE_HANDLE_ID.fetch_add(1, Ordering::Relaxed);
+    let mut map = file_table()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    map.insert(id, file);
+    id
+}
+
+fn close_file_handle(id: u64) {
+    let mut map = file_table()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _ = map.remove(&id);
+}
+
+fn with_file_handle<R>(id: u64, f: impl FnOnce(&mut File) -> R) -> Option<R> {
+    let mut map = file_table()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    map.get_mut(&id).map(f)
+}
 
 fn map_stream_io_error(
     err: &std::io::Error,
@@ -75,11 +248,17 @@ fn validate_io_buffer_args(
     Ok((off, cnt))
 }
 
+enum StreamWriteResult {
+    Done,
+    Thrown(CoreLibOutcome),
+    NetworkWrite { stream_id: u64, data: Vec<u8> },
+}
+
 fn write_bytes_to_managed_stream(
     ctx: &mut CoreLibContext<'_>,
     stream_ref: GcRef,
     data: &[u8],
-) -> Result<core::result::Result<(), CoreLibOutcome>> {
+) -> Result<StreamWriteResult> {
     match ctx.heap.get_mut(stream_ref)? {
         HeapObject::MemoryStream {
             buffer,
@@ -88,12 +267,12 @@ fn write_bytes_to_managed_stream(
             closed,
         } => {
             if *closed {
-                return Ok(Err(CoreLibOutcome::throw(
+                return Ok(StreamWriteResult::Thrown(CoreLibOutcome::throw(
                     BuiltInExceptionKind::ObjectDisposedException,
                 )));
             }
             if !*writable {
-                return Ok(Err(CoreLibOutcome::throw(
+                return Ok(StreamWriteResult::Thrown(CoreLibOutcome::throw(
                     BuiltInExceptionKind::NotSupportedException,
                 )));
             }
@@ -104,7 +283,49 @@ fn write_bytes_to_managed_stream(
             }
             buffer[pos..end].copy_from_slice(data);
             *position = end;
-            Ok(Ok(()))
+            Ok(StreamWriteResult::Done)
+        }
+        HeapObject::FileStream {
+            handle_id,
+            path,
+            can_write,
+            closed,
+            ..
+        } => {
+            if *closed {
+                return Ok(StreamWriteResult::Thrown(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ObjectDisposedException,
+                )));
+            }
+            if !*can_write {
+                return Ok(StreamWriteResult::Thrown(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::NotSupportedException,
+                )));
+            }
+            let hid = *handle_id;
+            let p = path.clone();
+            let Some(res) = with_file_handle(hid, |file| file.write_all(data)) else {
+                return Ok(StreamWriteResult::Thrown(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ObjectDisposedException,
+                )));
+            };
+            match res {
+                Ok(()) => Ok(StreamWriteResult::Done),
+                Err(err) => Ok(StreamWriteResult::Thrown(map_stream_io_error(
+                    &err, &p, false,
+                ))),
+            }
+        }
+        HeapObject::NetworkStream { stream_id, closed } => {
+            if *closed {
+                return Ok(StreamWriteResult::Thrown(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ObjectDisposedException,
+                )));
+            }
+            Ok(StreamWriteResult::NetworkWrite {
+                stream_id: *stream_id,
+                data: data.to_vec(),
+            })
         }
         HeapObject::CompressionStream {
             mode,
@@ -113,18 +334,20 @@ fn write_bytes_to_managed_stream(
             ..
         } => {
             if *closed {
-                return Ok(Err(CoreLibOutcome::throw(
+                return Ok(StreamWriteResult::Thrown(CoreLibOutcome::throw(
                     BuiltInExceptionKind::ObjectDisposedException,
                 )));
             }
             if *mode != CompressionModeKind::Compress {
-                return Ok(Err(CoreLibOutcome::throw_with_message(
-                    BuiltInExceptionKind::InvalidOperationException,
-                    "Writing to a compression stream opened in Decompress mode is not supported.",
-                )));
+                return Ok(StreamWriteResult::Thrown(
+                    CoreLibOutcome::throw_with_message(
+                        BuiltInExceptionKind::InvalidOperationException,
+                        "Writing to a compression stream opened in Decompress mode is not supported.",
+                    ),
+                ));
             }
             write_buffer.extend_from_slice(data);
-            Ok(Ok(()))
+            Ok(StreamWriteResult::Done)
         }
         other => Err(ForgeError::runtime(
             506,
@@ -133,6 +356,35 @@ fn write_bytes_to_managed_stream(
                 other.runtime_type_id()
             ),
         )),
+    }
+}
+
+/// Writes `data` directly into a non-network managed stream (`MemoryStream`, `FileStream`,
+/// `GZipStream`, `DeflateStream`). Used by `forge-interpreter` when completing `CopyTo` from
+/// a `NetworkStream`.
+///
+/// # Errors
+///
+/// Returns a [`ForgeError`] if `stream_ref` is invalid or not a stream.
+pub fn write_bytes_to_local_stream(
+    ctx: &mut CoreLibContext<'_>,
+    stream_ref: GcRef,
+    data: &[u8],
+) -> Result<CoreLibOutcome> {
+    Ok(stream_write_to_outcome(write_bytes_to_managed_stream(
+        ctx, stream_ref, data,
+    )?))
+}
+
+fn stream_write_to_outcome(res: StreamWriteResult) -> CoreLibOutcome {
+    match res {
+        StreamWriteResult::Done => CoreLibOutcome::Returned(None),
+        StreamWriteResult::Thrown(outcome) => outcome,
+        StreamWriteResult::NetworkWrite { stream_id, data } => CoreLibOutcome::NetworkStreamWrite {
+            stream_id,
+            data,
+            close_stream_id: None,
+        },
     }
 }
 
@@ -233,6 +485,42 @@ fn read_bytes_from_managed_stream(
                 Ok(Ok(slice))
             }
         }
+        HeapObject::FileStream {
+            handle_id,
+            path,
+            can_read,
+            closed,
+            ..
+        } => {
+            if *closed {
+                return Ok(Err(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ObjectDisposedException,
+                )));
+            }
+            if !*can_read {
+                return Ok(Err(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::NotSupportedException,
+                )));
+            }
+            if max_count == 0 {
+                return Ok(Ok(Vec::new()));
+            }
+            let hid = *handle_id;
+            let p = path.clone();
+            let mut buf = vec![0u8; max_count];
+            let Some(res) = with_file_handle(hid, |file| file.read(&mut buf)) else {
+                return Ok(Err(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ObjectDisposedException,
+                )));
+            };
+            match res {
+                Ok(n) => {
+                    buf.truncate(n);
+                    Ok(Ok(buf))
+                }
+                Err(err) => Ok(Err(map_stream_io_error(&err, &p, false))),
+            }
+        }
         HeapObject::CompressionStream {
             decoded_buffer,
             read_pos,
@@ -297,6 +585,36 @@ pub(crate) fn read_all_from_managed_stream(
                 let slice = buffer[*position..].to_vec();
                 *position = buffer.len();
                 Ok(Ok(slice))
+            }
+        }
+        HeapObject::FileStream {
+            handle_id,
+            path,
+            can_read,
+            closed,
+            ..
+        } => {
+            if *closed {
+                return Ok(Err(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ObjectDisposedException,
+                )));
+            }
+            if !*can_read {
+                return Ok(Err(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::NotSupportedException,
+                )));
+            }
+            let hid = *handle_id;
+            let p = path.clone();
+            let mut buf = Vec::new();
+            let Some(res) = with_file_handle(hid, |file| file.read_to_end(&mut buf)) else {
+                return Ok(Err(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ObjectDisposedException,
+                )));
+            };
+            match res {
+                Ok(_) => Ok(Ok(buf)),
+                Err(err) => Ok(Err(map_stream_io_error(&err, &p, false))),
             }
         }
         HeapObject::CompressionStream {
@@ -479,26 +797,27 @@ pub(crate) fn dispatch_memory_stream_instance(
                 Ok(v) => v,
                 Err(ex) => return Ok(CoreLibOutcome::throw(ex)),
             };
-            match write_bytes_to_managed_stream(ctx, ms_ref, &raw[off..off + cnt])? {
-                Ok(()) => Ok(CoreLibOutcome::Returned(None)),
-                Err(outcome) => Ok(outcome),
-            }
+            Ok(stream_write_to_outcome(write_bytes_to_managed_stream(
+                ctx,
+                ms_ref,
+                &raw[off..off + cnt],
+            )?))
         }
         ("Write", [ElementType::GenericInst { .. }]) => {
             let raw = read_span_bytes_for_stream(ctx, require_arg(args, 0)?)?;
-            match write_bytes_to_managed_stream(ctx, ms_ref, &raw)? {
-                Ok(()) => Ok(CoreLibOutcome::Returned(None)),
-                Err(outcome) => Ok(outcome),
-            }
+            Ok(stream_write_to_outcome(write_bytes_to_managed_stream(
+                ctx, ms_ref, &raw,
+            )?))
         }
         ("WriteByte", [ElementType::U1]) => {
             let b = require_arg(args, 0)?
                 .expect_i32("Stream.WriteByte(byte)")?
                 .to_le_bytes()[0];
-            match write_bytes_to_managed_stream(ctx, ms_ref, &[b])? {
-                Ok(()) => Ok(CoreLibOutcome::Returned(None)),
-                Err(outcome) => Ok(outcome),
-            }
+            Ok(stream_write_to_outcome(write_bytes_to_managed_stream(
+                ctx,
+                ms_ref,
+                &[b],
+            )?))
         }
         ("Read", [ElementType::SzArray(_), ElementType::I4, ElementType::I4]) => {
             let arg = require_arg(args, 0)?;
@@ -521,6 +840,24 @@ pub(crate) fn dispatch_memory_stream_instance(
                 Ok(v) => v,
                 Err(ex) => return Ok(CoreLibOutcome::throw(ex)),
             };
+            if let HeapObject::NetworkStream { stream_id, closed } = *ctx.heap.get(ms_ref)? {
+                if closed {
+                    return Ok(CoreLibOutcome::throw(
+                        BuiltInExceptionKind::ObjectDisposedException,
+                    ));
+                }
+                if cnt == 0 {
+                    return Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(0))));
+                }
+                return Ok(CoreLibOutcome::NetworkStreamRead {
+                    stream_id,
+                    op: NetworkStreamReadOp::IntoArray {
+                        arr_ref,
+                        offset: off,
+                        count: cnt,
+                    },
+                });
+            }
             let chunk = match read_bytes_from_managed_stream(ctx, ms_ref, cnt)? {
                 Ok(c) => c,
                 Err(outcome) => return Ok(outcome),
@@ -552,6 +889,24 @@ pub(crate) fn dispatch_memory_stream_instance(
                     ));
                 }
             };
+            if let HeapObject::NetworkStream { stream_id, closed } = *ctx.heap.get(ms_ref)? {
+                if closed {
+                    return Ok(CoreLibOutcome::throw(
+                        BuiltInExceptionKind::ObjectDisposedException,
+                    ));
+                }
+                if length == 0 {
+                    return Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(0))));
+                }
+                return Ok(CoreLibOutcome::NetworkStreamRead {
+                    stream_id,
+                    op: NetworkStreamReadOp::IntoSpan {
+                        backing,
+                        offset,
+                        length,
+                    },
+                });
+            }
             let chunk = match read_bytes_from_managed_stream(ctx, ms_ref, length)? {
                 Ok(c) => c,
                 Err(outcome) => return Ok(outcome),
@@ -569,13 +924,26 @@ pub(crate) fn dispatch_memory_stream_instance(
                 .map_err(|_| ForgeError::runtime(541, "Stream.Read count exceeds int32"))?;
             Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(read_i32))))
         }
-        ("ReadByte", []) => match read_bytes_from_managed_stream(ctx, ms_ref, 1)? {
-            Ok(bytes) => {
-                let v = bytes.first().map_or(-1, |&b| i32::from(b));
-                Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(v))))
+        ("ReadByte", []) => {
+            if let HeapObject::NetworkStream { stream_id, closed } = *ctx.heap.get(ms_ref)? {
+                if closed {
+                    return Ok(CoreLibOutcome::throw(
+                        BuiltInExceptionKind::ObjectDisposedException,
+                    ));
+                }
+                return Ok(CoreLibOutcome::NetworkStreamRead {
+                    stream_id,
+                    op: NetworkStreamReadOp::ReadByte,
+                });
             }
-            Err(outcome) => Ok(outcome),
-        },
+            match read_bytes_from_managed_stream(ctx, ms_ref, 1)? {
+                Ok(bytes) => {
+                    let v = bytes.first().map_or(-1, |&b| i32::from(b));
+                    Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(v))))
+                }
+                Err(outcome) => Ok(outcome),
+            }
+        }
         ("CopyTo", [ElementType::Class(_)] | [ElementType::Class(_), ElementType::I4]) => {
             let dest_arg = require_arg(args, 0)?;
             let CoreValue::ObjectRef(dest_ref) = dest_arg else {
@@ -592,14 +960,26 @@ pub(crate) fn dispatch_memory_stream_instance(
                     ));
                 }
             }
+            if let HeapObject::NetworkStream { stream_id, closed } = *ctx.heap.get(ms_ref)? {
+                if closed {
+                    return Ok(CoreLibOutcome::throw(
+                        BuiltInExceptionKind::ObjectDisposedException,
+                    ));
+                }
+                return Ok(CoreLibOutcome::NetworkStreamRead {
+                    stream_id,
+                    op: NetworkStreamReadOp::CopyTo {
+                        dest_stream: dest_ref,
+                    },
+                });
+            }
             let bytes = match read_all_from_managed_stream(ctx, ms_ref)? {
                 Ok(b) => b,
                 Err(outcome) => return Ok(outcome),
             };
-            match write_bytes_to_managed_stream(ctx, dest_ref, &bytes)? {
-                Ok(()) => Ok(CoreLibOutcome::Returned(None)),
-                Err(outcome) => Ok(outcome),
-            }
+            Ok(stream_write_to_outcome(write_bytes_to_managed_stream(
+                ctx, dest_ref, &bytes,
+            )?))
         }
         ("get_BaseStream", []) => match ctx.heap.get(ms_ref)? {
             HeapObject::CompressionStream { base_stream, .. } => Ok(CoreLibOutcome::Returned(
@@ -607,9 +987,22 @@ pub(crate) fn dispatch_memory_stream_instance(
             )),
             _ => Ok(CoreLibOutcome::NotHandled),
         },
+        ("get_Name", []) => match ctx.heap.get(ms_ref)? {
+            HeapObject::FileStream { path, .. } => {
+                let p = path.clone();
+                ctx.maybe_gc(&roots)?;
+                let r = ctx.heap.alloc_string(p)?;
+                Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(r))))
+            }
+            _ => Ok(CoreLibOutcome::NotHandled),
+        },
         ("get_CanRead", []) => {
             let can = match ctx.heap.get(ms_ref)? {
-                HeapObject::MemoryStream { closed, .. } => !*closed,
+                HeapObject::MemoryStream { closed, .. }
+                | HeapObject::NetworkStream { closed, .. } => !*closed,
+                HeapObject::FileStream {
+                    can_read, closed, ..
+                } => !*closed && *can_read,
                 HeapObject::CompressionStream { mode, closed, .. } => {
                     !*closed && *mode == CompressionModeKind::Decompress
                 }
@@ -624,6 +1017,10 @@ pub(crate) fn dispatch_memory_stream_instance(
                 HeapObject::MemoryStream {
                     writable, closed, ..
                 } => !*closed && *writable,
+                HeapObject::FileStream {
+                    can_write, closed, ..
+                } => !*closed && *can_write,
+                HeapObject::NetworkStream { closed, .. } => !*closed,
                 HeapObject::CompressionStream { mode, closed, .. } => {
                     !*closed && *mode == CompressionModeKind::Compress
                 }
@@ -635,7 +1032,9 @@ pub(crate) fn dispatch_memory_stream_instance(
         }
         ("get_CanSeek", []) => {
             let can = match ctx.heap.get(ms_ref)? {
-                HeapObject::MemoryStream { closed, .. } => !*closed,
+                HeapObject::MemoryStream { closed, .. } | HeapObject::FileStream { closed, .. } => {
+                    !*closed
+                }
                 _ => false,
             };
             Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(i32::from(
@@ -643,8 +1042,8 @@ pub(crate) fn dispatch_memory_stream_instance(
             )))))
         }
         ("Seek", [ElementType::I8, _]) => {
-            let offset = require_arg(args, 0)?.expect_i64("MemoryStream.Seek(long, SeekOrigin)")?;
-            let origin = require_arg(args, 1)?.expect_i32("MemoryStream.Seek(long, SeekOrigin)")?;
+            let offset = require_arg(args, 0)?.expect_i64("Stream.Seek(long, SeekOrigin)")?;
+            let origin = require_arg(args, 1)?.expect_i32("Stream.Seek(long, SeekOrigin)")?;
             match ctx.heap.get_mut(ms_ref)? {
                 HeapObject::MemoryStream {
                     buffer,
@@ -685,9 +1084,57 @@ pub(crate) fn dispatch_memory_stream_instance(
                     *position = target_usize;
                     Ok(CoreLibOutcome::Returned(Some(CoreValue::I64(target))))
                 }
+                HeapObject::FileStream {
+                    handle_id,
+                    path,
+                    closed,
+                    ..
+                } => {
+                    if *closed {
+                        return Ok(CoreLibOutcome::throw(
+                            BuiltInExceptionKind::ObjectDisposedException,
+                        ));
+                    }
+                    let hid = *handle_id;
+                    let p = path.clone();
+                    let seek_from = match origin {
+                        0 => {
+                            let Ok(u) = u64::try_from(offset) else {
+                                return Ok(CoreLibOutcome::throw_with_message(
+                                    BuiltInExceptionKind::IoException,
+                                    "An attempt was made to move the position before the beginning of the stream.",
+                                ));
+                            };
+                            SeekFrom::Start(u)
+                        }
+                        1 => SeekFrom::Current(offset),
+                        2 => SeekFrom::End(offset),
+                        _ => {
+                            return Ok(CoreLibOutcome::throw_with_message(
+                                BuiltInExceptionKind::ArgumentException,
+                                "Invalid seek origin.",
+                            ));
+                        }
+                    };
+                    let Some(res) = with_file_handle(hid, |file| file.seek(seek_from)) else {
+                        return Ok(CoreLibOutcome::throw(
+                            BuiltInExceptionKind::ObjectDisposedException,
+                        ));
+                    };
+                    match res {
+                        Ok(pos) => {
+                            let pos_i64 = i64::try_from(pos).unwrap_or(i64::MAX);
+                            Ok(CoreLibOutcome::Returned(Some(CoreValue::I64(pos_i64))))
+                        }
+                        Err(err) => Ok(map_stream_io_error(&err, &p, false)),
+                    }
+                }
+                HeapObject::NetworkStream { .. } | HeapObject::CompressionStream { .. } => Ok(
+                    CoreLibOutcome::throw(BuiltInExceptionKind::NotSupportedException),
+                ),
                 other => Err(ForgeError::runtime(
                     506,
-                    format!("expected MemoryStream, found {}", other.runtime_type_id()),
+                    format!("expected Stream, found {}", other.runtime_type_id()),
                 )),
             }
         }
@@ -703,14 +1150,42 @@ pub(crate) fn dispatch_memory_stream_instance(
                 let pos = i64::try_from(*position).unwrap_or(i64::MAX);
                 Ok(CoreLibOutcome::Returned(Some(CoreValue::I64(pos))))
             }
+            HeapObject::FileStream {
+                handle_id,
+                path,
+                closed,
+                ..
+            } => {
+                if *closed {
+                    return Ok(CoreLibOutcome::throw(
+                        BuiltInExceptionKind::ObjectDisposedException,
+                    ));
+                }
+                let hid = *handle_id;
+                let p = path.clone();
+                let Some(res) = with_file_handle(hid, std::io::Seek::stream_position) else {
+                    return Ok(CoreLibOutcome::throw(
+                        BuiltInExceptionKind::ObjectDisposedException,
+                    ));
+                };
+                match res {
+                    Ok(pos) => Ok(CoreLibOutcome::Returned(Some(CoreValue::I64(
+                        i64::try_from(pos).unwrap_or(i64::MAX),
+                    )))),
+                    Err(err) => Ok(map_stream_io_error(&err, &p, false)),
+                }
+            }
+            HeapObject::NetworkStream { .. } | HeapObject::CompressionStream { .. } => Ok(
+                CoreLibOutcome::throw(BuiltInExceptionKind::NotSupportedException),
+            ),
             other => Err(ForgeError::runtime(
                 506,
-                format!("expected MemoryStream, found {}", other.runtime_type_id()),
+                format!("expected Stream, found {}", other.runtime_type_id()),
             )),
         },
         ("set_Position", [ElementType::I8]) => {
-            let new_pos = require_arg(args, 0)?.expect_i64("MemoryStream.set_Position(long)")?;
-            let Ok(pos_usize) = usize::try_from(new_pos) else {
+            let new_pos = require_arg(args, 0)?.expect_i64("Stream.set_Position(long)")?;
+            let Ok(pos_u64) = u64::try_from(new_pos) else {
                 return Ok(CoreLibOutcome::throw(
                     BuiltInExceptionKind::ArgumentOutOfRangeException,
                 ));
@@ -724,12 +1199,45 @@ pub(crate) fn dispatch_memory_stream_instance(
                             BuiltInExceptionKind::ObjectDisposedException,
                         ));
                     }
+                    let Ok(pos_usize) = usize::try_from(new_pos) else {
+                        return Ok(CoreLibOutcome::throw(
+                            BuiltInExceptionKind::ArgumentOutOfRangeException,
+                        ));
+                    };
                     *position = pos_usize;
                     Ok(CoreLibOutcome::Returned(None))
                 }
+                HeapObject::FileStream {
+                    handle_id,
+                    path,
+                    closed,
+                    ..
+                } => {
+                    if *closed {
+                        return Ok(CoreLibOutcome::throw(
+                            BuiltInExceptionKind::ObjectDisposedException,
+                        ));
+                    }
+                    let hid = *handle_id;
+                    let p = path.clone();
+                    let Some(res) =
+                        with_file_handle(hid, |file| file.seek(SeekFrom::Start(pos_u64)))
+                    else {
+                        return Ok(CoreLibOutcome::throw(
+                            BuiltInExceptionKind::ObjectDisposedException,
+                        ));
+                    };
+                    match res {
+                        Ok(_) => Ok(CoreLibOutcome::Returned(None)),
+                        Err(err) => Ok(map_stream_io_error(&err, &p, false)),
+                    }
+                }
+                HeapObject::NetworkStream { .. } | HeapObject::CompressionStream { .. } => Ok(
+                    CoreLibOutcome::throw(BuiltInExceptionKind::NotSupportedException),
+                ),
                 other => Err(ForgeError::runtime(
                     506,
-                    format!("expected MemoryStream, found {}", other.runtime_type_id()),
+                    format!("expected Stream, found {}", other.runtime_type_id()),
                 )),
             }
         }
@@ -743,14 +1251,43 @@ pub(crate) fn dispatch_memory_stream_instance(
                 let len = i64::try_from(buffer.len()).unwrap_or(i64::MAX);
                 Ok(CoreLibOutcome::Returned(Some(CoreValue::I64(len))))
             }
+            HeapObject::FileStream {
+                handle_id,
+                path,
+                closed,
+                ..
+            } => {
+                if *closed {
+                    return Ok(CoreLibOutcome::throw(
+                        BuiltInExceptionKind::ObjectDisposedException,
+                    ));
+                }
+                let hid = *handle_id;
+                let p = path.clone();
+                let Some(res) = with_file_handle(hid, |file| file.metadata().map(|m| m.len()))
+                else {
+                    return Ok(CoreLibOutcome::throw(
+                        BuiltInExceptionKind::ObjectDisposedException,
+                    ));
+                };
+                match res {
+                    Ok(len) => Ok(CoreLibOutcome::Returned(Some(CoreValue::I64(
+                        i64::try_from(len).unwrap_or(i64::MAX),
+                    )))),
+                    Err(err) => Ok(map_stream_io_error(&err, &p, false)),
+                }
+            }
+            HeapObject::NetworkStream { .. } | HeapObject::CompressionStream { .. } => Ok(
+                CoreLibOutcome::throw(BuiltInExceptionKind::NotSupportedException),
+            ),
             other => Err(ForgeError::runtime(
                 506,
-                format!("expected MemoryStream, found {}", other.runtime_type_id()),
+                format!("expected Stream, found {}", other.runtime_type_id()),
             )),
         },
         ("SetLength", [ElementType::I8]) => {
-            let new_len = require_arg(args, 0)?.expect_i64("MemoryStream.SetLength(long)")?;
-            let Ok(len_usize) = usize::try_from(new_len) else {
+            let new_len = require_arg(args, 0)?.expect_i64("Stream.SetLength(long)")?;
+            let Ok(len_u64) = u64::try_from(new_len) else {
                 return Ok(CoreLibOutcome::throw(
                     BuiltInExceptionKind::ArgumentOutOfRangeException,
                 ));
@@ -772,15 +1309,52 @@ pub(crate) fn dispatch_memory_stream_instance(
                             BuiltInExceptionKind::NotSupportedException,
                         ));
                     }
+                    let Ok(len_usize) = usize::try_from(new_len) else {
+                        return Ok(CoreLibOutcome::throw(
+                            BuiltInExceptionKind::ArgumentOutOfRangeException,
+                        ));
+                    };
                     buffer.resize(len_usize, 0);
                     if *position > len_usize {
                         *position = len_usize;
                     }
                     Ok(CoreLibOutcome::Returned(None))
                 }
+                HeapObject::FileStream {
+                    handle_id,
+                    path,
+                    can_write,
+                    closed,
+                    ..
+                } => {
+                    if *closed {
+                        return Ok(CoreLibOutcome::throw(
+                            BuiltInExceptionKind::ObjectDisposedException,
+                        ));
+                    }
+                    if !*can_write {
+                        return Ok(CoreLibOutcome::throw(
+                            BuiltInExceptionKind::NotSupportedException,
+                        ));
+                    }
+                    let hid = *handle_id;
+                    let p = path.clone();
+                    let Some(res) = with_file_handle(hid, |file| file.set_len(len_u64)) else {
+                        return Ok(CoreLibOutcome::throw(
+                            BuiltInExceptionKind::ObjectDisposedException,
+                        ));
+                    };
+                    match res {
+                        Ok(()) => Ok(CoreLibOutcome::Returned(None)),
+                        Err(err) => Ok(map_stream_io_error(&err, &p, false)),
+                    }
+                }
+                HeapObject::NetworkStream { .. } | HeapObject::CompressionStream { .. } => Ok(
+                    CoreLibOutcome::throw(BuiltInExceptionKind::NotSupportedException),
+                ),
                 other => Err(ForgeError::runtime(
                     506,
-                    format!("expected MemoryStream, found {}", other.runtime_type_id()),
+                    format!("expected Stream, found {}", other.runtime_type_id()),
                 )),
             }
         }
@@ -800,10 +1374,22 @@ pub(crate) fn dispatch_memory_stream_instance(
                 arr_ref,
             ))))
         }
-        ("Flush", []) => match ctx.heap.get(ms_ref)? {
-            HeapObject::CompressionStream { closed: true, .. } => Ok(CoreLibOutcome::throw(
+        ("Flush", [] | [ElementType::Boolean]) => match ctx.heap.get(ms_ref)? {
+            HeapObject::CompressionStream { closed: true, .. }
+            | HeapObject::FileStream { closed: true, .. }
+            | HeapObject::NetworkStream { closed: true, .. } => Ok(CoreLibOutcome::throw(
                 BuiltInExceptionKind::ObjectDisposedException,
             )),
+            HeapObject::FileStream {
+                handle_id, path, ..
+            } => {
+                let hid = *handle_id;
+                let p = path.clone();
+                if let Some(Err(err)) = with_file_handle(hid, std::io::Write::flush) {
+                    return Ok(map_stream_io_error(&err, &p, false));
+                }
+                Ok(CoreLibOutcome::Returned(None))
+            }
             _ => Ok(CoreLibOutcome::Returned(None)),
         },
         ("Dispose" | "Close", []) => dispose_managed_stream_object(ctx, ms_ref),
@@ -1015,12 +1601,9 @@ pub(crate) fn flush_stream_writer(
     }
 
     match target {
-        StreamWriterTarget::MemoryStream { stream, .. } => {
-            match write_bytes_to_managed_stream(ctx, stream, &pending)? {
-                Ok(()) => Ok(CoreLibOutcome::Returned(None)),
-                Err(outcome) => Ok(outcome),
-            }
-        }
+        StreamWriterTarget::MemoryStream { stream, .. } => Ok(stream_write_to_outcome(
+            write_bytes_to_managed_stream(ctx, stream, &pending)?,
+        )),
         StreamWriterTarget::FilePath { path } => {
             let res = OpenOptions::new()
                 .create(true)
@@ -1035,13 +1618,14 @@ pub(crate) fn flush_stream_writer(
     }
 }
 
-/// Disposes a managed `MemoryStream`, `GZipStream`, `DeflateStream`, `StreamWriter`, or
-/// `StreamReader`, flushing any buffered `StreamWriter` output or finalizing compressed
-/// streams first.
+/// Disposes a managed `MemoryStream`, `FileStream`, `NetworkStream`, `GZipStream`,
+/// `DeflateStream`, `BinaryWriter`, `BinaryReader`, `StreamWriter`, or `StreamReader`,
+/// flushing any buffered `StreamWriter` output or finalizing compressed streams first.
 ///
 /// # Errors
 ///
 /// Returns a [`ForgeError`] if heap inspection fails.
+#[allow(clippy::too_many_lines)]
 pub fn dispose_managed_stream_object(
     ctx: &mut CoreLibContext<'_>,
     obj_ref: GcRef,
@@ -1052,6 +1636,89 @@ pub fn dispose_managed_stream_object(
                 *closed = true;
             }
             Ok(CoreLibOutcome::Returned(None))
+        }
+        HeapObject::FileStream { .. } => {
+            let hid_to_close = match ctx.heap.get_mut(obj_ref)? {
+                HeapObject::FileStream {
+                    handle_id, closed, ..
+                } => {
+                    if *closed {
+                        None
+                    } else {
+                        *closed = true;
+                        Some(*handle_id)
+                    }
+                }
+                _ => None,
+            };
+            if let Some(hid) = hid_to_close {
+                close_file_handle(hid);
+            }
+            Ok(CoreLibOutcome::Returned(None))
+        }
+        HeapObject::NetworkStream { .. } => {
+            let sid_to_close = match ctx.heap.get_mut(obj_ref)? {
+                HeapObject::NetworkStream { stream_id, closed } => {
+                    if *closed {
+                        None
+                    } else {
+                        *closed = true;
+                        Some(*stream_id)
+                    }
+                }
+                _ => None,
+            };
+            if let Some(stream_id) = sid_to_close {
+                Ok(CoreLibOutcome::NetworkStreamClose { stream_id })
+            } else {
+                Ok(CoreLibOutcome::Returned(None))
+            }
+        }
+        HeapObject::BinaryWriter { .. } => {
+            let target_to_close = match ctx.heap.get_mut(obj_ref)? {
+                HeapObject::BinaryWriter {
+                    stream,
+                    leave_open,
+                    closed,
+                    ..
+                } => {
+                    if *closed {
+                        None
+                    } else {
+                        *closed = true;
+                        if *leave_open { None } else { Some(*stream) }
+                    }
+                }
+                _ => None,
+            };
+            if let Some(stream_ref) = target_to_close {
+                dispose_managed_stream_object(ctx, stream_ref)
+            } else {
+                Ok(CoreLibOutcome::Returned(None))
+            }
+        }
+        HeapObject::BinaryReader { .. } => {
+            let target_to_close = match ctx.heap.get_mut(obj_ref)? {
+                HeapObject::BinaryReader {
+                    stream,
+                    leave_open,
+                    closed,
+                    ..
+                } => {
+                    if *closed {
+                        None
+                    } else {
+                        *closed = true;
+                        if *leave_open { None } else { Some(*stream) }
+                    }
+                }
+                _ => None,
+            };
+            if let Some(stream_ref) = target_to_close {
+                dispose_managed_stream_object(ctx, stream_ref)
+            } else {
+                Ok(CoreLibOutcome::Returned(None))
+            }
         }
         HeapObject::CompressionStream { closed: true, .. }
         | HeapObject::StreamWriter { closed: true, .. } => Ok(CoreLibOutcome::Returned(None)),
@@ -1080,24 +1747,33 @@ pub fn dispose_managed_stream_object(
             let mut outcome = CoreLibOutcome::Returned(None);
             if mode == CompressionModeKind::Compress {
                 let compressed = compress_bytes(kind, &pending);
-                if let Err(err_outcome) =
-                    write_bytes_to_managed_stream(ctx, base_stream, &compressed)?
-                {
-                    outcome = err_outcome;
-                }
+                outcome = stream_write_to_outcome(write_bytes_to_managed_stream(
+                    ctx,
+                    base_stream,
+                    &compressed,
+                )?);
             }
             if !leave_open {
                 let base_dispose = dispose_managed_stream_object(ctx, base_stream)?;
-                if matches!(outcome, CoreLibOutcome::Returned(_))
-                    && matches!(base_dispose, CoreLibOutcome::Thrown { .. })
-                {
-                    outcome = base_dispose;
+                match (&mut outcome, base_dispose) {
+                    (
+                        CoreLibOutcome::NetworkStreamWrite {
+                            close_stream_id, ..
+                        },
+                        CoreLibOutcome::NetworkStreamClose { stream_id },
+                    ) => {
+                        *close_stream_id = Some(stream_id);
+                    }
+                    (CoreLibOutcome::Returned(_), other) => {
+                        outcome = other;
+                    }
+                    _ => {}
                 }
             }
             Ok(outcome)
         }
         HeapObject::StreamWriter { closed: false, .. } => {
-            let flush_outcome = flush_stream_writer(ctx, obj_ref)?;
+            let mut flush_outcome = flush_stream_writer(ctx, obj_ref)?;
             let target_to_close = match ctx.heap.get_mut(obj_ref)? {
                 HeapObject::StreamWriter { target, closed, .. } => {
                     *closed = true;
@@ -1112,7 +1788,24 @@ pub fn dispose_managed_stream_object(
                 _ => None,
             };
             if let Some(stream_ref) = target_to_close {
-                let _ = dispose_managed_stream_object(ctx, stream_ref)?;
+                let close_out = dispose_managed_stream_object(ctx, stream_ref)?;
+                match (&mut flush_outcome, close_out) {
+                    (
+                        CoreLibOutcome::NetworkStreamWrite {
+                            close_stream_id, ..
+                        },
+                        CoreLibOutcome::NetworkStreamClose { stream_id },
+                    ) => {
+                        *close_stream_id = Some(stream_id);
+                    }
+                    (
+                        CoreLibOutcome::Returned(_),
+                        CoreLibOutcome::NetworkStreamClose { stream_id },
+                    ) => {
+                        flush_outcome = CoreLibOutcome::NetworkStreamClose { stream_id };
+                    }
+                    _ => {}
+                }
             }
             Ok(flush_outcome)
         }
@@ -1130,9 +1823,10 @@ pub fn dispose_managed_stream_object(
                 _ => None,
             };
             if let Some(stream_ref) = target_to_close {
-                let _ = dispose_managed_stream_object(ctx, stream_ref)?;
+                dispose_managed_stream_object(ctx, stream_ref)
+            } else {
+                Ok(CoreLibOutcome::Returned(None))
             }
-            Ok(CoreLibOutcome::Returned(None))
         }
         _ => Ok(CoreLibOutcome::NotHandled),
     }
@@ -1488,6 +2182,34 @@ pub(crate) fn dispatch_stream_reader_instance(
 
     match (method_name, sig.params.as_slice()) {
         ("ReadLine", []) => {
+            if let HeapObject::StreamReader {
+                stream: Some(st_ref),
+                encoding,
+                closed,
+                ..
+            } = *ctx.heap.get(sr_ref)?
+            {
+                if closed {
+                    return Ok(CoreLibOutcome::throw(
+                        BuiltInExceptionKind::ObjectDisposedException,
+                    ));
+                }
+                if let HeapObject::NetworkStream {
+                    stream_id,
+                    closed: ns_closed,
+                } = *ctx.heap.get(st_ref)?
+                {
+                    if ns_closed {
+                        return Ok(CoreLibOutcome::throw(
+                            BuiltInExceptionKind::ObjectDisposedException,
+                        ));
+                    }
+                    return Ok(CoreLibOutcome::NetworkStreamRead {
+                        stream_id,
+                        op: NetworkStreamReadOp::StreamReaderLine { sr_ref, encoding },
+                    });
+                }
+            }
             if let Err(outcome) = refill_stream_reader(ctx, sr_ref)? {
                 return Ok(outcome);
             }
@@ -1541,6 +2263,34 @@ pub(crate) fn dispatch_stream_reader_instance(
             }
         }
         ("ReadToEnd", []) => {
+            if let HeapObject::StreamReader {
+                stream: Some(st_ref),
+                encoding,
+                closed,
+                ..
+            } = *ctx.heap.get(sr_ref)?
+            {
+                if closed {
+                    return Ok(CoreLibOutcome::throw(
+                        BuiltInExceptionKind::ObjectDisposedException,
+                    ));
+                }
+                if let HeapObject::NetworkStream {
+                    stream_id,
+                    closed: ns_closed,
+                } = *ctx.heap.get(st_ref)?
+                {
+                    if ns_closed {
+                        return Ok(CoreLibOutcome::throw(
+                            BuiltInExceptionKind::ObjectDisposedException,
+                        ));
+                    }
+                    return Ok(CoreLibOutcome::NetworkStreamRead {
+                        stream_id,
+                        op: NetworkStreamReadOp::StreamReaderToEnd { sr_ref, encoding },
+                    });
+                }
+            }
             if let Err(outcome) = refill_stream_reader(ctx, sr_ref)? {
                 return Ok(outcome);
             }
@@ -1615,6 +2365,816 @@ pub(crate) fn dispatch_stream_reader_instance(
             Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(ch_val))))
         }
         ("Dispose" | "Close", []) => dispose_managed_stream_object(ctx, sr_ref),
+        _ => Ok(CoreLibOutcome::NotHandled),
+    }
+}
+
+// ============================================================================
+// System.IO.FileStream
+// ============================================================================
+
+/// Opens an OS file with `.NET` `FileMode` (`1..=6`) and `FileAccess` (`1..=3`) semantics
+/// and allocates a managed [`HeapObject::FileStream`].
+pub(crate) fn open_file_stream_for_path(
+    ctx: &mut CoreLibContext<'_>,
+    path: &str,
+    mode: i32,
+    access: i32,
+    roots: &[GcRef],
+) -> Result<CoreLibOutcome> {
+    if path.is_empty() {
+        return Ok(CoreLibOutcome::throw_with_message(
+            BuiltInExceptionKind::ArgumentException,
+            "Empty path name is not legal.",
+        ));
+    }
+    if !(1..=6).contains(&mode) || !(1..=3).contains(&access) {
+        return Ok(CoreLibOutcome::throw(
+            BuiltInExceptionKind::ArgumentOutOfRangeException,
+        ));
+    }
+    let can_read = (access & 1) != 0;
+    let can_write = (access & 2) != 0;
+
+    // Validate `.NET` FileMode + FileAccess combinations.
+    if (matches!(mode, 1 | 2 | 5) && !can_write) || (mode == 6 && (can_read || !can_write)) {
+        return Ok(CoreLibOutcome::throw_with_message(
+            BuiltInExceptionKind::ArgumentException,
+            "Combining FileMode with incompatible FileAccess is not allowed.",
+        ));
+    }
+
+    let mut opts = OpenOptions::new();
+    match mode {
+        // FileMode.CreateNew
+        1 => {
+            opts.create_new(true).read(can_read).write(true);
+        }
+        // FileMode.Create
+        2 => {
+            opts.create(true).truncate(true).read(can_read).write(true);
+        }
+        // FileMode.Open
+        3 => {
+            opts.read(can_read).write(can_write);
+        }
+        // FileMode.OpenOrCreate
+        4 => {
+            opts.create(true).read(can_read).write(can_write);
+        }
+        // FileMode.Truncate
+        5 => {
+            opts.truncate(true).read(can_read).write(true);
+        }
+        // FileMode.Append
+        6 => {
+            opts.create(true).append(true);
+        }
+        _ => unreachable!(),
+    }
+
+    let prefer_dir_not_found = matches!(mode, 1 | 2 | 4 | 6);
+    let mut file = match opts.open(path) {
+        Ok(f) => f,
+        Err(err) => return Ok(map_stream_io_error(&err, path, prefer_dir_not_found)),
+    };
+    if mode == 6 {
+        let _ = file.seek(SeekFrom::End(0));
+    }
+    let handle_id = register_file_handle(file);
+    ctx.maybe_gc(roots)?;
+    let fs_ref = ctx
+        .heap
+        .alloc_file_stream(handle_id, path.to_owned(), can_read, can_write)?;
+    Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(fs_ref))))
+}
+
+pub(crate) fn dispatch_file_stream_ctor(
+    ctx: &mut CoreLibContext<'_>,
+    sig: &MethodSig,
+    args: &[CoreValue],
+) -> Result<CoreLibOutcome> {
+    let roots = collect_roots(None, args);
+    match sig.params.as_slice() {
+        // FileStream(string path, FileMode mode)
+        [ElementType::String, _] => {
+            let CoreValue::ObjectRef(p_ref) = require_arg(args, 0)? else {
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::ArgumentNullException,
+                    "Value cannot be null. (Parameter 'path')",
+                ));
+            };
+            let path = ctx.heap.get_string(p_ref)?.to_owned();
+            let mode = require_arg(args, 1)?.expect_i32("FileStream(string, FileMode)")?;
+            let access = if mode == 6 { 2 } else { 3 };
+            open_file_stream_for_path(ctx, &path, mode, access, &roots)
+        }
+        // FileStream(string path, FileMode mode, FileAccess access[, FileShare[, int[, bool]]])
+        [ElementType::String, _, _]
+        | [ElementType::String, _, _, _]
+        | [ElementType::String, _, _, _, ElementType::I4]
+        | [
+            ElementType::String,
+            _,
+            _,
+            _,
+            ElementType::I4,
+            ElementType::Boolean,
+        ] => {
+            let CoreValue::ObjectRef(p_ref) = require_arg(args, 0)? else {
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::ArgumentNullException,
+                    "Value cannot be null. (Parameter 'path')",
+                ));
+            };
+            let path = ctx.heap.get_string(p_ref)?.to_owned();
+            let mode = require_arg(args, 1)?.expect_i32("FileStream mode")?;
+            let access = require_arg(args, 2)?.expect_i32("FileStream access")?;
+            open_file_stream_for_path(ctx, &path, mode, access, &roots)
+        }
+        _ => Ok(CoreLibOutcome::NotHandled),
+    }
+}
+
+// ============================================================================
+// System.IO.BinaryWriter
+// ============================================================================
+
+fn check_stream_can_write(
+    ctx: &CoreLibContext<'_>,
+    stream_ref: GcRef,
+) -> Result<core::result::Result<(), CoreLibOutcome>> {
+    match ctx.heap.get(stream_ref)? {
+        HeapObject::MemoryStream {
+            writable, closed, ..
+        } => {
+            if *closed || !*writable {
+                return Ok(Err(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::ArgumentException,
+                    "Stream was not writable.",
+                )));
+            }
+            Ok(Ok(()))
+        }
+        HeapObject::FileStream {
+            can_write, closed, ..
+        } => {
+            if *closed || !*can_write {
+                return Ok(Err(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::ArgumentException,
+                    "Stream was not writable.",
+                )));
+            }
+            Ok(Ok(()))
+        }
+        HeapObject::NetworkStream { closed, .. } => {
+            if *closed {
+                return Ok(Err(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::ArgumentException,
+                    "Stream was not writable.",
+                )));
+            }
+            Ok(Ok(()))
+        }
+        HeapObject::CompressionStream { mode, closed, .. } => {
+            if *closed || *mode != CompressionModeKind::Compress {
+                return Ok(Err(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::ArgumentException,
+                    "Stream was not writable.",
+                )));
+            }
+            Ok(Ok(()))
+        }
+        other => Err(ForgeError::runtime(
+            506,
+            format!(
+                "expected System.IO.Stream, found {}",
+                other.runtime_type_id()
+            ),
+        )),
+    }
+}
+
+fn check_stream_can_read(
+    ctx: &CoreLibContext<'_>,
+    stream_ref: GcRef,
+) -> Result<core::result::Result<(), CoreLibOutcome>> {
+    match ctx.heap.get(stream_ref)? {
+        HeapObject::MemoryStream { closed, .. } | HeapObject::NetworkStream { closed, .. } => {
+            if *closed {
+                return Ok(Err(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::ArgumentException,
+                    "Stream was not readable.",
+                )));
+            }
+            Ok(Ok(()))
+        }
+        HeapObject::FileStream {
+            can_read, closed, ..
+        } => {
+            if *closed || !*can_read {
+                return Ok(Err(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::ArgumentException,
+                    "Stream was not readable.",
+                )));
+            }
+            Ok(Ok(()))
+        }
+        HeapObject::CompressionStream { mode, closed, .. } => {
+            if *closed || *mode != CompressionModeKind::Decompress {
+                return Ok(Err(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::ArgumentException,
+                    "Stream was not readable.",
+                )));
+            }
+            Ok(Ok(()))
+        }
+        other => Err(ForgeError::runtime(
+            506,
+            format!(
+                "expected System.IO.Stream, found {}",
+                other.runtime_type_id()
+            ),
+        )),
+    }
+}
+
+pub(crate) fn dispatch_binary_writer_ctor(
+    ctx: &mut CoreLibContext<'_>,
+    sig: &MethodSig,
+    args: &[CoreValue],
+) -> Result<CoreLibOutcome> {
+    let roots = collect_roots(None, args);
+    match sig.params.as_slice() {
+        [ElementType::Class(_)] => {
+            let CoreValue::ObjectRef(st_ref) = require_arg(args, 0)? else {
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::ArgumentNullException,
+                    "Value cannot be null. (Parameter 'output')",
+                ));
+            };
+            if let Err(outcome) = check_stream_can_write(ctx, st_ref)? {
+                return Ok(outcome);
+            }
+            ctx.maybe_gc(&roots)?;
+            let bw = ctx
+                .heap
+                .alloc_binary_writer(st_ref, EncodingKind::Utf8, false)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(bw))))
+        }
+        [ElementType::Class(_), ElementType::Class(_)] => {
+            let CoreValue::ObjectRef(st_ref) = require_arg(args, 0)? else {
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::ArgumentNullException,
+                    "Value cannot be null. (Parameter 'output')",
+                ));
+            };
+            if let Err(outcome) = check_stream_can_write(ctx, st_ref)? {
+                return Ok(outcome);
+            }
+            let enc = match extract_encoding_arg(ctx, require_arg(args, 1)?)? {
+                Ok(e) => e,
+                Err(ex) => return Ok(CoreLibOutcome::throw(ex)),
+            };
+            ctx.maybe_gc(&roots)?;
+            let bw = ctx.heap.alloc_binary_writer(st_ref, enc, false)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(bw))))
+        }
+        [
+            ElementType::Class(_),
+            ElementType::Class(_),
+            ElementType::Boolean,
+        ] => {
+            let CoreValue::ObjectRef(st_ref) = require_arg(args, 0)? else {
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::ArgumentNullException,
+                    "Value cannot be null. (Parameter 'output')",
+                ));
+            };
+            if let Err(outcome) = check_stream_can_write(ctx, st_ref)? {
+                return Ok(outcome);
+            }
+            let enc = match extract_encoding_arg(ctx, require_arg(args, 1)?)? {
+                Ok(e) => e,
+                Err(ex) => return Ok(CoreLibOutcome::throw(ex)),
+            };
+            let leave_open =
+                require_arg(args, 2)?.expect_i32("BinaryWriter..ctor(..., bool leaveOpen)")? != 0;
+            ctx.maybe_gc(&roots)?;
+            let bw = ctx.heap.alloc_binary_writer(st_ref, enc, leave_open)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(bw))))
+        }
+        _ => Ok(CoreLibOutcome::NotHandled),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn dispatch_binary_writer_instance(
+    ctx: &mut CoreLibContext<'_>,
+    method_name: &str,
+    sig: &MethodSig,
+    receiver: CoreValue,
+    args: &[CoreValue],
+) -> Result<CoreLibOutcome> {
+    let CoreValue::ObjectRef(bw_ref) = receiver else {
+        if receiver == CoreValue::Null {
+            return Ok(CoreLibOutcome::throw(
+                BuiltInExceptionKind::NullReferenceException,
+            ));
+        }
+        return Err(ForgeError::runtime(
+            509,
+            format!("BinaryWriter::{method_name} requires object receiver, found {receiver}"),
+        ));
+    };
+
+    let (stream_ref, encoding, closed) = match ctx.heap.get(bw_ref)? {
+        HeapObject::BinaryWriter {
+            stream,
+            encoding,
+            closed,
+            ..
+        } => (*stream, *encoding, *closed),
+        other => {
+            return Err(ForgeError::runtime(
+                506,
+                format!("expected BinaryWriter, found {}", other.runtime_type_id()),
+            ));
+        }
+    };
+
+    match (method_name, sig.params.as_slice()) {
+        ("Dispose" | "Close", []) => dispose_managed_stream_object(ctx, bw_ref),
+        ("get_BaseStream", []) => Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
+            stream_ref,
+        )))),
+        ("Flush", []) => {
+            if closed {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ObjectDisposedException,
+                ));
+            }
+            if let HeapObject::FileStream {
+                handle_id, path, ..
+            } = ctx.heap.get(stream_ref)?
+            {
+                let hid = *handle_id;
+                let p = path.clone();
+                if let Some(Err(err)) = with_file_handle(hid, std::io::Write::flush) {
+                    return Ok(map_stream_io_error(&err, &p, false));
+                }
+            }
+            Ok(CoreLibOutcome::Returned(None))
+        }
+        ("Write7BitEncodedInt", [ElementType::I4]) => {
+            if closed {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ObjectDisposedException,
+                ));
+            }
+            let v = require_arg(args, 0)?
+                .expect_i32("BinaryWriter.Write7BitEncodedInt")?
+                .cast_unsigned();
+            let mut buf = Vec::with_capacity(5);
+            encode_7bit_uint(v, &mut buf);
+            Ok(stream_write_to_outcome(write_bytes_to_managed_stream(
+                ctx, stream_ref, &buf,
+            )?))
+        }
+        ("Write", [param_ty]) => {
+            if closed {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ObjectDisposedException,
+                ));
+            }
+            let val = require_arg(args, 0)?;
+            let bytes: Vec<u8> = match param_ty {
+                ElementType::Boolean => {
+                    let b = val.expect_i32("BinaryWriter.Write(bool)")? != 0;
+                    vec![u8::from(b)]
+                }
+                ElementType::U1 => {
+                    let b = val.expect_i32("BinaryWriter.Write(byte)")?.to_le_bytes()[0];
+                    vec![b]
+                }
+                ElementType::I1 => {
+                    let b = val.expect_i32("BinaryWriter.Write(sbyte)")?.to_le_bytes()[0];
+                    vec![b]
+                }
+                ElementType::I2 => {
+                    let v = val.expect_i32("BinaryWriter.Write(short)")?.to_le_bytes();
+                    vec![v[0], v[1]]
+                }
+                ElementType::U2 => {
+                    let v = val.expect_i32("BinaryWriter.Write(ushort)")?.to_le_bytes();
+                    vec![v[0], v[1]]
+                }
+                ElementType::I4 | ElementType::U4 => {
+                    let v = val.expect_i32("BinaryWriter.Write(int)")?;
+                    v.to_le_bytes().to_vec()
+                }
+                ElementType::I8 | ElementType::U8 => {
+                    let v = val.expect_i64("BinaryWriter.Write(long)")?;
+                    v.to_le_bytes().to_vec()
+                }
+                ElementType::R4 => {
+                    let f = val.expect_f32("BinaryWriter.Write(float)")?;
+                    f.to_bits().to_le_bytes().to_vec()
+                }
+                ElementType::R8 => {
+                    let f = val.expect_f64("BinaryWriter.Write(double)")?;
+                    f.to_bits().to_le_bytes().to_vec()
+                }
+                ElementType::Char => {
+                    let raw = val.expect_i32("BinaryWriter.Write(char)")?;
+                    let ch = char::from_u32(u32::from(u16::try_from(raw & 0xFFFF).unwrap_or(0)))
+                        .unwrap_or(char::REPLACEMENT_CHARACTER);
+                    let mut s = String::new();
+                    s.push(ch);
+                    encode_text(encoding, &s)
+                }
+                ElementType::String => {
+                    let CoreValue::ObjectRef(str_ref) = val else {
+                        return Ok(CoreLibOutcome::throw_with_message(
+                            BuiltInExceptionKind::ArgumentNullException,
+                            "Value cannot be null. (Parameter 'value')",
+                        ));
+                    };
+                    let text = ctx.heap.get_string(str_ref)?.to_owned();
+                    let encoded = encode_text(encoding, &text);
+                    let len_u32 = u32::try_from(encoded.len()).map_err(|_| {
+                        ForgeError::runtime(541, "BinaryWriter.Write(string) exceeds u32 length")
+                    })?;
+                    let mut framed = Vec::with_capacity(5 + encoded.len());
+                    encode_7bit_uint(len_u32, &mut framed);
+                    framed.extend_from_slice(&encoded);
+                    framed
+                }
+                ElementType::SzArray(_) => {
+                    let CoreValue::ObjectRef(arr_ref) = val else {
+                        return Ok(CoreLibOutcome::throw_with_message(
+                            BuiltInExceptionKind::ArgumentNullException,
+                            "Value cannot be null. (Parameter 'buffer')",
+                        ));
+                    };
+                    read_byte_array(ctx, arr_ref)?
+                }
+                ElementType::GenericInst { .. } => read_span_bytes_for_stream(ctx, val)?,
+                _ => return Ok(CoreLibOutcome::NotHandled),
+            };
+            Ok(stream_write_to_outcome(write_bytes_to_managed_stream(
+                ctx, stream_ref, &bytes,
+            )?))
+        }
+        ("Write", [ElementType::SzArray(_), ElementType::I4, ElementType::I4]) => {
+            if closed {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ObjectDisposedException,
+                ));
+            }
+            let CoreValue::ObjectRef(arr_ref) = require_arg(args, 0)? else {
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::ArgumentNullException,
+                    "Value cannot be null. (Parameter 'buffer')",
+                ));
+            };
+            let offset =
+                require_arg(args, 1)?.expect_i32("BinaryWriter.Write(byte[], int, int)")?;
+            let count = require_arg(args, 2)?.expect_i32("BinaryWriter.Write(byte[], int, int)")?;
+            let raw = read_byte_array(ctx, arr_ref)?;
+            let (off, cnt) = match validate_io_buffer_args(raw.len(), offset, count) {
+                Ok(v) => v,
+                Err(ex) => return Ok(CoreLibOutcome::throw(ex)),
+            };
+            Ok(stream_write_to_outcome(write_bytes_to_managed_stream(
+                ctx,
+                stream_ref,
+                &raw[off..off + cnt],
+            )?))
+        }
+        _ => Ok(CoreLibOutcome::NotHandled),
+    }
+}
+
+// ============================================================================
+// System.IO.BinaryReader
+// ============================================================================
+
+pub(crate) fn dispatch_binary_reader_ctor(
+    ctx: &mut CoreLibContext<'_>,
+    sig: &MethodSig,
+    args: &[CoreValue],
+) -> Result<CoreLibOutcome> {
+    let roots = collect_roots(None, args);
+    match sig.params.as_slice() {
+        [ElementType::Class(_)] => {
+            let CoreValue::ObjectRef(st_ref) = require_arg(args, 0)? else {
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::ArgumentNullException,
+                    "Value cannot be null. (Parameter 'input')",
+                ));
+            };
+            if let Err(outcome) = check_stream_can_read(ctx, st_ref)? {
+                return Ok(outcome);
+            }
+            ctx.maybe_gc(&roots)?;
+            let br = ctx
+                .heap
+                .alloc_binary_reader(st_ref, EncodingKind::Utf8, false)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(br))))
+        }
+        [ElementType::Class(_), ElementType::Class(_)] => {
+            let CoreValue::ObjectRef(st_ref) = require_arg(args, 0)? else {
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::ArgumentNullException,
+                    "Value cannot be null. (Parameter 'input')",
+                ));
+            };
+            if let Err(outcome) = check_stream_can_read(ctx, st_ref)? {
+                return Ok(outcome);
+            }
+            let enc = match extract_encoding_arg(ctx, require_arg(args, 1)?)? {
+                Ok(e) => e,
+                Err(ex) => return Ok(CoreLibOutcome::throw(ex)),
+            };
+            ctx.maybe_gc(&roots)?;
+            let br = ctx.heap.alloc_binary_reader(st_ref, enc, false)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(br))))
+        }
+        [
+            ElementType::Class(_),
+            ElementType::Class(_),
+            ElementType::Boolean,
+        ] => {
+            let CoreValue::ObjectRef(st_ref) = require_arg(args, 0)? else {
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::ArgumentNullException,
+                    "Value cannot be null. (Parameter 'input')",
+                ));
+            };
+            if let Err(outcome) = check_stream_can_read(ctx, st_ref)? {
+                return Ok(outcome);
+            }
+            let enc = match extract_encoding_arg(ctx, require_arg(args, 1)?)? {
+                Ok(e) => e,
+                Err(ex) => return Ok(CoreLibOutcome::throw(ex)),
+            };
+            let leave_open =
+                require_arg(args, 2)?.expect_i32("BinaryReader..ctor(..., bool leaveOpen)")? != 0;
+            ctx.maybe_gc(&roots)?;
+            let br = ctx.heap.alloc_binary_reader(st_ref, enc, leave_open)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(br))))
+        }
+        _ => Ok(CoreLibOutcome::NotHandled),
+    }
+}
+
+fn read_exact_from_local_stream(
+    ctx: &mut CoreLibContext<'_>,
+    stream_ref: GcRef,
+    exact_count: usize,
+) -> Result<core::result::Result<Vec<u8>, CoreLibOutcome>> {
+    let mut out = Vec::with_capacity(exact_count);
+    while out.len() < exact_count {
+        let remaining = exact_count - out.len();
+        match read_bytes_from_managed_stream(ctx, stream_ref, remaining)? {
+            Ok(chunk) if chunk.is_empty() => {
+                return Ok(Err(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::EndOfStreamException,
+                )));
+            }
+            Ok(chunk) => out.extend_from_slice(&chunk),
+            Err(outcome) => return Ok(Err(outcome)),
+        }
+    }
+    Ok(Ok(out))
+}
+
+fn read_7bit_uint_from_local_stream(
+    ctx: &mut CoreLibContext<'_>,
+    stream_ref: GcRef,
+) -> Result<core::result::Result<u32, CoreLibOutcome>> {
+    let mut result: u32 = 0;
+    let mut shift: u32 = 0;
+    loop {
+        if shift == 35 {
+            return Ok(Err(CoreLibOutcome::throw_with_message(
+                BuiltInExceptionKind::FormatException,
+                "Too many bytes in what should have been a 7-bit encoded Int32.",
+            )));
+        }
+        let b = match read_exact_from_local_stream(ctx, stream_ref, 1)? {
+            Ok(v) => v[0],
+            Err(outcome) => return Ok(Err(outcome)),
+        };
+        result |= u32::from(b & 0x7F) << shift;
+        if (b & 0x80) == 0 {
+            return Ok(Ok(result));
+        }
+        shift += 7;
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn dispatch_binary_reader_instance(
+    ctx: &mut CoreLibContext<'_>,
+    method_name: &str,
+    sig: &MethodSig,
+    receiver: CoreValue,
+    args: &[CoreValue],
+) -> Result<CoreLibOutcome> {
+    let CoreValue::ObjectRef(br_ref) = receiver else {
+        if receiver == CoreValue::Null {
+            return Ok(CoreLibOutcome::throw(
+                BuiltInExceptionKind::NullReferenceException,
+            ));
+        }
+        return Err(ForgeError::runtime(
+            509,
+            format!("BinaryReader::{method_name} requires object receiver, found {receiver}"),
+        ));
+    };
+    let roots = collect_roots(Some(receiver), args);
+
+    let (stream_ref, encoding, closed) = match ctx.heap.get(br_ref)? {
+        HeapObject::BinaryReader {
+            stream,
+            encoding,
+            closed,
+            ..
+        } => (*stream, *encoding, *closed),
+        other => {
+            return Err(ForgeError::runtime(
+                506,
+                format!("expected BinaryReader, found {}", other.runtime_type_id()),
+            ));
+        }
+    };
+
+    if matches!(method_name, "Dispose" | "Close") && sig.params.is_empty() {
+        return dispose_managed_stream_object(ctx, br_ref);
+    }
+    if method_name == "get_BaseStream" && sig.params.is_empty() {
+        return Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
+            stream_ref,
+        ))));
+    }
+    if closed {
+        return Ok(CoreLibOutcome::throw(
+            BuiltInExceptionKind::ObjectDisposedException,
+        ));
+    }
+
+    let net_stream = match *ctx.heap.get(stream_ref)? {
+        HeapObject::NetworkStream {
+            stream_id,
+            closed: ns_closed,
+        } => {
+            if ns_closed {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ObjectDisposedException,
+                ));
+            }
+            Some(stream_id)
+        }
+        _ => None,
+    };
+
+    let fixed_kind = match (method_name, sig.params.as_slice()) {
+        ("ReadBoolean", []) => Some(BinaryReadKind::Bool),
+        ("ReadByte", []) => Some(BinaryReadKind::Byte),
+        ("ReadSByte", []) => Some(BinaryReadKind::SByte),
+        ("ReadInt16", []) => Some(BinaryReadKind::Int16),
+        ("ReadUInt16", []) => Some(BinaryReadKind::UInt16),
+        ("ReadInt32", []) => Some(BinaryReadKind::Int32),
+        ("ReadUInt32", []) => Some(BinaryReadKind::UInt32),
+        ("ReadInt64", []) => Some(BinaryReadKind::Int64),
+        ("ReadUInt64", []) => Some(BinaryReadKind::UInt64),
+        ("ReadSingle", []) => Some(BinaryReadKind::Single),
+        ("ReadDouble", []) => Some(BinaryReadKind::Double),
+        _ => None,
+    };
+
+    if let Some(kind) = fixed_kind {
+        if let Some(stream_id) = net_stream {
+            return Ok(CoreLibOutcome::NetworkStreamRead {
+                stream_id,
+                op: NetworkStreamReadOp::BinaryFixed(kind),
+            });
+        }
+        return match read_exact_from_local_stream(ctx, stream_ref, kind.byte_len())? {
+            Ok(bytes) => Ok(CoreLibOutcome::Returned(Some(kind.decode(&bytes)))),
+            Err(outcome) => Ok(outcome),
+        };
+    }
+
+    match (method_name, sig.params.as_slice()) {
+        ("ReadString", []) => {
+            if let Some(stream_id) = net_stream {
+                return Ok(CoreLibOutcome::NetworkStreamRead {
+                    stream_id,
+                    op: NetworkStreamReadOp::BinaryString { encoding },
+                });
+            }
+            let len_u32 = match read_7bit_uint_from_local_stream(ctx, stream_ref)? {
+                Ok(n) => n,
+                Err(outcome) => return Ok(outcome),
+            };
+            if len_u32.cast_signed() < 0 {
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::IoException,
+                    "BinaryReader encountered an invalid string length.",
+                ));
+            }
+            let raw = match read_exact_from_local_stream(ctx, stream_ref, len_u32 as usize)? {
+                Ok(b) => b,
+                Err(outcome) => return Ok(outcome),
+            };
+            let decoded = decode_text(encoding, &raw);
+            ctx.maybe_gc(&roots)?;
+            let s_ref = ctx.heap.alloc_string(decoded)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(s_ref))))
+        }
+        ("Read7BitEncodedInt", []) => {
+            if net_stream.is_some() {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::NotSupportedException,
+                ));
+            }
+            match read_7bit_uint_from_local_stream(ctx, stream_ref)? {
+                Ok(n) => Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(
+                    n.cast_signed(),
+                )))),
+                Err(outcome) => Ok(outcome),
+            }
+        }
+        ("ReadBytes", [ElementType::I4]) => {
+            let count = require_arg(args, 0)?.expect_i32("BinaryReader.ReadBytes(int)")?;
+            let Ok(cnt) = usize::try_from(count) else {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentOutOfRangeException,
+                ));
+            };
+            if cnt == 0 {
+                let empty = alloc_byte_array(ctx, &[], &roots)?;
+                return Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(empty))));
+            }
+            if let Some(stream_id) = net_stream {
+                return Ok(CoreLibOutcome::NetworkStreamRead {
+                    stream_id,
+                    op: NetworkStreamReadOp::BinaryBytes { count: cnt },
+                });
+            }
+            let mut out = Vec::with_capacity(cnt.min(65_536));
+            while out.len() < cnt {
+                match read_bytes_from_managed_stream(ctx, stream_ref, cnt - out.len())? {
+                    Ok(chunk) if chunk.is_empty() => break,
+                    Ok(chunk) => out.extend_from_slice(&chunk),
+                    Err(outcome) => return Ok(outcome),
+                }
+            }
+            let arr = alloc_byte_array(ctx, &out, &roots)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(arr))))
+        }
+        ("Read", [ElementType::SzArray(_), ElementType::I4, ElementType::I4]) => {
+            let CoreValue::ObjectRef(arr_ref) = require_arg(args, 0)? else {
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::ArgumentNullException,
+                    "Value cannot be null. (Parameter 'buffer')",
+                ));
+            };
+            let offset = require_arg(args, 1)?.expect_i32("BinaryReader.Read(byte[], int, int)")?;
+            let count = require_arg(args, 2)?.expect_i32("BinaryReader.Read(byte[], int, int)")?;
+            let (_, arr_len) = ctx.heap.array_info(arr_ref)?;
+            let (off, cnt) = match validate_io_buffer_args(arr_len, offset, count) {
+                Ok(v) => v,
+                Err(ex) => return Ok(CoreLibOutcome::throw(ex)),
+            };
+            if let Some(stream_id) = net_stream {
+                if cnt == 0 {
+                    return Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(0))));
+                }
+                return Ok(CoreLibOutcome::NetworkStreamRead {
+                    stream_id,
+                    op: NetworkStreamReadOp::IntoArray {
+                        arr_ref,
+                        offset: off,
+                        count: cnt,
+                    },
+                });
+            }
+            let chunk = match read_bytes_from_managed_stream(ctx, stream_ref, cnt)? {
+                Ok(c) => c,
+                Err(outcome) => return Ok(outcome),
+            };
+            for (i, &b) in chunk.iter().enumerate() {
+                ctx.heap
+                    .set_array_element(arr_ref, off + i, ManagedValue::I32(i32::from(b)))?;
+            }
+            let n_i32 = i32::try_from(chunk.len())
+                .map_err(|_| ForgeError::runtime(541, "BinaryReader.Read count exceeds int32"))?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(n_i32))))
+        }
         _ => Ok(CoreLibOutcome::NotHandled),
     }
 }

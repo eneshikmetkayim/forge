@@ -27,7 +27,7 @@ const TYPE_ATTR_INTERFACE: u32 = 0x0000_0020;
 /// Built-in runtime `TypeId` of `System.Object` (matches `forge_gc::TypeId::OBJECT`).
 const TYPE_ID_OBJECT: u32 = 1;
 /// First user-defined runtime `TypeId` (matches `forge_gc::TypeId::FIRST_USER_TYPE_ID`).
-const FIRST_USER_TYPE_ID: u32 = 175;
+const FIRST_USER_TYPE_ID: u32 = 198;
 
 /// Result of attempting to lower a `CIL` method or call-graph into `forge-ir`.
 #[derive(Debug, Clone, PartialEq, Eq)]

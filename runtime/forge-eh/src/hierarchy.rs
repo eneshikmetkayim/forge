@@ -69,6 +69,14 @@ pub enum BuiltInExceptionKind {
     ChannelClosedException,
     /// `System.IO.InvalidDataException`.
     InvalidDataException,
+    /// `System.UriFormatException`.
+    UriFormatException,
+    /// `System.IO.EndOfStreamException`.
+    EndOfStreamException,
+    /// `System.Net.Sockets.SocketException`.
+    SocketException,
+    /// `System.MissingMethodException`.
+    MissingMethodException,
 }
 
 impl BuiltInExceptionKind {
@@ -106,6 +114,10 @@ impl BuiltInExceptionKind {
             Self::SemaphoreFullException => TypeId::SEMAPHORE_FULL_EXCEPTION,
             Self::ChannelClosedException => TypeId::CHANNEL_CLOSED_EXCEPTION,
             Self::InvalidDataException => TypeId::INVALID_DATA_EXCEPTION,
+            Self::UriFormatException => TypeId::URI_FORMAT_EXCEPTION,
+            Self::EndOfStreamException => TypeId::END_OF_STREAM_EXCEPTION,
+            Self::SocketException => TypeId::SOCKET_EXCEPTION,
+            Self::MissingMethodException => TypeId::MISSING_METHOD_EXCEPTION,
         }
     }
 
@@ -143,6 +155,10 @@ impl BuiltInExceptionKind {
             Self::SemaphoreFullException => "System.Threading.SemaphoreFullException",
             Self::ChannelClosedException => "System.Threading.Channels.ChannelClosedException",
             Self::InvalidDataException => "System.IO.InvalidDataException",
+            Self::UriFormatException => "System.UriFormatException",
+            Self::EndOfStreamException => "System.IO.EndOfStreamException",
+            Self::SocketException => "System.Net.Sockets.SocketException",
+            Self::MissingMethodException => "System.MissingMethodException",
         }
     }
 
@@ -192,6 +208,12 @@ impl BuiltInExceptionKind {
             }
             Self::ChannelClosedException => "The channel has been closed.",
             Self::InvalidDataException => "Found invalid data while decoding.",
+            Self::UriFormatException => {
+                "Invalid URI: The format of the URI could not be determined."
+            }
+            Self::EndOfStreamException => "Unable to read beyond the end of the stream.",
+            Self::SocketException => "A socket operation failed.",
+            Self::MissingMethodException => "Attempted to access a missing method.",
         }
     }
 
@@ -241,6 +263,10 @@ impl BuiltInExceptionKind {
                 Some(Self::ChannelClosedException)
             }
             ("System.IO", "InvalidDataException") => Some(Self::InvalidDataException),
+            ("System", "UriFormatException") => Some(Self::UriFormatException),
+            ("System.IO", "EndOfStreamException") => Some(Self::EndOfStreamException),
+            ("System.Net.Sockets", "SocketException") => Some(Self::SocketException),
+            ("System", "MissingMethodException") => Some(Self::MissingMethodException),
             _ => None,
         }
     }
@@ -279,6 +305,10 @@ impl BuiltInExceptionKind {
             TypeId::SEMAPHORE_FULL_EXCEPTION => Some(Self::SemaphoreFullException),
             TypeId::CHANNEL_CLOSED_EXCEPTION => Some(Self::ChannelClosedException),
             TypeId::INVALID_DATA_EXCEPTION => Some(Self::InvalidDataException),
+            TypeId::URI_FORMAT_EXCEPTION => Some(Self::UriFormatException),
+            TypeId::END_OF_STREAM_EXCEPTION => Some(Self::EndOfStreamException),
+            TypeId::SOCKET_EXCEPTION => Some(Self::SocketException),
+            TypeId::MISSING_METHOD_EXCEPTION => Some(Self::MissingMethodException),
             _ => None,
         }
     }

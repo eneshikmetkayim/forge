@@ -487,6 +487,57 @@ pub(crate) fn dispatch_file_static(
                 Err(err) => Ok(map_io_error(&err, &path, false)),
             }
         }
+        ("Open", [ElementType::String, _], ElementType::Class(_)) => {
+            let Some(path) = expect_optional_string(ctx, require_arg(args, 0)?, "File.Open")?
+            else {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentNullException,
+                ));
+            };
+            let mode = require_arg(args, 1)?.expect_i32("File.Open(string, FileMode)")?;
+            let access = if mode == 6 { 2 } else { 3 };
+            crate::streams::open_file_stream_for_path(ctx, &path, mode, access, &roots)
+        }
+        ("Open", [ElementType::String, _, _], ElementType::Class(_)) => {
+            let Some(path) = expect_optional_string(ctx, require_arg(args, 0)?, "File.Open")?
+            else {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentNullException,
+                ));
+            };
+            let mode =
+                require_arg(args, 1)?.expect_i32("File.Open(string, FileMode, FileAccess)")?;
+            let access =
+                require_arg(args, 2)?.expect_i32("File.Open(string, FileMode, FileAccess)")?;
+            crate::streams::open_file_stream_for_path(ctx, &path, mode, access, &roots)
+        }
+        ("OpenRead", [ElementType::String], ElementType::Class(_)) => {
+            let Some(path) = expect_optional_string(ctx, require_arg(args, 0)?, "File.OpenRead")?
+            else {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentNullException,
+                ));
+            };
+            crate::streams::open_file_stream_for_path(ctx, &path, 3, 1, &roots)
+        }
+        ("OpenWrite", [ElementType::String], ElementType::Class(_)) => {
+            let Some(path) = expect_optional_string(ctx, require_arg(args, 0)?, "File.OpenWrite")?
+            else {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentNullException,
+                ));
+            };
+            crate::streams::open_file_stream_for_path(ctx, &path, 4, 2, &roots)
+        }
+        ("Create", [ElementType::String], ElementType::Class(_)) => {
+            let Some(path) = expect_optional_string(ctx, require_arg(args, 0)?, "File.Create")?
+            else {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentNullException,
+                ));
+            };
+            crate::streams::open_file_stream_for_path(ctx, &path, 2, 3, &roots)
+        }
         _ => Ok(CoreLibOutcome::NotHandled),
     }
 }
