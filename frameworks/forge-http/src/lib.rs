@@ -35,10 +35,12 @@ pub mod body_limit;
 pub mod client;
 pub mod cors;
 pub mod middleware;
+pub mod multipart;
 pub mod rate_limit;
 pub mod server;
 pub mod sse;
 pub mod types;
+pub mod websocket;
 
 use forge_foundation::{ErrorCode, ErrorDomain};
 
@@ -50,6 +52,11 @@ pub use middleware::{
     BoxHttpFuture, REQUEST_ID_HEADER, RequestIdLayer, RequestIdService, TelemetryLayer,
     TelemetryService,
 };
+pub use multipart::{
+    DEFAULT_MAX_MULTIPART_FIELD_NAME_BYTES, DEFAULT_MAX_MULTIPART_PARTS,
+    DEFAULT_MAX_MULTIPART_TOTAL_BYTES, MultipartLimits, MultipartPart, parse_multipart,
+    parse_multipart_boundary, parse_multipart_request,
+};
 pub use rate_limit::{
     ClientKeyExtractor, ManualRateLimitClock, RATE_LIMIT_LIMIT_HEADER, RATE_LIMIT_REMAINING_HEADER,
     RETRY_AFTER_HEADER, RateLimitClock, RateLimitDecision, RateLimitPolicy, RateLimiterMiddleware,
@@ -58,6 +65,11 @@ pub use rate_limit::{
 pub use server::{HttpServer, HttpServerHandle};
 pub use sse::{CONTENT_TYPE_EVENT_STREAM, SseEvent, SseResponse};
 pub use types::{HttpRequest, HttpResponse, ProblemDetails, status_for_error};
+pub use websocket::{
+    DEFAULT_MAX_PAYLOAD_BYTES, WEBSOCKET_GUID, WEBSOCKET_VERSION, WsConfig, WsConnection, WsFrame,
+    WsOpcode, accept_websocket, compute_accept_key, connect_websocket, decode_frame, encode_frame,
+    validate_sec_websocket_key, validate_upgrade_request,
+};
 
 /// Error code for malformed client HTTP requests.
 pub const ERR_HTTP_BAD_REQUEST: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 600);
@@ -87,3 +99,11 @@ pub const ERR_HTTP_INVALID_RATE_LIMIT: ErrorCode = ErrorCode::new(ErrorDomain::F
 pub const ERR_HTTP_PAYLOAD_TOO_LARGE: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 612);
 /// Error code for invalid or newline-injected Server-Sent Events (SSE) fields.
 pub const ERR_HTTP_INVALID_SSE: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 613);
+/// Error code for invalid RFC 6455 WebSocket HTTP upgrade handshakes.
+pub const ERR_HTTP_WEBSOCKET_HANDSHAKE: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 614);
+/// Error code for RFC 6455 WebSocket framing or protocol violations.
+pub const ERR_HTTP_WEBSOCKET_PROTOCOL: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 615);
+/// Error code for malformed RFC 7578 `multipart/form-data` headers or payloads.
+pub const ERR_HTTP_MULTIPART_INVALID: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 616);
+/// Error code for HTTP 403 Forbidden responses.
+pub const ERR_HTTP_FORBIDDEN: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 617);

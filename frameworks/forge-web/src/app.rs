@@ -30,6 +30,15 @@ use crate::health::{
 use crate::router::{
     CompiledRouter, RouteMatch, Router, method_not_allowed_response, not_found_response,
 };
+use crate::static_files::{
+    StaticFilesConfig, normalize_mount_prefix, serve_static_file, strip_mount_prefix,
+};
+
+#[derive(Debug, Clone)]
+struct StaticFilesMount {
+    prefix: String,
+    config: StaticFilesConfig,
+}
 
 type ConfigCallback = Box<dyn FnOnce(ConfigBuilder) -> ConfigBuilder>;
 type ServiceCallback = Box<dyn FnOnce(&mut ServiceCollection, &ConfigRoot) -> Result<()>>;
@@ -54,6 +63,7 @@ pub struct WebAppBuilder {
     body_limit_middleware: Option<BodyLimitMiddleware>,
     rate_limiter_middleware: Option<RateLimiterMiddleware>,
     etag_middleware: Option<ETagMiddleware>,
+    static_mounts: Vec<StaticFilesMount>,
     request_id_prefix: Option<String>,
     drain_timeout: Option<Duration>,
 }
@@ -319,6 +329,22 @@ impl WebAppBuilder {
         self
     }
 
+    /// Mounts a path-traversal-hardened static file directory at `mount_prefix`
+    /// (for example `"/static"` or `"/"`). Explicit API routes registered on
+    /// the router always take precedence over static file mounts.
+    #[must_use]
+    pub fn with_static_files(
+        mut self,
+        mount_prefix: impl Into<String>,
+        config: StaticFilesConfig,
+    ) -> Self {
+        self.static_mounts.push(StaticFilesMount {
+            prefix: normalize_mount_prefix(&mount_prefix.into()),
+            config,
+        });
+        self
+    }
+
     /// Overrides the generated `x-request-id` prefix used by [`RequestIdLayer`].
     #[must_use]
     pub fn with_request_id_prefix(mut self, prefix: impl Into<String>) -> Self {
@@ -441,6 +467,7 @@ impl WebAppBuilder {
             body_limit_middleware: self.body_limit_middleware,
             rate_limiter_middleware: self.rate_limiter_middleware,
             etag_middleware: self.etag_middleware,
+            static_mounts: self.static_mounts,
             request_id_prefix: self.request_id_prefix,
             drain_timeout: self.drain_timeout,
         })
@@ -472,6 +499,7 @@ pub struct WebApp {
     body_limit_middleware: Option<BodyLimitMiddleware>,
     rate_limiter_middleware: Option<RateLimiterMiddleware>,
     etag_middleware: Option<ETagMiddleware>,
+    static_mounts: Vec<StaticFilesMount>,
     request_id_prefix: Option<String>,
     drain_timeout: Option<Duration>,
 }
@@ -520,6 +548,7 @@ impl WebApp {
             services: self.services.clone(),
             config: Arc::clone(&self.config),
             telemetry: self.telemetry.clone(),
+            static_mounts: Arc::new(self.static_mounts),
         };
 
         let service = ServiceBuilder::new()
@@ -733,6 +762,7 @@ struct RouterService {
     services: ServiceProvider,
     config: Arc<ConfigRoot>,
     telemetry: TelemetryProvider,
+    static_mounts: Arc<Vec<StaticFilesMount>>,
 }
 
 impl Service<HttpRequest> for RouterService {
@@ -749,6 +779,7 @@ impl Service<HttpRequest> for RouterService {
         let services = self.services.clone();
         let config = Arc::clone(&self.config);
         let telemetry = self.telemetry.clone();
+        let static_mounts = Arc::clone(&self.static_mounts);
 
         Box::pin(async move {
             match matched {
@@ -771,7 +802,14 @@ impl Service<HttpRequest> for RouterService {
                     req.path(),
                     &allowed,
                 )),
-                RouteMatch::NotFound => Ok(not_found_response(req.path())),
+                RouteMatch::NotFound => {
+                    for mount in static_mounts.iter() {
+                        if strip_mount_prefix(&mount.prefix, req.path()).is_some() {
+                            return Ok(serve_static_file(&req, &mount.config, Some(&mount.prefix)));
+                        }
+                    }
+                    Ok(not_found_response(req.path()))
+                }
             }
         })
     }
