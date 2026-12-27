@@ -9,20 +9,24 @@ use std::time::Duration;
 
 use forge_cil::{CilDecoder, DecodedInstruction, Instruction};
 use forge_corelib::{
-    ByRefTarget, CoreLibContext, CoreLibHost, CoreLibOutcome, CoreValue,
+    ByRefTarget, CoreLibContext, CoreLibHost, CoreLibOutcome, CoreValue, ForgeDecimal,
+    MAX_DATETIME_TICKS, MIN_DATETIME_TICKS, UNIX_EPOCH_TICKS, apply_alignment,
     default_object_to_string as corelib_default_to_string, dispatch_builder_of_t_instance,
     dispatch_builder_of_t_static, dispatch_builtin_enumerator_instance,
     dispatch_collection_get_enumerator, dispatch_dictionary_get_enumerator,
     dispatch_dictionary_keys_or_values, dispatch_dictionary_method, dispatch_dictionary_newobj,
     dispatch_dictionary_projection_collection, dispatch_enumerable_empty,
-    dispatch_enumerable_range, dispatch_enumerable_repeat, dispatch_http_client_instance,
-    dispatch_http_content_instance, dispatch_instance_method, dispatch_json_deserialize,
-    dispatch_json_serialize, dispatch_kvp_instance, dispatch_kvp_newobj, dispatch_list_method,
-    dispatch_list_newobj, dispatch_memory_extensions_generic, dispatch_memory_extensions_static,
-    dispatch_newobj, dispatch_reflection_instance, dispatch_reflection_static,
+    dispatch_enumerable_range, dispatch_enumerable_repeat, dispatch_equality_comparer,
+    dispatch_http_client_instance, dispatch_http_content_instance, dispatch_instance_method,
+    dispatch_interpolated_append_generic, dispatch_json_deserialize, dispatch_json_serialize,
+    dispatch_kvp_instance, dispatch_kvp_newobj, dispatch_list_method, dispatch_list_newobj,
+    dispatch_memory_extensions_generic, dispatch_memory_extensions_static, dispatch_newobj,
+    dispatch_nullable_helper_generic, dispatch_nullable_instance, dispatch_nullable_newobj,
+    dispatch_nullable_static, dispatch_reflection_instance, dispatch_reflection_static,
     dispatch_span_enumerator_instance, dispatch_span_instance, dispatch_span_newobj,
     dispatch_span_static, dispatch_static_method, dispatch_task_awaiter_instance,
-    dispatch_task_generic_static, dispatch_task_of_t_instance,
+    dispatch_task_generic_static, dispatch_task_of_t_instance, format_boxed_value, format_datetime,
+    format_guid, format_timespan, managed_value_hash_code, managed_values_equal_with_types,
 };
 use forge_cts::{
     CctorState, FieldDescriptor, ObjectIntrinsic, StaticStorage, TypeTable, VTableTarget,
@@ -1749,9 +1753,9 @@ impl<'a, 'b> StepExec<'a, 'b> {
             | Instruction::Volatile
             | Instruction::Tail => {}
             Instruction::Dup => {
-                let frame = current_frame_mut(call_stack)?;
-                let val = frame.peek()?;
-                frame.push(val)?;
+                let val = current_frame_mut(call_stack)?.peek()?;
+                let copied = self.clone_value_type_if_needed(call_stack, val)?;
+                current_frame_mut(call_stack)?.push(copied)?;
             }
             Instruction::Pop => {
                 let frame = current_frame_mut(call_stack)?;
@@ -1783,13 +1787,21 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 frame.push(Value::ObjectRef(gc_ref))?;
             }
             Instruction::LdArg(idx) => {
-                let frame = current_frame_mut(call_stack)?;
-                let val = frame.load_arg(idx)?;
-                frame.push(val)?;
+                let (val, is_this) = {
+                    let frame = current_frame_mut(call_stack)?;
+                    (frame.load_arg(idx)?, idx == 0 && frame.has_this())
+                };
+                let loaded = if is_this {
+                    val
+                } else {
+                    self.clone_value_type_if_needed(call_stack, val)?
+                };
+                current_frame_mut(call_stack)?.push(loaded)?;
             }
             Instruction::LdArgA(idx) => {
+                let frame_idx = call_stack.len().saturating_sub(1);
                 let frame = current_frame_mut(call_stack)?;
-                frame.push(Value::ArgRef(idx))?;
+                frame.push(Value::FrameArgRef(frame_idx, idx))?;
             }
             Instruction::StArg(idx) => {
                 let frame = current_frame_mut(call_stack)?;
@@ -1797,13 +1809,14 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 frame.store_arg(idx, val)?;
             }
             Instruction::LdLoc(idx) => {
-                let frame = current_frame_mut(call_stack)?;
-                let val = frame.load_local(idx)?;
-                frame.push(val)?;
+                let val = current_frame_mut(call_stack)?.load_local(idx)?;
+                let loaded = self.clone_value_type_if_needed(call_stack, val)?;
+                current_frame_mut(call_stack)?.push(loaded)?;
             }
             Instruction::LdLocA(idx) => {
+                let frame_idx = call_stack.len().saturating_sub(1);
                 let frame = current_frame_mut(call_stack)?;
-                frame.push(Value::LocalRef(idx))?;
+                frame.push(Value::FrameLocalRef(frame_idx, idx))?;
             }
             Instruction::StLoc(idx) => {
                 let frame = current_frame_mut(call_stack)?;
@@ -2350,6 +2363,33 @@ impl<'a, 'b> StepExec<'a, 'b> {
                             }
                         }
 
+                        if self.state.types.get(owner_type_id)?.generic_def
+                            == Some(TypeId::NULLABLE_OF_T)
+                            && member_ref.name == ".ctor"
+                        {
+                            let elem_ty = self
+                                .state
+                                .types
+                                .get(owner_type_id)?
+                                .generic_type_args
+                                .first()
+                                .cloned()
+                                .unwrap_or(ElementType::Object);
+                            let core_args = pop_core_args(call_stack, sig.params.len())?;
+                            let outcome = self.run_corelib(call_stack, |ctx| {
+                                dispatch_nullable_newobj(
+                                    ctx,
+                                    owner_type_id,
+                                    &elem_ty,
+                                    &sig,
+                                    &core_args,
+                                )
+                            })?;
+                            if self.apply_corelib_outcome(call_stack, outcome)? {
+                                return Ok(());
+                            }
+                        }
+
                         if self
                             .state
                             .types
@@ -2600,7 +2640,7 @@ impl<'a, 'b> StepExec<'a, 'b> {
         }
         popped_args.reverse();
 
-        let default_fields = self.state.types.default_instance_fields(type_id)?;
+        let default_fields = self.alloc_default_fields_for_type(type_id, 0)?;
         let obj_ref = self.state.heap.alloc_instance(type_id, default_fields)?;
 
         current_frame_mut(call_stack)?.push(Value::ObjectRef(obj_ref))?;
@@ -2724,6 +2764,20 @@ impl<'a, 'b> StepExec<'a, 'b> {
         match addr {
             Value::LocalRef(idx) => frame.load_local(idx),
             Value::ArgRef(idx) => frame.load_arg(idx),
+            Value::FrameLocalRef(frame_idx, idx) => call_stack
+                .get(frame_idx)
+                .ok_or_else(|| {
+                    ForgeError::runtime(515, format!("byref frame index {frame_idx} out of bounds"))
+                        .with_context(format!("offset=0x{offset:04X}"))
+                })?
+                .load_local(idx),
+            Value::FrameArgRef(frame_idx, idx) => call_stack
+                .get(frame_idx)
+                .ok_or_else(|| {
+                    ForgeError::runtime(515, format!("byref frame index {frame_idx} out of bounds"))
+                        .with_context(format!("offset=0x{offset:04X}"))
+                })?
+                .load_arg(idx),
             Value::FieldRef(obj_ref, slot) => {
                 let mv = self.state.heap.get_field(obj_ref, slot)?;
                 Ok(Value::from_managed(mv))
@@ -2770,6 +2824,20 @@ impl<'a, 'b> StepExec<'a, 'b> {
         match addr {
             Value::LocalRef(idx) => current_frame_mut(call_stack)?.store_local(idx, val),
             Value::ArgRef(idx) => current_frame_mut(call_stack)?.store_arg(idx, val),
+            Value::FrameLocalRef(frame_idx, idx) => call_stack
+                .get_mut(frame_idx)
+                .ok_or_else(|| {
+                    ForgeError::runtime(515, format!("byref frame index {frame_idx} out of bounds"))
+                        .with_context(format!("offset=0x{offset:04X}"))
+                })?
+                .store_local(idx, val),
+            Value::FrameArgRef(frame_idx, idx) => call_stack
+                .get_mut(frame_idx)
+                .ok_or_else(|| {
+                    ForgeError::runtime(515, format!("byref frame index {frame_idx} out of bounds"))
+                        .with_context(format!("offset=0x{offset:04X}"))
+                })?
+                .store_arg(idx, val),
             Value::FieldRef(obj_ref, slot) => {
                 let obj_ty = self.state.heap.object_type_id(obj_ref)?;
                 let field_ty = self
@@ -2847,7 +2915,10 @@ impl<'a, 'b> StepExec<'a, 'b> {
             }
             addr @ (Value::LocalRef(_)
             | Value::ArgRef(_)
+            | Value::FrameLocalRef(_, _)
+            | Value::FrameArgRef(_, _)
             | Value::FieldRef(_, _)
+            | Value::StaticFieldRef(_, _)
             | Value::ArrayElemRef(_, _)) => {
                 let loaded = self.read_managed_address(call_stack, addr, offset)?;
                 match loaded {
@@ -2862,8 +2933,7 @@ impl<'a, 'b> StepExec<'a, 'b> {
                         )?;
                         let owner_id = field_desc.owner_type_id;
                         if self.state.types.get(owner_id)?.base_type == Some(TypeId::VALUE_TYPE) {
-                            let default_fields =
-                                self.state.types.default_instance_fields(owner_id)?;
+                            let default_fields = self.alloc_default_fields_for_type(owner_id, 0)?;
                             let new_ref =
                                 self.state.heap.alloc_instance(owner_id, default_fields)?;
                             self.write_managed_address(
@@ -2929,7 +2999,21 @@ impl<'a, 'b> StepExec<'a, 'b> {
             .with_context(format!("token={token}, offset=0x{offset:04X}")));
         }
         let mv = self.state.heap.get_field(obj_ref, field.slot_index)?;
-        current_frame_mut(call_stack)?.push(Value::from_managed(mv))
+        let val = if mv == ManagedValue::Null {
+            let mat = self.default_value_for_element_type_alloc(&field.field_type)?;
+            if mat == Value::Null {
+                Value::Null
+            } else {
+                let mat_mv = mat.into_managed(&field.field_type)?;
+                self.state
+                    .heap
+                    .set_field(obj_ref, field.slot_index, mat_mv)?;
+                self.clone_value_type_if_needed(call_stack, mat)?
+            }
+        } else {
+            self.clone_value_type_if_needed(call_stack, Value::from_managed(mv))?
+        };
+        current_frame_mut(call_stack)?.push(val)
     }
 
     fn execute_ldflda(
@@ -3014,21 +3098,25 @@ impl<'a, 'b> StepExec<'a, 'b> {
     fn execute_ldobj(
         &mut self,
         call_stack: &mut [CallFrame],
-        _token: MetadataToken,
+        token: MetadataToken,
         offset: usize,
     ) -> Result<()> {
         let addr = current_frame_mut(call_stack)?.pop()?;
         let val = self.read_managed_address(call_stack, addr, offset)?;
-        // Copy user-defined struct instances by value on `ldobj`.
-        let copied = if let Value::ObjectRef(obj_ref) = val
-            && let HeapObject::Instance { type_id, fields } = self.state.heap.get(obj_ref)?.clone()
-            && self.state.types.get(type_id)?.base_type == Some(TypeId::VALUE_TYPE)
-        {
-            self.maybe_collect_garbage(call_stack, &[obj_ref])?;
-            let cloned_ref = self.state.heap.alloc_instance(type_id, fields)?;
-            Value::ObjectRef(cloned_ref)
+        let copied = if val == Value::Null {
+            let (type_args, method_args) = {
+                let frame = current_frame_mut(call_stack)?;
+                (frame.type_args().to_vec(), frame.method_args().to_vec())
+            };
+            let elem_ty = self.state.types.resolve_type_token_to_element_type(
+                token,
+                self.metadata,
+                &type_args,
+                &method_args,
+            )?;
+            self.default_value_for_element_type_alloc(&elem_ty)?
         } else {
-            val
+            self.clone_value_type_if_needed(call_stack, val)?
         };
         current_frame_mut(call_stack)?.push(copied)
     }
@@ -3068,6 +3156,9 @@ impl<'a, 'b> StepExec<'a, 'b> {
         token: MetadataToken,
         offset: usize,
     ) -> Result<()> {
+        if let Some(val) = self.try_load_bcl_static_field(call_stack, token)? {
+            return current_frame_mut(call_stack)?.push(val);
+        }
         let field = self.resolve_field_descriptor(call_stack, token, None, true, offset)?;
         if !field.is_static {
             return Err(ForgeError::runtime(
@@ -3080,7 +3171,80 @@ impl<'a, 'b> StepExec<'a, 'b> {
             return Ok(());
         }
         let mv = self.state.statics.get_field(&field)?;
-        current_frame_mut(call_stack)?.push(Value::from_managed(mv))
+        let val = if mv == ManagedValue::Null {
+            let mat = self.default_value_for_element_type_alloc(&field.field_type)?;
+            if mat == Value::Null {
+                Value::Null
+            } else {
+                let mat_mv = mat.into_managed(&field.field_type)?;
+                self.state.statics.set_field(&field, mat_mv)?;
+                self.clone_value_type_if_needed(call_stack, mat)?
+            }
+        } else {
+            self.clone_value_type_if_needed(call_stack, Value::from_managed(mv))?
+        };
+        current_frame_mut(call_stack)?.push(val)
+    }
+
+    fn try_load_bcl_static_field(
+        &mut self,
+        call_stack: &[CallFrame],
+        token: MetadataToken,
+    ) -> Result<Option<Value>> {
+        if token.table() != Some(TableId::MemberRef) {
+            return Ok(None);
+        }
+        let mr = self.metadata.member_ref(token.row_index())?;
+        if mr.class.table() != Some(TableId::TypeRef) {
+            return Ok(None);
+        }
+        let tr = self.metadata.type_ref(mr.class.row_index())?;
+        match (tr.type_namespace, tr.type_name, mr.name) {
+            ("System", "String", "Empty") => {
+                self.maybe_collect_garbage(call_stack, &[])?;
+                let r = self.state.heap.alloc_string(String::new())?;
+                Ok(Some(Value::ObjectRef(r)))
+            }
+            ("System", "Decimal", "Zero" | "One" | "MinusOne" | "MaxValue" | "MinValue") => {
+                let d = match mr.name {
+                    "Zero" => ForgeDecimal::ZERO,
+                    "One" => ForgeDecimal::ONE,
+                    "MinusOne" => ForgeDecimal::MINUS_ONE,
+                    "MaxValue" => ForgeDecimal::MAX_VALUE,
+                    _ => ForgeDecimal::MIN_VALUE,
+                };
+                self.maybe_collect_garbage(call_stack, &[])?;
+                let (lo, mid, hi, flags) = d.to_raw();
+                let r = self.state.heap.alloc_decimal(lo, mid, hi, flags)?;
+                Ok(Some(Value::ObjectRef(r)))
+            }
+            ("System", "TimeSpan", "Zero" | "MinValue" | "MaxValue") => {
+                let ticks = match mr.name {
+                    "Zero" => 0,
+                    "MinValue" => i64::MIN,
+                    _ => i64::MAX,
+                };
+                self.maybe_collect_garbage(call_stack, &[])?;
+                let r = self.state.heap.alloc_timespan(ticks)?;
+                Ok(Some(Value::ObjectRef(r)))
+            }
+            ("System", "DateTime", "UnixEpoch" | "MinValue" | "MaxValue") => {
+                let (ticks, kind) = match mr.name {
+                    "UnixEpoch" => (UNIX_EPOCH_TICKS, 1),
+                    "MinValue" => (MIN_DATETIME_TICKS, 0),
+                    _ => (MAX_DATETIME_TICKS, 0),
+                };
+                self.maybe_collect_garbage(call_stack, &[])?;
+                let r = self.state.heap.alloc_datetime(ticks, kind)?;
+                Ok(Some(Value::ObjectRef(r)))
+            }
+            ("System", "Guid", "Empty") => {
+                self.maybe_collect_garbage(call_stack, &[])?;
+                let r = self.state.heap.alloc_guid([0u8; 16])?;
+                Ok(Some(Value::ObjectRef(r)))
+            }
+            _ => Ok(None),
+        }
     }
 
     fn execute_ldsflda(
@@ -3090,6 +3254,9 @@ impl<'a, 'b> StepExec<'a, 'b> {
         token: MetadataToken,
         offset: usize,
     ) -> Result<()> {
+        if let Some(val) = self.try_load_bcl_static_field(call_stack, token)? {
+            return current_frame_mut(call_stack)?.push(val);
+        }
         let field = self.resolve_field_descriptor(call_stack, token, None, true, offset)?;
         if !field.is_static {
             return Err(ForgeError::runtime(
@@ -3222,7 +3389,18 @@ impl<'a, 'b> StepExec<'a, 'b> {
             &method_args,
         )?;
         let elem_kind = self.element_type_to_array_kind(&elem_ty)?;
-        let arr_ref = self.state.heap.alloc_array(elem_kind, len)?;
+        let arr_ref = if self.element_type_needs_value_alloc(&elem_ty) {
+            let mut elems = Vec::with_capacity(len);
+            for _ in 0..len {
+                let def_val = self.default_value_for_element_type_alloc(&elem_ty)?;
+                elems.push(def_val.into_managed(&elem_ty)?);
+            }
+            self.state
+                .heap
+                .alloc_array_with_elements(elem_kind, elems)?
+        } else {
+            self.state.heap.alloc_array(elem_kind, len)?
+        };
         current_frame_mut(call_stack)?.push(Value::ObjectRef(arr_ref))
     }
 
@@ -3506,7 +3684,8 @@ impl<'a, 'b> StepExec<'a, 'b> {
             &method_args,
         )?;
         let (_, mv) = self.state.heap.get_array_element(arr_ref, idx)?;
-        current_frame_mut(call_stack)?.push(Value::from_managed(mv))
+        let val = self.clone_value_type_if_needed(call_stack, Value::from_managed(mv))?;
+        current_frame_mut(call_stack)?.push(val)
     }
 
     fn execute_stelem_typed(
@@ -3738,6 +3917,42 @@ impl<'a, 'b> StepExec<'a, 'b> {
                             offset,
                         )
                     }
+                    (
+                        "System.Runtime.CompilerServices",
+                        "DefaultInterpolatedStringHandler",
+                        "AppendFormatted",
+                    ) => {
+                        let sig = MethodSig::parse(member_ref.signature)?;
+                        let elem_ty = method_args.first().cloned().unwrap_or(ElementType::Object);
+                        let (receiver, core_args) =
+                            pop_core_receiver_and_args(call_stack, sig.params.len())?;
+                        let outcome = self.run_corelib(call_stack, |ctx| {
+                            dispatch_interpolated_append_generic(
+                                ctx, &elem_ty, &sig, receiver, &core_args,
+                            )
+                        })?;
+                        self.apply_corelib_outcome(call_stack, outcome)
+                    }
+                    ("System", "Nullable", "Equals" | "Compare") => {
+                        let sig = MethodSig::parse(member_ref.signature)?;
+                        let elem_ty = method_args.first().cloned().unwrap_or(ElementType::Object);
+                        let core_args = pop_core_args(call_stack, sig.params.len())?;
+                        let outcome = self.run_corelib(call_stack, |ctx| {
+                            dispatch_nullable_helper_generic(
+                                ctx,
+                                member_ref.name,
+                                &elem_ty,
+                                &core_args,
+                            )
+                        })?;
+                        self.apply_corelib_outcome(call_stack, outcome)
+                    }
+                    ("System", "String", "Join") => {
+                        let sig = MethodSig::parse(member_ref.signature)?;
+                        let elem_ty = method_args.first().cloned().unwrap_or(ElementType::Object);
+                        self.execute_string_join_enumerable(call_stack, &sig, elem_ty, offset)?;
+                        Ok(true)
+                    }
                     _ => Ok(false),
                 }
             }
@@ -3778,6 +3993,8 @@ impl<'a, 'b> StepExec<'a, 'b> {
         let resolved = match sm_arg {
             Value::LocalRef(_)
             | Value::ArgRef(_)
+            | Value::FrameLocalRef(_, _)
+            | Value::FrameArgRef(_, _)
             | Value::FieldRef(_, _)
             | Value::ArrayElemRef(_, _) => self.read_managed_address(call_stack, sm_arg, offset)?,
             other => other,
@@ -3867,7 +4084,11 @@ impl<'a, 'b> StepExec<'a, 'b> {
         let sm_type_args = self.state.types.get(sm_type_id)?.generic_type_args.clone();
 
         let awaited_val = match awaiter_arg {
-            Value::LocalRef(_) | Value::ArgRef(_) | Value::FieldRef(_, _) => {
+            Value::LocalRef(_)
+            | Value::ArgRef(_)
+            | Value::FrameLocalRef(_, _)
+            | Value::FrameArgRef(_, _)
+            | Value::FieldRef(_, _) => {
                 self.read_managed_address(call_stack, awaiter_arg, offset)?
             }
             other => other,
@@ -4541,7 +4762,10 @@ impl<'a, 'b> StepExec<'a, 'b> {
             let val = match addr_val {
                 Value::LocalRef(_)
                 | Value::ArgRef(_)
+                | Value::FrameLocalRef(_, _)
+                | Value::FrameArgRef(_, _)
                 | Value::FieldRef(_, _)
+                | Value::StaticFieldRef(_, _)
                 | Value::ArrayElemRef(_, _) => {
                     self.read_managed_address(call_stack, addr_val, 0)?
                 }
@@ -4560,7 +4784,7 @@ impl<'a, 'b> StepExec<'a, 'b> {
             &type_args,
             &method_args,
         )?;
-        if let Some(box_ty) = primitive_box_type_id(&elem) {
+        if let Some(box_ty) = self.primitive_or_enum_box_type_id(&elem) {
             let mv = raw_val.into_managed(&elem)?;
             self.maybe_collect_garbage(call_stack, &[])?;
             let boxed = self.state.heap.alloc_boxed(box_ty, mv)?;
@@ -4584,14 +4808,10 @@ impl<'a, 'b> StepExec<'a, 'b> {
                     | TypeId::SPAN_ENUMERATOR
                     | TypeId::READONLY_SPAN_ENUMERATOR
             ) {
-                // Default-initialized built-in struct value (for example `finally` calling
-                // `constrained. List<T>.Enumerator; callvirt IDisposable::Dispose`).
                 Ok(Value::Null)
             } else {
-                let default_fields = self.state.types.default_instance_fields(ty_id)?;
                 self.maybe_collect_garbage(call_stack, &[])?;
-                let obj_ref = self.state.heap.alloc_instance(ty_id, default_fields)?;
-                Ok(Value::ObjectRef(obj_ref))
+                self.default_value_for_element_type_alloc(&elem)
             }
         } else {
             Ok(raw_val)
@@ -4612,30 +4832,28 @@ impl<'a, 'b> StepExec<'a, 'b> {
             }
             ObjectIntrinsic::Equals => {
                 let other = extra_args.first().copied().unwrap_or(Value::Null);
-                let eq = match other {
-                    Value::ObjectRef(other_ref) => {
-                        if receiver == other_ref {
-                            true
-                        } else if let (Ok(s1), Ok(s2)) = (
-                            self.state.heap.get_string(receiver),
-                            self.state.heap.get_string(other_ref),
-                        ) {
-                            s1 == s2
-                        } else if let (Ok((t1, v1)), Ok((t2, v2))) = (
-                            self.state.heap.get_boxed(receiver),
-                            self.state.heap.get_boxed(other_ref),
-                        ) {
-                            t1 == t2 && v1 == v2
-                        } else {
-                            false
-                        }
-                    }
-                    _ => false,
+                let other_mv = match other {
+                    Value::ObjectRef(r) => ManagedValue::Object(r),
+                    Value::I32(v) => ManagedValue::I32(v),
+                    Value::I64(v) => ManagedValue::I64(v),
+                    Value::F32(b) => ManagedValue::F32(b),
+                    Value::F64(b) => ManagedValue::F64(b),
+                    _ => ManagedValue::Null,
                 };
+                let eq = managed_values_equal_with_types(
+                    &self.state.heap,
+                    &self.state.types,
+                    ManagedValue::Object(receiver),
+                    other_mv,
+                );
                 current_frame_mut(call_stack)?.push(Value::I32(i32::from(eq)))
             }
             ObjectIntrinsic::GetHashCode => {
-                let hash = truncate_i64_to_i32(receiver.order_key().cast_signed());
+                let hash = managed_value_hash_code(
+                    &self.state.heap,
+                    &self.state.types,
+                    ManagedValue::Object(receiver),
+                );
                 current_frame_mut(call_stack)?.push(Value::I32(hash))
             }
         }
@@ -4720,6 +4938,26 @@ impl<'a, 'b> StepExec<'a, 'b> {
                         .pending_stdout
                         .push(String::from(PLATFORM_NEWLINE));
                 }
+                if call_stack.is_empty() {
+                    return Ok(StepOutcome::Returned(None));
+                }
+                return Ok(StepOutcome::Continue);
+            }
+            FrameCompletion::AppendToInterpolatedHandler {
+                handler_ref,
+                alignment,
+            } => {
+                let text = match return_value {
+                    Some(val) => {
+                        self.extract_string_or_empty(val, "DefaultInterpolatedStringHandler")?
+                    }
+                    None => String::new(),
+                };
+                let aligned = apply_alignment(&text, alignment);
+                self.state
+                    .heap
+                    .interpolated_handler_mut(handler_ref)?
+                    .push_str(&aligned);
                 if call_stack.is_empty() {
                     return Ok(StepOutcome::Returned(None));
                 }
@@ -4929,6 +5167,83 @@ impl<'a, 'b> StepExec<'a, 'b> {
                         member_ref.name,
                         &sig,
                         receiver,
+                        &core_args,
+                    )
+                })?;
+                if self.apply_corelib_outcome(call_stack, outcome)? {
+                    return Ok(());
+                }
+            }
+
+            if self.state.types.get(owner_type_id)?.generic_def == Some(TypeId::NULLABLE_OF_T) {
+                let elem_ty = self
+                    .state
+                    .types
+                    .get(owner_type_id)?
+                    .generic_type_args
+                    .first()
+                    .cloned()
+                    .unwrap_or(ElementType::Object);
+                if sig.has_this {
+                    let (receiver, core_args) =
+                        pop_core_receiver_and_args(call_stack, sig.params.len())?;
+                    let outcome = self.run_corelib(call_stack, |ctx| {
+                        dispatch_nullable_instance(
+                            ctx,
+                            owner_type_id,
+                            &elem_ty,
+                            member_ref.name,
+                            &sig,
+                            receiver,
+                            &core_args,
+                        )
+                    })?;
+                    if self.apply_corelib_outcome(call_stack, outcome)? {
+                        return Ok(());
+                    }
+                } else {
+                    let core_args = pop_core_args(call_stack, sig.params.len())?;
+                    let outcome = self.run_corelib(call_stack, |ctx| {
+                        dispatch_nullable_static(
+                            ctx,
+                            owner_type_id,
+                            &elem_ty,
+                            member_ref.name,
+                            &sig,
+                            &core_args,
+                        )
+                    })?;
+                    if self.apply_corelib_outcome(call_stack, outcome)? {
+                        return Ok(());
+                    }
+                }
+            }
+
+            if self.state.types.get(owner_type_id)?.generic_def
+                == Some(TypeId::EQUALITY_COMPARER_OF_T)
+            {
+                let elem_ty = self
+                    .state
+                    .types
+                    .get(owner_type_id)?
+                    .generic_type_args
+                    .first()
+                    .cloned()
+                    .unwrap_or(ElementType::Object);
+                let core_args = if sig.has_this {
+                    let (_receiver, args) =
+                        pop_core_receiver_and_args(call_stack, sig.params.len())?;
+                    args
+                } else {
+                    pop_core_args(call_stack, sig.params.len())?
+                };
+                let outcome = self.run_corelib(call_stack, |ctx| {
+                    dispatch_equality_comparer(
+                        ctx,
+                        owner_type_id,
+                        &elem_ty,
+                        member_ref.name,
+                        &sig,
                         &core_args,
                     )
                 })?;
@@ -5541,6 +5856,59 @@ impl<'a, 'b> StepExec<'a, 'b> {
                     else {
                         return Ok(());
                     };
+                    if let HeapObject::Nullable {
+                        type_id,
+                        has_value,
+                        value,
+                    } = self.state.heap.get(this_ref)?.clone()
+                    {
+                        if !has_value {
+                            self.maybe_collect_garbage(call_stack, &[this_ref])?;
+                            let empty = self.state.heap.alloc_string(String::new())?;
+                            current_frame_mut(call_stack)?.push(Value::ObjectRef(empty))?;
+                            return Ok(());
+                        }
+                        if let ManagedValue::Object(inner_ref) = value {
+                            let inner_ty = self.state.heap.object_type_id(inner_ref)?;
+                            if let VTableTarget::MethodDef(override_tok) = self
+                                .state
+                                .types
+                                .resolve_object_virtual(inner_ty, ObjectIntrinsic::ToString)?
+                            {
+                                let rt_type_args =
+                                    self.state.types.get(inner_ty)?.generic_type_args.clone();
+                                let frame = self.prepare_frame_with_generics(
+                                    override_tok,
+                                    vec![Value::ObjectRef(inner_ref)],
+                                    rt_type_args,
+                                    Vec::new(),
+                                )?;
+                                call_stack.push(frame);
+                                return Ok(());
+                            }
+                        }
+                        let elem_ty = self
+                            .state
+                            .types
+                            .get(type_id)?
+                            .generic_type_args
+                            .first()
+                            .cloned()
+                            .unwrap_or(ElementType::Object);
+                        let outcome = self.run_corelib(call_stack, |ctx| {
+                            dispatch_nullable_instance(
+                                ctx,
+                                type_id,
+                                &elem_ty,
+                                "ToString",
+                                &sig,
+                                CoreValue::ObjectRef(this_ref),
+                                &[],
+                            )
+                        })?;
+                        let _ = self.apply_corelib_outcome(call_stack, outcome)?;
+                        return Ok(());
+                    }
                     if is_virtual {
                         let runtime_type = self.state.heap.object_type_id(this_ref)?;
                         match self
@@ -5609,6 +5977,31 @@ impl<'a, 'b> StepExec<'a, 'b> {
                     else {
                         return Ok(());
                     };
+                    if let HeapObject::Nullable { type_id, .. } = self.state.heap.get(this_ref)? {
+                        let type_id = *type_id;
+                        let elem_ty = self
+                            .state
+                            .types
+                            .get(type_id)?
+                            .generic_type_args
+                            .first()
+                            .cloned()
+                            .unwrap_or(ElementType::Object);
+                        let other_core = other_val.to_core_value()?;
+                        let outcome = self.run_corelib(call_stack, |ctx| {
+                            dispatch_nullable_instance(
+                                ctx,
+                                type_id,
+                                &elem_ty,
+                                "Equals",
+                                &sig,
+                                CoreValue::ObjectRef(this_ref),
+                                &[other_core],
+                            )
+                        })?;
+                        let _ = self.apply_corelib_outcome(call_stack, outcome)?;
+                        return Ok(());
+                    }
                     if is_virtual {
                         let runtime_type = self.state.heap.object_type_id(this_ref)?;
                         if let VTableTarget::MethodDef(override_tok) = self
@@ -6059,6 +6452,21 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 return Ok(());
             }
 
+            if type_ref.type_namespace == "System"
+                && type_ref.type_name == "String"
+                && member_ref.name == "Join"
+                && matches!(
+                    sig.params.as_slice(),
+                    [
+                        ElementType::String | ElementType::Char,
+                        ElementType::GenericInst { .. }
+                    ]
+                )
+            {
+                self.execute_string_join_enumerable(call_stack, &sig, ElementType::String, offset)?;
+                return Ok(());
+            }
+
             let core_args = try_pop_core_args(call_stack, sig.params.len())?;
             let outcome = self.run_corelib(call_stack, |ctx| {
                 dispatch_static_method(
@@ -6161,7 +6569,9 @@ impl<'a, 'b> StepExec<'a, 'b> {
         match outcome {
             CoreLibOutcome::NotHandled => Ok(false),
             CoreLibOutcome::Returned(Some(val)) => {
-                current_frame_mut(call_stack)?.push(Value::from_core_value(val))?;
+                let stack_val =
+                    self.clone_value_type_if_needed(call_stack, Value::from_core_value(val))?;
+                current_frame_mut(call_stack)?.push(stack_val)?;
                 Ok(true)
             }
             CoreLibOutcome::Returned(None) => Ok(true),
@@ -6198,6 +6608,42 @@ impl<'a, 'b> StepExec<'a, 'b> {
                         Vec::new(),
                     )?
                     .with_completion(FrameCompletion::PrintString { newline });
+                call_stack.push(frame);
+                Ok(true)
+            }
+            CoreLibOutcome::InvokeToStringAndAppend {
+                handler_ref,
+                receiver,
+                method_token,
+                alignment,
+            } => {
+                if call_stack.len() >= self.config.max_call_depth {
+                    return Err(ForgeError::runtime(
+                        514,
+                        format!(
+                            "maximum call depth ({}) exceeded formatting object via ToString",
+                            self.config.max_call_depth
+                        ),
+                    ));
+                }
+                let rt_type_args = self
+                    .state
+                    .heap
+                    .object_type_id(receiver)
+                    .ok()
+                    .and_then(|id| self.state.types.get(id).ok())
+                    .map_or_default(|d| d.generic_type_args.clone());
+                let frame = self
+                    .prepare_frame_with_generics(
+                        method_token,
+                        vec![Value::ObjectRef(receiver)],
+                        rt_type_args,
+                        Vec::new(),
+                    )?
+                    .with_completion(FrameCompletion::AppendToInterpolatedHandler {
+                        handler_ref,
+                        alignment,
+                    });
                 call_stack.push(frame);
                 Ok(true)
             }
@@ -6681,6 +7127,7 @@ impl<'a, 'b> StepExec<'a, 'b> {
         .with_context(format!("offset=0x{offset:04X}")))
     }
 
+    #[allow(clippy::too_many_lines)]
     fn execute_box(
         &mut self,
         call_stack: &mut [CallFrame],
@@ -6702,24 +7149,80 @@ impl<'a, 'b> StepExec<'a, 'b> {
             &type_args,
             &method_args,
         )?;
-        if let Some(boxed_type_id) = primitive_box_type_id(&elem_ty) {
+
+        // ECMA-335 III.4.1: `box Nullable<T>` yields `null` when `!HasValue` and a boxed `T`
+        // when `HasValue`!
+        if let Ok(resolved_ty) = self
+            .state
+            .types
+            .resolve_element_type_to_type_id(&elem_ty, self.metadata)
+            && self.state.types.get(resolved_ty)?.generic_def == Some(TypeId::NULLABLE_OF_T)
+        {
+            let inner_ty = self
+                .state
+                .types
+                .get(resolved_ty)?
+                .generic_type_args
+                .first()
+                .cloned()
+                .unwrap_or(ElementType::Object);
+            match val {
+                Value::Null => return current_frame_mut(call_stack)?.push(Value::Null),
+                Value::ObjectRef(null_ref) => {
+                    let (_, has_value, inner_mv) = self.state.heap.get_nullable(null_ref)?;
+                    if !has_value {
+                        return current_frame_mut(call_stack)?.push(Value::Null);
+                    }
+                    if let Some(box_ty) = self.primitive_or_enum_box_type_id(&inner_ty) {
+                        self.maybe_collect_garbage(call_stack, &[null_ref])?;
+                        let boxed_ref = self.state.heap.alloc_boxed(box_ty, inner_mv)?;
+                        return current_frame_mut(call_stack)?.push(Value::ObjectRef(boxed_ref));
+                    }
+                    let inner_val =
+                        self.clone_value_type_if_needed(call_stack, Value::from_managed(inner_mv))?;
+                    return current_frame_mut(call_stack)?.push(inner_val);
+                }
+                other => {
+                    return Err(ForgeError::runtime(
+                        509,
+                        format!("box Nullable<T> expected Nullable<T> value, found {other}"),
+                    )
+                    .with_context(format!("token={token}, offset=0x{offset:04X}")));
+                }
+            }
+        }
+
+        if let Some(boxed_type_id) = self.primitive_or_enum_box_type_id(&elem_ty) {
             let mv = val.into_managed(&elem_ty)?;
             self.maybe_collect_garbage(call_stack, &[])?;
             let boxed_ref = self.state.heap.alloc_boxed(boxed_type_id, mv)?;
             current_frame_mut(call_stack)?.push(Value::ObjectRef(boxed_ref))
         } else {
-            // ECMA-335 III.4.1: `box` on a reference type leaves the reference unchanged.
+            // ECMA-335 III.4.1: `box` on a custom struct boxes a copy; on a reference type leaves
+            // the reference unchanged.
             match val {
-                Value::Null | Value::ObjectRef(_) => current_frame_mut(call_stack)?.push(val),
+                Value::Null => {
+                    if self.element_type_needs_value_alloc(&elem_ty) {
+                        let def = self.default_value_for_element_type_alloc(&elem_ty)?;
+                        current_frame_mut(call_stack)?.push(def)
+                    } else {
+                        current_frame_mut(call_stack)?.push(Value::Null)
+                    }
+                }
+                Value::ObjectRef(_) => {
+                    let boxed = self.clone_value_type_if_needed(call_stack, val)?;
+                    current_frame_mut(call_stack)?.push(boxed)
+                }
                 other => Err(ForgeError::runtime(
                     509,
-                    format!("box on reference type {elem_ty:?} expected object ref, found {other}"),
+                    format!("box on type {elem_ty:?} expected object ref, found {other}"),
                 )
                 .with_context(format!("token={token}, offset=0x{offset:04X}"))),
             }
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn execute_unbox_any(
         &mut self,
         call_stack: &mut Vec<CallFrame>,
@@ -6741,7 +7244,78 @@ impl<'a, 'b> StepExec<'a, 'b> {
             &type_args,
             &method_args,
         )?;
-        if let Some(expected_type_id) = primitive_box_type_id(&elem_ty) {
+
+        // ECMA-335 III.4.33: `unbox.any Nullable<T>` maps `null` -> `Nullable<T>(has_value=false)`
+        // and boxed `T` -> `Nullable<T>(has_value=true, value)` (or throws `InvalidCastException`).
+        if let Ok(resolved_ty) = self
+            .state
+            .types
+            .resolve_element_type_to_type_id(&elem_ty, self.metadata)
+            && self.state.types.get(resolved_ty)?.generic_def == Some(TypeId::NULLABLE_OF_T)
+        {
+            let inner_ty = self
+                .state
+                .types
+                .get(resolved_ty)?
+                .generic_type_args
+                .first()
+                .cloned()
+                .unwrap_or(ElementType::Object);
+            match val {
+                Value::Null => {
+                    self.maybe_collect_garbage(call_stack, &[])?;
+                    let def_inner = default_value_for_element_type(&inner_ty);
+                    let null_ref = self
+                        .state
+                        .heap
+                        .alloc_nullable(resolved_ty, false, def_inner)?;
+                    return current_frame_mut(call_stack)?.push(Value::ObjectRef(null_ref));
+                }
+                Value::ObjectRef(obj_ref) => {
+                    if let Some(expected_box_ty) = self.primitive_or_enum_box_type_id(&inner_ty) {
+                        match self.state.heap.get(obj_ref)?.clone() {
+                            HeapObject::Boxed { type_id, value } if type_id == expected_box_ty => {
+                                self.maybe_collect_garbage(call_stack, &[obj_ref])?;
+                                let null_ref =
+                                    self.state.heap.alloc_nullable(resolved_ty, true, value)?;
+                                return current_frame_mut(call_stack)?
+                                    .push(Value::ObjectRef(null_ref));
+                            }
+                            _ => {
+                                return self.throw_builtin(
+                                    call_stack,
+                                    BuiltInExceptionKind::InvalidCastException,
+                                );
+                            }
+                        }
+                    }
+                    let inner_type_id = self
+                        .state
+                        .types
+                        .resolve_element_type_to_type_id(&inner_ty, self.metadata)?;
+                    let runtime_type = self.state.heap.object_type_id(obj_ref)?;
+                    if runtime_type == inner_type_id {
+                        let cloned =
+                            self.clone_value_type_if_needed(call_stack, Value::ObjectRef(obj_ref))?;
+                        let mv = cloned.into_managed(&inner_ty)?;
+                        self.maybe_collect_garbage(call_stack, &[obj_ref])?;
+                        let null_ref = self.state.heap.alloc_nullable(resolved_ty, true, mv)?;
+                        return current_frame_mut(call_stack)?.push(Value::ObjectRef(null_ref));
+                    }
+                    return self
+                        .throw_builtin(call_stack, BuiltInExceptionKind::InvalidCastException);
+                }
+                other => {
+                    return Err(ForgeError::runtime(
+                        509,
+                        format!("unbox.any Nullable<T> expected object ref or null, found {other}"),
+                    )
+                    .with_context(format!("token={token}, offset=0x{offset:04X}")));
+                }
+            }
+        }
+
+        if let Some(expected_type_id) = self.primitive_or_enum_box_type_id(&elem_ty) {
             match val {
                 Value::Null => {
                     self.throw_builtin(call_stack, BuiltInExceptionKind::NullReferenceException)
@@ -6756,6 +7330,32 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 other => Err(ForgeError::runtime(
                     509,
                     format!("unbox.any requires boxed object reference, found {other}"),
+                )
+                .with_context(format!("token={token}, offset=0x{offset:04X}"))),
+            }
+        } else if self.element_type_needs_value_alloc(&elem_ty) {
+            // Non-nullable value type (custom struct, Decimal, DateTime, TimeSpan, Guid).
+            match val {
+                Value::Null => {
+                    self.throw_builtin(call_stack, BuiltInExceptionKind::NullReferenceException)
+                }
+                Value::ObjectRef(obj_ref) => {
+                    let runtime_type = self.state.heap.object_type_id(obj_ref)?;
+                    let target_type = self
+                        .state
+                        .types
+                        .resolve_element_type_to_type_id(&elem_ty, self.metadata)?;
+                    if runtime_type == target_type {
+                        let cloned =
+                            self.clone_value_type_if_needed(call_stack, Value::ObjectRef(obj_ref))?;
+                        current_frame_mut(call_stack)?.push(cloned)
+                    } else {
+                        self.throw_builtin(call_stack, BuiltInExceptionKind::InvalidCastException)
+                    }
+                }
+                other => Err(ForgeError::runtime(
+                    509,
+                    format!("unbox.any on value type expected object ref, found {other}"),
                 )
                 .with_context(format!("token={token}, offset=0x{offset:04X}"))),
             }
@@ -6871,28 +7471,317 @@ impl<'a, 'b> StepExec<'a, 'b> {
         current_frame_mut(call_stack)?.push(Value::MethodPtr(handle))
     }
 
-    fn default_value_for_element_type_alloc(&mut self, elem_ty: &ElementType) -> Result<Value> {
-        let is_user_struct = match elem_ty {
-            ElementType::ValueType(tok) => tok.table() == Some(TableId::TypeDef),
+    fn primitive_or_enum_box_type_id(&mut self, elem: &ElementType) -> Option<TypeId> {
+        if let Some(prim) = primitive_box_type_id(elem) {
+            return Some(prim);
+        }
+        if let ElementType::ValueType(tok) = elem
+            && let Ok(ty_id) = self.state.types.resolve_type_token(*tok, self.metadata)
+            && matches!(
+                ty_id,
+                TypeId::DAY_OF_WEEK
+                    | TypeId::DATE_TIME_KIND
+                    | TypeId::STRING_COMPARISON
+                    | TypeId::STRING_SPLIT_OPTIONS
+                    | TypeId::MIDPOINT_ROUNDING
+            )
+        {
+            return Some(ty_id);
+        }
+        None
+    }
+
+    fn element_type_needs_value_alloc(&mut self, elem_ty: &ElementType) -> bool {
+        match elem_ty {
+            ElementType::ValueType(tok) => {
+                if let Ok(ty_id) = self.state.types.resolve_type_token(*tok, self.metadata) {
+                    if matches!(
+                        ty_id,
+                        TypeId::DECIMAL
+                            | TypeId::DATE_TIME
+                            | TypeId::TIME_SPAN
+                            | TypeId::GUID
+                            | TypeId::DEFAULT_INTERPOLATED_STRING_HANDLER
+                    ) {
+                        return true;
+                    }
+                    if tok.table() == Some(TableId::TypeDef)
+                        && let Ok(desc) = self.state.types.get(ty_id)
+                        && desc.base_type == Some(TypeId::VALUE_TYPE)
+                    {
+                        return true;
+                    }
+                }
+                false
+            }
             ElementType::GenericInst {
                 is_value_type: true,
                 generic_type,
                 ..
-            } => generic_type.table() == Some(TableId::TypeDef),
+            } => {
+                if let Ok(ty_id) = self
+                    .state
+                    .types
+                    .resolve_type_token(*generic_type, self.metadata)
+                {
+                    if ty_id == TypeId::NULLABLE_OF_T {
+                        return true;
+                    }
+                    if generic_type.table() == Some(TableId::TypeDef)
+                        && let Ok(desc) = self.state.types.get(ty_id)
+                        && desc.base_type == Some(TypeId::VALUE_TYPE)
+                    {
+                        return true;
+                    }
+                }
+                false
+            }
             _ => false,
-        };
-        if is_user_struct {
-            let type_id = self
-                .state
-                .types
-                .resolve_element_type_to_type_id(elem_ty, self.metadata)?;
-            if self.state.types.get(type_id)?.base_type == Some(TypeId::VALUE_TYPE) {
-                let default_fields = self.state.types.default_instance_fields(type_id)?;
-                let obj_ref = self.state.heap.alloc_instance(type_id, default_fields)?;
-                return Ok(Value::ObjectRef(obj_ref));
+        }
+    }
+
+    fn alloc_default_fields_for_type(
+        &mut self,
+        type_id: TypeId,
+        depth: usize,
+    ) -> Result<Vec<ManagedValue>> {
+        if depth > 32 {
+            return self.state.types.default_instance_fields(type_id);
+        }
+        let field_defs: Vec<(ElementType, ManagedValue)> = self
+            .state
+            .types
+            .get(type_id)?
+            .instance_fields
+            .fields()
+            .iter()
+            .map(|f| (f.field_type.clone(), f.default_value))
+            .collect();
+        let mut out = Vec::with_capacity(field_defs.len());
+        for (field_ty, def_mv) in field_defs {
+            if def_mv == ManagedValue::Null && self.element_type_needs_value_alloc(&field_ty) {
+                let val = self.default_value_for_element_type_alloc_depth(&field_ty, depth + 1)?;
+                out.push(val.into_managed(&field_ty)?);
+            } else {
+                out.push(def_mv);
             }
         }
+        Ok(out)
+    }
+
+    fn default_value_for_element_type_alloc(&mut self, elem_ty: &ElementType) -> Result<Value> {
+        self.default_value_for_element_type_alloc_depth(elem_ty, 0)
+    }
+
+    fn default_value_for_element_type_alloc_depth(
+        &mut self,
+        elem_ty: &ElementType,
+        depth: usize,
+    ) -> Result<Value> {
+        match elem_ty {
+            ElementType::ValueType(tok) => {
+                if let Ok(type_id) = self.state.types.resolve_type_token(*tok, self.metadata) {
+                    match type_id {
+                        TypeId::DECIMAL => {
+                            let r = self.state.heap.alloc_decimal(0, 0, 0, 0)?;
+                            return Ok(Value::ObjectRef(r));
+                        }
+                        TypeId::DATE_TIME => {
+                            let r = self.state.heap.alloc_datetime(0, 0)?;
+                            return Ok(Value::ObjectRef(r));
+                        }
+                        TypeId::TIME_SPAN => {
+                            let r = self.state.heap.alloc_timespan(0)?;
+                            return Ok(Value::ObjectRef(r));
+                        }
+                        TypeId::GUID => {
+                            let r = self.state.heap.alloc_guid([0u8; 16])?;
+                            return Ok(Value::ObjectRef(r));
+                        }
+                        TypeId::DEFAULT_INTERPOLATED_STRING_HANDLER => {
+                            let r = self.state.heap.alloc_interpolated_string_handler(0)?;
+                            return Ok(Value::ObjectRef(r));
+                        }
+                        TypeId::DAY_OF_WEEK
+                        | TypeId::DATE_TIME_KIND
+                        | TypeId::STRING_COMPARISON
+                        | TypeId::STRING_SPLIT_OPTIONS
+                        | TypeId::MIDPOINT_ROUNDING => {
+                            return Ok(Value::I32(0));
+                        }
+                        _ if tok.table() == Some(TableId::TypeDef)
+                            && self.state.types.get(type_id)?.base_type
+                                == Some(TypeId::VALUE_TYPE) =>
+                        {
+                            let fields = self.alloc_default_fields_for_type(type_id, depth + 1)?;
+                            let obj_ref = self.state.heap.alloc_instance(type_id, fields)?;
+                            return Ok(Value::ObjectRef(obj_ref));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            ElementType::GenericInst {
+                is_value_type: true,
+                generic_type,
+                type_args,
+            } => {
+                if let Ok(def_id) = self
+                    .state
+                    .types
+                    .resolve_type_token(*generic_type, self.metadata)
+                {
+                    if def_id == TypeId::NULLABLE_OF_T {
+                        let closed_id = self
+                            .state
+                            .types
+                            .resolve_element_type_to_type_id(elem_ty, self.metadata)?;
+                        let inner_ty = type_args.first().cloned().unwrap_or(ElementType::Object);
+                        let def_inner = default_value_for_element_type(&inner_ty);
+                        let r = self
+                            .state
+                            .heap
+                            .alloc_nullable(closed_id, false, def_inner)?;
+                        return Ok(Value::ObjectRef(r));
+                    }
+                    if generic_type.table() == Some(TableId::TypeDef) {
+                        let closed_id = self
+                            .state
+                            .types
+                            .resolve_element_type_to_type_id(elem_ty, self.metadata)?;
+                        if self.state.types.get(closed_id)?.base_type == Some(TypeId::VALUE_TYPE) {
+                            let fields =
+                                self.alloc_default_fields_for_type(closed_id, depth + 1)?;
+                            let obj_ref = self.state.heap.alloc_instance(closed_id, fields)?;
+                            return Ok(Value::ObjectRef(obj_ref));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
         Value::default_for_element_type(elem_ty)
+    }
+
+    fn clone_value_type_if_needed(
+        &mut self,
+        call_stack: &[CallFrame],
+        val: Value,
+    ) -> Result<Value> {
+        let Value::ObjectRef(obj_ref) = val else {
+            return Ok(val);
+        };
+        let needs_clone = match self.state.heap.get(obj_ref)? {
+            HeapObject::Instance { type_id, .. } => {
+                let desc = self.state.types.get(*type_id)?;
+                desc.base_type == Some(TypeId::VALUE_TYPE)
+                    && desc.generic_def != Some(TypeId::EQUALITY_COMPARER_OF_T)
+            }
+            HeapObject::Nullable {
+                has_value: true,
+                value: ManagedValue::Object(inner),
+                ..
+            } => matches!(
+                self.state.heap.get(*inner),
+                Ok(HeapObject::Instance { type_id, .. })
+                    if self
+                        .state
+                        .types
+                        .get(*type_id)
+                        .is_ok_and(|d| d.base_type == Some(TypeId::VALUE_TYPE))
+            ),
+            _ => false,
+        };
+        if !needs_clone {
+            return Ok(val);
+        }
+        self.maybe_collect_garbage(call_stack, &[obj_ref])?;
+        let cloned_mv = self.clone_managed_value_if_struct(ManagedValue::Object(obj_ref), 0)?;
+        Ok(Value::from_managed(cloned_mv))
+    }
+
+    fn clone_managed_value_if_struct(
+        &mut self,
+        mv: ManagedValue,
+        depth: usize,
+    ) -> Result<ManagedValue> {
+        if depth > 32 {
+            return Ok(mv);
+        }
+        let ManagedValue::Object(obj_ref) = mv else {
+            return Ok(mv);
+        };
+        match self.state.heap.get(obj_ref)?.clone() {
+            HeapObject::Instance { type_id, fields }
+                if self.state.types.get(type_id)?.base_type == Some(TypeId::VALUE_TYPE) =>
+            {
+                let mut cloned_fields = Vec::with_capacity(fields.len());
+                for f in fields {
+                    cloned_fields.push(self.clone_managed_value_if_struct(f, depth + 1)?);
+                }
+                let new_ref = self.state.heap.alloc_instance(type_id, cloned_fields)?;
+                Ok(ManagedValue::Object(new_ref))
+            }
+            HeapObject::Nullable {
+                type_id,
+                has_value: true,
+                value,
+            } => {
+                let cloned_inner = self.clone_managed_value_if_struct(value, depth + 1)?;
+                let new_ref = self
+                    .state
+                    .heap
+                    .alloc_nullable(type_id, true, cloned_inner)?;
+                Ok(ManagedValue::Object(new_ref))
+            }
+            _ => Ok(mv),
+        }
+    }
+
+    fn execute_string_join_enumerable(
+        &mut self,
+        call_stack: &mut Vec<CallFrame>,
+        sig: &MethodSig,
+        elem_ty: ElementType,
+        offset: usize,
+    ) -> Result<()> {
+        let (sep_val, enumerable_val) = {
+            let caller = current_frame_mut(call_stack)?;
+            let seq = caller.pop()?;
+            let sep = caller.pop()?;
+            (sep, seq)
+        };
+        let separator = if sig.params.first() == Some(&ElementType::Char) {
+            let raw = sep_val.expect_i32("String::Join(char, IEnumerable<T>)")?;
+            let ch = char::from_u32(u32::from(u16::try_from(raw & 0xFFFF).unwrap_or(0)))
+                .unwrap_or(char::REPLACEMENT_CHARACTER);
+            ch.to_string()
+        } else {
+            match sep_val {
+                Value::Null => String::new(),
+                Value::ObjectRef(s) => self.state.heap.get_string(s)?.to_owned(),
+                other => {
+                    return Err(ForgeError::runtime(
+                        509,
+                        format!("String::Join expected string separator, found {other}"),
+                    )
+                    .with_context(format!("offset=0x{offset:04X}")));
+                }
+            }
+        };
+        let Value::ObjectRef(seq_ref) = enumerable_val else {
+            return self.throw_builtin(call_stack, BuiltInExceptionKind::ArgumentNullException);
+        };
+        let task = LinqTask::with_root(LinqCont::TerminalStart {
+            state: TerminalState::StringJoin {
+                separator,
+                elem_type: elem_ty,
+                items: Vec::new(),
+            },
+        });
+        let _ =
+            self.drive_linq_continuation(call_stack, task, DriveStart::GetEnumerator(seq_ref))?;
+        Ok(())
     }
 
     fn execute_initobj(
@@ -7073,12 +7962,20 @@ impl<'a, 'b> StepExec<'a, 'b> {
 
         let param_slice = if compiled.signature.has_this {
             match args[0] {
-                Value::ObjectRef(_) | Value::Null => &args[1..],
+                Value::ObjectRef(_)
+                | Value::Null
+                | Value::LocalRef(_)
+                | Value::ArgRef(_)
+                | Value::FrameLocalRef(_, _)
+                | Value::FrameArgRef(_, _)
+                | Value::FieldRef(_, _)
+                | Value::StaticFieldRef(_, _)
+                | Value::ArrayElemRef(_, _) => &args[1..],
                 other => {
                     return Err(ForgeError::runtime(
                         535,
                         format!(
-                            "instance method {} requires object reference `this`, found {other}",
+                            "instance method {} requires object or value-type receiver `this`, found {other}",
                             compiled.name
                         ),
                     )
@@ -7131,6 +8028,7 @@ impl<'a, 'b> StepExec<'a, 'b> {
             local_defaults,
             compiled.max_stack,
         )
+        .with_has_this(compiled.signature.has_this)
         .with_context(type_args, method_args, return_type, resolved_clauses))
     }
 
@@ -7419,6 +8317,8 @@ impl<'a, 'b> StepExec<'a, 'b> {
         let raw = match val {
             Value::LocalRef(_)
             | Value::ArgRef(_)
+            | Value::FrameLocalRef(_, _)
+            | Value::FrameArgRef(_, _)
             | Value::FieldRef(_, _)
             | Value::StaticFieldRef(_, _)
             | Value::ArrayElemRef(_, _) => self.read_managed_address(call_stack, val, offset)?,
@@ -9056,6 +9956,67 @@ impl LinqDriverHost for EngineLinqHost<'_, '_> {
         &mut self.state.heap
     }
 
+    fn format_managed_value(
+        &mut self,
+        value: ManagedValue,
+        elem_type: &ElementType,
+    ) -> Result<String> {
+        match value {
+            ManagedValue::Null => Ok(String::new()),
+            ManagedValue::I32(v) => match elem_type {
+                ElementType::Boolean => Ok(String::from(if v != 0 { "True" } else { "False" })),
+                ElementType::Char => {
+                    let ch = char::from_u32(u32::from(u16::try_from(v & 0xFFFF).unwrap_or(0)))
+                        .unwrap_or(char::REPLACEMENT_CHARACTER);
+                    Ok(ch.to_string())
+                }
+                ElementType::U1 | ElementType::U2 | ElementType::U4 => {
+                    Ok(v.cast_unsigned().to_string())
+                }
+                _ => Ok(v.to_string()),
+            },
+            ManagedValue::I64(v) => match elem_type {
+                ElementType::U8 | ElementType::UIntPtr => Ok(v.cast_unsigned().to_string()),
+                _ => Ok(v.to_string()),
+            },
+            ManagedValue::F32(b) => Ok(forge_corelib::format_f32_invariant(f32::from_bits(b))),
+            ManagedValue::F64(b) => Ok(forge_corelib::format_f64_invariant(f64::from_bits(b))),
+            ManagedValue::Bool(b) => Ok(String::from(if b { "True" } else { "False" })),
+            ManagedValue::Object(r) => match self.state.heap.get(r)?.clone() {
+                HeapObject::String(s) => Ok(s),
+                HeapObject::Decimal { lo, mid, hi, flags } => {
+                    Ok(ForgeDecimal::from_raw(lo, mid, hi, flags).format_invariant())
+                }
+                HeapObject::DateTime { ticks, kind } => Ok(format_datetime(ticks, kind, None)),
+                HeapObject::TimeSpan { ticks } => Ok(format_timespan(ticks)),
+                HeapObject::Guid { bytes } => Ok(format_guid(bytes, None).unwrap_or_default()),
+                HeapObject::Boxed { type_id, value } => Ok(format_boxed_value(type_id, value)),
+                HeapObject::Nullable {
+                    has_value,
+                    value,
+                    type_id,
+                } => {
+                    if has_value {
+                        let inner_ty = self
+                            .state
+                            .types
+                            .get(type_id)
+                            .ok()
+                            .and_then(|d| d.generic_type_args.first().cloned())
+                            .unwrap_or(ElementType::Object);
+                        self.format_managed_value(value, &inner_ty)
+                    } else {
+                        Ok(String::new())
+                    }
+                }
+                other => Ok(self.state.types.get(other.runtime_type_id()).map_or_else(
+                    |_| other.runtime_type_id().to_string(),
+                    |d| d.full_name.clone(),
+                )),
+            },
+        }
+    }
+
     fn heap(&self) -> &GcHeap {
         &self.state.heap
     }
@@ -9406,6 +10367,20 @@ impl CoreLibHost for InterpreterCoreHost<'_> {
         let val = match target {
             ByRefTarget::Local(idx) => frame.load_local(idx)?,
             ByRefTarget::Arg(idx) => frame.load_arg(idx)?,
+            ByRefTarget::FrameLocal(frame_idx, idx) => self
+                .call_stack
+                .get(frame_idx)
+                .ok_or_else(|| {
+                    ForgeError::runtime(515, format!("byref frame index {frame_idx} out of bounds"))
+                })?
+                .load_local(idx)?,
+            ByRefTarget::FrameArg(frame_idx, idx) => self
+                .call_stack
+                .get(frame_idx)
+                .ok_or_else(|| {
+                    ForgeError::runtime(515, format!("byref frame index {frame_idx} out of bounds"))
+                })?
+                .load_arg(idx)?,
             ByRefTarget::StaticField(owner_ty, slot) => {
                 let mv = self.statics.get_field_by_slot(owner_ty, slot)?;
                 Value::from_managed(mv)
@@ -9437,6 +10412,20 @@ impl CoreLibHost for InterpreterCoreHost<'_> {
         match target {
             ByRefTarget::Local(idx) => current_frame_mut(self.call_stack)?.store_local(idx, val),
             ByRefTarget::Arg(idx) => current_frame_mut(self.call_stack)?.store_arg(idx, val),
+            ByRefTarget::FrameLocal(frame_idx, idx) => self
+                .call_stack
+                .get_mut(frame_idx)
+                .ok_or_else(|| {
+                    ForgeError::runtime(515, format!("byref frame index {frame_idx} out of bounds"))
+                })?
+                .store_local(idx, val),
+            ByRefTarget::FrameArg(frame_idx, idx) => self
+                .call_stack
+                .get_mut(frame_idx)
+                .ok_or_else(|| {
+                    ForgeError::runtime(515, format!("byref frame index {frame_idx} out of bounds"))
+                })?
+                .store_arg(idx, val),
             ByRefTarget::StaticField(owner_ty, slot) => {
                 let field_ty = self
                     .types

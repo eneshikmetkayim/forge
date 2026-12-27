@@ -53,6 +53,8 @@ pub enum BuiltInExceptionKind {
     TargetInvocationException,
     /// `System.NotSupportedException`.
     NotSupportedException,
+    /// `System.FormatException`.
+    FormatException,
 }
 
 impl BuiltInExceptionKind {
@@ -82,6 +84,7 @@ impl BuiltInExceptionKind {
             Self::HttpRequestException => TypeId::HTTP_REQUEST_EXCEPTION,
             Self::TargetInvocationException => TypeId::TARGET_INVOCATION_EXCEPTION,
             Self::NotSupportedException => TypeId::NOT_SUPPORTED_EXCEPTION,
+            Self::FormatException => TypeId::FORMAT_EXCEPTION,
         }
     }
 
@@ -111,6 +114,7 @@ impl BuiltInExceptionKind {
             Self::HttpRequestException => "System.Net.Http.HttpRequestException",
             Self::TargetInvocationException => "System.Reflection.TargetInvocationException",
             Self::NotSupportedException => "System.NotSupportedException",
+            Self::FormatException => "System.FormatException",
         }
     }
 
@@ -150,6 +154,7 @@ impl BuiltInExceptionKind {
                 "Exception has been thrown by the target of an invocation."
             }
             Self::NotSupportedException => "Specified method is not supported.",
+            Self::FormatException => "One of the identified items was in an invalid format.",
         }
     }
 
@@ -185,6 +190,7 @@ impl BuiltInExceptionKind {
                 Some(Self::TargetInvocationException)
             }
             ("System", "NotSupportedException") => Some(Self::NotSupportedException),
+            ("System", "FormatException") => Some(Self::FormatException),
             _ => None,
         }
     }
@@ -215,6 +221,7 @@ impl BuiltInExceptionKind {
             TypeId::HTTP_REQUEST_EXCEPTION => Some(Self::HttpRequestException),
             TypeId::TARGET_INVOCATION_EXCEPTION => Some(Self::TargetInvocationException),
             TypeId::NOT_SUPPORTED_EXCEPTION => Some(Self::NotSupportedException),
+            TypeId::FORMAT_EXCEPTION => Some(Self::FormatException),
             _ => None,
         }
     }

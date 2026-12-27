@@ -1,15 +1,26 @@
 //! `System.Object` static intrinsics and canonical string/equality helpers.
 
+use forge_cts::TypeTable;
 use forge_foundation::{ForgeError, Result};
 use forge_gc::{ArrayElementKind, GcHeap, GcRef, HeapObject, ManagedValue, TypeId};
 use forge_metadata::{ElementType, MethodSig};
 
+use crate::datetime::{format_datetime, format_timespan};
+use crate::decimal::ForgeDecimal;
 use crate::float::{format_f32_invariant, format_f64_invariant};
+use crate::guid::{format_guid, hash_guid};
+use crate::interpolated::format_enum_by_type_id;
+use crate::nullable::format_nullable_inner;
 use crate::span::format_span_to_string;
 use crate::{CoreLibContext, CoreLibOutcome, CoreValue, require_arg};
 
 /// Formats a boxed primitive [`ManagedValue`] according to `.NET 10` `ToString()` conventions.
 pub fn format_boxed_value(type_id: TypeId, value: ManagedValue) -> String {
+    if matches!(type_id, TypeId::DAY_OF_WEEK | TypeId::DATE_TIME_KIND)
+        && let ManagedValue::I32(v) = value
+    {
+        return format_enum_by_type_id(type_id, v);
+    }
     match (type_id, value) {
         (TypeId::CHAR, ManagedValue::I32(v)) => {
             char::from_u32(v.cast_unsigned()).map_or_else(|| v.to_string(), |c| c.to_string())
@@ -41,7 +52,9 @@ pub fn format_boxed_value(type_id: TypeId, value: ManagedValue) -> String {
 pub fn default_object_to_string(ctx: &mut CoreLibContext<'_>, receiver: GcRef) -> Result<GcRef> {
     let display_name = match ctx.heap.get(receiver)? {
         HeapObject::String(_) => return Ok(receiver),
-        HeapObject::StringBuilder { buffer } => buffer.clone(),
+        HeapObject::StringBuilder { buffer } | HeapObject::InterpolatedStringHandler { buffer } => {
+            buffer.clone()
+        }
         HeapObject::Instance { type_id, fields } => {
             let desc = ctx.types.get(*type_id)?;
             if desc.generic_def == Some(TypeId::KEY_VALUE_PAIR) && fields.len() == 2 {
@@ -78,6 +91,31 @@ pub fn default_object_to_string(ctx: &mut CoreLibContext<'_>, receiver: GcRef) -
         | HeapObject::Enumerator { type_id, .. }
         | HeapObject::LinqSequence { type_id, .. } => ctx.types.get(*type_id)?.full_name.clone(),
         HeapObject::Boxed { type_id, value } => format_boxed_value(*type_id, *value),
+        HeapObject::Decimal { lo, mid, hi, flags } => {
+            ForgeDecimal::from_raw(*lo, *mid, *hi, *flags).format_invariant()
+        }
+        HeapObject::DateTime { ticks, kind } => format_datetime(*ticks, *kind, None),
+        HeapObject::TimeSpan { ticks } => format_timespan(*ticks),
+        HeapObject::Guid { bytes } => format_guid(*bytes, None).unwrap_or_default(),
+        HeapObject::Nullable {
+            type_id,
+            has_value,
+            value,
+        } => {
+            if *has_value {
+                let val = *value;
+                let elem_ty = ctx
+                    .types
+                    .get(*type_id)?
+                    .generic_type_args
+                    .first()
+                    .cloned()
+                    .unwrap_or(ElementType::Object);
+                format_nullable_inner(ctx, &elem_ty, val)?
+            } else {
+                String::new()
+            }
+        }
         HeapObject::RuntimeType { full_name, .. } => full_name.clone(),
         HeapObject::MethodInfo { name, .. }
         | HeapObject::FieldInfo { name, .. }
@@ -130,10 +168,36 @@ pub(crate) fn format_core_value_to_string(
 }
 
 /// Compares two [`ManagedValue`] entries using `.NET` `EqualityComparer<T>.Default`
-/// semantics (content equality for strings and boxed primitives, reference equality for
-/// reference objects).
+/// semantics (content equality for strings, boxed primitives, built-in value types, and
+/// reference equality for reference objects).
 #[allow(clippy::float_cmp)]
 pub fn managed_values_equal(heap: &GcHeap, lhs: ManagedValue, rhs: ManagedValue) -> bool {
+    managed_values_equal_impl(heap, None, lhs, rhs, 0)
+}
+
+/// Compares two [`ManagedValue`] entries using full `.NET` `EqualityComparer<T>.Default`
+/// and `ValueType.Equals` semantics, including structural field-by-field equality for
+/// user-defined `struct` / `record struct` instances.
+pub fn managed_values_equal_with_types(
+    heap: &GcHeap,
+    types: &TypeTable,
+    lhs: ManagedValue,
+    rhs: ManagedValue,
+) -> bool {
+    managed_values_equal_impl(heap, Some(types), lhs, rhs, 0)
+}
+
+#[allow(clippy::too_many_lines, clippy::float_cmp)]
+fn managed_values_equal_impl(
+    heap: &GcHeap,
+    types: Option<&TypeTable>,
+    lhs: ManagedValue,
+    rhs: ManagedValue,
+    depth: usize,
+) -> bool {
+    if depth > 64 {
+        return false;
+    }
     match (lhs, rhs) {
         (ManagedValue::Null, ManagedValue::Null) => true,
         (ManagedValue::I32(a), ManagedValue::I32(b)) => a == b,
@@ -151,20 +215,226 @@ pub fn managed_values_equal(heap: &GcHeap, lhs: ManagedValue, rhs: ManagedValue)
             if a == b {
                 return true;
             }
-            if let (Ok(s1), Ok(s2)) = (heap.get_string(a), heap.get_string(b)) {
-                return s1 == s2;
+            match (heap.get(a), heap.get(b)) {
+                (Ok(HeapObject::String(s1)), Ok(HeapObject::String(s2))) => s1 == s2,
+                (
+                    Ok(HeapObject::Boxed {
+                        type_id: t1,
+                        value: v1,
+                    }),
+                    Ok(HeapObject::Boxed {
+                        type_id: t2,
+                        value: v2,
+                    }),
+                ) => t1 == t2 && managed_values_equal_impl(heap, types, *v1, *v2, depth + 1),
+                (
+                    Ok(HeapObject::Decimal {
+                        lo: l1,
+                        mid: m1,
+                        hi: h1,
+                        flags: f1,
+                    }),
+                    Ok(HeapObject::Decimal {
+                        lo: l2,
+                        mid: m2,
+                        hi: h2,
+                        flags: f2,
+                    }),
+                ) => {
+                    ForgeDecimal::from_raw(*l1, *m1, *h1, *f1)
+                        .cmp_exact(ForgeDecimal::from_raw(*l2, *m2, *h2, *f2))
+                        == core::cmp::Ordering::Equal
+                }
+                (
+                    Ok(HeapObject::DateTime { ticks: t1, .. }),
+                    Ok(HeapObject::DateTime { ticks: t2, .. }),
+                )
+                | (
+                    Ok(HeapObject::TimeSpan { ticks: t1 }),
+                    Ok(HeapObject::TimeSpan { ticks: t2 }),
+                ) => t1 == t2,
+                (Ok(HeapObject::Guid { bytes: b1 }), Ok(HeapObject::Guid { bytes: b2 })) => {
+                    b1 == b2
+                }
+                (
+                    Ok(HeapObject::Nullable {
+                        type_id: t1,
+                        has_value: h1,
+                        value: v1,
+                    }),
+                    Ok(HeapObject::Nullable {
+                        type_id: t2,
+                        has_value: h2,
+                        value: v2,
+                    }),
+                ) => {
+                    t1 == t2
+                        && h1 == h2
+                        && (!*h1 || managed_values_equal_impl(heap, types, *v1, *v2, depth + 1))
+                }
+                (
+                    Ok(HeapObject::RuntimeType { type_id: t1, .. }),
+                    Ok(HeapObject::RuntimeType { type_id: t2, .. }),
+                ) => t1 == t2,
+                (
+                    Ok(HeapObject::Instance {
+                        type_id: t1,
+                        fields: f1,
+                    }),
+                    Ok(HeapObject::Instance {
+                        type_id: t2,
+                        fields: f2,
+                    }),
+                ) if t1 == t2 && f1.len() == f2.len() => {
+                    let is_value_type = types
+                        .and_then(|tt| tt.get(*t1).ok())
+                        .is_some_and(|d| d.base_type == Some(TypeId::VALUE_TYPE));
+                    if !is_value_type {
+                        return false;
+                    }
+                    f1.iter()
+                        .zip(f2.iter())
+                        .all(|(&x, &y)| managed_values_equal_impl(heap, types, x, y, depth + 1))
+                }
+                _ => false,
             }
-            if let (Ok((t1, v1)), Ok((t2, v2))) = (heap.get_boxed(a), heap.get_boxed(b)) {
-                return t1 == t2 && managed_values_equal(heap, v1, v2);
-            }
-            if let (Ok((t1, _)), Ok((t2, _))) =
-                (heap.runtime_type_info(a), heap.runtime_type_info(b))
-            {
-                return t1 == t2;
-            }
-            false
         }
         _ => false,
+    }
+}
+
+/// Computes a deterministic `.NET`-compatible `GetHashCode()` for any [`ManagedValue`],
+/// consistent with [`managed_values_equal_with_types`] (structural hashing for structs).
+#[allow(clippy::cast_possible_truncation)]
+pub fn managed_value_hash_code(heap: &GcHeap, types: &TypeTable, value: ManagedValue) -> i32 {
+    managed_value_hash_code_depth(heap, types, value, 0)
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn managed_value_hash_code_depth(
+    heap: &GcHeap,
+    types: &TypeTable,
+    value: ManagedValue,
+    depth: usize,
+) -> i32 {
+    if depth > 64 {
+        return 0;
+    }
+    match value {
+        ManagedValue::Null => 0,
+        ManagedValue::I32(v) => v,
+        ManagedValue::I64(v) => (v as i32) ^ ((v >> 32) as i32),
+        ManagedValue::F32(bits) => {
+            if f32::from_bits(bits) == 0.0 {
+                0
+            } else {
+                bits.cast_signed()
+            }
+        }
+        ManagedValue::F64(bits) => {
+            if f64::from_bits(bits) == 0.0 {
+                0
+            } else {
+                ((bits as u32) ^ ((bits >> 32) as u32)).cast_signed()
+            }
+        }
+        ManagedValue::Bool(b) => i32::from(b),
+        ManagedValue::Object(r) => match heap.get(r) {
+            Ok(HeapObject::String(s)) => {
+                let mut h: u32 = 2_166_136_261;
+                for unit in s.encode_utf16() {
+                    h ^= u32::from(unit);
+                    h = h.wrapping_mul(16_777_619);
+                }
+                h.cast_signed()
+            }
+            Ok(HeapObject::Boxed { value, .. }) => {
+                managed_value_hash_code_depth(heap, types, *value, depth + 1)
+            }
+            Ok(HeapObject::Decimal { lo, mid, hi, flags }) => {
+                ForgeDecimal::from_raw(*lo, *mid, *hi, *flags).hash_code()
+            }
+            Ok(HeapObject::DateTime { ticks, .. } | HeapObject::TimeSpan { ticks }) => {
+                (*ticks as i32) ^ ((*ticks >> 32) as i32)
+            }
+            Ok(HeapObject::Guid { bytes }) => hash_guid(*bytes),
+            Ok(HeapObject::Nullable {
+                has_value, value, ..
+            }) => {
+                if *has_value {
+                    managed_value_hash_code_depth(heap, types, *value, depth + 1)
+                } else {
+                    0
+                }
+            }
+            Ok(HeapObject::Instance { type_id, fields })
+                if types
+                    .get(*type_id)
+                    .is_ok_and(|d| d.base_type == Some(TypeId::VALUE_TYPE)) =>
+            {
+                let mut h: u32 = type_id.raw().wrapping_mul(16_777_619);
+                for &f in fields {
+                    let fh =
+                        managed_value_hash_code_depth(heap, types, f, depth + 1).cast_unsigned();
+                    h = h.wrapping_mul(31).wrapping_add(fh);
+                }
+                h.cast_signed()
+            }
+            _ => (r.order_key() as u32).cast_signed(),
+        },
+    }
+}
+
+pub(crate) fn dispatch_valuetype_instance(
+    ctx: &mut CoreLibContext<'_>,
+    method_name: &str,
+    sig: &MethodSig,
+    receiver: CoreValue,
+    args: &[CoreValue],
+) -> Result<CoreLibOutcome> {
+    let raw = match receiver {
+        CoreValue::ByRef(target) => ctx.load_byref(target)?,
+        other => other,
+    };
+    let CoreValue::ObjectRef(this_ref) = raw else {
+        if raw == CoreValue::Null {
+            return Ok(CoreLibOutcome::throw(
+                forge_eh::BuiltInExceptionKind::NullReferenceException,
+            ));
+        }
+        return Ok(CoreLibOutcome::NotHandled);
+    };
+    match (method_name, sig.params.as_slice()) {
+        ("Equals", [ElementType::Object]) => {
+            let rhs = match require_arg(args, 0)? {
+                CoreValue::Null => ManagedValue::Null,
+                CoreValue::ObjectRef(r) => ManagedValue::Object(r),
+                other => {
+                    return Err(ForgeError::runtime(
+                        509,
+                        format!("ValueType::Equals expected object ref, found {other}"),
+                    ));
+                }
+            };
+            let eq = managed_values_equal_with_types(
+                ctx.heap,
+                ctx.types,
+                ManagedValue::Object(this_ref),
+                rhs,
+            );
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(i32::from(
+                eq,
+            )))))
+        }
+        ("GetHashCode", []) => {
+            let h = managed_value_hash_code(ctx.heap, ctx.types, ManagedValue::Object(this_ref));
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(h))))
+        }
+        ("ToString", []) => {
+            let s = default_object_to_string(ctx, this_ref)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(s))))
+        }
+        _ => Ok(CoreLibOutcome::NotHandled),
     }
 }
 
@@ -215,7 +485,7 @@ pub(crate) fn dispatch_static(
                     ));
                 }
             };
-            let eq = managed_values_equal(ctx.heap, lhs, rhs);
+            let eq = managed_values_equal_with_types(ctx.heap, ctx.types, lhs, rhs);
             Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(i32::from(
                 eq,
             )))))

@@ -76,11 +76,22 @@ fn dotnet_pow_f32(x: f32, y: f32) -> f32 {
 
 #[allow(clippy::too_many_lines)]
 pub(crate) fn dispatch_static(
-    _ctx: &mut CoreLibContext<'_>,
+    ctx: &mut CoreLibContext<'_>,
     method_name: &str,
     sig: &MethodSig,
     args: &[CoreValue],
 ) -> Result<CoreLibOutcome> {
+    // Delegate `System.Decimal` overloads on `System.Math` (`Round`, `Truncate`, `Floor`,
+    // `Ceiling`, `Abs`, `Min`, `Max`, `Clamp`) to `decimal::dispatch_static`.
+    if matches!(sig.params.first(), Some(ElementType::ValueType(_)))
+        && matches!(
+            method_name,
+            "Round" | "Truncate" | "Floor" | "Ceiling" | "Abs" | "Min" | "Max" | "Clamp"
+        )
+    {
+        return crate::decimal::dispatch_static(ctx, method_name, sig, args);
+    }
+
     match (method_name, sig.params.as_slice(), &sig.return_type) {
         // --- Integer overloads ---
         ("Abs", [ElementType::I4], ElementType::I4) => {

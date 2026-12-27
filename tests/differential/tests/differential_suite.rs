@@ -593,7 +593,8 @@ namespace DiffDivByZero
 
 #[test]
 fn diff_06b_negative_unsupported_bcl_and_reflection_honest_failure() -> Result<(), Box<dyn Error>> {
-    let unsupported_bcl_cs = r"using System;
+    let unsupported_bcl_cs = r#"using System;
+using System.Text.RegularExpressions;
 
 namespace DiffUnsupportedBcl
 {
@@ -601,13 +602,13 @@ namespace DiffUnsupportedBcl
     {
         public static int Main()
         {
-            long ticks = DateTime.UtcNow.Ticks;
-            Console.WriteLine(ticks > 0L);
+            bool matched = Regex.IsMatch("forge", "[a-z]+");
+            Console.WriteLine(matched);
             return 0;
         }
     }
 }
-";
+"#;
 
     let unsupported_reflection_cs = r"using System;
 using System.Reflection;
@@ -629,19 +630,20 @@ namespace DiffUnsupportedReflection
     let runner = DifferentialRunner::new();
 
     for config in BuildConfiguration::all() {
-        // Case 1: System.DateTime.UtcNow — succeeds on .NET 10, explicitly rejected by ForgeCLR.
+        // Case 1: System.Text.RegularExpressions.Regex.IsMatch — succeeds on .NET 10,
+        // explicitly rejected by ForgeCLR (System.DateTime.UtcNow was implemented in Phase 15A).
         let bcl_compiled =
             runner.compile_csharp_source("DiffUnsupportedBcl", unsupported_bcl_cs, config)?;
         let dotnet_bcl = runner.run_dotnet(bcl_compiled.dll_path())?;
         assert_eq!(
             dotnet_bcl.exit_code, 0,
-            ".NET 10 should execute DateTime.UtcNow cleanly ({config})"
+            ".NET 10 should execute Regex.IsMatch cleanly ({config})"
         );
 
         let forge_bcl_err = runner.run_forge_in_process(bcl_compiled.dll_path()).err();
         assert!(
             forge_bcl_err.is_some(),
-            "ForgeCLR must explicitly reject DateTime.UtcNow ({config})"
+            "ForgeCLR must explicitly reject Regex.IsMatch ({config})"
         );
         if let Some(err) = forge_bcl_err {
             assert!(

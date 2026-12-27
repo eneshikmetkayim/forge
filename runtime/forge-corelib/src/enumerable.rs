@@ -56,6 +56,21 @@ pub fn compare_managed_values(
             if let (Ok(s1), Ok(s2)) = (heap.get_string(a), heap.get_string(b)) {
                 return Ok(s1.encode_utf16().cmp(s2.encode_utf16()));
             }
+            if let (Ok((l1, m1, h1, f1)), Ok((l2, m2, h2, f2))) =
+                (heap.get_decimal(a), heap.get_decimal(b))
+            {
+                return Ok(crate::decimal::ForgeDecimal::from_raw(l1, m1, h1, f1)
+                    .cmp_exact(crate::decimal::ForgeDecimal::from_raw(l2, m2, h2, f2)));
+            }
+            if let (Ok((t1, _)), Ok((t2, _))) = (heap.get_datetime(a), heap.get_datetime(b)) {
+                return Ok(t1.cmp(&t2));
+            }
+            if let (Ok(t1), Ok(t2)) = (heap.get_timespan(a), heap.get_timespan(b)) {
+                return Ok(t1.cmp(&t2));
+            }
+            if let (Ok(g1), Ok(g2)) = (heap.get_guid(a), heap.get_guid(b)) {
+                return Ok(crate::guid::compare_guid(g1, g2));
+            }
             if let (Ok((_, v1)), Ok((_, v2))) = (heap.get_boxed(a), heap.get_boxed(b)) {
                 return compare_managed_values(heap, v1, v2);
             }

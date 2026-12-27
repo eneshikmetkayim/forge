@@ -42,17 +42,22 @@
 #![deny(missing_docs)]
 
 mod console;
+mod datetime;
+mod decimal;
 mod dictionary;
 mod enumerable;
 mod environment;
 mod float;
+mod guid;
 mod http;
 mod interlocked;
+mod interpolated;
 mod io;
 mod json;
 mod list;
 mod math;
 mod monitor;
+mod nullable;
 mod object;
 mod reflection;
 mod span;
@@ -72,6 +77,10 @@ use forge_gc::{ArrayElementKind, GcHeap, GcRef, ManagedValue, TypeId};
 use forge_metadata::{ElementType, MetadataToken, MethodSig};
 use forge_threading::{ManagedThreadId, MonitorTable};
 
+pub use datetime::{
+    MAX_DATETIME_TICKS, MIN_DATETIME_TICKS, UNIX_EPOCH_TICKS, format_datetime, format_timespan,
+};
+pub use decimal::{ForgeDecimal, MidpointRounding};
 pub use enumerable::{
     compare_managed_values, dispatch_builtin_enumerator_instance,
     dispatch_collection_get_enumerator, dispatch_dictionary_get_enumerator,
@@ -80,9 +89,20 @@ pub use enumerable::{
     dispatch_kvp_instance, dispatch_kvp_newobj,
 };
 pub use float::{format_f32_invariant, format_f64_invariant};
+pub use guid::format_guid;
 pub use http::{dispatch_http_client_instance, dispatch_http_content_instance};
+pub use interpolated::{
+    apply_alignment, dispatch_interpolated_append_generic, format_value_with_spec,
+};
 pub use json::{dispatch_json_deserialize, dispatch_json_serialize};
-pub use object::{default_object_to_string, format_boxed_value, managed_values_equal};
+pub use nullable::{
+    dispatch_equality_comparer, dispatch_nullable_helper_generic, dispatch_nullable_instance,
+    dispatch_nullable_newobj, dispatch_nullable_static, is_null_nullable,
+};
+pub use object::{
+    default_object_to_string, format_boxed_value, managed_value_hash_code, managed_values_equal,
+    managed_values_equal_with_types,
+};
 pub use reflection::{
     dispatch_reflection_instance, dispatch_reflection_static, runtime_type_for_id,
 };
@@ -108,6 +128,10 @@ pub enum ByRefTarget {
     Local(u16),
     /// Argument slot in the active call frame (`ldarga` / `ldarga.s`).
     Arg(u16),
+    /// Local variable slot in a specific call frame (`frame_index`, `local_index`).
+    FrameLocal(usize, u16),
+    /// Argument slot in a specific call frame (`frame_index`, `arg_index`).
+    FrameArg(usize, u16),
     /// Instance field slot on a managed heap object (`ldflda`).
     Field(GcRef, usize),
     /// Static field slot on a runtime type (`ldsflda`).
@@ -184,10 +208,16 @@ impl CoreValue {
             (Self::I32(v), ElementType::U2 | ElementType::Char) => {
                 Ok(ManagedValue::I32(v & 0xFFFF))
             }
-            (Self::I32(v), ElementType::I4 | ElementType::U4) => Ok(ManagedValue::I32(v)),
+            (Self::I32(v), ElementType::I4 | ElementType::U4 | ElementType::ValueType(_)) => {
+                Ok(ManagedValue::I32(v))
+            }
             (
                 Self::I64(v),
-                ElementType::I8 | ElementType::U8 | ElementType::IntPtr | ElementType::UIntPtr,
+                ElementType::I8
+                | ElementType::U8
+                | ElementType::IntPtr
+                | ElementType::UIntPtr
+                | ElementType::ValueType(_),
             ) => Ok(ManagedValue::I64(v)),
             (Self::I32(v), ElementType::IntPtr | ElementType::UIntPtr) => {
                 Ok(ManagedValue::I64(i64::from(v)))
@@ -329,6 +359,12 @@ impl fmt::Display for CoreValue {
             Self::ObjectRef(r) => write!(f, "ref({r})"),
             Self::ByRef(ByRefTarget::Local(idx)) => write!(f, "&loc({idx})"),
             Self::ByRef(ByRefTarget::Arg(idx)) => write!(f, "&arg({idx})"),
+            Self::ByRef(ByRefTarget::FrameLocal(frame, idx)) => {
+                write!(f, "&frame({frame}).loc({idx})")
+            }
+            Self::ByRef(ByRefTarget::FrameArg(frame, idx)) => {
+                write!(f, "&frame({frame}).arg({idx})")
+            }
             Self::ByRef(ByRefTarget::Field(obj, slot)) => write!(f, "&field({obj}#{slot})"),
             Self::ByRef(ByRefTarget::StaticField(ty, slot)) => write!(f, "&sfield({ty}#{slot})"),
             Self::ByRef(ByRefTarget::ArrayElem(arr, idx)) => write!(f, "&elem({arr}[{idx}])"),
@@ -360,6 +396,18 @@ pub enum CoreLibOutcome {
         method_token: MetadataToken,
         /// Whether to append [`PLATFORM_NEWLINE`] after printing.
         newline: bool,
+    },
+    /// `DefaultInterpolatedStringHandler.AppendFormatted` requires invoking an overridden
+    /// managed `ToString()` method on `receiver` and appending the aligned result to `handler_ref`.
+    InvokeToStringAndAppend {
+        /// Target `DefaultInterpolatedStringHandler` handle.
+        handler_ref: GcRef,
+        /// Target managed receiver object.
+        receiver: GcRef,
+        /// `MethodDef` token of the overridden `ToString()` method.
+        method_token: MetadataToken,
+        /// Optional composite alignment (`0` for none).
+        alignment: i32,
     },
     /// Re-throws an existing managed exception object (for example when awaiting a faulted
     /// `Task` via `TaskAwaiter::GetResult()`).
@@ -481,9 +529,11 @@ impl CoreLibContext<'_> {
     /// Returns a [`ForgeError`] if the slot or field handle is invalid.
     pub fn load_byref(&self, target: ByRefTarget) -> Result<CoreValue> {
         match target {
-            ByRefTarget::Local(_) | ByRefTarget::Arg(_) | ByRefTarget::StaticField(_, _) => {
-                self.host.load_byref(target)
-            }
+            ByRefTarget::Local(_)
+            | ByRefTarget::Arg(_)
+            | ByRefTarget::FrameLocal(_, _)
+            | ByRefTarget::FrameArg(_, _)
+            | ByRefTarget::StaticField(_, _) => self.host.load_byref(target),
             ByRefTarget::Field(obj_ref, slot) => {
                 let mv = self.heap.get_field(obj_ref, slot)?;
                 Ok(CoreValue::from_managed(mv))
@@ -516,9 +566,11 @@ impl CoreLibContext<'_> {
     /// Returns a [`ForgeError`] if the slot, field handle, or field type conversion fails.
     pub fn store_byref(&mut self, target: ByRefTarget, value: CoreValue) -> Result<()> {
         match target {
-            ByRefTarget::Local(_) | ByRefTarget::Arg(_) | ByRefTarget::StaticField(_, _) => {
-                self.host.store_byref(target, value)
-            }
+            ByRefTarget::Local(_)
+            | ByRefTarget::Arg(_)
+            | ByRefTarget::FrameLocal(_, _)
+            | ByRefTarget::FrameArg(_, _)
+            | ByRefTarget::StaticField(_, _) => self.host.store_byref(target, value),
             ByRefTarget::Field(obj_ref, slot) => {
                 let obj_ty = self.heap.object_type_id(obj_ref)?;
                 let field_ty = self
@@ -607,6 +659,13 @@ pub fn dispatch_newobj(
     match (namespace, type_name) {
         ("System.Text", "StringBuilder") => string_builder::dispatch_ctor(ctx, sig, args),
         ("System.Net.Http", "HttpClient") => http::dispatch_http_client_ctor(ctx, sig, args),
+        ("System", "Decimal") => decimal::dispatch_ctor(ctx, sig, args),
+        ("System", "TimeSpan") => datetime::dispatch_timespan_ctor(ctx, sig, args),
+        ("System", "DateTime") => datetime::dispatch_datetime_ctor(ctx, sig, args),
+        ("System", "Guid") => guid::dispatch_ctor(ctx, sig, args),
+        ("System.Runtime.CompilerServices", "DefaultInterpolatedStringHandler") => {
+            interpolated::dispatch_ctor(ctx, sig, args)
+        }
         _ => Ok(CoreLibOutcome::NotHandled),
     }
 }
@@ -681,6 +740,7 @@ pub fn dispatch_dictionary_method(
 /// # Errors
 ///
 /// Returns a [`ForgeError`] if argument types mismatch or heap operations fail.
+#[allow(clippy::too_many_lines)]
 pub fn dispatch_instance_method(
     ctx: &mut CoreLibContext<'_>,
     namespace: &str,
@@ -742,38 +802,56 @@ pub fn dispatch_instance_method(
         ("System", "Single" | "Double") => {
             float::dispatch_float_instance(ctx, type_name, method_name, sig, receiver, args)
         }
+        ("System", "Decimal") => decimal::dispatch_instance(ctx, method_name, sig, receiver, args),
+        ("System", "TimeSpan") => {
+            datetime::dispatch_timespan_instance(ctx, method_name, sig, receiver, args)
+        }
+        ("System", "DateTime") => {
+            datetime::dispatch_datetime_instance(ctx, method_name, sig, receiver, args)
+        }
+        ("System", "Guid") => guid::dispatch_instance(ctx, method_name, sig, receiver, args),
+        ("System.Runtime.CompilerServices", "DefaultInterpolatedStringHandler") => {
+            interpolated::dispatch_instance(ctx, method_name, sig, receiver, args)
+        }
+        ("System", "ValueType") => {
+            object::dispatch_valuetype_instance(ctx, method_name, sig, receiver, args)
+        }
         (
             "System",
             "Int32" | "UInt32" | "Int64" | "UInt64" | "Boolean" | "Char" | "Byte" | "SByte"
             | "Int16" | "UInt16",
         ) if method_name == "ToString"
-            && sig.params.is_empty()
-            && sig.return_type == ElementType::String =>
+            && sig.return_type == ElementType::String
+            && sig.params.len() <= 2 =>
         {
             let raw = match receiver {
                 CoreValue::ByRef(target) => ctx.load_byref(target)?,
                 other => other,
             };
-            let text = match (type_name, raw) {
-                ("Int32" | "SByte" | "Int16", CoreValue::I32(v)) => v.to_string(),
-                ("UInt32" | "Byte" | "UInt16", CoreValue::I32(v)) => v.cast_unsigned().to_string(),
-                ("Int64", CoreValue::I64(v)) => v.to_string(),
-                ("UInt64", CoreValue::I64(v)) => v.cast_unsigned().to_string(),
-                ("Boolean", CoreValue::I32(v)) => {
-                    if v != 0 {
-                        String::from("True")
-                    } else {
-                        String::from("False")
-                    }
+            let fmt = if sig.params.first() == Some(&ElementType::String) {
+                match args.first().copied() {
+                    Some(CoreValue::ObjectRef(s)) => Some(ctx.heap.get_string(s)?.to_owned()),
+                    _ => None,
                 }
-                ("Char", CoreValue::I32(v)) => {
-                    let ch = char::from_u32(u32::from(u16::try_from(v & 0xFFFF).unwrap_or(0)))
-                        .unwrap_or(char::REPLACEMENT_CHARACTER);
-                    ch.to_string()
-                }
+            } else {
+                None
+            };
+            let hint = match type_name {
+                "Boolean" => ElementType::Boolean,
+                "Char" => ElementType::Char,
+                "SByte" => ElementType::I1,
+                "Byte" => ElementType::U1,
+                "Int16" => ElementType::I2,
+                "UInt16" => ElementType::U2,
+                "Int32" => ElementType::I4,
+                "UInt32" => ElementType::U4,
+                "Int64" => ElementType::I8,
+                "UInt64" => ElementType::U8,
                 _ => return Ok(CoreLibOutcome::NotHandled),
             };
-            ctx.maybe_gc(&[])?;
+            let text = format_value_with_spec(ctx, raw, Some(&hint), fmt.as_deref())?;
+            let roots = collect_roots(Some(receiver), args);
+            ctx.maybe_gc(&roots)?;
             let str_ref = ctx.heap.alloc_string(text)?;
             Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
                 str_ref,
@@ -809,6 +887,15 @@ pub fn dispatch_static_method(
         }
         ("System", "Math") => math::dispatch_static(ctx, method_name, sig, args),
         ("System", "MathF") => math::dispatch_mathf_static(ctx, method_name, sig, args),
+        ("System", "Decimal") => decimal::dispatch_static(ctx, method_name, sig, args),
+        ("System", "TimeSpan") => datetime::dispatch_timespan_static(ctx, method_name, sig, args),
+        ("System", "DateTime") => datetime::dispatch_datetime_static(ctx, method_name, sig, args),
+        ("System", "Guid") => guid::dispatch_static(ctx, method_name, sig, args),
+        ("System.Globalization", "CultureInfo")
+            if method_name == "get_InvariantCulture" && sig.params.is_empty() =>
+        {
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::Null)))
+        }
         ("System", "Single") => float::dispatch_single_static(method_name, sig, args),
         ("System", "Double") => float::dispatch_double_static(method_name, sig, args),
         ("System", "BitConverter") => float::dispatch_bit_converter_static(method_name, sig, args),
