@@ -22,6 +22,8 @@ This document records confirmed architectural decisions for **FORGE** and tracks
 
 ## ADR-002 — Dual MIT / Apache-2.0 Licensing
 
+> **Historical decision.** Superseded prospectively by ADR-007 on 2026-12-27. This record remains to explain the original license choice; it does not describe the current license. Earlier grants remain valid for versions distributed under those terms.
+
 - **Context:** FORGE is built in Rust and intends to interoperate cleanly with the broader Rust ecosystem, Windows SDK projections (`windows-rs`), and future enterprise or open-source consumers.
 - **Problem:** Which software license model should govern the FORGE repository and all workspace crates?
 - **Constraints:** Must align with Rust ecosystem conventions, provide explicit patent protection, avoid copyleft friction for embedded/runtime adoption, and be reflected consistently in `Cargo.toml` and root license files.
