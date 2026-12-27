@@ -1089,9 +1089,24 @@ impl GcHeap {
         status_code: i32,
         body: impl Into<String>,
     ) -> Result<GcRef> {
+        self.alloc_http_response_message_with_content_type(status_code, body, None)
+    }
+
+    /// Allocates a managed `System.Net.Http.HttpResponseMessage` with an optional `Content-Type`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_http_response_message_with_content_type(
+        &mut self,
+        status_code: i32,
+        body: impl Into<String>,
+        content_type: Option<String>,
+    ) -> Result<GcRef> {
         self.alloc(HeapObject::HttpResponseMessage {
             status_code,
             body: body.into(),
+            content_type,
         })
     }
 
@@ -1103,15 +1118,74 @@ impl GcHeap {
     /// [`HeapObject::HttpResponseMessage`].
     pub fn http_response_message(&self, r: GcRef) -> Result<(i32, &str)> {
         match self.get(r)? {
-            HeapObject::HttpResponseMessage { status_code, body } => {
-                Ok((*status_code, body.as_str()))
-            }
+            HeapObject::HttpResponseMessage {
+                status_code, body, ..
+            } => Ok((*status_code, body.as_str())),
             other => Err(ForgeError::runtime(
                 506,
                 format!("managed object {r} is not a System.Net.Http.HttpResponseMessage"),
             )
             .with_context(format!("actual_type={}", other.runtime_type_id()))),
         }
+    }
+
+    /// Reads the optional `Content-Type` header string from an `HttpResponseMessage`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or not an `HttpResponseMessage`.
+    pub fn http_response_content_type(&self, r: GcRef) -> Result<Option<&str>> {
+        match self.get(r)? {
+            HeapObject::HttpResponseMessage { content_type, .. } => Ok(content_type.as_deref()),
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a System.Net.Http.HttpResponseMessage"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Allocates a managed `System.Net.Http.HttpContent`, `JsonContent`, or `StringContent`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap allocation limit is exceeded.
+    pub fn alloc_http_content(
+        &mut self,
+        type_id: TypeId,
+        body: impl Into<String>,
+        content_type: Option<GcRef>,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::HttpContent {
+            type_id,
+            body: body.into(),
+            content_type,
+        })
+    }
+
+    /// Allocates a managed `System.Net.Http.Headers.HttpContentHeaders` view over `content`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap allocation limit is exceeded.
+    pub fn alloc_http_content_headers(&mut self, content: GcRef) -> Result<GcRef> {
+        self.alloc(HeapObject::HttpContentHeaders { content })
+    }
+
+    /// Allocates a managed `System.Net.Http.Headers.MediaTypeHeaderValue`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap allocation limit is exceeded.
+    pub fn alloc_media_type_header_value(
+        &mut self,
+        media_type: impl Into<String>,
+        char_set: Option<String>,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::MediaTypeHeaderValue {
+            media_type: media_type.into(),
+            char_set,
+        })
     }
 
     /// Allocates a safe, GC-rooted `System.Span<T>` or `System.ReadOnlySpan<T>` handle.
@@ -4351,6 +4425,68 @@ impl GcHeap {
         })
     }
 
+    /// Allocates a managed `System.Diagnostics.Metrics.Meter`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap allocation limit is exceeded.
+    pub fn alloc_meter(
+        &mut self,
+        name: impl Into<String>,
+        version: Option<String>,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::Meter {
+            name: name.into(),
+            version,
+            instruments: Vec::new(),
+            disposed: false,
+        })
+    }
+
+    /// Allocates a managed `Counter<T>`, `UpDownCounter<T>`, or `Histogram<T>` instrument.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap allocation limit is exceeded.
+    #[allow(clippy::too_many_arguments)]
+    pub fn alloc_metric_instrument(
+        &mut self,
+        type_id: TypeId,
+        kind: crate::MetricInstrumentKind,
+        value_kind: crate::MetricValueKind,
+        meter: GcRef,
+        name: impl Into<String>,
+        unit: Option<String>,
+        description: Option<String>,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::MetricInstrument {
+            type_id,
+            kind,
+            value_kind,
+            meter,
+            name: name.into(),
+            unit,
+            description,
+            subscriptions: Vec::new(),
+        })
+    }
+
+    /// Allocates a managed `System.Diagnostics.Metrics.MeterListener`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap allocation limit is exceeded.
+    pub fn alloc_meter_listener(&mut self) -> Result<GcRef> {
+        self.alloc(HeapObject::MeterListener {
+            instrument_published: None,
+            measurements_completed: None,
+            callbacks: Vec::new(),
+            enabled_instruments: Vec::new(),
+            started: false,
+            disposed: false,
+        })
+    }
+
     /// Returns every outgoing [`GcRef`] directly referenced by the live object `r`
     /// (visiting all [`ManagedValue::Object`] entries in `Instance.fields` and
     /// `Array.elements`).
@@ -4562,7 +4698,8 @@ impl GcHeap {
             | HeapObject::ActivityContext { .. }
             | HeapObject::ClientWebSocket { .. }
             | HeapObject::WebSocketReceiveResult { .. }
-            | HeapObject::CompositeFormat { .. } => {}
+            | HeapObject::CompositeFormat { .. }
+            | HeapObject::MediaTypeHeaderValue { .. } => {}
             HeapObject::ParallelOptions {
                 cancellation_token, ..
             } => {
@@ -5481,6 +5618,53 @@ impl GcHeap {
                 out.push(*bc_ref);
                 if let Some(cts) = cts_ref {
                     out.push(*cts);
+                }
+            }
+            HeapObject::HttpContent { content_type, .. } => {
+                if let Some(ct) = content_type {
+                    out.push(*ct);
+                }
+            }
+            HeapObject::HttpContentHeaders { content } => {
+                out.push(*content);
+            }
+            HeapObject::Meter { instruments, .. } => {
+                out.extend(instruments.iter().copied());
+            }
+            HeapObject::MetricInstrument {
+                meter,
+                subscriptions,
+                ..
+            } => {
+                out.push(*meter);
+                for (listener, state) in subscriptions {
+                    out.push(*listener);
+                    if let Some(s) = state {
+                        out.push(*s);
+                    }
+                }
+            }
+            HeapObject::MeterListener {
+                instrument_published,
+                measurements_completed,
+                callbacks,
+                enabled_instruments,
+                ..
+            } => {
+                if let Some(d) = instrument_published {
+                    out.push(*d);
+                }
+                if let Some(d) = measurements_completed {
+                    out.push(*d);
+                }
+                for (_, cb) in callbacks {
+                    out.push(*cb);
+                }
+                for (inst, state) in enabled_instruments {
+                    out.push(*inst);
+                    if let Some(s) = state {
+                        out.push(*s);
+                    }
                 }
             }
         }
@@ -7121,6 +7305,89 @@ mod tests {
             Some((addr_before, 5))
         );
 
+        let final_report = heap.collect(&[])?;
+        assert_eq!(final_report.live_after, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn traces_and_sweeps_phase29b_metrics_and_http_json_objects() -> Result<()> {
+        let mut heap = GcHeap::new(GcPolicy::new().with_collection_threshold(None));
+
+        // 1. Meter -> MetricInstrument -> MeterListener + delegates + state (cyclic graph!)
+        let meter = heap.alloc_meter("Forge.App", Some(String::from("2.0.0")))?;
+        let counter = heap.alloc_metric_instrument(
+            TypeId::COUNTER_OF_T,
+            crate::MetricInstrumentKind::Counter,
+            crate::MetricValueKind::Int64,
+            meter,
+            "requests.total",
+            Some(String::from("req")),
+            Some(String::from("Total requests")),
+        )?;
+        let listener = heap.alloc_meter_listener()?;
+        let pub_del =
+            heap.alloc_delegate(TypeId::DELEGATE, None, MethodHandle::from_raw(0x0600_0020))?;
+        let done_del =
+            heap.alloc_delegate(TypeId::DELEGATE, None, MethodHandle::from_raw(0x0600_0021))?;
+        let cb_del =
+            heap.alloc_delegate(TypeId::DELEGATE, None, MethodHandle::from_raw(0x0600_0022))?;
+        let state_obj = heap.alloc_string("listener-state")?;
+
+        if let HeapObject::Meter { instruments, .. } = heap.get_mut(meter)? {
+            instruments.push(counter);
+        }
+        if let HeapObject::MetricInstrument { subscriptions, .. } = heap.get_mut(counter)? {
+            subscriptions.push((listener, Some(state_obj)));
+        }
+        if let HeapObject::MeterListener {
+            instrument_published,
+            measurements_completed,
+            callbacks,
+            enabled_instruments,
+            started,
+            ..
+        } = heap.get_mut(listener)?
+        {
+            *instrument_published = Some(pub_del);
+            *measurements_completed = Some(done_del);
+            callbacks.push((crate::MetricValueKind::Int64, cb_del));
+            enabled_instruments.push((counter, Some(state_obj)));
+            *started = true;
+        }
+
+        // 2. HttpContent (JsonContent) + MediaTypeHeaderValue + HttpContentHeaders
+        let mt =
+            heap.alloc_media_type_header_value("application/json", Some(String::from("utf-8")))?;
+        let json_content =
+            heap.alloc_http_content(TypeId::JSON_CONTENT, r#"{"ok":true}"#, Some(mt))?;
+        let headers = heap.alloc_http_content_headers(json_content)?;
+
+        // Dead unreachable objects that must be swept
+        let dead_meter = heap.alloc_meter("Dead.Meter", None)?;
+        let dead_mt = heap.alloc_media_type_header_value("text/plain", None)?;
+
+        // Root ONLY `meter` and `headers`: transitive tracing must retain all live graphs!
+        let report = heap.collect(&[meter, headers])?;
+        assert_eq!(report.reclaimed_objects, 2);
+        assert!(!heap.is_live(dead_meter));
+        assert!(!heap.is_live(dead_mt));
+        for live in [
+            meter,
+            counter,
+            listener,
+            pub_del,
+            done_del,
+            cb_del,
+            state_obj,
+            mt,
+            json_content,
+            headers,
+        ] {
+            assert!(heap.is_live(live), "expected {live} to survive GC");
+        }
+
+        // Sweeping with empty root set reclaims the entire cyclic Meter <-> Instrument <-> Listener graph!
         let final_report = heap.collect(&[])?;
         assert_eq!(final_report.live_after, 0);
         Ok(())

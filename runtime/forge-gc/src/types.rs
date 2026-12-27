@@ -646,8 +646,38 @@ impl TypeId {
     pub const BLOCKING_COLLECTION_CONSUMING_ENUMERATOR: Self = Self(317);
     /// Built-in runtime type identifier for `System.Text.CompositeFormat`.
     pub const COMPOSITE_FORMAT: Self = Self(318);
+    /// Built-in runtime type identifier for `System.Diagnostics.Metrics.Meter`.
+    pub const METER: Self = Self(319);
+    /// Built-in runtime type identifier for `System.Diagnostics.Metrics.Instrument`.
+    pub const INSTRUMENT: Self = Self(320);
+    /// Built-in runtime type identifier for open generic `System.Diagnostics.Metrics.Instrument<T>`.
+    pub const INSTRUMENT_OF_T: Self = Self(321);
+    /// Built-in runtime type identifier for open generic `System.Diagnostics.Metrics.Counter<T>`.
+    pub const COUNTER_OF_T: Self = Self(322);
+    /// Built-in runtime type identifier for open generic `System.Diagnostics.Metrics.UpDownCounter<T>`.
+    pub const UP_DOWN_COUNTER_OF_T: Self = Self(323);
+    /// Built-in runtime type identifier for open generic `System.Diagnostics.Metrics.Histogram<T>`.
+    pub const HISTOGRAM_OF_T: Self = Self(324);
+    /// Built-in runtime type identifier for `System.Diagnostics.Metrics.MeterListener`.
+    pub const METER_LISTENER: Self = Self(325);
+    /// Built-in runtime type identifier for open generic `System.Diagnostics.Metrics.MeasurementCallback<T>`.
+    pub const MEASUREMENT_CALLBACK: Self = Self(326);
+    /// Built-in runtime type identifier for `System.TimeProvider`.
+    pub const TIME_PROVIDER: Self = Self(327);
+    /// Built-in runtime type identifier for static class `System.Net.Http.Json.HttpClientJsonExtensions`.
+    pub const HTTP_CLIENT_JSON_EXTENSIONS: Self = Self(328);
+    /// Built-in runtime type identifier for static class `System.Net.Http.Json.HttpContentJsonExtensions`.
+    pub const HTTP_CONTENT_JSON_EXTENSIONS: Self = Self(329);
+    /// Built-in runtime type identifier for `System.Net.Http.Json.JsonContent`.
+    pub const JSON_CONTENT: Self = Self(330);
+    /// Built-in runtime type identifier for `System.Net.Http.Headers.HttpContentHeaders`.
+    pub const HTTP_CONTENT_HEADERS: Self = Self(331);
+    /// Built-in runtime type identifier for `System.Net.Http.Headers.MediaTypeHeaderValue`.
+    pub const MEDIA_TYPE_HEADER_VALUE: Self = Self(332);
+    /// Built-in runtime type identifier for `System.Net.Http.StringContent`.
+    pub const STRING_CONTENT: Self = Self(333);
     /// First runtime type identifier allocated for user-defined assembly `TypeDef` rows.
-    pub const FIRST_USER_TYPE_ID: u32 = 319;
+    pub const FIRST_USER_TYPE_ID: u32 = 334;
 
     /// Constructs a [`TypeId`] from a raw non-zero numeric identifier.
     pub const fn from_raw(raw: u32) -> Self {
@@ -2216,6 +2246,29 @@ pub enum HeapObject {
         status_code: i32,
         /// Decoded response body payload.
         body: String,
+        /// Optional `Content-Type` header value captured from the HTTP response.
+        content_type: Option<String>,
+    },
+    /// Managed `System.Net.Http.HttpContent`, `JsonContent`, or `StringContent` instance.
+    HttpContent {
+        /// Concrete runtime [`TypeId`] (`HTTP_CONTENT`, `JSON_CONTENT`, or `STRING_CONTENT`).
+        type_id: TypeId,
+        /// Encoded UTF-8 body payload.
+        body: String,
+        /// Optional `System.Net.Http.Headers.MediaTypeHeaderValue` handle (GC-traced).
+        content_type: Option<GcRef>,
+    },
+    /// Managed `System.Net.Http.Headers.HttpContentHeaders` view over an [`HeapObject::HttpContent`].
+    HttpContentHeaders {
+        /// Owning [`HeapObject::HttpContent`] handle (GC-traced).
+        content: GcRef,
+    },
+    /// Managed `System.Net.Http.Headers.MediaTypeHeaderValue` instance.
+    MediaTypeHeaderValue {
+        /// Media type token (e.g., `"application/json"`).
+        media_type: String,
+        /// Optional charset parameter (e.g., `Some("utf-8")`).
+        char_set: Option<String>,
     },
     /// Safe, bounds-checked, GC-rooted `System.Span<T>` or `System.ReadOnlySpan<T>` view.
     Span {
@@ -3375,6 +3428,81 @@ pub enum HeapObject {
         /// Minimum argument count required by placeholders (`CompositeFormat.MinimumArgumentCount`).
         min_arg_count: usize,
     },
+    /// Managed `System.Diagnostics.Metrics.Meter` instance.
+    Meter {
+        /// Meter name (`Meter.Name`).
+        name: String,
+        /// Optional meter version (`Meter.Version`).
+        version: Option<String>,
+        /// Instruments created by this meter (GC-traced).
+        instruments: Vec<GcRef>,
+        /// Whether `Meter.Dispose()` has been called.
+        disposed: bool,
+    },
+    /// Managed `System.Diagnostics.Metrics.Counter<T>`, `UpDownCounter<T>`, or `Histogram<T>`.
+    MetricInstrument {
+        /// Closed generic runtime [`TypeId`] (`Counter<T>`, `UpDownCounter<T>`, or `Histogram<T>`).
+        type_id: TypeId,
+        /// Instrument kind (`Counter`, `UpDownCounter`, or `Histogram`).
+        kind: MetricInstrumentKind,
+        /// Numeric measurement element kind `T`.
+        value_kind: MetricValueKind,
+        /// Owning [`HeapObject::Meter`] handle (GC-traced).
+        meter: GcRef,
+        /// Instrument name (`Instrument.Name`).
+        name: String,
+        /// Optional measurement unit (`Instrument.Unit`).
+        unit: Option<String>,
+        /// Optional human-readable description (`Instrument.Description`).
+        description: Option<String>,
+        /// Active `(listener_ref, optional_state_ref)` subscriptions (GC-traced).
+        subscriptions: Vec<(GcRef, Option<GcRef>)>,
+    },
+    /// Managed `System.Diagnostics.Metrics.MeterListener` instance.
+    MeterListener {
+        /// Optional `Action<Instrument, MeterListener>` callback (GC-traced).
+        instrument_published: Option<GcRef>,
+        /// Optional `Action<Instrument, object?>` completion callback (GC-traced).
+        measurements_completed: Option<GcRef>,
+        /// Registered `MeasurementCallback<T>` delegates keyed by [`MetricValueKind`] (GC-traced).
+        callbacks: Vec<(MetricValueKind, GcRef)>,
+        /// Enabled `(instrument_ref, optional_state_ref)` pairs (GC-traced).
+        enabled_instruments: Vec<(GcRef, Option<GcRef>)>,
+        /// Whether `MeterListener.Start()` has been invoked.
+        started: bool,
+        /// Whether `MeterListener.Dispose()` has been invoked.
+        disposed: bool,
+    },
+}
+
+/// Kind of synchronous `System.Diagnostics.Metrics` instrument.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MetricInstrumentKind {
+    /// Monotonic additive `Counter<T>`.
+    Counter,
+    /// Bidirectional additive `UpDownCounter<T>`.
+    UpDownCounter,
+    /// Distribution-recording `Histogram<T>`.
+    Histogram,
+}
+
+/// Numeric measurement element type `T` for `System.Diagnostics.Metrics` instruments and callbacks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MetricValueKind {
+    /// `System.Byte` (`u8`).
+    Byte,
+    /// `System.Int16` (`i16`).
+    Int16,
+    /// `System.Int32` (`i32`).
+    Int32,
+    /// `System.Int64` (`i64`).
+    Int64,
+    /// `System.Single` (`f32`).
+    Single,
+    /// `System.Double` (`f64`).
+    Double,
+    /// `System.Decimal`.
+    Decimal,
 }
 
 impl HeapObject {
@@ -3425,7 +3553,9 @@ impl HeapObject {
             | Self::ConcurrentQueue { type_id, .. }
             | Self::ConcurrentBag { type_id, .. }
             | Self::BlockingCollection { type_id, .. }
-            | Self::BlockingCollectionConsumingEnumerable { type_id, .. } => *type_id,
+            | Self::BlockingCollectionConsumingEnumerable { type_id, .. }
+            | Self::HttpContent { type_id, .. }
+            | Self::MetricInstrument { type_id, .. } => *type_id,
             Self::Array { .. } => TypeId::ARRAY,
             Self::StringBuilder { .. } => TypeId::STRING_BUILDER,
             Self::RuntimeType { .. } => TypeId::TYPE,
@@ -3434,6 +3564,8 @@ impl HeapObject {
             Self::PropertyInfo { .. } => TypeId::PROPERTY_INFO,
             Self::HttpClient { .. } => TypeId::HTTP_CLIENT,
             Self::HttpResponseMessage { .. } => TypeId::HTTP_RESPONSE_MESSAGE,
+            Self::HttpContentHeaders { .. } => TypeId::HTTP_CONTENT_HEADERS,
+            Self::MediaTypeHeaderValue { .. } => TypeId::MEDIA_TYPE_HEADER_VALUE,
             Self::Decimal { .. } => TypeId::DECIMAL,
             Self::DateTime { .. } => TypeId::DATE_TIME,
             Self::TimeSpan { .. } => TypeId::TIME_SPAN,
@@ -3514,6 +3646,8 @@ impl HeapObject {
             Self::ClientWebSocket { .. } => TypeId::CLIENT_WEB_SOCKET,
             Self::WebSocketReceiveResult { .. } => TypeId::WEB_SOCKET_RECEIVE_RESULT,
             Self::CompositeFormat { .. } => TypeId::COMPOSITE_FORMAT,
+            Self::Meter { .. } => TypeId::METER,
+            Self::MeterListener { .. } => TypeId::METER_LISTENER,
         }
     }
 }

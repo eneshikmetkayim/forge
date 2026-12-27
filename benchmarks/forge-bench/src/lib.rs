@@ -76,7 +76,7 @@ pub struct BenchOptions {
     pub warmup: usize,
     /// Number of timed measurement iterations per kernel.
     pub iterations: usize,
-    /// Optional case-sensitive substring filter matching kernel names (runs all 11 kernels when `None`).
+    /// Optional case-sensitive substring filter matching kernel names (runs all 12 kernels when `None`).
     pub filter: Option<String>,
     /// When `true`, uses compact workload inputs suitable for fast CI verification.
     pub smoke: bool,
@@ -110,7 +110,7 @@ pub fn render_help() -> String {
          Options:\n\
            --warmup <n>          Untimed warmup iterations per kernel (default: 3; smoke: 1)\n\
            --iterations <n>      Timed iterations per kernel (default: 25; smoke: 3)\n\
-           --filter <substring>  Run only kernels whose name contains <substring> (default: all 11 kernels)\n\
+           --filter <substring>  Run only kernels whose name contains <substring> (default: all 12 kernels)\n\
            --smoke               Use compact inputs and low iteration counts for fast CI checks\n\
            --json                Emit deterministic machine-readable JSON output\n\
            -h, --help            Display this help message\n",
@@ -258,7 +258,7 @@ pub struct BenchmarkEnvironment {
 pub struct KernelBenchmarkResult {
     /// Canonical kernel identifier (`fib_iter`, `prime_count`, `gcd_batch`, `sum_loop`,
     /// `horner_poly_f64`, `harmonic_sum_f64`, `newton_sqrt_f64`, `array_dot_f64`,
-    /// `sqrt_inlined_norm_f64`, `array_mix_i64`, `bitops_hash_u64`).
+    /// `sqrt_inlined_norm_f64`, `array_mix_i64`, `bitops_hash_u64`, `byte_fnv1a_u8`).
     pub name: String,
     /// Return value representation kind (`"i64"` or `"f64"`).
     pub value_kind: String,
@@ -637,6 +637,32 @@ const KERNELS_CS: &str = r"namespace ForgeBenchKernels
             }
             return (long)(acc ^ state);
         }
+
+        public static long ByteFnv1aU8(int length, int repeats)
+        {
+            byte[] buf = new byte[length];
+            for (int i = 0; i < buf.Length; i++)
+            {
+                // Populate full 0x00..=0xFF range, heavily exercising high bytes 0x80..=0xFF.
+                buf[i] = (byte)(((i * 37) + 0x85) & 0xFF);
+            }
+            long total = 0L;
+            for (int r = 0; r < repeats; r++)
+            {
+                ulong hash = 14695981039346656037UL ^ (ulong)(uint)r;
+                int unsignedSum = 0;
+                for (int i = 0; i < buf.Length; i++)
+                {
+                    int b = buf[i];
+                    unsignedSum += b;
+                    buf[i] = (byte)(((b ^ ((r * 13) + i)) + 0x91) & 0xFF);
+                    hash ^= (ulong)(uint)b;
+                    hash *= 1099511628211UL;
+                }
+                total ^= (long)hash ^ ((long)unsignedSum << 17);
+            }
+            return total;
+        }
     }
 }
 ";
@@ -862,10 +888,10 @@ fn f64_kernel_specs(smoke: bool) -> Vec<KernelSpec> {
 }
 
 fn bitops_and_i64_array_kernel_specs(smoke: bool) -> Vec<KernelSpec> {
-    let (mix_len, mix_repeats, bitops_rounds) = if smoke {
-        (64, 4, 400)
+    let (mix_len, mix_repeats, bitops_rounds, byte_len, byte_repeats) = if smoke {
+        (64, 4, 400, 64, 4)
     } else {
-        (512, 40, 25_000)
+        (512, 40, 25_000, 512, 40)
     };
     let seed: i64 = 0x1234_5678_9ABC_DEF0_u64.cast_signed();
     vec![
@@ -888,6 +914,16 @@ fn bitops_and_i64_array_kernel_specs(smoke: bool) -> Vec<KernelSpec> {
             input_summary: format!("rounds={bitops_rounds}"),
             interp_args: vec![Value::I64(seed), Value::I32(bitops_rounds)],
             jit_args: vec![JitValue::I64(seed), JitValue::I32(bitops_rounds)],
+        },
+        KernelSpec {
+            name: "byte_fnv1a_u8",
+            method_name: "ByteFnv1aU8",
+            return_kind: KernelReturnKind::Int,
+            needs_gc_context: true,
+            description: "Phase 28B byte[] ArrayStorage::U8 + native x64 movzx + inductive BCE + 64-bit FNV-1a pass",
+            input_summary: format!("len={byte_len}, rep={byte_repeats}"),
+            interp_args: vec![Value::I32(byte_len), Value::I32(byte_repeats)],
+            jit_args: vec![JitValue::I32(byte_len), JitValue::I32(byte_repeats)],
         },
     ]
 }
