@@ -102,6 +102,23 @@ This document records confirmed architectural decisions for **FORGE** and tracks
 
 ---
 
+## ADR-007 — Source-Available Noncommercial Licensing
+
+- **Context:** The repository owner wants FORGE's source code to remain publicly accessible, usable, modifiable, and redistributable for noncommercial purposes, while preventing commercial exploitation of FORGE and FORGE-based products.
+- **Problem:** The original dual MIT / Apache-2.0 license permits commercial use and therefore does not express this policy.
+- **Decision:** Adopt the **PolyForm Noncommercial License 1.0.0** for project-owned code in the current and future revisions, subject to the rights of existing contributors. Set the Cargo SPDX identifier to `PolyForm-Noncommercial-1.0.0`.
+- **Allowed direction:** Personal, hobby, educational, research, and other noncommercial use, including making and sharing modifications and derivative projects for noncommercial purposes, subject to the full license terms.
+- **Commercial restriction:** The project does not grant permission to sell, monetize, license, host for payment, or commercially offer FORGE or a product/service built on or incorporating FORGE. A paid application, SaaS, hosted service, or commercial component based on FORGE requires rights not granted by this license.
+- **Classification:** FORGE is source-available under a noncommercial license. It is not OSI-approved open-source software because commercial fields of use are restricted.
+- **No commercial grant:** The repository does not offer a commercial-use license under this policy. The PolyForm license reserves the licensor's legal ability to grant separate permissions, but no such permission is granted by this repository.
+- **Legacy grants:** This decision supersedes ADR-002 prospectively. It does not revoke or retroactively alter rights already granted for code or copies released under the earlier MIT / Apache-2.0 terms. Those historical grants remain valid for recipients of those versions.
+- **Contributor rights:** The new terms apply to contributions only where the contributor has authorized those terms. Existing contributions by other rights holders cannot be relicensed unilaterally; obtain their written permission or preserve their earlier license for that material.
+- **Third-party components:** Dependencies and other third-party materials retain their own licenses and notices. FORGE's license does not relicense them.
+- **Decision owner:** Repository Owner (`eneshikmetkayim`)
+- **Status:** Accepted (2026-12-27), supersedes ADR-002 for future distributions of project-owned material only.
+
+---
+
 ## Risk Register (`R-01..R-08`)
 
 | ID | Risk | Severity | Likelihood | Mitigation Strategy |
