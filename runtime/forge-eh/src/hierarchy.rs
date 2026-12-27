@@ -55,6 +55,10 @@ pub enum BuiltInExceptionKind {
     NotSupportedException,
     /// `System.FormatException`.
     FormatException,
+    /// `System.Text.RegularExpressions.RegexParseException`.
+    RegexParseException,
+    /// `System.ObjectDisposedException`.
+    ObjectDisposedException,
 }
 
 impl BuiltInExceptionKind {
@@ -85,6 +89,8 @@ impl BuiltInExceptionKind {
             Self::TargetInvocationException => TypeId::TARGET_INVOCATION_EXCEPTION,
             Self::NotSupportedException => TypeId::NOT_SUPPORTED_EXCEPTION,
             Self::FormatException => TypeId::FORMAT_EXCEPTION,
+            Self::RegexParseException => TypeId::REGEX_PARSE_EXCEPTION,
+            Self::ObjectDisposedException => TypeId::OBJECT_DISPOSED_EXCEPTION,
         }
     }
 
@@ -115,6 +121,8 @@ impl BuiltInExceptionKind {
             Self::TargetInvocationException => "System.Reflection.TargetInvocationException",
             Self::NotSupportedException => "System.NotSupportedException",
             Self::FormatException => "System.FormatException",
+            Self::RegexParseException => "System.Text.RegularExpressions.RegexParseException",
+            Self::ObjectDisposedException => "System.ObjectDisposedException",
         }
     }
 
@@ -155,6 +163,8 @@ impl BuiltInExceptionKind {
             }
             Self::NotSupportedException => "Specified method is not supported.",
             Self::FormatException => "One of the identified items was in an invalid format.",
+            Self::RegexParseException => "Invalid pattern.",
+            Self::ObjectDisposedException => "Cannot access a closed object.",
         }
     }
 
@@ -191,6 +201,10 @@ impl BuiltInExceptionKind {
             }
             ("System", "NotSupportedException") => Some(Self::NotSupportedException),
             ("System", "FormatException") => Some(Self::FormatException),
+            ("System.Text.RegularExpressions", "RegexParseException") => {
+                Some(Self::RegexParseException)
+            }
+            ("System", "ObjectDisposedException") => Some(Self::ObjectDisposedException),
             _ => None,
         }
     }
@@ -222,6 +236,8 @@ impl BuiltInExceptionKind {
             TypeId::TARGET_INVOCATION_EXCEPTION => Some(Self::TargetInvocationException),
             TypeId::NOT_SUPPORTED_EXCEPTION => Some(Self::NotSupportedException),
             TypeId::FORMAT_EXCEPTION => Some(Self::FormatException),
+            TypeId::REGEX_PARSE_EXCEPTION => Some(Self::RegexParseException),
+            TypeId::OBJECT_DISPOSED_EXCEPTION => Some(Self::ObjectDisposedException),
             _ => None,
         }
     }

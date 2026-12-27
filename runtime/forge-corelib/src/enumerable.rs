@@ -416,13 +416,26 @@ pub fn dispatch_builtin_enumerator_instance(
             match snapshot {
                 EnumeratorKind::Collection { source, index, .. } => {
                     let next_item = match ctx.heap.get(source)? {
-                        HeapObject::List { items, .. } => items.get(index).copied(),
+                        HeapObject::List { items, .. } | HeapObject::HashSet { items, .. } => {
+                            items.get(index).copied()
+                        }
                         HeapObject::Array { elements, .. } => elements.get(index).copied(),
+                        HeapObject::Queue { items, .. } => items.get(index).copied(),
+                        HeapObject::Stack { items, .. } => {
+                            if index < items.len() {
+                                Some(items[items.len() - 1 - index])
+                            } else {
+                                None
+                            }
+                        }
+                        HeapObject::RegexMatchCollection { matches } => {
+                            matches.get(index).copied().map(ManagedValue::Object)
+                        }
                         other => {
                             return Err(ForgeError::runtime(
                                 506,
                                 format!(
-                                    "Collection enumerator backing is neither List nor Array: {}",
+                                    "Collection enumerator backing is unsupported: {}",
                                     other.runtime_type_id()
                                 ),
                             ));
@@ -555,6 +568,54 @@ pub fn dispatch_builtin_enumerator_instance(
                     Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(0))))
                 }
                 EnumeratorKind::Empty => Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(0)))),
+                EnumeratorKind::Snapshot { .. } => {
+                    let (_, kind_mut) = ctx.heap.enumerator_mut(enum_ref)?;
+                    if let EnumeratorKind::Snapshot {
+                        items,
+                        index,
+                        current,
+                    } = kind_mut
+                    {
+                        if let Some(&item) = items.get(*index) {
+                            *index += 1;
+                            *current = item;
+                            return Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(1))));
+                        }
+                        return Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(0))));
+                    }
+                    Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(0))))
+                }
+                EnumeratorKind::SnapshotKvp {
+                    entries,
+                    kvp_type_id,
+                    index,
+                    ..
+                } => {
+                    if let Some(&(k, v)) = entries.get(index) {
+                        let mut roots = vec![enum_ref];
+                        if let ManagedValue::Object(r) = k {
+                            roots.push(r);
+                        }
+                        if let ManagedValue::Object(r) = v {
+                            roots.push(r);
+                        }
+                        ctx.maybe_gc(&roots)?;
+                        let kvp_ref = ctx.heap.alloc_instance(kvp_type_id, vec![k, v])?;
+                        let (_, kind_mut) = ctx.heap.enumerator_mut(enum_ref)?;
+                        if let EnumeratorKind::SnapshotKvp {
+                            index: idx_mut,
+                            current,
+                            ..
+                        } = kind_mut
+                        {
+                            *idx_mut = index + 1;
+                            *current = ManagedValue::Object(kvp_ref);
+                        }
+                        Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(1))))
+                    } else {
+                        Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(0))))
+                    }
+                }
                 EnumeratorKind::Span { .. } | EnumeratorKind::LinqOperator(_) => {
                     Ok(CoreLibOutcome::NotHandled)
                 }
@@ -567,7 +628,9 @@ pub fn dispatch_builtin_enumerator_instance(
                 | EnumeratorKind::DictionaryProjection { current, .. }
                 | EnumeratorKind::StringChars { current, .. }
                 | EnumeratorKind::Range { current, .. }
-                | EnumeratorKind::Repeat { current, .. } => *current,
+                | EnumeratorKind::Repeat { current, .. }
+                | EnumeratorKind::Snapshot { current, .. }
+                | EnumeratorKind::SnapshotKvp { current, .. } => *current,
                 EnumeratorKind::Empty => ManagedValue::Null,
                 EnumeratorKind::Span { .. } | EnumeratorKind::LinqOperator(_) => {
                     return Ok(CoreLibOutcome::NotHandled);

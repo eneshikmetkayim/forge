@@ -10,23 +10,29 @@ use std::time::Duration;
 use forge_cil::{CilDecoder, DecodedInstruction, Instruction};
 use forge_corelib::{
     ByRefTarget, CoreLibContext, CoreLibHost, CoreLibOutcome, CoreValue, ForgeDecimal,
-    MAX_DATETIME_TICKS, MIN_DATETIME_TICKS, UNIX_EPOCH_TICKS, apply_alignment,
-    default_object_to_string as corelib_default_to_string, dispatch_builder_of_t_instance,
-    dispatch_builder_of_t_static, dispatch_builtin_enumerator_instance,
-    dispatch_collection_get_enumerator, dispatch_dictionary_get_enumerator,
-    dispatch_dictionary_keys_or_values, dispatch_dictionary_method, dispatch_dictionary_newobj,
+    HashSetBulkOp, MAX_DATETIME_TICKS, MIN_DATETIME_TICKS, STOPWATCH_FREQUENCY, UNIX_EPOCH_TICKS,
+    apply_alignment, default_object_to_string as corelib_default_to_string,
+    dispatch_builder_of_t_instance, dispatch_builder_of_t_static,
+    dispatch_builtin_enumerator_instance, dispatch_collection_get_enumerator,
+    dispatch_concurrent_dict_get_enumerator, dispatch_concurrent_dict_keys_or_values,
+    dispatch_concurrent_dict_method, dispatch_concurrent_dict_newobj,
+    dispatch_dictionary_get_enumerator, dispatch_dictionary_keys_or_values,
+    dispatch_dictionary_method, dispatch_dictionary_newobj,
     dispatch_dictionary_projection_collection, dispatch_enumerable_empty,
     dispatch_enumerable_range, dispatch_enumerable_repeat, dispatch_equality_comparer,
-    dispatch_http_client_instance, dispatch_http_content_instance, dispatch_instance_method,
-    dispatch_interpolated_append_generic, dispatch_json_deserialize, dispatch_json_serialize,
-    dispatch_kvp_instance, dispatch_kvp_newobj, dispatch_list_method, dispatch_list_newobj,
-    dispatch_memory_extensions_generic, dispatch_memory_extensions_static, dispatch_newobj,
-    dispatch_nullable_helper_generic, dispatch_nullable_instance, dispatch_nullable_newobj,
-    dispatch_nullable_static, dispatch_reflection_instance, dispatch_reflection_static,
-    dispatch_span_enumerator_instance, dispatch_span_instance, dispatch_span_newobj,
-    dispatch_span_static, dispatch_static_method, dispatch_task_awaiter_instance,
-    dispatch_task_generic_static, dispatch_task_of_t_instance, format_boxed_value, format_datetime,
-    format_guid, format_timespan, managed_value_hash_code, managed_values_equal_with_types,
+    dispatch_hash_set_method, dispatch_hash_set_newobj, dispatch_http_client_instance,
+    dispatch_http_content_instance, dispatch_instance_method, dispatch_interpolated_append_generic,
+    dispatch_json_deserialize, dispatch_json_serialize, dispatch_kvp_instance, dispatch_kvp_newobj,
+    dispatch_list_method, dispatch_list_newobj, dispatch_memory_extensions_generic,
+    dispatch_memory_extensions_static, dispatch_newobj, dispatch_nullable_helper_generic,
+    dispatch_nullable_instance, dispatch_nullable_newobj, dispatch_nullable_static,
+    dispatch_queue_method, dispatch_queue_newobj, dispatch_reflection_instance,
+    dispatch_reflection_static, dispatch_span_enumerator_instance, dispatch_span_instance,
+    dispatch_span_newobj, dispatch_span_static, dispatch_stack_method, dispatch_stack_newobj,
+    dispatch_static_method, dispatch_task_awaiter_instance, dispatch_task_generic_static,
+    dispatch_task_of_t_instance, dispose_managed_stream_object, find_concurrent_dict_key,
+    format_boxed_value, format_datetime, format_guid, format_timespan, managed_value_hash_code,
+    managed_values_equal_with_types,
 };
 use forge_cts::{
     CctorState, FieldDescriptor, ObjectIntrinsic, StaticStorage, TypeTable, VTableTarget,
@@ -59,7 +65,7 @@ use forge_reflection::ReflectionRegistry;
 use forge_threading::{ManagedThreadId, MonitorFault, MonitorTable, ThreadIdAllocator};
 
 use crate::config::ExecutionConfig;
-use crate::frame::{CallFrame, FrameCompletion};
+use crate::frame::{CallFrame, ConcurrentDictTask, FrameCompletion};
 use crate::heap::Value;
 use crate::io::{HostIo, PLATFORM_NEWLINE};
 use crate::linq::{
@@ -2304,6 +2310,178 @@ impl<'a, 'b> StepExec<'a, 'b> {
                             }
                         }
 
+                        if self.state.types.get(owner_type_id)?.generic_def
+                            == Some(TypeId::HASH_SET)
+                            && member_ref.name == ".ctor"
+                        {
+                            let elem_ty = self
+                                .state
+                                .types
+                                .get(owner_type_id)?
+                                .generic_type_args
+                                .first()
+                                .cloned()
+                                .unwrap_or(ElementType::Object);
+                            let elem_kind = self.element_type_to_array_kind(&elem_ty)?;
+                            if matches!(sig.params.as_slice(), [ElementType::GenericInst { .. }]) {
+                                let seq_val = current_frame_mut(call_stack)?.pop()?;
+                                let Value::ObjectRef(seq_ref) = seq_val else {
+                                    return self.throw_builtin_with_message(
+                                        call_stack,
+                                        BuiltInExceptionKind::ArgumentNullException,
+                                        Some("Value cannot be null. (Parameter 'collection')"),
+                                    );
+                                };
+                                let task = LinqTask::with_root(LinqCont::TerminalStart {
+                                    state: TerminalState::ToHashSet {
+                                        set_type_id: owner_type_id,
+                                        elem_type: elem_ty,
+                                        elem_kind,
+                                        items: Vec::new(),
+                                    },
+                                });
+                                let _ = self.drive_linq_continuation(
+                                    call_stack,
+                                    task,
+                                    DriveStart::GetEnumerator(seq_ref),
+                                )?;
+                                return Ok(());
+                            }
+                            let core_args = pop_core_args(call_stack, sig.params.len())?;
+                            let outcome = self.run_corelib(call_stack, |ctx| {
+                                dispatch_hash_set_newobj(
+                                    ctx,
+                                    owner_type_id,
+                                    elem_kind,
+                                    &sig,
+                                    &core_args,
+                                )
+                            })?;
+                            if self.apply_corelib_outcome(call_stack, outcome)? {
+                                return Ok(());
+                            }
+                        }
+
+                        if self.state.types.get(owner_type_id)?.generic_def == Some(TypeId::QUEUE)
+                            && member_ref.name == ".ctor"
+                        {
+                            let elem_ty = self
+                                .state
+                                .types
+                                .get(owner_type_id)?
+                                .generic_type_args
+                                .first()
+                                .cloned()
+                                .unwrap_or(ElementType::Object);
+                            let elem_kind = self.element_type_to_array_kind(&elem_ty)?;
+                            if matches!(sig.params.as_slice(), [ElementType::GenericInst { .. }]) {
+                                let seq_val = current_frame_mut(call_stack)?.pop()?;
+                                let Value::ObjectRef(seq_ref) = seq_val else {
+                                    return self.throw_builtin_with_message(
+                                        call_stack,
+                                        BuiltInExceptionKind::ArgumentNullException,
+                                        Some("Value cannot be null. (Parameter 'collection')"),
+                                    );
+                                };
+                                let task = LinqTask::with_root(LinqCont::TerminalStart {
+                                    state: TerminalState::ToQueue {
+                                        queue_type_id: owner_type_id,
+                                        elem_type: elem_ty,
+                                        elem_kind,
+                                        items: Vec::new(),
+                                    },
+                                });
+                                let _ = self.drive_linq_continuation(
+                                    call_stack,
+                                    task,
+                                    DriveStart::GetEnumerator(seq_ref),
+                                )?;
+                                return Ok(());
+                            }
+                            let core_args = pop_core_args(call_stack, sig.params.len())?;
+                            let outcome = self.run_corelib(call_stack, |ctx| {
+                                dispatch_queue_newobj(
+                                    ctx,
+                                    owner_type_id,
+                                    elem_kind,
+                                    &sig,
+                                    &core_args,
+                                )
+                            })?;
+                            if self.apply_corelib_outcome(call_stack, outcome)? {
+                                return Ok(());
+                            }
+                        }
+
+                        if self.state.types.get(owner_type_id)?.generic_def == Some(TypeId::STACK)
+                            && member_ref.name == ".ctor"
+                        {
+                            let elem_ty = self
+                                .state
+                                .types
+                                .get(owner_type_id)?
+                                .generic_type_args
+                                .first()
+                                .cloned()
+                                .unwrap_or(ElementType::Object);
+                            let elem_kind = self.element_type_to_array_kind(&elem_ty)?;
+                            if matches!(sig.params.as_slice(), [ElementType::GenericInst { .. }]) {
+                                let seq_val = current_frame_mut(call_stack)?.pop()?;
+                                let Value::ObjectRef(seq_ref) = seq_val else {
+                                    return self.throw_builtin_with_message(
+                                        call_stack,
+                                        BuiltInExceptionKind::ArgumentNullException,
+                                        Some("Value cannot be null. (Parameter 'collection')"),
+                                    );
+                                };
+                                let task = LinqTask::with_root(LinqCont::TerminalStart {
+                                    state: TerminalState::ToStack {
+                                        stack_type_id: owner_type_id,
+                                        elem_type: elem_ty,
+                                        elem_kind,
+                                        items: Vec::new(),
+                                    },
+                                });
+                                let _ = self.drive_linq_continuation(
+                                    call_stack,
+                                    task,
+                                    DriveStart::GetEnumerator(seq_ref),
+                                )?;
+                                return Ok(());
+                            }
+                            let core_args = pop_core_args(call_stack, sig.params.len())?;
+                            let outcome = self.run_corelib(call_stack, |ctx| {
+                                dispatch_stack_newobj(
+                                    ctx,
+                                    owner_type_id,
+                                    elem_kind,
+                                    &sig,
+                                    &core_args,
+                                )
+                            })?;
+                            if self.apply_corelib_outcome(call_stack, outcome)? {
+                                return Ok(());
+                            }
+                        }
+
+                        if self.state.types.get(owner_type_id)?.generic_def
+                            == Some(TypeId::CONCURRENT_DICTIONARY)
+                            && member_ref.name == ".ctor"
+                        {
+                            let core_args = pop_core_args(call_stack, sig.params.len())?;
+                            let outcome = self.run_corelib(call_stack, |ctx| {
+                                dispatch_concurrent_dict_newobj(
+                                    ctx,
+                                    owner_type_id,
+                                    &sig,
+                                    &core_args,
+                                )
+                            })?;
+                            if self.apply_corelib_outcome(call_stack, outcome)? {
+                                return Ok(());
+                            }
+                        }
+
                         if matches!(
                             self.state.types.get(owner_type_id)?.generic_def,
                             Some(TypeId::SPAN_OF_T | TypeId::READONLY_SPAN_OF_T)
@@ -3243,6 +3421,10 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 let r = self.state.heap.alloc_guid([0u8; 16])?;
                 Ok(Some(Value::ObjectRef(r)))
             }
+            ("System.Diagnostics", "Stopwatch", "Frequency") => {
+                Ok(Some(Value::I64(STOPWATCH_FREQUENCY)))
+            }
+            ("System.Diagnostics", "Stopwatch", "IsHighResolution") => Ok(Some(Value::I32(1))),
             _ => Ok(None),
         }
     }
@@ -4991,6 +5173,9 @@ impl<'a, 'b> StepExec<'a, 'b> {
                     DriveStart::Deliver(LinqSignal::CallReturn(return_value)),
                 );
             }
+            FrameCompletion::ConcurrentDictOp(task) => {
+                return self.complete_concurrent_dict_op(call_stack, *task, return_value);
+            }
             FrameCompletion::Normal => {}
         }
 
@@ -5252,10 +5437,261 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 }
             }
 
+            if self.state.types.get(owner_type_id)?.generic_def == Some(TypeId::HASH_SET) {
+                let elem_ty = self
+                    .state
+                    .types
+                    .get(owner_type_id)?
+                    .generic_type_args
+                    .first()
+                    .cloned()
+                    .unwrap_or(ElementType::Object);
+                if member_ref.name == "GetEnumerator" && sig.params.is_empty() {
+                    let enum_type_id = self.state.types.instantiate_generic_type_by_id(
+                        TypeId::HASH_SET_ENUMERATOR,
+                        vec![elem_ty.clone()],
+                        self.metadata,
+                    )?;
+                    let (receiver, _) = pop_core_receiver_and_args(call_stack, 0)?;
+                    let outcome = self.run_corelib(call_stack, |ctx| {
+                        dispatch_collection_get_enumerator(ctx, enum_type_id, &elem_ty, receiver)
+                    })?;
+                    if self.apply_corelib_outcome(call_stack, outcome)? {
+                        return Ok(());
+                    }
+                }
+                if sig.params.len() == 1
+                    && let Some(bulk_op) = match member_ref.name {
+                        "UnionWith" => Some(HashSetBulkOp::UnionWith),
+                        "IntersectWith" => Some(HashSetBulkOp::IntersectWith),
+                        "ExceptWith" => Some(HashSetBulkOp::ExceptWith),
+                        "IsSubsetOf" => Some(HashSetBulkOp::IsSubsetOf),
+                        "SetEquals" => Some(HashSetBulkOp::SetEquals),
+                        _ => None,
+                    }
+                {
+                    let (recv_val, other_val) = {
+                        let caller = current_frame_mut(call_stack)?;
+                        let other = caller.pop()?;
+                        let recv = caller.pop()?;
+                        (recv, other)
+                    };
+                    let Some(set_ref) =
+                        self.expect_non_null_or_throw(call_stack, recv_val, member_ref.name)?
+                    else {
+                        return Ok(());
+                    };
+                    let Value::ObjectRef(other_ref) = other_val else {
+                        return self.throw_builtin_with_message(
+                            call_stack,
+                            BuiltInExceptionKind::ArgumentNullException,
+                            Some("Value cannot be null. (Parameter 'other')"),
+                        );
+                    };
+                    let task = LinqTask::with_root(LinqCont::TerminalStart {
+                        state: TerminalState::HashSetOp {
+                            set_ref,
+                            op: bulk_op,
+                            elem_type: elem_ty,
+                            items: Vec::new(),
+                        },
+                    });
+                    let _ = self.drive_linq_continuation(
+                        call_stack,
+                        task,
+                        DriveStart::GetEnumerator(other_ref),
+                    )?;
+                    return Ok(());
+                }
+                let (receiver, core_args) =
+                    pop_core_receiver_and_args(call_stack, sig.params.len())?;
+                let outcome = self.run_corelib(call_stack, |ctx| {
+                    dispatch_hash_set_method(
+                        ctx,
+                        member_ref.name,
+                        &elem_ty,
+                        &sig,
+                        receiver,
+                        &core_args,
+                    )
+                })?;
+                if self.apply_corelib_outcome(call_stack, outcome)? {
+                    return Ok(());
+                }
+            }
+
+            if self.state.types.get(owner_type_id)?.generic_def == Some(TypeId::QUEUE) {
+                let elem_ty = self
+                    .state
+                    .types
+                    .get(owner_type_id)?
+                    .generic_type_args
+                    .first()
+                    .cloned()
+                    .unwrap_or(ElementType::Object);
+                if member_ref.name == "GetEnumerator" && sig.params.is_empty() {
+                    let enum_type_id = self.state.types.instantiate_generic_type_by_id(
+                        TypeId::QUEUE_ENUMERATOR,
+                        vec![elem_ty.clone()],
+                        self.metadata,
+                    )?;
+                    let (receiver, _) = pop_core_receiver_and_args(call_stack, 0)?;
+                    let outcome = self.run_corelib(call_stack, |ctx| {
+                        dispatch_collection_get_enumerator(ctx, enum_type_id, &elem_ty, receiver)
+                    })?;
+                    if self.apply_corelib_outcome(call_stack, outcome)? {
+                        return Ok(());
+                    }
+                }
+                let (receiver, core_args) =
+                    pop_core_receiver_and_args(call_stack, sig.params.len())?;
+                let outcome = self.run_corelib(call_stack, |ctx| {
+                    dispatch_queue_method(
+                        ctx,
+                        member_ref.name,
+                        &elem_ty,
+                        &sig,
+                        receiver,
+                        &core_args,
+                    )
+                })?;
+                if self.apply_corelib_outcome(call_stack, outcome)? {
+                    return Ok(());
+                }
+            }
+
+            if self.state.types.get(owner_type_id)?.generic_def == Some(TypeId::STACK) {
+                let elem_ty = self
+                    .state
+                    .types
+                    .get(owner_type_id)?
+                    .generic_type_args
+                    .first()
+                    .cloned()
+                    .unwrap_or(ElementType::Object);
+                if member_ref.name == "GetEnumerator" && sig.params.is_empty() {
+                    let enum_type_id = self.state.types.instantiate_generic_type_by_id(
+                        TypeId::STACK_ENUMERATOR,
+                        vec![elem_ty.clone()],
+                        self.metadata,
+                    )?;
+                    let (receiver, _) = pop_core_receiver_and_args(call_stack, 0)?;
+                    let outcome = self.run_corelib(call_stack, |ctx| {
+                        dispatch_collection_get_enumerator(ctx, enum_type_id, &elem_ty, receiver)
+                    })?;
+                    if self.apply_corelib_outcome(call_stack, outcome)? {
+                        return Ok(());
+                    }
+                }
+                let (receiver, core_args) =
+                    pop_core_receiver_and_args(call_stack, sig.params.len())?;
+                let outcome = self.run_corelib(call_stack, |ctx| {
+                    dispatch_stack_method(
+                        ctx,
+                        member_ref.name,
+                        &elem_ty,
+                        &sig,
+                        receiver,
+                        &core_args,
+                    )
+                })?;
+                if self.apply_corelib_outcome(call_stack, outcome)? {
+                    return Ok(());
+                }
+            }
+
+            if self.state.types.get(owner_type_id)?.generic_def
+                == Some(TypeId::CONCURRENT_DICTIONARY)
+            {
+                let (key_ty, val_ty) = {
+                    let gargs = &self.state.types.get(owner_type_id)?.generic_type_args;
+                    (
+                        gargs.first().cloned().unwrap_or(ElementType::Object),
+                        gargs.get(1).cloned().unwrap_or(ElementType::Object),
+                    )
+                };
+                if member_ref.name == "GetEnumerator" && sig.params.is_empty() {
+                    let kvp_type_id = self.state.types.instantiate_generic_type_by_id(
+                        TypeId::KEY_VALUE_PAIR,
+                        vec![key_ty.clone(), val_ty.clone()],
+                        self.metadata,
+                    )?;
+                    let (receiver, _) = pop_core_receiver_and_args(call_stack, 0)?;
+                    let outcome = self.run_corelib(call_stack, |ctx| {
+                        dispatch_concurrent_dict_get_enumerator(ctx, kvp_type_id, receiver)
+                    })?;
+                    if self.apply_corelib_outcome(call_stack, outcome)? {
+                        return Ok(());
+                    }
+                }
+                if matches!(member_ref.name, "get_Keys" | "get_Values") && sig.params.is_empty() {
+                    let is_values = member_ref.name == "get_Values";
+                    let item_ty = if is_values {
+                        val_ty.clone()
+                    } else {
+                        key_ty.clone()
+                    };
+                    let elem_kind = self.element_type_to_array_kind(&item_ty)?;
+                    let list_type_id = self.state.types.instantiate_generic_type_by_id(
+                        TypeId::LIST,
+                        vec![item_ty],
+                        self.metadata,
+                    )?;
+                    let (receiver, _) = pop_core_receiver_and_args(call_stack, 0)?;
+                    let outcome = self.run_corelib(call_stack, |ctx| {
+                        dispatch_concurrent_dict_keys_or_values(
+                            ctx,
+                            list_type_id,
+                            elem_kind,
+                            is_values,
+                            receiver,
+                        )
+                    })?;
+                    if self.apply_corelib_outcome(call_stack, outcome)? {
+                        return Ok(());
+                    }
+                }
+                if member_ref.name == "GetOrAdd"
+                    && sig.params.len() == 2
+                    && matches!(sig.params[1], ElementType::GenericInst { .. })
+                {
+                    return self
+                        .execute_concurrent_dict_get_or_add_factory(call_stack, &key_ty, &val_ty);
+                }
+                if member_ref.name == "AddOrUpdate" && sig.params.len() == 3 {
+                    let has_add_factory = matches!(sig.params[1], ElementType::GenericInst { .. });
+                    return self.execute_concurrent_dict_add_or_update(
+                        call_stack,
+                        &key_ty,
+                        &val_ty,
+                        has_add_factory,
+                    );
+                }
+                let (receiver, core_args) =
+                    pop_core_receiver_and_args(call_stack, sig.params.len())?;
+                let outcome = self.run_corelib(call_stack, |ctx| {
+                    dispatch_concurrent_dict_method(
+                        ctx,
+                        member_ref.name,
+                        &key_ty,
+                        &val_ty,
+                        &sig,
+                        receiver,
+                        &core_args,
+                    )
+                })?;
+                if self.apply_corelib_outcome(call_stack, outcome)? {
+                    return Ok(());
+                }
+            }
+
             if matches!(
                 self.state.types.get(owner_type_id)?.generic_def,
                 Some(
                     TypeId::LIST_ENUMERATOR
+                        | TypeId::HASH_SET_ENUMERATOR
+                        | TypeId::QUEUE_ENUMERATOR
+                        | TypeId::STACK_ENUMERATOR
                         | TypeId::DICTIONARY_ENUMERATOR
                         | TypeId::DICTIONARY_KEY_COLLECTION_ENUMERATOR
                         | TypeId::DICTIONARY_VALUE_COLLECTION_ENUMERATOR
@@ -5266,6 +5702,33 @@ impl<'a, 'b> StepExec<'a, 'b> {
                     dispatch_builtin_enumerator_instance(ctx, member_ref.name, &sig, receiver)
                 })?;
                 if self.apply_corelib_outcome(call_stack, outcome)? {
+                    return Ok(());
+                }
+            }
+
+            if matches!(
+                self.state.types.get(owner_type_id)?.generic_def,
+                Some(
+                    TypeId::ICOLLECTION_OF_T
+                        | TypeId::IREADONLY_COLLECTION_OF_T
+                        | TypeId::ILIST_OF_T
+                        | TypeId::IREADONLY_LIST_OF_T
+                )
+            ) {
+                let elem_ty = self
+                    .state
+                    .types
+                    .get(owner_type_id)?
+                    .generic_type_args
+                    .first()
+                    .cloned()
+                    .unwrap_or(ElementType::Object);
+                if self.try_dispatch_generic_collection_interface(
+                    call_stack,
+                    member_ref.name,
+                    &elem_ty,
+                    &sig,
+                )? {
                     return Ok(());
                 }
             }
@@ -6297,6 +6760,30 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 })?;
                 let raw_data = self.pe.slice_from_rva(rva)?;
                 let (elem_kind, len) = self.state.heap.array_info(arr_ref)?;
+                let field_blob_size: Option<usize> = if field_tok.table() == Some(TableId::Field) {
+                    self.metadata
+                        .field(field_tok.row_index())
+                        .ok()
+                        .and_then(|f| forge_metadata::FieldSig::parse(f.signature).ok())
+                        .and_then(|fs| match fs.field_type {
+                            ElementType::I1 | ElementType::U1 | ElementType::Boolean => Some(1),
+                            ElementType::I2 | ElementType::U2 | ElementType::Char => Some(2),
+                            ElementType::I4 | ElementType::U4 | ElementType::R4 => Some(4),
+                            ElementType::I8 | ElementType::U8 | ElementType::R8 => Some(8),
+                            ElementType::ValueType(tok) | ElementType::Class(tok)
+                                if tok.table() == Some(TableId::TypeDef) =>
+                            {
+                                self.metadata.type_def(tok.row_index()).ok().and_then(|td| {
+                                    td.type_name
+                                        .strip_prefix("__StaticArrayInitTypeSize=")
+                                        .and_then(|n| n.parse::<usize>().ok())
+                                })
+                            }
+                            _ => None,
+                        })
+                } else {
+                    None
+                };
                 match elem_kind {
                     ArrayElementKind::Bool => {
                         for idx in 0..len {
@@ -6311,17 +6798,65 @@ impl<'a, 'b> StepExec<'a, 'b> {
                         }
                     }
                     ArrayElementKind::I32 => {
-                        for idx in 0..len {
-                            let start = idx * 4;
-                            let bytes = raw_data.get(start..start + 4).ok_or_else(|| {
-                                ForgeError::runtime(541, "truncated FieldRVA int32 array data")
-                            })?;
-                            let v = i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-                            self.state.heap.set_array_element(
-                                arr_ref,
-                                idx,
-                                ManagedValue::I32(v),
-                            )?;
+                        let elem_size = if len > 0 {
+                            field_blob_size.map_or(4, |sz| sz / len)
+                        } else {
+                            4
+                        };
+                        match elem_size {
+                            1 => {
+                                for idx in 0..len {
+                                    let byte = *raw_data.get(idx).ok_or_else(|| {
+                                        ForgeError::runtime(
+                                            541,
+                                            "truncated FieldRVA byte array data",
+                                        )
+                                    })?;
+                                    self.state.heap.set_array_element(
+                                        arr_ref,
+                                        idx,
+                                        ManagedValue::I32(i32::from(byte)),
+                                    )?;
+                                }
+                            }
+                            2 => {
+                                for idx in 0..len {
+                                    let start = idx * 2;
+                                    let bytes =
+                                        raw_data.get(start..start + 2).ok_or_else(|| {
+                                            ForgeError::runtime(
+                                                541,
+                                                "truncated FieldRVA 16-bit array data",
+                                            )
+                                        })?;
+                                    let v = u16::from_le_bytes([bytes[0], bytes[1]]);
+                                    self.state.heap.set_array_element(
+                                        arr_ref,
+                                        idx,
+                                        ManagedValue::I32(i32::from(v)),
+                                    )?;
+                                }
+                            }
+                            _ => {
+                                for idx in 0..len {
+                                    let start = idx * 4;
+                                    let bytes =
+                                        raw_data.get(start..start + 4).ok_or_else(|| {
+                                            ForgeError::runtime(
+                                                541,
+                                                "truncated FieldRVA int32 array data",
+                                            )
+                                        })?;
+                                    let v = i32::from_le_bytes([
+                                        bytes[0], bytes[1], bytes[2], bytes[3],
+                                    ]);
+                                    self.state.heap.set_array_element(
+                                        arr_ref,
+                                        idx,
+                                        ManagedValue::I32(v),
+                                    )?;
+                                }
+                            }
                         }
                     }
                     ArrayElementKind::I64 => {
@@ -7784,6 +8319,556 @@ impl<'a, 'b> StepExec<'a, 'b> {
         Ok(())
     }
 
+    fn push_concurrent_dict_delegate_frame(
+        &mut self,
+        call_stack: &mut Vec<CallFrame>,
+        delegate_ref: GcRef,
+        args: Vec<Value>,
+        task: ConcurrentDictTask,
+    ) -> Result<()> {
+        let (_, bound_target, method_handle) = self.state.heap.get_delegate(delegate_ref)?;
+        let target = self
+            .state
+            .method_targets
+            .get(usize::try_from(method_handle.raw()).unwrap_or(usize::MAX))
+            .cloned()
+            .ok_or_else(|| {
+                ForgeError::runtime(
+                    531,
+                    format!("unresolved ConcurrentDictionary delegate target {method_handle}"),
+                )
+            })?;
+        let callee_has_this = self
+            .ensure_compiled(target.method_token)?
+            .signature
+            .has_this;
+        if call_stack.len() >= self.config.max_call_depth {
+            return Err(ForgeError::runtime(
+                514,
+                format!(
+                    "maximum call depth ({}) exceeded invoking ConcurrentDictionary delegate {}",
+                    self.config.max_call_depth, target.method_token
+                ),
+            ));
+        }
+        let mut final_args = Vec::with_capacity(args.len() + usize::from(callee_has_this));
+        if callee_has_this {
+            match bound_target {
+                Some(t) => final_args.push(Value::ObjectRef(t)),
+                None => final_args.push(Value::Null),
+            }
+        }
+        final_args.extend(args);
+        let frame = self
+            .prepare_frame_with_generics(
+                target.method_token,
+                final_args,
+                target.type_args,
+                target.method_args,
+            )?
+            .with_completion(FrameCompletion::ConcurrentDictOp(Box::new(task)));
+        call_stack.push(frame);
+        if !callee_has_this
+            && let Some(owner_type) = self.state.types.method_owner(target.method_token)
+            && let Some(cctor_tok) = self
+                .state
+                .statics
+                .needs_cctor(&self.state.types, owner_type)
+            && cctor_tok != target.method_token
+        {
+            self.state.statics.mark_cctor_running(owner_type);
+            self.state.cctor_owners.insert(owner_type, self.thread_id);
+            self.threads.register_cctor(owner_type);
+            let cctor_frame = self
+                .prepare_frame(cctor_tok, Vec::new())?
+                .with_completion(FrameCompletion::MarkCctorInitialized(owner_type));
+            call_stack.push(cctor_frame);
+        }
+        Ok(())
+    }
+
+    fn execute_concurrent_dict_get_or_add_factory(
+        &mut self,
+        call_stack: &mut Vec<CallFrame>,
+        key_ty: &ElementType,
+        val_ty: &ElementType,
+    ) -> Result<()> {
+        let (recv_val, key_val, factory_val) = {
+            let caller = current_frame_mut(call_stack)?;
+            let factory = caller.pop()?;
+            let key = caller.pop()?;
+            let recv = caller.pop()?;
+            (recv, key, factory)
+        };
+        let Some(dict_ref) =
+            self.expect_non_null_or_throw(call_stack, recv_val, "ConcurrentDictionary.GetOrAdd")?
+        else {
+            return Ok(());
+        };
+        let key_mv = key_val.into_managed(key_ty)?;
+        if key_mv.is_null() {
+            return self.throw_builtin_with_message(
+                call_stack,
+                BuiltInExceptionKind::ArgumentNullException,
+                Some("Value cannot be null. (Parameter 'key')"),
+            );
+        }
+        let Value::ObjectRef(factory_ref) = factory_val else {
+            return self.throw_builtin_with_message(
+                call_stack,
+                BuiltInExceptionKind::ArgumentNullException,
+                Some("Value cannot be null. (Parameter 'valueFactory')"),
+            );
+        };
+        if let Some(idx) =
+            find_concurrent_dict_key(&self.state.heap, &self.state.types, dict_ref, key_mv)?
+        {
+            let (_, existing, _) = self.state.heap.concurrent_dictionary_entries(dict_ref)?[idx];
+            current_frame_mut(call_stack)?.push(Value::from_managed(existing))?;
+            return Ok(());
+        }
+        let task = ConcurrentDictTask::GetOrAdd {
+            dict_ref,
+            key: key_mv,
+            val_type: val_ty.clone(),
+        };
+        self.push_concurrent_dict_delegate_frame(
+            call_stack,
+            factory_ref,
+            vec![Value::from_managed(key_mv)],
+            task,
+        )
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn execute_concurrent_dict_add_or_update(
+        &mut self,
+        call_stack: &mut Vec<CallFrame>,
+        key_ty: &ElementType,
+        val_ty: &ElementType,
+        has_add_factory: bool,
+    ) -> Result<()> {
+        let (recv_val, key_val, add_arg, update_val) = {
+            let caller = current_frame_mut(call_stack)?;
+            let upd = caller.pop()?;
+            let add = caller.pop()?;
+            let key = caller.pop()?;
+            let recv = caller.pop()?;
+            (recv, key, add, upd)
+        };
+        let Some(dict_ref) = self.expect_non_null_or_throw(
+            call_stack,
+            recv_val,
+            "ConcurrentDictionary.AddOrUpdate",
+        )?
+        else {
+            return Ok(());
+        };
+        let key_mv = key_val.into_managed(key_ty)?;
+        if key_mv.is_null() {
+            return self.throw_builtin_with_message(
+                call_stack,
+                BuiltInExceptionKind::ArgumentNullException,
+                Some("Value cannot be null. (Parameter 'key')"),
+            );
+        }
+        let Value::ObjectRef(update_factory) = update_val else {
+            return self.throw_builtin_with_message(
+                call_stack,
+                BuiltInExceptionKind::ArgumentNullException,
+                Some("Value cannot be null. (Parameter 'updateValueFactory')"),
+            );
+        };
+
+        if has_add_factory {
+            let Value::ObjectRef(add_factory) = add_arg else {
+                return self.throw_builtin_with_message(
+                    call_stack,
+                    BuiltInExceptionKind::ArgumentNullException,
+                    Some("Value cannot be null. (Parameter 'addValueFactory')"),
+                );
+            };
+            if let Some(idx) =
+                find_concurrent_dict_key(&self.state.heap, &self.state.types, dict_ref, key_mv)?
+            {
+                let (_, cur_val, cur_ver) =
+                    self.state.heap.concurrent_dictionary_entries(dict_ref)?[idx];
+                let task = ConcurrentDictTask::AddOrUpdateUpdate {
+                    dict_ref,
+                    key: key_mv,
+                    val_type: val_ty.clone(),
+                    expected_version: cur_ver,
+                    add_value: None,
+                    add_factory: Some(add_factory),
+                    update_factory,
+                };
+                self.push_concurrent_dict_delegate_frame(
+                    call_stack,
+                    update_factory,
+                    vec![Value::from_managed(key_mv), Value::from_managed(cur_val)],
+                    task,
+                )
+            } else {
+                let task = ConcurrentDictTask::AddOrUpdateAdd {
+                    dict_ref,
+                    key: key_mv,
+                    val_type: val_ty.clone(),
+                    add_factory,
+                    update_factory,
+                };
+                self.push_concurrent_dict_delegate_frame(
+                    call_stack,
+                    add_factory,
+                    vec![Value::from_managed(key_mv)],
+                    task,
+                )
+            }
+        } else {
+            let add_mv = add_arg.into_managed(val_ty)?;
+            if let Some(idx) =
+                find_concurrent_dict_key(&self.state.heap, &self.state.types, dict_ref, key_mv)?
+            {
+                let (_, cur_val, cur_ver) =
+                    self.state.heap.concurrent_dictionary_entries(dict_ref)?[idx];
+                let task = ConcurrentDictTask::AddOrUpdateUpdate {
+                    dict_ref,
+                    key: key_mv,
+                    val_type: val_ty.clone(),
+                    expected_version: cur_ver,
+                    add_value: Some(add_mv),
+                    add_factory: None,
+                    update_factory,
+                };
+                self.push_concurrent_dict_delegate_frame(
+                    call_stack,
+                    update_factory,
+                    vec![Value::from_managed(key_mv), Value::from_managed(cur_val)],
+                    task,
+                )
+            } else {
+                let (entries, next_ver) = self
+                    .state
+                    .heap
+                    .concurrent_dictionary_entries_mut(dict_ref)?;
+                let ver = *next_ver;
+                *next_ver = next_ver.wrapping_add(1).max(1);
+                entries.push((key_mv, add_mv, ver));
+                current_frame_mut(call_stack)?.push(Value::from_managed(add_mv))?;
+                Ok(())
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn complete_concurrent_dict_op(
+        &mut self,
+        call_stack: &mut Vec<CallFrame>,
+        task: ConcurrentDictTask,
+        return_value: Option<Value>,
+    ) -> Result<StepOutcome> {
+        let produced_val = return_value.unwrap_or(Value::Null);
+        match task {
+            ConcurrentDictTask::GetOrAdd {
+                dict_ref,
+                key,
+                val_type,
+            } => {
+                let final_val = if let Some(idx) =
+                    find_concurrent_dict_key(&self.state.heap, &self.state.types, dict_ref, key)?
+                {
+                    let (_, existing, _) =
+                        self.state.heap.concurrent_dictionary_entries(dict_ref)?[idx];
+                    existing
+                } else {
+                    let mv = produced_val.into_managed(&val_type)?;
+                    let (entries, next_ver) = self
+                        .state
+                        .heap
+                        .concurrent_dictionary_entries_mut(dict_ref)?;
+                    let ver = *next_ver;
+                    *next_ver = next_ver.wrapping_add(1).max(1);
+                    entries.push((key, mv, ver));
+                    mv
+                };
+                if let Some(caller) = call_stack.last_mut() {
+                    caller.push(Value::from_managed(final_val))?;
+                    Ok(StepOutcome::Continue)
+                } else {
+                    Ok(StepOutcome::Returned(Some(Value::from_managed(final_val))))
+                }
+            }
+            ConcurrentDictTask::AddOrUpdateAdd {
+                dict_ref,
+                key,
+                val_type,
+                add_factory,
+                update_factory,
+            } => {
+                if let Some(idx) =
+                    find_concurrent_dict_key(&self.state.heap, &self.state.types, dict_ref, key)?
+                {
+                    // Another thread inserted `key` while `add_factory` ran -> switch to update!
+                    let (_, cur_val, cur_ver) =
+                        self.state.heap.concurrent_dictionary_entries(dict_ref)?[idx];
+                    let retry_task = ConcurrentDictTask::AddOrUpdateUpdate {
+                        dict_ref,
+                        key,
+                        val_type,
+                        expected_version: cur_ver,
+                        add_value: None,
+                        add_factory: Some(add_factory),
+                        update_factory,
+                    };
+                    self.push_concurrent_dict_delegate_frame(
+                        call_stack,
+                        update_factory,
+                        vec![Value::from_managed(key), Value::from_managed(cur_val)],
+                        retry_task,
+                    )?;
+                    Ok(StepOutcome::Continue)
+                } else {
+                    let mv = produced_val.into_managed(&val_type)?;
+                    let (entries, next_ver) = self
+                        .state
+                        .heap
+                        .concurrent_dictionary_entries_mut(dict_ref)?;
+                    let ver = *next_ver;
+                    *next_ver = next_ver.wrapping_add(1).max(1);
+                    entries.push((key, mv, ver));
+                    if let Some(caller) = call_stack.last_mut() {
+                        caller.push(Value::from_managed(mv))?;
+                        Ok(StepOutcome::Continue)
+                    } else {
+                        Ok(StepOutcome::Returned(Some(Value::from_managed(mv))))
+                    }
+                }
+            }
+            ConcurrentDictTask::AddOrUpdateUpdate {
+                dict_ref,
+                key,
+                val_type,
+                expected_version,
+                add_value,
+                add_factory,
+                update_factory,
+            } => {
+                if let Some(idx) =
+                    find_concurrent_dict_key(&self.state.heap, &self.state.types, dict_ref, key)?
+                {
+                    let (_, cur_val, cur_ver) =
+                        self.state.heap.concurrent_dictionary_entries(dict_ref)?[idx];
+                    if cur_ver == expected_version {
+                        // Lock-free CAS succeeds: entry was not modified concurrently!
+                        let mv = produced_val.into_managed(&val_type)?;
+                        let (entries, next_ver) = self
+                            .state
+                            .heap
+                            .concurrent_dictionary_entries_mut(dict_ref)?;
+                        let ver = *next_ver;
+                        *next_ver = next_ver.wrapping_add(1).max(1);
+                        entries[idx].1 = mv;
+                        entries[idx].2 = ver;
+                        if let Some(caller) = call_stack.last_mut() {
+                            caller.push(Value::from_managed(mv))?;
+                            Ok(StepOutcome::Continue)
+                        } else {
+                            Ok(StepOutcome::Returned(Some(Value::from_managed(mv))))
+                        }
+                    } else {
+                        // Concurrent modification detected: retry `update_factory` with fresh value!
+                        let retry_task = ConcurrentDictTask::AddOrUpdateUpdate {
+                            dict_ref,
+                            key,
+                            val_type,
+                            expected_version: cur_ver,
+                            add_value,
+                            add_factory,
+                            update_factory,
+                        };
+                        self.push_concurrent_dict_delegate_frame(
+                            call_stack,
+                            update_factory,
+                            vec![Value::from_managed(key), Value::from_managed(cur_val)],
+                            retry_task,
+                        )?;
+                        Ok(StepOutcome::Continue)
+                    }
+                } else if let Some(av) = add_value {
+                    // Key was concurrently removed: insert constant `add_value`.
+                    let (entries, next_ver) = self
+                        .state
+                        .heap
+                        .concurrent_dictionary_entries_mut(dict_ref)?;
+                    let ver = *next_ver;
+                    *next_ver = next_ver.wrapping_add(1).max(1);
+                    entries.push((key, av, ver));
+                    if let Some(caller) = call_stack.last_mut() {
+                        caller.push(Value::from_managed(av))?;
+                        Ok(StepOutcome::Continue)
+                    } else {
+                        Ok(StepOutcome::Returned(Some(Value::from_managed(av))))
+                    }
+                } else if let Some(af) = add_factory {
+                    let retry_task = ConcurrentDictTask::AddOrUpdateAdd {
+                        dict_ref,
+                        key,
+                        val_type,
+                        add_factory: af,
+                        update_factory,
+                    };
+                    self.push_concurrent_dict_delegate_frame(
+                        call_stack,
+                        af,
+                        vec![Value::from_managed(key)],
+                        retry_task,
+                    )?;
+                    Ok(StepOutcome::Continue)
+                } else {
+                    Err(ForgeError::runtime(
+                        515,
+                        "ConcurrentDictionary.AddOrUpdate retry state missing add value/factory",
+                    ))
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn try_dispatch_generic_collection_interface(
+        &mut self,
+        call_stack: &mut Vec<CallFrame>,
+        method_name: &str,
+        elem_ty: &ElementType,
+        sig: &MethodSig,
+    ) -> Result<bool> {
+        if !sig.has_this {
+            return Ok(false);
+        }
+        match (method_name, sig.params.len()) {
+            ("get_Count", 0) => {
+                let recv = current_frame_mut(call_stack)?.pop()?;
+                let Some(obj_ref) = self.expect_non_null_or_throw(call_stack, recv, "get_Count")?
+                else {
+                    return Ok(true);
+                };
+                let count = match self.state.heap.get(obj_ref)? {
+                    HeapObject::List { items, .. }
+                    | HeapObject::HashSet { items, .. }
+                    | HeapObject::Stack { items, .. } => items.len(),
+                    HeapObject::Queue { items, .. } => items.len(),
+                    HeapObject::Array { elements, .. } => elements.len(),
+                    HeapObject::Dictionary { entries, .. } => entries.len(),
+                    HeapObject::ConcurrentDictionary { entries, .. } => entries.len(),
+                    HeapObject::RegexMatchCollection { matches } => matches.len(),
+                    HeapObject::RegexGroupCollection { groups } => groups.len(),
+                    _ => return Ok(false),
+                };
+                let count_i32 = i32::try_from(count).unwrap_or(i32::MAX);
+                current_frame_mut(call_stack)?.push(Value::I32(count_i32))?;
+                Ok(true)
+            }
+            ("Contains", 1) => {
+                let (receiver, core_args) = pop_core_receiver_and_args(call_stack, 1)?;
+                let CoreValue::ObjectRef(obj_ref) = receiver else {
+                    if receiver == CoreValue::Null {
+                        self.throw_builtin(
+                            call_stack,
+                            BuiltInExceptionKind::NullReferenceException,
+                        )?;
+                        return Ok(true);
+                    }
+                    return Ok(false);
+                };
+                let outcome = match self.state.heap.get(obj_ref)? {
+                    HeapObject::List { .. } => self.run_corelib(call_stack, |ctx| {
+                        dispatch_list_method(ctx, "Contains", elem_ty, sig, receiver, &core_args)
+                    })?,
+                    HeapObject::HashSet { .. } => self.run_corelib(call_stack, |ctx| {
+                        dispatch_hash_set_method(
+                            ctx, "Contains", elem_ty, sig, receiver, &core_args,
+                        )
+                    })?,
+                    HeapObject::Queue { .. } => self.run_corelib(call_stack, |ctx| {
+                        dispatch_queue_method(ctx, "Contains", elem_ty, sig, receiver, &core_args)
+                    })?,
+                    HeapObject::Stack { .. } => self.run_corelib(call_stack, |ctx| {
+                        dispatch_stack_method(ctx, "Contains", elem_ty, sig, receiver, &core_args)
+                    })?,
+                    HeapObject::Array { .. } => {
+                        let needle = core_args[0].into_managed(elem_ty)?;
+                        let found = match self.state.heap.get(obj_ref)? {
+                            HeapObject::Array { elements, .. } => elements.iter().any(|&it| {
+                                managed_values_equal_with_types(
+                                    &self.state.heap,
+                                    &self.state.types,
+                                    it,
+                                    needle,
+                                )
+                            }),
+                            _ => false,
+                        };
+                        CoreLibOutcome::Returned(Some(CoreValue::I32(i32::from(found))))
+                    }
+                    _ => return Ok(false),
+                };
+                self.apply_corelib_outcome(call_stack, outcome)
+            }
+            ("get_Item", 1) => {
+                let (receiver, core_args) = pop_core_receiver_and_args(call_stack, 1)?;
+                let CoreValue::ObjectRef(obj_ref) = receiver else {
+                    if receiver == CoreValue::Null {
+                        self.throw_builtin(
+                            call_stack,
+                            BuiltInExceptionKind::NullReferenceException,
+                        )?;
+                        return Ok(true);
+                    }
+                    return Ok(false);
+                };
+                let outcome = match self.state.heap.get(obj_ref)? {
+                    HeapObject::List { .. } => self.run_corelib(call_stack, |ctx| {
+                        dispatch_list_method(ctx, "get_Item", elem_ty, sig, receiver, &core_args)
+                    })?,
+                    HeapObject::Array { .. } => {
+                        let idx = core_args[0].expect_i32("IList<T>.get_Item")?;
+                        let Ok(u) = usize::try_from(idx) else {
+                            return self.apply_corelib_outcome(
+                                call_stack,
+                                CoreLibOutcome::throw(
+                                    BuiltInExceptionKind::ArgumentOutOfRangeException,
+                                ),
+                            );
+                        };
+                        match self.state.heap.get_array_element(obj_ref, u) {
+                            Ok((_, mv)) => {
+                                CoreLibOutcome::Returned(Some(CoreValue::from_managed(mv)))
+                            }
+                            Err(_) => CoreLibOutcome::throw(
+                                BuiltInExceptionKind::ArgumentOutOfRangeException,
+                            ),
+                        }
+                    }
+                    HeapObject::RegexMatchCollection { .. } => {
+                        self.run_corelib(call_stack, |ctx| {
+                            dispatch_instance_method(
+                                ctx,
+                                "System.Text.RegularExpressions",
+                                "MatchCollection",
+                                "get_Item",
+                                sig,
+                                receiver,
+                                &core_args,
+                            )
+                        })?
+                    }
+                    _ => return Ok(false),
+                };
+                self.apply_corelib_outcome(call_stack, outcome)
+            }
+            _ => Ok(false),
+        }
+    }
+
     fn execute_initobj(
         &mut self,
         call_stack: &mut [CallFrame],
@@ -8694,6 +9779,15 @@ impl<'a, 'b> StepExec<'a, 'b> {
 
         match (iface_def, method_name) {
             (TypeId::IDISPOSABLE, "Dispose") => match self.state.heap.get(recv_ref)? {
+                HeapObject::MemoryStream { .. }
+                | HeapObject::StreamWriter { .. }
+                | HeapObject::StreamReader { .. } => {
+                    let outcome = self.run_corelib(call_stack, |ctx| {
+                        dispose_managed_stream_object(ctx, recv_ref)
+                    })?;
+                    let _ = self.apply_corelib_outcome(call_stack, outcome)?;
+                    Ok(true)
+                }
                 HeapObject::HttpClient { .. }
                 | HeapObject::HttpResponseMessage { .. }
                 | HeapObject::Instance {
@@ -9184,8 +10278,10 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 | "ThenBy"
                 | "ThenByDescending"
                 | "Concat"
+                | "Cast"
                 | "ToList"
                 | "ToArray"
+                | "ToHashSet"
                 | "ToDictionary"
                 | "First"
                 | "FirstOrDefault"
@@ -9261,6 +10357,10 @@ impl<'a, 'b> StepExec<'a, 'b> {
 
         // --- Deferred sequence operators ---
         match (method_name, param_count) {
+            ("Cast", 1) => {
+                current_frame_mut(call_stack)?.push(Value::ObjectRef(source_ref))?;
+                return Ok(true);
+            }
             ("Where", 2) => {
                 let pred = match require_delegate(args[1], "predicate") {
                     Ok(r) => r,
@@ -9511,6 +10611,20 @@ impl<'a, 'b> StepExec<'a, 'b> {
             ("ToArray", 1) => {
                 let elem_kind = self.element_type_to_array_kind(&elem_ty)?;
                 TerminalState::ToArray {
+                    elem_type: elem_ty,
+                    elem_kind,
+                    items: Vec::new(),
+                }
+            }
+            ("ToHashSet", 1) => {
+                let set_type_id = self.state.types.instantiate_generic_type_by_id(
+                    TypeId::HASH_SET,
+                    vec![elem_ty.clone()],
+                    self.metadata,
+                )?;
+                let elem_kind = self.element_type_to_array_kind(&elem_ty)?;
+                TerminalState::ToHashSet {
+                    set_type_id,
                     elem_type: elem_ty,
                     elem_kind,
                     items: Vec::new(),
@@ -10009,6 +11123,10 @@ impl LinqDriverHost for EngineLinqHost<'_, '_> {
                         Ok(String::new())
                     }
                 }
+                HeapObject::RegexMatch { groups, .. } => {
+                    Ok(groups.first().map_or_else(String::new, |g| g.value.clone()))
+                }
+                HeapObject::RegexGroup { value, .. } => Ok(value),
                 other => Ok(self.state.types.get(other.runtime_type_id()).map_or_else(
                     |_| other.runtime_type_id().to_string(),
                     |d| d.full_name.clone(),
@@ -10019,6 +11137,14 @@ impl LinqDriverHost for EngineLinqHost<'_, '_> {
 
     fn heap(&self) -> &GcHeap {
         &self.state.heap
+    }
+
+    fn types(&self) -> &TypeTable {
+        &self.state.types
+    }
+
+    fn heap_mut_and_types(&mut self) -> (&mut GcHeap, &TypeTable) {
+        (&mut self.state.heap, &self.state.types)
     }
 
     fn resolve_kvp_type_for_dictionary(&mut self, dict_type_id: TypeId) -> Result<TypeId> {

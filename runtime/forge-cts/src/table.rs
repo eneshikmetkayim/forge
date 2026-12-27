@@ -1291,7 +1291,10 @@ impl TypeTable {
 
         // Built-in collection / enumerator / sequence interface assignability.
         let builtin_match = match source_def {
-            TypeId::ARRAY => matches!(
+            TypeId::ARRAY
+            | TypeId::LIST
+            | TypeId::REGEX_MATCH_COLLECTION
+            | TypeId::REGEX_GROUP_COLLECTION => matches!(
                 target_def,
                 TypeId::IENUMERABLE
                     | TypeId::IENUMERABLE_OF_T
@@ -1301,34 +1304,29 @@ impl TypeTable {
                     | TypeId::IREADONLY_LIST_OF_T
             ),
             TypeId::STRING => matches!(target_def, TypeId::IENUMERABLE | TypeId::IENUMERABLE_OF_T),
-            TypeId::LIST => matches!(
-                target_def,
-                TypeId::IENUMERABLE
-                    | TypeId::IENUMERABLE_OF_T
-                    | TypeId::ICOLLECTION_OF_T
-                    | TypeId::ILIST_OF_T
-                    | TypeId::IREADONLY_COLLECTION_OF_T
-                    | TypeId::IREADONLY_LIST_OF_T
-            ),
-            TypeId::DICTIONARY => matches!(
+            TypeId::DICTIONARY
+            | TypeId::CONCURRENT_DICTIONARY
+            | TypeId::HASH_SET
+            | TypeId::DICTIONARY_KEY_COLLECTION
+            | TypeId::DICTIONARY_VALUE_COLLECTION => matches!(
                 target_def,
                 TypeId::IENUMERABLE
                     | TypeId::IENUMERABLE_OF_T
                     | TypeId::ICOLLECTION_OF_T
                     | TypeId::IREADONLY_COLLECTION_OF_T
             ),
-            TypeId::DICTIONARY_KEY_COLLECTION | TypeId::DICTIONARY_VALUE_COLLECTION => matches!(
+            TypeId::QUEUE | TypeId::STACK => matches!(
                 target_def,
-                TypeId::IENUMERABLE
-                    | TypeId::IENUMERABLE_OF_T
-                    | TypeId::ICOLLECTION_OF_T
-                    | TypeId::IREADONLY_COLLECTION_OF_T
+                TypeId::IENUMERABLE | TypeId::IENUMERABLE_OF_T | TypeId::IREADONLY_COLLECTION_OF_T
             ),
             TypeId::LINQ_SEQUENCE | TypeId::IORDERED_ENUMERABLE_OF_T => matches!(
                 target_def,
                 TypeId::IENUMERABLE | TypeId::IENUMERABLE_OF_T | TypeId::IORDERED_ENUMERABLE_OF_T
             ),
             TypeId::LIST_ENUMERATOR
+            | TypeId::HASH_SET_ENUMERATOR
+            | TypeId::QUEUE_ENUMERATOR
+            | TypeId::STACK_ENUMERATOR
             | TypeId::DICTIONARY_ENUMERATOR
             | TypeId::DICTIONARY_KEY_COLLECTION_ENUMERATOR
             | TypeId::DICTIONARY_VALUE_COLLECTION_ENUMERATOR
@@ -1337,9 +1335,15 @@ impl TypeTable {
                 target_def,
                 TypeId::IENUMERATOR | TypeId::IENUMERATOR_OF_T | TypeId::IDISPOSABLE
             ),
-            TypeId::HTTP_CLIENT | TypeId::HTTP_RESPONSE_MESSAGE | TypeId::HTTP_CONTENT => {
-                target_def == TypeId::IDISPOSABLE
-            }
+            TypeId::HTTP_CLIENT
+            | TypeId::HTTP_RESPONSE_MESSAGE
+            | TypeId::HTTP_CONTENT
+            | TypeId::STREAM
+            | TypeId::MEMORY_STREAM
+            | TypeId::TEXT_READER
+            | TypeId::STREAM_READER
+            | TypeId::TEXT_WRITER
+            | TypeId::STREAM_WRITER => target_def == TypeId::IDISPOSABLE,
             _ => false,
         };
         if builtin_match {
@@ -1618,6 +1622,22 @@ impl TypeTable {
                 "FormatException",
                 0x0000_0001,
                 Some(TypeId::SYSTEM_EXCEPTION),
+                exception_fields.clone(),
+            ),
+            make_builtin(
+                TypeId::REGEX_PARSE_EXCEPTION,
+                "System.Text.RegularExpressions",
+                "RegexParseException",
+                0x0000_0001,
+                Some(TypeId::ARGUMENT_EXCEPTION),
+                exception_fields.clone(),
+            ),
+            make_builtin(
+                TypeId::OBJECT_DISPOSED_EXCEPTION,
+                "System",
+                "ObjectDisposedException",
+                0x0000_0001,
+                Some(TypeId::INVALID_OPERATION_EXCEPTION),
                 exception_fields,
             ),
             make_builtin(
@@ -2279,6 +2299,190 @@ impl TypeTable {
                 Some(TypeId::VALUE_TYPE),
                 FieldLayout::new(),
             ),
+            make_builtin(
+                TypeId::HASH_SET,
+                "System.Collections.Generic",
+                "HashSet`1",
+                0x0000_0001,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::HASH_SET_ENUMERATOR,
+                "System.Collections.Generic",
+                "HashSet`1+Enumerator",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::QUEUE,
+                "System.Collections.Generic",
+                "Queue`1",
+                0x0000_0001,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::QUEUE_ENUMERATOR,
+                "System.Collections.Generic",
+                "Queue`1+Enumerator",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::STACK,
+                "System.Collections.Generic",
+                "Stack`1",
+                0x0000_0001,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::STACK_ENUMERATOR,
+                "System.Collections.Generic",
+                "Stack`1+Enumerator",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::CONCURRENT_DICTIONARY,
+                "System.Collections.Concurrent",
+                "ConcurrentDictionary`2",
+                0x0000_0001,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::ENCODING,
+                "System.Text",
+                "Encoding",
+                0x0000_0081,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::STREAM,
+                "System.IO",
+                "Stream",
+                0x0000_0081,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::MEMORY_STREAM,
+                "System.IO",
+                "MemoryStream",
+                0x0000_0001,
+                Some(TypeId::STREAM),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::TEXT_READER,
+                "System.IO",
+                "TextReader",
+                0x0000_0081,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::STREAM_READER,
+                "System.IO",
+                "StreamReader",
+                0x0000_0001,
+                Some(TypeId::TEXT_READER),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::TEXT_WRITER,
+                "System.IO",
+                "TextWriter",
+                0x0000_0081,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::STREAM_WRITER,
+                "System.IO",
+                "StreamWriter",
+                0x0000_0001,
+                Some(TypeId::TEXT_WRITER),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::SEEK_ORIGIN,
+                "System.IO",
+                "SeekOrigin",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::STOPWATCH,
+                "System.Diagnostics",
+                "Stopwatch",
+                0x0000_0001,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::REGEX,
+                "System.Text.RegularExpressions",
+                "Regex",
+                0x0000_0001,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::REGEX_OPTIONS,
+                "System.Text.RegularExpressions",
+                "RegexOptions",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::REGEX_CAPTURE,
+                "System.Text.RegularExpressions",
+                "Capture",
+                0x0000_0001,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::REGEX_GROUP,
+                "System.Text.RegularExpressions",
+                "Group",
+                0x0000_0001,
+                Some(TypeId::REGEX_CAPTURE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::REGEX_MATCH,
+                "System.Text.RegularExpressions",
+                "Match",
+                0x0000_0001,
+                Some(TypeId::REGEX_GROUP),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::REGEX_GROUP_COLLECTION,
+                "System.Text.RegularExpressions",
+                "GroupCollection",
+                0x0000_0001,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::REGEX_MATCH_COLLECTION,
+                "System.Text.RegularExpressions",
+                "MatchCollection",
+                0x0000_0001,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
         ];
 
         for desc in builtins {
@@ -2422,6 +2626,39 @@ fn builtin_type_id_by_name(namespace: &str, name: &str) -> Option<TypeId> {
         ("System", "StringComparison") => Some(TypeId::STRING_COMPARISON),
         ("System", "StringSplitOptions") => Some(TypeId::STRING_SPLIT_OPTIONS),
         ("System", "MidpointRounding") => Some(TypeId::MIDPOINT_ROUNDING),
+        ("System.Collections.Generic", "HashSet`1") => Some(TypeId::HASH_SET),
+        ("System.Collections.Generic", "HashSet`1+Enumerator") => Some(TypeId::HASH_SET_ENUMERATOR),
+        ("System.Collections.Generic", "Queue`1") => Some(TypeId::QUEUE),
+        ("System.Collections.Generic", "Queue`1+Enumerator") => Some(TypeId::QUEUE_ENUMERATOR),
+        ("System.Collections.Generic", "Stack`1") => Some(TypeId::STACK),
+        ("System.Collections.Generic", "Stack`1+Enumerator") => Some(TypeId::STACK_ENUMERATOR),
+        ("System.Collections.Concurrent", "ConcurrentDictionary`2") => {
+            Some(TypeId::CONCURRENT_DICTIONARY)
+        }
+        ("System.Text", "Encoding" | "UTF8Encoding" | "ASCIIEncoding") => Some(TypeId::ENCODING),
+        ("System.IO", "Stream") => Some(TypeId::STREAM),
+        ("System.IO", "MemoryStream") => Some(TypeId::MEMORY_STREAM),
+        ("System.IO", "TextReader") => Some(TypeId::TEXT_READER),
+        ("System.IO", "StreamReader") => Some(TypeId::STREAM_READER),
+        ("System.IO", "TextWriter") => Some(TypeId::TEXT_WRITER),
+        ("System.IO", "StreamWriter") => Some(TypeId::STREAM_WRITER),
+        ("System.IO", "SeekOrigin") => Some(TypeId::SEEK_ORIGIN),
+        ("System.Diagnostics", "Stopwatch") => Some(TypeId::STOPWATCH),
+        ("System.Text.RegularExpressions", "Regex") => Some(TypeId::REGEX),
+        ("System.Text.RegularExpressions", "RegexOptions") => Some(TypeId::REGEX_OPTIONS),
+        ("System.Text.RegularExpressions", "Capture") => Some(TypeId::REGEX_CAPTURE),
+        ("System.Text.RegularExpressions", "Group") => Some(TypeId::REGEX_GROUP),
+        ("System.Text.RegularExpressions", "Match") => Some(TypeId::REGEX_MATCH),
+        ("System.Text.RegularExpressions", "GroupCollection") => {
+            Some(TypeId::REGEX_GROUP_COLLECTION)
+        }
+        ("System.Text.RegularExpressions", "MatchCollection") => {
+            Some(TypeId::REGEX_MATCH_COLLECTION)
+        }
+        ("System.Text.RegularExpressions", "RegexParseException") => {
+            Some(TypeId::REGEX_PARSE_EXCEPTION)
+        }
+        ("System", "ObjectDisposedException") => Some(TypeId::OBJECT_DISPOSED_EXCEPTION),
         _ => None,
     }
 }

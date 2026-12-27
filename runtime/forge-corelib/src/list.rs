@@ -157,6 +157,15 @@ pub(crate) fn dispatch_instance(
                 arr_ref,
             ))))
         }
+        ("Sort", 0) if sig.return_type == ElementType::Void => {
+            let mut snapshot = ctx.heap.list_items(list_ref)?.1.to_vec();
+            snapshot.sort_by(|&a, &b| {
+                crate::enumerable::compare_managed_values(ctx.heap, a, b)
+                    .unwrap_or(core::cmp::Ordering::Equal)
+            });
+            *ctx.heap.list_items_mut(list_ref)?.1 = snapshot;
+            Ok(CoreLibOutcome::Returned(None))
+        }
         _ => Ok(CoreLibOutcome::NotHandled),
     }
 }

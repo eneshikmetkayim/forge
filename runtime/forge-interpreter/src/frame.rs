@@ -3,11 +3,106 @@
 
 use forge_eh::{ActiveCatch, LeavePlan, ResolvedClause};
 use forge_foundation::{ForgeError, Result};
-use forge_gc::{GcRef, TypeId};
+use forge_gc::{GcRef, ManagedValue, TypeId};
 use forge_metadata::{ElementType, MetadataToken};
 
 use crate::heap::Value;
 use crate::linq::LinqTask;
+
+/// Continuation state for delegate-invoking `ConcurrentDictionary<TKey, TValue>` methods
+/// (`GetOrAdd(K, Func<K, V>)` and `AddOrUpdate`) with lock-free per-entry CAS retry
+/// semantics across concurrent threads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConcurrentDictTask {
+    /// Waiting for `valueFactory(key)` to return in `GetOrAdd(key, valueFactory)`.
+    GetOrAdd {
+        /// Target `ConcurrentDictionary<K, V>` handle.
+        dict_ref: GcRef,
+        /// Target key.
+        key: ManagedValue,
+        /// Concrete `TValue` element type.
+        val_type: ElementType,
+    },
+    /// Waiting for `addValueFactory(key)` to return in
+    /// `AddOrUpdate(key, addValueFactory, updateValueFactory)`.
+    AddOrUpdateAdd {
+        /// Target `ConcurrentDictionary<K, V>` handle.
+        dict_ref: GcRef,
+        /// Target key.
+        key: ManagedValue,
+        /// Concrete `TValue` element type.
+        val_type: ElementType,
+        /// Add-value factory delegate `Func<K, V>`.
+        add_factory: GcRef,
+        /// Update-value factory delegate `Func<K, V, V>`.
+        update_factory: GcRef,
+    },
+    /// Waiting for `updateValueFactory(key, oldVal)` to return in `AddOrUpdate`.
+    AddOrUpdateUpdate {
+        /// Target `ConcurrentDictionary<K, V>` handle.
+        dict_ref: GcRef,
+        /// Target key.
+        key: ManagedValue,
+        /// Concrete `TValue` element type.
+        val_type: ElementType,
+        /// Entry version captured before invoking `update_factory` (for CAS validation).
+        expected_version: u64,
+        /// Constant `addValue` when invoked from the `(K, V, Func<K, V, V>)` overload.
+        add_value: Option<ManagedValue>,
+        /// Factory `addValueFactory` when invoked from the `(K, Func<K, V>, Func<K, V, V>)` overload.
+        add_factory: Option<GcRef>,
+        /// Update-value factory delegate `Func<K, V, V>`.
+        update_factory: GcRef,
+    },
+}
+
+impl ConcurrentDictTask {
+    /// Appends all live [`GcRef`] handles owned by this task to `out`.
+    pub fn collect_roots(&self, out: &mut Vec<GcRef>) {
+        match self {
+            Self::GetOrAdd { dict_ref, key, .. } => {
+                out.push(*dict_ref);
+                if let ManagedValue::Object(r) = key {
+                    out.push(*r);
+                }
+            }
+            Self::AddOrUpdateAdd {
+                dict_ref,
+                key,
+                add_factory,
+                update_factory,
+                ..
+            } => {
+                out.push(*dict_ref);
+                if let ManagedValue::Object(r) = key {
+                    out.push(*r);
+                }
+                out.push(*add_factory);
+                out.push(*update_factory);
+            }
+            Self::AddOrUpdateUpdate {
+                dict_ref,
+                key,
+                add_value,
+                add_factory,
+                update_factory,
+                ..
+            } => {
+                out.push(*dict_ref);
+                if let ManagedValue::Object(r) = key {
+                    out.push(*r);
+                }
+                if let Some(ManagedValue::Object(r)) = add_value {
+                    out.push(*r);
+                }
+                if let Some(af) = add_factory {
+                    out.push(*af);
+                }
+                out.push(*update_factory);
+            }
+        }
+    }
+}
 
 /// Action executed by the interpreter when a [`CallFrame`] returns.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,6 +132,8 @@ pub enum FrameCompletion {
     /// Resume an active deferred `System.Linq.Enumerable` / `IEnumerable<T>` continuation
     /// task using this frame's return value.
     LinqTask(Box<LinqTask>),
+    /// Resume a `ConcurrentDictionary<K, V>` factory delegate operation (`GetOrAdd` / `AddOrUpdate`).
+    ConcurrentDictOp(Box<ConcurrentDictTask>),
 }
 
 /// Active activation record for a single managed method invocation.
@@ -250,6 +347,7 @@ impl CallFrame {
         }
         match &self.completion {
             FrameCompletion::LinqTask(task) => task.collect_roots(out),
+            FrameCompletion::ConcurrentDictOp(task) => task.collect_roots(out),
             FrameCompletion::AppendToInterpolatedHandler { handler_ref, .. } => {
                 out.push(*handler_ref);
             }

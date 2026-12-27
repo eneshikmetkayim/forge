@@ -1,0 +1,924 @@
+//! Clean-room GC-traced managed collection intrinsics for `ForgeCLR` (`Phase 15C`):
+//!
+//! - `System.Collections.Generic.HashSet<T>`
+//! - `System.Collections.Generic.Queue<T>`
+//! - `System.Collections.Generic.Stack<T>`
+//! - `System.Collections.Concurrent.ConcurrentDictionary<TKey, TValue>`
+
+use forge_cts::default_value_for_element_type;
+use forge_eh::BuiltInExceptionKind;
+use forge_foundation::{ForgeError, Result};
+use forge_gc::{ArrayElementKind, EnumeratorKind, GcHeap, GcRef, ManagedValue, TypeId};
+use forge_metadata::{ElementType, MethodSig};
+
+use crate::object::managed_values_equal_with_types;
+use crate::{CoreLibContext, CoreLibOutcome, CoreValue, collect_roots, require_arg};
+
+/// Set-algebra bulk operations on `System.Collections.Generic.HashSet<T>` accepting an
+/// arbitrary `IEnumerable<T>` (driven via the interpreter's `LinqTask` materializer).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HashSetBulkOp {
+    /// `HashSet<T>.UnionWith(IEnumerable<T>)`.
+    UnionWith,
+    /// `HashSet<T>.IntersectWith(IEnumerable<T>)`.
+    IntersectWith,
+    /// `HashSet<T>.ExceptWith(IEnumerable<T>)`.
+    ExceptWith,
+    /// `HashSet<T>.IsSubsetOf(IEnumerable<T>)`.
+    IsSubsetOf,
+    /// `HashSet<T>.SetEquals(IEnumerable<T>)`.
+    SetEquals,
+}
+
+// ============================================================================
+// System.Collections.Generic.HashSet<T>
+// ============================================================================
+
+/// Dispatches `newobj` targeting `System.Collections.Generic.HashSet<T>` (0-arg & capacity).
+///
+/// # Errors
+///
+/// Returns a [`ForgeError`] if argument types mismatch or heap allocation fails.
+pub fn dispatch_hash_set_newobj(
+    ctx: &mut CoreLibContext<'_>,
+    set_type_id: TypeId,
+    elem_kind: ArrayElementKind,
+    sig: &MethodSig,
+    args: &[CoreValue],
+) -> Result<CoreLibOutcome> {
+    let roots = collect_roots(None, args);
+    match sig.params.as_slice() {
+        [] => {
+            ctx.maybe_gc(&roots)?;
+            let set_ref = ctx.heap.alloc_hash_set(set_type_id, elem_kind, 0)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
+                set_ref,
+            ))))
+        }
+        [ElementType::I4] => {
+            let cap = require_arg(args, 0)?.expect_i32("HashSet<T>..ctor(int)")?;
+            let Ok(cap_usize) = usize::try_from(cap) else {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentOutOfRangeException,
+                ));
+            };
+            ctx.maybe_gc(&roots)?;
+            let set_ref = ctx.heap.alloc_hash_set(set_type_id, elem_kind, cap_usize)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
+                set_ref,
+            ))))
+        }
+        _ => Ok(CoreLibOutcome::NotHandled),
+    }
+}
+
+/// Dispatches synchronous instance methods on `System.Collections.Generic.HashSet<T>`
+/// (`Add`, `Remove`, `Contains`, `get_Count`, `Clear`).
+///
+/// # Errors
+///
+/// Returns a [`ForgeError`] if receiver/argument types mismatch or heap access fails.
+pub fn dispatch_hash_set_method(
+    ctx: &mut CoreLibContext<'_>,
+    method_name: &str,
+    elem_type: &ElementType,
+    sig: &MethodSig,
+    receiver: CoreValue,
+    args: &[CoreValue],
+) -> Result<CoreLibOutcome> {
+    let CoreValue::ObjectRef(set_ref) = receiver else {
+        if receiver == CoreValue::Null {
+            return Ok(CoreLibOutcome::throw(
+                BuiltInExceptionKind::NullReferenceException,
+            ));
+        }
+        return Err(ForgeError::runtime(
+            509,
+            format!("HashSet<T>::{method_name} requires object receiver, found {receiver}"),
+        ));
+    };
+
+    match (method_name, sig.params.len()) {
+        ("Add", 1) => {
+            let item = require_arg(args, 0)?.into_managed(elem_type)?;
+            let exists = hash_set_contains_value(ctx.heap, ctx.types, set_ref, item)?;
+            if exists {
+                return Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(0))));
+            }
+            let (_, items) = ctx.heap.hash_set_items_mut(set_ref)?;
+            items.push(item);
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(1))))
+        }
+        ("Remove", 1) if sig.return_type == ElementType::Boolean => {
+            let needle = require_arg(args, 0)?.into_managed(elem_type)?;
+            let idx = find_in_slice_with_types(
+                ctx.heap,
+                ctx.types,
+                ctx.heap.hash_set_items(set_ref)?.1,
+                needle,
+            );
+            if let Some(i) = idx {
+                let (_, items) = ctx.heap.hash_set_items_mut(set_ref)?;
+                let _ = items.remove(i);
+                Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(1))))
+            } else {
+                Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(0))))
+            }
+        }
+        ("Contains", 1) if sig.return_type == ElementType::Boolean => {
+            let needle = require_arg(args, 0)?.into_managed(elem_type)?;
+            let found = hash_set_contains_value(ctx.heap, ctx.types, set_ref, needle)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(i32::from(
+                found,
+            )))))
+        }
+        ("get_Count", 0) if sig.return_type == ElementType::I4 => {
+            let (_, _, count) = ctx.heap.hash_set_info(set_ref)?;
+            let count_i32 = i32::try_from(count)
+                .map_err(|_| ForgeError::runtime(541, "HashSet<T> count exceeds int32"))?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(count_i32))))
+        }
+        ("Clear", 0) if sig.return_type == ElementType::Void => {
+            let (_, items) = ctx.heap.hash_set_items_mut(set_ref)?;
+            items.clear();
+            Ok(CoreLibOutcome::Returned(None))
+        }
+        _ => Ok(CoreLibOutcome::NotHandled),
+    }
+}
+
+/// Applies a materialized `HashSetBulkOp` (`UnionWith`, `IntersectWith`, `ExceptWith`,
+/// `IsSubsetOf`, `SetEquals`) on `set_ref` against `other_items`.
+///
+/// Returns `Some(bool)` for predicate operations (`IsSubsetOf`, `SetEquals`) and `None`
+/// for mutating void operations (`UnionWith`, `IntersectWith`, `ExceptWith`).
+///
+/// # Errors
+///
+/// Returns a [`ForgeError`] if `set_ref` is invalid.
+pub fn apply_hash_set_bulk_op(
+    heap: &mut GcHeap,
+    types: &forge_cts::TypeTable,
+    set_ref: GcRef,
+    op: HashSetBulkOp,
+    other_items: &[ManagedValue],
+) -> Result<Option<bool>> {
+    match op {
+        HashSetBulkOp::UnionWith => {
+            let mut to_add = Vec::new();
+            {
+                let (_, existing) = heap.hash_set_items(set_ref)?;
+                for &item in other_items {
+                    if find_in_slice_with_types(heap, types, existing, item).is_none()
+                        && find_in_slice_with_types(heap, types, &to_add, item).is_none()
+                    {
+                        to_add.push(item);
+                    }
+                }
+            }
+            let (_, items) = heap.hash_set_items_mut(set_ref)?;
+            items.extend(to_add);
+            Ok(None)
+        }
+        HashSetBulkOp::IntersectWith => {
+            let kept: Vec<ManagedValue> = {
+                let (_, existing) = heap.hash_set_items(set_ref)?;
+                existing
+                    .iter()
+                    .copied()
+                    .filter(|&item| {
+                        find_in_slice_with_types(heap, types, other_items, item).is_some()
+                    })
+                    .collect()
+            };
+            let (_, items) = heap.hash_set_items_mut(set_ref)?;
+            *items = kept;
+            Ok(None)
+        }
+        HashSetBulkOp::ExceptWith => {
+            let kept: Vec<ManagedValue> = {
+                let (_, existing) = heap.hash_set_items(set_ref)?;
+                existing
+                    .iter()
+                    .copied()
+                    .filter(|&item| {
+                        find_in_slice_with_types(heap, types, other_items, item).is_none()
+                    })
+                    .collect()
+            };
+            let (_, items) = heap.hash_set_items_mut(set_ref)?;
+            *items = kept;
+            Ok(None)
+        }
+        HashSetBulkOp::IsSubsetOf => {
+            let (_, existing) = heap.hash_set_items(set_ref)?;
+            let is_subset = existing
+                .iter()
+                .all(|&item| find_in_slice_with_types(heap, types, other_items, item).is_some());
+            Ok(Some(is_subset))
+        }
+        HashSetBulkOp::SetEquals => {
+            let (_, existing) = heap.hash_set_items(set_ref)?;
+            let all_self_in_other = existing
+                .iter()
+                .all(|&item| find_in_slice_with_types(heap, types, other_items, item).is_some());
+            let all_other_in_self = all_self_in_other
+                && other_items
+                    .iter()
+                    .all(|&item| find_in_slice_with_types(heap, types, existing, item).is_some());
+            Ok(Some(all_other_in_self))
+        }
+    }
+}
+
+fn hash_set_contains_value(
+    heap: &GcHeap,
+    types: &forge_cts::TypeTable,
+    set_ref: GcRef,
+    needle: ManagedValue,
+) -> Result<bool> {
+    let (_, items) = heap.hash_set_items(set_ref)?;
+    Ok(find_in_slice_with_types(heap, types, items, needle).is_some())
+}
+
+fn find_in_slice_with_types(
+    heap: &GcHeap,
+    types: &forge_cts::TypeTable,
+    slice: &[ManagedValue],
+    needle: ManagedValue,
+) -> Option<usize> {
+    for (idx, &item) in slice.iter().enumerate() {
+        if managed_values_equal_with_types(heap, types, item, needle) {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+// ============================================================================
+// System.Collections.Generic.Queue<T>
+// ============================================================================
+
+/// Dispatches `newobj` targeting `System.Collections.Generic.Queue<T>` (0-arg & capacity).
+///
+/// # Errors
+///
+/// Returns a [`ForgeError`] if argument types mismatch or heap allocation fails.
+pub fn dispatch_queue_newobj(
+    ctx: &mut CoreLibContext<'_>,
+    queue_type_id: TypeId,
+    elem_kind: ArrayElementKind,
+    sig: &MethodSig,
+    args: &[CoreValue],
+) -> Result<CoreLibOutcome> {
+    let roots = collect_roots(None, args);
+    match sig.params.as_slice() {
+        [] => {
+            ctx.maybe_gc(&roots)?;
+            let q_ref = ctx.heap.alloc_queue(queue_type_id, elem_kind, 0)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(q_ref))))
+        }
+        [ElementType::I4] => {
+            let cap = require_arg(args, 0)?.expect_i32("Queue<T>..ctor(int)")?;
+            let Ok(cap_usize) = usize::try_from(cap) else {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentOutOfRangeException,
+                ));
+            };
+            ctx.maybe_gc(&roots)?;
+            let q_ref = ctx.heap.alloc_queue(queue_type_id, elem_kind, cap_usize)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(q_ref))))
+        }
+        _ => Ok(CoreLibOutcome::NotHandled),
+    }
+}
+
+/// Dispatches instance methods on `System.Collections.Generic.Queue<T>`.
+///
+/// # Errors
+///
+/// Returns a [`ForgeError`] if receiver/argument types mismatch or heap access fails.
+#[allow(clippy::too_many_lines)]
+pub fn dispatch_queue_method(
+    ctx: &mut CoreLibContext<'_>,
+    method_name: &str,
+    elem_type: &ElementType,
+    sig: &MethodSig,
+    receiver: CoreValue,
+    args: &[CoreValue],
+) -> Result<CoreLibOutcome> {
+    let CoreValue::ObjectRef(q_ref) = receiver else {
+        if receiver == CoreValue::Null {
+            return Ok(CoreLibOutcome::throw(
+                BuiltInExceptionKind::NullReferenceException,
+            ));
+        }
+        return Err(ForgeError::runtime(
+            509,
+            format!("Queue<T>::{method_name} requires object receiver, found {receiver}"),
+        ));
+    };
+
+    match (method_name, sig.params.len()) {
+        ("Enqueue", 1) if sig.return_type == ElementType::Void => {
+            let item = require_arg(args, 0)?.into_managed(elem_type)?;
+            let (_, items) = ctx.heap.queue_items_mut(q_ref)?;
+            items.push_back(item);
+            Ok(CoreLibOutcome::Returned(None))
+        }
+        ("Dequeue", 0) => {
+            let (_, items) = ctx.heap.queue_items_mut(q_ref)?;
+            if let Some(item) = items.pop_front() {
+                Ok(CoreLibOutcome::Returned(Some(CoreValue::from_managed(
+                    item,
+                ))))
+            } else {
+                Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::InvalidOperationException,
+                    "Queue empty.",
+                ))
+            }
+        }
+        ("Peek", 0) => {
+            let (_, items) = ctx.heap.queue_items(q_ref)?;
+            if let Some(&item) = items.front() {
+                Ok(CoreLibOutcome::Returned(Some(CoreValue::from_managed(
+                    item,
+                ))))
+            } else {
+                Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::InvalidOperationException,
+                    "Queue empty.",
+                ))
+            }
+        }
+        ("TryDequeue", 1) if sig.return_type == ElementType::Boolean => {
+            let out_target = require_arg(args, 0)?.expect_byref("Queue<T>::TryDequeue(out T)")?;
+            let popped = ctx.heap.queue_items_mut(q_ref)?.1.pop_front();
+            if let Some(item) = popped {
+                ctx.store_byref(out_target, CoreValue::from_managed(item))?;
+                Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(1))))
+            } else {
+                let def = default_value_for_element_type(elem_type);
+                ctx.store_byref(out_target, CoreValue::from_managed(def))?;
+                Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(0))))
+            }
+        }
+        ("TryPeek", 1) if sig.return_type == ElementType::Boolean => {
+            let out_target = require_arg(args, 0)?.expect_byref("Queue<T>::TryPeek(out T)")?;
+            let front = ctx.heap.queue_items(q_ref)?.1.front().copied();
+            if let Some(item) = front {
+                ctx.store_byref(out_target, CoreValue::from_managed(item))?;
+                Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(1))))
+            } else {
+                let def = default_value_for_element_type(elem_type);
+                ctx.store_byref(out_target, CoreValue::from_managed(def))?;
+                Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(0))))
+            }
+        }
+        ("get_Count", 0) if sig.return_type == ElementType::I4 => {
+            let (_, _, count) = ctx.heap.queue_info(q_ref)?;
+            let count_i32 = i32::try_from(count)
+                .map_err(|_| ForgeError::runtime(541, "Queue<T> count exceeds int32"))?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(count_i32))))
+        }
+        ("Contains", 1) if sig.return_type == ElementType::Boolean => {
+            let needle = require_arg(args, 0)?.into_managed(elem_type)?;
+            let snapshot: Vec<_> = ctx.heap.queue_items(q_ref)?.1.iter().copied().collect();
+            let found = find_in_slice_with_types(ctx.heap, ctx.types, &snapshot, needle).is_some();
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(i32::from(
+                found,
+            )))))
+        }
+        ("Clear", 0) if sig.return_type == ElementType::Void => {
+            ctx.heap.queue_items_mut(q_ref)?.1.clear();
+            Ok(CoreLibOutcome::Returned(None))
+        }
+        ("ToArray", 0) => {
+            let (elem_kind, snapshot): (ArrayElementKind, Vec<_>) = {
+                let (k, items) = ctx.heap.queue_items(q_ref)?;
+                (k, items.iter().copied().collect())
+            };
+            let roots = collect_roots(Some(receiver), args);
+            ctx.maybe_gc(&roots)?;
+            let arr_ref = ctx.heap.alloc_array_with_elements(elem_kind, snapshot)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
+                arr_ref,
+            ))))
+        }
+        _ => Ok(CoreLibOutcome::NotHandled),
+    }
+}
+
+// ============================================================================
+// System.Collections.Generic.Stack<T>
+// ============================================================================
+
+/// Dispatches `newobj` targeting `System.Collections.Generic.Stack<T>` (0-arg & capacity).
+///
+/// # Errors
+///
+/// Returns a [`ForgeError`] if argument types mismatch or heap allocation fails.
+pub fn dispatch_stack_newobj(
+    ctx: &mut CoreLibContext<'_>,
+    stack_type_id: TypeId,
+    elem_kind: ArrayElementKind,
+    sig: &MethodSig,
+    args: &[CoreValue],
+) -> Result<CoreLibOutcome> {
+    let roots = collect_roots(None, args);
+    match sig.params.as_slice() {
+        [] => {
+            ctx.maybe_gc(&roots)?;
+            let s_ref = ctx.heap.alloc_stack(stack_type_id, elem_kind, 0)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(s_ref))))
+        }
+        [ElementType::I4] => {
+            let cap = require_arg(args, 0)?.expect_i32("Stack<T>..ctor(int)")?;
+            let Ok(cap_usize) = usize::try_from(cap) else {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentOutOfRangeException,
+                ));
+            };
+            ctx.maybe_gc(&roots)?;
+            let s_ref = ctx.heap.alloc_stack(stack_type_id, elem_kind, cap_usize)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(s_ref))))
+        }
+        _ => Ok(CoreLibOutcome::NotHandled),
+    }
+}
+
+/// Dispatches instance methods on `System.Collections.Generic.Stack<T>`.
+///
+/// # Errors
+///
+/// Returns a [`ForgeError`] if receiver/argument types mismatch or heap access fails.
+#[allow(clippy::too_many_lines)]
+pub fn dispatch_stack_method(
+    ctx: &mut CoreLibContext<'_>,
+    method_name: &str,
+    elem_type: &ElementType,
+    sig: &MethodSig,
+    receiver: CoreValue,
+    args: &[CoreValue],
+) -> Result<CoreLibOutcome> {
+    let CoreValue::ObjectRef(s_ref) = receiver else {
+        if receiver == CoreValue::Null {
+            return Ok(CoreLibOutcome::throw(
+                BuiltInExceptionKind::NullReferenceException,
+            ));
+        }
+        return Err(ForgeError::runtime(
+            509,
+            format!("Stack<T>::{method_name} requires object receiver, found {receiver}"),
+        ));
+    };
+
+    match (method_name, sig.params.len()) {
+        ("Push", 1) if sig.return_type == ElementType::Void => {
+            let item = require_arg(args, 0)?.into_managed(elem_type)?;
+            ctx.heap.stack_items_mut(s_ref)?.1.push(item);
+            Ok(CoreLibOutcome::Returned(None))
+        }
+        ("Pop", 0) => {
+            if let Some(item) = ctx.heap.stack_items_mut(s_ref)?.1.pop() {
+                Ok(CoreLibOutcome::Returned(Some(CoreValue::from_managed(
+                    item,
+                ))))
+            } else {
+                Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::InvalidOperationException,
+                    "Stack empty.",
+                ))
+            }
+        }
+        ("Peek", 0) => {
+            if let Some(&item) = ctx.heap.stack_items(s_ref)?.1.last() {
+                Ok(CoreLibOutcome::Returned(Some(CoreValue::from_managed(
+                    item,
+                ))))
+            } else {
+                Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::InvalidOperationException,
+                    "Stack empty.",
+                ))
+            }
+        }
+        ("TryPop", 1) if sig.return_type == ElementType::Boolean => {
+            let out_target = require_arg(args, 0)?.expect_byref("Stack<T>::TryPop(out T)")?;
+            let popped = ctx.heap.stack_items_mut(s_ref)?.1.pop();
+            if let Some(item) = popped {
+                ctx.store_byref(out_target, CoreValue::from_managed(item))?;
+                Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(1))))
+            } else {
+                let def = default_value_for_element_type(elem_type);
+                ctx.store_byref(out_target, CoreValue::from_managed(def))?;
+                Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(0))))
+            }
+        }
+        ("TryPeek", 1) if sig.return_type == ElementType::Boolean => {
+            let out_target = require_arg(args, 0)?.expect_byref("Stack<T>::TryPeek(out T)")?;
+            let top = ctx.heap.stack_items(s_ref)?.1.last().copied();
+            if let Some(item) = top {
+                ctx.store_byref(out_target, CoreValue::from_managed(item))?;
+                Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(1))))
+            } else {
+                let def = default_value_for_element_type(elem_type);
+                ctx.store_byref(out_target, CoreValue::from_managed(def))?;
+                Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(0))))
+            }
+        }
+        ("get_Count", 0) if sig.return_type == ElementType::I4 => {
+            let (_, _, count) = ctx.heap.stack_info(s_ref)?;
+            let count_i32 = i32::try_from(count)
+                .map_err(|_| ForgeError::runtime(541, "Stack<T> count exceeds int32"))?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(count_i32))))
+        }
+        ("Contains", 1) if sig.return_type == ElementType::Boolean => {
+            let needle = require_arg(args, 0)?.into_managed(elem_type)?;
+            let snapshot: Vec<_> = ctx.heap.stack_items(s_ref)?.1.to_vec();
+            let found = find_in_slice_with_types(ctx.heap, ctx.types, &snapshot, needle).is_some();
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(i32::from(
+                found,
+            )))))
+        }
+        ("Clear", 0) if sig.return_type == ElementType::Void => {
+            ctx.heap.stack_items_mut(s_ref)?.1.clear();
+            Ok(CoreLibOutcome::Returned(None))
+        }
+        ("ToArray", 0) => {
+            // `.NET` `Stack<T>.ToArray()` returns elements in LIFO pop order (top at index 0).
+            let (elem_kind, snapshot): (ArrayElementKind, Vec<_>) = {
+                let (k, items) = ctx.heap.stack_items(s_ref)?;
+                (k, items.iter().rev().copied().collect())
+            };
+            let roots = collect_roots(Some(receiver), args);
+            ctx.maybe_gc(&roots)?;
+            let arr_ref = ctx.heap.alloc_array_with_elements(elem_kind, snapshot)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
+                arr_ref,
+            ))))
+        }
+        _ => Ok(CoreLibOutcome::NotHandled),
+    }
+}
+
+// ============================================================================
+// System.Collections.Concurrent.ConcurrentDictionary<TKey, TValue>
+// ============================================================================
+
+/// Dispatches `newobj` targeting `System.Collections.Concurrent.ConcurrentDictionary<K, V>`.
+///
+/// # Errors
+///
+/// Returns a [`ForgeError`] if argument types mismatch or heap allocation fails.
+pub fn dispatch_concurrent_dict_newobj(
+    ctx: &mut CoreLibContext<'_>,
+    dict_type_id: TypeId,
+    sig: &MethodSig,
+    args: &[CoreValue],
+) -> Result<CoreLibOutcome> {
+    let roots = collect_roots(None, args);
+    match sig.params.as_slice() {
+        [] => {
+            ctx.maybe_gc(&roots)?;
+            let dict_ref = ctx.heap.alloc_concurrent_dictionary(dict_type_id, 0)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
+                dict_ref,
+            ))))
+        }
+        [ElementType::I4, ElementType::I4] => {
+            let concurrency =
+                require_arg(args, 0)?.expect_i32("ConcurrentDictionary<K, V>..ctor(int, int)")?;
+            let capacity =
+                require_arg(args, 1)?.expect_i32("ConcurrentDictionary<K, V>..ctor(int, int)")?;
+            if concurrency < 1 || capacity < 0 {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentOutOfRangeException,
+                ));
+            }
+            let cap_usize = usize::try_from(capacity).unwrap_or(0);
+            ctx.maybe_gc(&roots)?;
+            let dict_ref = ctx
+                .heap
+                .alloc_concurrent_dictionary(dict_type_id, cap_usize)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
+                dict_ref,
+            ))))
+        }
+        _ => Ok(CoreLibOutcome::NotHandled),
+    }
+}
+
+/// Allocates a snapshot enumerator (`EnumeratorKind::SnapshotKvp`) for
+/// `ConcurrentDictionary<K, V>.GetEnumerator()`.
+///
+/// # Errors
+///
+/// Returns a [`ForgeError`] if receiver is invalid or heap allocation fails.
+pub fn dispatch_concurrent_dict_get_enumerator(
+    ctx: &mut CoreLibContext<'_>,
+    kvp_type_id: TypeId,
+    receiver: CoreValue,
+) -> Result<CoreLibOutcome> {
+    let CoreValue::ObjectRef(dict_ref) = receiver else {
+        if receiver == CoreValue::Null {
+            return Ok(CoreLibOutcome::throw(
+                BuiltInExceptionKind::NullReferenceException,
+            ));
+        }
+        return Err(ForgeError::runtime(
+            509,
+            format!(
+                "ConcurrentDictionary.GetEnumerator requires object receiver, found {receiver}"
+            ),
+        ));
+    };
+    let snapshot: Vec<(ManagedValue, ManagedValue)> = ctx
+        .heap
+        .concurrent_dictionary_entries(dict_ref)?
+        .iter()
+        .map(|&(k, v, _)| (k, v))
+        .collect();
+    ctx.maybe_gc(&[dict_ref])?;
+    let enum_ref = ctx.heap.alloc_enumerator(
+        TypeId::LINQ_ENUMERATOR,
+        EnumeratorKind::SnapshotKvp {
+            entries: snapshot,
+            kvp_type_id,
+            index: 0,
+            current: ManagedValue::Null,
+        },
+    )?;
+    Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
+        enum_ref,
+    ))))
+}
+
+/// Allocates a snapshot `List<K>` or `List<V>` for `ConcurrentDictionary<K, V>.Keys` / `Values`.
+///
+/// # Errors
+///
+/// Returns a [`ForgeError`] if receiver is invalid or heap allocation fails.
+pub fn dispatch_concurrent_dict_keys_or_values(
+    ctx: &mut CoreLibContext<'_>,
+    list_type_id: TypeId,
+    elem_kind: ArrayElementKind,
+    is_values: bool,
+    receiver: CoreValue,
+) -> Result<CoreLibOutcome> {
+    let CoreValue::ObjectRef(dict_ref) = receiver else {
+        if receiver == CoreValue::Null {
+            return Ok(CoreLibOutcome::throw(
+                BuiltInExceptionKind::NullReferenceException,
+            ));
+        }
+        return Err(ForgeError::runtime(
+            509,
+            format!("ConcurrentDictionary.Keys/Values requires object receiver, found {receiver}"),
+        ));
+    };
+    let snapshot: Vec<ManagedValue> = ctx
+        .heap
+        .concurrent_dictionary_entries(dict_ref)?
+        .iter()
+        .map(|&(k, v, _)| if is_values { v } else { k })
+        .collect();
+    ctx.maybe_gc(&[dict_ref])?;
+    let list_ref = ctx
+        .heap
+        .alloc_list(list_type_id, elem_kind, snapshot.len())?;
+    ctx.heap.list_items_mut(list_ref)?.1.extend(snapshot);
+    Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
+        list_ref,
+    ))))
+}
+
+/// Finds the entry index of `needle` inside `ConcurrentDictionary<K, V>`.
+///
+/// # Errors
+///
+/// Returns a [`ForgeError`] if `dict_ref` is invalid.
+pub fn find_concurrent_dict_key(
+    heap: &GcHeap,
+    types: &forge_cts::TypeTable,
+    dict_ref: GcRef,
+    needle: ManagedValue,
+) -> Result<Option<usize>> {
+    let entries = heap.concurrent_dictionary_entries(dict_ref)?;
+    for (idx, &(k, _, _)) in entries.iter().enumerate() {
+        if managed_values_equal_with_types(heap, types, k, needle) {
+            return Ok(Some(idx));
+        }
+    }
+    Ok(None)
+}
+
+/// Dispatches synchronous instance methods on `ConcurrentDictionary<TKey, TValue>`
+/// (`TryAdd`, `TryGetValue`, `TryRemove`, `TryUpdate`, `GetOrAdd(K, V)`, `ContainsKey`,
+/// `get_Count`, `get_IsEmpty`, `get_Item`, `set_Item`, `Clear`).
+///
+/// # Errors
+///
+/// Returns a [`ForgeError`] if receiver/argument types mismatch or heap access fails.
+#[allow(clippy::too_many_lines)]
+pub fn dispatch_concurrent_dict_method(
+    ctx: &mut CoreLibContext<'_>,
+    method_name: &str,
+    key_type: &ElementType,
+    val_type: &ElementType,
+    sig: &MethodSig,
+    receiver: CoreValue,
+    args: &[CoreValue],
+) -> Result<CoreLibOutcome> {
+    let CoreValue::ObjectRef(dict_ref) = receiver else {
+        if receiver == CoreValue::Null {
+            return Ok(CoreLibOutcome::throw(
+                BuiltInExceptionKind::NullReferenceException,
+            ));
+        }
+        return Err(ForgeError::runtime(
+            509,
+            format!(
+                "ConcurrentDictionary<K, V>::{method_name} requires object receiver, found {receiver}"
+            ),
+        ));
+    };
+
+    match (method_name, sig.params.len()) {
+        ("TryAdd", 2) if sig.return_type == ElementType::Boolean => {
+            let key = require_arg(args, 0)?.into_managed(key_type)?;
+            if key.is_null() {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentNullException,
+                ));
+            }
+            let val = require_arg(args, 1)?.into_managed(val_type)?;
+            if find_concurrent_dict_key(ctx.heap, ctx.types, dict_ref, key)?.is_some() {
+                return Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(0))));
+            }
+            let (entries, next_ver) = ctx.heap.concurrent_dictionary_entries_mut(dict_ref)?;
+            let ver = *next_ver;
+            *next_ver = next_ver.wrapping_add(1).max(1);
+            entries.push((key, val, ver));
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(1))))
+        }
+        ("TryGetValue", 2) if sig.return_type == ElementType::Boolean => {
+            let key = require_arg(args, 0)?.into_managed(key_type)?;
+            if key.is_null() {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentNullException,
+                ));
+            }
+            let out_target = require_arg(args, 1)?
+                .expect_byref("ConcurrentDictionary<K, V>::TryGetValue(K, out V)")?;
+            if let Some(idx) = find_concurrent_dict_key(ctx.heap, ctx.types, dict_ref, key)? {
+                let (_, val, _) = ctx.heap.concurrent_dictionary_entries(dict_ref)?[idx];
+                ctx.store_byref(out_target, CoreValue::from_managed(val))?;
+                Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(1))))
+            } else {
+                let def = default_value_for_element_type(val_type);
+                ctx.store_byref(out_target, CoreValue::from_managed(def))?;
+                Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(0))))
+            }
+        }
+        ("TryRemove", 2) if sig.return_type == ElementType::Boolean => {
+            let key = require_arg(args, 0)?.into_managed(key_type)?;
+            if key.is_null() {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentNullException,
+                ));
+            }
+            let out_target = require_arg(args, 1)?
+                .expect_byref("ConcurrentDictionary<K, V>::TryRemove(K, out V)")?;
+            if let Some(idx) = find_concurrent_dict_key(ctx.heap, ctx.types, dict_ref, key)? {
+                let (_, val, _) = ctx
+                    .heap
+                    .concurrent_dictionary_entries_mut(dict_ref)?
+                    .0
+                    .remove(idx);
+                ctx.store_byref(out_target, CoreValue::from_managed(val))?;
+                Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(1))))
+            } else {
+                let def = default_value_for_element_type(val_type);
+                ctx.store_byref(out_target, CoreValue::from_managed(def))?;
+                Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(0))))
+            }
+        }
+        ("TryUpdate", 3) if sig.return_type == ElementType::Boolean => {
+            let key = require_arg(args, 0)?.into_managed(key_type)?;
+            if key.is_null() {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentNullException,
+                ));
+            }
+            let new_val = require_arg(args, 1)?.into_managed(val_type)?;
+            let cmp_val = require_arg(args, 2)?.into_managed(val_type)?;
+            if let Some(idx) = find_concurrent_dict_key(ctx.heap, ctx.types, dict_ref, key)? {
+                let (_, cur_val, _) = ctx.heap.concurrent_dictionary_entries(dict_ref)?[idx];
+                if managed_values_equal_with_types(ctx.heap, ctx.types, cur_val, cmp_val) {
+                    let (entries, next_ver) =
+                        ctx.heap.concurrent_dictionary_entries_mut(dict_ref)?;
+                    let ver = *next_ver;
+                    *next_ver = next_ver.wrapping_add(1).max(1);
+                    entries[idx].1 = new_val;
+                    entries[idx].2 = ver;
+                    return Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(1))));
+                }
+            }
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(0))))
+        }
+        ("GetOrAdd", 2) => {
+            let key = require_arg(args, 0)?.into_managed(key_type)?;
+            if key.is_null() {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentNullException,
+                ));
+            }
+            let add_val = require_arg(args, 1)?.into_managed(val_type)?;
+            if let Some(idx) = find_concurrent_dict_key(ctx.heap, ctx.types, dict_ref, key)? {
+                let (_, existing, _) = ctx.heap.concurrent_dictionary_entries(dict_ref)?[idx];
+                return Ok(CoreLibOutcome::Returned(Some(CoreValue::from_managed(
+                    existing,
+                ))));
+            }
+            let (entries, next_ver) = ctx.heap.concurrent_dictionary_entries_mut(dict_ref)?;
+            let ver = *next_ver;
+            *next_ver = next_ver.wrapping_add(1).max(1);
+            entries.push((key, add_val, ver));
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::from_managed(
+                add_val,
+            ))))
+        }
+        ("ContainsKey", 1) if sig.return_type == ElementType::Boolean => {
+            let key = require_arg(args, 0)?.into_managed(key_type)?;
+            if key.is_null() {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentNullException,
+                ));
+            }
+            let found = find_concurrent_dict_key(ctx.heap, ctx.types, dict_ref, key)?.is_some();
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(i32::from(
+                found,
+            )))))
+        }
+        ("get_Item", 1) => {
+            let key = require_arg(args, 0)?.into_managed(key_type)?;
+            if key.is_null() {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentNullException,
+                ));
+            }
+            if let Some(idx) = find_concurrent_dict_key(ctx.heap, ctx.types, dict_ref, key)? {
+                let (_, val, _) = ctx.heap.concurrent_dictionary_entries(dict_ref)?[idx];
+                Ok(CoreLibOutcome::Returned(Some(CoreValue::from_managed(val))))
+            } else {
+                Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::KeyNotFoundException,
+                ))
+            }
+        }
+        ("set_Item", 2) if sig.return_type == ElementType::Void => {
+            let key = require_arg(args, 0)?.into_managed(key_type)?;
+            if key.is_null() {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentNullException,
+                ));
+            }
+            let val = require_arg(args, 1)?.into_managed(val_type)?;
+            if let Some(idx) = find_concurrent_dict_key(ctx.heap, ctx.types, dict_ref, key)? {
+                let (entries, next_ver) = ctx.heap.concurrent_dictionary_entries_mut(dict_ref)?;
+                let ver = *next_ver;
+                *next_ver = next_ver.wrapping_add(1).max(1);
+                entries[idx].1 = val;
+                entries[idx].2 = ver;
+            } else {
+                let (entries, next_ver) = ctx.heap.concurrent_dictionary_entries_mut(dict_ref)?;
+                let ver = *next_ver;
+                *next_ver = next_ver.wrapping_add(1).max(1);
+                entries.push((key, val, ver));
+            }
+            Ok(CoreLibOutcome::Returned(None))
+        }
+        ("get_Count", 0) if sig.return_type == ElementType::I4 => {
+            let (_, count) = ctx.heap.concurrent_dictionary_info(dict_ref)?;
+            let count_i32 = i32::try_from(count).map_err(|_| {
+                ForgeError::runtime(541, "ConcurrentDictionary<K, V> count exceeds int32")
+            })?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(count_i32))))
+        }
+        ("get_IsEmpty", 0) if sig.return_type == ElementType::Boolean => {
+            let (_, count) = ctx.heap.concurrent_dictionary_info(dict_ref)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(i32::from(
+                count == 0,
+            )))))
+        }
+        ("Clear", 0) if sig.return_type == ElementType::Void => {
+            let (entries, next_ver) = ctx.heap.concurrent_dictionary_entries_mut(dict_ref)?;
+            entries.clear();
+            *next_ver = next_ver.wrapping_add(1).max(1);
+            Ok(CoreLibOutcome::Returned(None))
+        }
+        _ => Ok(CoreLibOutcome::NotHandled),
+    }
+}
