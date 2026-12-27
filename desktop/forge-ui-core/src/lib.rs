@@ -40,15 +40,18 @@
 
 pub mod accessibility;
 pub mod animation;
+pub mod dpi;
 pub mod draw;
 pub mod geometry;
 pub mod input;
 pub mod layout;
 pub mod scroll;
 pub mod text_edit;
+pub mod window;
 
 pub use accessibility::{AccessibilityTree, AccessibleNode, AccessibleRole, LiveRegion};
 pub use animation::{AnimationClock, AnimationTimeline, Easing, ScalarTween};
+pub use dpi::{DpiScale, MAX_VALID_DPI, MIN_CLAMPED_DPI, STANDARD_DPI};
 pub use draw::{DisplayList, DrawCommand, TextAlign, TextStyleId};
 pub use geometry::{Color, CornerRadius, Edges, Point, Rect, Size};
 pub use input::{InputState, InteractiveNode, KeyEvent, Modifiers, PointerEvent, UiEvent};
@@ -58,3 +61,4 @@ pub use layout::{
 };
 pub use scroll::{ScrollState, ScrollThumbMetrics, VirtualListViewport, VisibleRange};
 pub use text_edit::{Clipboard, MockClipboard, TextEditState};
+pub use window::{ManagedWindowSpec, ThemeMode, WindowHandleId, WindowManager, WindowRecord};

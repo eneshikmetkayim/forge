@@ -3,13 +3,14 @@
 
 use forge_foundation::Result;
 use forge_ui_core::{
-    Clipboard, Color, DrawCommand, EstimatedTextMeasurer, KeyEvent, Modifiers, Point, Size,
-    TextAlign, TextMeasurer, TextStyleId,
+    Clipboard, Color, DpiScale, DrawCommand, EstimatedTextMeasurer, KeyEvent, Modifiers, Point,
+    Size, TextAlign, TextMeasurer, TextStyleId,
 };
-use forge_ui_fluent::{TextStyle, ThemeMode};
+use forge_ui_fluent::{FluentTheme, TextStyle, ThemeMode};
 use forge_windows::{
-    ColorRgba, DirectWriteMeasurer, DpiInfo, DrawPrimitive, SystemClipboard, SystemTheme,
-    TextAlignment, TextStyleKind, Win32Key, Win32Modifiers,
+    ColorRgba, DirectWriteMeasurer, DpiInfo, DpiScale as PlatformDpiScale, DrawPrimitive,
+    SystemClipboard, SystemTheme, SystemThemeInfo, TextAlignment, TextStyleKind, Win32Key,
+    Win32Modifiers,
 };
 
 /// Vertical scroll distance in DIPs applied per standard Win32 mouse wheel notch (`WHEEL_DELTA = 120`).
@@ -49,11 +50,48 @@ pub const fn system_theme_to_mode(theme: SystemTheme) -> ThemeMode {
     }
 }
 
-/// Converts a Fluent 2 [`ThemeMode`] to a Windows [`SystemTheme`].
+/// Converts a Fluent 2 [`ThemeMode`] to a Windows [`SystemTheme`] for DWM titlebar chrome.
 pub const fn mode_to_system_theme(mode: ThemeMode) -> SystemTheme {
     match mode {
         ThemeMode::Light => SystemTheme::Light,
-        ThemeMode::Dark => SystemTheme::Dark,
+        ThemeMode::Dark | ThemeMode::HighContrast => SystemTheme::Dark,
+    }
+}
+
+/// Maps a live Windows 11 [`SystemThemeInfo`] probe to the corresponding Fluent 2
+/// [`ThemeMode`], prioritizing [`ThemeMode::HighContrast`] when Windows High Contrast is active.
+pub const fn system_theme_info_to_mode(info: SystemThemeInfo) -> ThemeMode {
+    if info.high_contrast {
+        ThemeMode::HighContrast
+    } else if info.apps_use_light_theme {
+        ThemeMode::Light
+    } else {
+        ThemeMode::Dark
+    }
+}
+
+/// Builds a [`FluentTheme`] from live Windows 11 [`SystemThemeInfo`], applying the user's
+/// DWM accent color ramp in Light/Dark modes and preserving WCAG AAA colors in High Contrast.
+pub fn theme_from_system_info(info: SystemThemeInfo) -> FluentTheme {
+    let mode = system_theme_info_to_mode(info);
+    FluentTheme::for_mode_with_accent(mode, info.accent_argb)
+}
+
+/// Converts a platform [`DpiInfo`] to a validated `forge-ui-core` [`DpiScale`].
+pub const fn dpi_info_to_scale(dpi: DpiInfo) -> DpiScale {
+    DpiScale::from_dpi_clamped(dpi.dpi())
+}
+
+/// Converts a `forge-windows` [`PlatformDpiScale`] to a `forge-ui-core` [`DpiScale`].
+pub const fn platform_dpi_to_core(dpi: PlatformDpiScale) -> DpiScale {
+    DpiScale::from_dpi_clamped(dpi.dpi())
+}
+
+/// Converts a `forge-ui-core` [`DpiScale`] into a [`DpiInfo`] for `Direct2D` render targets.
+pub fn core_dpi_to_info(scale: DpiScale) -> DpiInfo {
+    DpiInfo {
+        dpi: scale.dpi(),
+        scale_factor: scale.scale_factor(),
     }
 }
 
@@ -295,5 +333,46 @@ mod tests {
         );
         assert!((wheel_delta_to_dip(-120) - WHEEL_SCROLL_STEP_DIP).abs() < 0.01);
         assert!((wheel_delta_to_dip(120) + WHEEL_SCROLL_STEP_DIP).abs() < 0.01);
+    }
+
+    #[test]
+    fn maps_system_theme_info_and_dpi_scale_bridges() -> Result<()> {
+        let light_info = SystemThemeInfo {
+            apps_use_light_theme: true,
+            system_uses_light_theme: true,
+            high_contrast: false,
+            accent_argb: Some(0xFF_00_78_D4),
+        };
+        assert_eq!(system_theme_info_to_mode(light_info), ThemeMode::Light);
+        let light_theme = theme_from_system_info(light_info);
+        assert_eq!(light_theme.mode, ThemeMode::Light);
+        assert!(
+            light_theme
+                .text_on_accent
+                .contrast_ratio(light_theme.accent_fill)
+                >= 4.5
+        );
+
+        let hc_info = SystemThemeInfo {
+            apps_use_light_theme: true,
+            system_uses_light_theme: false,
+            high_contrast: true,
+            accent_argb: Some(0xFF_00_00_00),
+        };
+        assert_eq!(system_theme_info_to_mode(hc_info), ThemeMode::HighContrast);
+        assert_eq!(
+            theme_from_system_info(hc_info),
+            FluentTheme::high_contrast()
+        );
+        assert_eq!(
+            mode_to_system_theme(ThemeMode::HighContrast),
+            SystemTheme::Dark
+        );
+
+        let platform_dpi = PlatformDpiScale::try_new(144)?;
+        let core_dpi = platform_dpi_to_core(platform_dpi);
+        assert_eq!(core_dpi.dpi(), 144);
+        assert_eq!(dpi_info_to_scale(core_dpi_to_info(core_dpi)), core_dpi);
+        Ok(())
     }
 }

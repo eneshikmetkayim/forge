@@ -6,18 +6,20 @@ use core::fmt;
 use forge_foundation::Result;
 use forge_ui_accessibility::AccessibilitySession;
 use forge_ui_core::{
-    AnimationTimeline, Clipboard, Easing, InputState, KeyEvent, MockClipboard, Point, PointerEvent,
-    ScrollState, Size, UiEvent,
+    AnimationTimeline, Clipboard, DpiScale, Easing, InputState, KeyEvent, MockClipboard, Point,
+    PointerEvent, ScrollState, Size, UiEvent,
 };
 use forge_ui_fluent::{BuiltScene, FluentTheme, ThemeMode, Widget, build_scene};
 use forge_windows::{
     BackdropMaterial, BackdropStatus, CornerStyle, Direct2DSurface, DpiInfo, FrameStats,
     PlatformProbe, SurfaceBuilder, Win32Event, WindowSize, WindowVisibility, WindowsEnvironment,
+    query_system_theme,
 };
 
 use crate::bridge::{
-    DirectWriteTextMeasurer, WindowsClipboard, commands_to_primitives, mode_to_system_theme,
-    physical_px_to_dip, system_theme_to_mode, translate_key, wheel_delta_to_dip,
+    DirectWriteTextMeasurer, WindowsClipboard, commands_to_primitives, core_dpi_to_info,
+    dpi_info_to_scale, mode_to_system_theme, physical_px_to_dip, system_theme_to_mode,
+    theme_from_system_info, translate_key, wheel_delta_to_dip,
 };
 
 /// Read-only environmental, backdrop, animation, accessibility, and rendering context
@@ -40,6 +42,13 @@ pub struct ViewContext<'a> {
     pub backdrop: BackdropStatus,
     /// Deterministic animation timeline driving active scalar tweens.
     pub animations: &'a AnimationTimeline,
+}
+
+impl ViewContext<'_> {
+    /// Returns the validated [`DpiScale`] corresponding to [`Self::dpi`].
+    pub const fn dpi_scale(&self) -> DpiScale {
+        dpi_info_to_scale(self.dpi)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -229,6 +238,10 @@ pub trait FluentApp {
 
     /// Optional notification invoked whenever the active [`ThemeMode`] changes.
     fn on_theme_changed(&mut self, _mode: ThemeMode) {}
+
+    /// Optional notification invoked whenever the window's effective Per-Monitor V2
+    /// [`DpiScale`] changes (via `WM_DPICHANGED` or [`FluentWindow::simulate_dpi_change`]).
+    fn on_dpi_changed(&mut self, _dpi: DpiScale) {}
 }
 
 /// Configuration for creating a native Windows 11 [`FluentWindow`].
@@ -324,6 +337,7 @@ pub struct FluentWindow<A: FluentApp> {
     measurer: DirectWriteTextMeasurer,
     app: A,
     theme: FluentTheme,
+    dpi_scale: DpiScale,
     input_state: InputState,
     animations: AnimationTimeline,
     accessibility: AccessibilitySession,
@@ -338,6 +352,7 @@ impl<A: FluentApp + fmt::Debug> fmt::Debug for FluentWindow<A> {
             .field("surface", &self.surface)
             .field("app", &self.app)
             .field("theme", &self.theme)
+            .field("dpi_scale", &self.dpi_scale)
             .field("input_state", &self.input_state)
             .field("animations", &self.animations)
             .field("accessibility", &self.accessibility)
@@ -358,10 +373,14 @@ impl<A: FluentApp> FluentWindow<A> {
     pub fn new(config: FluentWindowConfig, app: A) -> Result<Self> {
         let _ = PlatformProbe::enable_high_dpi()?;
         let env = PlatformProbe::inspect()?;
-        let mode = config
-            .initial_theme
-            .unwrap_or_else(|| system_theme_to_mode(env.theme()));
-        let theme = FluentTheme::for_mode(mode);
+        let theme = if let Some(explicit_mode) = config.initial_theme {
+            FluentTheme::for_mode(explicit_mode)
+        } else if let Ok(sys_info) = query_system_theme() {
+            theme_from_system_info(sys_info)
+        } else {
+            FluentTheme::for_mode(system_theme_to_mode(env.theme()))
+        };
+        let mode = theme.mode;
         let window_title = config.title.clone();
 
         let surface = SurfaceBuilder::new(config.title)
@@ -372,6 +391,7 @@ impl<A: FluentApp> FluentWindow<A> {
             .backdrop(config.backdrop)
             .resizable(config.resizable)
             .build()?;
+        let dpi_scale = dpi_info_to_scale(surface.active_dpi());
         let measurer = DirectWriteTextMeasurer::from_inner(surface.measurer());
         let clipboard: Box<dyn Clipboard> = if config.use_mock_clipboard {
             Box::new(MockClipboard::new())
@@ -384,6 +404,7 @@ impl<A: FluentApp> FluentWindow<A> {
             measurer,
             app,
             theme,
+            dpi_scale,
             input_state: InputState::new(),
             animations: AnimationTimeline::new(),
             accessibility: AccessibilitySession::new(window_title),
@@ -495,13 +516,36 @@ impl<A: FluentApp> FluentWindow<A> {
         Ok(remaining.max(self.animations.active_count()))
     }
 
-    /// Queries the live window DPI.
+    /// Queries the live window DPI from Windows.
     ///
     /// # Errors
     ///
     /// Returns a platform [`ForgeError`](forge_foundation::ForgeError) if querying DPI fails.
     pub fn window_dpi(&self) -> Result<DpiInfo> {
         self.surface.window_dpi()
+    }
+
+    /// Returns the window's active Per-Monitor V2 [`DpiScale`].
+    pub const fn dpi_scale(&self) -> DpiScale {
+        self.dpi_scale
+    }
+
+    /// Deterministically applies a `WM_DPICHANGED` transition to `new_dpi`, synchronizing
+    /// the `Direct2D` render target (`SetDpi`), updating per-window [`DpiScale`] state,
+    /// notifying [`FluentApp::on_dpi_changed`], and re-rendering the layout at the updated
+    /// DIP viewport.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`](forge_foundation::ForgeError) if `new_dpi` is invalid (`0`
+    /// or out of range) or `Direct2D` rendering fails.
+    pub fn simulate_dpi_change(&mut self, new_dpi: u32) -> Result<DpiScale> {
+        let scale = DpiScale::try_new(new_dpi)?;
+        self.dpi_scale = scale;
+        self.surface.set_dpi(core_dpi_to_info(scale));
+        self.app.on_dpi_changed(scale);
+        let _ = self.render_frame()?;
+        Ok(scale)
     }
 
     /// Queries the current client size in physical pixels.
@@ -532,7 +576,8 @@ impl<A: FluentApp> FluentWindow<A> {
     /// Returns a platform [`ForgeError`](forge_foundation::ForgeError) if querying DPI or
     /// `Direct2D` rendering fails.
     pub fn render_frame(&mut self) -> Result<FrameStats> {
-        let dpi = self.surface.window_dpi()?;
+        let dpi = self.surface.active_dpi();
+        self.dpi_scale = dpi_info_to_scale(dpi);
         let viewport = self.dip_size();
         let view_ctx = ViewContext {
             environment: self.surface.environment(),
@@ -834,6 +879,7 @@ impl<A: FluentApp> FluentWindow<A> {
         let mut loop_state = LoopState {
             app: &mut self.app,
             theme: &mut self.theme,
+            dpi_scale: &mut self.dpi_scale,
             input_state: &mut self.input_state,
             animations: &mut self.animations,
             accessibility: &mut self.accessibility,
@@ -845,7 +891,7 @@ impl<A: FluentApp> FluentWindow<A> {
         self.surface.run_event_loop(|ctx, events| {
             let mut needs_render = loop_state.last_scene.is_none();
             let mut batch = EventDispatchBatch::default();
-            let dpi = ctx.window_dpi()?;
+            let dpi = ctx.active_dpi();
 
             for event in events {
                 process_win32_event(
@@ -908,6 +954,7 @@ fn apply_animation_command(timeline: &mut AnimationTimeline, cmd: &AnimationComm
 struct LoopState<'a, A: FluentApp> {
     app: &'a mut A,
     theme: &'a mut FluentTheme,
+    dpi_scale: &'a mut DpiScale,
     input_state: &'a mut InputState,
     animations: &'a mut AnimationTimeline,
     accessibility: &'a mut AccessibilitySession,
@@ -1104,13 +1151,25 @@ fn process_win32_event<A: FluentApp>(
             }
         }
         Win32Event::ThemeChanged(sys_theme) => {
-            let new_mode = system_theme_to_mode(sys_theme);
-            *state.theme = FluentTheme::for_mode(new_mode);
-            let _ = ctx.set_titlebar_theme(sys_theme);
+            let updated_theme = if let Ok(sys_info) = query_system_theme() {
+                theme_from_system_info(sys_info)
+            } else {
+                FluentTheme::for_mode(system_theme_to_mode(sys_theme))
+            };
+            let new_mode = updated_theme.mode;
+            *state.theme = updated_theme;
+            let _ = ctx.set_titlebar_theme(mode_to_system_theme(new_mode));
             state.app.on_theme_changed(new_mode);
             *needs_render = true;
         }
-        Win32Event::Resized(_) | Win32Event::DpiChanged(_) | Win32Event::RedrawRequested => {
+        Win32Event::DpiChanged(raw_dpi) => {
+            if let Ok(scale) = DpiScale::try_new(raw_dpi) {
+                *state.dpi_scale = scale;
+                state.app.on_dpi_changed(scale);
+            }
+            *needs_render = true;
+        }
+        Win32Event::Resized(_) | Win32Event::RedrawRequested => {
             *needs_render = true;
         }
         _ => {}
@@ -1284,7 +1343,8 @@ fn render_loop_frame<A: FluentApp>(
 ) -> Result<()> {
     let (dip_w, dip_h) = ctx.dip_size();
     let viewport = Size::new(dip_w, dip_h);
-    let live_dpi = ctx.window_dpi()?;
+    let live_dpi = ctx.active_dpi();
+    *state.dpi_scale = dpi_info_to_scale(live_dpi);
     let frame_count = state.last_frame.map_or(0, |f| f.frames_rendered);
     let view_ctx = ViewContext {
         environment: ctx.environment(),
@@ -1635,6 +1695,89 @@ mod tests {
             .accessibility()
             .fragments_by_role(AccessibleRole::ListItem);
         assert!(items.len() <= 16);
+        Ok(())
+    }
+
+    #[derive(Debug, Default)]
+    struct DpiTrackingApp {
+        observed_dpis: Vec<DpiScale>,
+        last_view_dpi: Option<DpiScale>,
+    }
+
+    impl FluentApp for DpiTrackingApp {
+        fn view(&self, ctx: &ViewContext<'_>) -> Widget {
+            let _scale = ctx.dpi_scale();
+            Widget::column(vec![
+                Widget::text(format!("DPI: {}", ctx.dpi_scale()), TextStyle::Title),
+                Widget::button("OK", ButtonVariant::Accent).key("ok_btn"),
+            ])
+            .padding(Edges::all(16.0))
+        }
+
+        fn on_action(&mut self, _action: &str, _ctx: &mut AppContext) {}
+
+        fn on_dpi_changed(&mut self, dpi: DpiScale) {
+            self.observed_dpis.push(dpi);
+            self.last_view_dpi = Some(dpi);
+        }
+    }
+
+    #[test]
+    fn fluent_window_tracks_per_monitor_v2_dpi_transitions_and_live_theme() -> Result<()> {
+        let mut window = FluentWindow::new(
+            FluentWindowConfig::new("FORGE Phase 15B DPI & Theme Test")
+                .size(960, 480)
+                .visibility(WindowVisibility::Hidden)
+                .mock_clipboard(true),
+            DpiTrackingApp::default(),
+        )?;
+
+        // Initial theme automatically resolves live Windows 11 system theme info.
+        let sys_info = query_system_theme()?;
+        assert_eq!(
+            window.theme().mode,
+            crate::bridge::system_theme_info_to_mode(sys_info)
+        );
+
+        // Reject invalid 0 DPI transitions cleanly.
+        assert!(window.simulate_dpi_change(0).is_err());
+
+        // Transition across 100%, 125%, 150%, 175%, and 200% DPI and verify Direct2D DIP viewport scaling.
+        for (raw_dpi, expected_factor) in [
+            (96_u32, 1.0_f32),
+            (120, 1.25),
+            (144, 1.5),
+            (168, 1.75),
+            (192, 2.0),
+        ] {
+            let applied = window.simulate_dpi_change(raw_dpi)?;
+            assert_eq!(applied.dpi(), raw_dpi);
+            assert_eq!(window.dpi_scale(), applied);
+            let frame = window.last_frame();
+            assert!(frame.is_some());
+            if let Some(stats) = frame {
+                let expected_dip_w = 960.0 / expected_factor;
+                let expected_dip_h = 480.0 / expected_factor;
+                assert!(
+                    (stats.dip_width - expected_dip_w).abs() < 1.5,
+                    "at {raw_dpi} DPI expected dip_width ~{expected_dip_w}, got {}",
+                    stats.dip_width
+                );
+                assert!(
+                    (stats.dip_height - expected_dip_h).abs() < 1.5,
+                    "at {raw_dpi} DPI expected dip_height ~{expected_dip_h}, got {}",
+                    stats.dip_height
+                );
+            }
+        }
+
+        assert_eq!(window.app().observed_dpis.len(), 5);
+        assert_eq!(window.app().last_view_dpi.map(DpiScale::dpi), Some(192));
+
+        // High Contrast mode switch renders cleanly with WCAG AAA tokens.
+        window.set_theme(ThemeMode::HighContrast)?;
+        assert!(window.theme().is_high_contrast());
+        let _ = window.render_frame()?;
         Ok(())
     }
 }

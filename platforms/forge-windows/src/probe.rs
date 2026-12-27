@@ -3,10 +3,13 @@
 use core::fmt;
 use forge_foundation::Result;
 use forge_win32::{
-    DpiInfo, SystemTheme, WindowsVersion, enable_per_monitor_dpi_awareness_v2, query_system_dpi,
-    query_system_theme, query_windows_version,
+    DpiInfo, SystemTheme, SystemThemeInfo, WindowsVersion, enable_per_monitor_dpi_awareness_v2,
+    query_system_dpi as win32_query_system_dpi, query_system_theme as win32_query_system_theme,
+    query_system_theme_info, query_windows_version,
 };
 use serde::{Deserialize, Serialize};
+
+use crate::dpi::DpiScale;
 
 /// Snapshot of the host Windows 11 environment returned by [`PlatformProbe::inspect`].
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -91,8 +94,8 @@ impl PlatformProbe {
     /// or system DPI inspection fails.
     pub fn inspect() -> Result<WindowsEnvironment> {
         let version = query_windows_version()?;
-        let theme = query_system_theme();
-        let system_dpi = query_system_dpi()?;
+        let theme = win32_query_system_theme();
+        let system_dpi = win32_query_system_dpi()?;
         Ok(WindowsEnvironment::new(version, theme, system_dpi))
     }
 
@@ -109,6 +112,18 @@ impl PlatformProbe {
 
     /// Queries the active Windows Light/Dark application theme with safe fallback.
     pub fn system_theme() -> SystemTheme {
+        win32_query_system_theme()
+    }
+
+    /// Queries live Windows 11 appearance preferences including app/system theme polarity,
+    /// High Contrast accessibility mode, and DWM accent color.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`](forge_foundation::ForgeError) in
+    /// [`ErrorDomain::Platform`](forge_foundation::ErrorDomain::Platform) if platform theme
+    /// probing fails.
+    pub fn system_theme_info() -> Result<SystemThemeInfo> {
         query_system_theme()
     }
 
@@ -120,8 +135,32 @@ impl PlatformProbe {
     /// [`ErrorDomain::Platform`](forge_foundation::ErrorDomain::Platform) if Windows
     /// reports an invalid DPI.
     pub fn system_dpi() -> Result<DpiInfo> {
-        query_system_dpi()
+        win32_query_system_dpi()
     }
+
+    /// Queries the system-wide DPI as a validated [`DpiScale`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`](forge_foundation::ForgeError) in
+    /// [`ErrorDomain::Platform`](forge_foundation::ErrorDomain::Platform) if Windows
+    /// reports an invalid DPI.
+    pub fn system_dpi_scale() -> Result<DpiScale> {
+        let info = win32_query_system_dpi()?;
+        DpiScale::try_new(info.dpi())
+    }
+}
+
+/// Queries live Windows 11 user appearance preferences (Light/Dark app & system theme,
+/// High Contrast mode, and DWM accent ARGB color) cleanly without panicking.
+///
+/// # Errors
+///
+/// Returns a [`ForgeError`](forge_foundation::ForgeError) in
+/// [`ErrorDomain::Platform`](forge_foundation::ErrorDomain::Platform) if platform probing
+/// fails.
+pub fn query_system_theme() -> Result<SystemThemeInfo> {
+    query_system_theme_info()
 }
 
 #[cfg(test)]
@@ -146,6 +185,13 @@ mod tests {
             SystemTheme::Light | SystemTheme::Dark
         ));
         assert!(env.to_string().contains("Windows 11"));
+
+        let theme_info = query_system_theme()?;
+        assert_eq!(theme_info.app_theme(), env.theme());
+        assert_eq!(PlatformProbe::system_theme_info()?, theme_info);
+
+        let dpi_scale = PlatformProbe::system_dpi_scale()?;
+        assert_eq!(dpi_scale.dpi(), env.system_dpi().dpi());
         Ok(())
     }
 }
