@@ -57,17 +57,30 @@
 #![deny(missing_docs)]
 
 pub mod app;
+pub mod compression;
 pub mod context;
 pub mod etag;
 pub mod health;
 pub mod observability;
+pub mod request_id;
 pub mod router;
 pub mod static_files;
 pub mod validation;
+pub mod ws_route;
 
 use forge_foundation::{ErrorCode, ErrorDomain};
 
 pub use app::{RunningWebApp, WebApp, WebAppBuilder};
+/// Ergonomic alias for [`WebApp`].
+pub type ForgeWebApp = WebApp;
+/// Ergonomic alias for [`WebAppBuilder`].
+pub type ForgeWebAppBuilder = WebAppBuilder;
+pub use compression::{
+    CompressionConfig, CompressionMiddleware, CompressionService, ContentEncoding,
+    DEFAULT_COMPRESSION_MIN_BYTES, DEFAULT_EXCLUDED_CONTENT_TYPES, adler32, compress_response,
+    crc32, deflate_compress, deflate_decompress, deflate_raw, gzip_compress, gzip_decompress,
+    negotiate_encoding,
+};
 pub use context::RequestContext;
 pub use etag::{
     ETag, ETagMiddleware, ETagService, etag_matches_if_none_match, with_etag_response,
@@ -77,7 +90,7 @@ pub use forge_http::{
     BodyLimitMiddleware, ClientKeyExtractor, CorsMiddleware, CorsPolicy, CorsPolicyBuilder,
     HttpRequest, HttpResponse, ManualRateLimitClock, Method, ProblemDetails, REQUEST_ID_HEADER,
     RateLimitClock, RateLimitPolicy, RateLimiterMiddleware, SseEvent, SseResponse, StatusCode,
-    SystemRateLimitClock,
+    SystemRateLimitClock, WsConfig, WsConnection, WsFrame, WsOpcode,
 };
 pub use health::{
     HEALTH_LIVE_PATH, HEALTH_READY_PATH, HealthCheck, HealthCheckFuture, HealthCheckResult,
@@ -89,6 +102,11 @@ pub use observability::{
     ObservabilityMiddleware, ObservabilityService, ObservabilityState, TRACEPARENT_HEADER,
     prometheus_metrics_response,
 };
+pub use request_id::{
+    DEFAULT_REQUEST_ID_MAX_LEN, DEFAULT_REQUEST_ID_PREFIX, RequestId, RequestIdConfig,
+    RequestIdMiddleware, RequestIdService, is_allowed_request_id_byte, is_valid_request_id,
+    sanitize_request_id,
+};
 pub use router::{BoxHandler, Router, WebFuture};
 pub use static_files::{
     StaticFilesConfig, StaticFilesMiddleware, StaticFilesService, detect_mime_type,
@@ -96,6 +114,9 @@ pub use static_files::{
 };
 pub use validation::{
     CONTENT_TYPE_PROBLEM_JSON, VALIDATION_PROBLEM_TYPE, ValidationProblemDetails,
+};
+pub use ws_route::{
+    BoxWsHandler, ServerWsConnection, WsContext, WsFuture, WsRouteRegistry, WsStream,
 };
 
 /// Error code for an invalid route pattern (for example missing leading `/`).
@@ -112,3 +133,5 @@ pub const ERR_WEB_INVALID_ETAG: ErrorCode = ErrorCode::new(ErrorDomain::Foundati
 pub const ERR_WEB_PATH_TRAVERSAL: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 705);
 /// Error code for static file filesystem read or canonicalization I/O failures.
 pub const ERR_WEB_STATIC_IO: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 706);
+/// Error code for malformed or checksum-invalid HTTP compression payloads.
+pub const ERR_WEB_COMPRESSION: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 707);
