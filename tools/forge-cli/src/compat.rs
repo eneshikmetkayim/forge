@@ -58,7 +58,7 @@ pub fn build_compat_report() -> CompatReport {
             "Full System.Net TLS/HTTPS, DNS, UDP, and non-loopback network sockets (loopback HTTP/1.1 HttpClient and loopback TCP TcpListener/TcpClient/NetworkStream are verified)",
         ),
         String::from(
-            "Remaining BCL & runtime gaps (System.Index/Range, Memory<T>/ReadOnlyMemory<T>, ImmutableArray<T>, arbitrary user ref structs, custom IEqualityComparer<T> LINQ GroupBy/Join, PLINQ)",
+            "Remaining BCL & runtime gaps (LinkedList<T>, SortedDictionary<K,V>, arbitrary user ref structs, custom IEqualityComparer<T> LINQ GroupBy/Join, PLINQ, EH filter clauses)",
         ),
         String::from("Reflection.Emit / dynamic code generation"),
         String::from("COM ABI interop & Windows Runtime (WinRT) projections"),
@@ -94,7 +94,7 @@ fn build_tier_report(info: &WorkspaceInfo, level: CompatibilityLevel) -> Compati
             l1_capabilities(),
         ),
         CompatibilityLevel::L2ModernDotNet => (
-            "Broad CoreLib, Multi-Assembly/Enum/Comparer, XML/JSON/PriorityQueue, Value Types, Collections/Streams/Regex, Numerics/BitOps/Crypto/GZip, LINQ/Span, Async, Reflection, Multi-Threading & Loopback HTTP/TCP Subset Verified",
+            "Broad CoreLib, Multi-Assembly/Enum/Comparer, Index/Range/Memory/Immutable, XML/JSON/PriorityQueue, Value Types/Calendar, Collections/Streams/Regex, Numerics/BitOps/Crypto/GZip, LINQ/Span, Async/Parallel, Reflection, Multi-Threading & Loopback HTTP/TCP Subset Verified",
             None,
             l2_capabilities(),
         ),
@@ -127,7 +127,7 @@ fn l1_capabilities() -> Vec<String> {
             "CIL bytecode decoding and Tier 0 stack-machine interpretation (forge-cil, forge-interpreter)",
         ),
         String::from(
-            "Managed objects, fields, 1D arrays (including packed primitive ArrayStorage for int[]/float[]/double[]), VTable callvirt, InterfaceImpl dispatch, and isinst/castclass checks (forge-cts, forge-gc)",
+            "Managed objects, fields, 1D arrays (including packed primitive ArrayStorage for int[]/long[]/float[]/double[]), VTable callvirt, InterfaceImpl dispatch, and isinst/castclass checks (forge-cts, forge-gc)",
         ),
         String::from("Two-pass try/catch/finally/fault structured exception handling (forge-eh)"),
         String::from(
@@ -162,10 +162,10 @@ fn l2_capabilities() -> Vec<String> {
             "Multi-assembly sibling user .dll resolution (Assembly.GetExecutingAssembly(), Type.Assembly), symbolic System.Enum ([Flags], ToString, Parse/TryParse, GetNames, IsDefined), and StringComparer.Ordinal / OrdinalIgnoreCase",
         ),
         String::from(
-            "Exact 96-bit base-10 System.Decimal (ToEven/AwayFromZero rounding, scale preservation), System.Numerics.BigInteger (256-bit+ arithmetic, Pow, ModPow, GreatestCommonDivisor, DivRem, bitwise shifts, ToByteArray), System.Numerics.BitOperations (PopCount, LeadingZeroCount, TrailingZeroCount, RotateLeft/Right, Log2, IsPow2), System.DateTime, System.TimeSpan, System.Guid, and System.Nullable<T>",
+            "Exact 96-bit base-10 System.Decimal (ToEven/AwayFromZero rounding, scale preservation), System.Numerics.BigInteger (256-bit+ arithmetic, Pow, ModPow, GreatestCommonDivisor, DivRem, bitwise shifts, ToByteArray), System.Numerics.BitOperations (PopCount, LeadingZeroCount, TrailingZeroCount, RotateLeft/Right, Log2, IsPow2), System.DateTime, System.DateOnly, System.TimeOnly, System.DateTimeOffset, System.TimeSpan, System.Guid, and System.Nullable<T>",
         ),
         String::from(
-            "System.Collections.Generic (List<T>, Dictionary<K,V>, HashSet<T> set algebra, Queue<T>, Stack<T>, PriorityQueue<TElement, TPriority>) and thread-safe CAS System.Collections.Concurrent.ConcurrentDictionary<K,V>",
+            "System.Collections.Generic (List<T>, Dictionary<K,V>, HashSet<T> set algebra, Queue<T>, Stack<T>, PriorityQueue<TElement, TPriority>), System.Collections.Immutable (ImmutableArray<T>, ImmutableList<T>, ImmutableDictionary<K, V> with builders & LINQ materializers), and thread-safe CAS System.Collections.Concurrent.ConcurrentDictionary<K,V>",
         ),
         String::from(
             "System.Text.Encoding (UTF8/ASCII), System.Convert (Base64/Hex + primitive conversions), System.IO.Path / File / Directory / FileStream / MemoryStream / StreamReader / StreamWriter / BinaryReader / BinaryWriter, RFC 1951/1952 System.IO.Compression.GZipStream & DeflateStream, and pure-safe bounded System.Text.RegularExpressions.Regex (IsMatch, Match/NextMatch/Matches, groups, Replace, Split, IgnoreCase/Multiline)",
@@ -180,7 +180,7 @@ fn l2_capabilities() -> Vec<String> {
             "System.Linq.Enumerable core deferred & terminal streaming operators (Where, Select, SelectMany, OrderBy/ThenBy, Take/Skip, Distinct, Concat, Zip, Range/Repeat/Empty, Count/Sum/Min/Max/Average/Aggregate, First/Last/Single, Any/All/Contains, ToList/ToArray/ToDictionary)",
         ),
         String::from(
-            "Pure-safe GC-rooted System.Span<T>, System.ReadOnlySpan<T>, and System.MemoryExtensions (AsSpan, Slice, IndexOf, Contains, SequenceEqual, CopyTo, Fill, Clear, bounds-checked indexing)",
+            "Pure-safe GC-rooted System.Span<T>, System.ReadOnlySpan<T>, System.MemoryExtensions (AsSpan, Slice, IndexOf, Contains, SequenceEqual, CopyTo, Fill, Clear, bounds-checked indexing), System.Index / System.Range (^1, 1..^2, RuntimeHelpers.GetSubArray<T>), GC-traced System.Memory<T> / System.ReadOnlyMemory<T> / System.ArraySegment<T>, and System.Buffers.ArrayPool<T>.Shared (Rent/Return)",
         ),
         String::from(
             "System.Math / System.MathF (Abs, Min, Max, Clamp, Sqrt, Pow, Floor, Ceiling, Round, Truncate, Sin/Cos/Tan/Exp/Log), System.Single/Double (IsNaN, IsInfinity), System.BitConverter, System.Diagnostics.Stopwatch, and System.Environment (NewLine, CurrentManagedThreadId, ProcessorCount, TickCount64, GetEnvironmentVariable)",
@@ -198,7 +198,7 @@ fn l2_capabilities() -> Vec<String> {
             "System.Threading.Thread (real OS threads, Start/Join/Sleep), Monitor/lock (re-entrant & cross-thread Wait/Pulse), and Interlocked atomics",
         ),
         String::from(
-            "System.Threading.Tasks.Task / Task<T> / ValueTask<T> real C# async/await state machines, TaskCompletionSource<T>, Task.Run, Task.Delay, Task.WhenAll, and Task.WhenAny",
+            "System.Threading.Tasks.Task / Task<T> / ValueTask<T> real C# async/await state machines, TaskCompletionSource<T>, Task.Run, Task.Delay, Task.WhenAll, Task.WhenAny, and real OS-threaded System.Threading.Tasks.Parallel (For, ForEach<T>, Invoke, ParallelOptions, CancellationToken, AggregateException)",
         ),
         String::from(
             "System.Threading.CancellationTokenSource / CancellationToken (CreateLinkedTokenSource, Register, ThrowIfCancellationRequested, OperationCanceledException), SemaphoreSlim (Wait/WaitAsync/Release, SemaphoreFullException), and bounded/unbounded System.Threading.Channels.Channel<T> (ChannelClosedException)",
@@ -224,10 +224,10 @@ fn l4_capabilities() -> Vec<String> {
             "Phase 16D native Windows x64 SSE2 Math/MathF intrinsics (Sqrt SQRTSD/SQRTSS, branchless Abs, Min/Max with bit-exact NaN/-0.0/+/-Inf parity) plus Tier 2 small-leaf function inlining, LICM, and integer strength reduction",
         ),
         String::from(
-            "Phase 18D packed primitive ArrayStorage (`int[]`/`float[]`/`double[]`) + x64/SSE2 fast-path inline bounds-checked array loads/stores, loop-preheader array view hoisting (`helper_resolve_array_view`), and L1-cached inline GC safepoint poll (`ActiveHelperContext.gc_poll_needed`)",
+            "Phase 18D/23C packed primitive ArrayStorage (`int[]`/`long[]`/`float[]`/`double[]`, incl. ArrayStorage::I64) + x64/SSE2 fast-path inline bounds-checked array loads/stores, loop-preheader array view hoisting (`helper_resolve_array_view`), and L1-cached inline GC safepoint poll (`ActiveHelperContext.gc_poll_needed`)",
         ),
         String::from(
-            "Phase 21C Tier 2 dominator-scoped CSE, sound inductive loop Bounds-Check Elimination (BCE), and System.Numerics.BitOperations native x64 rol/ror/bsf/bsr lowering",
+            "Phase 21C/23C Tier 2 dominator-scoped CSE, sound inductive loop Bounds-Check Elimination (BCE) across double[] & long[], and System.Numerics.BitOperations native x64 rol/ror/bsf/bsr lowering",
         ),
         String::from(
             "Tiered Tier 0 -> Tier 1 & Tier 2 hot-method promotion (JitCodeCache, forge run --tiered / --tier2), static field helpers, and live JIT-to-GC safepoint root preservation",
@@ -272,93 +272,157 @@ mod tests {
         items.iter().any(|item| item.contains(needle))
     }
 
+    const L2_EXPECTED_CAPABILITIES: &[&str] = &[
+        "Assembly.GetExecutingAssembly",
+        "System.Enum",
+        "StringComparer.Ordinal",
+        "DefaultInterpolatedStringHandler",
+        "System.Decimal",
+        "System.Numerics.BigInteger",
+        "System.Numerics.BitOperations",
+        "System.DateTime",
+        "System.DateOnly",
+        "System.TimeOnly",
+        "System.DateTimeOffset",
+        "System.TimeSpan",
+        "System.Guid",
+        "System.Nullable<T>",
+        "Dictionary<K,V>",
+        "HashSet<T>",
+        "Queue<T>",
+        "Stack<T>",
+        "PriorityQueue<TElement, TPriority>",
+        "ImmutableArray<T>",
+        "ImmutableList<T>",
+        "ImmutableDictionary<K, V>",
+        "ConcurrentDictionary<K,V>",
+        "System.Text.Encoding",
+        "System.Convert",
+        "FileStream",
+        "MemoryStream",
+        "StreamReader",
+        "BinaryReader",
+        "BinaryWriter",
+        "GZipStream",
+        "DeflateStream",
+        "SHA256",
+        "HMACSHA256",
+        "FixedTimeEquals",
+        "RandomNumberGenerator",
+        "System.Random",
+        "System.Text.RegularExpressions.Regex",
+        "IEnumerable<T>",
+        "yield return",
+        "System.Linq.Enumerable",
+        "System.Span<T>",
+        "MemoryExtensions",
+        "System.Index",
+        "System.Range",
+        "RuntimeHelpers.GetSubArray<T>",
+        "System.Memory<T>",
+        "System.ReadOnlyMemory<T>",
+        "System.ArraySegment<T>",
+        "ArrayPool<T>.Shared",
+        "System.IO.Path",
+        "System.MathF",
+        "BitConverter",
+        "System.Diagnostics.Stopwatch",
+        "System.Xml.Linq",
+        "XDocument",
+        "JsonSerializer",
+        "JsonSerializerOptions",
+        "Utf8JsonWriter",
+        "JsonDocument",
+        "forge-reflection",
+        "ConstructorInfo",
+        "Activator.CreateInstance",
+        "CustomAttribute",
+        "System.Uri",
+        "HttpClient",
+        "TcpListener",
+        "NetworkStream",
+        "System.Threading.Thread",
+        "Task.WhenAll",
+        "Task.WhenAny",
+        "Task.Delay",
+        "ValueTask<T>",
+        "TaskCompletionSource<T>",
+        "System.Threading.Tasks.Parallel",
+        "ParallelOptions",
+        "CancellationTokenSource",
+        "SemaphoreSlim",
+        "Channel<T>",
+        "[DllImport]",
+    ];
+
     fn assert_l2_tier(l2: &CompatibilityTierReport) {
         assert_eq!(l2.level, CompatibilityLevel::L2ModernDotNet);
         for token in [
             "CoreLib",
             "Multi-Assembly/Enum/Comparer",
+            "Index/Range/Memory/Immutable",
             "XML/JSON/PriorityQueue",
-            "Value Types",
+            "Value Types/Calendar",
             "Collections/Streams/Regex",
             "Numerics/BitOps/Crypto/GZip",
             "LINQ/Span",
-            "Async",
+            "Async/Parallel",
             "Reflection",
             "Multi-Threading",
             "Loopback HTTP",
         ] {
             assert!(l2.status.contains(token), "missing L2 status `{token}`");
         }
-        for needle in [
-            "Assembly.GetExecutingAssembly",
-            "System.Enum",
-            "StringComparer.Ordinal",
-            "DefaultInterpolatedStringHandler",
-            "System.Decimal",
-            "System.Numerics.BigInteger",
-            "System.Numerics.BitOperations",
-            "System.DateTime",
-            "System.TimeSpan",
-            "System.Guid",
-            "System.Nullable<T>",
-            "Dictionary<K,V>",
-            "HashSet<T>",
-            "Queue<T>",
-            "Stack<T>",
-            "PriorityQueue<TElement, TPriority>",
-            "ConcurrentDictionary<K,V>",
-            "System.Text.Encoding",
-            "System.Convert",
-            "FileStream",
-            "MemoryStream",
-            "StreamReader",
-            "BinaryReader",
-            "BinaryWriter",
-            "GZipStream",
-            "DeflateStream",
-            "SHA256",
-            "HMACSHA256",
-            "FixedTimeEquals",
-            "RandomNumberGenerator",
-            "System.Random",
-            "System.Text.RegularExpressions.Regex",
-            "IEnumerable<T>",
-            "yield return",
-            "System.Linq.Enumerable",
-            "System.Span<T>",
-            "MemoryExtensions",
-            "System.IO.Path",
-            "System.MathF",
-            "BitConverter",
-            "System.Diagnostics.Stopwatch",
-            "System.Xml.Linq",
-            "XDocument",
-            "JsonSerializer",
-            "JsonSerializerOptions",
-            "Utf8JsonWriter",
-            "JsonDocument",
-            "forge-reflection",
-            "ConstructorInfo",
-            "Activator.CreateInstance",
-            "CustomAttribute",
-            "System.Uri",
-            "HttpClient",
-            "TcpListener",
-            "NetworkStream",
-            "System.Threading.Thread",
-            "Task.WhenAll",
-            "Task.WhenAny",
-            "Task.Delay",
-            "ValueTask<T>",
-            "TaskCompletionSource<T>",
-            "CancellationTokenSource",
-            "SemaphoreSlim",
-            "Channel<T>",
-            "[DllImport]",
-        ] {
+        for needle in L2_EXPECTED_CAPABILITIES {
             assert!(
                 contains_any(&l2.verified_capabilities, needle),
                 "missing L2 capability `{needle}`"
+            );
+        }
+    }
+
+    fn assert_unsupported_areas(unsupported: &[String]) {
+        for needle in [
+            "WinUI 3",
+            "Cranelift",
+            "Reflection.Emit",
+            "COM ABI",
+            "SIMD",
+            "EventPipe",
+            "TLS/HTTPS",
+            "LinkedList<T>",
+            "PLINQ",
+            "ARM64",
+        ] {
+            assert!(
+                contains_any(unsupported, needle),
+                "missing unsupported area `{needle}`"
+            );
+        }
+        for implemented in [
+            "System.Index",
+            "Memory<T>",
+            "ImmutableArray<T>",
+            "multi-assembly",
+            "Enum.ToString",
+            "StringComparer.OrdinalIgnoreCase",
+            "XDocument",
+            "BigInteger",
+            "JsonDocument",
+            "GZipStream",
+            "CancellationToken",
+            "Channel<T>",
+            "floating-point",
+            "System.Decimal",
+            "Nullable<T>",
+            "DateTime",
+            "HashSet<T>",
+            "Multi-threaded OS scheduler",
+            "Task / async / await",
+        ] {
+            assert!(
+                !contains_any(unsupported, implemented),
+                "stale unsupported area `{implemented}`"
             );
         }
     }
@@ -401,6 +465,8 @@ mod tests {
             "LICM",
             "strength reduction",
             "ArrayStorage",
+            "ArrayStorage::I64",
+            "long[]",
             "inline bounds-checked",
             "safepoint poll",
             "dominator-scoped CSE",
@@ -414,51 +480,7 @@ mod tests {
             );
         }
 
-        for needle in [
-            "WinUI 3",
-            "Cranelift",
-            "Reflection.Emit",
-            "COM ABI",
-            "SIMD",
-            "EventPipe",
-            "TLS/HTTPS",
-            "System.Index/Range",
-            "ImmutableArray<T>",
-            "ARM64",
-        ] {
-            assert!(
-                contains_any(&report.unsupported_areas, needle),
-                "missing unsupported area `{needle}`"
-            );
-        }
-        assert!(!contains_any(&report.unsupported_areas, "multi-assembly"));
-        assert!(!contains_any(&report.unsupported_areas, "Enum.ToString"));
-        assert!(!contains_any(
-            &report.unsupported_areas,
-            "StringComparer.OrdinalIgnoreCase"
-        ));
-        assert!(!contains_any(&report.unsupported_areas, "XDocument"));
-        assert!(!contains_any(&report.unsupported_areas, "BigInteger"));
-        assert!(!contains_any(&report.unsupported_areas, "JsonDocument"));
-        assert!(!contains_any(&report.unsupported_areas, "GZipStream"));
-        assert!(!contains_any(
-            &report.unsupported_areas,
-            "CancellationToken"
-        ));
-        assert!(!contains_any(&report.unsupported_areas, "Channel<T>"));
-        assert!(!contains_any(&report.unsupported_areas, "floating-point"));
-        assert!(!contains_any(&report.unsupported_areas, "System.Decimal"));
-        assert!(!contains_any(&report.unsupported_areas, "Nullable<T>"));
-        assert!(!contains_any(&report.unsupported_areas, "DateTime"));
-        assert!(!contains_any(&report.unsupported_areas, "HashSet<T>"));
-        assert!(!contains_any(
-            &report.unsupported_areas,
-            "Multi-threaded OS scheduler"
-        ));
-        assert!(!contains_any(
-            &report.unsupported_areas,
-            "Task / async / await"
-        ));
+        assert_unsupported_areas(&report.unsupported_areas);
 
         let json = serde_json::to_string_pretty(&report)?;
         let decoded: CompatReport = serde_json::from_str(&json)?;
