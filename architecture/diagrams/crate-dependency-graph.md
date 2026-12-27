@@ -1,9 +1,9 @@
 # FORGE Cargo Workspace Dependency Graph
 
-> **Baseline:** `260a60cfc5b29c0a30b67d3ab02278101daca201` (`main`, 2026-12-27).  
+> **Baseline:** `8221137523e28fd2c7910162d472f5bc9d4e1380` (`origin/main`, Phase 13 / `P13-06`, 2026-12-27).  
 > **Workspace:** 44 Cargo members. Nodes and edges in this diagram are derived from the workspace member manifests at the baseline above.
 
-This diagram shows **direct internal Cargo path dependencies only**, derived directly from `cargo metadata --format-version 1 --no-deps`. A solid arrow `A --> B` means crate A declares B as a direct normal `[dependencies]` path dependency (149 edges); a dashed arrow `A -.-> B` means crate A declares B only under `[dev-dependencies]` (10 edges). External crates, target-specific details, optional features, and transitive dependencies are omitted. The root `Cargo.toml` and each member's `Cargo.toml` are authoritative; this visualization must be regenerated or reviewed whenever manifests change.
+This diagram shows **direct internal Cargo path dependencies only**, derived directly from `cargo metadata --format-version 1 --no-deps`. A solid arrow `A --> B` means crate A declares B as a direct normal `[dependencies]` path dependency (149 edges); a dashed arrow `A -.-> B` means crate A declares B only under `[dev-dependencies]` (13 edges). External crates, target-specific details, optional features, and transitive dependencies are omitted. The root `Cargo.toml` and each member's `Cargo.toml` are authoritative; this visualization must be regenerated or reviewed whenever manifests change.
 
 ## Direct dependency graph
 
@@ -102,6 +102,7 @@ flowchart BT
     INTERP --> THREAD
     CLR --> CIL
     CLR --> CTS
+    CLR -.-> EH
     CLR --> FND
     CLR --> GC
     CLR --> INTERP
@@ -109,6 +110,7 @@ flowchart BT
     CLR --> JIT
     CLR --> META
     CLR --> PE
+    CLR -.-> WINDOWS
   end
 
   subgraph FRAMEWORKS["Rust-native frameworks"]
@@ -223,6 +225,7 @@ flowchart BT
     EXSERVICE --> LOG
     EXWEB --> AUTH
     EXWEB --> CFG
+    EXWEB -.-> DATA
     EXWEB --> DI
     EXWEB --> FND
     EXWEB --> HOST

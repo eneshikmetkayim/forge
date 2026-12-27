@@ -1,8 +1,8 @@
 # FORGE
 
-> **Status:** `VS-001..VS-007`, **Phase 5A**, **Phase 5B**, **Phase 6A**, **Phase 6B**, **Phase 7A**, **Phase 7B**, **Phase 7C**, **Phase 7D**, **Phase 8A**, **Phase 8B**, **Phase 8C**, **Phase 8D**, **Phase 8E**, **Phase 9A**, **Phase 9B**, **Phase 9C**, **Phase 10A**, **Phase 10B**, **Phase 11A**, **Phase 11B**, **Phase 11C**, **Phase 12A**, and **Phase 12B** Verified.  
-> **Workspace Scale & Verification:** **44 crates** (`41/44` `#![forbid(unsafe_code)]`, `235` audited non-test `src/` `unsafe` sites across 3 FFI/JIT crates with `0` violations) · **`432` passing workspace tests** (`380` unit/integration + `52` doc tests, `0` failed, `0` ignored).  
-> **Verified .NET 10 LTS Compatibility:** **L1 CLI = Core Subset + Multi-Threaded Runtime + Custom x64 Tier 1/2 JIT Verified** *(not full L1)* | **L2 Modern .NET = Broad CoreLib, Async, Reflection, Multi-Threading & Loopback HTTP Subset Verified** *(not full L2)* | **L3 = 0% (Not Started)** | **L4 = 0% Full L4 (Custom Windows x64 Tier 1 + Tier 2 JIT Verified on Compute/Array/Object/EH Subsets)**. See [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) and [docs/SECURITY_AUDIT.md](docs/SECURITY_AUDIT.md).
+> **Status:** `VS-001..VS-007`, **Phase 5A**, **Phase 5B**, **Phase 6A**, **Phase 6B**, **Phase 7A**, **Phase 7B**, **Phase 7C**, **Phase 7D**, **Phase 8A**, **Phase 8B**, **Phase 8C**, **Phase 8D**, **Phase 8E**, **Phase 9A**, **Phase 9B**, **Phase 9C**, **Phase 10A**, **Phase 10B**, **Phase 11A**, **Phase 11B**, **Phase 11C**, **Phase 12A**, **Phase 12B**, and **Phase 13 (`P13-01..P13-06`)** Verified.  
+> **Workspace Scale & Verification:** **44 crates** (`41/44` `#![forbid(unsafe_code)]`, `206` `.rs` files, `235` audited non-test `src/` `unsafe` sites across 3 FFI/JIT crates with `0` violations) · **`451` passing workspace tests** (`399` unit/integration across `71` test binaries + `52` doc tests across `40` targets, `0` failed, `0` ignored).  
+> **Verified .NET 10 LTS Compatibility:** **L1 CLI = Core Subset + Multi-Threaded Runtime + Custom x64 Tier 1/2 JIT Verified** *(not full L1)* | **L2 Modern .NET = Broad CoreLib, Async, Reflection, Multi-Threading & Loopback HTTP Subset Verified** *(not full L2)* | **L3 = 0% (Not Started)** | **L4 = 0% Full L4 (Custom Windows x64 Tier 1 + Tier 2 JIT Verified on Compute/Array/Object/EH Subsets)**. See [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md), [docs/SECURITY_AUDIT.md](docs/SECURITY_AUDIT.md), [docs/RELIABILITY.md](docs/RELIABILITY.md), and [docs/RELEASE_READINESS.md](docs/RELEASE_READINESS.md).
 
 **FORGE** (provisional codename) is a clean-room, Rust-implemented software platform and managed CLR execution stack targeting Windows 11 x64 (`x86_64-pc-windows-msvc`), verified against **.NET 10 LTS** and **ECMA-335 6th Edition**.
 
@@ -57,12 +57,12 @@
   - [`desktop/forge-ui-accessibility`](desktop/forge-ui-accessibility) — `#![forbid(unsafe_code)]` Windows UI Automation (`UIA`) accessibility session & child-fragment bridge.
   - [`desktop/forge-ui-d2d`](desktop/forge-ui-d2d) — `#![forbid(unsafe_code)]` custom Direct2D / DirectWrite renderer, Mica/Acrylic backdrop host integration, and event loop.
 - **Layer 6 — CLI, Packaging, Benchmarks, Verification & Examples (`tools/`, `benchmarks/`, `tests/`, `examples/` — 10 crates):**
-  - [`tools/forge-cli`](tools/forge-cli) — `#![forbid(unsafe_code)]` unified `forge` CLI & developer SDK (`doctor`, `compat`, `inspect`, `run --interpreter|--jit|--tiered`, `new`).
+  - [`tools/forge-cli`](tools/forge-cli) — `#![forbid(unsafe_code)]` unified `forge` CLI & developer SDK (`doctor`, `compat`, `inspect`, `run --interpreter|--jit|--tiered|--tier2`, `new`).
   - [`tools/forge-inspect`](tools/forge-inspect) — `#![forbid(unsafe_code)]` standalone CLI to inspect managed `.NET 10` PE metadata and disassemble `CIL`.
-  - [`tools/forge-pack`](tools/forge-pack) — `#![forbid(unsafe_code)]` deterministic portable ZIP + `SHA256SUMS.txt` bundler/verifier, Windows 11 `AppxManifest.xml` generator/validator, and programmatic workspace `unsafe` auditor (`Phase 12A`).
+  - [`tools/forge-pack`](tools/forge-pack) — `#![forbid(unsafe_code)]` deterministic portable ZIP + `SHA256SUMS.txt` bundler/verifier, atomic verify-then-extract (`forge-pack extract`), Windows 11 `AppxManifest.xml` generator/validator + optional `MakeAppx.exe` pack check, and programmatic workspace `unsafe` auditor (`Phase 12A` & `P13-05`).
   - [`tools/forge-run`](tools/forge-run) — `#![forbid(unsafe_code)]` standalone CLI to execute `.NET 10` `.dll` assemblies on `ForgeCLR` (`--interpreter`, `--jit`, `--tiered`, `--hot-threshold`) without Microsoft's `CoreCLR`.
   - [`benchmarks/forge-bench`](benchmarks/forge-bench) — `#![forbid(unsafe_code)]` reproducible Tier 0 vs Tier 1 vs Tier 2 Release benchmark suite (`fib_iter`, `prime_count`, `gcd_batch`, `sum_loop`: **`380.31x`–`950.66x`** Tier 2 vs Tier 0 speedup, **`1.66x`–`5.51x`** Tier 2 vs Tier 1 speedup, **`-52.6%` to `-70.7%`** code-size reduction) with verified 3-tier output parity, W^X, and SEH checks. See [benchmarks/RESULTS.md](benchmarks/RESULTS.md).
-  - [`tests/differential`](tests/differential) — `#![forbid(unsafe_code)]` automated `.NET 10 LTS` vs `ForgeCLR` verification suite (`52` integration tests across 6 suites: `27` core interpreter + `async`/`await`, `10` 3-way custom x64 JIT including Phase 7C GC/EH, `4` 4-way Phase 7D Tier 2 JIT, `3` Phase 11B JSON/Reflection/HTTP, `3` Phase 11C OS threading/`Interlocked`/`Task.Run`, and `5` adversarial fuzz/guardrail tests covering 2,400+ mutated cases).
+  - [`tests/differential`](tests/differential) — `#![forbid(unsafe_code)]` automated `.NET 10 LTS` vs `ForgeCLR` verification suite (`55` integration tests across 7 suites: `27` core interpreter + `async`/`await`, `10` 3-way custom x64 JIT including Phase 7C GC/EH, `4` 4-way Phase 7D Tier 2 JIT, `3` Phase 11B JSON/Reflection/HTTP, `3` Phase 11C OS threading/`Interlocked`/`Task.Run`, `3` Phase 13 E2E managed workloads, and `5` adversarial fuzz/guardrail tests covering 2,400+ mutated cases).
   - [`examples/managed-hello`](examples/managed-hello) — C# `net10.0` console application executed identically on `.NET 10 LTS` and `ForgeCLR` *(non-Cargo C# fixture)*.
   - [`examples/native-window`](examples/native-window) — `#![forbid(unsafe_code)]` Rust-native Windows 11 Direct2D/DirectWrite desktop window (`VS-006`).
   - [`examples/fluent-gallery`](examples/fluent-gallery) — `#![forbid(unsafe_code)]` Fluent 2 custom Direct2D/DirectWrite gallery featuring Mica backdrop, animation engine, 10,000-row virtualized `ListView`, and UIA child-fragment tree (`Phases 9A–9C`).
@@ -77,7 +77,7 @@
 
 ## Quick Start & Verification
 
-Run the mandatory workspace quality gates (all 44 crates, `432` total tests: `380` unit/integration + `52` doc tests):
+Run the mandatory workspace quality gates (all 44 crates, `451` total tests: `399` unit/integration + `52` doc tests):
 
 ```powershell
 cargo fmt --all -- --check
@@ -97,8 +97,10 @@ cargo run --bin forge -- new managed-console ./my-app
 dotnet build examples/managed-hello/ManagedHello.csproj -c Release -o target/managed-hello-out
 cargo run --bin forge -- inspect target/managed-hello-out/ManagedHello.dll --disasm
 cargo run --bin forge -- run target/managed-hello-out/ManagedHello.dll --tiered --hot-threshold 2 --json
+cargo run --bin forge -- run target/managed-hello-out/ManagedHello.dll --tier2 --hot-threshold 2 --json
 
 cargo run --bin forge-pack -- --help
+cargo run --bin forge-pack -- extract --bundle <bundle.zip> --checksums <SHA256SUMS.txt> --output <dir>
 ```
 
 Run the reproducible Release-mode Tier 0 vs Tier 1 vs Tier 2 custom Windows x64 JIT benchmark suite (measured results recorded in [benchmarks/RESULTS.md](benchmarks/RESULTS.md)):
@@ -119,11 +121,13 @@ cargo run --bin forge-native-web -- --smoke-test
 
 - [Project Vision](docs/PROJECT_VISION.md)
 - [Architecture](docs/ARCHITECTURE.md)
-- [Architecture Decision Records (ADR-001..ADR-005) & Risk Register](architecture/DECISIONS.md)
+- [Architecture Decision Records (ADR-001..ADR-006) & Risk Register](architecture/DECISIONS.md)
 - [Crate Dependency Graph](architecture/diagrams/crate-dependency-graph.md)
 - [Roadmap & Vertical Slices](docs/ROADMAP.md)
 - [Compatibility Matrix (vs. .NET 10 LTS)](docs/COMPATIBILITY.md)
 - [Workspace Security & `unsafe` Code Audit](docs/SECURITY_AUDIT.md)
+- [Runtime Reliability, Stress Testing & Fuzzing Evaluation](docs/RELIABILITY.md)
+- [Release Readiness, Windows 11 Matrix & Authenticode Evaluation](docs/RELEASE_READINESS.md)
 - [Tier 0 vs Tier 1 vs Tier 2 Release Benchmark Results](benchmarks/RESULTS.md)
 - [Dependencies Policy & Evaluations](docs/DEPENDENCIES.md)
 - [Development Guide](docs/DEVELOPMENT.md)

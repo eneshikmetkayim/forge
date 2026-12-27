@@ -7,7 +7,7 @@
 //! - `forge compat [--json]` — honest, evidence-backed compatibility reporting across `L1`-`L4`.
 //! - `forge inspect <path-to-dll> [--disasm] [--json]` — ECMA-335 PE/CLI metadata and `CIL`
 //!   inspection reusing [`forge_inspect`], [`forge_pe`], [`forge_metadata`], and [`forge_cil`].
-//! - `forge run <path-to-dll> [--interpreter|--jit|--tiered] [--hot-threshold <n>] [--max-steps <n>] [--max-depth <n>] [--json]` — independent
+//! - `forge run <path-to-dll> [--interpreter|--jit|--tiered|--tier2] [--hot-threshold <n>] [--max-steps <n>] [--max-depth <n>] [--json]` — independent
 //!   managed `.NET 10` execution on [`forge_clr`] / [`forge_run`].
 //! - `forge new` — offline-buildable managed C# and Rust-native project scaffolding.
 //!
@@ -57,7 +57,8 @@ pub use inspect::{
     inspect_structured_bytes, inspect_text,
 };
 pub use run::{
-    GcStatsReport, RunReport, TieredStatsReport, execution_mode_label, run_buffered, run_streaming,
+    GcStatsReport, RunReport, TieredStatsReport, execution_mode_label, format_tiered_summary_text,
+    jit_opt_level_label, run_buffered, run_streaming,
 };
 pub use templates::{
     ScaffoldReport, TemplateDescriptor, TemplateKind, TemplateListReport, format_scaffold_text,
