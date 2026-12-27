@@ -27,6 +27,8 @@ pub(crate) const TRAP_INDEX_OUT_OF_RANGE: u32 = JitFaultKind::IndexOutOfRange.as
 pub(crate) const TRAP_ARGUMENT: u32 = JitFaultKind::Argument.as_u32();
 /// Runtime trap code stored into the module's trap slot when a JIT runtime helper fails.
 pub(crate) const TRAP_HELPER_ERROR: u32 = JitFaultKind::RuntimeError.as_u32();
+/// Runtime trap code stored into the module's trap slot when unified `max_steps` is exhausted.
+pub(crate) const TRAP_STEP_BUDGET_EXHAUSTED: u32 = JitFaultKind::StepBudgetExceeded.as_u32();
 
 /// Runtime address bindings passed into the x64 compiler for traps, `JitRuntimeContext`,
 /// and the pinned [`JitHelperTable`].
@@ -678,6 +680,7 @@ fn emit_function(
     let trap_argument_label = asm.create_label();
     let trap_null_or_oob_rdx_label = asm.create_label();
     let trap_helper_fault_label = asm.create_label();
+    let trap_budget_label = asm.create_label();
     let mut needs_div_zero_stub = false;
     let mut needs_overflow_stub = false;
     let mut needs_null_ref_stub = false;
@@ -685,7 +688,25 @@ fn emit_function(
     let mut needs_argument_stub = false;
     let mut needs_null_or_oob_rdx_stub = false;
     let mut needs_helper_fault_stub = false;
+    let mut needs_budget_stub = false;
     let mut safepoint_entries = Vec::new();
+
+    // Charge 1 step on JIT function entry when unified `max_steps` budget is active (`F-05`).
+    if bindings.ctx_slot != 0 {
+        needs_budget_stub = true;
+        let skip_entry_budget = asm.create_label();
+        asm.test_rr64(Reg::R12, Reg::R12);
+        asm.jcc(Cond::E, skip_entry_budget);
+        asm.mov_rm32(Reg::Rax, Reg::R12, 4);
+        asm.test_rr32(Reg::Rax, Reg::Rax);
+        asm.jcc(Cond::E, skip_entry_budget);
+        asm.mov_rm64(Reg::Rax, Reg::R12, 8);
+        asm.sub_ri64(Reg::Rax, 1);
+        asm.mov_mr64(Reg::R12, 8, Reg::Rax);
+        asm.cmp_ri64(Reg::Rax, 0);
+        asm.jcc(Cond::L, trap_budget_label);
+        asm.bind_label(skip_entry_budget)?;
+    }
 
     let helper_load_static_off = helper_offset(offset_of!(JitHelperTable, load_static_i64))?;
     let helper_store_static_off = helper_offset(offset_of!(JitHelperTable, store_static_i64))?;
@@ -2041,6 +2062,7 @@ fn emit_function(
                 }
                 IrInst::SafepointPoll { id, live_gc_slots } => {
                     needs_helper_fault_stub = true;
+                    needs_budget_stub = true;
                     let mut rbp_offsets = Vec::with_capacity(live_gc_slots.len());
                     for &slot in live_gc_slots {
                         rbp_offsets.push(layout.local_disp(slot)?);
@@ -2063,6 +2085,19 @@ fn emit_function(
                     let skip_poll = asm.create_label();
                     asm.test_rr64(Reg::R12, Reg::R12);
                     asm.jcc(Cond::E, skip_poll);
+
+                    // Unified execution step budget decrement on every loop back-edge (`F-05`).
+                    let skip_budget = asm.create_label();
+                    asm.mov_rm32(Reg::Rax, Reg::R12, 4);
+                    asm.test_rr32(Reg::Rax, Reg::Rax);
+                    asm.jcc(Cond::E, skip_budget);
+                    asm.mov_rm64(Reg::Rax, Reg::R12, 8);
+                    asm.sub_ri64(Reg::Rax, 1);
+                    asm.mov_mr64(Reg::R12, 8, Reg::Rax);
+                    asm.cmp_ri64(Reg::Rax, 0);
+                    asm.jcc(Cond::L, trap_budget_label);
+                    asm.bind_label(skip_budget)?;
+
                     asm.test_rr64(Reg::R13, Reg::R13);
                     asm.jcc(Cond::E, skip_poll);
 
@@ -2239,6 +2274,15 @@ fn emit_function(
         if trap_slot_addr != 0 {
             asm.mov_ri64(Reg::R11, (trap_slot_addr as u64).cast_signed());
             asm.mov_mi32(Reg::R11, 0, TRAP_HELPER_ERROR.cast_signed());
+        }
+        asm.xor_rr32(Reg::Rax, Reg::Rax);
+        asm.jmp(epilogue_label);
+    }
+    if needs_budget_stub {
+        asm.bind_label(trap_budget_label)?;
+        if trap_slot_addr != 0 {
+            asm.mov_ri64(Reg::R11, (trap_slot_addr as u64).cast_signed());
+            asm.mov_mi32(Reg::R11, 0, TRAP_STEP_BUDGET_EXHAUSTED.cast_signed());
         }
         asm.xor_rr32(Reg::Rax, Reg::Rax);
         asm.jmp(epilogue_label);

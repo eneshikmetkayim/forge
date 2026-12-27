@@ -9,10 +9,10 @@ use std::time::Duration;
 
 use forge_cil::{CilDecoder, DecodedInstruction, Instruction};
 use forge_corelib::{
-    ByRefTarget, CoreLibContext, CoreLibHost, CoreLibOutcome, CoreValue, ForgeBigInt, ForgeDecimal,
-    FrozenSetBulkOp, HashSetBulkOp, MAX_DATEONLY_DAY_NUMBER, MAX_DATETIME_TICKS,
-    MAX_TIMEONLY_TICKS, MIN_DATEONLY_DAY_NUMBER, MIN_DATETIME_TICKS, MIN_TIMEONLY_TICKS,
-    STOPWATCH_FREQUENCY, SortedSetBulkOp, UNIX_EPOCH_TICKS, apply_alignment,
+    ByRefTarget, CoreLibContext, CoreLibHost, CoreLibOutcome, CoreLibResourceLimits, CoreValue,
+    ForgeBigInt, ForgeDecimal, FrozenSetBulkOp, HashSetBulkOp, MAX_DATEONLY_DAY_NUMBER,
+    MAX_DATETIME_TICKS, MAX_TIMEONLY_TICKS, MIN_DATEONLY_DAY_NUMBER, MIN_DATETIME_TICKS,
+    MIN_TIMEONLY_TICKS, STOPWATCH_FREQUENCY, SortedSetBulkOp, UNIX_EPOCH_TICKS, apply_alignment,
     compare_managed_values_with_comparer, default_object_to_string as corelib_default_to_string,
     dispatch_activity_creation_options_instance, dispatch_array_pool_instance,
     dispatch_array_segment_instance, dispatch_array_segment_newobj, dispatch_array_segment_static,
@@ -101,7 +101,7 @@ use crate::linq::{
     TerminalState, drive_linq_task, value_to_managed_generic,
 };
 use crate::threading::{
-    BlockingAction, ParallelWorkKind, PendingContinuation, SignalEpoch, ThreadCompletion,
+    BlockingAction, ParallelWorkKind, PendingContinuation, SignalEpoch, StwRole, ThreadCompletion,
     ThreadRegistry, WsAsyncOp, lock_unpoisoned,
 };
 
@@ -111,10 +111,6 @@ mod async_runtime;
 mod p27c_runtime;
 #[path = "sockets_reflection.rs"]
 mod sockets_reflection;
-
-/// Maximum single 1D array element count permitted to prevent host allocation panics on
-/// adversarial inputs.
-const MAX_ARRAY_LENGTH: usize = 4_194_304;
 
 /// Result of executing a single managed method invocation via [`Interpreter::execute_method`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -262,6 +258,7 @@ impl SharedRuntimeState {
         for act in self.current_activities.values().flatten() {
             out.push(*act);
         }
+        out.extend(self.lazy_owners.keys().copied());
     }
 
     fn collect_shared_roots(&self, out: &mut Vec<GcRef>) {
@@ -376,13 +373,8 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         config: ExecutionConfig,
         host_io: H,
     ) -> Result<Self> {
-        Self::with_heap(
-            pe,
-            metadata,
-            config,
-            GcHeap::new(config.gc_policy()),
-            host_io,
-        )
+        let gc_policy = config.gc_policy();
+        Self::with_heap(pe, metadata, config, GcHeap::new(gc_policy), host_io)
     }
 
     /// Creates a new [`Interpreter`] using a caller-supplied [`GcHeap`].
@@ -648,7 +640,7 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         let metadata_refs: Vec<&Metadata<'a>> = self.metadatas.iter().collect();
         let pes: &[PeImage<'a>] = &self.pes;
         let metadatas: &[&Metadata<'a>] = &metadata_refs;
-        let config = self.config;
+        let config: &ExecutionConfig = &self.config;
 
         let run_result = std::thread::scope(|scope| {
             let mut main_runner = ThreadRunner::new(
@@ -810,7 +802,7 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         self.state
             .collect_shared_non_static_roots(&mut external_roots);
 
-        let (invoke_res, safepoint_cycles, safepoint_reclaimed) = {
+        let (invoke_res, safepoint_cycles, safepoint_reclaimed, jit_steps_used) = {
             let Some(tiered) = self.tiered.as_mut() else {
                 return Ok(None);
             };
@@ -825,12 +817,15 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                 &external_roots,
             )
             .with_type_table(&self.state.types)
-            .with_force_collect_once(force_gc);
+            .with_force_collect_once(force_gc)
+            .with_max_array_elements(self.config.resources.max_array_elements)
+            .with_step_budget(self.config.max_steps, self.config.max_steps);
             let res = compiled.invoke_with_context(&jit_args, &mut ctx);
             (
                 res,
                 ctx.safepoint_gc_cycles(),
                 ctx.safepoint_reclaimed_objects(),
+                ctx.steps_consumed().max(1),
             )
         };
 
@@ -850,7 +845,7 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         let ret_val = invoke_res?;
         Ok(Some(MethodExecutionResult {
             return_value: ret_val.map(value_from_jit),
-            instructions_executed: 0,
+            instructions_executed: jit_steps_used,
         }))
     }
 }
@@ -909,7 +904,7 @@ impl ActiveUnwind {
 struct ThreadRunner<'a, 'scope, 'env> {
     pes: &'env [PeImage<'a>],
     metadatas: &'env [&'env Metadata<'a>],
-    config: ExecutionConfig,
+    config: &'env ExecutionConfig,
     shared: Arc<Mutex<SharedRuntimeState>>,
     monitors: MonitorTable,
     thread_ids: Arc<ThreadIdAllocator>,
@@ -930,7 +925,7 @@ where
     fn new(
         pes: &'env [PeImage<'a>],
         metadatas: &'env [&'env Metadata<'a>],
-        config: ExecutionConfig,
+        config: &'env ExecutionConfig,
         shared: Arc<Mutex<SharedRuntimeState>>,
         monitors: MonitorTable,
         thread_ids: Arc<ThreadIdAllocator>,
@@ -1099,6 +1094,88 @@ where
         }
     }
 
+    fn collect_thread_roots(&self, out: &mut Vec<GcRef>) {
+        for frame in &self.call_stack {
+            frame.collect_roots(out);
+        }
+        for plan in &self.unwind_stack {
+            out.push(plan.exception_ref());
+        }
+        if let Some(ex) = self.unhandled_exception {
+            out.push(ex);
+        }
+    }
+
+    /// Parks this thread in the [`GcSafepointCoordinator`] with its exact live roots plus
+    /// `extra_roots` published BEFORE running blocking closure `f`, and unparks (blocking if
+    /// an STW GC cycle is active) immediately upon return or early exit (`F-03`).
+    pub(super) fn run_parked<T>(&self, extra_roots: &[GcRef], f: impl FnOnce() -> T) -> T {
+        struct UnparkGuard<'t> {
+            threads: &'t ThreadRegistry,
+            tid: ManagedThreadId,
+        }
+        impl Drop for UnparkGuard<'_> {
+            fn drop(&mut self) {
+                self.threads.gc_safepoint().unpark_thread(self.tid);
+            }
+        }
+        let mut roots = Vec::new();
+        self.collect_thread_roots(&mut roots);
+        roots.extend_from_slice(extra_roots);
+        self.threads
+            .gc_safepoint()
+            .park_thread(self.thread_id, roots);
+        let _guard = UnparkGuard {
+            threads: &self.threads,
+            tid: self.thread_id,
+        };
+        f()
+    }
+
+    fn enter_gc_safepoint(&self) {
+        let mut roots = Vec::new();
+        self.collect_thread_roots(&mut roots);
+        self.threads
+            .gc_safepoint()
+            .arrive_and_wait(self.thread_id, roots);
+    }
+
+    /// Executes a coordinated stop-the-world GC cycle across all live worker threads (`F-03`).
+    /// MUST be invoked WITHOUT holding the Level 1 `SharedRuntimeState` mutex.
+    fn perform_stw_gc(&self) -> Result<()> {
+        struct StwFinishGuard<'t> {
+            threads: &'t ThreadRegistry,
+            tid: ManagedThreadId,
+        }
+        impl Drop for StwFinishGuard<'_> {
+            fn drop(&mut self) {
+                self.threads.gc_safepoint().finish_gc(self.tid);
+            }
+        }
+
+        let mut my_roots = Vec::new();
+        self.collect_thread_roots(&mut my_roots);
+        match self
+            .threads
+            .gc_safepoint()
+            .begin_stw_gc(self.thread_id, my_roots)
+        {
+            StwRole::Participated => Ok(()),
+            StwRole::Collector(mut all_roots) => {
+                let _finish_guard = StwFinishGuard {
+                    threads: &self.threads,
+                    tid: self.thread_id,
+                };
+                let mut state = lock_unpoisoned(&self.shared);
+                state.collect_shared_roots(&mut all_roots);
+                let _ = state.heap.collect(&all_roots)?;
+                let heap = &state.heap;
+                self.monitors.release_dead_objects(|r| heap.is_live(r));
+                Ok(())
+            }
+        }
+    }
+
     fn flush_stdout_if_main(&self, host_io: &mut Option<&mut dyn HostIo>) -> Result<()> {
         if let Some(io) = host_io.as_deref_mut() {
             let mut state = lock_unpoisoned(&self.shared);
@@ -1113,13 +1190,43 @@ where
         mut host_io: Option<&mut dyn HostIo>,
         mut tiered: Option<&mut TieredAttachment<'a>>,
     ) -> Result<MethodExecutionResult> {
+        struct GcThreadGuard {
+            threads: Arc<ThreadRegistry>,
+            tid: ManagedThreadId,
+        }
+        impl Drop for GcThreadGuard {
+            fn drop(&mut self) {
+                self.threads.gc_safepoint().unregister_thread(self.tid);
+            }
+        }
+
+        self.threads.gc_safepoint().register_thread(self.thread_id);
+        let _gc_thread_guard = GcThreadGuard {
+            threads: Arc::clone(&self.threads),
+            tid: self.thread_id,
+        };
+
         let mut instructions_executed: u64 = 0;
 
         loop {
+            if self.threads.gc_safepoint().is_gc_requested() {
+                self.enter_gc_safepoint();
+            }
+
             let outcome = {
                 // Level 1 lock is acquired strictly for ONE non-blocking CIL step and
-                // guaranteed dropped before any blocking wait or OS thread spawn!
+                // guaranteed dropped before any blocking wait, STW GC, or OS thread spawn!
                 let mut state = lock_unpoisoned(&self.shared);
+                if self.threads.gc_safepoint().is_gc_requested() {
+                    drop(state);
+                    self.enter_gc_safepoint();
+                    continue;
+                }
+                if state.heap.should_collect() {
+                    drop(state);
+                    self.perform_stw_gc()?;
+                    continue;
+                }
                 let (frame_token, frame_pc) = {
                     let Some(frame) = self.call_stack.last() else {
                         return Err(ForgeError::runtime(
@@ -1165,6 +1272,7 @@ where
                     frame.set_pc(frame_pc + 1);
                 }
 
+                let remaining_budget = self.config.max_steps.saturating_sub(instructions_executed);
                 let mut exec = StepExec::new(
                     self.pes,
                     self.metadatas,
@@ -1178,8 +1286,11 @@ where
                     &mut self.pending_constrained,
                     &mut self.unhandled_exception,
                     tiered.as_deref_mut(),
-                );
+                )
+                .with_remaining_step_budget(remaining_budget);
                 let step = exec.step_instruction(&mut self.call_stack, frame_pc, compiled_inst)?;
+                instructions_executed =
+                    instructions_executed.saturating_add(exec.jit_steps_consumed());
                 if let Some(io) = host_io.as_deref_mut() {
                     state.drain_stdout_into(io)?;
                 }
@@ -1188,6 +1299,9 @@ where
 
             match outcome {
                 StepOutcome::Continue => {}
+                StepOutcome::CollectGarbage => {
+                    self.perform_stw_gc()?;
+                }
                 StepOutcome::Returned(return_value) => {
                     return Ok(MethodExecutionResult {
                         return_value,
@@ -1310,52 +1424,59 @@ where
         action: BlockingAction,
         host_io: &mut Option<&mut dyn HostIo>,
     ) -> Result<()> {
+        let mut action_roots = Vec::new();
+        action.collect_roots(&mut action_roots);
         match action {
             BlockingAction::MonitorEnter {
                 obj,
                 lock_taken_target,
-            } => match self.monitors.enter(obj, self.thread_id) {
-                Ok(()) => {
-                    if let Some(target) = lock_taken_target {
-                        let mut state = lock_unpoisoned(&self.shared);
-                        let mut exec = StepExec::new(
-                            self.pes,
-                            self.metadatas,
-                            self.config,
-                            &mut state,
-                            &self.monitors,
-                            &self.thread_ids,
-                            &self.threads,
-                            self.thread_id,
-                            &mut self.unwind_stack,
-                            &mut self.pending_constrained,
-                            &mut self.unhandled_exception,
-                            None,
-                        );
-                        exec.write_managed_address(
-                            &mut self.call_stack,
-                            Value::from_core_value(CoreValue::ByRef(target)),
-                            Value::I32(1),
-                            0,
-                        )?;
+            } => {
+                match self.run_parked(&action_roots, || self.monitors.enter(obj, self.thread_id)) {
+                    Ok(()) => {
+                        if let Some(target) = lock_taken_target {
+                            let mut state = lock_unpoisoned(&self.shared);
+                            let mut exec = StepExec::new(
+                                self.pes,
+                                self.metadatas,
+                                self.config,
+                                &mut state,
+                                &self.monitors,
+                                &self.thread_ids,
+                                &self.threads,
+                                self.thread_id,
+                                &mut self.unwind_stack,
+                                &mut self.pending_constrained,
+                                &mut self.unhandled_exception,
+                                None,
+                            );
+                            exec.write_managed_address(
+                                &mut self.call_stack,
+                                Value::from_core_value(CoreValue::ByRef(target)),
+                                Value::I32(1),
+                                0,
+                            )?;
+                        }
+                        Ok(())
                     }
-                    Ok(())
+                    Err(fault) => self.throw_monitor_fault(fault),
                 }
-                Err(fault) => self.throw_monitor_fault(fault),
-            },
-            BlockingAction::MonitorWait { obj } => match self.monitors.wait(obj, self.thread_id) {
-                Ok(signaled) => {
-                    current_frame_mut(&mut self.call_stack)?
-                        .push(Value::I32(i32::from(signaled)))?;
-                    Ok(())
+            }
+            BlockingAction::MonitorWait { obj } => {
+                match self.run_parked(&action_roots, || self.monitors.wait(obj, self.thread_id)) {
+                    Ok(signaled) => {
+                        current_frame_mut(&mut self.call_stack)?
+                            .push(Value::I32(i32::from(signaled)))?;
+                        Ok(())
+                    }
+                    Err(fault) => self.throw_monitor_fault(fault),
                 }
-                Err(fault) => self.throw_monitor_fault(fault),
-            },
+            }
             BlockingAction::ThreadJoin { target_thread_id } => {
                 if target_thread_id == self.thread_id {
                     return Ok(());
                 }
-                let completion = self.threads.join_thread(target_thread_id)?;
+                let completion =
+                    self.run_parked(&action_roots, || self.threads.join_thread(target_thread_id))?;
                 self.flush_stdout_if_main(host_io)?;
                 match completion {
                     ThreadCompletion::Normal => Ok(()),
@@ -1381,7 +1502,7 @@ where
                 }
             }
             BlockingAction::WaitTaskForWait { task_ref } => {
-                self.threads.wait_task(task_ref)?;
+                self.run_parked(&action_roots, || self.threads.wait_task(task_ref))?;
                 self.flush_stdout_if_main(host_io)?;
                 let mut state = lock_unpoisoned(&self.shared);
                 let (_, task_state, _, exception) = state.heap.task_info(task_ref)?;
@@ -1428,7 +1549,7 @@ where
                 }
             }
             BlockingAction::WaitTaskForResult { task_ref } => {
-                self.threads.wait_task(task_ref)?;
+                self.run_parked(&action_roots, || self.threads.wait_task(task_ref))?;
                 self.flush_stdout_if_main(host_io)?;
                 let mut state = lock_unpoisoned(&self.shared);
                 let (_, task_state, result, exception) = state.heap.task_info(task_ref)?;
@@ -1480,7 +1601,7 @@ where
                 task_ref,
                 is_generic,
             } => {
-                self.threads.wait_task(task_ref)?;
+                self.run_parked(&action_roots, || self.threads.wait_task(task_ref))?;
                 self.flush_stdout_if_main(host_io)?;
                 let mut state = lock_unpoisoned(&self.shared);
                 let (_, task_state, result, exception) = state.heap.task_info(task_ref)?;
@@ -1535,7 +1656,7 @@ where
                 task_ref,
                 continuation,
             } => {
-                self.threads.wait_task(task_ref)?;
+                self.run_parked(&action_roots, || self.threads.wait_task(task_ref))?;
                 self.flush_stdout_if_main(host_io)?;
                 if self.call_stack.len() >= self.config.max_call_depth {
                     return Err(ForgeError::runtime(
@@ -1571,7 +1692,7 @@ where
                 Ok(())
             }
             BlockingAction::WaitCctor { type_id, rewind_pc } => {
-                self.threads.wait_cctor(type_id);
+                self.run_parked(&action_roots, || self.threads.wait_cctor(type_id));
                 current_frame_mut(&mut self.call_stack)?.set_pc(rewind_pc);
                 Ok(())
             }
@@ -1579,16 +1700,18 @@ where
                 lazy_ref,
                 rewind_pc,
             } => {
-                self.threads.wait_lazy(lazy_ref);
+                self.run_parked(&action_roots, || self.threads.wait_lazy(lazy_ref));
                 current_frame_mut(&mut self.call_stack)?.set_pc(rewind_pc);
                 Ok(())
             }
             BlockingAction::Sleep { millis } => {
-                if millis == 0 {
-                    std::thread::yield_now();
-                } else {
-                    std::thread::sleep(Duration::from_millis(millis));
-                }
+                self.run_parked(&action_roots, || {
+                    if millis == 0 {
+                        std::thread::yield_now();
+                    } else {
+                        std::thread::sleep(Duration::from_millis(millis));
+                    }
+                });
                 Ok(())
             }
             BlockingAction::SemaphoreWait {
@@ -1710,136 +1833,165 @@ where
                 worker_tids.push(thread_ids.allocate()?);
             }
 
-            std::thread::scope(|parallel_scope| {
-                for worker_tid in worker_tids {
-                    let shared_ref = Arc::clone(&shared);
-                    let monitors_ref = monitors.clone();
-                    let thread_ids_ref = Arc::clone(&thread_ids);
-                    let threads_ref = Arc::clone(&threads);
-                    let work_ref = work;
-                    let next_ref = &next_idx;
-                    let stop_ref = &stop_requested;
-                    let canceled_ref = &canceled_flag;
-                    let exceptions_ref = &exceptions;
-                    let host_error_ref = &host_error;
+            let mut parallel_roots = Vec::new();
+            match work {
+                ParallelWorkKind::ForI32 { body_delegate, .. }
+                | ParallelWorkKind::ForI64 { body_delegate, .. } => {
+                    parallel_roots.push(*body_delegate);
+                }
+                ParallelWorkKind::ForEach {
+                    items,
+                    body_delegate,
+                } => {
+                    parallel_roots.push(*body_delegate);
+                    for item in items {
+                        if let ManagedValue::Object(r) = *item {
+                            parallel_roots.push(r);
+                        }
+                    }
+                }
+                ParallelWorkKind::Invoke { actions } => {
+                    parallel_roots.extend(actions.iter().copied());
+                }
+            }
+            if let Some(cts) = cts_ref {
+                parallel_roots.push(cts);
+            }
 
-                    parallel_scope.spawn(move || {
-                        loop {
-                            if stop_ref.load(Ordering::Acquire) {
-                                break;
-                            }
-                            if let Some(cts) = cts_ref {
-                                let is_canceled = {
-                                    let st = lock_unpoisoned(&shared_ref);
-                                    matches!(
-                                        st.heap.get(cts),
-                                        Ok(HeapObject::CancellationTokenSource {
-                                            canceled: true,
-                                            ..
-                                        })
-                                    )
-                                };
-                                if is_canceled {
-                                    canceled_ref.store(true, Ordering::Release);
-                                    stop_ref.store(true, Ordering::Release);
+            self.run_parked(&parallel_roots, || {
+                std::thread::scope(|parallel_scope| {
+                    for worker_tid in worker_tids {
+                        let shared_ref = Arc::clone(&shared);
+                        let monitors_ref = monitors.clone();
+                        let thread_ids_ref = Arc::clone(&thread_ids);
+                        let threads_ref = Arc::clone(&threads);
+                        let work_ref = work;
+                        let next_ref = &next_idx;
+                        let stop_ref = &stop_requested;
+                        let canceled_ref = &canceled_flag;
+                        let exceptions_ref = &exceptions;
+                        let host_error_ref = &host_error;
+
+                        parallel_scope.spawn(move || {
+                            loop {
+                                if stop_ref.load(Ordering::Acquire) {
                                     break;
                                 }
-                            }
-
-                            let idx = next_ref.fetch_add(1, Ordering::Relaxed);
-                            if idx >= total_items {
-                                break;
-                            }
-
-                            let (delegate_ref, arg_vals) = match work_ref {
-                                ParallelWorkKind::ForI32 {
-                                    from_inclusive,
-                                    body_delegate,
-                                    ..
-                                } => (
-                                    *body_delegate,
-                                    vec![Value::I32(from_inclusive.wrapping_add(idx as i32))],
-                                ),
-                                ParallelWorkKind::ForI64 {
-                                    from_inclusive,
-                                    body_delegate,
-                                    ..
-                                } => (
-                                    *body_delegate,
-                                    vec![Value::I64(from_inclusive.wrapping_add(idx as i64))],
-                                ),
-                                ParallelWorkKind::ForEach {
-                                    items,
-                                    body_delegate,
-                                } => (*body_delegate, vec![Value::from_managed(items[idx])]),
-                                ParallelWorkKind::Invoke { actions } => (actions[idx], Vec::new()),
-                            };
-
-                            let mut worker = ThreadRunner::new(
-                                pes,
-                                metadatas,
-                                config,
-                                Arc::clone(&shared_ref),
-                                monitors_ref.clone(),
-                                Arc::clone(&thread_ids_ref),
-                                Arc::clone(&threads_ref),
-                                outer_scope,
-                                worker_tid,
-                            );
-                            let run_res = worker
-                                .prepare_delegate_call_with_args(delegate_ref, &arg_vals)
-                                .and_then(|()| worker.run_loop(None, None));
-
-                            if let Err(err) = run_res {
-                                if let Some(ex_ref) = worker.unhandled_exception {
-                                    let is_matching_cancel = {
+                                if let Some(cts) = cts_ref {
+                                    let is_canceled = {
                                         let st = lock_unpoisoned(&shared_ref);
-                                        let cts_is_canceled = cts_ref.is_some_and(|cts| {
-                                            matches!(
-                                                st.heap.get(cts),
-                                                Ok(HeapObject::CancellationTokenSource {
-                                                    canceled: true,
-                                                    ..
-                                                })
-                                            )
-                                        });
-                                        let ex_is_oce =
-                                            st.heap.object_type_id(ex_ref).is_ok_and(|tid| {
-                                                st.types.is_subtype_of(
-                                                    tid,
-                                                    TypeId::OPERATION_CANCELED_EXCEPTION,
+                                        matches!(
+                                            st.heap.get(cts),
+                                            Ok(HeapObject::CancellationTokenSource {
+                                                canceled: true,
+                                                ..
+                                            })
+                                        )
+                                    };
+                                    if is_canceled {
+                                        canceled_ref.store(true, Ordering::Release);
+                                        stop_ref.store(true, Ordering::Release);
+                                        break;
+                                    }
+                                }
+
+                                let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                                if idx >= total_items {
+                                    break;
+                                }
+
+                                let (delegate_ref, arg_vals) = match work_ref {
+                                    ParallelWorkKind::ForI32 {
+                                        from_inclusive,
+                                        body_delegate,
+                                        ..
+                                    } => (
+                                        *body_delegate,
+                                        vec![Value::I32(from_inclusive.wrapping_add(idx as i32))],
+                                    ),
+                                    ParallelWorkKind::ForI64 {
+                                        from_inclusive,
+                                        body_delegate,
+                                        ..
+                                    } => (
+                                        *body_delegate,
+                                        vec![Value::I64(from_inclusive.wrapping_add(idx as i64))],
+                                    ),
+                                    ParallelWorkKind::ForEach {
+                                        items,
+                                        body_delegate,
+                                    } => (*body_delegate, vec![Value::from_managed(items[idx])]),
+                                    ParallelWorkKind::Invoke { actions } => {
+                                        (actions[idx], Vec::new())
+                                    }
+                                };
+
+                                let mut worker = ThreadRunner::new(
+                                    pes,
+                                    metadatas,
+                                    config,
+                                    Arc::clone(&shared_ref),
+                                    monitors_ref.clone(),
+                                    Arc::clone(&thread_ids_ref),
+                                    Arc::clone(&threads_ref),
+                                    outer_scope,
+                                    worker_tid,
+                                );
+                                let run_res = worker
+                                    .prepare_delegate_call_with_args(delegate_ref, &arg_vals)
+                                    .and_then(|()| worker.run_loop(None, None));
+
+                                if let Err(err) = run_res {
+                                    if let Some(ex_ref) = worker.unhandled_exception {
+                                        let is_matching_cancel = {
+                                            let st = lock_unpoisoned(&shared_ref);
+                                            let cts_is_canceled = cts_ref.is_some_and(|cts| {
+                                                matches!(
+                                                    st.heap.get(cts),
+                                                    Ok(HeapObject::CancellationTokenSource {
+                                                        canceled: true,
+                                                        ..
+                                                    })
                                                 )
                                             });
-                                        cts_is_canceled && ex_is_oce
-                                    };
-                                    if is_matching_cancel {
-                                        canceled_ref.store(true, Ordering::Release);
-                                    } else {
-                                        {
-                                            let mut st = lock_unpoisoned(&shared_ref);
-                                            st.pinned_worker_roots
-                                                .entry(root_owner_tid)
-                                                .or_default()
-                                                .push(ex_ref);
+                                            let ex_is_oce =
+                                                st.heap.object_type_id(ex_ref).is_ok_and(|tid| {
+                                                    st.types.is_subtype_of(
+                                                        tid,
+                                                        TypeId::OPERATION_CANCELED_EXCEPTION,
+                                                    )
+                                                });
+                                            cts_is_canceled && ex_is_oce
+                                        };
+                                        if is_matching_cancel {
+                                            canceled_ref.store(true, Ordering::Release);
+                                        } else {
+                                            {
+                                                let mut st = lock_unpoisoned(&shared_ref);
+                                                st.pinned_worker_roots
+                                                    .entry(root_owner_tid)
+                                                    .or_default()
+                                                    .push(ex_ref);
+                                            }
+                                            lock_unpoisoned(exceptions_ref).push(ex_ref);
                                         }
-                                        lock_unpoisoned(exceptions_ref).push(ex_ref);
+                                        stop_ref.store(true, Ordering::Release);
+                                        break;
+                                    }
+                                    let mut he = lock_unpoisoned(host_error_ref);
+                                    if he.is_none() {
+                                        *he = Some(err);
                                     }
                                     stop_ref.store(true, Ordering::Release);
                                     break;
                                 }
-                                let mut he = lock_unpoisoned(host_error_ref);
-                                if he.is_none() {
-                                    *he = Some(err);
-                                }
-                                stop_ref.store(true, Ordering::Release);
-                                break;
                             }
-                        }
 
-                        let mut st = lock_unpoisoned(&shared_ref);
-                        st.release_thread_cctors(worker_tid, &threads_ref);
-                    });
-                }
+                            let mut st = lock_unpoisoned(&shared_ref);
+                            st.release_thread_cctors(worker_tid, &threads_ref);
+                        });
+                    }
+                });
             });
         }
 
@@ -2329,7 +2481,7 @@ fn settle_when_all_locked(
 struct StepExec<'a, 'b> {
     pes: &'b [PeImage<'a>],
     metadatas: &'b [&'b Metadata<'a>],
-    config: ExecutionConfig,
+    config: &'b ExecutionConfig,
     state: &'b mut SharedRuntimeState,
     monitors: &'b MonitorTable,
     thread_ids: &'b ThreadIdAllocator,
@@ -2340,6 +2492,8 @@ struct StepExec<'a, 'b> {
     unhandled_exception: &'b mut Option<GcRef>,
     pending_step_override: Option<StepOutcome>,
     tiered: Option<&'b mut TieredAttachment<'a>>,
+    remaining_step_budget: u64,
+    jit_steps_consumed: u64,
 }
 
 impl<'a, 'b> StepExec<'a, 'b> {
@@ -2347,7 +2501,7 @@ impl<'a, 'b> StepExec<'a, 'b> {
     fn new(
         pes: &'b [PeImage<'a>],
         metadatas: &'b [&'b Metadata<'a>],
-        config: ExecutionConfig,
+        config: &'b ExecutionConfig,
         state: &'b mut SharedRuntimeState,
         monitors: &'b MonitorTable,
         thread_ids: &'b ThreadIdAllocator,
@@ -2372,7 +2526,18 @@ impl<'a, 'b> StepExec<'a, 'b> {
             unhandled_exception,
             pending_step_override: None,
             tiered,
+            remaining_step_budget: config.max_steps,
+            jit_steps_consumed: 0,
         }
+    }
+
+    const fn with_remaining_step_budget(mut self, remaining_step_budget: u64) -> Self {
+        self.remaining_step_budget = remaining_step_budget;
+        self
+    }
+
+    const fn jit_steps_consumed(&self) -> u64 {
+        self.jit_steps_consumed
     }
 
     fn current_asm_idx(&self, call_stack: &[CallFrame]) -> usize {
@@ -2391,15 +2556,52 @@ impl<'a, 'b> StepExec<'a, 'b> {
         call_stack: &[CallFrame],
         extra_roots: &[GcRef],
     ) -> Result<()> {
-        if self.state.active_worker_threads > 0 || !self.state.heap.should_collect() {
+        self.maybe_collect_garbage_for_bytes(call_stack, extra_roots, 0)
+    }
+
+    fn maybe_collect_garbage_for_bytes(
+        &mut self,
+        call_stack: &[CallFrame],
+        extra_roots: &[GcRef],
+        needed_bytes: usize,
+    ) -> Result<()> {
+        struct ImmediateGcGuard<'t> {
+            threads: &'t ThreadRegistry,
+            tid: ManagedThreadId,
+        }
+        impl Drop for ImmediateGcGuard<'_> {
+            fn drop(&mut self) {
+                self.threads.gc_safepoint().finish_gc(self.tid);
+            }
+        }
+        let needs_gc = self.state.heap.should_collect()
+            || (needed_bytes > 0 && self.state.heap.would_exceed_bytes(needed_bytes));
+        if !needs_gc {
             return Ok(());
         }
-        let mut roots = Vec::new();
+        // Fast path: if all other registered CIL threads are already parked/at-safepoint
+        // (including single-threaded execution), collect immediately in-place under Level 1!
+        // Otherwise, `ThreadRunner::run_loop` triggers full stop-the-world safepoint GC as
+        // soon as this step releases Level 1 (`F-03`).
+        let Some(mut roots) = self
+            .threads
+            .gc_safepoint()
+            .try_begin_immediate_gc(self.thread_id)
+        else {
+            return Ok(());
+        };
+        let _guard = ImmediateGcGuard {
+            threads: self.threads,
+            tid: self.thread_id,
+        };
         for frame in call_stack {
             frame.collect_roots(&mut roots);
         }
         for plan in self.unwind_stack.iter() {
             roots.push(plan.exception_ref());
+        }
+        if let Some(ex) = *self.unhandled_exception {
+            roots.push(ex);
         }
         self.state.collect_shared_roots(&mut roots);
         roots.extend_from_slice(extra_roots);
@@ -5324,10 +5526,13 @@ impl<'a, 'b> StepExec<'a, 'b> {
         let Ok(len) = usize::try_from(len_i64) else {
             return self.throw_builtin(call_stack, BuiltInExceptionKind::OverflowException);
         };
-        if len > MAX_ARRAY_LENGTH {
+        if len > self.config.resources.max_array_elements {
             return Err(ForgeError::runtime(
                 541,
-                format!("array length {len} exceeds configured runtime limit ({MAX_ARRAY_LENGTH})"),
+                format!(
+                    "array length {len} exceeds configured runtime limit ({})",
+                    self.config.resources.max_array_elements
+                ),
             )
             .with_context(format!("offset=0x{offset:04X}")));
         }
@@ -5344,8 +5549,26 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 &method_args,
             )?;
         let elem_kind = self.element_type_to_array_kind(&elem_ty)?;
+        let estimated_bytes = len
+            .checked_mul(elem_kind.element_byte_size())
+            .and_then(|b| b.checked_add(HeapObject::OBJECT_HEADER_BYTES))
+            .ok_or_else(|| {
+                ForgeError::runtime(503, "managed array byte size overflow")
+                    .with_context(format!("offset=0x{offset:04X}"))
+            })?;
+        if self.state.heap.would_exceed_bytes(estimated_bytes) {
+            self.maybe_collect_garbage_for_bytes(call_stack, &[], estimated_bytes)?;
+        }
         let arr_ref = if self.element_type_needs_value_alloc(&elem_ty) {
-            let mut elems = Vec::with_capacity(len);
+            self.state.heap.check_allocation_budget(estimated_bytes)?;
+            let mut elems = Vec::new();
+            elems.try_reserve_exact(len).map_err(|_| {
+                ForgeError::runtime(
+                    503,
+                    format!("managed array allocation failed to reserve {len} elements"),
+                )
+                .with_context(format!("offset=0x{offset:04X}"))
+            })?;
             for _ in 0..len {
                 let def_val = self.default_value_for_element_type_alloc(&elem_ty)?;
                 elems.push(def_val.into_managed(&elem_ty)?);
@@ -7078,7 +7301,7 @@ impl<'a, 'b> StepExec<'a, 'b> {
                     self.state
                         .collect_shared_non_static_roots(&mut external_roots);
 
-                    let (invoke_res, safepoint_cycles, safepoint_reclaimed) = {
+                    let (invoke_res, safepoint_cycles, safepoint_reclaimed, jit_steps_used) = {
                         let Some(tiered) = self.tiered.as_mut() else {
                             return Err(ForgeError::runtime(515, "tiered state vanished"));
                         };
@@ -7096,14 +7319,21 @@ impl<'a, 'b> StepExec<'a, 'b> {
                             &external_roots,
                         )
                         .with_type_table(&self.state.types)
-                        .with_force_collect_once(force_gc);
+                        .with_force_collect_once(force_gc)
+                        .with_max_array_elements(self.config.resources.max_array_elements)
+                        .with_step_budget(self.remaining_step_budget, self.config.max_steps);
                         let res = compiled.invoke_with_context(&jit_args, &mut ctx);
                         (
                             res,
                             ctx.safepoint_gc_cycles(),
                             ctx.safepoint_reclaimed_objects(),
+                            ctx.steps_consumed().max(1),
                         )
                     };
+                    self.jit_steps_consumed =
+                        self.jit_steps_consumed.saturating_add(jit_steps_used);
+                    self.remaining_step_budget =
+                        self.remaining_step_budget.saturating_sub(jit_steps_used);
 
                     if let Some(tiered) = self.tiered.as_mut() {
                         let unwind_ok = tiered.cache.record_tier1_invocation(
@@ -7211,6 +7441,18 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 )
                 .with_context(format!("offset=0x{offset:04X}"))
             })?;
+
+        // Enforce ExecutionConfig::pinvoke_policy BEFORE loading any native library (`F-02`).
+        if !self.config.is_pinvoke_allowed(pinvoke_map.module_name) {
+            return Err(ForgeError::interop(
+                22,
+                format!(
+                    "P/Invoke call to `{}!{}` denied by ExecutionConfig::pinvoke_policy",
+                    pinvoke_map.module_name, pinvoke_map.entry_point
+                ),
+            )
+            .with_context(format!("token={token}, offset=0x{offset:04X}")));
+        }
 
         let param_count = sig.params.len();
         let mut raw_args = Vec::with_capacity(param_count);
@@ -11434,6 +11676,24 @@ impl<'a, 'b> StepExec<'a, 'b> {
         // `System.Math`, `System.Environment`, `System.Object`, `System.Type`, `JsonSerializer`,
         // `RuntimeHelpers.InitializeArray`) via `forge-corelib` / multi-threaded runtime hooks.
         if !sig.has_this && sig.generic_param_count == 0 {
+            if type_ref.type_namespace == "System"
+                && type_ref.type_name == "GC"
+                && member_ref.name == "Collect"
+            {
+                match sig.params.as_slice() {
+                    [] => {
+                        self.pending_step_override = Some(StepOutcome::CollectGarbage);
+                        return Ok(());
+                    }
+                    [ElementType::I4] => {
+                        let _ = current_frame_mut(call_stack)?.pop()?;
+                        self.pending_step_override = Some(StepOutcome::CollectGarbage);
+                        return Ok(());
+                    }
+                    _ => {}
+                }
+            }
+
             if type_ref.type_namespace == "System.Threading"
                 && type_ref.type_name == "Monitor"
                 && self.try_intercept_blocking_monitor(call_stack, member_ref.name, &sig, offset)?
@@ -12005,9 +12265,20 @@ impl<'a, 'b> StepExec<'a, 'b> {
             thread_objects: &self.state.thread_objects,
             pinned_worker_roots: &self.state.pinned_worker_roots,
             uncaught_thread_exceptions: &self.state.uncaught_thread_exceptions,
-            active_worker_threads: self.state.active_worker_threads,
+            threads: self.threads,
+            thread_id: self.thread_id,
             unwind_stack: self.unwind_stack,
+            unhandled_exception: *self.unhandled_exception,
             pending_continuations: &self.state.pending_continuations,
+            when_any_waiters: &self.state.when_any_waiters,
+            activity_listeners: &self.state.activity_listeners,
+            current_activities: &self.state.current_activities,
+            lazy_owners: &self.state.lazy_owners,
+            resource_limits: CoreLibResourceLimits {
+                max_array_elements: self.config.resources.max_array_elements,
+                max_temp_alloc_bytes: self.config.resources.max_temp_alloc_bytes,
+                max_crypto_output_bytes: self.config.resources.max_crypto_output_bytes,
+            },
         };
         let mut ctx = CoreLibContext {
             heap: &mut self.state.heap,
@@ -12575,6 +12846,15 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 self.unwind_stack.push(ActiveUnwind::Handled(plan));
                 self.resume_unwind(call_stack)
             }
+            ThrowResolution::UnsupportedFilter {
+                frame_index,
+                filter_offset,
+            } => Err(ForgeError::runtime(
+                535,
+                format!(
+                    "unsupported ECMA-335 exception filter (`when`) clause in frame {frame_index} at filter_offset=0x{filter_offset:04X}"
+                ),
+            )),
         }
     }
 
@@ -18873,6 +19153,7 @@ impl LinqDriverHost for EngineLinqHost<'_, '_> {
 
 enum StepOutcome {
     Continue,
+    CollectGarbage,
     Returned(Option<Value>),
     Block(BlockingAction),
     SpawnThread {
@@ -19072,6 +19353,18 @@ fn compile_method_body(
         *p = types.canonicalize_element_type(asm_idx, p, metadatas)?;
     }
     let body = metadata.method_body(pe, row.rva)?;
+    for clause in &body.exception_clauses {
+        if let forge_metadata::ExceptionClauseKind::Filter { filter_offset } = clause.kind {
+            return Err(ForgeError::runtime(
+                535,
+                format!(
+                    "unsupported ECMA-335 exception filter (`when`) clause in method {} at filter_offset=0x{filter_offset:04X}",
+                    row.name
+                ),
+            )
+            .with_context(format!("token={scoped_token}")));
+        }
+    }
     let decoded = CilDecoder::decode_all(body.code)?;
 
     let mut offset_to_index = BTreeMap::new();
@@ -19227,9 +19520,16 @@ struct InterpreterCoreHost<'a> {
     thread_objects: &'a HashMap<ManagedThreadId, GcRef>,
     pinned_worker_roots: &'a HashMap<ManagedThreadId, Vec<GcRef>>,
     uncaught_thread_exceptions: &'a [GcRef],
-    active_worker_threads: usize,
+    threads: &'a ThreadRegistry,
+    thread_id: ManagedThreadId,
     unwind_stack: &'a [ActiveUnwind],
+    unhandled_exception: Option<GcRef>,
     pending_continuations: &'a HashMap<GcRef, Vec<PendingContinuation>>,
+    when_any_waiters: &'a HashMap<GcRef, Vec<GcRef>>,
+    activity_listeners: &'a [GcRef],
+    current_activities: &'a HashMap<ManagedThreadId, Option<GcRef>>,
+    lazy_owners: &'a HashMap<GcRef, ManagedThreadId>,
+    resource_limits: CoreLibResourceLimits,
 }
 
 impl CoreLibHost for InterpreterCoreHost<'_> {
@@ -19347,21 +19647,47 @@ impl CoreLibHost for InterpreterCoreHost<'_> {
     }
 
     fn maybe_collect_garbage(&mut self, heap: &mut GcHeap, extra_roots: &[GcRef]) -> Result<()> {
-        if self.active_worker_threads > 0 || !heap.should_collect() {
+        struct ImmediateGcGuard<'t> {
+            threads: &'t ThreadRegistry,
+            tid: ManagedThreadId,
+        }
+        impl Drop for ImmediateGcGuard<'_> {
+            fn drop(&mut self) {
+                self.threads.gc_safepoint().finish_gc(self.tid);
+            }
+        }
+        if !heap.should_collect() {
             return Ok(());
         }
-        let mut roots = Vec::new();
+        let Some(mut roots) = self
+            .threads
+            .gc_safepoint()
+            .try_begin_immediate_gc(self.thread_id)
+        else {
+            return Ok(());
+        };
+        let _guard = ImmediateGcGuard {
+            threads: self.threads,
+            tid: self.thread_id,
+        };
         for frame in self.call_stack.iter() {
             frame.collect_roots(&mut roots);
         }
         for plan in self.unwind_stack {
             roots.push(plan.exception_ref());
         }
+        if let Some(ex) = self.unhandled_exception {
+            roots.push(ex);
+        }
         for (&task_ref, conts) in self.pending_continuations {
             roots.push(task_ref);
             for c in conts {
                 roots.push(c.state_machine);
             }
+        }
+        for (&task_ref, waiters) in self.when_any_waiters {
+            roots.push(task_ref);
+            roots.extend(waiters.iter().copied());
         }
         self.statics.collect_roots(&mut roots);
         roots.extend(self.interned_strings.values().copied());
@@ -19375,6 +19701,11 @@ impl CoreLibHost for InterpreterCoreHost<'_> {
         for pinned in self.pinned_worker_roots.values() {
             roots.extend(pinned.iter().copied());
         }
+        roots.extend(self.activity_listeners.iter().copied());
+        for act in self.current_activities.values().flatten() {
+            roots.push(*act);
+        }
+        roots.extend(self.lazy_owners.keys().copied());
         roots.extend_from_slice(extra_roots);
         let _ = heap.collect(&roots)?;
         Ok(())
@@ -19420,6 +19751,10 @@ impl CoreLibHost for InterpreterCoreHost<'_> {
         } else {
             self.current_assembly_index()
         }
+    }
+
+    fn resource_limits(&self) -> CoreLibResourceLimits {
+        self.resource_limits
     }
 }
 

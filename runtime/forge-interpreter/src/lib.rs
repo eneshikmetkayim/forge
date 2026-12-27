@@ -65,8 +65,10 @@ mod threading;
 mod tests;
 
 pub use config::{
-    DEFAULT_GC_COLLECTION_THRESHOLD, DEFAULT_MAX_CALL_DEPTH, DEFAULT_MAX_HEAP_OBJECTS,
-    DEFAULT_MAX_STEPS, ExecutionConfig,
+    DEFAULT_GC_COLLECTION_THRESHOLD, DEFAULT_MAX_ARRAY_ELEMENTS, DEFAULT_MAX_CALL_DEPTH,
+    DEFAULT_MAX_CRYPTO_OUTPUT_BYTES, DEFAULT_MAX_HEAP_BYTES, DEFAULT_MAX_HEAP_OBJECTS,
+    DEFAULT_MAX_STEPS, DEFAULT_MAX_TEMP_ALLOC_BYTES, ExecutionConfig, PInvokePolicy,
+    RuntimeResourcePolicy,
 };
 pub use engine::{Interpreter, MethodExecutionResult};
 pub use forge_cts::{StaticStorage, TypeTable};

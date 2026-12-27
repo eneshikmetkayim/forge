@@ -5309,3 +5309,70 @@ fn phase28b_x64_byte_indexed_rex_encodings_and_u8_jit_bce_traps() -> Result<()> 
     }
     Ok(())
 }
+
+#[test]
+fn security_audit_f05_jit_step_budget_stops_infinite_loop_in_tier1_and_tier2() -> Result<()> {
+    use forge_cts::StaticStorage;
+    use forge_gc::{GcHeap, GcPolicy};
+    use forge_ir::JitFaultKind;
+
+    use crate::{JitRuntimeContext, OptLevel};
+
+    // Construct an infinite loop IR function with a back-edge SafepointPoll:
+    //   bb0: br bb1
+    //   bb1: safepoint_poll; br bb1
+    let func = IrFunction {
+        name: String::from("InfiniteLoop"),
+        params: Vec::new(),
+        return_type: Some(IrType::I32),
+        locals: Vec::new(),
+        value_types: Vec::new(),
+        blocks: vec![
+            BasicBlock {
+                id: BlockId(0),
+                il_start_offset: 0,
+                instructions: Vec::new(),
+                terminator: Terminator::Br { target: BlockId(1) },
+            },
+            BasicBlock {
+                id: BlockId(1),
+                il_start_offset: 2,
+                instructions: vec![IrInst::SafepointPoll {
+                    id: SafepointId(0),
+                    live_gc_slots: Vec::new(),
+                }],
+                terminator: Terminator::Br { target: BlockId(1) },
+            },
+        ],
+        safepoints: vec![SafepointMetadata {
+            id: SafepointId(0),
+            block: BlockId(1),
+            il_offset: 2,
+            live_gc_slots: Vec::new(),
+        }],
+    };
+
+    for level in [OptLevel::Tier1Baseline, OptLevel::Tier2Optimizing] {
+        let mut engine = JitExecutionEngine::new();
+        let (compiled, _) = engine.compile_ir_function_with_level(&func, level)?;
+        let mut heap = GcHeap::new(GcPolicy::default());
+        let mut statics = StaticStorage::default();
+        let mut ctx =
+            JitRuntimeContext::new(&mut heap, &mut statics, &[], &[]).with_step_budget(250, 250);
+        let Err(err) = compiled.invoke_with_context(&[], &mut ctx) else {
+            return Err(ForgeError::runtime(
+                590,
+                "infinite JIT loop must terminate via max_steps budget",
+            ));
+        };
+        assert_eq!(
+            err.code().number(),
+            518,
+            "unexpected error for {level:?}: {err}"
+        );
+        assert_eq!(ctx.fault(), JitFaultKind::StepBudgetExceeded);
+        assert!(ctx.budget_exhausted());
+        assert_eq!(ctx.steps_consumed(), 250);
+    }
+    Ok(())
+}

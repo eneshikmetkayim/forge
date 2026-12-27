@@ -524,6 +524,148 @@ impl CryptoHashKind {
     }
 }
 
+/// Fallible helper reserving a zero-initialized temporary byte buffer strictly within
+/// `max_bytes` using [`Vec::try_reserve_exact`] (`F-12`).
+fn try_alloc_zeroed_bytes(
+    len: usize,
+    max_bytes: usize,
+    op: &str,
+) -> core::result::Result<Vec<u8>, CoreLibOutcome> {
+    if len > max_bytes {
+        return Err(CoreLibOutcome::throw_with_message(
+            BuiltInExceptionKind::OutOfMemoryException,
+            format!("{op}: requested {len} bytes exceeds configured limit ({max_bytes} bytes)."),
+        ));
+    }
+    let mut buf = Vec::new();
+    if buf.try_reserve_exact(len).is_err() {
+        return Err(CoreLibOutcome::throw_with_message(
+            BuiltInExceptionKind::OutOfMemoryException,
+            format!("{op}: failed to reserve {len} bytes."),
+        ));
+    }
+    buf.resize(len, 0u8);
+    Ok(buf)
+}
+
+/// Fallible helper reserving a typed temporary `Vec<T>` strictly within both element-count
+/// and byte-count limits using [`Vec::try_reserve_exact`] (`F-12`).
+fn try_reserve_temp_vec<T>(
+    len: usize,
+    max_elements: usize,
+    max_temp_bytes: usize,
+    op: &str,
+) -> core::result::Result<Vec<T>, CoreLibOutcome> {
+    if len > max_elements {
+        return Err(CoreLibOutcome::throw_with_message(
+            BuiltInExceptionKind::OutOfMemoryException,
+            format!(
+                "{op}: requested {len} elements exceeds configured limit ({max_elements} elements)."
+            ),
+        ));
+    }
+    let Some(byte_len) = len.checked_mul(size_of::<T>()) else {
+        return Err(CoreLibOutcome::throw_with_message(
+            BuiltInExceptionKind::OutOfMemoryException,
+            format!("{op}: requested byte size overflows platform usize."),
+        ));
+    };
+    if byte_len > max_temp_bytes {
+        return Err(CoreLibOutcome::throw_with_message(
+            BuiltInExceptionKind::OutOfMemoryException,
+            format!(
+                "{op}: requested temporary buffer of {byte_len} bytes exceeds configured limit ({max_temp_bytes} bytes)."
+            ),
+        ));
+    }
+    let mut buf = Vec::new();
+    if buf.try_reserve_exact(len).is_err() {
+        return Err(CoreLibOutcome::throw_with_message(
+            BuiltInExceptionKind::OutOfMemoryException,
+            format!("{op}: failed to reserve temporary buffer for {len} elements."),
+        ));
+    }
+    Ok(buf)
+}
+
+/// Validates a cryptographic output byte length against configured limits (`F-12`).
+fn validate_crypto_output_len(
+    ctx: &CoreLibContext<'_>,
+    len: usize,
+    op: &str,
+) -> core::result::Result<(), CoreLibOutcome> {
+    let limits = ctx.resource_limits();
+    let effective_max = limits
+        .max_crypto_output_bytes
+        .min(limits.max_temp_alloc_bytes)
+        .min(limits.max_array_elements);
+    if len > effective_max {
+        return Err(CoreLibOutcome::throw_with_message(
+            BuiltInExceptionKind::OutOfMemoryException,
+            format!(
+                "{op}: requested {len} bytes exceeds configured cryptographic output limit ({effective_max} bytes)."
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Fallible PBKDF2 derivation using [`Vec::try_reserve_exact`] (`F-12`).
+fn try_pbkdf2(
+    alg: CryptoHashKind,
+    password: &[u8],
+    salt: &[u8],
+    iterations: u32,
+    output_len: usize,
+) -> core::result::Result<Vec<u8>, CoreLibOutcome> {
+    if output_len == 0 {
+        return Ok(Vec::new());
+    }
+    let h_len = alg.hash_len();
+    let block_count = output_len.div_ceil(h_len);
+    let mut out = Vec::new();
+    if out.try_reserve_exact(output_len).is_err() {
+        return Err(CoreLibOutcome::throw_with_message(
+            BuiltInExceptionKind::OutOfMemoryException,
+            format!("PBKDF2: failed to reserve {output_len} output bytes."),
+        ));
+    }
+    let mut salt_block = Vec::new();
+    let Some(salt_cap) = salt.len().checked_add(4) else {
+        return Err(CoreLibOutcome::throw_with_message(
+            BuiltInExceptionKind::OutOfMemoryException,
+            "PBKDF2: salt buffer length overflow.",
+        ));
+    };
+    if salt_block.try_reserve_exact(salt_cap).is_err() {
+        return Err(CoreLibOutcome::throw_with_message(
+            BuiltInExceptionKind::OutOfMemoryException,
+            "PBKDF2: failed to reserve salt scratch buffer.",
+        ));
+    }
+    salt_block.extend_from_slice(salt);
+    salt_block.extend_from_slice(&[0u8; 4]);
+
+    for block_idx in 1..=block_count {
+        #[allow(clippy::cast_possible_truncation)]
+        let be = (block_idx as u32).to_be_bytes();
+        let salt_len = salt.len();
+        salt_block[salt_len..salt_len + 4].copy_from_slice(&be);
+
+        let mut u = alg.hmac(password, &salt_block);
+        let mut t = u.clone();
+        for _ in 1..iterations {
+            u = alg.hmac(password, &u);
+            for (ti, &ui) in t.iter_mut().zip(u.iter()) {
+                *ti ^= ui;
+            }
+        }
+        let take = (output_len - out.len()).min(h_len);
+        out.extend_from_slice(&t[..take]);
+    }
+    Ok(out)
+}
+
 /// Derives a key using RFC 2898 PBKDF2-HMAC with `alg` (`SHA256`, `SHA384`, or `SHA512`).
 pub fn pbkdf2(
     alg: CryptoHashKind,
@@ -590,9 +732,21 @@ pub fn hkdf_expand(
     }
     let info_bytes = info.unwrap_or(&[]);
     let n = output_len.div_ceil(h_len);
-    let mut okm = Vec::with_capacity(output_len);
+    let mut okm = Vec::new();
+    if okm.try_reserve_exact(output_len).is_err() {
+        return Err(BuiltInExceptionKind::OutOfMemoryException);
+    }
     let mut prev: Vec<u8> = Vec::new();
-    let mut buf = Vec::with_capacity(h_len + info_bytes.len() + 1);
+    let mut buf = Vec::new();
+    let Some(buf_cap) = h_len
+        .checked_add(info_bytes.len())
+        .and_then(|v| v.checked_add(1))
+    else {
+        return Err(BuiltInExceptionKind::OutOfMemoryException);
+    };
+    if buf.try_reserve_exact(buf_cap).is_err() {
+        return Err(BuiltInExceptionKind::OutOfMemoryException);
+    }
 
     for i in 1..=n {
         buf.clear();
@@ -1876,19 +2030,22 @@ pub(crate) fn dispatch_rfc2898_static(
                     "Non-negative number required. (Parameter 'outputLength')",
                 ));
             }
+            let out_len = usize::try_from(output_len).unwrap_or(0);
+            if let Err(outcome) =
+                validate_crypto_output_len(ctx, out_len, "Rfc2898DeriveBytes.Pbkdf2")
+            {
+                return Ok(outcome);
+            }
             let alg = match resolve_crypto_hash_arg(ctx, alg_val)? {
                 Ok(a) => a,
                 Err(outcome) => return Ok(outcome),
             };
             let pw = read_byte_array(ctx, pw_ref)?;
             let salt = read_byte_array(ctx, salt_ref)?;
-            let derived = pbkdf2(
-                alg,
-                &pw,
-                &salt,
-                iterations.cast_unsigned(),
-                usize::try_from(output_len).unwrap_or(0),
-            );
+            let derived = match try_pbkdf2(alg, &pw, &salt, iterations.cast_unsigned(), out_len) {
+                Ok(buf) => buf,
+                Err(outcome) => return Ok(outcome),
+            };
             let out_ref = alloc_byte_array(ctx, &derived, &roots)?;
             Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
                 out_ref,
@@ -1929,19 +2086,22 @@ pub(crate) fn dispatch_rfc2898_static(
                     "Non-negative number required. (Parameter 'outputLength')",
                 ));
             }
+            let out_len = usize::try_from(output_len).unwrap_or(0);
+            if let Err(outcome) =
+                validate_crypto_output_len(ctx, out_len, "Rfc2898DeriveBytes.Pbkdf2")
+            {
+                return Ok(outcome);
+            }
             let alg = match resolve_crypto_hash_arg(ctx, alg_val)? {
                 Ok(a) => a,
                 Err(outcome) => return Ok(outcome),
             };
             let pw = ctx.heap.get_string(pw_ref)?.as_bytes().to_vec();
             let salt = read_byte_array(ctx, salt_ref)?;
-            let derived = pbkdf2(
-                alg,
-                &pw,
-                &salt,
-                iterations.cast_unsigned(),
-                usize::try_from(output_len).unwrap_or(0),
-            );
+            let derived = match try_pbkdf2(alg, &pw, &salt, iterations.cast_unsigned(), out_len) {
+                Ok(buf) => buf,
+                Err(outcome) => return Ok(outcome),
+            };
             let out_ref = alloc_byte_array(ctx, &derived, &roots)?;
             Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
                 out_ref,
@@ -1963,14 +2123,22 @@ pub(crate) fn dispatch_rfc2898_static(
             let alg_val = require_arg(args, 3)?;
             let output_len = require_arg(args, 4)?.expect_i32("Pbkdf2 outputLength")?;
             if iterations <= 0 {
-                return Ok(CoreLibOutcome::throw(
+                return Ok(CoreLibOutcome::throw_with_message(
                     BuiltInExceptionKind::ArgumentOutOfRangeException,
+                    "Positive number required. (Parameter 'iterations')",
                 ));
             }
             if output_len < 0 {
-                return Ok(CoreLibOutcome::throw(
+                return Ok(CoreLibOutcome::throw_with_message(
                     BuiltInExceptionKind::ArgumentOutOfRangeException,
+                    "Non-negative number required. (Parameter 'outputLength')",
                 ));
+            }
+            let out_len = usize::try_from(output_len).unwrap_or(0);
+            if let Err(outcome) =
+                validate_crypto_output_len(ctx, out_len, "Rfc2898DeriveBytes.Pbkdf2")
+            {
+                return Ok(outcome);
             }
             let alg = match resolve_crypto_hash_arg(ctx, alg_val)? {
                 Ok(a) => a,
@@ -1982,13 +2150,10 @@ pub(crate) fn dispatch_rfc2898_static(
                 read_span_bytes(ctx, pw_arg)?
             };
             let salt = read_span_bytes(ctx, salt_arg)?;
-            let derived = pbkdf2(
-                alg,
-                &pw,
-                &salt,
-                iterations.cast_unsigned(),
-                usize::try_from(output_len).unwrap_or(0),
-            );
+            let derived = match try_pbkdf2(alg, &pw, &salt, iterations.cast_unsigned(), out_len) {
+                Ok(buf) => buf,
+                Err(outcome) => return Ok(outcome),
+            };
             let out_ref = alloc_byte_array(ctx, &derived, &roots)?;
             Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
                 out_ref,
@@ -2025,7 +2190,15 @@ pub(crate) fn dispatch_rfc2898_static(
             };
             let salt = read_span_bytes(ctx, salt_arg)?;
             let dest_len = span_length(ctx, dest_arg)?;
-            let derived = pbkdf2(alg, &pw, &salt, iterations.cast_unsigned(), dest_len);
+            if let Err(outcome) =
+                validate_crypto_output_len(ctx, dest_len, "Rfc2898DeriveBytes.Pbkdf2")
+            {
+                return Ok(outcome);
+            }
+            let derived = match try_pbkdf2(alg, &pw, &salt, iterations.cast_unsigned(), dest_len) {
+                Ok(buf) => buf,
+                Err(outcome) => return Ok(outcome),
+            };
             write_span_bytes(ctx, dest_arg, &derived)?;
             Ok(CoreLibOutcome::Returned(None))
         }
@@ -2134,6 +2307,10 @@ pub(crate) fn dispatch_hkdf_static(
                     BuiltInExceptionKind::ArgumentOutOfRangeException,
                 ));
             }
+            let out_len = usize::try_from(output_len).unwrap_or(0);
+            if let Err(outcome) = validate_crypto_output_len(ctx, out_len, "HKDF.Expand") {
+                return Ok(outcome);
+            }
             let prk = read_byte_array(ctx, prk_ref)?;
             let info = match require_arg(args, 3)? {
                 CoreValue::Null => None,
@@ -2145,12 +2322,7 @@ pub(crate) fn dispatch_hkdf_static(
                     ));
                 }
             };
-            match hkdf_expand(
-                alg,
-                &prk,
-                usize::try_from(output_len).unwrap_or(0),
-                info.as_deref(),
-            ) {
+            match hkdf_expand(alg, &prk, out_len, info.as_deref()) {
                 Ok(okm) => {
                     let out_ref = alloc_byte_array(ctx, &okm, &roots)?;
                     Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
@@ -2177,6 +2349,9 @@ pub(crate) fn dispatch_hkdf_static(
             let prk = read_span_bytes(ctx, require_arg(args, 1)?)?;
             let out_arg = require_arg(args, 2)?;
             let out_len = span_length(ctx, out_arg)?;
+            if let Err(outcome) = validate_crypto_output_len(ctx, out_len, "HKDF.Expand") {
+                return Ok(outcome);
+            }
             let info = read_span_bytes(ctx, require_arg(args, 3)?)?;
             match hkdf_expand(alg, &prk, out_len, Some(&info)) {
                 Ok(okm) => {
@@ -2213,6 +2388,10 @@ pub(crate) fn dispatch_hkdf_static(
                     BuiltInExceptionKind::ArgumentOutOfRangeException,
                 ));
             }
+            let out_len = usize::try_from(output_len).unwrap_or(0);
+            if let Err(outcome) = validate_crypto_output_len(ctx, out_len, "HKDF.DeriveKey") {
+                return Ok(outcome);
+            }
             let ikm = read_byte_array(ctx, ikm_ref)?;
             let salt = match require_arg(args, 3)? {
                 CoreValue::Null => None,
@@ -2234,13 +2413,7 @@ pub(crate) fn dispatch_hkdf_static(
                     ));
                 }
             };
-            match hkdf_derive_key(
-                alg,
-                &ikm,
-                usize::try_from(output_len).unwrap_or(0),
-                salt.as_deref(),
-                info.as_deref(),
-            ) {
+            match hkdf_derive_key(alg, &ikm, out_len, salt.as_deref(), info.as_deref()) {
                 Ok(okm) => {
                     let out_ref = alloc_byte_array(ctx, &okm, &roots)?;
                     Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
@@ -2268,6 +2441,9 @@ pub(crate) fn dispatch_hkdf_static(
             let ikm = read_span_bytes(ctx, require_arg(args, 1)?)?;
             let out_arg = require_arg(args, 2)?;
             let out_len = span_length(ctx, out_arg)?;
+            if let Err(outcome) = validate_crypto_output_len(ctx, out_len, "HKDF.DeriveKey") {
+                return Ok(outcome);
+            }
             let salt = read_span_bytes(ctx, require_arg(args, 3)?)?;
             let info = read_span_bytes(ctx, require_arg(args, 4)?)?;
             match hkdf_derive_key(alg, &ikm, out_len, Some(&salt), Some(&info)) {
@@ -2322,7 +2498,16 @@ pub(crate) fn dispatch_rng_static(
                     BuiltInExceptionKind::ArgumentOutOfRangeException,
                 ));
             };
-            let mut bytes = vec![0u8; len];
+            let limits = ctx.resource_limits();
+            let max_bytes = limits
+                .max_crypto_output_bytes
+                .min(limits.max_temp_alloc_bytes)
+                .min(limits.max_array_elements);
+            let mut bytes =
+                match try_alloc_zeroed_bytes(len, max_bytes, "RandomNumberGenerator.GetBytes") {
+                    Ok(buf) => buf,
+                    Err(outcome) => return Ok(outcome),
+                };
             fill_secure_random_bytes(&mut bytes);
             let arr_ref = alloc_byte_array(ctx, &bytes, &roots)?;
             Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
@@ -2332,7 +2517,15 @@ pub(crate) fn dispatch_rng_static(
         ("Fill", [ElementType::GenericInst { .. }]) => {
             let span_arg = require_arg(args, 0)?;
             let len = span_length(ctx, span_arg)?;
-            let mut bytes = vec![0u8; len];
+            let limits = ctx.resource_limits();
+            let max_bytes = limits
+                .max_crypto_output_bytes
+                .min(limits.max_temp_alloc_bytes);
+            let mut bytes =
+                match try_alloc_zeroed_bytes(len, max_bytes, "RandomNumberGenerator.Fill") {
+                    Ok(buf) => buf,
+                    Err(outcome) => return Ok(outcome),
+                };
             fill_secure_random_bytes(&mut bytes);
             write_span_bytes(ctx, span_arg, &bytes)?;
             Ok(CoreLibOutcome::Returned(None))
@@ -2346,6 +2539,7 @@ pub(crate) fn dispatch_rng_static(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) fn dispatch_rng_instance(
     ctx: &mut CoreLibContext<'_>,
     method_name: &str,
@@ -2386,7 +2580,15 @@ pub(crate) fn dispatch_rng_instance(
                 ));
             };
             let (_, len) = ctx.heap.array_info(arr_ref)?;
-            let mut bytes = vec![0u8; len];
+            let limits = ctx.resource_limits();
+            let max_bytes = limits
+                .max_crypto_output_bytes
+                .min(limits.max_temp_alloc_bytes);
+            let mut bytes =
+                match try_alloc_zeroed_bytes(len, max_bytes, "RandomNumberGenerator.GetBytes") {
+                    Ok(buf) => buf,
+                    Err(outcome) => return Ok(outcome),
+                };
             fill_secure_random_bytes(&mut bytes);
             for (i, &b) in bytes.iter().enumerate() {
                 ctx.heap
@@ -2420,7 +2622,15 @@ pub(crate) fn dispatch_rng_instance(
                     BuiltInExceptionKind::ArgumentException,
                 ));
             }
-            let mut bytes = vec![0u8; cnt];
+            let limits = ctx.resource_limits();
+            let max_bytes = limits
+                .max_crypto_output_bytes
+                .min(limits.max_temp_alloc_bytes);
+            let mut bytes =
+                match try_alloc_zeroed_bytes(cnt, max_bytes, "RandomNumberGenerator.GetBytes") {
+                    Ok(buf) => buf,
+                    Err(outcome) => return Ok(outcome),
+                };
             fill_secure_random_bytes(&mut bytes);
             for (i, &b) in bytes.iter().enumerate() {
                 ctx.heap
@@ -2431,7 +2641,15 @@ pub(crate) fn dispatch_rng_instance(
         ("GetBytes", [ElementType::GenericInst { .. }]) => {
             let span_arg = require_arg(args, 0)?;
             let len = span_length(ctx, span_arg)?;
-            let mut bytes = vec![0u8; len];
+            let limits = ctx.resource_limits();
+            let max_bytes = limits
+                .max_crypto_output_bytes
+                .min(limits.max_temp_alloc_bytes);
+            let mut bytes =
+                match try_alloc_zeroed_bytes(len, max_bytes, "RandomNumberGenerator.GetBytes") {
+                    Ok(buf) => buf,
+                    Err(outcome) => return Ok(outcome),
+                };
             fill_secure_random_bytes(&mut bytes);
             write_span_bytes(ctx, span_arg, &bytes)?;
             Ok(CoreLibOutcome::Returned(None))
@@ -2578,7 +2796,15 @@ pub(crate) fn dispatch_random_instance(
                 ));
             };
             let (_, len) = ctx.heap.array_info(arr_ref)?;
-            let mut bytes = vec![0u8; len];
+            let limits = ctx.resource_limits();
+            let mut bytes = match try_alloc_zeroed_bytes(
+                len,
+                limits.max_temp_alloc_bytes,
+                "Random.NextBytes",
+            ) {
+                Ok(buf) => buf,
+                Err(outcome) => return Ok(outcome),
+            };
             match ctx.heap.get_mut(rand_ref)? {
                 HeapObject::Random { kind } => random_fill_bytes(kind, &mut bytes),
                 other => {
@@ -2597,7 +2823,15 @@ pub(crate) fn dispatch_random_instance(
         ("NextBytes", [ElementType::GenericInst { .. }]) => {
             let span_arg = require_arg(args, 0)?;
             let len = span_length(ctx, span_arg)?;
-            let mut bytes = vec![0u8; len];
+            let limits = ctx.resource_limits();
+            let mut bytes = match try_alloc_zeroed_bytes(
+                len,
+                limits.max_temp_alloc_bytes,
+                "Random.NextBytes",
+            ) {
+                Ok(buf) => buf,
+                Err(outcome) => return Ok(outcome),
+            };
             match ctx.heap.get_mut(rand_ref)? {
                 HeapObject::Random { kind } => random_fill_bytes(kind, &mut bytes),
                 other => {
@@ -2806,12 +3040,29 @@ pub fn dispatch_random_generic_instance(
             let choice_len_i32 = i32::try_from(choice_len).map_err(|_| {
                 ForgeError::runtime(541, "Random.GetItems choices length exceeds i32::MAX")
             })?;
-            let mut choices = Vec::with_capacity(choice_len);
+            let limits = ctx.resource_limits();
+            let mut result = match try_reserve_temp_vec::<ManagedValue>(
+                out_len,
+                limits.max_array_elements,
+                limits.max_temp_alloc_bytes,
+                "Random.GetItems",
+            ) {
+                Ok(buf) => buf,
+                Err(outcome) => return Ok(outcome),
+            };
+            let mut choices = match try_reserve_temp_vec::<ManagedValue>(
+                choice_len,
+                limits.max_array_elements,
+                limits.max_temp_alloc_bytes,
+                "Random.GetItems(choices)",
+            ) {
+                Ok(buf) => buf,
+                Err(outcome) => return Ok(outcome),
+            };
             for i in 0..choice_len {
                 let (_, mv) = ctx.heap.get_array_element(arr_ref, i)?;
                 choices.push(mv);
             }
-            let mut result = Vec::with_capacity(out_len);
             for _ in 0..out_len {
                 let idx_i32 = match ctx.heap.get_mut(rand_ref)? {
                     HeapObject::Random { kind } => random_next_i32_max(kind, choice_len_i32),
@@ -2838,6 +3089,16 @@ pub fn dispatch_random_generic_instance(
                     BuiltInExceptionKind::ArgumentOutOfRangeException,
                 ));
             };
+            let limits = ctx.resource_limits();
+            let mut result = match try_reserve_temp_vec::<ManagedValue>(
+                out_len,
+                limits.max_array_elements,
+                limits.max_temp_alloc_bytes,
+                "Random.GetItems",
+            ) {
+                Ok(buf) => buf,
+                Err(outcome) => return Ok(outcome),
+            };
             let choices = read_span_managed_elements(ctx, require_arg(args, 0)?)?;
             if choices.is_empty() {
                 return Ok(CoreLibOutcome::throw_with_message(
@@ -2848,7 +3109,6 @@ pub fn dispatch_random_generic_instance(
             let choice_len_i32 = i32::try_from(choices.len()).map_err(|_| {
                 ForgeError::runtime(541, "Random.GetItems choices length exceeds i32::MAX")
             })?;
-            let mut result = Vec::with_capacity(out_len);
             for _ in 0..out_len {
                 let idx_i32 = match ctx.heap.get_mut(rand_ref)? {
                     HeapObject::Random { kind } => random_next_i32_max(kind, choice_len_i32),

@@ -2667,7 +2667,14 @@ where
                 }
                 return Ok(());
             }
-            if !epoch.wait_change(observed, deadline) {
+            let mut park_roots = vec![bc_ref];
+            if let ManagedValue::Object(r) = item {
+                park_roots.push(r);
+            }
+            if let Some(cts) = cts_ref {
+                park_roots.push(cts);
+            }
+            if !self.run_parked(&park_roots, || epoch.wait_change(observed, deadline)) {
                 if returns_bool {
                     current_frame_mut(&mut self.call_stack)?.push(Value::I32(0))?;
                 }
@@ -2803,7 +2810,21 @@ where
                     Ok(None) => {}
                 }
             }
-            if self.threads.is_shutdown() || !epoch.wait_change(observed, deadline) {
+            let mut park_roots = vec![bc_ref];
+            if let Some(cts) = cts_ref {
+                park_roots.push(cts);
+            }
+            if let Some(
+                ByRefTarget::Field(r, _)
+                | ByRefTarget::ArrayElem(r, _)
+                | ByRefTarget::StringChar(r, _),
+            ) = out_target
+            {
+                park_roots.push(r);
+            }
+            if self.threads.is_shutdown()
+                || !self.run_parked(&park_roots, || epoch.wait_change(observed, deadline))
+            {
                 if let Some(target) = out_target {
                     let def = default_value_for_element_type(elem_type);
                     let mut state = lock_unpoisoned(&self.shared);
@@ -2907,7 +2928,11 @@ where
                 current_frame_mut(&mut self.call_stack)?.push(Value::I32(0))?;
                 return Ok(());
             }
-            let _ = epoch.wait_change(observed, None);
+            let mut park_roots = vec![enum_ref, bc_ref];
+            if let Some(cts) = cts_ref {
+                park_roots.push(cts);
+            }
+            let _ = self.run_parked(&park_roots, || epoch.wait_change(observed, None));
         }
     }
 }

@@ -210,6 +210,8 @@ pub enum JitFaultKind {
     RuntimeError = 6,
     /// Guarded invalid argument trap (e.g., `Math.Clamp` with `min > max`, `System.ArgumentException`).
     Argument = 7,
+    /// Unified execution step budget (`ExecutionConfig::max_steps`) exhausted inside native JIT code (`F-05`).
+    StepBudgetExceeded = 8,
 }
 
 impl JitFaultKind {
@@ -228,6 +230,7 @@ impl JitFaultKind {
             4 => Self::IndexOutOfRange,
             5 => Self::NegativeArrayLength,
             7 => Self::Argument,
+            8 => Self::StepBudgetExceeded,
             _ => Self::RuntimeError,
         }
     }
@@ -260,6 +263,7 @@ impl JitFaultKind {
             Self::NullReference => Some(540),
             Self::IndexOutOfRange => Some(542),
             Self::Argument => Some(548),
+            Self::StepBudgetExceeded => Some(518),
             Self::RuntimeError => Some(787),
         }
     }
@@ -275,6 +279,7 @@ impl fmt::Display for JitFaultKind {
             Self::IndexOutOfRange => f.write_str("IndexOutOfRange"),
             Self::NegativeArrayLength => f.write_str("NegativeArrayLength"),
             Self::Argument => f.write_str("Argument"),
+            Self::StepBudgetExceeded => f.write_str("StepBudgetExceeded"),
             Self::RuntimeError => f.write_str("RuntimeError"),
         }
     }

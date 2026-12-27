@@ -52,10 +52,12 @@ mod runtime;
 
 pub use assembly::ManagedAssembly;
 pub use forge_interpreter::{
-    ArrayElementKind, BufferedHostIo, DEFAULT_GC_COLLECTION_THRESHOLD, DEFAULT_MAX_CALL_DEPTH,
-    DEFAULT_MAX_HEAP_OBJECTS, DEFAULT_MAX_STEPS, ExecutionConfig, GcCycleReport, GcHeap, GcPolicy,
-    GcRef, GcStats, HeapObject, HostIo, ManagedValue, PLATFORM_NEWLINE, StandardHostIo,
-    StaticStorage, TypeId, TypeTable, Value,
+    ArrayElementKind, BufferedHostIo, DEFAULT_GC_COLLECTION_THRESHOLD, DEFAULT_MAX_ARRAY_ELEMENTS,
+    DEFAULT_MAX_CALL_DEPTH, DEFAULT_MAX_CRYPTO_OUTPUT_BYTES, DEFAULT_MAX_HEAP_BYTES,
+    DEFAULT_MAX_HEAP_OBJECTS, DEFAULT_MAX_STEPS, DEFAULT_MAX_TEMP_ALLOC_BYTES, ExecutionConfig,
+    GcCycleReport, GcHeap, GcPolicy, GcRef, GcStats, HeapObject, HostIo, ManagedValue,
+    PInvokePolicy, PLATFORM_NEWLINE, RuntimeResourcePolicy, StandardHostIo, StaticStorage, TypeId,
+    TypeTable, Value,
 };
 pub use forge_ir::JitEligibility;
 pub use forge_jit::{

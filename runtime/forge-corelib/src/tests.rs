@@ -4310,3 +4310,865 @@ fn phase28b_io_random_hex_lower_and_composite_format_unit_tests() -> Result<()> 
     assert_eq!(ctx.heap.array_info(sampled)?.1, 6);
     Ok(())
 }
+
+#[test]
+fn security_audit_f01_shared_loopback_policy_and_dns_rebinding() {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+    // Valid loopback literals & localhost
+    assert!(crate::resolve_validated_loopback_addrs("127.0.0.1", 8080).is_ok());
+    assert!(crate::resolve_validated_loopback_addrs("127.12.34.56", 8080).is_ok());
+    assert!(crate::resolve_validated_loopback_addrs("::1", 8080).is_ok());
+    assert!(crate::resolve_validated_loopback_addrs("[::1]", 8080).is_ok());
+    let local = crate::resolve_validated_loopback_addrs("localhost", 8080);
+    assert!(local.is_ok(), "localhost must resolve strictly to loopback");
+    if let Ok(addrs) = local {
+        assert_ne!(addrs.len(), 0);
+        assert!(addrs.iter().all(|a| a.ip().is_loopback()));
+    }
+
+    // Non-loopback IPv4 & IPv6 literals rejected BEFORE any socket connect
+    for bad in [
+        "",
+        "   ",
+        "[]",
+        "8.8.8.8",
+        "192.168.1.1",
+        "10.0.0.1",
+        "0.0.0.0",
+        "2001:4860:4860::8888",
+        "[2001:4860:4860::8888]",
+        "::",
+        "fe80::1",
+        "example.com",
+    ] {
+        assert!(
+            crate::resolve_validated_loopback_addrs(bad, 80).is_err(),
+            "expected non-loopback host `{bad}` to be rejected"
+        );
+    }
+
+    // Mixed DNS results (1 loopback + 1 public IP) MUST be rejected in full (DNS-rebinding defense)
+    let mixed_v4 = vec![
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 80),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 80),
+    ];
+    assert!(crate::validate_resolved_loopback_addrs("rebind.local", mixed_v4).is_err());
+
+    let mixed_v6 = vec![
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 443),
+        SocketAddr::new(
+            IpAddr::V6(Ipv6Addr::new(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888)),
+            443,
+        ),
+    ];
+    assert!(crate::validate_resolved_loopback_addrs("rebind6.local", mixed_v6).is_err());
+    assert!(crate::validate_resolved_loopback_addrs("empty.local", Vec::new()).is_err());
+
+    // ClientWebSocket::connect_loopback rejects non-loopback destinations before connect
+    assert!(crate::WsClientConnection::connect_loopback("8.8.8.8", 80, "/").is_err());
+    assert!(crate::WsClientConnection::connect_loopback("2001:4860:4860::8888", 80, "/").is_err());
+    assert!(crate::WsClientConnection::connect_loopback("192.168.1.1", 80, "/").is_err());
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn security_audit_f12_and_f13_crypto_bounds_and_pbkdf2_zero_len() -> Result<()> {
+    let mut heap = GcHeap::new(GcPolicy::default());
+    let types = TypeTable::builtin_only();
+    let monitors = MonitorTable::new();
+    let mut host = TestHost::new(4);
+    let mut ctx = CoreLibContext {
+        heap: &mut heap,
+        types: &types,
+        monitors: &monitors,
+        thread_id: ManagedThreadId::MAIN,
+        host: &mut host,
+    };
+
+    // 1. Random.GetItems<int>(int[], int) & (ReadOnlySpan<int>, int) adversarial sizes
+    let CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(rng))) = dispatch_newobj(
+        &mut ctx,
+        "System",
+        "Random",
+        &sig(true, vec![ElementType::I4], ElementType::Void),
+        &[CoreValue::I32(42)],
+    )?
+    else {
+        return Err(ForgeError::runtime(590, "expected Random"));
+    };
+    let choices = ctx.heap.alloc_array_with_elements(
+        ArrayElementKind::I32,
+        vec![ManagedValue::I32(1), ManagedValue::I32(2)],
+    )?;
+    for adversarial in [i32::MAX, 100_000_000, 4_194_305, 1_500_000] {
+        let out = crate::dispatch_random_generic_instance(
+            &mut ctx,
+            ArrayElementKind::I32,
+            "GetItems",
+            &sig(
+                true,
+                vec![
+                    ElementType::SzArray(Box::new(ElementType::I4)),
+                    ElementType::I4,
+                ],
+                ElementType::SzArray(Box::new(ElementType::I4)),
+            ),
+            CoreValue::ObjectRef(rng),
+            &[CoreValue::ObjectRef(choices), CoreValue::I32(adversarial)],
+        )?;
+        assert!(
+            matches!(
+                out,
+                CoreLibOutcome::Thrown {
+                    kind: BuiltInExceptionKind::OutOfMemoryException,
+                    ..
+                }
+            ),
+            "expected OutOfMemoryException for Random.GetItems({adversarial}), got {out:?}"
+        );
+    }
+
+    let ro_span = ctx.heap.alloc_span(
+        TypeId::READONLY_SPAN_OF_T,
+        true,
+        ArrayElementKind::I32,
+        forge_gc::SpanBacking::Array(choices),
+        0,
+        2,
+    )?;
+    let span_sig = sig(
+        true,
+        vec![
+            ElementType::GenericInst {
+                is_value_type: true,
+                generic_type: MetadataToken::from_raw(0),
+                type_args: vec![ElementType::I4],
+            },
+            ElementType::I4,
+        ],
+        ElementType::SzArray(Box::new(ElementType::I4)),
+    );
+    for adversarial in [i32::MAX, 100_000_000] {
+        let out = crate::dispatch_random_generic_instance(
+            &mut ctx,
+            ArrayElementKind::I32,
+            "GetItems",
+            &span_sig,
+            CoreValue::ObjectRef(rng),
+            &[CoreValue::ObjectRef(ro_span), CoreValue::I32(adversarial)],
+        )?;
+        assert!(matches!(
+            out,
+            CoreLibOutcome::Thrown {
+                kind: BuiltInExceptionKind::OutOfMemoryException,
+                ..
+            }
+        ));
+    }
+    assert!(matches!(
+        crate::dispatch_random_generic_instance(
+            &mut ctx,
+            ArrayElementKind::I32,
+            "GetItems",
+            &span_sig,
+            CoreValue::ObjectRef(rng),
+            &[CoreValue::ObjectRef(ro_span), CoreValue::I32(-1)],
+        )?,
+        CoreLibOutcome::Thrown {
+            kind: BuiltInExceptionKind::ArgumentOutOfRangeException,
+            ..
+        }
+    ));
+
+    // 2. RandomNumberGenerator.GetBytes(int) adversarial sizes + exact 1 MiB boundary
+    let rng_get_bytes_sig = sig(
+        false,
+        vec![ElementType::I4],
+        ElementType::SzArray(Box::new(ElementType::U1)),
+    );
+    for adversarial in [i32::MAX, 100_000_000, 1_048_577] {
+        let out = dispatch_static_method(
+            &mut ctx,
+            "System.Security.Cryptography",
+            "RandomNumberGenerator",
+            "GetBytes",
+            &rng_get_bytes_sig,
+            &[CoreValue::I32(adversarial)],
+        )?;
+        assert!(
+            matches!(
+                out,
+                CoreLibOutcome::Thrown {
+                    kind: BuiltInExceptionKind::OutOfMemoryException,
+                    ..
+                }
+            ),
+            "expected OutOfMemoryException for RNG.GetBytes({adversarial}), got {out:?}"
+        );
+    }
+    assert!(matches!(
+        dispatch_static_method(
+            &mut ctx,
+            "System.Security.Cryptography",
+            "RandomNumberGenerator",
+            "GetBytes",
+            &rng_get_bytes_sig,
+            &[CoreValue::I32(-1)],
+        )?,
+        CoreLibOutcome::Thrown {
+            kind: BuiltInExceptionKind::ArgumentOutOfRangeException,
+            ..
+        }
+    ));
+    let exact_1mib = dispatch_static_method(
+        &mut ctx,
+        "System.Security.Cryptography",
+        "RandomNumberGenerator",
+        "GetBytes",
+        &rng_get_bytes_sig,
+        &[CoreValue::I32(1_048_576)],
+    )?;
+    assert!(matches!(
+        exact_1mib,
+        CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(_)))
+    ));
+
+    // 3. F-13: Match real .NET 10.0.405 oracle behavior for static Rfc2898DeriveBytes.Pbkdf2:
+    //    - outputLength < 0 throws ArgumentOutOfRangeException across byte[], string, ReadOnlySpan<byte>
+    //    - outputLength == 0 returns an empty byte[0] (Array.Empty<byte>()) across all 3 overloads
+    let sha256_str = ctx.heap.alloc_string("SHA256")?;
+    let sha256_name = ctx.heap.alloc_instance(
+        TypeId::HASH_ALGORITHM_NAME,
+        vec![ManagedValue::Object(sha256_str)],
+    )?;
+    let pw_bytes = ctx.heap.alloc_array_with_storage(
+        ArrayElementKind::U8,
+        forge_gc::ArrayStorage::U8(b"password".to_vec()),
+    )?;
+    let salt_bytes = ctx.heap.alloc_array_with_storage(
+        ArrayElementKind::U8,
+        forge_gc::ArrayStorage::U8(b"salt".to_vec()),
+    )?;
+    let pw_str = ctx.heap.alloc_string("password")?;
+    let pw_span = ctx.heap.alloc_span(
+        TypeId::READONLY_SPAN_OF_T,
+        true,
+        ArrayElementKind::U8,
+        forge_gc::SpanBacking::Array(pw_bytes),
+        0,
+        8,
+    )?;
+    let salt_span = ctx.heap.alloc_span(
+        TypeId::READONLY_SPAN_OF_T,
+        true,
+        ArrayElementKind::U8,
+        forge_gc::SpanBacking::Array(salt_bytes),
+        0,
+        4,
+    )?;
+
+    let pbkdf2_bytes_sig = sig(
+        false,
+        vec![
+            ElementType::SzArray(Box::new(ElementType::U1)),
+            ElementType::SzArray(Box::new(ElementType::U1)),
+            ElementType::I4,
+            ElementType::ValueType(MetadataToken::from_raw(0)),
+            ElementType::I4,
+        ],
+        ElementType::SzArray(Box::new(ElementType::U1)),
+    );
+    let pbkdf2_str_sig = sig(
+        false,
+        vec![
+            ElementType::String,
+            ElementType::SzArray(Box::new(ElementType::U1)),
+            ElementType::I4,
+            ElementType::ValueType(MetadataToken::from_raw(0)),
+            ElementType::I4,
+        ],
+        ElementType::SzArray(Box::new(ElementType::U1)),
+    );
+    let pbkdf2_span_sig = sig(
+        false,
+        vec![
+            ElementType::GenericInst {
+                is_value_type: true,
+                generic_type: MetadataToken::from_raw(0),
+                type_args: vec![ElementType::U1],
+            },
+            ElementType::GenericInst {
+                is_value_type: true,
+                generic_type: MetadataToken::from_raw(0),
+                type_args: vec![ElementType::U1],
+            },
+            ElementType::I4,
+            ElementType::ValueType(MetadataToken::from_raw(0)),
+            ElementType::I4,
+        ],
+        ElementType::SzArray(Box::new(ElementType::U1)),
+    );
+
+    // Negative outputLength (-1, i32::MIN) throws ArgumentOutOfRangeException across all 3 overloads
+    for neg_len in [-1, i32::MIN] {
+        for (overload_sig, args) in [
+            (
+                &pbkdf2_bytes_sig,
+                [
+                    CoreValue::ObjectRef(pw_bytes),
+                    CoreValue::ObjectRef(salt_bytes),
+                    CoreValue::I32(10),
+                    CoreValue::ObjectRef(sha256_name),
+                    CoreValue::I32(neg_len),
+                ],
+            ),
+            (
+                &pbkdf2_str_sig,
+                [
+                    CoreValue::ObjectRef(pw_str),
+                    CoreValue::ObjectRef(salt_bytes),
+                    CoreValue::I32(10),
+                    CoreValue::ObjectRef(sha256_name),
+                    CoreValue::I32(neg_len),
+                ],
+            ),
+            (
+                &pbkdf2_span_sig,
+                [
+                    CoreValue::ObjectRef(pw_span),
+                    CoreValue::ObjectRef(salt_span),
+                    CoreValue::I32(10),
+                    CoreValue::ObjectRef(sha256_name),
+                    CoreValue::I32(neg_len),
+                ],
+            ),
+        ] {
+            let out = dispatch_static_method(
+                &mut ctx,
+                "System.Security.Cryptography",
+                "Rfc2898DeriveBytes",
+                "Pbkdf2",
+                overload_sig,
+                &args,
+            )?;
+            assert!(
+                matches!(
+                    out,
+                    CoreLibOutcome::Thrown {
+                        kind: BuiltInExceptionKind::ArgumentOutOfRangeException,
+                        ..
+                    }
+                ),
+                "expected ArgumentOutOfRangeException for PBKDF2 outputLength={neg_len}, got {out:?}"
+            );
+        }
+    }
+
+    // Zero outputLength returns empty byte[0] across byte[], string, and ReadOnlySpan<byte>
+    // (empirically verified against .NET 10.0.405 static Rfc2898DeriveBytes.Pbkdf2)
+    for (overload_sig, args) in [
+        (
+            &pbkdf2_bytes_sig,
+            [
+                CoreValue::ObjectRef(pw_bytes),
+                CoreValue::ObjectRef(salt_bytes),
+                CoreValue::I32(10),
+                CoreValue::ObjectRef(sha256_name),
+                CoreValue::I32(0),
+            ],
+        ),
+        (
+            &pbkdf2_str_sig,
+            [
+                CoreValue::ObjectRef(pw_str),
+                CoreValue::ObjectRef(salt_bytes),
+                CoreValue::I32(10),
+                CoreValue::ObjectRef(sha256_name),
+                CoreValue::I32(0),
+            ],
+        ),
+        (
+            &pbkdf2_span_sig,
+            [
+                CoreValue::ObjectRef(pw_span),
+                CoreValue::ObjectRef(salt_span),
+                CoreValue::I32(10),
+                CoreValue::ObjectRef(sha256_name),
+                CoreValue::I32(0),
+            ],
+        ),
+    ] {
+        let out = dispatch_static_method(
+            &mut ctx,
+            "System.Security.Cryptography",
+            "Rfc2898DeriveBytes",
+            "Pbkdf2",
+            overload_sig,
+            &args,
+        )?;
+        let CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(arr))) = out else {
+            return Err(ForgeError::runtime(
+                590,
+                "expected empty byte[] for PBKDF2 outputLength=0",
+            ));
+        };
+        assert_eq!(ctx.heap.array_info(arr)?.1, 0);
+    }
+
+    // PBKDF2 adversarial outputLength rejected BEFORE allocation across all 3 overloads (F-12)
+    for huge_len in [1_048_577, 100_000_000, i32::MAX] {
+        for (overload_sig, args) in [
+            (
+                &pbkdf2_bytes_sig,
+                [
+                    CoreValue::ObjectRef(pw_bytes),
+                    CoreValue::ObjectRef(salt_bytes),
+                    CoreValue::I32(1),
+                    CoreValue::ObjectRef(sha256_name),
+                    CoreValue::I32(huge_len),
+                ],
+            ),
+            (
+                &pbkdf2_str_sig,
+                [
+                    CoreValue::ObjectRef(pw_str),
+                    CoreValue::ObjectRef(salt_bytes),
+                    CoreValue::I32(1),
+                    CoreValue::ObjectRef(sha256_name),
+                    CoreValue::I32(huge_len),
+                ],
+            ),
+            (
+                &pbkdf2_span_sig,
+                [
+                    CoreValue::ObjectRef(pw_span),
+                    CoreValue::ObjectRef(salt_span),
+                    CoreValue::I32(1),
+                    CoreValue::ObjectRef(sha256_name),
+                    CoreValue::I32(huge_len),
+                ],
+            ),
+        ] {
+            let out = dispatch_static_method(
+                &mut ctx,
+                "System.Security.Cryptography",
+                "Rfc2898DeriveBytes",
+                "Pbkdf2",
+                overload_sig,
+                &args,
+            )?;
+            assert!(matches!(
+                out,
+                CoreLibOutcome::Thrown {
+                    kind: BuiltInExceptionKind::OutOfMemoryException,
+                    ..
+                }
+            ));
+        }
+    }
+
+    // Valid PBKDF2 lengths 1, 32, and 64 succeed
+    for valid_len in [1, 32, 64] {
+        let out = dispatch_static_method(
+            &mut ctx,
+            "System.Security.Cryptography",
+            "Rfc2898DeriveBytes",
+            "Pbkdf2",
+            &pbkdf2_bytes_sig,
+            &[
+                CoreValue::ObjectRef(pw_bytes),
+                CoreValue::ObjectRef(salt_bytes),
+                CoreValue::I32(2),
+                CoreValue::ObjectRef(sha256_name),
+                CoreValue::I32(valid_len),
+            ],
+        )?;
+        let CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(arr))) = out else {
+            return Err(ForgeError::runtime(590, "expected PBKDF2 byte[] result"));
+        };
+        assert_eq!(
+            ctx.heap.array_info(arr)?.1,
+            usize::try_from(valid_len).unwrap_or(0)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn security_audit_f17_sha_hmac_pbkdf2_hkdf_block_boundary_vectors() {
+    // 1. SHA-256 exact padding/block boundaries: 0, 55, 56, 64, 65, 128 bytes
+    let sha256_cases: &[(usize, &str)] = &[
+        (
+            0,
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        ),
+        (
+            55,
+            "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318",
+        ),
+        (
+            56,
+            "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a",
+        ),
+        (
+            64,
+            "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb",
+        ),
+        (
+            65,
+            "635361c48bb9eab14198e76ea8ab7f1a41685d6ad62aa9146d301d4f17eb0ae0",
+        ),
+        (
+            128,
+            "6836cf13bac400e9105071cd6af47084dfacad4e5e302c94bfed24e013afb73e",
+        ),
+    ];
+    for &(len, expected) in sha256_cases {
+        let input = vec![b'a'; len];
+        assert_eq!(
+            to_hex_lower(&crate::sha256(&input)),
+            expected,
+            "SHA-256 mismatch at len={len}"
+        );
+    }
+
+    // 2. SHA-384 exact padding/block boundaries: 0, 111, 112, 128, 129, 256 bytes
+    let sha384_cases: &[(usize, &str)] = &[
+        (
+            0,
+            "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b",
+        ),
+        (
+            111,
+            "3c37955051cb5c3026f94d551d5b5e2ac38d572ae4e07172085fed81f8466b8f90dc23a8ffcdea0b8d8e58e8fdacc80a",
+        ),
+        (
+            112,
+            "187d4e07cb306103c69967bf544d0dfbe9042577599c73c330abc0cb64c61236d5ed565ee19119d8c31779a38f791fcd",
+        ),
+        (
+            128,
+            "edb12730a366098b3b2beac75a3bef1b0969b15c48e2163c23d96994f8d1bef760c7e27f3c464d3829f56c0d53808b0b",
+        ),
+        (
+            129,
+            "39b6f5a7b0e781dbc419f72e49b30eaac10f2c98c4403bc610da31067fd1b48f324138c8615d2b496d08d73d5e865326",
+        ),
+        (
+            256,
+            "ee89d91a5f594f72052c561e5c2458280439eaa77cc1352e27893931c6d9ce5d869fb8a024358c460adc1af9f4fe5b4a",
+        ),
+    ];
+    for &(len, expected) in sha384_cases {
+        let input = vec![b'a'; len];
+        assert_eq!(
+            to_hex_lower(&crate::sha384(&input)),
+            expected,
+            "SHA-384 mismatch at len={len}"
+        );
+    }
+
+    // 3. SHA-512 exact padding/block boundaries: 0, 111, 112, 128, 129, 256 bytes
+    let sha512_cases: &[(usize, &str)] = &[
+        (
+            0,
+            "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e",
+        ),
+        (
+            111,
+            "fa9121c7b32b9e01733d034cfc78cbf67f926c7ed83e82200ef86818196921760b4beff48404df811b953828274461673c68d04e297b0eb7b2b4d60fc6b566a2",
+        ),
+        (
+            112,
+            "c01d080efd492776a1c43bd23dd99d0a2e626d481e16782e75d54c2503b5dc32bd05f0f1ba33e568b88fd2d970929b719ecbb152f58f130a407c8830604b70ca",
+        ),
+        (
+            128,
+            "b73d1929aa615934e61a871596b3f3b33359f42b8175602e89f7e06e5f658a243667807ed300314b95cacdd579f3e33abdfbe351909519a846d465c59582f321",
+        ),
+        (
+            129,
+            "4f681e0bd53cda4b5a2041cc8a06f2eabde44fb16c951fbd5b87702f07aeab611565b19c47fde30587177ebb852e3971bbd8d3fd30da18d71037dfbd98420429",
+        ),
+        (
+            256,
+            "6a9169eb662f136d87374070e8828b3e615a7eca32a89446e9225b02832709be095e635c824a2bb70213ba2ea0ababac0809827843992c851903b7ac0c136699",
+        ),
+    ];
+    for &(len, expected) in sha512_cases {
+        let input = vec![b'a'; len];
+        assert_eq!(
+            to_hex_lower(&crate::sha512(&input)),
+            expected,
+            "SHA-512 mismatch at len={len}"
+        );
+    }
+
+    // 4. HMAC key-length boundaries (< block, == block, > block) for SHA-256 (64B) & SHA-384/512 (128B)
+    let msg = b"Test vector data";
+    let hmac256_cases: &[(usize, &str)] = &[
+        (
+            0,
+            "4a04733665ea6ea90e9d64823fd8a4c5c9be9a2e61afcfafd1270d074e12a392",
+        ),
+        (
+            20,
+            "58db316ec747e407f28043222e8f61a975250ce2650d9c06c2e295901e8f5739",
+        ),
+        (
+            63,
+            "e42d1d9a4643b3c093a7cb624baad90438a09e70616f5e0bd49b8f7da1edc851",
+        ),
+        (
+            64,
+            "d3062e9220ea0c20be533b59f4f77c9f97263bcc57f5ba333a27a6ee69d0e02e",
+        ),
+        (
+            65,
+            "73361c73dfda0b5a7bceeab67b1d34a2d31519003fa7ba0652d0357a1b47eb05",
+        ),
+        (
+            131,
+            "a8bfc721f62a22a32acfad87623442db25509554e42152b940d5bb1d055143ae",
+        ),
+    ];
+    for &(klen, expected) in hmac256_cases {
+        let key = vec![0xAAu8; klen];
+        assert_eq!(
+            to_hex_lower(&crate::hmac_sha256(&key, msg)),
+            expected,
+            "HMAC-SHA256 mismatch at key_len={klen}"
+        );
+    }
+
+    let hmac384_cases: &[(usize, &str)] = &[
+        (
+            0,
+            "fa1233fc5884e765f5e6a1b0856269aea6601ed97b3b6d2c25ffd205e02b87ebdc1b41602736f6741b23e862d3d8ff7e",
+        ),
+        (
+            20,
+            "2ab2dd3b13096fb34bff43ffaf03415c510c2c06de7cad8a9c697ca4c2381465286065367be67a64f1237de013d68e5e",
+        ),
+        (
+            127,
+            "bd9018806b3fe112fcf5c37ca2879cec4587afb6a8ca19e5dd5be395b3af07594c66ed9625a28756ac73754394666447",
+        ),
+        (
+            128,
+            "88b932bd27e6f465507228a3c5394c4f64d28bff8a68b640cdfc9689305bce7b8932da8dc281f1819dd8e301b0478a01",
+        ),
+        (
+            129,
+            "63bbb28b0c41b8e34bf5ac601e4c71492fcb0f9c315fcbbe43c4a1780a3628a50f770d366f819c9edf8f2513928631d4",
+        ),
+        (
+            200,
+            "e00f9295c907f3cbdf6eaaaa4619a7487fcb212793bacce1111b8499185fe358c4720890afb0b51b1c76be6fe5db50ba",
+        ),
+    ];
+    for &(klen, expected) in hmac384_cases {
+        let key = vec![0xAAu8; klen];
+        assert_eq!(
+            to_hex_lower(&crate::hmac_sha384(&key, msg)),
+            expected,
+            "HMAC-SHA384 mismatch at key_len={klen}"
+        );
+    }
+
+    let hmac512_cases: &[(usize, &str)] = &[
+        (
+            0,
+            "39fa498b5e5b131670adf483fb4d9ad58ce3b154351385f1075521702daea9ba8dfd5dc19bb775e3171839da929e33eba125d51a37a0dd27e2ab661b58cc7dc2",
+        ),
+        (
+            20,
+            "5b0e8cc447b9704395fb4209979ca79c5be1a2e64710a963c9d528bc4994acb55f647b0060dfe1fa8779a33a096169b52f141b58138e24a8ed557dcc61a3ae2e",
+        ),
+        (
+            127,
+            "2811d137b4e1375864f9afd5b035bd537cd5245c716862e9f57b820c87afae6fbc42c8be2763170722d2f7e7792407092b72d96086c2c0f0797bf1ff77dd4200",
+        ),
+        (
+            128,
+            "72a8e04283386663367891619c0dce1e92063a8e0fbda4608a4f7664e8f7f18026e773ffbfd904e8d8931859bb03fd78ae25884c216eae8361bd8e5f0120ef2a",
+        ),
+        (
+            129,
+            "a43a24f075cefa3190319043be746c7857c3fa634050cf9fa2c1c31b20bb999515203ae783e0459731bd58401250ef304343261eef3b70c7ec3d281c85a9e7a1",
+        ),
+        (
+            200,
+            "a3e643f4de304481cdea4b04c420f31a4e7dcb07d71980889c00eab22a3a9fc4556f51abb65b12d1cc92f75fb05c0ce9c60d09bd898c11a0182efe398eefc0f6",
+        ),
+    ];
+    for &(klen, expected) in hmac512_cases {
+        let key = vec![0xAAu8; klen];
+        assert_eq!(
+            to_hex_lower(&crate::hmac_sha512(&key, msg)),
+            expected,
+            "HMAC-SHA512 mismatch at key_len={klen}"
+        );
+    }
+
+    // 5. PBKDF2 multi-block boundary lengths across SHA256/384/512
+    let pbkdf2_cases: &[(crate::CryptoHashKind, usize, &str)] = &[
+        (crate::CryptoHashKind::Sha256, 1, "ae"),
+        (
+            crate::CryptoHashKind::Sha256,
+            31,
+            "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c",
+        ),
+        (
+            crate::CryptoHashKind::Sha256,
+            32,
+            "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43",
+        ),
+        (
+            crate::CryptoHashKind::Sha256,
+            33,
+            "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c4383",
+        ),
+        (
+            crate::CryptoHashKind::Sha256,
+            64,
+            "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43830651afcb5c862f0b249bd031f7a67520d136470f5ec271ece91c07773253d9",
+        ),
+        (
+            crate::CryptoHashKind::Sha256,
+            65,
+            "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43830651afcb5c862f0b249bd031f7a67520d136470f5ec271ece91c07773253d93e",
+        ),
+        (crate::CryptoHashKind::Sha384, 1, "54"),
+        (
+            crate::CryptoHashKind::Sha384,
+            48,
+            "54f775c6d790f21930459162fc535dbf04a939185127016a04176a0730c6f1f4fb48832ad1261baadd2cedd50814b1c8",
+        ),
+        (
+            crate::CryptoHashKind::Sha384,
+            49,
+            "54f775c6d790f21930459162fc535dbf04a939185127016a04176a0730c6f1f4fb48832ad1261baadd2cedd50814b1c806",
+        ),
+        (
+            crate::CryptoHashKind::Sha384,
+            96,
+            "54f775c6d790f21930459162fc535dbf04a939185127016a04176a0730c6f1f4fb48832ad1261baadd2cedd50814b1c806ad1bbf43ebdc9d047904bf7ceafe1ebeeba01a91d12a600a7606046edeaaae8d02e87146e3fc7f2fda3596dbbe6112",
+        ),
+        (crate::CryptoHashKind::Sha512, 1, "e1"),
+        (
+            crate::CryptoHashKind::Sha512,
+            64,
+            "e1d9c16aa681708a45f5c7c4e215ceb66e011a2e9f0040713f18aefdb866d53cf76cab2868a39b9f7840edce4fef5a82be67335c77a6068e04112754f27ccf4e",
+        ),
+        (
+            crate::CryptoHashKind::Sha512,
+            65,
+            "e1d9c16aa681708a45f5c7c4e215ceb66e011a2e9f0040713f18aefdb866d53cf76cab2868a39b9f7840edce4fef5a82be67335c77a6068e04112754f27ccf4e47",
+        ),
+        (
+            crate::CryptoHashKind::Sha512,
+            96,
+            "e1d9c16aa681708a45f5c7c4e215ceb66e011a2e9f0040713f18aefdb866d53cf76cab2868a39b9f7840edce4fef5a82be67335c77a6068e04112754f27ccf4e473e311ad827b68945f4e2dddb204c78e40e2495141e411cd272d020640d673c",
+        ),
+    ];
+    for &(alg, out_len, expected) in pbkdf2_cases {
+        assert_eq!(
+            to_hex_lower(&crate::pbkdf2(alg, b"password", b"salt", 2, out_len)),
+            expected,
+            "PBKDF2 mismatch for {alg:?} out_len={out_len}"
+        );
+    }
+
+    // 6. HKDF multi-block boundary lengths across SHA256/384/512
+    let hkdf_cases: &[(crate::CryptoHashKind, usize, &str)] = &[
+        (crate::CryptoHashKind::Sha256, 1, "ed"),
+        (
+            crate::CryptoHashKind::Sha256,
+            32,
+            "ed0aacaea9caa1433aa813c7cb8b8f5862d6dcab0c0b35e74d2d3e8bae82c491",
+        ),
+        (
+            crate::CryptoHashKind::Sha256,
+            33,
+            "ed0aacaea9caa1433aa813c7cb8b8f5862d6dcab0c0b35e74d2d3e8bae82c491cb",
+        ),
+        (
+            crate::CryptoHashKind::Sha256,
+            64,
+            "ed0aacaea9caa1433aa813c7cb8b8f5862d6dcab0c0b35e74d2d3e8bae82c491cb08d1d90e315a996c5563ed95fe93a37a92195920ae41d0b1a18d3241c379e3",
+        ),
+        (
+            crate::CryptoHashKind::Sha256,
+            65,
+            "ed0aacaea9caa1433aa813c7cb8b8f5862d6dcab0c0b35e74d2d3e8bae82c491cb08d1d90e315a996c5563ed95fe93a37a92195920ae41d0b1a18d3241c379e30b",
+        ),
+        (
+            crate::CryptoHashKind::Sha256,
+            128,
+            "ed0aacaea9caa1433aa813c7cb8b8f5862d6dcab0c0b35e74d2d3e8bae82c491cb08d1d90e315a996c5563ed95fe93a37a92195920ae41d0b1a18d3241c379e30b0660352c2b22b67d5c9c54b6b6761251e94f0e7c1e3b9a4ee487c716724829752e0300ee8b7b19a19fb741f8f38040de76d3306f75af76cd459ef6ef61d0f5",
+        ),
+        (crate::CryptoHashKind::Sha384, 1, "77"),
+        (
+            crate::CryptoHashKind::Sha384,
+            48,
+            "77210d1f9ed9ea76a8f513a14dad6235f39627e35e12ef7bb665ffc402592d7f7a018810b2eca2651f2814821c7cfe14",
+        ),
+        (
+            crate::CryptoHashKind::Sha384,
+            49,
+            "77210d1f9ed9ea76a8f513a14dad6235f39627e35e12ef7bb665ffc402592d7f7a018810b2eca2651f2814821c7cfe14be",
+        ),
+        (
+            crate::CryptoHashKind::Sha384,
+            96,
+            "77210d1f9ed9ea76a8f513a14dad6235f39627e35e12ef7bb665ffc402592d7f7a018810b2eca2651f2814821c7cfe14be92adc6933f6d64edc73e06a49bb433a83f7362b4fa856fe7b6ed72678eebc9f0ab99f20376cd1bdb561a7db867504d",
+        ),
+        (crate::CryptoHashKind::Sha512, 1, "d4"),
+        (
+            crate::CryptoHashKind::Sha512,
+            64,
+            "d4d0bb5f736bb1d1ab37f3bf9268586120d1d1091b12b11219fcbd36b8c28835a71c2b8b263c0a74b173dc2295be3eb2f2934753599a4adc38ca74e878c0b4b2",
+        ),
+        (
+            crate::CryptoHashKind::Sha512,
+            65,
+            "d4d0bb5f736bb1d1ab37f3bf9268586120d1d1091b12b11219fcbd36b8c28835a71c2b8b263c0a74b173dc2295be3eb2f2934753599a4adc38ca74e878c0b4b2fe",
+        ),
+        (
+            crate::CryptoHashKind::Sha512,
+            128,
+            "d4d0bb5f736bb1d1ab37f3bf9268586120d1d1091b12b11219fcbd36b8c28835a71c2b8b263c0a74b173dc2295be3eb2f2934753599a4adc38ca74e878c0b4b2feaedb76ff344e6398aa5d517f9edff1a4dd9a71c93d6f65d9adaed4203e8bfd900474e8ab4e8cda634aeeae73f36246e035f9d7510720f6ab2e1347aea69ae2",
+        ),
+    ];
+    for &(alg, out_len, expected) in hkdf_cases {
+        let derived = crate::hkdf_derive_key(
+            alg,
+            b"forge-ikm",
+            out_len,
+            Some(b"forge-salt"),
+            Some(b"forge-info"),
+        );
+        assert_eq!(
+            derived.map(|bytes| to_hex_lower(&bytes)),
+            Ok(expected.to_owned()),
+            "HKDF mismatch for {alg:?} out_len={out_len}"
+        );
+    }
+    assert_eq!(
+        crate::hkdf_derive_key(crate::CryptoHashKind::Sha256, b"ikm", 0, None, None),
+        Err(BuiltInExceptionKind::ArgumentOutOfRangeException)
+    );
+    assert_eq!(
+        crate::hkdf_derive_key(
+            crate::CryptoHashKind::Sha256,
+            b"ikm",
+            255 * 32 + 1,
+            None,
+            None
+        ),
+        Err(BuiltInExceptionKind::ArgumentOutOfRangeException)
+    );
+}

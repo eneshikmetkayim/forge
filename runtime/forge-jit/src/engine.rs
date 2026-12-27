@@ -24,8 +24,8 @@ use crate::trampoline::{
     JitHelperTable, invoke_sealed, invoke_sealed_with_context, managed_value_from_jit_i64,
 };
 
-/// Upper bound on single JIT array allocation length matching `forge-interpreter`.
-const MAX_JIT_ARRAY_LENGTH: usize = 16_777_216;
+/// Default upper bound on single JIT array allocation length matching `RuntimeResourcePolicy`.
+const MAX_JIT_ARRAY_LENGTH: usize = 4_194_304;
 
 /// Typed primitive or GC-reference value passed to or returned from a JIT-compiled method.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -111,6 +111,12 @@ pub struct JitRuntimeContext<'a> {
     jit_allocations: u64,
     write_barrier_hits: u64,
     jit_exceptions_unwound: u64,
+    step_budget_limit: Option<u64>,
+    initial_remaining_steps: i64,
+    remaining_steps: i64,
+    budget_enabled: bool,
+    budget_exhausted: bool,
+    max_array_elements: usize,
     fault: JitFaultKind,
     last_error: Option<ForgeError>,
 }
@@ -140,9 +146,85 @@ impl<'a> JitRuntimeContext<'a> {
             jit_allocations: 0,
             write_barrier_hits: 0,
             jit_exceptions_unwound: 0,
+            step_budget_limit: None,
+            initial_remaining_steps: i64::MAX,
+            remaining_steps: i64::MAX,
+            budget_enabled: false,
+            budget_exhausted: false,
+            max_array_elements: MAX_JIT_ARRAY_LENGTH,
             fault: JitFaultKind::None,
             last_error: None,
         }
+    }
+
+    /// Configures a unified execution step budget (`F-05`) shared between `forge-interpreter`
+    /// and Tier 1 / Tier 2 native x64 JIT execution.
+    #[must_use]
+    pub fn with_step_budget(mut self, remaining_steps: u64, max_steps_limit: u64) -> Self {
+        let clamped = i64::try_from(remaining_steps).unwrap_or(i64::MAX);
+        self.step_budget_limit = Some(max_steps_limit);
+        self.initial_remaining_steps = clamped;
+        self.remaining_steps = clamped;
+        self.budget_enabled = true;
+        self.budget_exhausted = false;
+        self
+    }
+
+    /// Configures the maximum element count permitted for any single JIT array allocation.
+    #[must_use]
+    pub const fn with_max_array_elements(mut self, max_array_elements: usize) -> Self {
+        self.max_array_elements = max_array_elements;
+        self
+    }
+
+    /// Returns the remaining step budget after native JIT execution (or `i64::MAX` if unbounded).
+    pub const fn remaining_steps(&self) -> i64 {
+        self.remaining_steps
+    }
+
+    /// Returns `true` if native JIT execution exhausted the configured `max_steps` budget.
+    pub const fn budget_exhausted(&self) -> bool {
+        self.budget_exhausted
+    }
+
+    /// Returns the number of steps consumed during the native JIT invocation (when a step
+    /// budget was configured).
+    pub const fn steps_consumed(&self) -> u64 {
+        if !self.budget_enabled {
+            return 0;
+        }
+        let rem = if self.remaining_steps < 0 {
+            0
+        } else {
+            self.remaining_steps
+        };
+        let used = self.initial_remaining_steps.saturating_sub(rem);
+        if used <= 0 { 0 } else { used.cast_unsigned() }
+    }
+
+    pub(crate) const fn step_budget_remaining(&self) -> Option<i64> {
+        if self.budget_enabled {
+            Some(self.remaining_steps)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) const fn step_budget_limit(&self) -> Option<u64> {
+        self.step_budget_limit
+    }
+
+    pub(crate) const fn sync_step_budget_after_call(&mut self, final_remaining: i64) {
+        if self.budget_enabled {
+            self.remaining_steps = final_remaining;
+            if final_remaining < 0 {
+                self.budget_exhausted = true;
+            }
+        }
+    }
+
+    pub(crate) const fn mark_budget_exhausted(&mut self) {
+        self.budget_exhausted = true;
     }
 
     /// Binds the assembly's [`TypeTable`] so JIT `AllocInstance` initializes instance field
@@ -329,14 +411,23 @@ impl<'a> JitRuntimeContext<'a> {
                 "System.OverflowException: array length exceeds platform usize",
             ));
         };
-        if len > MAX_JIT_ARRAY_LENGTH {
+        if len > self.max_array_elements {
             self.set_fault(JitFaultKind::RuntimeError);
             return Err(ForgeError::runtime(
                 541,
-                format!("JIT array length {len} exceeds guardrail limit {MAX_JIT_ARRAY_LENGTH}"),
+                format!(
+                    "JIT array length {len} exceeds guardrail limit {}",
+                    self.max_array_elements
+                ),
             ));
         }
 
+        let estimated = len
+            .saturating_mul(ArrayElementKind::I32.element_byte_size())
+            .saturating_add(forge_gc::HeapObject::OBJECT_HEADER_BYTES);
+        if self.heap.would_exceed_bytes(estimated) {
+            self.force_collect_once = true;
+        }
         self.maybe_collect_with_frame_roots(jit_frame_roots)?;
         let gc_ref = self.heap.alloc_array(ArrayElementKind::I32, len)?;
         self.jit_allocations += 1;
@@ -445,12 +536,21 @@ impl<'a> JitRuntimeContext<'a> {
                 "System.OverflowException: array length exceeds platform usize",
             ));
         };
-        if len > MAX_JIT_ARRAY_LENGTH {
+        if len > self.max_array_elements {
             self.set_fault(JitFaultKind::RuntimeError);
             return Err(ForgeError::runtime(
                 541,
-                format!("JIT array length {len} exceeds guardrail limit {MAX_JIT_ARRAY_LENGTH}"),
+                format!(
+                    "JIT array length {len} exceeds guardrail limit {}",
+                    self.max_array_elements
+                ),
             ));
+        }
+        let estimated = len
+            .saturating_mul(kind.element_byte_size())
+            .saturating_add(forge_gc::HeapObject::OBJECT_HEADER_BYTES);
+        if self.heap.would_exceed_bytes(estimated) {
+            self.force_collect_once = true;
         }
         self.maybe_collect_with_frame_roots(jit_frame_roots)?;
         let gc_ref = self.heap.alloc_array(kind, len)?;
@@ -1078,6 +1178,19 @@ impl CompiledModule {
                     548,
                     "System.ArgumentException: invalid argument in JIT-compiled method",
                 )),
+                JitFaultKind::StepBudgetExceeded => {
+                    let limit = ctx
+                        .as_deref()
+                        .and_then(JitRuntimeContext::step_budget_limit)
+                        .unwrap_or(0);
+                    if let Some(ctx_ref) = ctx.as_deref_mut() {
+                        ctx_ref.mark_budget_exhausted();
+                    }
+                    Err(ForgeError::runtime(
+                        518,
+                        format!("maximum instruction step limit ({limit}) exceeded"),
+                    ))
+                }
                 JitFaultKind::RuntimeError => {
                     if let Some(ctx_ref) = ctx
                         && let Some(err) = ctx_ref.take_error()
