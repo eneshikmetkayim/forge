@@ -2,7 +2,7 @@
 
 **A Rust-native developer platform for Windows.**
 
-FORGE is an source-available engineering project exploring a different way to build Windows software. The goal is to bring the parts of application development that are usually spread across separate tools and runtimes into one coherent platform, with Rust at its foundation.
+FORGE is a source-available engineering project exploring a different way to build Windows software. The goal is to bring the parts of application development that are usually spread across separate tools and runtimes into one coherent platform, with Rust at its foundation.
 
 That means more than a UI toolkit or a backend framework. FORGE brings together native Windows desktop development, Rust application and service frameworks, an independently implemented managed runtime, and the tooling needed to build, inspect, test, and package software.
 
