@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ERR_CACHE_INVALID_CONFIG;
 use crate::clock::{Clock, MonotonicTime, SystemClock};
+use crate::singleflight::{SingleflightGroup, SingleflightStats};
 
 /// Configuration for [`MemoryCache`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -377,6 +378,7 @@ where
 pub struct MemoryCache<K, V, C = SystemClock> {
     clock: C,
     inner: Mutex<CacheInner<K, V>>,
+    singleflight: SingleflightGroup<K, V>,
 }
 
 impl<K, V> MemoryCache<K, V, SystemClock>
@@ -409,6 +411,7 @@ where
         Ok(Self {
             clock,
             inner: Mutex::new(CacheInner::new(config)),
+            singleflight: SingleflightGroup::new(),
         })
     }
 
@@ -576,6 +579,72 @@ where
         Ok(computed)
     }
 
+    /// Stampede-protected cache-aside loader: returns the cached value for `key` if
+    /// present and unexpired, or coalesces concurrent cache misses for the same `key`
+    /// through this cache's built-in [`SingleflightGroup`] so only **1 leader thread**
+    /// invokes `loader()` while concurrent callers wait on a [`std::sync::Condvar`]
+    /// and receive the shared result.
+    ///
+    /// If `loader()` returns `Err(err)`, nothing is inserted and the error is
+    /// propagated to all coalesced callers.
+    ///
+    /// # Errors
+    ///
+    /// - Propagates any [`ForgeError`] returned by `loader`.
+    /// - Returns [`crate::ERR_CACHE_SINGLEFLIGHT_PANICKED`] to coalesced waiters if
+    ///   the leader panics while executing `loader`.
+    pub fn get_or_load_coalesced<F>(&self, key: &K, loader: F) -> Result<V>
+    where
+        V: Clone,
+        F: FnOnce() -> Result<V>,
+    {
+        if let Some(existing) = self.get(key) {
+            return Ok(existing);
+        }
+        self.singleflight.execute(key.clone(), || {
+            if let Some(existing) = self.get(key) {
+                return Ok(existing);
+            }
+            let value = loader()?;
+            self.insert(key.clone(), value.clone());
+            Ok(value)
+        })
+    }
+
+    /// Tagged stampede-protected cache-aside loader, identical to
+    /// [`Self::get_or_load_coalesced`] while associating newly loaded values with `tags`.
+    ///
+    /// # Errors
+    ///
+    /// - Propagates any [`ForgeError`] returned by `loader`.
+    /// - Returns [`crate::ERR_CACHE_SINGLEFLIGHT_PANICKED`] to coalesced waiters if
+    ///   the leader panics while executing `loader`.
+    pub fn get_or_load_coalesced_with_tags<I, S, F>(&self, key: &K, tags: I, loader: F) -> Result<V>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+        V: Clone,
+        F: FnOnce() -> Result<V>,
+    {
+        if let Some(existing) = self.get(key) {
+            return Ok(existing);
+        }
+        let normalized_tags = normalize_tags(tags);
+        self.singleflight.execute(key.clone(), || {
+            if let Some(existing) = self.get(key) {
+                return Ok(existing);
+            }
+            let value = loader()?;
+            self.insert_with_tags(key.clone(), value.clone(), normalized_tags);
+            Ok(value)
+        })
+    }
+
+    /// Returns singleflight stampede-coalescing statistics for [`Self::get_or_load_coalesced`].
+    pub fn singleflight_stats(&self) -> SingleflightStats {
+        self.singleflight.stats()
+    }
+
     /// Removes `key` from the cache, returning its value if it existed and was unexpired.
     pub fn remove(&self, key: &K) -> Option<V> {
         let now = self.clock.now();
@@ -630,6 +699,50 @@ where
 
     fn lock_inner(&self) -> std::sync::MutexGuard<'_, CacheInner<K, V>> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn snapshot_live_entries(&self) -> Vec<(K, V, Option<u64>, Vec<String>)>
+    where
+        V: Clone,
+    {
+        let now = self.clock.now();
+        let guard = self.lock_inner();
+        let mut out = Vec::with_capacity(guard.map.len());
+
+        // Walk from LRU (tail) to MRU (head) so re-importing preserves LRU order.
+        let mut cursor = guard.tail;
+        while let Some(idx) = cursor {
+            if let Some(node) = guard.nodes.get(idx).and_then(Option::as_ref) {
+                if !CacheInner::<K, V>::is_expired(node.expires_at, now) {
+                    let remaining_ttl_ms = node
+                        .expires_at
+                        .map(|deadline| deadline.as_millis().saturating_sub(now.as_millis()));
+                    let mut sorted_tags = node.tags.clone();
+                    sorted_tags.sort();
+                    out.push((
+                        node.key.clone(),
+                        node.value.clone(),
+                        remaining_ttl_ms,
+                        sorted_tags,
+                    ));
+                }
+                cursor = node.prev;
+            } else {
+                break;
+            }
+        }
+        out
+    }
+
+    pub(crate) fn restore_snapshot_entries(&self, entries: Vec<(K, V, Option<u64>, Vec<String>)>) {
+        let now = self.clock.now();
+        let mut guard = self.lock_inner();
+        guard.clear();
+        for (key, value, remaining_ttl_ms, tags) in entries {
+            let ttl = remaining_ttl_ms.map(Duration::from_millis);
+            let normalized = normalize_tags(tags);
+            guard.insert_at(key, value, ttl, normalized, now);
+        }
     }
 }
 

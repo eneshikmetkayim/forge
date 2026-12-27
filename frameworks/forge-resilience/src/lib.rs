@@ -38,20 +38,24 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod adaptive;
 pub mod bulkhead;
 pub mod circuit_breaker;
 pub mod clock;
+pub mod idempotency;
 pub mod pipeline;
 pub mod retry;
 pub mod timeout;
 
 use forge_foundation::{ErrorCode, ErrorDomain};
 
+pub use adaptive::{AdaptiveLimitConfig, AdaptiveLimitStats, AdaptiveLimiter, AdaptivePermit};
 pub use bulkhead::{Bulkhead, BulkheadPermit, BulkheadPolicy, BulkheadSnapshot};
 pub use circuit_breaker::{
     CircuitBreaker, CircuitBreakerConfig, CircuitBreakerSnapshot, CircuitState,
 };
 pub use clock::{Clock, ManualClock, MonotonicTime, SystemClock};
+pub use idempotency::{IdempotencyConfig, IdempotencyOutcome, IdempotencyStats, IdempotencyStore};
 pub use pipeline::{
     BoxResilienceFuture, FallbackPipeline, FallbackPolicy, ResilienceLayer, ResiliencePipeline,
     ResilienceService,
@@ -71,3 +75,12 @@ pub const ERR_RESILIENCE_TIMEOUT: ErrorCode = ErrorCode::new(ErrorDomain::Founda
 /// Error code returned when a [`Bulkhead`] rejects a call because `max_concurrent` is saturated.
 pub const ERR_RESILIENCE_BULKHEAD_REJECTED: ErrorCode =
     ErrorCode::new(ErrorDomain::Foundation, 903);
+/// Error code returned when an [`IdempotencyStore`] rejects a concurrent call for an already `InFlight` key.
+pub const ERR_RESILIENCE_IDEMPOTENCY_IN_FLIGHT: ErrorCode =
+    ErrorCode::new(ErrorDomain::Foundation, 904);
+/// Error code returned when an [`IdempotencyStore`] receives an empty idempotency key.
+pub const ERR_RESILIENCE_IDEMPOTENCY_INVALID_KEY: ErrorCode =
+    ErrorCode::new(ErrorDomain::Foundation, 905);
+/// Error code returned when an [`AdaptiveLimiter`] rejects a call because `in_flight >= current_limit`.
+pub const ERR_RESILIENCE_ADAPTIVE_LIMIT_REJECTED: ErrorCode =
+    ErrorCode::new(ErrorDomain::Foundation, 906);

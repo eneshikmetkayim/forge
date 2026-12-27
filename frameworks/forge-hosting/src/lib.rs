@@ -64,6 +64,8 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+/// Pure-safe in-process topic event bus, backpressure policies, and dead-letter queue.
+pub mod event_bus;
 /// Deterministic 5-field cron parser and fault-isolated job scheduler.
 pub mod scheduler;
 /// Supervised background worker runner, restart policies, and reverse-order graceful shutdown.
@@ -82,6 +84,11 @@ use forge_logging::LogConfig;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
+pub use crate::event_bus::{
+    BackpressurePolicy, DeadLetterEntry, DispatchReport, EventBus, EventBusBackgroundService,
+    EventBusClock, EventBusMetrics, EventEnvelope, EventHandler, ManualEventBusClock,
+    PublishReport, SubscriptionId, SystemEventBusClock, TopicPattern, validate_topic,
+};
 pub use crate::scheduler::{
     CronSchedule, JobHandler, JobRunSummary, JobScheduler, JobTrigger, ManualSchedulerClock,
     ScheduledJob, SchedulerClock, SystemSchedulerClock, TickReport, UtcDateTime,
@@ -101,6 +108,18 @@ pub const ERR_HOST_SERVICE_FAULT: ErrorCode = ErrorCode::new(ErrorDomain::Founda
 pub const ERR_SCHEDULER_INVALID_CRON: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 403);
 /// Error code returned when a scheduled job registration or scheduler configuration is invalid.
 pub const ERR_SCHEDULER_INVALID_JOB: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 404);
+/// Error code returned when an [`EventBus`] topic name or [`TopicPattern`] is invalid.
+pub const ERR_EVENT_BUS_INVALID_TOPIC: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 405);
+/// Error code returned when an [`EventBus`] subscription configuration or handle is invalid.
+pub const ERR_EVENT_BUS_INVALID_SUBSCRIPTION: ErrorCode =
+    ErrorCode::new(ErrorDomain::Foundation, 406);
+/// Error code returned when an [`EventBus`] rejects a publish under [`BackpressurePolicy::RejectFull`].
+pub const ERR_EVENT_BUS_QUEUE_FULL: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 407);
+/// Error code returned when an operation targets an [`EventBus`] that has been shut down.
+pub const ERR_EVENT_BUS_SHUTDOWN: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 408);
+/// Error code returned when a Dead-Letter Queue entry identifier cannot be found for replay.
+pub const ERR_EVENT_BUS_DEAD_LETTER_NOT_FOUND: ErrorCode =
+    ErrorCode::new(ErrorDomain::Foundation, 409);
 
 const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
