@@ -55,7 +55,7 @@ pub fn build_compat_report() -> CompatReport {
 
     let unsupported_areas = vec![
         String::from(
-            "Full System.Net TLS/HTTPS, DNS, UDP, and non-loopback network sockets (loopback HTTP/1.1 HttpClient and loopback TCP TcpListener/TcpClient/NetworkStream are verified)",
+            "Full System.Net TLS/HTTPS, DNS, UDP, and non-loopback network sockets (loopback HTTP/1.1 HttpClient, loopback TCP TcpListener/TcpClient/NetworkStream, and pure-safe RFC 6455 loopback ClientWebSocket are verified)",
         ),
         String::from(
             "Remaining BCL & runtime gaps (arbitrary user ref structs, custom IEqualityComparer<T> LINQ GroupBy/Join, PLINQ, EH filter clauses)",
@@ -94,7 +94,7 @@ fn build_tier_report(info: &WorkspaceInfo, level: CompatibilityLevel) -> Compati
             l1_capabilities(),
         ),
         CompatibilityLevel::L2ModernDotNet => (
-            "Broad CoreLib, Multi-Assembly/Enum/Comparer, Index/Range/Memory/Immutable, ZipArchive/Sorted/LinkedList/Lazy, XML/JSON/PriorityQueue, Value Types/Calendar, Collections/Streams/Regex, System.Numerics/BitOps/FIPS Crypto/KDF/GZip, LINQ/Span, Async/Parallel, Reflection, Multi-Threading & Loopback HTTP/TCP Subset Verified",
+            "Broad CoreLib, Multi-Assembly/Enum/Comparer, Ordered/Frozen/SearchValues/.NET 6-10 LINQ, Index/Range/Memory/Immutable, ZipArchive/Sorted/LinkedList/Lazy, XML/JSON/PriorityQueue, Value Types/Calendar, Collections/Streams/Regex, System.Numerics/BitOps/FIPS Crypto/KDF/GZip, PeriodicTimer/W3C Activity/Concurrent Collections, LINQ/Span, Async/Parallel, Reflection, Multi-Threading & Loopback HTTP/TCP/WebSocket Subset Verified",
             None,
             l2_capabilities(),
         ),
@@ -165,7 +165,7 @@ fn l2_capabilities() -> Vec<String> {
             "Exact 96-bit base-10 System.Decimal (ToEven/AwayFromZero rounding, scale preservation), System.Numerics (BigInteger, BitOperations, Complex, Vector2, Vector3, Vector4, Matrix4x4, Quaternion), System.DateTime, System.DateOnly, System.TimeOnly, System.DateTimeOffset, System.TimeSpan, System.Guid, System.Nullable<T>, and thread-safe System.Lazy<T>",
         ),
         String::from(
-            "System.Collections.Generic (List<T>, Dictionary<K,V>, HashSet<T> set algebra, Queue<T>, Stack<T>, PriorityQueue<TElement, TPriority>, SortedDictionary<K,V>, SortedSet<T>, LinkedList<T>/LinkedListNode<T>), System.Collections.Immutable (ImmutableArray<T>, ImmutableList<T>, ImmutableDictionary<K, V> with builders & LINQ materializers), and thread-safe CAS System.Collections.Concurrent.ConcurrentDictionary<K,V>",
+            "System.Collections.Generic (List<T>, Dictionary<K,V>, HashSet<T> set algebra, Queue<T>, Stack<T>, PriorityQueue<TElement, TPriority>, SortedDictionary<K,V>, SortedSet<T>, LinkedList<T>/LinkedListNode<T>, .NET 9/10 OrderedDictionary<K,V>), .NET 8-10 System.Collections.Frozen (FrozenDictionary<K,V>, FrozenSet<T>), System.Collections.Immutable (ImmutableArray<T>, ImmutableList<T>, ImmutableDictionary<K, V> with builders & LINQ materializers), and thread-safe System.Collections.Concurrent (ConcurrentDictionary<K,V>, ConcurrentQueue<T>, ConcurrentBag<T>, bounded BlockingCollection<T>)",
         ),
         String::from(
             "System.Text.Encoding (UTF8/ASCII), System.Convert (Base64/Hex + primitive conversions), System.IO.Path / File / Directory / FileStream / MemoryStream / StreamReader / StreamWriter / BinaryReader / BinaryWriter, RFC 1951/1952 System.IO.Compression.GZipStream & DeflateStream, pure-safe PKWARE System.IO.Compression.ZipArchive / ZipArchiveEntry / ZipFile (bidirectional .NET 10 byte interop), and pure-safe bounded System.Text.RegularExpressions.Regex (IsMatch, Match/NextMatch/Matches, groups, Replace, Split, IgnoreCase/Multiline)",
@@ -177,13 +177,13 @@ fn l2_capabilities() -> Vec<String> {
             "IEnumerable<T> / IEnumerator<T> / IDisposable & foreach (arrays, List<T>, Dictionary<K,V>, HashSet<T>, Queue<T>, Stack<T>, ConcurrentDictionary<K,V>, string, and real Roslyn yield return / yield break iterator state machines with try/finally disposal)",
         ),
         String::from(
-            "System.Linq.Enumerable core deferred & terminal streaming operators (Where, Select, SelectMany, OrderBy/ThenBy, Take/Skip, Distinct, Concat, Zip, Range/Repeat/Empty, Count/Sum/Min/Max/Average/Aggregate, First/Last/Single, Any/All/Contains, ToList/ToArray/ToDictionary)",
+            "System.Linq.Enumerable core & .NET 6-10 deferred/terminal streaming operators (Where, Select, SelectMany, OrderBy/ThenBy, Order/OrderDescending, Take/Take(Range)/Skip, Distinct/DistinctBy, MinBy/MaxBy, ExceptBy/IntersectBy/UnionBy, Chunk, CountBy, AggregateBy, Index(), Concat, Zip, Range/Repeat/Empty, Count/Sum/Min/Max/Average/Aggregate, First/Last/Single, Any/All/Contains, ToList/ToArray/ToDictionary)",
         ),
         String::from(
-            "Pure-safe GC-rooted System.Span<T>, System.ReadOnlySpan<T>, System.MemoryExtensions (AsSpan, Slice, IndexOf, Contains, SequenceEqual, CopyTo, Fill, Clear, bounds-checked indexing), System.Index / System.Range (^1, 1..^2, RuntimeHelpers.GetSubArray<T>), GC-traced System.Memory<T> / System.ReadOnlyMemory<T> / System.ArraySegment<T>, and System.Buffers.ArrayPool<T>.Shared (Rent/Return)",
+            "Pure-safe GC-rooted System.Span<T>, System.ReadOnlySpan<T>, System.MemoryExtensions (AsSpan, Slice, IndexOf, IndexOfAny, IndexOfAnyExcept, LastIndexOfAny, LastIndexOfAnyExcept, Contains, ContainsAny, ContainsAnyExcept, SequenceEqual, CopyTo, Fill, Clear, bounds-checked indexing), .NET 8-10 System.Buffers.SearchValues<char> / SearchValues<byte>, System.Index / System.Range (^1, 1..^2, RuntimeHelpers.GetSubArray<T>), GC-traced System.Memory<T> / System.ReadOnlyMemory<T> / System.ArraySegment<T>, and System.Buffers.ArrayPool<T>.Shared (Rent/Return)",
         ),
         String::from(
-            "System.Math / System.MathF (Abs, Min, Max, Clamp, Sign, DivRem, Sqrt, Pow, Floor, Ceiling, Round, Truncate, Sin/Cos/Tan/Exp/Log), System.Single/Double (IsNaN, IsInfinity), System.BitConverter, System.Diagnostics.Stopwatch, and System.Environment (NewLine, CurrentManagedThreadId, ProcessorCount, TickCount64, GetEnvironmentVariable)",
+            "System.Math / System.MathF (Abs, Min, Max, Clamp, Sign, DivRem, Sqrt, Pow, Floor, Ceiling, Round, Truncate, Sin/Cos/Tan/Exp/Log), System.Single/Double (IsNaN, IsInfinity), System.BitConverter, System.Diagnostics.Stopwatch, W3C System.Diagnostics.ActivitySource / Activity / ActivityListener / ActivityEvent, and System.Environment (NewLine, CurrentManagedThreadId, ProcessorCount, TickCount64, GetEnvironmentVariable)",
         ),
         String::from(
             "Pure-safe XML 1.0 System.Xml.Linq (XDocument, XElement, XAttribute, XmlException), System.Text.Json.JsonSerializer with JsonSerializerOptions (CamelCase, WriteIndented, PropertyNameCaseInsensitive), [JsonPropertyName]/[JsonIgnore], Utf8JsonWriter, and JsonDocument / JsonElement DOM (Parse, RootElement, ValueKind, GetProperty, TryGetProperty, EnumerateArray, EnumerateObject, GetRawText, Dispose)",
@@ -192,10 +192,10 @@ fn l2_capabilities() -> Vec<String> {
             "System.Reflection / forge-reflection (ldtoken, typeof, Object.GetType, Assembly.GetExecutingAssembly, Type.Assembly, Type, PropertyInfo, FieldInfo, ConstructorInfo, MethodBase.Invoke, Activator.CreateInstance, and ECMA-335 0x0C CustomAttribute GetCustomAttributes/IsDefined)",
         ),
         String::from(
-            "System.Uri / System.UriBuilder (RFC 3986 parsing, escaping, equality, UriFormatException), System.Net.Http.HttpClient loopback HTTP/1.1 (127.0.0.1 / localhost), and loopback System.Net.Sockets (IPAddress, IPEndPoint, TcpListener, TcpClient, NetworkStream)",
+            "System.Uri / System.UriBuilder (RFC 3986 parsing, escaping, equality, UriFormatException), System.Net.Http.HttpClient loopback HTTP/1.1 (127.0.0.1 / localhost), loopback System.Net.Sockets (IPAddress, IPEndPoint, TcpListener, TcpClient, NetworkStream), and pure-safe RFC 6455 loopback System.Net.WebSockets.ClientWebSocket",
         ),
         String::from(
-            "System.Threading.Thread (real OS threads, Start/Join/Sleep), Monitor/lock (re-entrant & cross-thread Wait/Pulse), and Interlocked atomics",
+            "System.Threading.Thread (real OS threads, Start/Join/Sleep), Monitor/lock (re-entrant & cross-thread Wait/Pulse), Interlocked atomics, and System.Threading.PeriodicTimer",
         ),
         String::from(
             "System.Threading.Tasks.Task / Task<T> / ValueTask<T> real C# async/await state machines, TaskCompletionSource<T>, Task.Run, Task.Delay, Task.WhenAll, Task.WhenAny, and real OS-threaded System.Threading.Tasks.Parallel (For, ForEach<T>, Invoke, ParallelOptions, CancellationToken, AggregateException)",
@@ -306,10 +306,16 @@ mod tests {
         "SortedDictionary<K,V>",
         "SortedSet<T>",
         "LinkedList<T>",
+        "OrderedDictionary<K,V>",
+        "FrozenDictionary<K,V>",
+        "FrozenSet<T>",
         "ImmutableArray<T>",
         "ImmutableList<T>",
         "ImmutableDictionary<K, V>",
         "ConcurrentDictionary<K,V>",
+        "ConcurrentQueue<T>",
+        "ConcurrentBag<T>",
+        "BlockingCollection<T>",
         "System.Text.Encoding",
         "System.Convert",
         "FileStream",
@@ -338,8 +344,14 @@ mod tests {
         "IEnumerable<T>",
         "yield return",
         "System.Linq.Enumerable",
+        "DistinctBy",
+        "CountBy",
+        "AggregateBy",
+        "Take(Range)",
         "System.Span<T>",
         "MemoryExtensions",
+        "SearchValues<char>",
+        "SearchValues<byte>",
         "System.Index",
         "System.Range",
         "RuntimeHelpers.GetSubArray<T>",
@@ -351,6 +363,9 @@ mod tests {
         "System.MathF",
         "BitConverter",
         "System.Diagnostics.Stopwatch",
+        "ActivitySource",
+        "ActivityListener",
+        "ActivityEvent",
         "System.Xml.Linq",
         "XDocument",
         "JsonSerializer",
@@ -365,7 +380,9 @@ mod tests {
         "HttpClient",
         "TcpListener",
         "NetworkStream",
+        "ClientWebSocket",
         "System.Threading.Thread",
+        "PeriodicTimer",
         "Task.WhenAll",
         "Task.WhenAny",
         "Task.Delay",
@@ -384,17 +401,19 @@ mod tests {
         for token in [
             "CoreLib",
             "Multi-Assembly/Enum/Comparer",
+            "Ordered/Frozen/SearchValues/.NET 6-10 LINQ",
             "Index/Range/Memory/Immutable",
             "ZipArchive/Sorted/LinkedList/Lazy",
             "XML/JSON/PriorityQueue",
             "Value Types/Calendar",
             "Collections/Streams/Regex",
             "System.Numerics/BitOps/FIPS Crypto/KDF/GZip",
+            "PeriodicTimer/W3C Activity/Concurrent Collections",
             "LINQ/Span",
             "Async/Parallel",
             "Reflection",
             "Multi-Threading",
-            "Loopback HTTP",
+            "Loopback HTTP/TCP/WebSocket",
         ] {
             assert!(l2.status.contains(token), "missing L2 status `{token}`");
         }
@@ -424,6 +443,15 @@ mod tests {
             );
         }
         for implemented in [
+            "OrderedDictionary<K,V>",
+            "FrozenDictionary<K,V>",
+            "FrozenSet<T>",
+            "SearchValues<char>",
+            "PeriodicTimer",
+            "ActivitySource",
+            "ConcurrentQueue<T>",
+            "ConcurrentBag<T>",
+            "BlockingCollection<T>",
             "ZipArchive",
             "SortedDictionary<K,V>",
             "SortedSet<T>",
