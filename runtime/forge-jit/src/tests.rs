@@ -2379,3 +2379,391 @@ fn executes_tier1_and_tier2_sse2_float_double_nan_frem_and_arrays() -> Result<()
     }
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn phase16d_sse2_minmax_sqrt_abs_encodings_and_bit_exact_execution() -> Result<()> {
+    use crate::OptLevel;
+    use crate::x64::Xmm;
+
+    // 1. Verify raw SSE2 x64 instruction byte encodings for sqrtsd, sqrtss, minsd, maxsd,
+    //    minss, maxss, andpd, andps, orpd, orps.
+    let mut asm = Assembler::new();
+    asm.sqrtsd(Xmm::Xmm0, Xmm::Xmm1); // F2 0F 51 C1
+    asm.sqrtss(Xmm::Xmm2, Xmm::Xmm3); // F3 0F 51 D3
+    asm.minsd(Xmm::Xmm0, Xmm::Xmm1); // F2 0F 5D C1
+    asm.maxsd(Xmm::Xmm0, Xmm::Xmm1); // F2 0F 5F C1
+    asm.minss(Xmm::Xmm2, Xmm::Xmm3); // F3 0F 5D D3
+    asm.maxss(Xmm::Xmm2, Xmm::Xmm3); // F3 0F 5F D3
+    asm.andpd(Xmm::Xmm0, Xmm::Xmm1); // 66 0F 54 C1
+    asm.andps(Xmm::Xmm0, Xmm::Xmm1); // 0F 54 C1
+    asm.orpd(Xmm::Xmm0, Xmm::Xmm1); // 66 0F 56 C1
+    asm.orps(Xmm::Xmm0, Xmm::Xmm1); // 0F 56 C1
+    let code = asm.finish()?;
+    assert_eq!(
+        code,
+        vec![
+            0xF2, 0x0F, 0x51, 0xC1, // sqrtsd xmm0, xmm1
+            0xF3, 0x0F, 0x51, 0xD3, // sqrtss xmm2, xmm3
+            0xF2, 0x0F, 0x5D, 0xC1, // minsd xmm0, xmm1
+            0xF2, 0x0F, 0x5F, 0xC1, // maxsd xmm0, xmm1
+            0xF3, 0x0F, 0x5D, 0xD3, // minss xmm2, xmm3
+            0xF3, 0x0F, 0x5F, 0xD3, // maxss xmm2, xmm3
+            0x66, 0x0F, 0x54, 0xC1, // andpd xmm0, xmm1
+            0x0F, 0x54, 0xC1, // andps xmm0, xmm1
+            0x66, 0x0F, 0x56, 0xC1, // orpd xmm0, xmm1
+            0x0F, 0x56, 0xC1, // orps xmm0, xmm1
+        ]
+    );
+
+    // 2. Execute FMin/FMax (F64 & F32) across normal, -0.0/+0.0, +/-Inf, and distinct NaNs
+    //    at BOTH Tier 1 & Tier 2, verifying 100% bit-exact IEEE-754-2019 / .NET 10 parity!
+    let make_minmax_mod = |is_max: bool, ty: IrType| IrModule {
+        functions: vec![IrFunction {
+            name: String::from(if is_max { "FMaxTest" } else { "FMinTest" }),
+            params: vec![ty, ty],
+            return_type: Some(ty),
+            locals: Vec::new(),
+            value_types: vec![ty, ty, ty],
+            blocks: vec![BasicBlock {
+                id: BlockId(0),
+                il_start_offset: 0,
+                instructions: vec![
+                    IrInst::LoadArg {
+                        dst: ValueId(0),
+                        index: 0,
+                        ty,
+                    },
+                    IrInst::LoadArg {
+                        dst: ValueId(1),
+                        index: 1,
+                        ty,
+                    },
+                    if is_max {
+                        IrInst::FMax {
+                            dst: ValueId(2),
+                            lhs: ValueId(0),
+                            rhs: ValueId(1),
+                            ty,
+                        }
+                    } else {
+                        IrInst::FMin {
+                            dst: ValueId(2),
+                            lhs: ValueId(0),
+                            rhs: ValueId(1),
+                            ty,
+                        }
+                    },
+                ],
+                terminator: Terminator::Ret(Some((ValueId(2), ty))),
+            }],
+            safepoints: Vec::new(),
+        }],
+        entry_index: 0,
+        method_tokens: Vec::new(),
+        static_fields: Vec::new(),
+    };
+
+    let neg_nan_f64: u64 = 0xFFF8_0000_0000_0000; // .NET double.NaN
+    let pos_nan_f64: u64 = 0x7FF8_0000_0000_0042; // custom payload qNaN
+    let f64_cases: &[(u64, u64, u64, u64)] = &[
+        // (a_bits, b_bits, expected_min_bits, expected_max_bits)
+        (
+            1.5f64.to_bits(),
+            3.25f64.to_bits(),
+            1.5f64.to_bits(),
+            3.25f64.to_bits(),
+        ),
+        (
+            3.25f64.to_bits(),
+            1.5f64.to_bits(),
+            1.5f64.to_bits(),
+            3.25f64.to_bits(),
+        ),
+        (
+            (-0.0f64).to_bits(),
+            0.0f64.to_bits(),
+            (-0.0f64).to_bits(),
+            0.0f64.to_bits(),
+        ),
+        (
+            0.0f64.to_bits(),
+            (-0.0f64).to_bits(),
+            (-0.0f64).to_bits(),
+            0.0f64.to_bits(),
+        ),
+        (
+            f64::NEG_INFINITY.to_bits(),
+            f64::INFINITY.to_bits(),
+            f64::NEG_INFINITY.to_bits(),
+            f64::INFINITY.to_bits(),
+        ),
+        (neg_nan_f64, 1.0f64.to_bits(), neg_nan_f64, neg_nan_f64),
+        (1.0f64.to_bits(), neg_nan_f64, neg_nan_f64, neg_nan_f64),
+        (neg_nan_f64, pos_nan_f64, neg_nan_f64, neg_nan_f64),
+        (pos_nan_f64, neg_nan_f64, pos_nan_f64, pos_nan_f64),
+    ];
+
+    for level in [OptLevel::Tier1Baseline, OptLevel::Tier2Optimizing] {
+        let mut engine = JitExecutionEngine::new();
+        let (min_m, min_r) =
+            engine.compile_ir_module_with_level(&make_minmax_mod(false, IrType::F64), level)?;
+        let (max_m, max_r) =
+            engine.compile_ir_module_with_level(&make_minmax_mod(true, IrType::F64), level)?;
+        assert!(min_r.unwind_entry_verified && max_r.unwind_entry_verified);
+        assert!(min_m.is_execute_read_only()? && max_m.is_execute_read_only()?);
+
+        for &(a, b, exp_min, exp_max) in f64_cases {
+            assert_eq!(
+                min_m.invoke(&[JitValue::F64(a), JitValue::F64(b)])?,
+                Some(JitValue::F64(exp_min)),
+                "FMin(0x{a:016X}, 0x{b:016X}) mismatch at {level:?}"
+            );
+            assert_eq!(
+                max_m.invoke(&[JitValue::F64(a), JitValue::F64(b)])?,
+                Some(JitValue::F64(exp_max)),
+                "FMax(0x{a:016X}, 0x{b:016X}) mismatch at {level:?}"
+            );
+        }
+
+        let (min_f32, _) =
+            engine.compile_ir_module_with_level(&make_minmax_mod(false, IrType::F32), level)?;
+        let (max_f32, _) =
+            engine.compile_ir_module_with_level(&make_minmax_mod(true, IrType::F32), level)?;
+        let neg_nan_f32: u32 = 0xFFC0_0000;
+        let f32_cases: &[(u32, u32, u32, u32)] = &[
+            (
+                (-0.0f32).to_bits(),
+                0.0f32.to_bits(),
+                (-0.0f32).to_bits(),
+                0.0f32.to_bits(),
+            ),
+            (
+                0.0f32.to_bits(),
+                (-0.0f32).to_bits(),
+                (-0.0f32).to_bits(),
+                0.0f32.to_bits(),
+            ),
+            (neg_nan_f32, 2.5f32.to_bits(), neg_nan_f32, neg_nan_f32),
+            (2.5f32.to_bits(), neg_nan_f32, neg_nan_f32, neg_nan_f32),
+            (
+                (-4.0f32).to_bits(),
+                2.5f32.to_bits(),
+                (-4.0f32).to_bits(),
+                2.5f32.to_bits(),
+            ),
+        ];
+        for &(a, b, exp_min, exp_max) in f32_cases {
+            assert_eq!(
+                min_f32.invoke(&[JitValue::F32(a), JitValue::F32(b)])?,
+                Some(JitValue::F32(exp_min)),
+                "FMin32(0x{a:08X}, 0x{b:08X}) mismatch at {level:?}"
+            );
+            assert_eq!(
+                max_f32.invoke(&[JitValue::F32(a), JitValue::F32(b)])?,
+                Some(JitValue::F32(exp_max)),
+                "FMax32(0x{a:08X}, 0x{b:08X}) mismatch at {level:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn phase16d_double_float_array_jit_bounds_and_null_traps() -> Result<()> {
+    use forge_cts::StaticStorage;
+    use forge_foundation::ForgeError;
+    use forge_gc::{GcHeap, GcPolicy, ManagedValue};
+    use forge_ir::JitFaultKind;
+
+    use crate::{JitRuntimeContext, OptLevel};
+
+    // Function: double ReadAt(double[] arr, int idx) => arr[idx];
+    let read_f64_mod = IrModule {
+        functions: vec![IrFunction {
+            name: String::from("ReadDoubleAt"),
+            params: vec![IrType::GC_REF, IrType::I32],
+            return_type: Some(IrType::F64),
+            locals: Vec::new(),
+            value_types: vec![IrType::GC_REF, IrType::I32, IrType::F64],
+            blocks: vec![BasicBlock {
+                id: BlockId(0),
+                il_start_offset: 0,
+                instructions: vec![
+                    IrInst::LoadArg {
+                        dst: ValueId(0),
+                        index: 0,
+                        ty: IrType::GC_REF,
+                    },
+                    IrInst::LoadArg {
+                        dst: ValueId(1),
+                        index: 1,
+                        ty: IrType::I32,
+                    },
+                    IrInst::LoadArrayElemF64 {
+                        dst: ValueId(2),
+                        array: ValueId(0),
+                        index: ValueId(1),
+                    },
+                ],
+                terminator: Terminator::Ret(Some((ValueId(2), IrType::F64))),
+            }],
+            safepoints: Vec::new(),
+        }],
+        entry_index: 0,
+        method_tokens: Vec::new(),
+        static_fields: Vec::new(),
+    };
+
+    // Function: float AllocAndWrite(int len, int idx, float val)
+    let write_f32_mod = IrModule {
+        functions: vec![IrFunction {
+            name: String::from("AllocAndWriteFloat"),
+            params: vec![IrType::I32, IrType::I32, IrType::F32],
+            return_type: Some(IrType::F32),
+            locals: vec![IrType::GC_REF],
+            value_types: vec![
+                IrType::I32,    // v0: len
+                IrType::GC_REF, // v1: float[]
+                IrType::I32,    // v2: idx
+                IrType::F32,    // v3: val
+                IrType::F32,    // v4: loaded
+            ],
+            blocks: vec![BasicBlock {
+                id: BlockId(0),
+                il_start_offset: 0,
+                instructions: vec![
+                    IrInst::LoadArg {
+                        dst: ValueId(0),
+                        index: 0,
+                        ty: IrType::I32,
+                    },
+                    IrInst::AllocArrayF32 {
+                        dst: ValueId(1),
+                        length: ValueId(0),
+                    },
+                    IrInst::StoreLocal {
+                        index: 0,
+                        value: ValueId(1),
+                        ty: IrType::GC_REF,
+                    },
+                    IrInst::LoadArg {
+                        dst: ValueId(2),
+                        index: 1,
+                        ty: IrType::I32,
+                    },
+                    IrInst::LoadArg {
+                        dst: ValueId(3),
+                        index: 2,
+                        ty: IrType::F32,
+                    },
+                    IrInst::StoreArrayElemF32 {
+                        array: ValueId(1),
+                        index: ValueId(2),
+                        value: ValueId(3),
+                    },
+                    IrInst::LoadArrayElemF32 {
+                        dst: ValueId(4),
+                        array: ValueId(1),
+                        index: ValueId(2),
+                    },
+                ],
+                terminator: Terminator::Ret(Some((ValueId(4), IrType::F32))),
+            }],
+            safepoints: Vec::new(),
+        }],
+        entry_index: 0,
+        method_tokens: Vec::new(),
+        static_fields: Vec::new(),
+    };
+
+    for level in [OptLevel::Tier1Baseline, OptLevel::Tier2Optimizing] {
+        let mut engine = JitExecutionEngine::new();
+        let (read_m, read_r) = engine.compile_ir_module_with_level(&read_f64_mod, level)?;
+        let (write_m, write_r) = engine.compile_ir_module_with_level(&write_f32_mod, level)?;
+        assert!(read_r.unwind_entry_verified && write_r.unwind_entry_verified);
+
+        let mut heap = GcHeap::new(GcPolicy::new().with_collection_threshold(None));
+        let mut statics = StaticStorage::default();
+        let arr = heap.alloc_array(forge_gc::ArrayElementKind::F64, 3)?;
+        heap.set_array_element(arr, 1, ManagedValue::from_f64(-42.5))?;
+        let roots = [arr];
+
+        // Valid double[] read succeeds.
+        {
+            let mut ctx = JitRuntimeContext::new(&mut heap, &mut statics, &[], &roots);
+            let val = read_m
+                .invoke_with_context(&[JitValue::GcRef(Some(arr)), JitValue::I32(1)], &mut ctx)?;
+            assert_eq!(ctx.fault(), JitFaultKind::None);
+            assert_eq!(val, Some(JitValue::from_f64(-42.5)));
+        }
+
+        // Null double[] read traps cleanly with NullReferenceException (code 540).
+        {
+            let mut ctx = JitRuntimeContext::new(&mut heap, &mut statics, &[], &roots);
+            let err = read_m
+                .invoke_with_context(&[JitValue::GcRef(None), JitValue::I32(0)], &mut ctx)
+                .err()
+                .ok_or_else(|| ForgeError::runtime(799, "expected NullReferenceException"))?;
+            assert_eq!(ctx.fault(), JitFaultKind::NullReference);
+            assert_eq!(err.code().number(), 540);
+        }
+
+        // Out-of-bounds double[] read (both negative and >= length) traps with IndexOutOfRange (542).
+        for bad_idx in [-1, 3] {
+            let mut ctx = JitRuntimeContext::new(&mut heap, &mut statics, &[], &roots);
+            let err = read_m
+                .invoke_with_context(
+                    &[JitValue::GcRef(Some(arr)), JitValue::I32(bad_idx)],
+                    &mut ctx,
+                )
+                .err()
+                .ok_or_else(|| ForgeError::runtime(799, "expected IndexOutOfRangeException"))?;
+            assert_eq!(ctx.fault(), JitFaultKind::IndexOutOfRange);
+            assert_eq!(err.code().number(), 542);
+        }
+
+        // Valid float[] alloc + store + load with forced GC succeeds.
+        {
+            let mut ctx = JitRuntimeContext::new(&mut heap, &mut statics, &[], &roots)
+                .with_force_collect_once(true);
+            let val = write_m.invoke_with_context(
+                &[JitValue::I32(4), JitValue::I32(2), JitValue::from_f32(3.75)],
+                &mut ctx,
+            )?;
+            assert_eq!(ctx.fault(), JitFaultKind::None);
+            assert_eq!(val, Some(JitValue::from_f32(3.75)));
+            assert!(ctx.safepoint_gc_cycles() >= 1);
+        }
+
+        // Negative float[] length traps with NegativeArrayLength (OverflowException 523).
+        {
+            let mut ctx = JitRuntimeContext::new(&mut heap, &mut statics, &[], &roots);
+            let err = write_m
+                .invoke_with_context(
+                    &[JitValue::I32(-2), JitValue::I32(0), JitValue::from_f32(1.0)],
+                    &mut ctx,
+                )
+                .err()
+                .ok_or_else(|| ForgeError::runtime(799, "expected OverflowException"))?;
+            assert_eq!(ctx.fault(), JitFaultKind::NegativeArrayLength);
+            assert_eq!(err.code().number(), 523);
+        }
+
+        // OOB float[] write traps with IndexOutOfRangeException (542).
+        {
+            let mut ctx = JitRuntimeContext::new(&mut heap, &mut statics, &[], &roots);
+            let err = write_m
+                .invoke_with_context(
+                    &[JitValue::I32(2), JitValue::I32(5), JitValue::from_f32(1.0)],
+                    &mut ctx,
+                )
+                .err()
+                .ok_or_else(|| ForgeError::runtime(799, "expected IndexOutOfRangeException"))?;
+            assert_eq!(ctx.fault(), JitFaultKind::IndexOutOfRange);
+            assert_eq!(err.code().number(), 542);
+        }
+    }
+    Ok(())
+}

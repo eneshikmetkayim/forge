@@ -926,6 +926,21 @@ fn emit_function(
                     );
                     emit_store_xmm_slot(asm, layout.value_disp(*dst)?, Xmm::Xmm0, *ty);
                 }
+                IrInst::FMin { dst, lhs, rhs, ty } | IrInst::FMax { dst, lhs, rhs, ty } => {
+                    let is_max = matches!(inst, IrInst::FMax { .. });
+                    emit_load_xmm_slot(asm, Xmm::Xmm0, layout.value_disp(*lhs)?, *ty);
+                    emit_load_xmm_slot(asm, Xmm::Xmm1, layout.value_disp(*rhs)?, *ty);
+                    emit_float_minmax(
+                        asm,
+                        is_max,
+                        *ty == IrType::F64,
+                        Xmm::Xmm0,
+                        Xmm::Xmm0,
+                        Xmm::Xmm1,
+                        Xmm::Xmm1,
+                    )?;
+                    emit_store_xmm_slot(asm, layout.value_disp(*dst)?, Xmm::Xmm0, *ty);
+                }
                 IrInst::Not { dst, src, ty } => {
                     emit_load_slot(asm, Reg::Rax, layout.value_disp(*src)?, *ty);
                     if ty.is_64_bit() {
@@ -1971,6 +1986,8 @@ const fn inst_dst(inst: &IrInst) -> Option<ValueId> {
         | IrInst::Neg { dst, .. }
         | IrInst::Sqrt { dst, .. }
         | IrInst::FAbs { dst, .. }
+        | IrInst::FMin { dst, .. }
+        | IrInst::FMax { dst, .. }
         | IrInst::And { dst, .. }
         | IrInst::Or { dst, .. }
         | IrInst::Xor { dst, .. }
@@ -2055,7 +2072,9 @@ fn visit_inst_uses(inst: &IrInst, mut f: impl FnMut(ValueId)) {
         | IrInst::Cgt { lhs, rhs, .. }
         | IrInst::CgtUn { lhs, rhs, .. }
         | IrInst::Clt { lhs, rhs, .. }
-        | IrInst::CltUn { lhs, rhs, .. } => {
+        | IrInst::CltUn { lhs, rhs, .. }
+        | IrInst::FMin { lhs, rhs, .. }
+        | IrInst::FMax { lhs, rhs, .. } => {
             f(*lhs);
             f(*rhs);
         }
@@ -2340,6 +2359,97 @@ pub(crate) fn emit_float_abs(
         asm.movd_xmm_gpr(tmp_xmm, tmp_gpr);
         asm.andps(dst, tmp_xmm);
     }
+}
+
+/// Emits bit-exact IEEE-754-2019 / `.NET 10` `Math.Min`/`Math.Max`/`MathF.Min`/`MathF.Max`
+/// using hardware SSE2 `minsd`/`maxsd`/`minss`/`maxss` on the fast path, with exact
+/// `-0.0 < +0.0` (`orpd`/`andpd`/`orps`/`andps`) and `NaN` bit-pattern propagation (`lhs`
+/// then `rhs`) on the rare equal/unordered slow path.
+pub(crate) fn emit_float_minmax(
+    asm: &mut Assembler,
+    is_max: bool,
+    is_f64: bool,
+    dst: Xmm,
+    lhs: Xmm,
+    rhs: Xmm,
+    scratch_xmm: Xmm,
+) -> Result<()> {
+    if lhs == rhs {
+        if dst != lhs {
+            if is_f64 {
+                asm.movsd_rr(dst, lhs);
+            } else {
+                asm.movss_rr(dst, lhs);
+            }
+        }
+        return Ok(());
+    }
+
+    let rhs_op = if dst == rhs {
+        if is_f64 {
+            asm.movsd_rr(scratch_xmm, rhs);
+            asm.movsd_rr(dst, lhs);
+        } else {
+            asm.movss_rr(scratch_xmm, rhs);
+            asm.movss_rr(dst, lhs);
+        }
+        scratch_xmm
+    } else {
+        if dst != lhs {
+            if is_f64 {
+                asm.movsd_rr(dst, lhs);
+            } else {
+                asm.movss_rr(dst, lhs);
+            }
+        }
+        rhs
+    };
+
+    let slow_path = asm.create_label();
+    let equal_case = asm.create_label();
+    let done = asm.create_label();
+
+    if is_f64 {
+        asm.ucomisd(dst, rhs_op);
+    } else {
+        asm.ucomiss(dst, rhs_op);
+    }
+    asm.jcc(Cond::E, slow_path);
+
+    match (is_max, is_f64) {
+        (false, true) => asm.minsd(dst, rhs_op),
+        (true, true) => asm.maxsd(dst, rhs_op),
+        (false, false) => asm.minss(dst, rhs_op),
+        (true, false) => asm.maxss(dst, rhs_op),
+    }
+    asm.jmp(done);
+
+    asm.bind_label(slow_path)?;
+    asm.jcc(Cond::Np, equal_case);
+
+    if is_f64 {
+        asm.ucomisd(dst, dst);
+    } else {
+        asm.ucomiss(dst, dst);
+    }
+    asm.jcc(Cond::P, done);
+    if is_f64 {
+        asm.movsd_rr(dst, rhs_op);
+    } else {
+        asm.movss_rr(dst, rhs_op);
+    }
+    asm.jmp(done);
+
+    asm.bind_label(equal_case)?;
+    match (is_max, is_f64) {
+        (false, true) => asm.orpd(dst, rhs_op),
+        (true, true) => asm.andpd(dst, rhs_op),
+        (false, false) => asm.orps(dst, rhs_op),
+        (true, false) => asm.andps(dst, rhs_op),
+    }
+
+    asm.bind_label(done)?;
+    Ok(())
 }
 
 pub(crate) fn emit_float_to_i32(asm: &mut Assembler, dst: Reg, src: Xmm, is_f64: bool) {

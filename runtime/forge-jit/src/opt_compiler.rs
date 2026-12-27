@@ -21,8 +21,8 @@ use crate::compiler::{
     CompiledCodeArtifact, FloatCmpKind, GcStackMap, GcStackMapEntry, OptLevel,
     RuntimeCodegenBindings, TRAP_ARITHMETIC_OVERFLOW, TRAP_DIVIDE_BY_ZERO, TRAP_HELPER_ERROR,
     emit_entry_thunk_if_needed, emit_float_abs, emit_float_cmp_setcc, emit_float_cond_br,
-    emit_float_neg, emit_float_to_i32, emit_float_to_i64, emit_float_to_u32, emit_float_to_u64,
-    emit_load_xmm_slot, emit_store_xmm_slot, emit_u64_to_f64,
+    emit_float_minmax, emit_float_neg, emit_float_to_i32, emit_float_to_i64, emit_float_to_u32,
+    emit_float_to_u64, emit_load_xmm_slot, emit_store_xmm_slot, emit_u64_to_f64,
 };
 use crate::regalloc::{
     RegAllocPlan, SlotLocation, ValueLocation, allocate_registers, inst_dst, visit_inst_uses,
@@ -1601,6 +1601,38 @@ fn emit_function_tier2(
                         emitter.store_xmm(dst, target, ty)?;
                     }
                 }
+                IrInst::FMin { dst, lhs, rhs, ty } | IrInst::FMax { dst, lhs, rhs, ty } => {
+                    let is_max = matches!(inst, IrInst::FMax { .. });
+                    let target = fused_xmm_target
+                        .or_else(|| plan.value_xmm(dst))
+                        .unwrap_or(Xmm::Xmm0);
+                    let lhs_x = if let Some(lx) = plan.value_xmm(lhs) {
+                        lx
+                    } else {
+                        emitter.load_xmm(Xmm::Xmm0, lhs, ty)?;
+                        Xmm::Xmm0
+                    };
+                    let rhs_x = if let Some(rx) = plan.value_xmm(rhs) {
+                        rx
+                    } else {
+                        emitter.load_xmm(Xmm::Xmm1, rhs, ty)?;
+                        Xmm::Xmm1
+                    };
+                    emit_float_minmax(
+                        emitter.asm,
+                        is_max,
+                        ty == IrType::F64,
+                        target,
+                        lhs_x,
+                        rhs_x,
+                        Xmm::Xmm1,
+                    )?;
+                    if fused_xmm_target.is_some() {
+                        consumed_next = true;
+                    } else if plan.value_xmm(dst).is_none() {
+                        emitter.store_xmm(dst, target, ty)?;
+                    }
+                }
                 IrInst::Not { dst, src, ty } => {
                     let target = fused_target
                         .or_else(|| plan.value_reg(dst))
@@ -2825,6 +2857,8 @@ fn detect_fused_xmm_store_target(
             | IrInst::Neg { ty, .. }
             | IrInst::Sqrt { ty, .. }
             | IrInst::FAbs { ty, .. }
+            | IrInst::FMin { ty, .. }
+            | IrInst::FMax { ty, .. }
             if ty.is_float()
     ) || matches!(
         inst,

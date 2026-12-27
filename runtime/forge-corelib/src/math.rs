@@ -6,10 +6,14 @@ use forge_metadata::{ElementType, MethodSig};
 
 use crate::{CoreLibContext, CoreLibOutcome, CoreValue, require_arg};
 
-/// `.NET 10` `Math.Min(double, double)` semantics: propagates `NaN` and orders `-0.0 < +0.0`.
+/// `.NET 10` `Math.Min(double, double)` semantics: propagates exact `NaN` bits (`a` then `b`)
+/// and orders `-0.0 < +0.0` (IEEE 754-2019 `minimum`).
 fn dotnet_min_f64(a: f64, b: f64) -> f64 {
-    if a.is_nan() || b.is_nan() {
-        return f64::NAN;
+    if a.is_nan() {
+        return a;
+    }
+    if b.is_nan() {
+        return b;
     }
     if a == 0.0 && b == 0.0 {
         return if a.is_sign_negative() { a } else { b };
@@ -17,10 +21,14 @@ fn dotnet_min_f64(a: f64, b: f64) -> f64 {
     if a < b { a } else { b }
 }
 
-/// `.NET 10` `Math.Max(double, double)` semantics: propagates `NaN` and orders `+0.0 > -0.0`.
+/// `.NET 10` `Math.Max(double, double)` semantics: propagates exact `NaN` bits (`a` then `b`)
+/// and orders `+0.0 > -0.0` (IEEE 754-2019 `maximum`).
 fn dotnet_max_f64(a: f64, b: f64) -> f64 {
-    if a.is_nan() || b.is_nan() {
-        return f64::NAN;
+    if a.is_nan() {
+        return a;
+    }
+    if b.is_nan() {
+        return b;
     }
     if a == 0.0 && b == 0.0 {
         return if a.is_sign_positive() { a } else { b };
@@ -30,8 +38,11 @@ fn dotnet_max_f64(a: f64, b: f64) -> f64 {
 
 /// `.NET 10` `Math.Min(float, float)` / `MathF.Min` semantics.
 fn dotnet_min_f32(a: f32, b: f32) -> f32 {
-    if a.is_nan() || b.is_nan() {
-        return f32::NAN;
+    if a.is_nan() {
+        return a;
+    }
+    if b.is_nan() {
+        return b;
     }
     if a == 0.0 && b == 0.0 {
         return if a.is_sign_negative() { a } else { b };
@@ -41,8 +52,11 @@ fn dotnet_min_f32(a: f32, b: f32) -> f32 {
 
 /// `.NET 10` `Math.Max(float, float)` / `MathF.Max` semantics.
 fn dotnet_max_f32(a: f32, b: f32) -> f32 {
-    if a.is_nan() || b.is_nan() {
-        return f32::NAN;
+    if a.is_nan() {
+        return a;
+    }
+    if b.is_nan() {
+        return b;
     }
     if a == 0.0 && b == 0.0 {
         return if a.is_sign_positive() { a } else { b };

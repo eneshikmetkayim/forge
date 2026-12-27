@@ -5,7 +5,7 @@
 //! `ECMA-335` integer wrapping, guarded division/overflow traps, GC safepoint metadata,
 //! and side-effect ordering.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use forge_foundation::{ForgeError, Result};
 
@@ -16,6 +16,21 @@ use crate::types::{BlockId, IrType, SafepointId, SafepointMetadata, ValueId};
 /// bounded, deterministic compilation time.
 const MAX_OPT_PASSES: usize = 8;
 
+/// Maximum instruction count of a pure leaf callee eligible for [`inline_small_leaf_calls`].
+const MAX_INLINE_INSTRUCTIONS: usize = 24;
+
+/// Maximum basic block count of a pure leaf callee eligible for [`inline_small_leaf_calls`].
+const MAX_INLINE_BLOCKS: usize = 8;
+
+/// Maximum total instructions permitted in a caller after inlining a callee.
+const MAX_CALLER_INSTRUCTIONS_AFTER_INLINE: usize = 512;
+
+/// Maximum total basic blocks permitted in a caller after inlining a callee.
+const MAX_CALLER_BLOCKS_AFTER_INLINE: usize = 64;
+
+/// Maximum inline expansions performed per caller function to guarantee bounded compile time.
+const MAX_INLINES_PER_CALLER: usize = 64;
+
 /// Deterministic summary of IR optimizations applied by [`optimize_function`] or
 /// [`optimize_module`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -24,6 +39,13 @@ pub struct OptStats {
     pub constants_folded: usize,
     /// Algebraic identities and strength reductions applied (e.g., `x + 0`, `x * 2^k`).
     pub algebraic_simplifications: usize,
+    /// Integer algebraic strength reductions applied (e.g., `x * 2^k` -> `x << k`,
+    /// identity shifts `x << 0`/`x >> 0` -> `x`, unsigned div/rem by `2^k`).
+    pub strength_reductions: usize,
+    /// Small pure leaf functions inlined into callers within an [`IrModule`].
+    pub functions_inlined: usize,
+    /// Pure non-trapping loop-invariant computations hoisted into loop preheaders.
+    pub loop_invariants_hoisted: usize,
     /// Redundant SSA copies, promoted locals, and forwarded local/arg loads eliminated.
     pub copies_propagated: usize,
     /// Dead pure instructions, dead scalar local stores, and unreachable blocks removed.
@@ -37,6 +59,8 @@ impl OptStats {
     pub const fn total_optimizations(&self) -> usize {
         self.constants_folded
             + self.algebraic_simplifications
+            + self.functions_inlined
+            + self.loop_invariants_hoisted
             + self.copies_propagated
             + self.dead_instructions_removed
     }
@@ -45,6 +69,9 @@ impl OptStats {
     pub const fn merge(&mut self, other: Self) {
         self.constants_folded += other.constants_folded;
         self.algebraic_simplifications += other.algebraic_simplifications;
+        self.strength_reductions += other.strength_reductions;
+        self.functions_inlined += other.functions_inlined;
+        self.loop_invariants_hoisted += other.loop_invariants_hoisted;
         self.copies_propagated += other.copies_propagated;
         self.dead_instructions_removed += other.dead_instructions_removed;
         self.passes_run += other.passes_run;
@@ -121,9 +148,34 @@ impl ConstVal {
             _ => None,
         }
     }
+
+    /// Returns `Some(k)` when this constant's unsigned bit pattern is a power of two
+    /// `2^k` (`k >= 1`), safe for unsigned division/remainder strength reduction.
+    const fn power_of_two_shift_unsigned(self) -> Option<u32> {
+        match self {
+            Self::I32(v) => {
+                let u = v.cast_unsigned();
+                if u > 1 && u.is_power_of_two() {
+                    Some(u.trailing_zeros())
+                } else {
+                    None
+                }
+            }
+            Self::I64(v) => {
+                let u = v.cast_unsigned();
+                if u > 1 && u.is_power_of_two() {
+                    Some(u.trailing_zeros())
+                } else {
+                    None
+                }
+            }
+            Self::F32(_) | Self::F64(_) => None,
+        }
+    }
 }
 
-/// Optimizes every [`IrFunction`] inside `module` in place and returns aggregated
+/// Optimizes every [`IrFunction`] inside `module` in place (including small-leaf function
+/// inlining, LICM, constant folding, strength reduction, and DCE) and returns aggregated
 /// [`OptStats`].
 ///
 /// # Errors
@@ -133,10 +185,26 @@ impl ConstVal {
 pub fn optimize_module(module: &mut IrModule) -> Result<OptStats> {
     module.validate()?;
     let mut total = OptStats::default();
+    // Phase 1: Optimize individual functions first so Debug-mode leaf helpers shrink cleanly
+    // before inlining eligibility checks.
     for func in &mut module.functions {
         let fn_stats = optimize_function(func)?;
         total.merge(fn_stats);
     }
+
+    // Phase 2: Inline small pure leaf functions into callers within the module.
+    let inlined = inline_small_leaf_calls(module)?;
+    total.functions_inlined += inlined;
+
+    // Phase 3: Re-optimize functions when inlining exposed fresh constant-folding, LICM,
+    // local-promotion, and strength-reduction opportunities.
+    if inlined > 0 {
+        for func in &mut module.functions {
+            let fn_stats = optimize_function(func)?;
+            total.merge(fn_stats);
+        }
+    }
+
     module.validate()?;
     Ok(total)
 }
@@ -145,12 +213,15 @@ pub fn optimize_module(module: &mut IrModule) -> Result<OptStats> {
 ///
 /// 1. Local-slot promotion (mem2reg-lite), intra-block redundant load forwarding, copy
 ///    propagation, and dead scalar local store elimination.
-/// 2. Constant folding (unary/binary integer ops, conversions, and constant branches).
-/// 3. Algebraic identities and strength reductions (`x + 0`, `x * 1`, `x * 0`, `x * 2^k`,
-///    `x - x`, `x ^ x`, `x & -1`, `x / 1`, identity shifts/conversions).
+/// 2. Constant folding (unary/binary integer/float ops, conversions, and constant branches).
+/// 3. Algebraic identities and integer strength reductions (`x + 0`, `x * 1`, `x * 0`,
+///    `x * 2^k` -> `x << k`, identity shifts, unsigned div/rem by `2^k`, `x - x`, `x ^ x`,
+///    `x & -1`, `x / 1`).
 /// 4. Unreachable basic block pruning with safepoint metadata remapping.
-/// 5. Dead code elimination (preserving all side-effecting ops and guarded traps).
-/// 6. Dense `ValueId` compaction when dead SSA values were removed.
+/// 5. Loop-invariant code motion ([`hoist_loop_invariants`]) hoisting pure non-trapping
+///    expressions out of single-entry natural loops into their preheaders.
+/// 6. Dead code elimination (preserving all side-effecting ops and guarded traps).
+/// 7. Dense `ValueId` compaction when dead SSA values were removed.
 ///
 /// # Errors
 ///
@@ -167,6 +238,8 @@ pub fn optimize_function(func: &mut IrFunction) -> Result<OptStats> {
         pass_promote_and_forward_locals(func, &mut stats);
         pass_fold_constants_and_algebraic(func, &mut stats)?;
         pass_prune_unreachable_blocks(func, &mut stats)?;
+        let hoisted = hoist_loop_invariants(func)?;
+        stats.loop_invariants_hoisted += hoisted;
         pass_dead_code_elimination(func, &mut stats);
 
         if stats.total_optimizations() == before {
@@ -503,22 +576,41 @@ fn pass_fold_constants_and_algebraic(func: &mut IrFunction, stats: &mut OptStats
                     }
                     new_insts.push(const_inst(dst, val));
                 }
-                SimplifyAction::Copy { dst, src } => {
+                SimplifyAction::Copy {
+                    dst,
+                    src,
+                    is_strength_reduction,
+                } => {
                     stats.algebraic_simplifications += 1;
+                    if is_strength_reduction {
+                        stats.strength_reductions += 1;
+                    }
                     let resolved = resolve_copy(src, &copy_map);
                     copy_map.insert(dst, resolved);
                     if let Some(&c) = consts.get(&resolved) {
                         consts.insert(dst, c);
                     }
                 }
-                SimplifyAction::Replace(replacement) => {
+                SimplifyAction::Replace(replacement, is_strength_reduction) => {
                     stats.algebraic_simplifications += 1;
+                    if is_strength_reduction {
+                        stats.strength_reductions += 1;
+                    }
                     new_insts.push(replacement);
                 }
-                SimplifyAction::ReplaceTwo(first, second) => {
+                SimplifyAction::ReplaceTwo(first, second, is_strength_reduction) => {
                     stats.algebraic_simplifications += 1;
-                    if let IrInst::ConstI32 { dst, value } = first {
-                        consts.insert(dst, ConstVal::I32(value));
+                    if is_strength_reduction {
+                        stats.strength_reductions += 1;
+                    }
+                    match first {
+                        IrInst::ConstI32 { dst, value } => {
+                            consts.insert(dst, ConstVal::I32(value));
+                        }
+                        IrInst::ConstI64 { dst, value } => {
+                            consts.insert(dst, ConstVal::I64(value));
+                        }
+                        _ => {}
                     }
                     new_insts.push(first);
                     new_insts.push(second);
@@ -546,11 +638,21 @@ fn pass_fold_constants_and_algebraic(func: &mut IrFunction, stats: &mut OptStats
 
 enum SimplifyAction {
     Keep,
-    FoldConst { dst: ValueId, val: ConstVal },
-    AlgebraicConst { dst: ValueId, val: ConstVal },
-    Copy { dst: ValueId, src: ValueId },
-    Replace(IrInst),
-    ReplaceTwo(IrInst, IrInst),
+    FoldConst {
+        dst: ValueId,
+        val: ConstVal,
+    },
+    AlgebraicConst {
+        dst: ValueId,
+        val: ConstVal,
+    },
+    Copy {
+        dst: ValueId,
+        src: ValueId,
+        is_strength_reduction: bool,
+    },
+    Replace(IrInst, bool),
+    ReplaceTwo(IrInst, IrInst, bool),
 }
 
 const fn const_inst(dst: ValueId, val: ConstVal) -> IrInst {
@@ -596,10 +698,18 @@ fn simplify_inst(
             }
             if !ty.is_float() && can_copy(dst) {
                 if consts.get(&rhs).is_some_and(|c| c.is_zero()) {
-                    return Ok(SimplifyAction::Copy { dst, src: lhs });
+                    return Ok(SimplifyAction::Copy {
+                        dst,
+                        src: lhs,
+                        is_strength_reduction: false,
+                    });
                 }
                 if consts.get(&lhs).is_some_and(|c| c.is_zero()) {
-                    return Ok(SimplifyAction::Copy { dst, src: rhs });
+                    return Ok(SimplifyAction::Copy {
+                        dst,
+                        src: rhs,
+                        is_strength_reduction: false,
+                    });
                 }
             }
             Ok(SimplifyAction::Keep)
@@ -618,7 +728,11 @@ fn simplify_inst(
                     });
                 }
                 if can_copy(dst) && consts.get(&rhs).is_some_and(|c| c.is_zero()) {
-                    return Ok(SimplifyAction::Copy { dst, src: lhs });
+                    return Ok(SimplifyAction::Copy {
+                        dst,
+                        src: lhs,
+                        is_strength_reduction: false,
+                    });
                 }
             }
             Ok(SimplifyAction::Keep)
@@ -642,17 +756,31 @@ fn simplify_inst(
             }
             if can_copy(dst) {
                 if consts.get(&rhs).is_some_and(|c| c.is_one()) {
-                    return Ok(SimplifyAction::Copy { dst, src: lhs });
+                    return Ok(SimplifyAction::Copy {
+                        dst,
+                        src: lhs,
+                        is_strength_reduction: false,
+                    });
                 }
                 if consts.get(&lhs).is_some_and(|c| c.is_one()) {
-                    return Ok(SimplifyAction::Copy { dst, src: rhs });
+                    return Ok(SimplifyAction::Copy {
+                        dst,
+                        src: rhs,
+                        is_strength_reduction: false,
+                    });
                 }
             }
             if consts.get(&rhs).is_some_and(|c| c.is_neg_one()) {
-                return Ok(SimplifyAction::Replace(IrInst::Neg { dst, src: lhs, ty }));
+                return Ok(SimplifyAction::Replace(
+                    IrInst::Neg { dst, src: lhs, ty },
+                    false,
+                ));
             }
             if consts.get(&lhs).is_some_and(|c| c.is_neg_one()) {
-                return Ok(SimplifyAction::Replace(IrInst::Neg { dst, src: rhs, ty }));
+                return Ok(SimplifyAction::Replace(
+                    IrInst::Neg { dst, src: rhs, ty },
+                    false,
+                ));
             }
             // Strength reduction: x * 2^k -> x << k (safe wrapping power-of-two shifts).
             if let Some(shift_k) = consts.get(&rhs).and_then(|c| c.power_of_two_shift()) {
@@ -668,6 +796,7 @@ fn simplify_inst(
                         rhs: shift_val,
                         ty,
                     },
+                    true,
                 ));
             }
             if let Some(shift_k) = consts.get(&lhs).and_then(|c| c.power_of_two_shift()) {
@@ -683,6 +812,7 @@ fn simplify_inst(
                         rhs: shift_val,
                         ty,
                     },
+                    true,
                 ));
             }
             Ok(SimplifyAction::Keep)
@@ -694,7 +824,11 @@ fn simplify_inst(
                 return Ok(SimplifyAction::FoldConst { dst, val: res });
             }
             if !ty.is_float() && can_copy(dst) && consts.get(&rhs).is_some_and(|c| c.is_one()) {
-                return Ok(SimplifyAction::Copy { dst, src: lhs });
+                return Ok(SimplifyAction::Copy {
+                    dst,
+                    src: lhs,
+                    is_strength_reduction: false,
+                });
             }
             Ok(SimplifyAction::Keep)
         }
@@ -705,7 +839,31 @@ fn simplify_inst(
                 return Ok(SimplifyAction::FoldConst { dst, val: res });
             }
             if can_copy(dst) && consts.get(&rhs).is_some_and(|c| c.is_one()) {
-                return Ok(SimplifyAction::Copy { dst, src: lhs });
+                return Ok(SimplifyAction::Copy {
+                    dst,
+                    src: lhs,
+                    is_strength_reduction: false,
+                });
+            }
+            // Strength reduction: unsigned x / 2^k -> x >>> k (never traps since 2^k != 0).
+            if let Some(shift_k) = consts
+                .get(&rhs)
+                .and_then(|c| c.power_of_two_shift_unsigned())
+            {
+                let shift_val = alloc_value(value_types, IrType::I32)?;
+                return Ok(SimplifyAction::ReplaceTwo(
+                    IrInst::ConstI32 {
+                        dst: shift_val,
+                        value: shift_k.cast_signed(),
+                    },
+                    IrInst::ShrUn {
+                        dst,
+                        lhs,
+                        rhs: shift_val,
+                        ty,
+                    },
+                    true,
+                ));
             }
             Ok(SimplifyAction::Keep)
         }
@@ -734,6 +892,34 @@ fn simplify_inst(
                     dst,
                     val: zero_const(ty),
                 });
+            }
+            // Strength reduction: unsigned x % 2^k -> x & (2^k - 1) (never traps since 2^k != 0).
+            if let Some(shift_k) = consts
+                .get(&rhs)
+                .and_then(|c| c.power_of_two_shift_unsigned())
+            {
+                let mask_val = alloc_value(value_types, ty)?;
+                let mask_inst = if ty.is_64_bit() {
+                    IrInst::ConstI64 {
+                        dst: mask_val,
+                        value: ((1u64 << shift_k) - 1).cast_signed(),
+                    }
+                } else {
+                    IrInst::ConstI32 {
+                        dst: mask_val,
+                        value: ((1u32 << shift_k) - 1).cast_signed(),
+                    }
+                };
+                return Ok(SimplifyAction::ReplaceTwo(
+                    mask_inst,
+                    IrInst::And {
+                        dst,
+                        lhs,
+                        rhs: mask_val,
+                        ty,
+                    },
+                    true,
+                ));
             }
             Ok(SimplifyAction::Keep)
         }
@@ -769,6 +955,15 @@ fn simplify_inst(
             }
             Ok(SimplifyAction::Keep)
         }
+        IrInst::FMin { dst, lhs, rhs, ty } | IrInst::FMax { dst, lhs, rhs, ty } => {
+            let is_max = matches!(inst, IrInst::FMax { .. });
+            if let (Some(&lc), Some(&rc)) = (consts.get(&lhs), consts.get(&rhs))
+                && let Some(res) = eval_float_minmax(lc, rc, ty, is_max)
+            {
+                return Ok(SimplifyAction::FoldConst { dst, val: res });
+            }
+            Ok(SimplifyAction::Keep)
+        }
         IrInst::And { dst, lhs, rhs, ty } => {
             if let (Some(&lc), Some(&rc)) = (consts.get(&lhs), consts.get(&rhs))
                 && let Some(res) = eval_binary_arith(lc, rc, ty, ArithOp::And)
@@ -785,13 +980,25 @@ fn simplify_inst(
             }
             if can_copy(dst) {
                 if lhs == rhs {
-                    return Ok(SimplifyAction::Copy { dst, src: lhs });
+                    return Ok(SimplifyAction::Copy {
+                        dst,
+                        src: lhs,
+                        is_strength_reduction: false,
+                    });
                 }
                 if consts.get(&rhs).is_some_and(|c| c.is_neg_one()) {
-                    return Ok(SimplifyAction::Copy { dst, src: lhs });
+                    return Ok(SimplifyAction::Copy {
+                        dst,
+                        src: lhs,
+                        is_strength_reduction: false,
+                    });
                 }
                 if consts.get(&lhs).is_some_and(|c| c.is_neg_one()) {
-                    return Ok(SimplifyAction::Copy { dst, src: rhs });
+                    return Ok(SimplifyAction::Copy {
+                        dst,
+                        src: rhs,
+                        is_strength_reduction: false,
+                    });
                 }
             }
             Ok(SimplifyAction::Keep)
@@ -812,13 +1019,25 @@ fn simplify_inst(
             }
             if can_copy(dst) {
                 if lhs == rhs {
-                    return Ok(SimplifyAction::Copy { dst, src: lhs });
+                    return Ok(SimplifyAction::Copy {
+                        dst,
+                        src: lhs,
+                        is_strength_reduction: false,
+                    });
                 }
                 if consts.get(&rhs).is_some_and(|c| c.is_zero()) {
-                    return Ok(SimplifyAction::Copy { dst, src: lhs });
+                    return Ok(SimplifyAction::Copy {
+                        dst,
+                        src: lhs,
+                        is_strength_reduction: false,
+                    });
                 }
                 if consts.get(&lhs).is_some_and(|c| c.is_zero()) {
-                    return Ok(SimplifyAction::Copy { dst, src: rhs });
+                    return Ok(SimplifyAction::Copy {
+                        dst,
+                        src: rhs,
+                        is_strength_reduction: false,
+                    });
                 }
             }
             Ok(SimplifyAction::Keep)
@@ -837,10 +1056,18 @@ fn simplify_inst(
             }
             if can_copy(dst) {
                 if consts.get(&rhs).is_some_and(|c| c.is_zero()) {
-                    return Ok(SimplifyAction::Copy { dst, src: lhs });
+                    return Ok(SimplifyAction::Copy {
+                        dst,
+                        src: lhs,
+                        is_strength_reduction: false,
+                    });
                 }
                 if consts.get(&lhs).is_some_and(|c| c.is_zero()) {
-                    return Ok(SimplifyAction::Copy { dst, src: rhs });
+                    return Ok(SimplifyAction::Copy {
+                        dst,
+                        src: rhs,
+                        is_strength_reduction: false,
+                    });
                 }
             }
             Ok(SimplifyAction::Keep)
@@ -861,7 +1088,11 @@ fn simplify_inst(
             }
             let mask = if ty.is_64_bit() { 63 } else { 31 };
             if can_copy(dst) && consts.get(&rhs).is_some_and(|c| (c.low_u32() & mask) == 0) {
-                return Ok(SimplifyAction::Copy { dst, src: lhs });
+                return Ok(SimplifyAction::Copy {
+                    dst,
+                    src: lhs,
+                    is_strength_reduction: true,
+                });
             }
             Ok(SimplifyAction::Keep)
         }
@@ -939,7 +1170,11 @@ fn simplify_inst(
                 });
             }
             if can_copy(dst) && src_ty == IrType::I32 {
-                return Ok(SimplifyAction::Copy { dst, src });
+                return Ok(SimplifyAction::Copy {
+                    dst,
+                    src,
+                    is_strength_reduction: false,
+                });
             }
             Ok(SimplifyAction::Keep)
         }
@@ -951,7 +1186,11 @@ fn simplify_inst(
                 });
             }
             if can_copy(dst) && src_ty == IrType::I32 {
-                return Ok(SimplifyAction::Copy { dst, src });
+                return Ok(SimplifyAction::Copy {
+                    dst,
+                    src,
+                    is_strength_reduction: false,
+                });
             }
             Ok(SimplifyAction::Keep)
         }
@@ -981,7 +1220,11 @@ fn simplify_inst(
                 });
             }
             if can_copy(dst) && src_ty == IrType::I64 {
-                return Ok(SimplifyAction::Copy { dst, src });
+                return Ok(SimplifyAction::Copy {
+                    dst,
+                    src,
+                    is_strength_reduction: false,
+                });
             }
             Ok(SimplifyAction::Keep)
         }
@@ -993,7 +1236,11 @@ fn simplify_inst(
                 });
             }
             if can_copy(dst) && src_ty == IrType::I64 {
-                return Ok(SimplifyAction::Copy { dst, src });
+                return Ok(SimplifyAction::Copy {
+                    dst,
+                    src,
+                    is_strength_reduction: false,
+                });
             }
             Ok(SimplifyAction::Keep)
         }
@@ -1004,7 +1251,11 @@ fn simplify_inst(
                 return Ok(SimplifyAction::FoldConst { dst, val: v });
             }
             if can_copy(dst) && src_ty == IrType::F32 {
-                return Ok(SimplifyAction::Copy { dst, src });
+                return Ok(SimplifyAction::Copy {
+                    dst,
+                    src,
+                    is_strength_reduction: false,
+                });
             }
             Ok(SimplifyAction::Keep)
         }
@@ -1015,7 +1266,11 @@ fn simplify_inst(
                 return Ok(SimplifyAction::FoldConst { dst, val: v });
             }
             if can_copy(dst) && src_ty == IrType::F64 {
-                return Ok(SimplifyAction::Copy { dst, src });
+                return Ok(SimplifyAction::Copy {
+                    dst,
+                    src,
+                    is_strength_reduction: false,
+                });
             }
             Ok(SimplifyAction::Keep)
         }
@@ -1297,6 +1552,58 @@ fn eval_div_rem(lhs: ConstVal, rhs: ConstVal, ty: IrType, op: DivRemOp) -> Optio
                 DivRemOp::DivSigned => fa / fb,
                 DivRemOp::RemSigned => fa % fb,
                 DivRemOp::DivUnsigned | DivRemOp::RemUnsigned => return None,
+            };
+            Some(ConstVal::F64(res.to_bits()))
+        }
+        _ => None,
+    }
+}
+
+fn eval_float_minmax(lhs: ConstVal, rhs: ConstVal, ty: IrType, is_max: bool) -> Option<ConstVal> {
+    match (ty, lhs, rhs) {
+        (IrType::F32, ConstVal::F32(a_bits), ConstVal::F32(b_bits)) => {
+            let (a, b) = (f32::from_bits(a_bits), f32::from_bits(b_bits));
+            let res = if a.is_nan() {
+                a
+            } else if b.is_nan() {
+                b
+            } else if a == 0.0 && b == 0.0 {
+                if is_max {
+                    if a.is_sign_positive() { a } else { b }
+                } else if a.is_sign_negative() {
+                    a
+                } else {
+                    b
+                }
+            } else if is_max {
+                if a > b { a } else { b }
+            } else if a < b {
+                a
+            } else {
+                b
+            };
+            Some(ConstVal::F32(res.to_bits()))
+        }
+        (IrType::F64, ConstVal::F64(a_bits), ConstVal::F64(b_bits)) => {
+            let (a, b) = (f64::from_bits(a_bits), f64::from_bits(b_bits));
+            let res = if a.is_nan() {
+                a
+            } else if b.is_nan() {
+                b
+            } else if a == 0.0 && b == 0.0 {
+                if is_max {
+                    if a.is_sign_positive() { a } else { b }
+                } else if a.is_sign_negative() {
+                    a
+                } else {
+                    b
+                }
+            } else if is_max {
+                if a > b { a } else { b }
+            } else if a < b {
+                a
+            } else {
+                b
             };
             Some(ConstVal::F64(res.to_bits()))
         }
@@ -1947,6 +2254,8 @@ const fn inst_dst(inst: &IrInst) -> Option<ValueId> {
         | IrInst::Neg { dst, .. }
         | IrInst::Sqrt { dst, .. }
         | IrInst::FAbs { dst, .. }
+        | IrInst::FMin { dst, .. }
+        | IrInst::FMax { dst, .. }
         | IrInst::And { dst, .. }
         | IrInst::Or { dst, .. }
         | IrInst::Xor { dst, .. }
@@ -2031,7 +2340,9 @@ fn visit_inst_uses(inst: &IrInst, mut f: impl FnMut(ValueId)) {
         | IrInst::Cgt { lhs, rhs, .. }
         | IrInst::CgtUn { lhs, rhs, .. }
         | IrInst::Clt { lhs, rhs, .. }
-        | IrInst::CltUn { lhs, rhs, .. } => {
+        | IrInst::CltUn { lhs, rhs, .. }
+        | IrInst::FMin { lhs, rhs, .. }
+        | IrInst::FMax { lhs, rhs, .. } => {
             f(*lhs);
             f(*rhs);
         }
@@ -2151,7 +2462,9 @@ fn rewrite_inst_uses(inst: &mut IrInst, map: &HashMap<ValueId, ValueId>) {
         | IrInst::Cgt { lhs, rhs, .. }
         | IrInst::CgtUn { lhs, rhs, .. }
         | IrInst::Clt { lhs, rhs, .. }
-        | IrInst::CltUn { lhs, rhs, .. } => {
+        | IrInst::CltUn { lhs, rhs, .. }
+        | IrInst::FMin { lhs, rhs, .. }
+        | IrInst::FMax { lhs, rhs, .. } => {
             r(lhs);
             r(rhs);
         }
@@ -2263,7 +2576,9 @@ fn remap_inst_values_single_hop(inst: &mut IrInst, map: &HashMap<ValueId, ValueI
         | IrInst::Cgt { dst, lhs, rhs, .. }
         | IrInst::CgtUn { dst, lhs, rhs, .. }
         | IrInst::Clt { dst, lhs, rhs, .. }
-        | IrInst::CltUn { dst, lhs, rhs, .. } => {
+        | IrInst::CltUn { dst, lhs, rhs, .. }
+        | IrInst::FMin { dst, lhs, rhs, .. }
+        | IrInst::FMax { dst, lhs, rhs, .. } => {
             r(dst);
             r(lhs);
             r(rhs);
@@ -2388,4 +2703,894 @@ fn rewrite_terminator_uses(term: &mut Terminator, map: &HashMap<ValueId, ValueId
         Terminator::Ret(Some((val, _))) => r(val),
         Terminator::Br { .. } | Terminator::Ret(None) => {}
     }
+}
+
+/// Inlines small pure leaf [`IrFunction`]s directly into caller basic blocks within `module`,
+/// rewriting SSA `ValueId`s and local slots cleanly and re-validating the module.
+///
+/// A callee is eligible when it:
+/// - Contains no `Call`, `Safepoint`, `SafepointPoll`, heap allocation, array/field/static
+///   access, or GC-reference types (strictly pure leaf).
+/// - Has at most `24` IR instructions across at most `8` basic blocks in an acyclic CFG.
+/// - Is not recursive (`callee_index != caller_index`) and has matching parameter/return types.
+///
+/// Returns the total number of call sites inlined.
+///
+/// # Errors
+///
+/// Returns a [`ForgeError`] if `module` fails structural validation or local/value limits
+/// overflow.
+#[allow(clippy::too_many_lines, clippy::similar_names)]
+pub fn inline_small_leaf_calls(module: &mut IrModule) -> Result<usize> {
+    module.validate()?;
+    let fn_count = module.functions.len();
+    if fn_count < 2 {
+        return Ok(0);
+    }
+
+    let eligible: Vec<bool> = module.functions.iter().map(is_small_pure_leaf).collect();
+    if !eligible.iter().any(|&e| e) {
+        return Ok(0);
+    }
+
+    let mut total_inlined = 0usize;
+
+    for caller_idx in 0..fn_count {
+        for _ in 0..MAX_INLINES_PER_CALLER {
+            let candidate = {
+                let caller = &module.functions[caller_idx];
+                let caller_insts: usize = caller.blocks.iter().map(|b| b.instructions.len()).sum();
+                let caller_blocks = caller.blocks.len();
+                let mut found = None;
+                'search: for (b_idx, block) in caller.blocks.iter().enumerate() {
+                    for (i_idx, inst) in block.instructions.iter().enumerate() {
+                        if let IrInst::Call {
+                            callee_index,
+                            args,
+                            return_type,
+                            ..
+                        } = inst
+                            && *callee_index != caller_idx
+                            && *callee_index < fn_count
+                            && eligible[*callee_index]
+                        {
+                            let callee = &module.functions[*callee_index];
+                            let callee_insts: usize =
+                                callee.blocks.iter().map(|b| b.instructions.len()).sum();
+                            if callee.params.len() == args.len()
+                                && callee.return_type == *return_type
+                                && args.iter().zip(callee.params.iter()).all(|(a, &p_ty)| {
+                                    caller
+                                        .value_types
+                                        .get(a.0 as usize)
+                                        .is_some_and(|&a_ty| a_ty == p_ty)
+                                })
+                                && caller_insts + callee_insts
+                                    <= MAX_CALLER_INSTRUCTIONS_AFTER_INLINE
+                                && caller_blocks + callee.blocks.len()
+                                    < MAX_CALLER_BLOCKS_AFTER_INLINE
+                            {
+                                found = Some((b_idx, i_idx, *callee_index));
+                                break 'search;
+                            }
+                        }
+                    }
+                }
+                found
+            };
+
+            let Some((call_block_idx, call_inst_idx, callee_idx)) = candidate else {
+                break;
+            };
+
+            let callee = module.functions[callee_idx].clone();
+            inline_call_site(
+                &mut module.functions[caller_idx],
+                call_block_idx,
+                call_inst_idx,
+                &callee,
+            )?;
+            total_inlined += 1;
+        }
+    }
+
+    if total_inlined > 0 {
+        module.validate()?;
+    }
+    Ok(total_inlined)
+}
+
+fn is_small_pure_leaf(func: &IrFunction) -> bool {
+    if func.blocks.is_empty()
+        || func.blocks.len() > MAX_INLINE_BLOCKS
+        || !func.safepoints.is_empty()
+    {
+        return false;
+    }
+    if func.params.iter().any(|t| t.is_gc_ref())
+        || func.locals.iter().any(|t| t.is_gc_ref())
+        || func.return_type.is_some_and(IrType::is_gc_ref)
+        || func.value_types.iter().any(|t| t.is_gc_ref())
+    {
+        return false;
+    }
+
+    let mut total_insts = 0usize;
+    let mut has_ret = false;
+    for block in &func.blocks {
+        total_insts += block.instructions.len();
+        if total_insts > MAX_INLINE_INSTRUCTIONS {
+            return false;
+        }
+        for inst in &block.instructions {
+            if !is_inlineable_leaf_inst(inst) {
+                return false;
+            }
+        }
+        if matches!(block.terminator, Terminator::Ret(_)) {
+            has_ret = true;
+        }
+        // Require acyclic forward-only CFG for pure leaf callees.
+        for succ in terminator_successors(&block.terminator) {
+            if succ.0 <= block.id.0 {
+                return false;
+            }
+        }
+    }
+    has_ret
+}
+
+const fn is_inlineable_leaf_inst(inst: &IrInst) -> bool {
+    match *inst {
+        IrInst::ConstI32 { .. }
+        | IrInst::ConstI64 { .. }
+        | IrInst::ConstF32 { .. }
+        | IrInst::ConstF64 { .. }
+        | IrInst::LoadArg { .. }
+        | IrInst::StoreArg { .. }
+        | IrInst::LoadLocal { .. }
+        | IrInst::StoreLocal { .. }
+        | IrInst::Add { .. }
+        | IrInst::Sub { .. }
+        | IrInst::Mul { .. }
+        | IrInst::Div { .. }
+        | IrInst::DivUn { .. }
+        | IrInst::Rem { .. }
+        | IrInst::RemUn { .. }
+        | IrInst::Neg { .. }
+        | IrInst::Sqrt { .. }
+        | IrInst::FAbs { .. }
+        | IrInst::FMin { .. }
+        | IrInst::FMax { .. }
+        | IrInst::And { .. }
+        | IrInst::Or { .. }
+        | IrInst::Xor { .. }
+        | IrInst::Not { .. }
+        | IrInst::Shl { .. }
+        | IrInst::Shr { .. }
+        | IrInst::ShrUn { .. }
+        | IrInst::Ceq { .. }
+        | IrInst::Cgt { .. }
+        | IrInst::CgtUn { .. }
+        | IrInst::Clt { .. }
+        | IrInst::CltUn { .. }
+        | IrInst::ConvI1 { .. }
+        | IrInst::ConvI2 { .. }
+        | IrInst::ConvI4 { .. }
+        | IrInst::ConvI8 { .. }
+        | IrInst::ConvU1 { .. }
+        | IrInst::ConvU2 { .. }
+        | IrInst::ConvU4 { .. }
+        | IrInst::ConvU8 { .. }
+        | IrInst::ConvR4 { .. }
+        | IrInst::ConvR8 { .. }
+        | IrInst::ConvRUn { .. } => true,
+        IrInst::ConstNull { .. }
+        | IrInst::Call { .. }
+        | IrInst::LoadStaticI32 { .. }
+        | IrInst::StoreStaticI32 { .. }
+        | IrInst::LoadStaticI64 { .. }
+        | IrInst::StoreStaticI64 { .. }
+        | IrInst::LoadStaticF32 { .. }
+        | IrInst::StoreStaticF32 { .. }
+        | IrInst::LoadStaticF64 { .. }
+        | IrInst::StoreStaticF64 { .. }
+        | IrInst::AllocArrayI32 { .. }
+        | IrInst::AllocArrayF32 { .. }
+        | IrInst::AllocArrayF64 { .. }
+        | IrInst::LoadArrayLen { .. }
+        | IrInst::LoadArrayElemI32 { .. }
+        | IrInst::StoreArrayElemI32 { .. }
+        | IrInst::LoadArrayElemF32 { .. }
+        | IrInst::StoreArrayElemF32 { .. }
+        | IrInst::LoadArrayElemF64 { .. }
+        | IrInst::StoreArrayElemF64 { .. }
+        | IrInst::AllocInstance { .. }
+        | IrInst::LoadFieldI32 { .. }
+        | IrInst::StoreFieldI32 { .. }
+        | IrInst::LoadFieldF32 { .. }
+        | IrInst::StoreFieldF32 { .. }
+        | IrInst::LoadFieldF64 { .. }
+        | IrInst::StoreFieldF64 { .. }
+        | IrInst::LoadFieldRef { .. }
+        | IrInst::StoreFieldRef { .. }
+        | IrInst::Safepoint { .. }
+        | IrInst::SafepointPoll { .. } => false,
+    }
+}
+
+#[allow(clippy::too_many_lines, clippy::similar_names)]
+fn inline_call_site(
+    caller: &mut IrFunction,
+    call_block_idx: usize,
+    call_inst_idx: usize,
+    callee: &IrFunction,
+) -> Result<()> {
+    let caller_single_def = compute_single_def_values(caller);
+    let callee_single_def = compute_single_def_values(callee);
+
+    let (call_dst, call_args) = match &caller.blocks[call_block_idx].instructions[call_inst_idx] {
+        IrInst::Call { dst, args, .. } => (*dst, args.clone()),
+        _ => {
+            return Err(ForgeError::runtime(
+                719,
+                "internal inliner error: target instruction is not Call",
+            ));
+        }
+    };
+
+    // Identify callee parameters that are written via `StoreArg` or loaded into non-single-def
+    // values; spill those into dedicated caller local slots.
+    let mut param_needs_local = vec![false; callee.params.len()];
+    for block in &callee.blocks {
+        for inst in &block.instructions {
+            match *inst {
+                IrInst::StoreArg { index, .. } => {
+                    param_needs_local[usize::from(index)] = true;
+                }
+                IrInst::LoadArg { dst, index, .. } if !callee_single_def.contains(&dst) => {
+                    param_needs_local[usize::from(index)] = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut init_insts: Vec<IrInst> = Vec::new();
+    let mut param_local_map: Vec<Option<u16>> = vec![None; callee.params.len()];
+    for (p_idx, &needs_local) in param_needs_local.iter().enumerate() {
+        if needs_local {
+            let slot_u16 = u16::try_from(caller.locals.len())
+                .map_err(|_| ForgeError::runtime(719, "inlined local count exceeds u16::MAX"))?;
+            let ty = callee.params[p_idx];
+            caller.locals.push(ty);
+            param_local_map[p_idx] = Some(slot_u16);
+            init_insts.push(IrInst::StoreLocal {
+                index: slot_u16,
+                value: call_args[p_idx],
+                ty,
+            });
+        }
+    }
+
+    // Remap callee locals to fresh caller locals and zero-initialize them at the inline entry
+    // to preserve ECMA-335 `initlocals` semantics even when the call site is inside a loop.
+    let local_base = caller.locals.len();
+    let mut local_map: Vec<u16> = Vec::with_capacity(callee.locals.len());
+    for (l_idx, &ty) in callee.locals.iter().enumerate() {
+        let slot_u16 = u16::try_from(local_base + l_idx)
+            .map_err(|_| ForgeError::runtime(719, "inlined local count exceeds u16::MAX"))?;
+        caller.locals.push(ty);
+        local_map.push(slot_u16);
+        let zero_val = alloc_value(&mut caller.value_types, ty)?;
+        let zero_inst = match ty {
+            IrType::I32 => IrInst::ConstI32 {
+                dst: zero_val,
+                value: 0,
+            },
+            IrType::I64 | IrType::Ptr { .. } => IrInst::ConstI64 {
+                dst: zero_val,
+                value: 0,
+            },
+            IrType::F32 => IrInst::ConstF32 {
+                dst: zero_val,
+                bits: 0,
+            },
+            IrType::F64 => IrInst::ConstF64 {
+                dst: zero_val,
+                bits: 0,
+            },
+        };
+        init_insts.push(zero_inst);
+        init_insts.push(IrInst::StoreLocal {
+            index: slot_u16,
+            value: zero_val,
+            ty,
+        });
+    }
+
+    // Build SSA ValueId mapping for callee -> caller. Read-only single-def `LoadArg` directly
+    // aliases the caller's argument ValueId (zero instructions emitted).
+    let mut val_map: HashMap<ValueId, ValueId> = HashMap::with_capacity(callee.value_types.len());
+    let mut dropped_load_args: HashSet<ValueId> = HashSet::new();
+    for block in &callee.blocks {
+        for inst in &block.instructions {
+            if let IrInst::LoadArg { dst, index, .. } = *inst
+                && param_local_map[usize::from(index)].is_none()
+                && callee_single_def.contains(&dst)
+            {
+                val_map.insert(dst, call_args[usize::from(index)]);
+                dropped_load_args.insert(dst);
+            }
+        }
+    }
+    for (v_idx, &ty) in callee.value_types.iter().enumerate() {
+        let old_id = ValueId(
+            u32::try_from(v_idx)
+                .map_err(|_| ForgeError::runtime(719, "IR ValueId exceeds u32::MAX"))?,
+        );
+        if let std::collections::hash_map::Entry::Vacant(vacant) = val_map.entry(old_id) {
+            let new_id = alloc_value(&mut caller.value_types, ty)?;
+            vacant.insert(new_id);
+        }
+    }
+
+    let remap_block_insts = |insts: &[IrInst]| -> Vec<IrInst> {
+        let mut out = Vec::with_capacity(insts.len());
+        for inst in insts {
+            if let IrInst::LoadArg { dst, .. } = *inst
+                && dropped_load_args.contains(&dst)
+            {
+                continue;
+            }
+            let mut cloned = match *inst {
+                IrInst::LoadArg { dst, index, ty } => {
+                    if let Some(loc_idx) = param_local_map[usize::from(index)] {
+                        IrInst::LoadLocal {
+                            dst,
+                            index: loc_idx,
+                            ty,
+                        }
+                    } else {
+                        continue;
+                    }
+                }
+                IrInst::StoreArg { index, value, ty } => {
+                    if let Some(loc_idx) = param_local_map[usize::from(index)] {
+                        IrInst::StoreLocal {
+                            index: loc_idx,
+                            value,
+                            ty,
+                        }
+                    } else {
+                        continue;
+                    }
+                }
+                IrInst::LoadLocal { dst, index, ty } => IrInst::LoadLocal {
+                    dst,
+                    index: local_map[usize::from(index)],
+                    ty,
+                },
+                IrInst::StoreLocal { index, value, ty } => IrInst::StoreLocal {
+                    index: local_map[usize::from(index)],
+                    value,
+                    ty,
+                },
+                ref other => other.clone(),
+            };
+            remap_inst_values_single_hop(&mut cloned, &val_map);
+            out.push(cloned);
+        }
+        out
+    };
+
+    // Fast path: single-block callee ending in `Ret` splices straight into `call_b_idx`.
+    let can_single_block = callee.blocks.len() == 1
+        && matches!(callee.blocks[0].terminator, Terminator::Ret(_))
+        && call_dst.is_none_or(|d| caller_single_def.contains(&d));
+
+    if can_single_block {
+        let mut spliced = init_insts;
+        spliced.extend(remap_block_insts(&callee.blocks[0].instructions));
+
+        let ret_mapped = match callee.blocks[0].terminator {
+            Terminator::Ret(Some((rv, _))) => Some(val_map[&rv]),
+            _ => None,
+        };
+
+        caller.blocks[call_block_idx]
+            .instructions
+            .splice(call_inst_idx..=call_inst_idx, spliced);
+
+        if let (Some(caller_dst), Some(mapped_ret)) = (call_dst, ret_mapped) {
+            let mut copy_map = HashMap::new();
+            copy_map.insert(caller_dst, mapped_ret);
+            apply_copy_map(caller, &copy_map);
+        }
+        return Ok(());
+    }
+
+    // General multi-block path: split `call_block_idx` into prefix -> cloned callee CFG -> cont.
+    let ret_local: Option<(u16, IrType)> = match (call_dst, callee.return_type) {
+        (Some(_), Some(ret_ty)) => {
+            let slot_u16 = u16::try_from(caller.locals.len())
+                .map_err(|_| ForgeError::runtime(719, "inlined local count exceeds u16::MAX"))?;
+            caller.locals.push(ret_ty);
+            Some((slot_u16, ret_ty))
+        }
+        _ => None,
+    };
+
+    let callee_block_base = u32::try_from(caller.blocks.len())
+        .map_err(|_| ForgeError::runtime(719, "IR block count exceeds u32::MAX"))?;
+    let callee_block_count = u32::try_from(callee.blocks.len())
+        .map_err(|_| ForgeError::runtime(719, "IR block count exceeds u32::MAX"))?;
+    let cont_block_id = BlockId(
+        callee_block_base
+            .checked_add(callee_block_count)
+            .ok_or_else(|| ForgeError::runtime(719, "IR block count overflow"))?,
+    );
+
+    // Split caller block at `call_inst_idx`.
+    let orig_il_offset = caller.blocks[call_block_idx].il_start_offset;
+    let mut suffix_insts = caller.blocks[call_block_idx]
+        .instructions
+        .split_off(call_inst_idx + 1);
+    let _removed_call = caller.blocks[call_block_idx].instructions.pop();
+    caller.blocks[call_block_idx]
+        .instructions
+        .extend(init_insts);
+    let orig_terminator = core::mem::replace(
+        &mut caller.blocks[call_block_idx].terminator,
+        Terminator::Br {
+            target: BlockId(callee_block_base),
+        },
+    );
+
+    let mut cont_insts = Vec::with_capacity(suffix_insts.len() + 1);
+    if let (Some(caller_dst), Some((ret_slot, ret_ty))) = (call_dst, ret_local) {
+        cont_insts.push(IrInst::LoadLocal {
+            dst: caller_dst,
+            index: ret_slot,
+            ty: ret_ty,
+        });
+    }
+    cont_insts.append(&mut suffix_insts);
+
+    // Update safepoint block metadata for any safepoint moved into `cont_block`.
+    for inst in &cont_insts {
+        if let IrInst::Safepoint { id, .. } | IrInst::SafepointPoll { id, .. } = *inst
+            && let Some(meta) = caller.safepoints.get_mut(id.0 as usize)
+        {
+            meta.block = cont_block_id;
+        }
+    }
+
+    // Clone and remap all callee blocks.
+    for cb in &callee.blocks {
+        let new_id = BlockId(callee_block_base + cb.id.0);
+        let mut insts = remap_block_insts(&cb.instructions);
+        let mut term = cb.terminator.clone();
+        remap_terminator_values_single_hop(&mut term, &val_map);
+        let new_term = match term {
+            Terminator::Br { target } => Terminator::Br {
+                target: BlockId(callee_block_base + target.0),
+            },
+            Terminator::BrFalse {
+                cond,
+                cond_ty,
+                target,
+                fallthrough,
+            } => Terminator::BrFalse {
+                cond,
+                cond_ty,
+                target: BlockId(callee_block_base + target.0),
+                fallthrough: BlockId(callee_block_base + fallthrough.0),
+            },
+            Terminator::BrTrue {
+                cond,
+                cond_ty,
+                target,
+                fallthrough,
+            } => Terminator::BrTrue {
+                cond,
+                cond_ty,
+                target: BlockId(callee_block_base + target.0),
+                fallthrough: BlockId(callee_block_base + fallthrough.0),
+            },
+            Terminator::CondBr {
+                kind,
+                lhs,
+                rhs,
+                operand_ty,
+                target,
+                fallthrough,
+            } => Terminator::CondBr {
+                kind,
+                lhs,
+                rhs,
+                operand_ty,
+                target: BlockId(callee_block_base + target.0),
+                fallthrough: BlockId(callee_block_base + fallthrough.0),
+            },
+            Terminator::Ret(ret_opt) => {
+                if let (Some((rv, rty)), Some((ret_slot, _))) = (ret_opt, ret_local) {
+                    insts.push(IrInst::StoreLocal {
+                        index: ret_slot,
+                        value: rv,
+                        ty: rty,
+                    });
+                }
+                Terminator::Br {
+                    target: cont_block_id,
+                }
+            }
+        };
+        caller.blocks.push(BasicBlock {
+            id: new_id,
+            il_start_offset: orig_il_offset,
+            instructions: insts,
+            terminator: new_term,
+        });
+    }
+
+    caller.blocks.push(BasicBlock {
+        id: cont_block_id,
+        il_start_offset: orig_il_offset,
+        instructions: cont_insts,
+        terminator: orig_terminator,
+    });
+
+    Ok(())
+}
+
+/// Identifies single-entry natural loops with a unique external preheader and hoists pure,
+/// non-trapping loop-invariant computations (and their transitive in-loop invariant
+/// dependencies) out of the loop body into the loop preheader.
+///
+/// Strictly NEVER hoists trapping operations (`Div`, `DivUn`, `Rem`, `RemUn`), array/field/
+/// static accesses, allocations, calls, stores, or safepoints.
+///
+/// Returns the number of loop-invariant computation instructions hoisted.
+///
+/// # Errors
+///
+/// Returns a [`ForgeError`] if `func` fails structural validation after hoisting.
+#[allow(clippy::too_many_lines)]
+pub fn hoist_loop_invariants(func: &mut IrFunction) -> Result<usize> {
+    let n = func.blocks.len();
+    if n < 2 {
+        return Ok(0);
+    }
+
+    // 1. Build predecessors, successors, reachability, and dominator matrix.
+    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (b_idx, block) in func.blocks.iter().enumerate() {
+        for s in terminator_successors(&block.terminator) {
+            let s_idx = s.0 as usize;
+            if s_idx < n {
+                if !succs[b_idx].contains(&s_idx) {
+                    succs[b_idx].push(s_idx);
+                }
+                if !preds[s_idx].contains(&b_idx) {
+                    preds[s_idx].push(b_idx);
+                }
+            }
+        }
+    }
+
+    let mut reachable = vec![false; n];
+    let mut bfs = VecDeque::new();
+    reachable[0] = true;
+    bfs.push_back(0usize);
+    while let Some(u) = bfs.pop_front() {
+        for &v in &succs[u] {
+            if !reachable[v] {
+                reachable[v] = true;
+                bfs.push_back(v);
+            }
+        }
+    }
+
+    let mut dom = vec![vec![true; n]; n];
+    for (b_idx, is_reach) in reachable.iter().enumerate() {
+        if b_idx == 0 || !is_reach {
+            dom[b_idx].fill(false);
+            if *is_reach {
+                dom[b_idx][b_idx] = true;
+            }
+        }
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b_idx in 1..n {
+            if !reachable[b_idx] {
+                continue;
+            }
+            let mut new_dom = vec![true; n];
+            let mut any_pred = false;
+            for &p in &preds[b_idx] {
+                if !reachable[p] {
+                    continue;
+                }
+                any_pred = true;
+                for (i, d) in new_dom.iter_mut().enumerate() {
+                    *d &= dom[p][i];
+                }
+            }
+            if !any_pred {
+                new_dom.fill(false);
+            }
+            new_dom[b_idx] = true;
+            if new_dom != dom[b_idx] {
+                dom[b_idx] = new_dom;
+                changed = true;
+            }
+        }
+    }
+
+    // 2. Discover natural loops by back-edges (latch -> header where header dominates latch).
+    let mut header_latches: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for latch in 0..n {
+        if !reachable[latch] {
+            continue;
+        }
+        for &header in &succs[latch] {
+            if header != 0 && reachable[header] && dom[latch][header] {
+                header_latches.entry(header).or_default().push(latch);
+            }
+        }
+    }
+
+    if header_latches.is_empty() {
+        return Ok(0);
+    }
+
+    let mut natural_loops: Vec<(usize, usize, HashSet<usize>)> = Vec::new();
+    for (header, latches) in header_latches {
+        let mut loop_blocks: HashSet<usize> = HashSet::new();
+        loop_blocks.insert(header);
+        let mut work = VecDeque::new();
+        for latch in latches {
+            if loop_blocks.insert(latch) {
+                work.push_back(latch);
+            }
+        }
+        while let Some(u) = work.pop_front() {
+            for &p in &preds[u] {
+                if reachable[p] && loop_blocks.insert(p) && p != header {
+                    work.push_back(p);
+                }
+            }
+        }
+
+        // Verify single-entry natural loop: no non-header block has an external reachable pred.
+        let single_entry = loop_blocks.iter().all(|&b| {
+            b == header
+                || preds[b]
+                    .iter()
+                    .all(|&p| !reachable[p] || loop_blocks.contains(&p))
+        });
+        if !single_entry {
+            continue;
+        }
+
+        // Require a unique external reachable preheader dominating the loop header.
+        let ext_preds: Vec<usize> = preds[header]
+            .iter()
+            .copied()
+            .filter(|&p| reachable[p] && !loop_blocks.contains(&p))
+            .collect();
+        if ext_preds.len() != 1 {
+            continue;
+        }
+        let preheader = ext_preds[0];
+        if !dom[header][preheader] {
+            continue;
+        }
+        natural_loops.push((header, preheader, loop_blocks));
+    }
+
+    // Process innermost loops first (smallest block count, deterministic tie-break by header).
+    natural_loops.sort_by(|a, b| a.2.len().cmp(&b.2.len()).then_with(|| a.0.cmp(&b.0)));
+
+    let mut total_hoisted = 0usize;
+
+    for (header, preheader, loop_blocks) in natural_loops {
+        let single_def = compute_single_def_values(func);
+        let mut def_block: HashMap<ValueId, usize> = HashMap::new();
+        for (b_idx, block) in func.blocks.iter().enumerate() {
+            for inst in &block.instructions {
+                if let Some(dst) = inst_dst(inst)
+                    && single_def.contains(&dst)
+                {
+                    def_block.insert(dst, b_idx);
+                }
+            }
+        }
+
+        let mut modified_locals: HashSet<u16> = HashSet::new();
+        let mut modified_args: HashSet<u16> = HashSet::new();
+        for &b_idx in &loop_blocks {
+            for inst in &func.blocks[b_idx].instructions {
+                match *inst {
+                    IrInst::StoreLocal { index, .. } => {
+                        modified_locals.insert(index);
+                    }
+                    IrInst::StoreArg { index, .. } => {
+                        modified_args.insert(index);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let mut sorted_blocks: Vec<usize> = loop_blocks.iter().copied().collect();
+        sorted_blocks.sort_unstable_by_key(|&b| (usize::from(b != header), b));
+
+        // Fixpoint discovery of invariant pure instructions in dependency order.
+        let mut invariant_vals: HashSet<ValueId> = HashSet::new();
+        let mut invariant_locs: HashSet<(usize, usize)> = HashSet::new();
+        let mut invariant_order: Vec<(usize, usize, ValueId)> = Vec::new();
+        let mut val_to_loc: HashMap<ValueId, (usize, usize)> = HashMap::new();
+
+        loop {
+            let mut progress = false;
+            for &b_idx in &sorted_blocks {
+                for (i_idx, inst) in func.blocks[b_idx].instructions.iter().enumerate() {
+                    if invariant_locs.contains(&(b_idx, i_idx)) {
+                        continue;
+                    }
+                    let Some(dst) = inst_dst(inst) else {
+                        continue;
+                    };
+                    if !single_def.contains(&dst)
+                        || func.value_types[dst.0 as usize].is_gc_ref()
+                        || !is_licm_pure_inst(inst, &modified_locals, &modified_args)
+                    {
+                        continue;
+                    }
+                    let mut all_operands_invariant = true;
+                    visit_inst_uses(inst, |u| {
+                        if !invariant_vals.contains(&u) {
+                            let defined_before_loop = def_block.get(&u).is_some_and(|&db| {
+                                !loop_blocks.contains(&db) && dom[preheader][db]
+                            });
+                            if !defined_before_loop {
+                                all_operands_invariant = false;
+                            }
+                        }
+                    });
+                    if all_operands_invariant {
+                        invariant_vals.insert(dst);
+                        invariant_locs.insert((b_idx, i_idx));
+                        invariant_order.push((b_idx, i_idx, dst));
+                        val_to_loc.insert(dst, (b_idx, i_idx));
+                        progress = true;
+                    }
+                }
+            }
+            if !progress {
+                break;
+            }
+        }
+
+        // Only hoist non-trivial invariant computations (plus their transitive in-loop
+        // invariant operand producers) so bare loop-variant constants/loads stay in place.
+        let mut must_hoist: HashSet<(usize, usize)> = HashSet::new();
+        let mut dep_worklist: VecDeque<(usize, usize)> = VecDeque::new();
+        let mut computations_hoisted = 0usize;
+
+        for &(b_idx, i_idx, _) in &invariant_order {
+            if is_licm_computation(&func.blocks[b_idx].instructions[i_idx])
+                && must_hoist.insert((b_idx, i_idx))
+            {
+                computations_hoisted += 1;
+                dep_worklist.push_back((b_idx, i_idx));
+            }
+        }
+
+        if computations_hoisted == 0 {
+            continue;
+        }
+
+        while let Some((b_idx, i_idx)) = dep_worklist.pop_front() {
+            visit_inst_uses(&func.blocks[b_idx].instructions[i_idx], |u| {
+                if let Some(&dep_loc) = val_to_loc.get(&u)
+                    && must_hoist.insert(dep_loc)
+                {
+                    dep_worklist.push_back(dep_loc);
+                }
+            });
+        }
+
+        // Append hoisted instructions to the loop preheader in dependency order.
+        let mut hoisted_insts = Vec::with_capacity(must_hoist.len());
+        for &(b_idx, i_idx, _) in &invariant_order {
+            if must_hoist.contains(&(b_idx, i_idx)) {
+                hoisted_insts.push(func.blocks[b_idx].instructions[i_idx].clone());
+            }
+        }
+        func.blocks[preheader].instructions.extend(hoisted_insts);
+
+        // Remove hoisted instructions from their original loop blocks.
+        for &b_idx in &sorted_blocks {
+            let mut idx = 0usize;
+            func.blocks[b_idx].instructions.retain(|_| {
+                let keep = !must_hoist.contains(&(b_idx, idx));
+                idx += 1;
+                keep
+            });
+        }
+
+        total_hoisted += computations_hoisted;
+    }
+
+    if total_hoisted > 0 {
+        func.validate()?;
+    }
+    Ok(total_hoisted)
+}
+
+fn is_licm_pure_inst(
+    inst: &IrInst,
+    modified_locals: &HashSet<u16>,
+    modified_args: &HashSet<u16>,
+) -> bool {
+    match *inst {
+        IrInst::ConstI32 { .. }
+        | IrInst::ConstI64 { .. }
+        | IrInst::ConstF32 { .. }
+        | IrInst::ConstF64 { .. }
+        | IrInst::Add { .. }
+        | IrInst::Sub { .. }
+        | IrInst::Mul { .. }
+        | IrInst::Neg { .. }
+        | IrInst::Not { .. }
+        | IrInst::Sqrt { .. }
+        | IrInst::FAbs { .. }
+        | IrInst::FMin { .. }
+        | IrInst::FMax { .. }
+        | IrInst::And { .. }
+        | IrInst::Or { .. }
+        | IrInst::Xor { .. }
+        | IrInst::Shl { .. }
+        | IrInst::Shr { .. }
+        | IrInst::ShrUn { .. }
+        | IrInst::ConvI1 { .. }
+        | IrInst::ConvI2 { .. }
+        | IrInst::ConvI4 { .. }
+        | IrInst::ConvI8 { .. }
+        | IrInst::ConvU1 { .. }
+        | IrInst::ConvU2 { .. }
+        | IrInst::ConvU4 { .. }
+        | IrInst::ConvU8 { .. }
+        | IrInst::ConvR4 { .. }
+        | IrInst::ConvR8 { .. }
+        | IrInst::ConvRUn { .. } => true,
+        // IEEE-754 float division never traps; integer Div/DivUn/Rem/RemUn MUST NEVER be hoisted.
+        IrInst::Div { ty, .. } => ty.is_float(),
+        IrInst::Ceq { operand_ty, .. }
+        | IrInst::Cgt { operand_ty, .. }
+        | IrInst::CgtUn { operand_ty, .. }
+        | IrInst::Clt { operand_ty, .. }
+        | IrInst::CltUn { operand_ty, .. } => !operand_ty.is_gc_ref(),
+        IrInst::LoadArg { index, ty, .. } => !ty.is_gc_ref() && !modified_args.contains(&index),
+        IrInst::LoadLocal { index, ty, .. } => !ty.is_gc_ref() && !modified_locals.contains(&index),
+        _ => false,
+    }
+}
+
+const fn is_licm_computation(inst: &IrInst) -> bool {
+    !matches!(
+        inst,
+        IrInst::ConstI32 { .. }
+            | IrInst::ConstI64 { .. }
+            | IrInst::ConstF32 { .. }
+            | IrInst::ConstF64 { .. }
+            | IrInst::LoadArg { .. }
+            | IrInst::LoadLocal { .. }
+    )
 }
