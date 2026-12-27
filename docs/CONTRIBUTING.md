@@ -36,4 +36,4 @@ Before opening a PR targeting `main`, verify all of the following:
 
 ## 4. Licensing
 
-All contributions are dual-licensed under **MIT** and **Apache-2.0** per ADR-002 and [LICENSE](../LICENSE).
+Contributions submitted after the license transition must be made available under **PolyForm Noncommercial 1.0.0**. Contributors retain their copyright and must have the authority to grant the required permissions. See [Licensing](LICENSING.md) and ADR-007. Earlier contributions and copies distributed under MIT / Apache-2.0 retain their historical grants.
