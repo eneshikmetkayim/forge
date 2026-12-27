@@ -181,7 +181,7 @@ pub fn format_datetime(ticks: i64, kind: u8, format: Option<&str>) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn format_datetime_custom(
+pub(crate) fn format_datetime_custom(
     fmt: &str,
     year: i32,
     month: u32,
@@ -365,7 +365,7 @@ pub(crate) fn parse_datetime_iso8601(input: &str) -> Option<(i64, u8)> {
     }
 }
 
-fn interval_from_double(
+pub(crate) fn interval_from_double(
     value: f64,
     scale_ticks: f64,
 ) -> core::result::Result<i64, BuiltInExceptionKind> {
@@ -392,7 +392,7 @@ fn interval_from_double(
 
 // --- TimeSpan dispatch ---
 
-fn read_timespan_ticks(ctx: &CoreLibContext<'_>, val: CoreValue) -> Result<i64> {
+pub(crate) fn read_timespan_ticks(ctx: &CoreLibContext<'_>, val: CoreValue) -> Result<i64> {
     let raw = match val {
         CoreValue::ByRef(target) => ctx.load_byref(target)?,
         other => other,
@@ -857,7 +857,7 @@ pub(crate) fn dispatch_timespan_static(
 
 // --- DateTime dispatch ---
 
-fn read_datetime(ctx: &CoreLibContext<'_>, val: CoreValue) -> Result<(i64, u8)> {
+pub(crate) fn read_datetime(ctx: &CoreLibContext<'_>, val: CoreValue) -> Result<(i64, u8)> {
     let raw = match val {
         CoreValue::ByRef(target) => ctx.load_byref(target)?,
         other => other,
@@ -872,7 +872,7 @@ fn read_datetime(ctx: &CoreLibContext<'_>, val: CoreValue) -> Result<(i64, u8)> 
     }
 }
 
-fn validate_kind(raw: i32) -> Option<u8> {
+pub(crate) fn validate_kind(raw: i32) -> Option<u8> {
     match raw {
         0..=2 => u8::try_from(raw).ok(),
         _ => None,

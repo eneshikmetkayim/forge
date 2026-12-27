@@ -205,6 +205,9 @@ fn normalize_class_token(
             ("System", "Decimal") => return NormalizedType::Type(TypeId::DECIMAL),
             ("System", "DateTime") => return NormalizedType::Type(TypeId::DATE_TIME),
             ("System", "TimeSpan") => return NormalizedType::Type(TypeId::TIME_SPAN),
+            ("System", "DateOnly") => return NormalizedType::Type(TypeId::DATE_ONLY),
+            ("System", "TimeOnly") => return NormalizedType::Type(TypeId::TIME_ONLY),
+            ("System", "DateTimeOffset") => return NormalizedType::Type(TypeId::DATE_TIME_OFFSET),
             ("System", "Guid") => return NormalizedType::Type(TypeId::GUID),
             _ => {}
         }

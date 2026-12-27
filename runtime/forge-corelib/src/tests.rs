@@ -3076,3 +3076,79 @@ fn phase23a_index_range_memory_pool_and_immutable_unit_tests() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn phase23c_dateonly_timeonly_datetimeoffset_edge_cases() -> Result<()> {
+    let err = |m: &str| ForgeError::runtime(590, m);
+    // 1. DateOnly leap years, month clamping, DayOfWeek/DayOfYear, ISO-8601 parse/format
+    let leap = crate::date_to_day_number(2024, 2, 29).ok_or_else(|| err("2024-02-29 valid"))?;
+    assert!(crate::date_to_day_number(2023, 2, 29).is_none());
+    assert!(crate::date_to_day_number(1900, 2, 29).is_none());
+    assert!(crate::date_to_day_number(2000, 2, 29).is_some());
+    assert_eq!(crate::format_dateonly(leap, Some("O")), "2024-02-29");
+    assert_eq!(crate::format_dateonly(leap, None), "02/29/2024");
+    assert_eq!(crate::parse_dateonly("2024-02-29"), Some(leap));
+    assert_eq!(crate::parse_dateonly("2023-02-29"), None);
+    let next_yr = crate::dateonly_add_months(leap, 12).ok_or_else(|| err("AddYears(1)"))?;
+    assert_eq!(crate::format_dateonly(next_yr, Some("O")), "2025-02-28");
+    assert_eq!(
+        crate::date_to_day_number(9999, 12, 31),
+        Some(crate::MAX_DATEONLY_DAY_NUMBER)
+    );
+    assert_eq!(
+        crate::date_to_day_number(1, 1, 1),
+        Some(crate::MIN_DATEONLY_DAY_NUMBER)
+    );
+
+    // 2. TimeOnly IsBetween normal & midnight wrap-around + Add wrap-around
+    let t22 = crate::time_to_ticks(22, 0, 0, 0, 0).ok_or_else(|| err("22:00"))?;
+    let t23_30 = crate::time_to_ticks(23, 30, 0, 0, 0).ok_or_else(|| err("23:30"))?;
+    let t00 = crate::time_to_ticks(0, 0, 0, 0, 0).ok_or_else(|| err("00:00"))?;
+    let t06 = crate::time_to_ticks(6, 0, 0, 0, 0).ok_or_else(|| err("06:00"))?;
+    let t12 = crate::time_to_ticks(12, 0, 0, 0, 0).ok_or_else(|| err("12:00"))?;
+    assert!(crate::timeonly_is_between(t22, t22, t06));
+    assert!(crate::timeonly_is_between(t23_30, t22, t06));
+    assert!(crate::timeonly_is_between(t00, t22, t06));
+    assert!(!crate::timeonly_is_between(t06, t22, t06));
+    assert!(!crate::timeonly_is_between(t12, t22, t06));
+    assert!(!crate::timeonly_is_between(t12, t12, t12));
+
+    let (wrapped, days) = crate::timeonly_add_ticks(t23_30, 3 * 36_000_000_000);
+    assert_eq!(days, 1);
+    assert_eq!(
+        crate::format_timeonly(wrapped, Some("HH:mm:ss")),
+        "02:30:00"
+    );
+    let (wrapped_back, days_back) = crate::timeonly_add_ticks(t00, -600_000_000);
+    assert_eq!(days_back, -1);
+    assert_eq!(
+        crate::format_timeonly(wrapped_back, Some("HH:mm:ss")),
+        "23:59:00"
+    );
+    assert_eq!(crate::parse_timeonly("23:30:00"), Some(t23_30));
+    assert_eq!(crate::parse_timeonly("24:00:00"), None);
+
+    // 3. DateTimeOffset offset validation, UTC-instant equality, ISO-8601 parse/format
+    let (u1, o1) =
+        crate::parse_datetime_offset("2025-11-05T08:15:30Z").ok_or_else(|| err("Z parse"))?;
+    let (u2, o2) = crate::parse_datetime_offset("2025-11-05T11:15:30+03:00")
+        .ok_or_else(|| err("+03:00 parse"))?;
+    let (u3, o3) = crate::parse_datetime_offset("2025-11-05T03:15:30-05:00")
+        .ok_or_else(|| err("-05:00 parse"))?;
+    assert_eq!(u1, u2);
+    assert_eq!(u2, u3);
+    assert_eq!((o1, o2, o3), (0, 180, -300));
+    assert_eq!(
+        crate::format_datetime_offset(u2, o2, Some("O")),
+        "2025-11-05T11:15:30.0000000+03:00"
+    );
+    assert_eq!(
+        crate::validate_offset_ticks(15 * 36_000_000_000),
+        Err(BuiltInExceptionKind::ArgumentOutOfRangeException)
+    );
+    assert_eq!(
+        crate::validate_offset_ticks(10_000_000),
+        Err(BuiltInExceptionKind::ArgumentException)
+    );
+    Ok(())
+}

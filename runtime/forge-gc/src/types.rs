@@ -484,8 +484,20 @@ impl TypeId {
     pub const IMMUTABLE_LIST_STATIC: Self = Self(236);
     /// Built-in runtime type identifier for static class `System.Collections.Immutable.ImmutableDictionary`.
     pub const IMMUTABLE_DICTIONARY_STATIC: Self = Self(237);
+    /// Built-in runtime type identifier for `System.DateOnly`.
+    pub const DATE_ONLY: Self = Self(238);
+    /// Built-in runtime type identifier for `System.TimeOnly`.
+    pub const TIME_ONLY: Self = Self(239);
+    /// Built-in runtime type identifier for `System.DateTimeOffset`.
+    pub const DATE_TIME_OFFSET: Self = Self(240);
+    /// Built-in runtime type identifier for static class `System.Threading.Tasks.Parallel`.
+    pub const PARALLEL: Self = Self(241);
+    /// Built-in runtime type identifier for `System.Threading.Tasks.ParallelOptions`.
+    pub const PARALLEL_OPTIONS: Self = Self(242);
+    /// Built-in runtime type identifier for `System.Threading.Tasks.ParallelLoopResult`.
+    pub const PARALLEL_LOOP_RESULT: Self = Self(243);
     /// First runtime type identifier allocated for user-defined assembly `TypeDef` rows.
-    pub const FIRST_USER_TYPE_ID: u32 = 238;
+    pub const FIRST_USER_TYPE_ID: u32 = 244;
 
     /// Constructs a [`TypeId`] from a raw non-zero numeric identifier.
     pub const fn from_raw(raw: u32) -> Self {
@@ -1230,19 +1242,21 @@ pub enum EnumeratorKind {
 
 /// Contiguous element storage backing a [`HeapObject::Array`].
 ///
-/// `I32`, `F32`, and `F64` arrays store packed native primitive elements (`Vec<i32>`,
-/// `Vec<u32>`, `Vec<u64>`) so JIT fast-path loops can read and write elements directly via
-/// x86-64/SSE2 indexed memory operands (`[base + idx*4]` / `[base + idx*8]`) while
-/// preserving exact `Eq` semantics, IEEE-754 bit patterns, and O(1) GC tracing.
+/// `I32`, `I64`, `F32`, and `F64` arrays store packed native primitive elements (`Vec<i32>`,
+/// `Vec<i64>`, `Vec<u32>`, `Vec<u64>`) so JIT fast-path loops can read and write elements
+/// directly via x86-64/SSE2 indexed memory operands (`[base + idx*4]` / `[base + idx*8]`)
+/// while preserving exact `Eq` semantics, IEEE-754 bit patterns, and O(1) GC tracing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ArrayStorage {
     /// Packed 32-bit integer elements (`int[]`, `uint[]`, `byte[]`, `char[]`, etc.).
     I32(Vec<i32>),
+    /// Packed 64-bit integer elements (`long[]`, `ulong[]`, `nint[]`, `nuint[]`).
+    I64(Vec<i64>),
     /// Packed 32-bit IEEE-754 single-precision float bit patterns (`float[]`).
     F32(Vec<u32>),
     /// Packed 64-bit IEEE-754 double-precision float bit patterns (`double[]`).
     F64(Vec<u64>),
-    /// General tagged managed values (`bool[]`, `long[]`, `string[]`, `object[]`, `T[]`).
+    /// General tagged managed values (`bool[]`, `string[]`, `object[]`, `T[]`).
     Generic(Vec<ManagedValue>),
 }
 
@@ -1251,19 +1265,17 @@ impl ArrayStorage {
     pub fn with_default(element_kind: ArrayElementKind, length: usize) -> Self {
         match element_kind {
             ArrayElementKind::I32 => Self::I32(vec![0i32; length]),
+            ArrayElementKind::I64 => Self::I64(vec![0i64; length]),
             ArrayElementKind::F32 => Self::F32(vec![0u32; length]),
             ArrayElementKind::F64 => Self::F64(vec![0u64; length]),
-            ArrayElementKind::Bool
-            | ArrayElementKind::I64
-            | ArrayElementKind::String
-            | ArrayElementKind::Object(_) => {
+            ArrayElementKind::Bool | ArrayElementKind::String | ArrayElementKind::Object(_) => {
                 Self::Generic(vec![element_kind.default_value(); length])
             }
         }
     }
 
-    /// Creates storage from a `Vec<ManagedValue>`, packing `I32`/`F32`/`F64` arrays into
-    /// contiguous primitive buffers when every element matches `element_kind`.
+    /// Creates storage from a `Vec<ManagedValue>`, packing `I32`/`I64`/`F32`/`F64` arrays
+    /// into contiguous primitive buffers when every element matches `element_kind`.
     pub fn from_managed(element_kind: ArrayElementKind, elements: Vec<ManagedValue>) -> Self {
         match element_kind {
             ArrayElementKind::I32 => {
@@ -1276,6 +1288,16 @@ impl ArrayStorage {
                     }
                 }
                 Self::I32(packed)
+            }
+            ArrayElementKind::I64 => {
+                let mut packed = Vec::with_capacity(elements.len());
+                for &v in &elements {
+                    match v {
+                        ManagedValue::I64(x) => packed.push(x),
+                        _ => return Self::Generic(elements),
+                    }
+                }
+                Self::I64(packed)
             }
             ArrayElementKind::F32 => {
                 let mut packed = Vec::with_capacity(elements.len());
@@ -1297,10 +1319,9 @@ impl ArrayStorage {
                 }
                 Self::F64(packed)
             }
-            ArrayElementKind::Bool
-            | ArrayElementKind::I64
-            | ArrayElementKind::String
-            | ArrayElementKind::Object(_) => Self::Generic(elements),
+            ArrayElementKind::Bool | ArrayElementKind::String | ArrayElementKind::Object(_) => {
+                Self::Generic(elements)
+            }
         }
     }
 
@@ -1308,6 +1329,7 @@ impl ArrayStorage {
     pub const fn len(&self) -> usize {
         match self {
             Self::I32(v) => v.len(),
+            Self::I64(v) => v.len(),
             Self::F32(v) => v.len(),
             Self::F64(v) => v.len(),
             Self::Generic(v) => v.len(),
@@ -1323,6 +1345,7 @@ impl ArrayStorage {
     pub fn get(&self, index: usize) -> Option<ManagedValue> {
         match self {
             Self::I32(v) => v.get(index).copied().map(ManagedValue::I32),
+            Self::I64(v) => v.get(index).copied().map(ManagedValue::I64),
             Self::F32(v) => v.get(index).copied().map(ManagedValue::F32),
             Self::F64(v) => v.get(index).copied().map(ManagedValue::F64),
             Self::Generic(v) => v.get(index).copied(),
@@ -1344,6 +1367,10 @@ impl ArrayStorage {
             }
             (Self::I32(v), ManagedValue::Bool(b)) => {
                 v[index] = i32::from(b);
+                true
+            }
+            (Self::I64(v), ManagedValue::I64(x)) => {
+                v[index] = x;
                 true
             }
             (Self::F32(v), ManagedValue::F32(bits)) => {
@@ -1371,6 +1398,7 @@ impl ArrayStorage {
     pub fn to_managed_vec(&self) -> Vec<ManagedValue> {
         match self {
             Self::I32(v) => v.iter().copied().map(ManagedValue::I32).collect(),
+            Self::I64(v) => v.iter().copied().map(ManagedValue::I64).collect(),
             Self::F32(v) => v.iter().copied().map(ManagedValue::F32).collect(),
             Self::F64(v) => v.iter().copied().map(ManagedValue::F64).collect(),
             Self::Generic(v) => v.clone(),
@@ -1386,6 +1414,11 @@ impl ArrayStorage {
                 .iter()
                 .copied()
                 .map(ManagedValue::I32)
+                .collect(),
+            Self::I64(v) => v[clamped_start..clamped_end]
+                .iter()
+                .copied()
+                .map(ManagedValue::I64)
                 .collect(),
             Self::F32(v) => v[clamped_start..clamped_end]
                 .iter()
@@ -1405,6 +1438,7 @@ impl ArrayStorage {
     pub fn iter_managed(&self) -> impl ExactSizeIterator<Item = ManagedValue> + '_ {
         (0..self.len()).map(move |idx| match self {
             Self::I32(v) => ManagedValue::I32(v[idx]),
+            Self::I64(v) => ManagedValue::I64(v[idx]),
             Self::F32(v) => ManagedValue::F32(v[idx]),
             Self::F64(v) => ManagedValue::F64(v[idx]),
             Self::Generic(v) => v[idx],
@@ -1423,6 +1457,22 @@ impl ArrayStorage {
     pub fn as_i32_mut_slice(&mut self) -> Option<&mut [i32]> {
         match self {
             Self::I32(v) => Some(v.as_mut_slice()),
+            _ => None,
+        }
+    }
+
+    /// Returns a shared slice of packed `i64` elements if this array uses [`Self::I64`].
+    pub fn as_i64_slice(&self) -> Option<&[i64]> {
+        match self {
+            Self::I64(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
+    /// Returns a mutable slice of packed `i64` elements if this array uses [`Self::I64`].
+    pub fn as_i64_mut_slice(&mut self) -> Option<&mut [i64]> {
+        match self {
+            Self::I64(v) => Some(v.as_mut_slice()),
             _ => None,
         }
     }
@@ -2306,10 +2356,42 @@ pub enum HeapObject {
         /// Mutable key-value entries traced during GC mark traversal.
         entries: Vec<(ManagedValue, ManagedValue)>,
     },
+    /// Managed `System.DateOnly` calendar date value (`0 = 0001-01-01` .. `3_652_058 = 9999-12-31`).
+    DateOnly {
+        /// Zero-based proleptic Gregorian day number since `0001-01-01`.
+        day_number: i32,
+    },
+    /// Managed `System.TimeOnly` time-of-day value (`0..864_000_000_000` 100ns ticks).
+    TimeOnly {
+        /// Elapsed 100-nanosecond ticks since `00:00:00.0000000`.
+        ticks: i64,
+    },
+    /// Managed `System.DateTimeOffset` UTC instant plus whole-minute UTC offset.
+    DateTimeOffset {
+        /// UTC instant in `.NET` 100-nanosecond ticks since `0001-01-01T00:00:00Z`.
+        utc_ticks: i64,
+        /// Signed offset from UTC in whole minutes (`-840..=840`, i.e. `-14:00..=+14:00`).
+        offset_minutes: i16,
+    },
+    /// Managed `System.Threading.Tasks.ParallelOptions` configuration object.
+    ParallelOptions {
+        /// Configured max concurrency (`-1` default or positive integer).
+        max_degree_of_parallelism: i32,
+        /// Optional `System.Threading.CancellationToken` handle (traced by GC).
+        cancellation_token: Option<GcRef>,
+    },
+    /// Managed `System.Threading.Tasks.ParallelLoopResult` struct.
+    ParallelLoopResult {
+        /// `true` when the parallel loop ran to completion.
+        is_completed: bool,
+        /// Lowest iteration index from which `Break` was called, if any.
+        lowest_break_iteration: Option<i64>,
+    },
 }
 
 impl HeapObject {
     /// Returns the runtime [`TypeId`] of this heap object.
+    #[allow(clippy::too_many_lines)]
     pub const fn runtime_type_id(&self) -> TypeId {
         match self {
             Self::String(_) => TypeId::STRING,
@@ -2406,6 +2488,11 @@ impl HeapObject {
             Self::Utf8JsonWriter { .. } => TypeId::UTF8_JSON_WRITER,
             Self::Index { .. } => TypeId::INDEX,
             Self::Range { .. } => TypeId::RANGE,
+            Self::DateOnly { .. } => TypeId::DATE_ONLY,
+            Self::TimeOnly { .. } => TypeId::TIME_ONLY,
+            Self::DateTimeOffset { .. } => TypeId::DATE_TIME_OFFSET,
+            Self::ParallelOptions { .. } => TypeId::PARALLEL_OPTIONS,
+            Self::ParallelLoopResult { .. } => TypeId::PARALLEL_LOOP_RESULT,
         }
     }
 }

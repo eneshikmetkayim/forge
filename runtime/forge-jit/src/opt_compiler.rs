@@ -160,6 +160,8 @@ impl Tier2FrameLayout {
                     | IrInst::LoadArrayLen { .. }
                     | IrInst::LoadArrayElemI32 { .. }
                     | IrInst::StoreArrayElemI32 { .. }
+                    | IrInst::LoadArrayElemI64 { .. }
+                    | IrInst::StoreArrayElemI64 { .. }
                     | IrInst::LoadArrayElemF32 { .. }
                     | IrInst::StoreArrayElemF32 { .. }
                     | IrInst::LoadArrayElemF64 { .. }
@@ -185,7 +187,7 @@ impl Tier2FrameLayout {
                         has_helper_call = true;
                         max_safepoint_roots = max_safepoint_roots.max(total_gc_slots);
                     }
-                    IrInst::AllocInstance { .. } => {
+                    IrInst::AllocArrayI64 { .. } | IrInst::AllocInstance { .. } => {
                         has_helper_call = true;
                         max_call_args = max_call_args.max(5);
                         max_safepoint_roots = max_safepoint_roots.max(total_gc_slots);
@@ -409,11 +411,14 @@ fn function_needs_runtime_ctx(func: &IrFunction) -> bool {
                 | IrInst::LoadStaticF64 { .. }
                 | IrInst::StoreStaticF64 { .. }
                 | IrInst::AllocArrayI32 { .. }
+                | IrInst::AllocArrayI64 { .. }
                 | IrInst::AllocArrayF32 { .. }
                 | IrInst::AllocArrayF64 { .. }
                 | IrInst::LoadArrayLen { .. }
                 | IrInst::LoadArrayElemI32 { .. }
                 | IrInst::StoreArrayElemI32 { .. }
+                | IrInst::LoadArrayElemI64 { .. }
+                | IrInst::StoreArrayElemI64 { .. }
                 | IrInst::LoadArrayElemF32 { .. }
                 | IrInst::StoreArrayElemF32 { .. }
                 | IrInst::LoadArrayElemF64 { .. }
@@ -2381,6 +2386,32 @@ fn emit_function_tier2(
                     emit_check_trap_slot(emitter.asm, trap_slot_addr, epilogue_label);
                     emitter.store_val(dst, Reg::Rax, IrType::GC_REF)?;
                 }
+                IrInst::AllocArrayI64 { dst, length } => {
+                    needs_helper_fault_stub = true;
+                    emitter.emit_guard_runtime_context(trap_helper_fault_label);
+
+                    let live_roots = collect_live_gc_disps(func, &layout, block, inst_idx, None)?;
+                    let root_count = emit_copy_roots_to_buf(emitter.asm, &layout, &live_roots)?;
+
+                    emitter.load_val(Reg::R8, length, IrType::I32)?;
+                    emitter.load_ctx_ptr(Reg::Rcx);
+                    emitter
+                        .asm
+                        .mov_ri32(Reg::Rdx, forge_gc::TypeId::INT64.raw().cast_signed());
+                    if root_count > 0 {
+                        emitter
+                            .asm
+                            .lea_rm64(Reg::R9, Reg::Rbp, layout.roots_buf_base()?);
+                        emitter.asm.mov_ri32(Reg::Rax, root_count.cast_signed());
+                    } else {
+                        emitter.asm.xor_rr32(Reg::R9, Reg::R9);
+                        emitter.asm.xor_rr32(Reg::Rax, Reg::Rax);
+                    }
+                    emitter.asm.mov_mr64(Reg::Rsp, 32, Reg::Rax);
+                    emitter.call_helper(helper_alloc_instance_off);
+                    emit_check_trap_slot(emitter.asm, trap_slot_addr, epilogue_label);
+                    emitter.store_val(dst, Reg::Rax, IrType::GC_REF)?;
+                }
                 IrInst::LoadArrayLen { dst, array } => {
                     needs_helper_fault_stub = true;
                     emitter.emit_guard_runtime_context(trap_helper_fault_label);
@@ -2403,6 +2434,17 @@ fn emit_function_tier2(
                     emit_check_trap_slot(emitter.asm, trap_slot_addr, epilogue_label);
                     emitter.asm.mov_rr32(Reg::Rax, Reg::Rax);
                     emitter.store_val(dst, Reg::Rax, IrType::I32)?;
+                }
+                IrInst::LoadArrayElemI64 { dst, array, index } => {
+                    needs_helper_fault_stub = true;
+                    emitter.emit_guard_runtime_context(trap_helper_fault_label);
+
+                    emitter.load_ctx_ptr(Reg::Rcx);
+                    emitter.load_val(Reg::Rdx, array, IrType::GC_REF)?;
+                    emitter.load_val(Reg::R8, index, IrType::I32)?;
+                    emitter.call_helper(helper_array_load_f64_off);
+                    emit_check_trap_slot(emitter.asm, trap_slot_addr, epilogue_label);
+                    emitter.store_val(dst, Reg::Rax, IrType::I64)?;
                 }
                 IrInst::LoadArrayElemF32 { dst, array, index }
                 | IrInst::LoadArrayElemF64 { dst, array, index } => {
@@ -2443,6 +2485,22 @@ fn emit_function_tier2(
                     emitter.load_val(Reg::R8, index, IrType::I32)?;
                     emitter.load_val(Reg::R9, value, IrType::I32)?;
                     emitter.call_helper(helper_array_store_off);
+                    emitter.asm.test_rr32(Reg::Rax, Reg::Rax);
+                    emitter.asm.jcc(Cond::Ne, epilogue_label);
+                }
+                IrInst::StoreArrayElemI64 {
+                    array,
+                    index,
+                    value,
+                } => {
+                    needs_helper_fault_stub = true;
+                    emitter.emit_guard_runtime_context(trap_helper_fault_label);
+
+                    emitter.load_ctx_ptr(Reg::Rcx);
+                    emitter.load_val(Reg::Rdx, array, IrType::GC_REF)?;
+                    emitter.load_val(Reg::R8, index, IrType::I32)?;
+                    emitter.load_val(Reg::R9, value, IrType::I64)?;
+                    emitter.call_helper(helper_array_store_f64_off);
                     emitter.asm.test_rr32(Reg::Rax, Reg::Rax);
                     emitter.asm.jcc(Cond::Ne, epilogue_label);
                 }
@@ -2622,6 +2680,99 @@ fn emit_function_tier2(
                         Reg::Rcx
                     };
                     emitter.asm.mov_mr32_indexed(base_reg, idx_reg, 4, val_r)?;
+                }
+                IrInst::FastLoadArrayElemI64 {
+                    dst,
+                    data_ptr,
+                    len,
+                    index,
+                    bounds_proven,
+                    ..
+                } => {
+                    let base_reg = if let Some(r) = plan.value_reg(data_ptr) {
+                        r
+                    } else {
+                        emitter.load_val(Reg::Rdx, data_ptr, IrType::RAW_PTR)?;
+                        Reg::Rdx
+                    };
+                    let idx_reg = if bounds_proven {
+                        if let Some(r) = plan.value_reg(index) {
+                            r
+                        } else {
+                            emitter.load_val(Reg::Rax, index, IrType::I32)?;
+                            Reg::Rax
+                        }
+                    } else {
+                        needs_null_ref_stub = true;
+                        needs_index_oob_stub = true;
+                        emitter.load_val(Reg::Rax, index, IrType::I32)?;
+                        let trap_label = null_or_oob_stubs
+                            .entry(base_reg.code())
+                            .or_insert_with(|| (base_reg, emitter.asm.create_label()))
+                            .1;
+                        if let Some(len_r) = plan.value_reg(len) {
+                            emitter.asm.cmp_rr32(Reg::Rax, len_r);
+                        } else {
+                            emitter.load_val(Reg::Rcx, len, IrType::I32)?;
+                            emitter.asm.cmp_rr32(Reg::Rax, Reg::Rcx);
+                        }
+                        emitter.asm.jcc(Cond::Ae, trap_label);
+                        Reg::Rax
+                    };
+                    let target = fused_target
+                        .or_else(|| plan.value_reg(dst))
+                        .unwrap_or(Reg::Rcx);
+                    emitter.asm.mov_rm64_indexed(target, base_reg, idx_reg, 8)?;
+                    if fused_target.is_none() && plan.value_reg(dst).is_none() {
+                        emitter.store_val(dst, target, IrType::I64)?;
+                    }
+                    consumed_next = fused_target.is_some();
+                }
+                IrInst::FastStoreArrayElemI64 {
+                    data_ptr,
+                    len,
+                    index,
+                    value,
+                    bounds_proven,
+                    ..
+                } => {
+                    let base_reg = if let Some(r) = plan.value_reg(data_ptr) {
+                        r
+                    } else {
+                        emitter.load_val(Reg::Rdx, data_ptr, IrType::RAW_PTR)?;
+                        Reg::Rdx
+                    };
+                    let idx_reg = if bounds_proven {
+                        if let Some(r) = plan.value_reg(index) {
+                            r
+                        } else {
+                            emitter.load_val(Reg::Rax, index, IrType::I32)?;
+                            Reg::Rax
+                        }
+                    } else {
+                        needs_null_ref_stub = true;
+                        needs_index_oob_stub = true;
+                        emitter.load_val(Reg::Rax, index, IrType::I32)?;
+                        let trap_label = null_or_oob_stubs
+                            .entry(base_reg.code())
+                            .or_insert_with(|| (base_reg, emitter.asm.create_label()))
+                            .1;
+                        if let Some(len_r) = plan.value_reg(len) {
+                            emitter.asm.cmp_rr32(Reg::Rax, len_r);
+                        } else {
+                            emitter.load_val(Reg::Rcx, len, IrType::I32)?;
+                            emitter.asm.cmp_rr32(Reg::Rax, Reg::Rcx);
+                        }
+                        emitter.asm.jcc(Cond::Ae, trap_label);
+                        Reg::Rax
+                    };
+                    let val_r = if let Some(vr) = plan.value_reg(value) {
+                        vr
+                    } else {
+                        emitter.load_val(Reg::Rcx, value, IrType::I64)?;
+                        Reg::Rcx
+                    };
+                    emitter.asm.mov_mr64_indexed(base_reg, idx_reg, 8, val_r)?;
                 }
                 IrInst::FastLoadArrayElemF32 {
                     dst,
@@ -3223,6 +3374,7 @@ fn detect_fused_store_target(
             | IrInst::ConvU8 { .. }
             | IrInst::FastLoadArrayLen { .. }
             | IrInst::FastLoadArrayElemI32 { .. }
+            | IrInst::FastLoadArrayElemI64 { .. }
             | IrInst::Call { .. }
     );
     if !fusable {

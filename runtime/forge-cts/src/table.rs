@@ -2388,7 +2388,38 @@ impl TypeTable {
                 "AggregateException",
                 0x0000_0001,
                 Some(TypeId::EXCEPTION),
-                exception_fields.clone(),
+                FieldLayout::from_fields(vec![
+                    FieldDescriptor {
+                        token: MetadataToken::NULL,
+                        owner_type_id: TypeId::EXCEPTION,
+                        name: String::from("_message"),
+                        flags: 0,
+                        is_static: false,
+                        slot_index: EXCEPTION_MESSAGE_FIELD_SLOT,
+                        field_type: ElementType::String,
+                        default_value: ManagedValue::Null,
+                    },
+                    FieldDescriptor {
+                        token: MetadataToken::NULL,
+                        owner_type_id: TypeId::EXCEPTION,
+                        name: String::from("_innerException"),
+                        flags: 0,
+                        is_static: false,
+                        slot_index: 1,
+                        field_type: ElementType::Object,
+                        default_value: ManagedValue::Null,
+                    },
+                    FieldDescriptor {
+                        token: MetadataToken::NULL,
+                        owner_type_id: TypeId::AGGREGATE_EXCEPTION,
+                        name: String::from("_innerExceptions"),
+                        flags: 0,
+                        is_static: false,
+                        slot_index: 2,
+                        field_type: ElementType::Object,
+                        default_value: ManagedValue::Null,
+                    },
+                ]),
             ),
             make_builtin(
                 TypeId::JSON_EXCEPTION,
@@ -4182,6 +4213,54 @@ impl TypeTable {
                 Some(TypeId::OBJECT),
                 FieldLayout::new(),
             ),
+            make_builtin(
+                TypeId::DATE_ONLY,
+                "System",
+                "DateOnly",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::TIME_ONLY,
+                "System",
+                "TimeOnly",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::DATE_TIME_OFFSET,
+                "System",
+                "DateTimeOffset",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::PARALLEL,
+                "System.Threading.Tasks",
+                "Parallel",
+                0x0000_0001,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::PARALLEL_OPTIONS,
+                "System.Threading.Tasks",
+                "ParallelOptions",
+                0x0000_0001,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::PARALLEL_LOOP_RESULT,
+                "System.Threading.Tasks",
+                "ParallelLoopResult",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
         ];
 
         for mut desc in builtins {
@@ -4288,7 +4367,8 @@ fn builtin_type_id_by_name(namespace: &str, name: &str) -> Option<TypeId> {
             Some(TypeId::IASYNC_STATE_MACHINE)
         }
         ("System.Text", "StringBuilder") => Some(TypeId::STRING_BUILDER),
-        ("System.Collections.Generic", "List`1") => Some(TypeId::LIST),
+        ("System.Collections.Generic", "List`1")
+        | ("System.Collections.ObjectModel", "ReadOnlyCollection`1") => Some(TypeId::LIST),
         ("System.Collections.Generic", "Dictionary`2") => Some(TypeId::DICTIONARY),
         ("System", "Delegate") => Some(TypeId::DELEGATE),
         ("System", "MulticastDelegate") => Some(TypeId::MULTICAST_DELEGATE),
@@ -4518,6 +4598,12 @@ fn builtin_type_id_by_name(namespace: &str, name: &str) -> Option<TypeId> {
         ("System.Collections.Immutable", "ImmutableDictionary") => {
             Some(TypeId::IMMUTABLE_DICTIONARY_STATIC)
         }
+        ("System", "DateOnly") => Some(TypeId::DATE_ONLY),
+        ("System", "TimeOnly") => Some(TypeId::TIME_ONLY),
+        ("System", "DateTimeOffset") => Some(TypeId::DATE_TIME_OFFSET),
+        ("System.Threading.Tasks", "Parallel") => Some(TypeId::PARALLEL),
+        ("System.Threading.Tasks", "ParallelOptions") => Some(TypeId::PARALLEL_OPTIONS),
+        ("System.Threading.Tasks", "ParallelLoopResult") => Some(TypeId::PARALLEL_LOOP_RESULT),
         _ => None,
     }
 }

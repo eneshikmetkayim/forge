@@ -10,8 +10,9 @@ use std::time::Duration;
 use forge_cil::{CilDecoder, DecodedInstruction, Instruction};
 use forge_corelib::{
     ByRefTarget, CoreLibContext, CoreLibHost, CoreLibOutcome, CoreValue, ForgeBigInt, ForgeDecimal,
-    HashSetBulkOp, MAX_DATETIME_TICKS, MIN_DATETIME_TICKS, STOPWATCH_FREQUENCY, UNIX_EPOCH_TICKS,
-    apply_alignment, default_object_to_string as corelib_default_to_string,
+    HashSetBulkOp, MAX_DATEONLY_DAY_NUMBER, MAX_DATETIME_TICKS, MAX_TIMEONLY_TICKS,
+    MIN_DATEONLY_DAY_NUMBER, MIN_DATETIME_TICKS, MIN_TIMEONLY_TICKS, STOPWATCH_FREQUENCY,
+    UNIX_EPOCH_TICKS, apply_alignment, default_object_to_string as corelib_default_to_string,
     dispatch_array_pool_instance, dispatch_array_segment_instance, dispatch_array_segment_newobj,
     dispatch_array_segment_static, dispatch_builder_of_t_instance, dispatch_builder_of_t_static,
     dispatch_builtin_enumerator_instance, dispatch_collection_get_enumerator,
@@ -42,8 +43,9 @@ use forge_corelib::{
     dispatch_task_awaiter_instance, dispatch_task_generic_static, dispatch_task_of_t_instance,
     dispatch_value_task_of_t_ctor, dispatch_value_tuple2_instance, dispatch_value_tuple2_newobj,
     dispose_managed_stream_object, dispose_utf8_json_writer, find_concurrent_dict_key,
-    format_boxed_value, format_datetime, format_guid, format_timespan, inspect_cancellation_token,
-    managed_value_hash_code, managed_values_equal_with_types,
+    format_boxed_value, format_dateonly, format_datetime, format_datetime_offset, format_guid,
+    format_timeonly, format_timespan, inspect_cancellation_token, managed_value_hash_code,
+    managed_values_equal_with_types,
 };
 use forge_cts::{
     CctorState, FieldDescriptor, ObjectIntrinsic, StaticStorage, TypeTable, VTableTarget,
@@ -85,8 +87,8 @@ use crate::linq::{
     TerminalState, drive_linq_task, value_to_managed_generic,
 };
 use crate::threading::{
-    BlockingAction, PendingContinuation, SignalEpoch, ThreadCompletion, ThreadRegistry,
-    lock_unpoisoned,
+    BlockingAction, ParallelWorkKind, PendingContinuation, SignalEpoch, ThreadCompletion,
+    ThreadRegistry, lock_unpoisoned,
 };
 
 #[path = "async_runtime.rs"]
@@ -955,6 +957,14 @@ where
     }
 
     fn prepare_delegate_call(&mut self, delegate_ref: GcRef) -> Result<()> {
+        self.prepare_delegate_call_with_args(delegate_ref, &[])
+    }
+
+    fn prepare_delegate_call_with_args(
+        &mut self,
+        delegate_ref: GcRef,
+        extra_args: &[Value],
+    ) -> Result<()> {
         let mut wait_cctor: Option<TypeId> = None;
         loop {
             if let Some(ty) = wait_cctor.take() {
@@ -1003,13 +1013,15 @@ where
                 }
             }
 
-            let mut initial_args = Vec::with_capacity(usize::from(callee_has_this));
+            let mut initial_args =
+                Vec::with_capacity(usize::from(callee_has_this) + extra_args.len());
             if callee_has_this {
                 match bound_target {
                     Some(t) => initial_args.push(Value::ObjectRef(t)),
                     None => initial_args.push(Value::Null),
                 }
             }
+            initial_args.extend(extra_args.iter().copied());
 
             let mut exec = StepExec::new(
                 self.pes,
@@ -1530,7 +1542,295 @@ where
             BlockingAction::NetworkRead { stream_id, op } => {
                 self.perform_network_read(stream_id, op)
             }
+            BlockingAction::RunParallel {
+                work,
+                max_degree_of_parallelism,
+                cts_ref,
+                returns_loop_result,
+                root_owner_tid,
+            } => self.perform_run_parallel(
+                &work,
+                max_degree_of_parallelism,
+                cts_ref,
+                returns_loop_result,
+                root_owner_tid,
+                host_io,
+            ),
         }
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        clippy::cast_possible_wrap,
+        clippy::cast_possible_truncation
+    )]
+    fn perform_run_parallel(
+        &mut self,
+        work: &ParallelWorkKind,
+        max_degree_of_parallelism: i32,
+        cts_ref: Option<GcRef>,
+        returns_loop_result: bool,
+        root_owner_tid: ManagedThreadId,
+        host_io: &mut Option<&mut dyn HostIo>,
+    ) -> Result<()> {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let total_items = match work {
+            ParallelWorkKind::ForI32 { count, .. } | ParallelWorkKind::ForI64 { count, .. } => {
+                *count
+            }
+            ParallelWorkKind::ForEach { items, .. } => items.len(),
+            ParallelWorkKind::Invoke { actions } => actions.len(),
+        };
+
+        let next_idx = AtomicUsize::new(0);
+        let stop_requested = AtomicBool::new(false);
+        let canceled_flag = AtomicBool::new(false);
+        let exceptions: Mutex<Vec<GcRef>> = Mutex::new(Vec::new());
+        let host_error: Mutex<Option<ForgeError>> = Mutex::new(None);
+
+        if total_items > 0 {
+            let default_dop = std::thread::available_parallelism()
+                .map_or(4, std::num::NonZeroUsize::get)
+                .clamp(2, 8);
+            let dop = if max_degree_of_parallelism > 0 {
+                usize::try_from(max_degree_of_parallelism).unwrap_or(1)
+            } else {
+                default_dop
+            };
+            let worker_count = dop.min(total_items).max(1);
+
+            let pes = self.pes;
+            let metadatas = self.metadatas;
+            let config = self.config;
+            let shared = Arc::clone(&self.shared);
+            let monitors = self.monitors.clone();
+            let thread_ids = Arc::clone(&self.thread_ids);
+            let threads = Arc::clone(&self.threads);
+            let outer_scope = self.scope;
+
+            let mut worker_tids = Vec::with_capacity(worker_count);
+            for _ in 0..worker_count {
+                worker_tids.push(thread_ids.allocate()?);
+            }
+
+            std::thread::scope(|parallel_scope| {
+                for worker_tid in worker_tids {
+                    let shared_ref = Arc::clone(&shared);
+                    let monitors_ref = monitors.clone();
+                    let thread_ids_ref = Arc::clone(&thread_ids);
+                    let threads_ref = Arc::clone(&threads);
+                    let work_ref = work;
+                    let next_ref = &next_idx;
+                    let stop_ref = &stop_requested;
+                    let canceled_ref = &canceled_flag;
+                    let exceptions_ref = &exceptions;
+                    let host_error_ref = &host_error;
+
+                    parallel_scope.spawn(move || {
+                        loop {
+                            if stop_ref.load(Ordering::Acquire) {
+                                break;
+                            }
+                            if let Some(cts) = cts_ref {
+                                let is_canceled = {
+                                    let st = lock_unpoisoned(&shared_ref);
+                                    matches!(
+                                        st.heap.get(cts),
+                                        Ok(HeapObject::CancellationTokenSource {
+                                            canceled: true,
+                                            ..
+                                        })
+                                    )
+                                };
+                                if is_canceled {
+                                    canceled_ref.store(true, Ordering::Release);
+                                    stop_ref.store(true, Ordering::Release);
+                                    break;
+                                }
+                            }
+
+                            let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                            if idx >= total_items {
+                                break;
+                            }
+
+                            let (delegate_ref, arg_vals) = match work_ref {
+                                ParallelWorkKind::ForI32 {
+                                    from_inclusive,
+                                    body_delegate,
+                                    ..
+                                } => (
+                                    *body_delegate,
+                                    vec![Value::I32(from_inclusive.wrapping_add(idx as i32))],
+                                ),
+                                ParallelWorkKind::ForI64 {
+                                    from_inclusive,
+                                    body_delegate,
+                                    ..
+                                } => (
+                                    *body_delegate,
+                                    vec![Value::I64(from_inclusive.wrapping_add(idx as i64))],
+                                ),
+                                ParallelWorkKind::ForEach {
+                                    items,
+                                    body_delegate,
+                                } => (*body_delegate, vec![Value::from_managed(items[idx])]),
+                                ParallelWorkKind::Invoke { actions } => (actions[idx], Vec::new()),
+                            };
+
+                            let mut worker = ThreadRunner::new(
+                                pes,
+                                metadatas,
+                                config,
+                                Arc::clone(&shared_ref),
+                                monitors_ref.clone(),
+                                Arc::clone(&thread_ids_ref),
+                                Arc::clone(&threads_ref),
+                                outer_scope,
+                                worker_tid,
+                            );
+                            let run_res = worker
+                                .prepare_delegate_call_with_args(delegate_ref, &arg_vals)
+                                .and_then(|()| worker.run_loop(None, None));
+
+                            if let Err(err) = run_res {
+                                if let Some(ex_ref) = worker.unhandled_exception {
+                                    let is_matching_cancel = {
+                                        let st = lock_unpoisoned(&shared_ref);
+                                        let cts_is_canceled = cts_ref.is_some_and(|cts| {
+                                            matches!(
+                                                st.heap.get(cts),
+                                                Ok(HeapObject::CancellationTokenSource {
+                                                    canceled: true,
+                                                    ..
+                                                })
+                                            )
+                                        });
+                                        let ex_is_oce =
+                                            st.heap.object_type_id(ex_ref).is_ok_and(|tid| {
+                                                st.types.is_subtype_of(
+                                                    tid,
+                                                    TypeId::OPERATION_CANCELED_EXCEPTION,
+                                                )
+                                            });
+                                        cts_is_canceled && ex_is_oce
+                                    };
+                                    if is_matching_cancel {
+                                        canceled_ref.store(true, Ordering::Release);
+                                    } else {
+                                        {
+                                            let mut st = lock_unpoisoned(&shared_ref);
+                                            st.pinned_worker_roots
+                                                .entry(root_owner_tid)
+                                                .or_default()
+                                                .push(ex_ref);
+                                        }
+                                        lock_unpoisoned(exceptions_ref).push(ex_ref);
+                                    }
+                                    stop_ref.store(true, Ordering::Release);
+                                    break;
+                                }
+                                let mut he = lock_unpoisoned(host_error_ref);
+                                if he.is_none() {
+                                    *he = Some(err);
+                                }
+                                stop_ref.store(true, Ordering::Release);
+                                break;
+                            }
+                        }
+
+                        let mut st = lock_unpoisoned(&shared_ref);
+                        st.release_thread_cctors(worker_tid, &threads_ref);
+                    });
+                }
+            });
+        }
+
+        self.flush_stdout_if_main(host_io)?;
+
+        let captured_exceptions = lock_unpoisoned(&exceptions).clone();
+        let captured_host_err = lock_unpoisoned(&host_error).take();
+        let was_canceled = canceled_flag.load(Ordering::Acquire);
+
+        let mut state = lock_unpoisoned(&self.shared);
+        state.pinned_worker_roots.remove(&root_owner_tid);
+        state.active_worker_threads = state.active_worker_threads.saturating_sub(1);
+
+        if let Some(err) = captured_host_err {
+            return Err(err);
+        }
+
+        let mut exec = StepExec::new(
+            self.pes,
+            self.metadatas,
+            self.config,
+            &mut state,
+            &self.monitors,
+            &self.thread_ids,
+            &self.threads,
+            self.thread_id,
+            &mut self.unwind_stack,
+            &mut self.pending_constrained,
+            &mut self.unhandled_exception,
+            None,
+        );
+
+        if !captured_exceptions.is_empty() {
+            let mut msg = String::from("One or more errors occurred.");
+            for &ex_ref in &captured_exceptions {
+                let inner_msg = exception_message(&exec.state.heap, &exec.state.types, ex_ref)?;
+                msg.push_str(" (");
+                msg.push_str(&inner_msg);
+                msg.push(')');
+            }
+            let agg_ref = allocate_exception(
+                &mut exec.state.heap,
+                &exec.state.types,
+                TypeId::AGGREGATE_EXCEPTION,
+                Some(&msg),
+            )?;
+            let inner_list_ty = exec
+                .state
+                .types
+                .instantiate_generic_type_by_id_in_assemblies(
+                    TypeId::LIST,
+                    vec![ElementType::Object],
+                    exec.metadatas,
+                )?;
+            let inner_list_ref = exec.state.heap.alloc_list(
+                inner_list_ty,
+                ArrayElementKind::Object(TypeId::EXCEPTION),
+                captured_exceptions.len(),
+            )?;
+            if let HeapObject::List { items, .. } = exec.state.heap.get_mut(inner_list_ref)? {
+                for &ex_ref in &captured_exceptions {
+                    items.push(ManagedValue::Object(ex_ref));
+                }
+            }
+            let _ =
+                exec.state
+                    .heap
+                    .set_field(agg_ref, 1, ManagedValue::Object(captured_exceptions[0]));
+            let _ = exec
+                .state
+                .heap
+                .set_field(agg_ref, 2, ManagedValue::Object(inner_list_ref));
+            return exec.dispatch_managed_exception(&mut self.call_stack, agg_ref);
+        }
+
+        if was_canceled {
+            return exec.throw_builtin(
+                &mut self.call_stack,
+                BuiltInExceptionKind::OperationCanceledException,
+            );
+        }
+
+        if returns_loop_result {
+            let res_ref = exec.state.heap.alloc_parallel_loop_result(true, None)?;
+            current_frame_mut(&mut self.call_stack)?.push(Value::ObjectRef(res_ref))?;
+        }
+        Ok(())
     }
 
     fn throw_monitor_fault(&mut self, fault: MonitorFault) -> Result<()> {
@@ -4106,6 +4406,36 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 let r = self.state.heap.alloc_datetime(ticks, kind)?;
                 Ok(Some(Value::ObjectRef(r)))
             }
+            ("System", "DateOnly", "MinValue" | "MaxValue") => {
+                let dn = if mr.name == "MinValue" {
+                    MIN_DATEONLY_DAY_NUMBER
+                } else {
+                    MAX_DATEONLY_DAY_NUMBER
+                };
+                self.maybe_collect_garbage(call_stack, &[])?;
+                let r = self.state.heap.alloc_dateonly(dn)?;
+                Ok(Some(Value::ObjectRef(r)))
+            }
+            ("System", "TimeOnly", "MinValue" | "MaxValue") => {
+                let ticks = if mr.name == "MinValue" {
+                    MIN_TIMEONLY_TICKS
+                } else {
+                    MAX_TIMEONLY_TICKS
+                };
+                self.maybe_collect_garbage(call_stack, &[])?;
+                let r = self.state.heap.alloc_timeonly(ticks)?;
+                Ok(Some(Value::ObjectRef(r)))
+            }
+            ("System", "DateTimeOffset", "UnixEpoch" | "MinValue" | "MaxValue") => {
+                let utc_ticks = match mr.name {
+                    "UnixEpoch" => UNIX_EPOCH_TICKS,
+                    "MinValue" => MIN_DATETIME_TICKS,
+                    _ => MAX_DATETIME_TICKS,
+                };
+                self.maybe_collect_garbage(call_stack, &[])?;
+                let r = self.state.heap.alloc_datetime_offset(utc_ticks, 0)?;
+                Ok(Some(Value::ObjectRef(r)))
+            }
             ("System", "Guid", "Empty") => {
                 self.maybe_collect_garbage(call_stack, &[])?;
                 let r = self.state.heap.alloc_guid([0u8; 16])?;
@@ -4771,6 +5101,11 @@ impl<'a, 'b> StepExec<'a, 'b> {
                             sig.params.len(),
                             offset,
                         )?;
+                        Ok(true)
+                    }
+                    ("System.Threading.Tasks", "Parallel", "ForEach") => {
+                        let sig = MethodSig::parse(member_ref.signature)?;
+                        self.execute_parallel_foreach(call_stack, &sig, offset)?;
                         Ok(true)
                     }
                     ("System.Threading.Tasks", "Task", "WhenAll") => {
@@ -8683,6 +9018,75 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 return Ok(());
             }
 
+            // `System.Exception::get_InnerException()`
+            if member_ref.name == "get_InnerException"
+                && sig.params.is_empty()
+                && BuiltInExceptionKind::from_namespace_and_name(
+                    type_ref.type_namespace,
+                    type_ref.type_name,
+                )
+                .is_some()
+            {
+                let this_val = current_frame_mut(call_stack)?.pop()?;
+                let Some(this_ref) = self.expect_non_null_or_throw(
+                    call_stack,
+                    this_val,
+                    "System.Exception::get_InnerException",
+                )?
+                else {
+                    return Ok(());
+                };
+                let inner = match self.state.heap.get_field(this_ref, 1) {
+                    Ok(ManagedValue::Object(r)) => Value::ObjectRef(r),
+                    _ => Value::Null,
+                };
+                current_frame_mut(call_stack)?.push(inner)?;
+                return Ok(());
+            }
+
+            // `System.AggregateException::get_InnerExceptions()` and `Flatten()`
+            if type_ref.type_namespace == "System"
+                && type_ref.type_name == "AggregateException"
+                && sig.params.is_empty()
+                && matches!(member_ref.name, "get_InnerExceptions" | "Flatten")
+            {
+                let this_val = current_frame_mut(call_stack)?.pop()?;
+                let Some(this_ref) = self.expect_non_null_or_throw(
+                    call_stack,
+                    this_val,
+                    "System.AggregateException",
+                )?
+                else {
+                    return Ok(());
+                };
+                if member_ref.name == "Flatten" {
+                    current_frame_mut(call_stack)?.push(Value::ObjectRef(this_ref))?;
+                    return Ok(());
+                }
+                let list_val =
+                    if let Ok(ManagedValue::Object(r)) = self.state.heap.get_field(this_ref, 2) {
+                        Value::ObjectRef(r)
+                    } else {
+                        let empty_list_ty = self
+                            .state
+                            .types
+                            .instantiate_generic_type_by_id_in_assemblies(
+                                TypeId::LIST,
+                                vec![ElementType::Object],
+                                self.metadatas,
+                            )?;
+                        self.maybe_collect_garbage(call_stack, &[this_ref])?;
+                        let r = self.state.heap.alloc_list(
+                            empty_list_ty,
+                            ArrayElementKind::Object(TypeId::EXCEPTION),
+                            0,
+                        )?;
+                        Value::ObjectRef(r)
+                    };
+                current_frame_mut(call_stack)?.push(list_val)?;
+                return Ok(());
+            }
+
             match (
                 type_ref.type_namespace,
                 type_ref.type_name,
@@ -9221,6 +9625,22 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 && self.try_dispatch_cts_static(call_stack, member_ref.name, &sig, offset)?
             {
                 return Ok(());
+            }
+
+            if type_ref.type_namespace == "System.Threading.Tasks"
+                && type_ref.type_name == "Parallel"
+            {
+                match member_ref.name {
+                    "For" => {
+                        self.execute_parallel_for(call_stack, &sig, offset)?;
+                        return Ok(());
+                    }
+                    "Invoke" => {
+                        self.execute_parallel_invoke(call_stack, &sig, offset)?;
+                        return Ok(());
+                    }
+                    _ => {}
+                }
             }
 
             if type_ref.type_namespace == "System.Threading.Tasks" && type_ref.type_name == "Task" {
@@ -10752,6 +11172,10 @@ impl<'a, 'b> StepExec<'a, 'b> {
                         TypeId::DECIMAL
                             | TypeId::DATE_TIME
                             | TypeId::TIME_SPAN
+                            | TypeId::DATE_ONLY
+                            | TypeId::TIME_ONLY
+                            | TypeId::DATE_TIME_OFFSET
+                            | TypeId::PARALLEL_LOOP_RESULT
                             | TypeId::GUID
                             | TypeId::INDEX
                             | TypeId::RANGE
@@ -10871,6 +11295,22 @@ impl<'a, 'b> StepExec<'a, 'b> {
                         }
                         TypeId::TIME_SPAN => {
                             let r = self.state.heap.alloc_timespan(0)?;
+                            return Ok(Value::ObjectRef(r));
+                        }
+                        TypeId::DATE_ONLY => {
+                            let r = self.state.heap.alloc_dateonly(0)?;
+                            return Ok(Value::ObjectRef(r));
+                        }
+                        TypeId::TIME_ONLY => {
+                            let r = self.state.heap.alloc_timeonly(0)?;
+                            return Ok(Value::ObjectRef(r));
+                        }
+                        TypeId::DATE_TIME_OFFSET => {
+                            let r = self.state.heap.alloc_datetime_offset(0, 0)?;
+                            return Ok(Value::ObjectRef(r));
+                        }
+                        TypeId::PARALLEL_LOOP_RESULT => {
+                            let r = self.state.heap.alloc_parallel_loop_result(false, None)?;
                             return Ok(Value::ObjectRef(r));
                         }
                         TypeId::GUID => {
@@ -12526,6 +12966,448 @@ impl<'a, 'b> StepExec<'a, 'b> {
             result_type,
             unwrap_inner_task,
         });
+        Ok(())
+    }
+
+    fn inspect_parallel_options(
+        &mut self,
+        call_stack: &mut Vec<CallFrame>,
+        opts_val: Option<Value>,
+    ) -> Result<Option<(i32, Option<GcRef>, bool)>> {
+        let Some(val) = opts_val else {
+            return Ok(Some((-1, None, false)));
+        };
+        let opts_ref = match val {
+            Value::Null => {
+                self.throw_builtin_with_message(
+                    call_stack,
+                    BuiltInExceptionKind::ArgumentNullException,
+                    Some("Value cannot be null. (Parameter 'parallelOptions')"),
+                )?;
+                return Ok(None);
+            }
+            Value::ObjectRef(r) => r,
+            other => {
+                return Err(ForgeError::runtime(
+                    509,
+                    format!("expected ParallelOptions, found {other}"),
+                ));
+            }
+        };
+        let (dop, ct_opt) = self.state.heap.get_parallel_options(opts_ref)?;
+        if dop == 0 || dop < -1 {
+            self.throw_builtin(
+                call_stack,
+                BuiltInExceptionKind::ArgumentOutOfRangeException,
+            )?;
+            return Ok(None);
+        }
+        let (cts_ref, is_canceled) = if let Some(ct_ref) = ct_opt {
+            let (cts, canceled, _) =
+                inspect_cancellation_token(&self.state.heap, CoreValue::ObjectRef(ct_ref))?;
+            (cts, canceled)
+        } else {
+            (None, false)
+        };
+        if is_canceled {
+            self.throw_builtin(call_stack, BuiltInExceptionKind::OperationCanceledException)?;
+            return Ok(None);
+        }
+        Ok(Some((dop, cts_ref, false)))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn execute_parallel_for(
+        &mut self,
+        call_stack: &mut Vec<CallFrame>,
+        sig: &MethodSig,
+        offset: usize,
+    ) -> Result<()> {
+        let (from_val, to_val, opts_val, body_val, is_i64) = match sig.params.as_slice() {
+            [ElementType::I4, ElementType::I4, _] => {
+                let frame = current_frame_mut(call_stack)?;
+                let body = frame.pop()?;
+                let to = frame.pop()?;
+                let from = frame.pop()?;
+                (from, to, None, body, false)
+            }
+            [ElementType::I4, ElementType::I4, _, _] => {
+                let frame = current_frame_mut(call_stack)?;
+                let body = frame.pop()?;
+                let opts = frame.pop()?;
+                let to = frame.pop()?;
+                let from = frame.pop()?;
+                (from, to, Some(opts), body, false)
+            }
+            [ElementType::I8, ElementType::I8, _] => {
+                let frame = current_frame_mut(call_stack)?;
+                let body = frame.pop()?;
+                let to = frame.pop()?;
+                let from = frame.pop()?;
+                (from, to, None, body, true)
+            }
+            [ElementType::I8, ElementType::I8, _, _] => {
+                let frame = current_frame_mut(call_stack)?;
+                let body = frame.pop()?;
+                let opts = frame.pop()?;
+                let to = frame.pop()?;
+                let from = frame.pop()?;
+                (from, to, Some(opts), body, true)
+            }
+            other => {
+                return Err(ForgeError::runtime(
+                    546,
+                    format!("unsupported Parallel.For overload {other:?} at offset 0x{offset:04X}"),
+                ));
+            }
+        };
+
+        let body_ref = match body_val {
+            Value::Null => {
+                return self.throw_builtin_with_message(
+                    call_stack,
+                    BuiltInExceptionKind::ArgumentNullException,
+                    Some("Value cannot be null. (Parameter 'body')"),
+                );
+            }
+            Value::ObjectRef(r) => r,
+            other => {
+                return Err(ForgeError::runtime(
+                    509,
+                    format!("Parallel.For expected Action delegate, found {other}"),
+                ));
+            }
+        };
+
+        let Some((dop, cts_ref, _)) = self.inspect_parallel_options(call_stack, opts_val)? else {
+            return Ok(());
+        };
+
+        let work = if is_i64 {
+            let from = from_val.expect_i64("Parallel.For(long, long)")?;
+            let to = to_val.expect_i64("Parallel.For(long, long)")?;
+            let diff = i128::from(to) - i128::from(from);
+            let count = if diff <= 0 {
+                0usize
+            } else {
+                usize::try_from(diff).map_err(|_| {
+                    ForgeError::runtime(541, "Parallel.For range exceeds platform usize")
+                })?
+            };
+            ParallelWorkKind::ForI64 {
+                from_inclusive: from,
+                count,
+                body_delegate: body_ref,
+            }
+        } else {
+            let from = from_val.expect_i32("Parallel.For(int, int)")?;
+            let to = to_val.expect_i32("Parallel.For(int, int)")?;
+            let diff = i64::from(to) - i64::from(from);
+            let count = if diff <= 0 {
+                0usize
+            } else {
+                usize::try_from(diff).unwrap_or(0)
+            };
+            ParallelWorkKind::ForI32 {
+                from_inclusive: from,
+                count,
+                body_delegate: body_ref,
+            }
+        };
+
+        let root_owner_tid = self.thread_ids.allocate()?;
+        let mut pinned = vec![body_ref];
+        if let Some(cts) = cts_ref {
+            pinned.push(cts);
+        }
+        self.state
+            .pinned_worker_roots
+            .insert(root_owner_tid, pinned);
+        self.state.active_worker_threads = self.state.active_worker_threads.saturating_add(1);
+        self.pending_step_override = Some(StepOutcome::Block(BlockingAction::RunParallel {
+            work,
+            max_degree_of_parallelism: dop,
+            cts_ref,
+            returns_loop_result: true,
+            root_owner_tid,
+        }));
+        Ok(())
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        clippy::cast_possible_wrap,
+        clippy::cast_possible_truncation
+    )]
+    fn extract_parallel_foreach_items(&self, source_ref: GcRef) -> Result<Vec<ManagedValue>> {
+        match self.state.heap.get(source_ref)? {
+            HeapObject::Array { elements, .. } => Ok(elements.to_managed_vec()),
+            HeapObject::List { items, .. }
+            | HeapObject::HashSet { items, .. }
+            | HeapObject::ImmutableList { items, .. } => Ok(items.clone()),
+            HeapObject::Queue { items, .. } => Ok(items.iter().copied().collect()),
+            HeapObject::Stack { items, .. } => Ok(items.iter().rev().copied().collect()),
+            HeapObject::ImmutableArray { backing, .. } => {
+                if let Some(arr) = backing {
+                    match self.state.heap.get(*arr)? {
+                        HeapObject::Array { elements, .. } => Ok(elements.to_managed_vec()),
+                        _ => Ok(Vec::new()),
+                    }
+                } else {
+                    Ok(Vec::new())
+                }
+            }
+            HeapObject::ArraySegment {
+                array,
+                offset,
+                count,
+                ..
+            } => {
+                if let Some(arr) = array {
+                    match self.state.heap.get(*arr)? {
+                        HeapObject::Array { elements, .. } => {
+                            Ok(elements.slice_to_managed_vec(*offset, *offset + *count))
+                        }
+                        _ => Ok(Vec::new()),
+                    }
+                } else {
+                    Ok(Vec::new())
+                }
+            }
+            HeapObject::String(s) => Ok(s
+                .encode_utf16()
+                .map(|u| ManagedValue::I32(i32::from(u)))
+                .collect()),
+            HeapObject::LinqSequence { kind, .. } => match kind {
+                LinqSequenceKind::Range { start, count } => Ok((0..*count)
+                    .map(|i| ManagedValue::I32(start.wrapping_add(i as i32)))
+                    .collect()),
+                LinqSequenceKind::Repeat { element, count } => Ok(vec![*element; *count]),
+                LinqSequenceKind::Empty => Ok(Vec::new()),
+                LinqSequenceKind::DictionaryKeys { dict } => match self.state.heap.get(*dict)? {
+                    HeapObject::Dictionary { entries, .. } => {
+                        Ok(entries.iter().map(|(k, _)| *k).collect())
+                    }
+                    HeapObject::ConcurrentDictionary { entries, .. } => {
+                        Ok(entries.iter().map(|(k, _, _)| *k).collect())
+                    }
+                    _ => Ok(Vec::new()),
+                },
+                LinqSequenceKind::DictionaryValues { dict } => match self.state.heap.get(*dict)? {
+                    HeapObject::Dictionary { entries, .. } => {
+                        Ok(entries.iter().map(|(_, v)| *v).collect())
+                    }
+                    HeapObject::ConcurrentDictionary { entries, .. } => {
+                        Ok(entries.iter().map(|(_, v, _)| *v).collect())
+                    }
+                    _ => Ok(Vec::new()),
+                },
+                other => Err(ForgeError::runtime(
+                    546,
+                    format!("Parallel.ForEach unsupported deferred LINQ source {other:?}"),
+                )),
+            },
+            other => Err(ForgeError::runtime(
+                509,
+                format!(
+                    "Parallel.ForEach unsupported IEnumerable source type {}",
+                    other.runtime_type_id()
+                ),
+            )),
+        }
+    }
+
+    fn execute_parallel_foreach(
+        &mut self,
+        call_stack: &mut Vec<CallFrame>,
+        sig: &MethodSig,
+        offset: usize,
+    ) -> Result<()> {
+        let (source_val, opts_val, body_val) = match sig.params.len() {
+            2 => {
+                let frame = current_frame_mut(call_stack)?;
+                let body = frame.pop()?;
+                let source = frame.pop()?;
+                (source, None, body)
+            }
+            3 => {
+                let frame = current_frame_mut(call_stack)?;
+                let body = frame.pop()?;
+                let opts = frame.pop()?;
+                let source = frame.pop()?;
+                (source, Some(opts), body)
+            }
+            n => {
+                return Err(ForgeError::runtime(
+                    546,
+                    format!("unsupported Parallel.ForEach arity {n} at offset 0x{offset:04X}"),
+                ));
+            }
+        };
+
+        let source_ref = match source_val {
+            Value::Null => {
+                return self.throw_builtin_with_message(
+                    call_stack,
+                    BuiltInExceptionKind::ArgumentNullException,
+                    Some("Value cannot be null. (Parameter 'source')"),
+                );
+            }
+            Value::ObjectRef(r) => r,
+            other => {
+                return Err(ForgeError::runtime(
+                    509,
+                    format!("Parallel.ForEach expected IEnumerable source, found {other}"),
+                ));
+            }
+        };
+
+        let body_ref = match body_val {
+            Value::Null => {
+                return self.throw_builtin_with_message(
+                    call_stack,
+                    BuiltInExceptionKind::ArgumentNullException,
+                    Some("Value cannot be null. (Parameter 'body')"),
+                );
+            }
+            Value::ObjectRef(r) => r,
+            other => {
+                return Err(ForgeError::runtime(
+                    509,
+                    format!("Parallel.ForEach expected Action<T> body, found {other}"),
+                ));
+            }
+        };
+
+        let Some((dop, cts_ref, _)) = self.inspect_parallel_options(call_stack, opts_val)? else {
+            return Ok(());
+        };
+
+        let items = self.extract_parallel_foreach_items(source_ref)?;
+        let root_owner_tid = self.thread_ids.allocate()?;
+        let mut pinned = vec![source_ref, body_ref];
+        if let Some(cts) = cts_ref {
+            pinned.push(cts);
+        }
+        for mv in &items {
+            if let ManagedValue::Object(r) = *mv {
+                pinned.push(r);
+            }
+        }
+        self.state
+            .pinned_worker_roots
+            .insert(root_owner_tid, pinned);
+        self.state.active_worker_threads = self.state.active_worker_threads.saturating_add(1);
+        self.pending_step_override = Some(StepOutcome::Block(BlockingAction::RunParallel {
+            work: ParallelWorkKind::ForEach {
+                items,
+                body_delegate: body_ref,
+            },
+            max_degree_of_parallelism: dop,
+            cts_ref,
+            returns_loop_result: true,
+            root_owner_tid,
+        }));
+        Ok(())
+    }
+
+    fn execute_parallel_invoke(
+        &mut self,
+        call_stack: &mut Vec<CallFrame>,
+        sig: &MethodSig,
+        offset: usize,
+    ) -> Result<()> {
+        let (opts_val, actions_val) = match sig.params.len() {
+            1 => {
+                let actions = current_frame_mut(call_stack)?.pop()?;
+                (None, actions)
+            }
+            2 => {
+                let frame = current_frame_mut(call_stack)?;
+                let actions = frame.pop()?;
+                let opts = frame.pop()?;
+                (Some(opts), actions)
+            }
+            n => {
+                return Err(ForgeError::runtime(
+                    546,
+                    format!("unsupported Parallel.Invoke arity {n} at offset 0x{offset:04X}"),
+                ));
+            }
+        };
+
+        let actions_ref = match actions_val {
+            Value::Null => {
+                return self.throw_builtin_with_message(
+                    call_stack,
+                    BuiltInExceptionKind::ArgumentNullException,
+                    Some("Value cannot be null. (Parameter 'actions')"),
+                );
+            }
+            Value::ObjectRef(r) => r,
+            other => {
+                return Err(ForgeError::runtime(
+                    509,
+                    format!("Parallel.Invoke expected Action[], found {other}"),
+                ));
+            }
+        };
+
+        let raw_actions = match self.state.heap.get(actions_ref)? {
+            HeapObject::Array { elements, .. } => elements.to_managed_vec(),
+            other => {
+                return Err(ForgeError::runtime(
+                    509,
+                    format!(
+                        "Parallel.Invoke expected Action[], found {}",
+                        other.runtime_type_id()
+                    ),
+                ));
+            }
+        };
+
+        let mut actions = Vec::with_capacity(raw_actions.len());
+        for mv in raw_actions {
+            match mv {
+                ManagedValue::Object(r) => actions.push(r),
+                ManagedValue::Null => {
+                    return self.throw_builtin_with_message(
+                        call_stack,
+                        BuiltInExceptionKind::ArgumentException,
+                        Some("The actions array contains at least one null element."),
+                    );
+                }
+                other => {
+                    return Err(ForgeError::runtime(
+                        509,
+                        format!("Parallel.Invoke expected Action delegate element, found {other}"),
+                    ));
+                }
+            }
+        }
+
+        let Some((dop, cts_ref, _)) = self.inspect_parallel_options(call_stack, opts_val)? else {
+            return Ok(());
+        };
+
+        let root_owner_tid = self.thread_ids.allocate()?;
+        let mut pinned = Vec::with_capacity(actions.len() + 2);
+        pinned.push(actions_ref);
+        pinned.extend(actions.iter().copied());
+        if let Some(cts) = cts_ref {
+            pinned.push(cts);
+        }
+        self.state
+            .pinned_worker_roots
+            .insert(root_owner_tid, pinned);
+        self.state.active_worker_threads = self.state.active_worker_threads.saturating_add(1);
+        self.pending_step_override = Some(StepOutcome::Block(BlockingAction::RunParallel {
+            work: ParallelWorkKind::Invoke { actions },
+            max_degree_of_parallelism: dop,
+            cts_ref,
+            returns_loop_result: false,
+            root_owner_tid,
+        }));
         Ok(())
     }
 
@@ -14317,6 +15199,12 @@ impl LinqDriverHost for EngineLinqHost<'_, '_> {
                 }
                 HeapObject::DateTime { ticks, kind } => Ok(format_datetime(ticks, kind, None)),
                 HeapObject::TimeSpan { ticks } => Ok(format_timespan(ticks)),
+                HeapObject::DateOnly { day_number } => Ok(format_dateonly(day_number, None)),
+                HeapObject::TimeOnly { ticks } => Ok(format_timeonly(ticks, None)),
+                HeapObject::DateTimeOffset {
+                    utc_ticks,
+                    offset_minutes,
+                } => Ok(format_datetime_offset(utc_ticks, offset_minutes, None)),
                 HeapObject::Guid { bytes } => Ok(format_guid(bytes, None).unwrap_or_default()),
                 HeapObject::Boxed { type_id, value } => {
                     if self

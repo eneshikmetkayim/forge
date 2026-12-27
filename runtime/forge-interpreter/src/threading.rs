@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 
 use forge_corelib::{ByRefTarget, NetworkStreamReadOp};
 use forge_foundation::{ForgeError, Result};
-use forge_gc::{GcRef, TypeId};
+use forge_gc::{GcRef, ManagedValue, TypeId};
 use forge_metadata::{ElementType, MetadataToken};
 use forge_threading::ManagedThreadId;
 
@@ -111,6 +111,30 @@ pub(crate) struct PendingContinuation {
     pub(crate) type_args: Vec<ElementType>,
 }
 
+/// Work descriptor executed across real OS worker threads by `System.Threading.Tasks.Parallel`.
+#[derive(Debug, Clone)]
+pub(crate) enum ParallelWorkKind {
+    /// `Parallel.For(int fromInclusive, int toExclusive, [options,] Action<int> body)`.
+    ForI32 {
+        from_inclusive: i32,
+        count: usize,
+        body_delegate: GcRef,
+    },
+    /// `Parallel.For(long fromInclusive, long toExclusive, [options,] Action<long> body)`.
+    ForI64 {
+        from_inclusive: i64,
+        count: usize,
+        body_delegate: GcRef,
+    },
+    /// `Parallel.ForEach<TSource>(IEnumerable<TSource> source, [options,] Action<TSource> body)`.
+    ForEach {
+        items: Vec<ManagedValue>,
+        body_delegate: GcRef,
+    },
+    /// `Parallel.Invoke([options,] params Action[] actions)`.
+    Invoke { actions: Vec<GcRef> },
+}
+
 /// Blocking synchronization action executed AFTER releasing Level 1 `SharedRuntimeState`.
 #[derive(Debug)]
 pub(crate) enum BlockingAction {
@@ -166,6 +190,15 @@ pub(crate) enum BlockingAction {
     NetworkRead {
         stream_id: u64,
         op: NetworkStreamReadOp,
+    },
+    /// Multi-threaded `System.Threading.Tasks.Parallel.{For,ForEach,Invoke}` execution
+    /// across real OS worker threads outside Level 1 lock.
+    RunParallel {
+        work: ParallelWorkKind,
+        max_degree_of_parallelism: i32,
+        cts_ref: Option<GcRef>,
+        returns_loop_result: bool,
+        root_owner_tid: ManagedThreadId,
     },
 }
 
