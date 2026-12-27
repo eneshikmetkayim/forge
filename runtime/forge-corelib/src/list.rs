@@ -166,6 +166,10 @@ pub(crate) fn dispatch_instance(
             *ctx.heap.list_items_mut(list_ref)?.1 = snapshot;
             Ok(CoreLibOutcome::Returned(None))
         }
+        ("Reverse", 0) if sig.return_type == ElementType::Void => {
+            ctx.heap.list_items_mut(list_ref)?.1.reverse();
+            Ok(CoreLibOutcome::Returned(None))
+        }
         _ => Ok(CoreLibOutcome::NotHandled),
     }
 }

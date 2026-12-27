@@ -414,8 +414,40 @@ impl TypeId {
     pub const STRING_COMPARER: Self = Self(201);
     /// Built-in runtime type identifier for open generic `System.Collections.Generic.IEqualityComparer<T>`.
     pub const IEQUALITY_COMPARER_OF_T: Self = Self(202);
+    /// Built-in runtime type identifier for `System.Xml.XmlException`.
+    pub const XML_EXCEPTION: Self = Self(203);
+    /// Built-in runtime type identifier for `System.Xml.Linq.XObject`.
+    pub const XOBJECT: Self = Self(204);
+    /// Built-in runtime type identifier for `System.Xml.Linq.XNode`.
+    pub const XNODE: Self = Self(205);
+    /// Built-in runtime type identifier for `System.Xml.Linq.XContainer`.
+    pub const XCONTAINER: Self = Self(206);
+    /// Built-in runtime type identifier for `System.Xml.Linq.XElement`.
+    pub const XELEMENT: Self = Self(207);
+    /// Built-in runtime type identifier for `System.Xml.Linq.XDocument`.
+    pub const XDOCUMENT: Self = Self(208);
+    /// Built-in runtime type identifier for `System.Xml.Linq.XAttribute`.
+    pub const XATTRIBUTE: Self = Self(209);
+    /// Built-in runtime type identifier for `System.Xml.Linq.XName`.
+    pub const XNAME: Self = Self(210);
+    /// Built-in runtime type identifier for `System.Xml.Linq.XDeclaration`.
+    pub const XDECLARATION: Self = Self(211);
+    /// Built-in runtime type identifier for `System.Text.Json.JsonSerializerOptions`.
+    pub const JSON_SERIALIZER_OPTIONS: Self = Self(212);
+    /// Built-in runtime type identifier for `System.Text.Json.JsonNamingPolicy`.
+    pub const JSON_NAMING_POLICY: Self = Self(213);
+    /// Built-in runtime type identifier for `System.Text.Json.JsonWriterOptions`.
+    pub const JSON_WRITER_OPTIONS: Self = Self(214);
+    /// Built-in runtime type identifier for `System.Text.Json.Utf8JsonWriter`.
+    pub const UTF8_JSON_WRITER: Self = Self(215);
+    /// Built-in runtime type identifier for `System.Text.Json.Serialization.JsonPropertyNameAttribute`.
+    pub const JSON_PROPERTY_NAME_ATTRIBUTE: Self = Self(216);
+    /// Built-in runtime type identifier for `System.Text.Json.Serialization.JsonIgnoreAttribute`.
+    pub const JSON_IGNORE_ATTRIBUTE: Self = Self(217);
+    /// Built-in runtime type identifier for open generic `System.Collections.Generic.PriorityQueue<TElement, TPriority>`.
+    pub const PRIORITY_QUEUE: Self = Self(218);
     /// First runtime type identifier allocated for user-defined assembly `TypeDef` rows.
-    pub const FIRST_USER_TYPE_ID: u32 = 203;
+    pub const FIRST_USER_TYPE_ID: u32 = 219;
 
     /// Constructs a [`TypeId`] from a raw non-zero numeric identifier.
     pub const fn from_raw(raw: u32) -> Self {
@@ -668,6 +700,41 @@ pub enum StringComparerKind {
     Ordinal,
     /// Case-insensitive ordinal (`StringComparer.OrdinalIgnoreCase`).
     OrdinalIgnoreCase,
+}
+
+/// Child node stored inside a managed `System.Xml.Linq.XElement` or `XDocument`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum XmlChild {
+    /// Child `System.Xml.Linq.XElement` handle (traced by GC).
+    Element(GcRef),
+    /// Plain XML text node.
+    Text(String),
+    /// XML CDATA section (`<![CDATA[...]]>`).
+    CData(String),
+    /// XML comment node (`<!--...-->`).
+    Comment(String),
+}
+
+/// Built-in property naming policy represented by `System.Text.Json.JsonNamingPolicy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum JsonNamingPolicyKind {
+    /// `JsonNamingPolicy.CamelCase`.
+    CamelCase,
+}
+
+/// Active container frame tracked by `System.Text.Json.Utf8JsonWriter`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JsonWriterContainer {
+    /// Active JSON object (`{ ... }`) tracking number of emitted properties.
+    Object {
+        /// Number of properties emitted so far inside this object.
+        count: usize,
+    },
+    /// Active JSON array (`[ ... ]`) tracking number of emitted elements.
+    Array {
+        /// Number of elements emitted so far inside this array.
+        count: usize,
+    },
 }
 
 /// Character encoding kind represented by `System.Text.Encoding`.
@@ -2015,6 +2082,81 @@ pub enum HeapObject {
         /// Active string comparison mode.
         kind: StringComparerKind,
     },
+    /// Managed `System.Xml.Linq.XName` expanded XML name.
+    XmlName {
+        /// Local XML element or attribute name.
+        local_name: String,
+        /// Optional XML namespace URI (empty when unqualified).
+        namespace_name: String,
+    },
+    /// Managed `System.Xml.Linq.XAttribute` mutable XML attribute.
+    XmlAttribute {
+        /// Owning `XName` handle (traced by GC).
+        name: GcRef,
+        /// Unescaped attribute string value.
+        value: String,
+    },
+    /// Managed `System.Xml.Linq.XElement` mutable XML 1.0 element node.
+    XmlElement {
+        /// Owning `XName` handle (traced by GC).
+        name: GcRef,
+        /// Ordered attribute handles (`HeapObject::XmlAttribute`, traced by GC).
+        attributes: Vec<GcRef>,
+        /// Ordered child nodes (`Element`, `Text`, `CData`, `Comment`; elements traced by GC).
+        children: Vec<XmlChild>,
+    },
+    /// Managed `System.Xml.Linq.XDocument` mutable XML 1.0 document container.
+    XmlDocument {
+        /// Optional XML declaration `(version, encoding, standalone)`.
+        declaration: Option<(String, Option<String>, Option<String>)>,
+        /// Optional root `XElement` handle (traced by GC).
+        root: Option<GcRef>,
+        /// Ordered top-level document nodes (comments and root element; elements traced by GC).
+        children: Vec<XmlChild>,
+    },
+    /// Managed `System.Text.Json.JsonNamingPolicy` singleton (`CamelCase`).
+    JsonNamingPolicy {
+        /// Built-in naming policy strategy.
+        kind: JsonNamingPolicyKind,
+    },
+    /// Managed `System.Text.Json.JsonSerializerOptions` configuration object.
+    JsonSerializerOptions {
+        /// Whether JSON output uses pretty-printed 2-space indentation (`WriteIndented`).
+        write_indented: bool,
+        /// Whether deserialization matches property names case-insensitively.
+        property_name_case_insensitive: bool,
+        /// Optional `JsonNamingPolicy` handle (traced by GC).
+        property_naming_policy: Option<GcRef>,
+    },
+    /// Managed `System.Text.Json.JsonWriterOptions` value-type configuration struct.
+    JsonWriterOptions {
+        /// Whether `Utf8JsonWriter` emits indented JSON (`Indented`).
+        indented: bool,
+    },
+    /// Managed `System.Text.Json.Utf8JsonWriter` streaming UTF-8 JSON writer.
+    Utf8JsonWriter {
+        /// Target managed `System.IO.Stream` handle (traced by GC).
+        stream: GcRef,
+        /// Whether output is pretty-printed with 2-space indentation.
+        indented: bool,
+        /// Buffered UTF-8 bytes pending `Flush()` or `Dispose()`.
+        buffer: Vec<u8>,
+        /// Active nested object/array container stack.
+        stack: Vec<JsonWriterContainer>,
+        /// Whether a property name was written via `WritePropertyName` awaiting its value.
+        pending_property: bool,
+        /// Total number of bytes flushed to `stream` so far.
+        bytes_committed: i64,
+        /// Whether `Dispose()` has been invoked.
+        disposed: bool,
+    },
+    /// Managed GC-traced binary min-heap `System.Collections.Generic.PriorityQueue<TElement, TPriority>`.
+    PriorityQueue {
+        /// Concrete closed generic [`TypeId`] of this `PriorityQueue<TElement, TPriority>`.
+        type_id: TypeId,
+        /// Binary min-heap nodes `(element, priority)` traced during GC mark traversal.
+        nodes: Vec<(ManagedValue, ManagedValue)>,
+    },
 }
 
 impl HeapObject {
@@ -2031,6 +2173,7 @@ impl HeapObject {
             | Self::Queue { type_id, .. }
             | Self::Stack { type_id, .. }
             | Self::ConcurrentDictionary { type_id, .. }
+            | Self::PriorityQueue { type_id, .. }
             | Self::Task { type_id, .. }
             | Self::Span { type_id, .. }
             | Self::Enumerator { type_id, .. }
@@ -2095,6 +2238,14 @@ impl HeapObject {
             Self::RuntimeAssembly { .. } => TypeId::ASSEMBLY,
             Self::AssemblyName { .. } => TypeId::ASSEMBLY_NAME,
             Self::StringComparer { .. } => TypeId::STRING_COMPARER,
+            Self::XmlName { .. } => TypeId::XNAME,
+            Self::XmlAttribute { .. } => TypeId::XATTRIBUTE,
+            Self::XmlElement { .. } => TypeId::XELEMENT,
+            Self::XmlDocument { .. } => TypeId::XDOCUMENT,
+            Self::JsonNamingPolicy { .. } => TypeId::JSON_NAMING_POLICY,
+            Self::JsonSerializerOptions { .. } => TypeId::JSON_SERIALIZER_OPTIONS,
+            Self::JsonWriterOptions { .. } => TypeId::JSON_WRITER_OPTIONS,
+            Self::Utf8JsonWriter { .. } => TypeId::UTF8_JSON_WRITER,
         }
     }
 }

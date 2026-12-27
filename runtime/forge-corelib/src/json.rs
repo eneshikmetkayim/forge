@@ -11,13 +11,20 @@ use core::fmt;
 use forge_cts::TypeTable;
 use forge_eh::BuiltInExceptionKind;
 use forge_foundation::{ForgeError, Result};
-use forge_gc::{ArrayElementKind, GcHeap, GcRef, HeapObject, JsonDomNode, ManagedValue, TypeId};
+use forge_gc::{
+    ArrayElementKind, GcHeap, GcRef, HeapObject, JsonDomNode, JsonNamingPolicyKind,
+    JsonWriterContainer, ManagedValue, TypeId,
+};
 use forge_metadata::{ElementType, Metadata, MethodSig};
-use forge_reflection::ReflectionRegistry;
+use forge_reflection::{CustomAttributeValue, ReflectedProperty, ReflectionRegistry};
 use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 
 use crate::decimal::ForgeDecimal;
-use crate::{CoreLibContext, CoreLibOutcome, CoreValue, collect_roots, require_arg};
+use crate::float::{format_f32_invariant, format_f64_invariant};
+use crate::streams::write_bytes_to_local_stream;
+use crate::{
+    CoreLibContext, CoreLibOutcome, CoreValue, PLATFORM_NEWLINE, collect_roots, require_arg,
+};
 
 /// Order-preserving JSON AST decoded via `serde_json`'s strict RFC-8259 parser.
 #[derive(Debug, Clone)]
@@ -26,10 +33,140 @@ enum OrderedJson {
     Bool(bool),
     I64(i64),
     U64(u64),
-    Float,
+    Float(f64),
     String(String),
     Array(Vec<OrderedJson>),
     Object(Vec<(String, OrderedJson)>),
+}
+
+/// Effective `JsonSerializerOptions` snapshot extracted from a managed heap object (or defaults).
+#[derive(Debug, Clone, Copy, Default)]
+struct JsonOptionsView {
+    write_indented: bool,
+    property_name_case_insensitive: bool,
+    camel_case: bool,
+}
+
+impl JsonOptionsView {
+    fn from_core_value(heap: &GcHeap, opt_arg: Option<CoreValue>) -> Self {
+        let Some(CoreValue::ObjectRef(opt_ref)) = opt_arg else {
+            return Self::default();
+        };
+        let Ok(HeapObject::JsonSerializerOptions {
+            write_indented,
+            property_name_case_insensitive,
+            property_naming_policy,
+        }) = heap.get(opt_ref)
+        else {
+            return Self::default();
+        };
+        let camel_case = property_naming_policy.is_some_and(|p| {
+            matches!(
+                heap.get(p),
+                Ok(HeapObject::JsonNamingPolicy {
+                    kind: JsonNamingPolicyKind::CamelCase
+                })
+            )
+        });
+        Self {
+            write_indented: *write_indented,
+            property_name_case_insensitive: *property_name_case_insensitive,
+            camel_case,
+        }
+    }
+}
+
+/// Converts a `.NET` identifier to `camelCase` following `.NET 10`'s exact
+/// `JsonNamingPolicy.CamelCase` (`JsonCamelCaseNamingPolicy.ConvertName`) algorithm.
+pub(crate) fn to_camel_case(name: &str) -> String {
+    let mut chars: Vec<char> = name.chars().collect();
+    if chars.is_empty() || !chars[0].is_uppercase() {
+        return name.to_owned();
+    }
+    for i in 0..chars.len() {
+        if i == 1 && !chars[i].is_uppercase() {
+            break;
+        }
+        let has_next = i + 1 < chars.len();
+        if i > 0 && has_next && !chars[i + 1].is_uppercase() {
+            if chars[i + 1] == ' ' {
+                chars[i] = chars[i].to_lowercase().next().unwrap_or(chars[i]);
+            }
+            break;
+        }
+        chars[i] = chars[i].to_lowercase().next().unwrap_or(chars[i]);
+    }
+    chars.into_iter().collect()
+}
+
+/// `System.Text.Json.Serialization.JsonIgnoreCondition` values.
+const JSON_IGNORE_NEVER: i64 = 0;
+const JSON_IGNORE_ALWAYS: i64 = 1;
+const JSON_IGNORE_WHEN_WRITING_DEFAULT: i64 = 2;
+const JSON_IGNORE_WHEN_WRITING_NULL: i64 = 3;
+
+/// Resolves the effective JSON wire name and ignore condition for a reflected property,
+/// honoring `[JsonPropertyName("...")]` (taking precedence over `CamelCase`) and `[JsonIgnore]`.
+///
+/// Returns `None` when the property is unconditionally ignored (`[JsonIgnore]` / `Always`).
+fn resolve_json_property_policy(
+    prop: &ReflectedProperty,
+    opts: JsonOptionsView,
+) -> Option<(String, i64)> {
+    let mut ignore_cond = JSON_IGNORE_NEVER;
+    let mut explicit_name: Option<String> = None;
+
+    for attr in &prop.custom_attributes {
+        if attr.attribute_type_name == "System.Text.Json.Serialization.JsonIgnoreAttribute" {
+            let cond = attr
+                .named_args
+                .iter()
+                .find(|na| na.name == "Condition")
+                .map_or(JSON_IGNORE_ALWAYS, |na| match na.value {
+                    CustomAttributeValue::Enum { raw_value, .. } => raw_value,
+                    CustomAttributeValue::I32(v) => i64::from(v),
+                    _ => JSON_IGNORE_ALWAYS,
+                });
+            ignore_cond = cond;
+        } else if attr.attribute_type_name
+            == "System.Text.Json.Serialization.JsonPropertyNameAttribute"
+            && let Some(CustomAttributeValue::String(Some(override_name))) = attr.fixed_args.first()
+        {
+            explicit_name = Some(override_name.clone());
+        }
+    }
+
+    if ignore_cond == JSON_IGNORE_ALWAYS {
+        return None;
+    }
+
+    let wire_name = explicit_name.unwrap_or_else(|| {
+        if opts.camel_case {
+            to_camel_case(&prop.name)
+        } else {
+            prop.name.clone()
+        }
+    });
+    Some((wire_name, ignore_cond))
+}
+
+fn is_default_managed_value(val: ManagedValue) -> bool {
+    match val {
+        ManagedValue::Null => true,
+        ManagedValue::Bool(b) => !b,
+        ManagedValue::I32(v) => v == 0,
+        ManagedValue::I64(v) => v == 0,
+        ManagedValue::F32(bits) => bits.trailing_zeros() >= 31,
+        ManagedValue::F64(bits) => bits.trailing_zeros() >= 63,
+        ManagedValue::Object(_) => false,
+    }
+}
+
+fn push_json_indent(out: &mut String, level: usize) {
+    out.push_str(PLATFORM_NEWLINE);
+    for _ in 0..level {
+        out.push_str("  ");
+    }
 }
 
 impl<'de> Deserialize<'de> for OrderedJson {
@@ -58,8 +195,8 @@ impl<'de> Deserialize<'de> for OrderedJson {
                 Ok(OrderedJson::U64(v))
             }
 
-            fn visit_f64<E>(self, _v: f64) -> core::result::Result<Self::Value, E> {
-                Ok(OrderedJson::Float)
+            fn visit_f64<E>(self, v: f64) -> core::result::Result<Self::Value, E> {
+                Ok(OrderedJson::Float(v))
             }
 
             fn visit_str<E>(self, v: &str) -> core::result::Result<Self::Value, E> {
@@ -105,7 +242,7 @@ impl<'de> Deserialize<'de> for OrderedJson {
     }
 }
 
-/// Dispatches `System.Text.Json.JsonSerializer.Serialize<T>(T value, ...)`.
+/// Dispatches `System.Text.Json.JsonSerializer.Serialize<T>(T value, JsonSerializerOptions? options)`.
 ///
 /// # Errors
 ///
@@ -116,6 +253,7 @@ pub fn dispatch_json_serialize(
     metadata: &Metadata<'_>,
     value_type: &ElementType,
     value: CoreValue,
+    options_arg: Option<CoreValue>,
 ) -> Result<CoreLibOutcome> {
     let managed = match value {
         CoreValue::Null => ManagedValue::Null,
@@ -138,15 +276,19 @@ pub fn dispatch_json_serialize(
         }
     };
 
+    let opts = JsonOptionsView::from_core_value(ctx.heap, options_arg);
     let mut out = String::new();
     match serialize_managed_value(
-        ctx.heap, ctx.types, reflection, metadata, value_type, managed, &mut out, 0,
+        ctx.heap, ctx.types, reflection, metadata, value_type, managed, opts, &mut out, 0,
     )? {
         Ok(()) => {}
         Err(outcome) => return Ok(outcome),
     }
 
-    let extra_roots: Vec<GcRef> = value.as_gc_ref().into_iter().collect();
+    let mut extra_roots: Vec<GcRef> = value.as_gc_ref().into_iter().collect();
+    if let Some(r) = options_arg.and_then(CoreValue::as_gc_ref) {
+        extra_roots.push(r);
+    }
     ctx.maybe_gc(&extra_roots)?;
     let str_ref = ctx.heap.alloc_string(out)?;
     Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
@@ -154,7 +296,7 @@ pub fn dispatch_json_serialize(
     ))))
 }
 
-/// Dispatches `System.Text.Json.JsonSerializer.Deserialize<T>(string json, ...)`.
+/// Dispatches `System.Text.Json.JsonSerializer.Deserialize<T>(string json, JsonSerializerOptions? options)`.
 ///
 /// Note: GC is intentionally NOT triggered mid-recursion while constructing the managed
 /// object graph so newly allocated nested strings/collections/POCOs remain live until the
@@ -170,6 +312,7 @@ pub fn dispatch_json_deserialize(
     metadata: &Metadata<'_>,
     target_type: &ElementType,
     json_arg: CoreValue,
+    options_arg: Option<CoreValue>,
 ) -> Result<CoreLibOutcome> {
     let json_text = match json_arg {
         CoreValue::Null => {
@@ -187,6 +330,8 @@ pub fn dispatch_json_deserialize(
         }
     };
 
+    let opts = JsonOptionsView::from_core_value(heap, options_arg);
+
     let parsed: OrderedJson = match serde_json::from_str(&json_text) {
         Ok(v) => v,
         Err(err) => {
@@ -197,8 +342,16 @@ pub fn dispatch_json_deserialize(
         }
     };
 
-    match deserialize_into_element_type(heap, types, reflection, metadata, target_type, &parsed, 0)?
-    {
+    match deserialize_into_element_type(
+        heap,
+        types,
+        reflection,
+        metadata,
+        target_type,
+        &parsed,
+        opts,
+        0,
+    )? {
         Ok(managed) => Ok(CoreLibOutcome::Returned(Some(CoreValue::from_managed(
             managed,
         )))),
@@ -216,6 +369,7 @@ fn serialize_managed_value(
     metadata: &Metadata<'_>,
     elem_ty: &ElementType,
     value: ManagedValue,
+    opts: JsonOptionsView,
     out: &mut String,
     depth: usize,
 ) -> Result<core::result::Result<(), CoreLibOutcome>> {
@@ -264,9 +418,13 @@ fn serialize_managed_value(
                 )));
             };
             out.push('[');
+            let len = elements.len();
             for (idx, elem) in elements.iter_managed().enumerate() {
                 if idx > 0 {
                     out.push(',');
+                }
+                if opts.write_indented {
+                    push_json_indent(out, depth + 1);
                 }
                 if let Err(outcome) = serialize_managed_value(
                     heap,
@@ -275,11 +433,15 @@ fn serialize_managed_value(
                     metadata,
                     inner,
                     elem,
+                    opts,
                     out,
                     depth + 1,
                 )? {
                     return Ok(Err(outcome));
                 }
+            }
+            if opts.write_indented && len > 0 {
+                push_json_indent(out, depth);
             }
             out.push(']');
             Ok(Ok(()))
@@ -301,6 +463,9 @@ fn serialize_managed_value(
                     if idx > 0 {
                         out.push(',');
                     }
+                    if opts.write_indented {
+                        push_json_indent(out, depth + 1);
+                    }
                     if let Err(outcome) = serialize_managed_value(
                         heap,
                         types,
@@ -308,11 +473,15 @@ fn serialize_managed_value(
                         metadata,
                         inner,
                         *item,
+                        opts,
                         out,
                         depth + 1,
                     )? {
                         return Ok(Err(outcome));
                     }
+                }
+                if opts.write_indented && !items.is_empty() {
+                    push_json_indent(out, depth);
                 }
                 out.push(']');
                 return Ok(Ok(()));
@@ -325,6 +494,9 @@ fn serialize_managed_value(
                     if idx > 0 {
                         out.push(',');
                     }
+                    if opts.write_indented {
+                        push_json_indent(out, depth + 1);
+                    }
                     let key_str = match *k {
                         ManagedValue::Object(kr) => heap.get_string(kr)?,
                         _ => {
@@ -335,7 +507,11 @@ fn serialize_managed_value(
                         }
                     };
                     push_escaped_json_string(key_str, out)?;
-                    out.push(':');
+                    if opts.write_indented {
+                        out.push_str(": ");
+                    } else {
+                        out.push(':');
+                    }
                     if let Err(outcome) = serialize_managed_value(
                         heap,
                         types,
@@ -343,21 +519,25 @@ fn serialize_managed_value(
                         metadata,
                         val_ty,
                         *v,
+                        opts,
                         out,
                         depth + 1,
                     )? {
                         return Ok(Err(outcome));
                     }
                 }
+                if opts.write_indented && !entries.is_empty() {
+                    push_json_indent(out, depth);
+                }
                 out.push('}');
                 return Ok(Ok(()));
             }
-            serialize_heap_object_dynamic(heap, types, reflection, metadata, r, out, depth)
+            serialize_heap_object_dynamic(heap, types, reflection, metadata, r, opts, out, depth)
         }
         (
             ElementType::Object | ElementType::Class(_) | ElementType::ValueType(_),
             ManagedValue::Object(r),
-        ) => serialize_heap_object_dynamic(heap, types, reflection, metadata, r, out, depth),
+        ) => serialize_heap_object_dynamic(heap, types, reflection, metadata, r, opts, out, depth),
         (_, ManagedValue::Bool(b)) => {
             out.push_str(if b { "true" } else { "false" });
             Ok(Ok(()))
@@ -378,7 +558,7 @@ fn serialize_managed_value(
                     "JSON serialization does not allow non-finite Single values.",
                 )));
             }
-            out.push_str(&crate::float::format_f32_invariant(v));
+            out.push_str(&format_f32_invariant(v));
             Ok(Ok(()))
         }
         (_, ManagedValue::F64(bits)) => {
@@ -389,28 +569,33 @@ fn serialize_managed_value(
                     "JSON serialization does not allow non-finite Double values.",
                 )));
             }
-            out.push_str(&crate::float::format_f64_invariant(v));
+            out.push_str(&format_f64_invariant(v));
             Ok(Ok(()))
         }
         (_, ManagedValue::Object(r)) => {
-            serialize_heap_object_dynamic(heap, types, reflection, metadata, r, out, depth)
+            serialize_heap_object_dynamic(heap, types, reflection, metadata, r, opts, out, depth)
         }
     }
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn serialize_heap_object_dynamic(
     heap: &GcHeap,
     types: &TypeTable,
     reflection: &ReflectionRegistry,
     metadata: &Metadata<'_>,
     obj_ref: GcRef,
+    opts: JsonOptionsView,
     out: &mut String,
     depth: usize,
 ) -> Result<core::result::Result<(), CoreLibOutcome>> {
     match heap.get(obj_ref)? {
         HeapObject::String(s) => {
             push_escaped_json_string(s, out)?;
+            Ok(Ok(()))
+        }
+        HeapObject::Decimal { lo, mid, hi, flags } => {
+            out.push_str(&ForgeDecimal::from_raw(*lo, *mid, *hi, *flags).format_invariant());
             Ok(Ok(()))
         }
         HeapObject::Boxed { type_id, value } => {
@@ -422,6 +607,7 @@ fn serialize_heap_object_dynamic(
                 metadata,
                 &elem,
                 *value,
+                opts,
                 out,
                 depth + 1,
             )
@@ -432,9 +618,13 @@ fn serialize_heap_object_dynamic(
         } => {
             let elem_ty = element_type_for_array_kind(*element_kind);
             out.push('[');
+            let len = elements.len();
             for (idx, elem) in elements.iter_managed().enumerate() {
                 if idx > 0 {
                     out.push(',');
+                }
+                if opts.write_indented {
+                    push_json_indent(out, depth + 1);
                 }
                 if let Err(outcome) = serialize_managed_value(
                     heap,
@@ -443,11 +633,15 @@ fn serialize_heap_object_dynamic(
                     metadata,
                     &elem_ty,
                     elem,
+                    opts,
                     out,
                     depth + 1,
                 )? {
                     return Ok(Err(outcome));
                 }
+            }
+            if opts.write_indented && len > 0 {
+                push_json_indent(out, depth);
             }
             out.push(']');
             Ok(Ok(()))
@@ -467,6 +661,9 @@ fn serialize_heap_object_dynamic(
                 if idx > 0 {
                     out.push(',');
                 }
+                if opts.write_indented {
+                    push_json_indent(out, depth + 1);
+                }
                 if let Err(outcome) = serialize_managed_value(
                     heap,
                     types,
@@ -474,11 +671,15 @@ fn serialize_heap_object_dynamic(
                     metadata,
                     &elem_ty,
                     *item,
+                    opts,
                     out,
                     depth + 1,
                 )? {
                     return Ok(Err(outcome));
                 }
+            }
+            if opts.write_indented && !items.is_empty() {
+                push_json_indent(out, depth);
             }
             out.push(']');
             Ok(Ok(()))
@@ -496,6 +697,9 @@ fn serialize_heap_object_dynamic(
                 if idx > 0 {
                     out.push(',');
                 }
+                if opts.write_indented {
+                    push_json_indent(out, depth + 1);
+                }
                 let key_str = match *k {
                     ManagedValue::Object(kr) => heap.get_string(kr)?,
                     _ => {
@@ -506,7 +710,11 @@ fn serialize_heap_object_dynamic(
                     }
                 };
                 push_escaped_json_string(key_str, out)?;
-                out.push(':');
+                if opts.write_indented {
+                    out.push_str(": ");
+                } else {
+                    out.push(':');
+                }
                 if let Err(outcome) = serialize_managed_value(
                     heap,
                     types,
@@ -514,11 +722,15 @@ fn serialize_heap_object_dynamic(
                     metadata,
                     &val_ty,
                     *v,
+                    opts,
                     out,
                     depth + 1,
                 )? {
                     return Ok(Err(outcome));
                 }
+            }
+            if opts.write_indented && !entries.is_empty() {
+                push_json_indent(out, depth);
             }
             out.push('}');
             Ok(Ok(()))
@@ -538,6 +750,10 @@ fn serialize_heap_object_dynamic(
                 if !has_public_getter {
                     continue;
                 }
+                let Some((wire_name, ignore_cond)) = resolve_json_property_policy(prop, opts)
+                else {
+                    continue;
+                };
                 let Some(slot) = prop.backing_field_slot else {
                     continue;
                 };
@@ -545,12 +761,25 @@ fn serialize_heap_object_dynamic(
                     continue;
                 };
                 let val = heap.get_field(obj_ref, slot)?;
+                if (ignore_cond == JSON_IGNORE_WHEN_WRITING_NULL && val.is_null())
+                    || (ignore_cond == JSON_IGNORE_WHEN_WRITING_DEFAULT
+                        && is_default_managed_value(val))
+                {
+                    continue;
+                }
                 if emitted > 0 {
                     out.push(',');
                 }
+                if opts.write_indented {
+                    push_json_indent(out, depth + 1);
+                }
                 emitted += 1;
-                push_escaped_json_string(&prop.name, out)?;
-                out.push(':');
+                push_escaped_json_string(&wire_name, out)?;
+                if opts.write_indented {
+                    out.push_str(": ");
+                } else {
+                    out.push(':');
+                }
                 if let Err(outcome) = serialize_managed_value(
                     heap,
                     types,
@@ -558,11 +787,15 @@ fn serialize_heap_object_dynamic(
                     metadata,
                     &field_desc.field_type,
                     val,
+                    opts,
                     out,
                     depth + 1,
                 )? {
                     return Ok(Err(outcome));
                 }
+            }
+            if opts.write_indented && emitted > 0 {
+                push_json_indent(out, depth);
             }
             out.push('}');
             Ok(Ok(()))
@@ -577,7 +810,7 @@ fn serialize_heap_object_dynamic(
     }
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn deserialize_into_element_type(
     heap: &mut GcHeap,
     types: &mut TypeTable,
@@ -585,6 +818,7 @@ fn deserialize_into_element_type(
     metadata: &Metadata<'_>,
     target_type: &ElementType,
     json: &OrderedJson,
+    opts: JsonOptionsView,
     depth: usize,
 ) -> Result<core::result::Result<ManagedValue, CoreLibOutcome>> {
     if depth > MAX_JSON_DEPTH {
@@ -631,6 +865,15 @@ fn deserialize_into_element_type(
             Some(v) => Ok(Ok(ManagedValue::I64(v.cast_signed()))),
             None => Ok(Err(json_type_mismatch("System.UInt64"))),
         },
+        ElementType::R4 => match json_to_f64(json) {
+            #[allow(clippy::cast_possible_truncation)]
+            Some(v) => Ok(Ok(ManagedValue::from_f32(v as f32))),
+            None => Ok(Err(json_type_mismatch("System.Single"))),
+        },
+        ElementType::R8 => match json_to_f64(json) {
+            Some(v) => Ok(Ok(ManagedValue::from_f64(v))),
+            None => Ok(Err(json_type_mismatch("System.Double"))),
+        },
         ElementType::String => match json {
             OrderedJson::Null => Ok(Ok(ManagedValue::Null)),
             OrderedJson::String(s) => {
@@ -652,6 +895,7 @@ fn deserialize_into_element_type(
                         metadata,
                         inner,
                         item,
+                        opts,
                         depth + 1,
                     )? {
                         Ok(mv) => managed_items.push(mv),
@@ -695,6 +939,7 @@ fn deserialize_into_element_type(
                         metadata,
                         &inner,
                         item,
+                        opts,
                         depth + 1,
                     )? {
                         Ok(mv) => deserialized.push(mv),
@@ -735,6 +980,7 @@ fn deserialize_into_element_type(
                         metadata,
                         &val_ty,
                         v,
+                        opts,
                         depth + 1,
                     )? {
                         Ok(mv) => mv,
@@ -755,14 +1001,34 @@ fn deserialize_into_element_type(
                 return Ok(Ok(ManagedValue::Object(dict_ref)));
             }
             let target_id = types.resolve_element_type_to_type_id(target_type, metadata)?;
-            deserialize_poco(heap, types, reflection, metadata, target_id, json, depth)
+            deserialize_poco(
+                heap, types, reflection, metadata, target_id, json, opts, depth,
+            )
         }
         ElementType::Class(tok) | ElementType::ValueType(tok) => {
             if matches!(json, OrderedJson::Null) {
                 return Ok(Ok(ManagedValue::Null));
             }
             let target_id = types.resolve_type_token(*tok, metadata)?;
-            deserialize_poco(heap, types, reflection, metadata, target_id, json, depth)
+            if target_id == TypeId::DECIMAL {
+                let text = match json {
+                    OrderedJson::I64(v) => v.to_string(),
+                    OrderedJson::U64(v) => v.to_string(),
+                    OrderedJson::Float(v) => format_f64_invariant(*v),
+                    _ => return Ok(Err(json_type_mismatch("System.Decimal"))),
+                };
+                return match ForgeDecimal::parse(&text) {
+                    Ok(d) => {
+                        let (lo, mid, hi, flags) = d.to_raw();
+                        let r = heap.alloc_decimal(lo, mid, hi, flags)?;
+                        Ok(Ok(ManagedValue::Object(r)))
+                    }
+                    Err(_) => Ok(Err(json_type_mismatch("System.Decimal"))),
+                };
+            }
+            deserialize_poco(
+                heap, types, reflection, metadata, target_id, json, opts, depth,
+            )
         }
         ElementType::Object => match json {
             OrderedJson::Null => Ok(Ok(ManagedValue::Null)),
@@ -790,7 +1056,7 @@ fn deserialize_into_element_type(
                 let r = heap.alloc_string(s.as_str())?;
                 Ok(Ok(ManagedValue::Object(r)))
             }
-            OrderedJson::Float | OrderedJson::Array(_) | OrderedJson::Object(_) => {
+            OrderedJson::Float(_) | OrderedJson::Array(_) | OrderedJson::Object(_) => {
                 Ok(Err(json_type_mismatch("System.Object")))
             }
         },
@@ -801,6 +1067,7 @@ fn deserialize_into_element_type(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn deserialize_poco(
     heap: &mut GcHeap,
     types: &mut TypeTable,
@@ -808,6 +1075,7 @@ fn deserialize_poco(
     metadata: &Metadata<'_>,
     target_id: TypeId,
     json: &OrderedJson,
+    opts: JsonOptionsView,
     depth: usize,
 ) -> Result<core::result::Result<ManagedValue, CoreLibOutcome>> {
     let OrderedJson::Object(pairs) = json else {
@@ -820,7 +1088,7 @@ fn deserialize_poco(
     let default_fields = types.default_instance_fields(target_id)?;
     let obj_ref = heap.alloc_instance(target_id, default_fields)?;
 
-    // Snapshot property -> (slot, field_type) mappings before mutating `types` during recursion.
+    // Snapshot property -> (wire_name, slot, field_type) mappings before mutating `types` during recursion.
     let prop_map: Vec<(String, usize, ElementType)> = {
         let desc = types.get(target_id)?;
         reflection
@@ -834,15 +1102,28 @@ fn deserialize_poco(
                 if !has_writable_setter {
                     return None;
                 }
+                let (wire_name, _) = resolve_json_property_policy(prop, opts)?;
                 let slot = prop.backing_field_slot?;
                 let field_ty = desc.instance_fields.get(slot)?.field_type.clone();
-                Some((prop.name.clone(), slot, field_ty))
+                Some((wire_name, slot, field_ty))
             })
             .collect()
     };
 
     for (key, val_json) in pairs {
-        if let Some((_, slot, field_ty)) = prop_map.iter().find(|(name, _, _)| name == key) {
+        let matched = prop_map
+            .iter()
+            .find(|(name, _, _)| name == key)
+            .or_else(|| {
+                if opts.property_name_case_insensitive {
+                    prop_map.iter().find(|(name, _, _)| {
+                        name.eq_ignore_ascii_case(key) || name.to_lowercase() == key.to_lowercase()
+                    })
+                } else {
+                    None
+                }
+            });
+        if let Some((_, slot, field_ty)) = matched {
             let mv = match deserialize_into_element_type(
                 heap,
                 types,
@@ -850,6 +1131,7 @@ fn deserialize_poco(
                 metadata,
                 field_ty,
                 val_json,
+                opts,
                 depth + 1,
             )? {
                 Ok(mv) => mv,
@@ -913,6 +1195,16 @@ fn json_to_u64(json: &OrderedJson) -> Option<u64> {
     match *json {
         OrderedJson::U64(v) => Some(v),
         OrderedJson::I64(v) => u64::try_from(v).ok(),
+        _ => None,
+    }
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn json_to_f64(json: &OrderedJson) -> Option<f64> {
+    match *json {
+        OrderedJson::Float(v) => Some(v),
+        OrderedJson::I64(v) => Some(v as f64),
+        OrderedJson::U64(v) => Some(v as f64),
         _ => None,
     }
 }
@@ -1481,6 +1773,53 @@ pub(crate) fn dispatch_json_document_static(
             };
             let json_text = ctx.heap.get_string(str_ref)?.to_owned();
             match parse_json_dom(&json_text) {
+                Ok((nodes, root)) => {
+                    ctx.maybe_gc(&roots)?;
+                    let doc_ref = ctx.heap.alloc_json_document(nodes, root)?;
+                    Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
+                        doc_ref,
+                    ))))
+                }
+                Err(msg) => Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::JsonException,
+                    msg,
+                )),
+            }
+        }
+        ("Parse", [ElementType::Class(_)] | [ElementType::Class(_), _]) => {
+            let CoreValue::ObjectRef(stream_ref) = require_arg(args, 0)? else {
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::ArgumentNullException,
+                    "Value cannot be null. (Parameter 'utf8Json')",
+                ));
+            };
+            let bytes = match ctx.heap.get_mut(stream_ref)? {
+                HeapObject::MemoryStream {
+                    buffer,
+                    position,
+                    closed,
+                    ..
+                } => {
+                    if *closed {
+                        return Ok(CoreLibOutcome::throw(
+                            BuiltInExceptionKind::ObjectDisposedException,
+                        ));
+                    }
+                    let start = (*position).min(buffer.len());
+                    let slice = buffer[start..].to_vec();
+                    *position = buffer.len();
+                    slice
+                }
+                _ => return Ok(CoreLibOutcome::NotHandled),
+            };
+            let Ok(json_text) = String::from_utf8(bytes) else {
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::JsonException,
+                    "Invalid UTF-8 byte sequence in JSON stream.",
+                ));
+            };
+            let trimmed = json_text.strip_prefix('\u{FEFF}').unwrap_or(&json_text);
+            match parse_json_dom(trimmed) {
                 Ok((nodes, root)) => {
                     ctx.maybe_gc(&roots)?;
                     let doc_ref = ctx.heap.alloc_json_document(nodes, root)?;
@@ -2229,5 +2568,825 @@ pub(crate) fn dispatch_json_object_enumerator_instance(
         }
         ("Dispose", 0) => Ok(CoreLibOutcome::Returned(None)),
         _ => Ok(CoreLibOutcome::NotHandled),
+    }
+}
+
+// ============================================================================
+// CoreLib Dispatch: JsonSerializerOptions, JsonNamingPolicy, JsonWriterOptions,
+//                   and Utf8JsonWriter (Phase 20C)
+// ============================================================================
+
+pub(crate) fn dispatch_json_serializer_options_ctor(
+    ctx: &mut CoreLibContext<'_>,
+    sig: &MethodSig,
+    args: &[CoreValue],
+) -> Result<CoreLibOutcome> {
+    let roots = collect_roots(None, args);
+    match sig.params.as_slice() {
+        [] => {
+            ctx.maybe_gc(&roots)?;
+            let opt_ref = ctx.heap.alloc_json_serializer_options()?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
+                opt_ref,
+            ))))
+        }
+        _ => Ok(CoreLibOutcome::NotHandled),
+    }
+}
+
+pub(crate) fn dispatch_json_serializer_options_instance(
+    ctx: &mut CoreLibContext<'_>,
+    method_name: &str,
+    sig: &MethodSig,
+    receiver: CoreValue,
+    args: &[CoreValue],
+) -> Result<CoreLibOutcome> {
+    let CoreValue::ObjectRef(opt_ref) = receiver else {
+        if receiver == CoreValue::Null {
+            return Ok(CoreLibOutcome::throw(
+                BuiltInExceptionKind::NullReferenceException,
+            ));
+        }
+        return Err(ForgeError::runtime(
+            509,
+            format!("JsonSerializerOptions::{method_name} requires object receiver"),
+        ));
+    };
+
+    match (method_name, sig.params.len()) {
+        ("get_WriteIndented", 0) => {
+            let HeapObject::JsonSerializerOptions { write_indented, .. } = ctx.heap.get(opt_ref)?
+            else {
+                return Err(ForgeError::runtime(506, "expected JsonSerializerOptions"));
+            };
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(i32::from(
+                *write_indented,
+            )))))
+        }
+        ("set_WriteIndented", 1) => {
+            let v =
+                require_arg(args, 0)?.expect_i32("JsonSerializerOptions::set_WriteIndented")? != 0;
+            if let HeapObject::JsonSerializerOptions { write_indented, .. } =
+                ctx.heap.get_mut(opt_ref)?
+            {
+                *write_indented = v;
+            }
+            Ok(CoreLibOutcome::Returned(None))
+        }
+        ("get_PropertyNameCaseInsensitive", 0) => {
+            let HeapObject::JsonSerializerOptions {
+                property_name_case_insensitive,
+                ..
+            } = ctx.heap.get(opt_ref)?
+            else {
+                return Err(ForgeError::runtime(506, "expected JsonSerializerOptions"));
+            };
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(i32::from(
+                *property_name_case_insensitive,
+            )))))
+        }
+        ("set_PropertyNameCaseInsensitive", 1) => {
+            let v = require_arg(args, 0)?
+                .expect_i32("JsonSerializerOptions::set_PropertyNameCaseInsensitive")?
+                != 0;
+            if let HeapObject::JsonSerializerOptions {
+                property_name_case_insensitive,
+                ..
+            } = ctx.heap.get_mut(opt_ref)?
+            {
+                *property_name_case_insensitive = v;
+            }
+            Ok(CoreLibOutcome::Returned(None))
+        }
+        ("get_PropertyNamingPolicy", 0) => {
+            let HeapObject::JsonSerializerOptions {
+                property_naming_policy,
+                ..
+            } = ctx.heap.get(opt_ref)?
+            else {
+                return Err(ForgeError::runtime(506, "expected JsonSerializerOptions"));
+            };
+            Ok(CoreLibOutcome::Returned(Some(
+                match *property_naming_policy {
+                    Some(p) => CoreValue::ObjectRef(p),
+                    None => CoreValue::Null,
+                },
+            )))
+        }
+        ("set_PropertyNamingPolicy", 1) => {
+            let policy_opt = match require_arg(args, 0)? {
+                CoreValue::Null => None,
+                CoreValue::ObjectRef(r) => Some(r),
+                other => {
+                    return Err(ForgeError::runtime(
+                        509,
+                        format!(
+                            "JsonSerializerOptions::set_PropertyNamingPolicy expected JsonNamingPolicy or null, found {other}"
+                        ),
+                    ));
+                }
+            };
+            if let HeapObject::JsonSerializerOptions {
+                property_naming_policy,
+                ..
+            } = ctx.heap.get_mut(opt_ref)?
+            {
+                *property_naming_policy = policy_opt;
+            }
+            Ok(CoreLibOutcome::Returned(None))
+        }
+        _ => Ok(CoreLibOutcome::NotHandled),
+    }
+}
+
+pub(crate) fn dispatch_json_naming_policy_static(
+    ctx: &mut CoreLibContext<'_>,
+    method_name: &str,
+    sig: &MethodSig,
+) -> Result<CoreLibOutcome> {
+    match (method_name, sig.params.len()) {
+        ("get_CamelCase", 0) => {
+            ctx.maybe_gc(&[])?;
+            let p_ref = ctx
+                .heap
+                .alloc_json_naming_policy(JsonNamingPolicyKind::CamelCase)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(p_ref))))
+        }
+        _ => Ok(CoreLibOutcome::NotHandled),
+    }
+}
+
+pub(crate) fn dispatch_json_naming_policy_instance(
+    ctx: &mut CoreLibContext<'_>,
+    method_name: &str,
+    sig: &MethodSig,
+    receiver: CoreValue,
+    args: &[CoreValue],
+) -> Result<CoreLibOutcome> {
+    let CoreValue::ObjectRef(policy_ref) = receiver else {
+        if receiver == CoreValue::Null {
+            return Ok(CoreLibOutcome::throw(
+                BuiltInExceptionKind::NullReferenceException,
+            ));
+        }
+        return Err(ForgeError::runtime(
+            509,
+            format!("JsonNamingPolicy::{method_name} requires object receiver"),
+        ));
+    };
+    let roots = collect_roots(Some(receiver), args);
+    match (method_name, sig.params.as_slice()) {
+        ("ConvertName", [ElementType::String]) => {
+            let HeapObject::JsonNamingPolicy { kind } = ctx.heap.get(policy_ref)? else {
+                return Err(ForgeError::runtime(506, "expected JsonNamingPolicy"));
+            };
+            let kind = *kind;
+            match require_arg(args, 0)? {
+                CoreValue::Null => Ok(CoreLibOutcome::Returned(Some(CoreValue::Null))),
+                CoreValue::ObjectRef(s_ref) => {
+                    let s = ctx.heap.get_string(s_ref)?.to_owned();
+                    let converted = match kind {
+                        JsonNamingPolicyKind::CamelCase => to_camel_case(&s),
+                    };
+                    ctx.maybe_gc(&roots)?;
+                    let out_ref = ctx.heap.alloc_string(converted)?;
+                    Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
+                        out_ref,
+                    ))))
+                }
+                other => Err(ForgeError::runtime(
+                    509,
+                    format!("JsonNamingPolicy::ConvertName expected string, found {other}"),
+                )),
+            }
+        }
+        _ => Ok(CoreLibOutcome::NotHandled),
+    }
+}
+
+pub(crate) fn dispatch_json_writer_options_instance(
+    ctx: &mut CoreLibContext<'_>,
+    method_name: &str,
+    sig: &MethodSig,
+    receiver: CoreValue,
+    args: &[CoreValue],
+) -> Result<CoreLibOutcome> {
+    let roots = collect_roots(Some(receiver), args);
+    match (method_name, sig.params.len()) {
+        ("get_Indented", 0) => {
+            let resolved = match receiver {
+                CoreValue::ByRef(target) => ctx.load_byref(target)?,
+                other => other,
+            };
+            let indented = match resolved {
+                CoreValue::ObjectRef(r) => match ctx.heap.get(r)? {
+                    HeapObject::JsonWriterOptions { indented } => *indented,
+                    _ => false,
+                },
+                _ => false,
+            };
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(i32::from(
+                indented,
+            )))))
+        }
+        ("set_Indented", 1) => {
+            let v = require_arg(args, 0)?.expect_i32("JsonWriterOptions::set_Indented(bool)")? != 0;
+            match receiver {
+                CoreValue::ByRef(target) => {
+                    ctx.maybe_gc(&roots)?;
+                    let fresh = ctx.heap.alloc_json_writer_options(v)?;
+                    ctx.store_byref(target, CoreValue::ObjectRef(fresh))?;
+                    Ok(CoreLibOutcome::Returned(None))
+                }
+                CoreValue::ObjectRef(r) => {
+                    if let HeapObject::JsonWriterOptions { indented } = ctx.heap.get_mut(r)? {
+                        *indented = v;
+                    }
+                    Ok(CoreLibOutcome::Returned(None))
+                }
+                _ => Ok(CoreLibOutcome::Returned(None)),
+            }
+        }
+        _ => Ok(CoreLibOutcome::NotHandled),
+    }
+}
+
+pub(crate) fn dispatch_utf8_json_writer_ctor(
+    ctx: &mut CoreLibContext<'_>,
+    sig: &MethodSig,
+    args: &[CoreValue],
+) -> Result<CoreLibOutcome> {
+    if sig.params.is_empty() || sig.params.len() > 2 {
+        return Ok(CoreLibOutcome::NotHandled);
+    }
+    let CoreValue::ObjectRef(stream_ref) = require_arg(args, 0)? else {
+        return Ok(CoreLibOutcome::throw_with_message(
+            BuiltInExceptionKind::ArgumentNullException,
+            "Value cannot be null. (Parameter 'utf8Json')",
+        ));
+    };
+    let indented = if sig.params.len() == 2 {
+        match require_arg(args, 1)? {
+            CoreValue::ObjectRef(opt_ref) => match ctx.heap.get(opt_ref)? {
+                HeapObject::JsonWriterOptions { indented } => *indented,
+                _ => false,
+            },
+            _ => false,
+        }
+    } else {
+        false
+    };
+    let roots = collect_roots(None, args);
+    ctx.maybe_gc(&roots)?;
+    let writer_ref = ctx.heap.alloc_utf8_json_writer(stream_ref, indented)?;
+    Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
+        writer_ref,
+    ))))
+}
+
+/// Flushes and marks a managed `System.Text.Json.Utf8JsonWriter` as disposed.
+///
+/// # Errors
+///
+/// Returns a [`ForgeError`] if heap inspection or underlying stream write fails.
+pub fn dispose_utf8_json_writer(
+    ctx: &mut CoreLibContext<'_>,
+    writer_ref: GcRef,
+) -> Result<CoreLibOutcome> {
+    let (stream_ref, pending_bytes) = match ctx.heap.get_mut(writer_ref)? {
+        HeapObject::Utf8JsonWriter {
+            stream,
+            buffer,
+            bytes_committed,
+            disposed,
+            ..
+        } => {
+            if *disposed {
+                return Ok(CoreLibOutcome::Returned(None));
+            }
+            *disposed = true;
+            let bytes = core::mem::take(buffer);
+            *bytes_committed += i64::try_from(bytes.len()).unwrap_or(0);
+            (*stream, bytes)
+        }
+        other => {
+            return Err(ForgeError::runtime(
+                506,
+                format!("expected Utf8JsonWriter, found {}", other.runtime_type_id()),
+            ));
+        }
+    };
+    if pending_bytes.is_empty() {
+        return Ok(CoreLibOutcome::Returned(None));
+    }
+    write_bytes_to_local_stream(ctx, stream_ref, &pending_bytes)
+}
+
+fn writer_prepare_value_prefix(
+    buffer: &mut Vec<u8>,
+    stack: &mut [JsonWriterContainer],
+    pending_property: &mut bool,
+    indented: bool,
+) -> core::result::Result<(), CoreLibOutcome> {
+    if *pending_property {
+        *pending_property = false;
+        return Ok(());
+    }
+    let depth = stack.len();
+    if let Some(top) = stack.last_mut() {
+        match top {
+            JsonWriterContainer::Array { count } => {
+                if *count > 0 {
+                    buffer.push(b',');
+                }
+                if indented {
+                    buffer.extend_from_slice(PLATFORM_NEWLINE.as_bytes());
+                    for _ in 0..depth {
+                        buffer.extend_from_slice(b"  ");
+                    }
+                }
+                *count += 1;
+            }
+            JsonWriterContainer::Object { .. } => {
+                return Err(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::InvalidOperationException,
+                    "Cannot write a JSON value within an object without a property name.",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn writer_emit_property_name(
+    buffer: &mut Vec<u8>,
+    stack: &mut [JsonWriterContainer],
+    pending_property: &mut bool,
+    indented: bool,
+    prop_name: &str,
+) -> Result<core::result::Result<(), CoreLibOutcome>> {
+    if *pending_property {
+        return Ok(Err(CoreLibOutcome::throw_with_message(
+            BuiltInExceptionKind::InvalidOperationException,
+            "Cannot write a property name when another property name is already pending.",
+        )));
+    }
+    let depth = stack.len();
+    let Some(JsonWriterContainer::Object { count }) = stack.last_mut() else {
+        return Ok(Err(CoreLibOutcome::throw_with_message(
+            BuiltInExceptionKind::InvalidOperationException,
+            "Cannot write a JSON property name outside of a JSON object.",
+        )));
+    };
+    if *count > 0 {
+        buffer.push(b',');
+    }
+    if indented {
+        buffer.extend_from_slice(PLATFORM_NEWLINE.as_bytes());
+        for _ in 0..depth {
+            buffer.extend_from_slice(b"  ");
+        }
+    }
+    *count += 1;
+    let mut escaped = String::new();
+    push_escaped_json_string(prop_name, &mut escaped)?;
+    buffer.extend_from_slice(escaped.as_bytes());
+    if indented {
+        buffer.extend_from_slice(b": ");
+    } else {
+        buffer.push(b':');
+    }
+    *pending_property = true;
+    Ok(Ok(()))
+}
+
+fn format_writer_number_arg(
+    heap: &GcHeap,
+    param_ty: &ElementType,
+    arg: CoreValue,
+) -> Result<core::result::Result<String, CoreLibOutcome>> {
+    match param_ty {
+        ElementType::I4 => Ok(Ok(arg
+            .expect_i32("Utf8JsonWriter::WriteNumber(int)")?
+            .to_string())),
+        ElementType::U4 => Ok(Ok(arg
+            .expect_i32("Utf8JsonWriter::WriteNumber(uint)")?
+            .cast_unsigned()
+            .to_string())),
+        ElementType::I8 => Ok(Ok(arg
+            .expect_i64("Utf8JsonWriter::WriteNumber(long)")?
+            .to_string())),
+        ElementType::U8 => Ok(Ok(arg
+            .expect_i64("Utf8JsonWriter::WriteNumber(ulong)")?
+            .cast_unsigned()
+            .to_string())),
+        ElementType::R4 => {
+            let v = arg.expect_f32("Utf8JsonWriter::WriteNumber(float)")?;
+            if !v.is_finite() {
+                return Ok(Err(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::ArgumentException,
+                    "JsonWriter does not support non-finite Single values.",
+                )));
+            }
+            Ok(Ok(format_f32_invariant(v)))
+        }
+        ElementType::R8 => {
+            let v = arg.expect_f64("Utf8JsonWriter::WriteNumber(double)")?;
+            if !v.is_finite() {
+                return Ok(Err(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::ArgumentException,
+                    "JsonWriter does not support non-finite Double values.",
+                )));
+            }
+            Ok(Ok(format_f64_invariant(v)))
+        }
+        ElementType::ValueType(_) => match arg {
+            CoreValue::ObjectRef(r) => {
+                let (lo, mid, hi, flags) = heap.get_decimal(r)?;
+                Ok(Ok(
+                    ForgeDecimal::from_raw(lo, mid, hi, flags).format_invariant()
+                ))
+            }
+            other => Err(ForgeError::runtime(
+                509,
+                format!("Utf8JsonWriter::WriteNumber expected decimal, found {other}"),
+            )),
+        },
+        other => Err(ForgeError::runtime(
+            509,
+            format!("Utf8JsonWriter::WriteNumber unsupported numeric parameter {other:?}"),
+        )),
+    }
+}
+
+enum WriterOp {
+    StartObject(Option<String>),
+    EndObject,
+    StartArray(Option<String>),
+    EndArray,
+    PropertyName(String),
+    RawValue {
+        prop: Option<String>,
+        encoded_json: String,
+    },
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn dispatch_utf8_json_writer_instance(
+    ctx: &mut CoreLibContext<'_>,
+    method_name: &str,
+    sig: &MethodSig,
+    receiver: CoreValue,
+    args: &[CoreValue],
+) -> Result<CoreLibOutcome> {
+    let CoreValue::ObjectRef(writer_ref) = receiver else {
+        if receiver == CoreValue::Null {
+            return Ok(CoreLibOutcome::throw(
+                BuiltInExceptionKind::NullReferenceException,
+            ));
+        }
+        return Err(ForgeError::runtime(
+            509,
+            format!("Utf8JsonWriter::{method_name} requires object receiver"),
+        ));
+    };
+
+    match (method_name, sig.params.len()) {
+        ("Dispose", 0) => return dispose_utf8_json_writer(ctx, writer_ref),
+        ("Flush", 0) => {
+            let (stream_ref, pending_bytes) = match ctx.heap.get_mut(writer_ref)? {
+                HeapObject::Utf8JsonWriter {
+                    stream,
+                    buffer,
+                    bytes_committed,
+                    disposed,
+                    ..
+                } => {
+                    if *disposed {
+                        return Ok(CoreLibOutcome::throw(
+                            BuiltInExceptionKind::ObjectDisposedException,
+                        ));
+                    }
+                    let bytes = core::mem::take(buffer);
+                    *bytes_committed += i64::try_from(bytes.len()).unwrap_or(0);
+                    (*stream, bytes)
+                }
+                other => {
+                    return Err(ForgeError::runtime(
+                        506,
+                        format!("expected Utf8JsonWriter, found {}", other.runtime_type_id()),
+                    ));
+                }
+            };
+            if pending_bytes.is_empty() {
+                return Ok(CoreLibOutcome::Returned(None));
+            }
+            return write_bytes_to_local_stream(ctx, stream_ref, &pending_bytes);
+        }
+        ("get_BytesCommitted", 0) => {
+            let HeapObject::Utf8JsonWriter {
+                bytes_committed, ..
+            } = ctx.heap.get(writer_ref)?
+            else {
+                return Err(ForgeError::runtime(506, "expected Utf8JsonWriter"));
+            };
+            return Ok(CoreLibOutcome::Returned(Some(CoreValue::I64(
+                *bytes_committed,
+            ))));
+        }
+        ("get_BytesPending", 0) => {
+            let HeapObject::Utf8JsonWriter { buffer, .. } = ctx.heap.get(writer_ref)? else {
+                return Err(ForgeError::runtime(506, "expected Utf8JsonWriter"));
+            };
+            let pending = i32::try_from(buffer.len()).unwrap_or(i32::MAX);
+            return Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(pending))));
+        }
+        ("get_CurrentDepth", 0) => {
+            let HeapObject::Utf8JsonWriter { stack, .. } = ctx.heap.get(writer_ref)? else {
+                return Err(ForgeError::runtime(506, "expected Utf8JsonWriter"));
+            };
+            let depth = i32::try_from(stack.len()).unwrap_or(i32::MAX);
+            return Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(depth))));
+        }
+        _ => {}
+    }
+
+    // Pre-extract any string/numeric arguments before mutably borrowing the writer in `ctx.heap`.
+    let extract_str = |heap: &GcHeap,
+                       arg: CoreValue,
+                       param_name: &str|
+     -> Result<core::result::Result<String, CoreLibOutcome>> {
+        match arg {
+            CoreValue::Null => Ok(Err(CoreLibOutcome::throw_with_message(
+                BuiltInExceptionKind::ArgumentNullException,
+                format!("Value cannot be null. (Parameter '{param_name}')"),
+            ))),
+            CoreValue::ObjectRef(r) => Ok(Ok(heap.get_string(r)?.to_owned())),
+            other => Err(ForgeError::runtime(
+                509,
+                format!("Utf8JsonWriter::{method_name} expected string, found {other}"),
+            )),
+        }
+    };
+
+    let extract_opt_str = |heap: &GcHeap, arg: CoreValue| -> Result<Option<String>> {
+        match arg {
+            CoreValue::Null => Ok(None),
+            CoreValue::ObjectRef(r) => Ok(Some(heap.get_string(r)?.to_owned())),
+            other => Err(ForgeError::runtime(
+                509,
+                format!("Utf8JsonWriter::{method_name} expected string or null, found {other}"),
+            )),
+        }
+    };
+
+    let op = match (method_name, sig.params.as_slice()) {
+        ("WriteStartObject", []) => WriterOp::StartObject(None),
+        ("WriteStartObject", [ElementType::String]) => {
+            let prop = match extract_str(ctx.heap, require_arg(args, 0)?, "propertyName")? {
+                Ok(s) => s,
+                Err(thrown) => return Ok(thrown),
+            };
+            WriterOp::StartObject(Some(prop))
+        }
+        ("WriteEndObject", []) => WriterOp::EndObject,
+        ("WriteStartArray", []) => WriterOp::StartArray(None),
+        ("WriteStartArray", [ElementType::String]) => {
+            let prop = match extract_str(ctx.heap, require_arg(args, 0)?, "propertyName")? {
+                Ok(s) => s,
+                Err(thrown) => return Ok(thrown),
+            };
+            WriterOp::StartArray(Some(prop))
+        }
+        ("WriteEndArray", []) => WriterOp::EndArray,
+        ("WritePropertyName", [ElementType::String]) => {
+            let prop = match extract_str(ctx.heap, require_arg(args, 0)?, "propertyName")? {
+                Ok(s) => s,
+                Err(thrown) => return Ok(thrown),
+            };
+            WriterOp::PropertyName(prop)
+        }
+        ("WriteString", [ElementType::String, ElementType::String]) => {
+            let prop = match extract_str(ctx.heap, require_arg(args, 0)?, "propertyName")? {
+                Ok(s) => s,
+                Err(thrown) => return Ok(thrown),
+            };
+            let encoded = match extract_opt_str(ctx.heap, require_arg(args, 1)?)? {
+                Some(s) => {
+                    let mut buf = String::new();
+                    push_escaped_json_string(&s, &mut buf)?;
+                    buf
+                }
+                None => String::from("null"),
+            };
+            WriterOp::RawValue {
+                prop: Some(prop),
+                encoded_json: encoded,
+            }
+        }
+        ("WriteStringValue", [ElementType::String]) => {
+            let encoded = match extract_opt_str(ctx.heap, require_arg(args, 0)?)? {
+                Some(s) => {
+                    let mut buf = String::new();
+                    push_escaped_json_string(&s, &mut buf)?;
+                    buf
+                }
+                None => String::from("null"),
+            };
+            WriterOp::RawValue {
+                prop: None,
+                encoded_json: encoded,
+            }
+        }
+        ("WriteNumber", [ElementType::String, num_ty]) => {
+            let prop = match extract_str(ctx.heap, require_arg(args, 0)?, "propertyName")? {
+                Ok(s) => s,
+                Err(thrown) => return Ok(thrown),
+            };
+            let encoded = match format_writer_number_arg(ctx.heap, num_ty, require_arg(args, 1)?)? {
+                Ok(s) => s,
+                Err(thrown) => return Ok(thrown),
+            };
+            WriterOp::RawValue {
+                prop: Some(prop),
+                encoded_json: encoded,
+            }
+        }
+        ("WriteNumberValue", [num_ty]) => {
+            let encoded = match format_writer_number_arg(ctx.heap, num_ty, require_arg(args, 0)?)? {
+                Ok(s) => s,
+                Err(thrown) => return Ok(thrown),
+            };
+            WriterOp::RawValue {
+                prop: None,
+                encoded_json: encoded,
+            }
+        }
+        ("WriteBoolean", [ElementType::String, ElementType::Boolean]) => {
+            let prop = match extract_str(ctx.heap, require_arg(args, 0)?, "propertyName")? {
+                Ok(s) => s,
+                Err(thrown) => return Ok(thrown),
+            };
+            let b = require_arg(args, 1)?.expect_i32("Utf8JsonWriter::WriteBoolean")? != 0;
+            WriterOp::RawValue {
+                prop: Some(prop),
+                encoded_json: String::from(if b { "true" } else { "false" }),
+            }
+        }
+        ("WriteBooleanValue", [ElementType::Boolean]) => {
+            let b = require_arg(args, 0)?.expect_i32("Utf8JsonWriter::WriteBooleanValue")? != 0;
+            WriterOp::RawValue {
+                prop: None,
+                encoded_json: String::from(if b { "true" } else { "false" }),
+            }
+        }
+        ("WriteNull", [ElementType::String]) => {
+            let prop = match extract_str(ctx.heap, require_arg(args, 0)?, "propertyName")? {
+                Ok(s) => s,
+                Err(thrown) => return Ok(thrown),
+            };
+            WriterOp::RawValue {
+                prop: Some(prop),
+                encoded_json: String::from("null"),
+            }
+        }
+        ("WriteNullValue", []) => WriterOp::RawValue {
+            prop: None,
+            encoded_json: String::from("null"),
+        },
+        _ => return Ok(CoreLibOutcome::NotHandled),
+    };
+
+    let HeapObject::Utf8JsonWriter {
+        indented,
+        buffer,
+        stack,
+        pending_property,
+        disposed,
+        ..
+    } = ctx.heap.get_mut(writer_ref)?
+    else {
+        return Err(ForgeError::runtime(506, "expected Utf8JsonWriter"));
+    };
+
+    if *disposed {
+        return Ok(CoreLibOutcome::throw(
+            BuiltInExceptionKind::ObjectDisposedException,
+        ));
+    }
+
+    let is_indented = *indented;
+    match op {
+        WriterOp::PropertyName(prop) => {
+            if let Err(thrown) =
+                writer_emit_property_name(buffer, stack, pending_property, is_indented, &prop)?
+            {
+                return Ok(thrown);
+            }
+        }
+        WriterOp::StartObject(prop_opt) => {
+            if let Some(prop) = prop_opt
+                && let Err(thrown) =
+                    writer_emit_property_name(buffer, stack, pending_property, is_indented, &prop)?
+            {
+                return Ok(thrown);
+            }
+            if let Err(thrown) =
+                writer_prepare_value_prefix(buffer, stack, pending_property, is_indented)
+            {
+                return Ok(thrown);
+            }
+            buffer.push(b'{');
+            stack.push(JsonWriterContainer::Object { count: 0 });
+        }
+        WriterOp::EndObject => {
+            if *pending_property {
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::InvalidOperationException,
+                    "Cannot end JSON object while a property value is expected.",
+                ));
+            }
+            let Some(JsonWriterContainer::Object { count }) = stack.pop() else {
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::InvalidOperationException,
+                    "Mismatched WriteEndObject call.",
+                ));
+            };
+            if is_indented && count > 0 {
+                buffer.extend_from_slice(PLATFORM_NEWLINE.as_bytes());
+                for _ in 0..stack.len() {
+                    buffer.extend_from_slice(b"  ");
+                }
+            }
+            buffer.push(b'}');
+        }
+        WriterOp::StartArray(prop_opt) => {
+            if let Some(prop) = prop_opt
+                && let Err(thrown) =
+                    writer_emit_property_name(buffer, stack, pending_property, is_indented, &prop)?
+            {
+                return Ok(thrown);
+            }
+            if let Err(thrown) =
+                writer_prepare_value_prefix(buffer, stack, pending_property, is_indented)
+            {
+                return Ok(thrown);
+            }
+            buffer.push(b'[');
+            stack.push(JsonWriterContainer::Array { count: 0 });
+        }
+        WriterOp::EndArray => {
+            let Some(JsonWriterContainer::Array { count }) = stack.pop() else {
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::InvalidOperationException,
+                    "Mismatched WriteEndArray call.",
+                ));
+            };
+            if is_indented && count > 0 {
+                buffer.extend_from_slice(PLATFORM_NEWLINE.as_bytes());
+                for _ in 0..stack.len() {
+                    buffer.extend_from_slice(b"  ");
+                }
+            }
+            buffer.push(b']');
+        }
+        WriterOp::RawValue { prop, encoded_json } => {
+            if let Some(prop_name) = prop
+                && let Err(thrown) = writer_emit_property_name(
+                    buffer,
+                    stack,
+                    pending_property,
+                    is_indented,
+                    &prop_name,
+                )?
+            {
+                return Ok(thrown);
+            }
+            if let Err(thrown) =
+                writer_prepare_value_prefix(buffer, stack, pending_property, is_indented)
+            {
+                return Ok(thrown);
+            }
+            buffer.extend_from_slice(encoded_json.as_bytes());
+        }
+    }
+
+    Ok(CoreLibOutcome::Returned(None))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::to_camel_case;
+
+    #[test]
+    fn camel_case_matches_dotnet_naming_policy_rules() {
+        assert_eq!(to_camel_case("FirstName"), "firstName");
+        assert_eq!(to_camel_case("ID"), "id");
+        assert_eq!(to_camel_case("HTMLParser"), "htmlParser");
+        assert_eq!(to_camel_case("URLValue"), "urlValue");
+        assert_eq!(to_camel_case("A"), "a");
+        assert_eq!(to_camel_case("alreadyCamel"), "alreadyCamel");
+        assert_eq!(to_camel_case("_Id"), "_Id");
+        assert_eq!(to_camel_case(""), "");
     }
 }

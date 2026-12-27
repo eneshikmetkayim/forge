@@ -77,6 +77,8 @@ pub enum BuiltInExceptionKind {
     SocketException,
     /// `System.MissingMethodException`.
     MissingMethodException,
+    /// `System.Xml.XmlException`.
+    XmlException,
 }
 
 impl BuiltInExceptionKind {
@@ -118,6 +120,7 @@ impl BuiltInExceptionKind {
             Self::EndOfStreamException => TypeId::END_OF_STREAM_EXCEPTION,
             Self::SocketException => TypeId::SOCKET_EXCEPTION,
             Self::MissingMethodException => TypeId::MISSING_METHOD_EXCEPTION,
+            Self::XmlException => TypeId::XML_EXCEPTION,
         }
     }
 
@@ -159,6 +162,7 @@ impl BuiltInExceptionKind {
             Self::EndOfStreamException => "System.IO.EndOfStreamException",
             Self::SocketException => "System.Net.Sockets.SocketException",
             Self::MissingMethodException => "System.MissingMethodException",
+            Self::XmlException => "System.Xml.XmlException",
         }
     }
 
@@ -214,6 +218,7 @@ impl BuiltInExceptionKind {
             Self::EndOfStreamException => "Unable to read beyond the end of the stream.",
             Self::SocketException => "A socket operation failed.",
             Self::MissingMethodException => "Attempted to access a missing method.",
+            Self::XmlException => "An XML error has occurred.",
         }
     }
 
@@ -267,6 +272,7 @@ impl BuiltInExceptionKind {
             ("System.IO", "EndOfStreamException") => Some(Self::EndOfStreamException),
             ("System.Net.Sockets", "SocketException") => Some(Self::SocketException),
             ("System", "MissingMethodException") => Some(Self::MissingMethodException),
+            ("System.Xml", "XmlException") => Some(Self::XmlException),
             _ => None,
         }
     }
@@ -309,6 +315,7 @@ impl BuiltInExceptionKind {
             TypeId::END_OF_STREAM_EXCEPTION => Some(Self::EndOfStreamException),
             TypeId::SOCKET_EXCEPTION => Some(Self::SocketException),
             TypeId::MISSING_METHOD_EXCEPTION => Some(Self::MissingMethodException),
+            TypeId::XML_EXCEPTION => Some(Self::XmlException),
             _ => None,
         }
     }
