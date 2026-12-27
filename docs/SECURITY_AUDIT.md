@@ -1,8 +1,8 @@
 # FORGE Workspace Security & `unsafe` Code Audit
 
-> **Audit Date:** 2026-12-27 (Phase 14 — Post-Phase 14A IEEE-754 SSE2 JIT & Licensing Hardening Sync)  
+> **Audit Date:** 2026-12-27 (Phase 14F — Post-Phase 14A–14E Closure Sync, `origin/main` `5a3af29f374442757aa82f3970733830fa5bfecb`)  
 > **Audit Method:** 100% programmatic Rust source scan via `forge-pack::audit::audit_workspace` (comment- and string-literal-aware tokenizer enforced in CI by `tools/forge-pack/tests/pack_integration.rs::workspace_unsafe_boundary_audit_passes`).  
-> **Scope:** All **44 workspace crates** (`208` `.rs` files) across `crates/`, `platforms/`, `runtime/`, `frameworks/`, `desktop/`, `tools/`, `benchmarks/`, `tests/`, and `examples/`.
+> **Scope:** All **44 workspace crates** (`228` `.rs` files) across `crates/`, `platforms/`, `runtime/`, `frameworks/`, `desktop/`, `tools/`, `benchmarks/`, `tests/`, and `examples/`.
 
 ## 1. Executive Summary
 
@@ -11,13 +11,20 @@
 | **Total Workspace Crates Audited** | **44** |
 | **Crates Enforcing `#![forbid(unsafe_code)]`** | **41 / 44** (`93.2%`) |
 | **Crates Permitted Audited `unsafe` Boundaries** | **3 / 44** (`crates/forge-interop`, `platforms/forge-win32`, `runtime/forge-jit`) |
-| **Total `.rs` Source Files Scanned** | **208** |
+| **Total `.rs` Source Files Scanned** | **228** |
 | **Unapproved `unsafe` Sites Outside Allowlist** | **0** |
 | **Audited Non-Test `src/` `unsafe` Sites (Allowlisted Crates)** | **248** (`88` in `forge-interop`, `105` in `forge-win32`, `55` in `forge-jit`) |
 | **Audited Sites With Documented `// SAFETY:` or `# Safety` Invariants** | **248 / 248** (`100%`) |
 | **Workspace Policy Violations** | **0** |
+| **Combined Workspace Automated Tests Passing** | **507** (`455` unit/integration across `75` binaries + `52` doc tests across `40` targets, `0` failed, `0` ignored) |
 
-### Delta Since Phase 12A (Phases 7C, 7D, 11B, 11C, 13 & 14A Verification)
+### Delta Since Phase 12A (Phases 7C, 7D, 11B, 11C, 13 & 14A–14E Verification)
+
+- **Phases 14B–14E (`origin/main` `5a3af29f374442757aa82f3970733830fa5bfecb`):** Added **`+20`** new pure-safe `.rs` files (`208 -> 228` total) and **`0`** new `unsafe` sites (`crates/forge-interop`, `platforms/forge-win32`, and `runtime/forge-jit` were untouched; `248` audited non-test `src/` `unsafe` sites unchanged, `0` policy violations):
+  - **Phase 14B (`+7` `.rs` files, `#![forbid(unsafe_code)]`):** `desktop/forge-ui-fluent/src/{combo_box,content_dialog,data_grid,info_bar,nav_view,scene_controls}.rs` and `desktop/forge-ui-fluent/tests/phase14b_controls.rs`.
+  - **Phase 14C (`+4` `.rs` files, `#![forbid(unsafe_code)]`):** `runtime/forge-corelib/src/{enumerable,span}.rs`, `runtime/forge-interpreter/src/linq.rs`, and `tests/differential/tests/enumerable_linq_span_diff_suite.rs` (GC-rooted `Span<T>`/`ReadOnlySpan<T>`, `IEnumerable<T>`/`yield` iterators, and streaming `System.Linq.Enumerable` implemented with zero `unsafe` code).
+  - **Phase 14D (`+8` `.rs` files, `#![forbid(unsafe_code)]`):** `frameworks/forge-http/src/{body_limit,cors,rate_limit,sse}.rs`, `frameworks/forge-data/src/{batch,health,pagination}.rs`, and `examples/native-web/tests/e2e_hardening_stack.rs`.
+  - **Phase 14E (`+1` `.rs` file, `#![forbid(unsafe_code)]`):** `tools/forge-cli/src/workflow.rs` (`forge build` / `forge test`) alongside 3 new SSE2 `f64` benchmark kernels in `benchmarks/forge-bench`.
 
 - **Phase 14A (`runtime/forge-jit/src/trampoline.rs` & IEEE-754 `float`/`double` SSE2 JIT):** Added **`+2`** new `.rs` files (`206 -> 208` total: `runtime/forge-corelib/src/float.rs` and `tests/differential/tests/float_double_diff_suite.rs`, both `#![forbid(unsafe_code)]`) and **`+13`** audited non-test `src/` `unsafe` sites (`235 -> 248` total; `42 -> 55` in `runtime/forge-jit`), all strictly isolated inside `runtime/forge-jit/src/trampoline.rs`:
   - **`+10`** `extern "win64"` `float`/`double` array & instance field helpers (`helper_alloc_array_f32`, `helper_alloc_array_f64`, `helper_array_load_f32`, `helper_array_store_f32`, `helper_array_load_f64`, `helper_array_store_f64`, `helper_load_field_f32`, `helper_store_field_f32`, `helper_load_field_f64`, `helper_store_field_f64`) dereferencing stack-pinned `ActiveHelperContext` under `invoke_lock` after null checks (pure IEEE-754 `helper_frem_f32` and `helper_frem_f64` contain `0` `unsafe` blocks).
@@ -55,11 +62,11 @@ Every crate outside the 3-crate allowlist (`crates/forge-interop`, `platforms/fo
 | Layer 2 (`platforms/`) | `platforms/forge-windows` | Yes | No | `0` | Safe high-level Windows 11 window & W^X wrapper |
 | Layer 3 (`runtime/`) | `runtime/forge-cil` | Yes | No | `0` | Pure safe CIL instruction decoder |
 | Layer 3 (`runtime/`) | `runtime/forge-clr` | Yes | No | `0` | Safe `ForgeClrRuntime` execution facade |
-| Layer 3 (`runtime/`) | `runtime/forge-corelib` | Yes | No | `0` | Safe CoreLib / BCL intrinsics (`JsonSerializer`, Reflection, loopback `HttpClient`, `Interlocked`, `Task<T>`) |
+| Layer 3 (`runtime/`) | `runtime/forge-corelib` | Yes | No | `0` | Safe CoreLib / BCL intrinsics (`IEnumerable<T>`, GC-rooted `Span<T>`/`ReadOnlySpan<T>`, `JsonSerializer`, Reflection, loopback `HttpClient`, `Interlocked`, `Task<T>`, `Math`/`MathF`/`BitConverter`) |
 | Layer 3 (`runtime/`) | `runtime/forge-cts` | Yes | No | `0` | Safe CTS loader, VTables, interfaces, generics |
 | Layer 3 (`runtime/`) | `runtime/forge-eh` | Yes | No | `0` | Safe two-pass managed EH state machine |
 | Layer 3 (`runtime/`) | `runtime/forge-gc` | Yes | No | `0` | Safe non-moving generational mark-sweep GC |
-| Layer 3 (`runtime/`) | `runtime/forge-interpreter` | Yes | No | `0` | Safe Tier 0 CIL interpreter, multi-threaded lock-ordered runtime & async state machines |
+| Layer 3 (`runtime/`) | `runtime/forge-interpreter` | Yes | No | `0` | Safe Tier 0 CIL interpreter, streaming LINQ state machine, multi-threaded lock-ordered runtime & async state machines |
 | Layer 3 (`runtime/`) | `runtime/forge-ir` | Yes | No | `0` | Safe SSA/CFG IR, CIL-to-IR lowering, multi-pass SSA optimizer (`opt.rs`) & GC/EH ops |
 | Layer 3 (`runtime/`) | `runtime/forge-jit` | No | **Yes** | **`55`** | Isolated strictly in `src/trampoline.rs`; `opt_compiler.rs` & `regalloc.rs` declare `#![forbid(unsafe_code)]`; `x64.rs`, `unwind.rs`, `compiler.rs`, `engine.rs`, `tiered.rs` inherit `deny(unsafe_code)` |
 | Layer 3 (`runtime/`) | `runtime/forge-metadata` | Yes | No | `0` | Safe `#~`/`#-` metadata tables & heaps |
@@ -68,23 +75,23 @@ Every crate outside the 3-crate allowlist (`crates/forge-interop`, `platforms/fo
 | Layer 3 (`runtime/`) | `runtime/forge-threading` | Yes | No | `0` | Safe multi-threaded re-entrant `MonitorTable`, `ThreadIdAllocator` & atomic `Interlocked` helpers |
 | Layer 4 (`frameworks/`) | `frameworks/forge-auth` | Yes | No | `0` | Safe HS256 JWT & RBAC middleware |
 | Layer 4 (`frameworks/`) | `frameworks/forge-cache` | Yes | No | `0` | Safe deterministic TTL/LRU `MemoryCache` |
-| Layer 4 (`frameworks/`) | `frameworks/forge-data` | Yes | No | `0` | Safe parameterized query builder, migrations & store |
+| Layer 4 (`frameworks/`) | `frameworks/forge-data` | Yes | No | `0` | Safe parameterized query builder, transactional batches, pagination, migrations, health probes & store |
 | Layer 4 (`frameworks/`) | `frameworks/forge-di` | Yes | No | `0` | Safe typed DI container |
 | Layer 4 (`frameworks/`) | `frameworks/forge-hosting` | Yes | No | `0` | Safe async host lifecycle |
-| Layer 4 (`frameworks/`) | `frameworks/forge-http` | Yes | No | `0` | Safe HTTP/1.1 & HTTP/2 client/server |
+| Layer 4 (`frameworks/`) | `frameworks/forge-http` | Yes | No | `0` | Safe HTTP/1.1 & HTTP/2 client/server, CORS, token-bucket rate limiter, body limit & SSE |
 | Layer 4 (`frameworks/`) | `frameworks/forge-openapi` | Yes | No | `0` | Safe OpenAPI 3.1.0 schema builder |
 | Layer 4 (`frameworks/`) | `frameworks/forge-resilience` | Yes | No | `0` | Safe Retry, Circuit Breaker, Timeout |
-| Layer 4 (`frameworks/`) | `frameworks/forge-web` | Yes | No | `0` | Safe web router & middleware |
+| Layer 4 (`frameworks/`) | `frameworks/forge-web` | Yes | No | `0` | Safe web router, `/health/live` & `/health/ready` probes & middleware |
 | Layer 5 (`desktop/`) | `desktop/forge-ui-accessibility` | Yes | No | `0` | Safe UIA accessibility tree & session |
 | Layer 5 (`desktop/`) | `desktop/forge-ui-core` | Yes | No | `0` | Safe scene graph, animations, virtualized scroll |
 | Layer 5 (`desktop/`) | `desktop/forge-ui-d2d` | Yes | No | `0` | Safe Direct2D/DirectWrite display-list renderer |
-| Layer 5 (`desktop/`) | `desktop/forge-ui-fluent` | Yes | No | `0` | Safe Fluent 2 tokens & widgets |
-| Layer 6 (`tools/`) | `tools/forge-cli` | Yes | No | `0` | Unified `forge` CLI & SDK |
+| Layer 5 (`desktop/`) | `desktop/forge-ui-fluent` | Yes | No | `0` | Safe Fluent 2 tokens & widgets (`NavigationView`, 25k `DataGrid`, `ComboBox`, `ContentDialog`, `InfoBar`/`ToastHost`) |
+| Layer 6 (`tools/`) | `tools/forge-cli` | Yes | No | `0` | Unified `forge` CLI & SDK (`doctor`, `compat`, `inspect`, `run`, `new`, `build`, `test`) |
 | Layer 6 (`tools/`) | `tools/forge-inspect` | Yes | No | `0` | Standalone PE/CIL inspector CLI |
 | Layer 6 (`tools/`) | `tools/forge-pack` | Yes | No | `0` | Deterministic ZIP bundler, MSIX manifest & `unsafe` auditor |
 | Layer 6 (`tools/`) | `tools/forge-run` | Yes | No | `0` | Standalone `ForgeCLR` runner CLI |
-| Layer 6 (`benchmarks/`) | `benchmarks/forge-bench` | Yes | No | `0` | Reproducible Tier 0 vs Tier 1 vs Tier 2 x64 JIT benchmarks |
-| Layer 6 (`tests/`) | `tests/differential` | Yes | No | `0` | `.NET 10` 2/3/4-way differential, BCL, multi-threading & adversarial fuzz suites |
+| Layer 6 (`benchmarks/`) | `benchmarks/forge-bench` | Yes | No | `0` | Reproducible 7-kernel Tier 0 vs Tier 1 vs Tier 2 x64 integer & SSE2 `f64` JIT benchmarks |
+| Layer 6 (`tests/`) | `tests/differential` | Yes | No | `0` | `.NET 10` 2/3/4-way differential, IEEE-754 SSE2, `IEnumerable`/LINQ/`Span`, BCL, multi-threading & adversarial fuzz suites |
 | Layer 6 (`examples/`) | `examples/fluent-gallery` | Yes | No | `0` | Fluent 2 interactive desktop gallery |
 | Layer 6 (`examples/`) | `examples/native-service` | Yes | No | `0` | Hosted background service example |
 | Layer 6 (`examples/`) | `examples/native-web` | Yes | No | `0` | Web + HS256 auth + OpenAPI 3.1.0 example |
@@ -403,5 +410,5 @@ In accordance with FORGE's strict honesty policy, the following production-readi
 | **External Third-Party Security Audit** | **`NOT VERIFIED / PENDING`** | No independent external security firm has audited `forge-win32`, `forge-interop`, `forge-jit`, `forge-security`, `forge-auth`, `forge-reflection`, or `forge-threading` yet. |
 | **Authenticode Code-Signing & Signed `MakeAppx` MSIX Packaging** | **`NOT VERIFIED / PENDING`** | `tools/forge-pack` generates and verifies deterministic portable ZIP bundles, `SHA256SUMS.txt`, atomic verify-then-extract (`forge-pack extract`), validated `AppxManifest.xml`, and unsigned `MakeAppx.exe` structural packing on Windows 11 SDK `10.0.26100.0`, but **no Authenticode signing certificate, `signtool.exe` signing pipeline, or signed `.msix` release package** has been provisioned or verified yet (see [docs/RELEASE_READINESS.md](RELEASE_READINESS.md)). |
 | **Windows ARM64 (`aarch64-pc-windows-msvc`) Support** | **`NOT VERIFIED / PENDING`** | All native JIT codegen (Tier 1 & Tier 2), SEH unwind generation, Win64 P/Invoke dispatch, and CI runs target `x86_64-pc-windows-msvc` exclusively. |
-| **Full L3 / L4 `.NET 10 LTS` Compatibility Parity** | **`NOT VERIFIED / PENDING`** | While custom x64 Tier 1 + Tier 2 JIT, `System.Text.Json`, `forge-reflection`, loopback `HttpClient`, and multi-threaded `Thread`/`Monitor`/`Interlocked`/`Task.Run`/`Task.WhenAll` subsets are verified, full L3 framework parity (full `System.Net` TLS/HTTPS & sockets, LINQ, `Span<T>`, `ASP.NET Core`/`EF Core`) and full L4 parity (COM interop, `Reflection.Emit`, EventPipe diagnostics, hardware SIMD intrinsics, RyuJIT-class inlining) remain **`0%` / unimplemented**. |
+| **Full L3 / L4 `.NET 10 LTS` Compatibility Parity** | **`NOT VERIFIED / PENDING`** | While custom x64 Tier 1 + Tier 2 integer & scalar SSE2 JIT, `IEnumerable<T>`/`yield` iterators, core `System.Linq.Enumerable`, GC-rooted `Span<T>`/`ReadOnlySpan<T>`, `System.Text.Json`, `forge-reflection`, loopback `HttpClient`, and multi-threaded `Thread`/`Monitor`/`Interlocked`/`Task.Run`/`Task.WhenAll` subsets are verified, full L3 framework parity (full `System.Net` TLS/HTTPS & sockets, `ASP.NET Core`/`EF Core`, plus remaining BCL types like `struct`/`Nullable<T>`/`decimal`/`DateTime`) and full L4 parity (COM interop, `Reflection.Emit`, EventPipe diagnostics, hardware SIMD vector intrinsics, RyuJIT-class inlining) remain **`0%` / unimplemented**. |
 | **Continuous Coverage-Guided Native Fuzzing (e.g. `cargo-fuzz` / OSS-Fuzz)** | **`NOT VERIFIED / PENDING`** | Current fuzzing consists of deterministic seeded adversarial suites (`adversarial_fuzz_suite.rs` and `phase13_adversarial_runtime.rs`) plus `FORGE_STRESS_SCALE` soak harnesses in CI; continuous coverage-guided `cargo-fuzz` / libFuzzer + ASan on a Linux `x86_64-unknown-linux-gnu` runner is evaluated in [docs/RELIABILITY.md](RELIABILITY.md) and not yet deployed. |

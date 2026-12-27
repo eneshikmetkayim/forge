@@ -1,8 +1,8 @@
 # FORGE Cargo Workspace Dependency Graph
 
-> **Baseline:** `692f3f037371d9a84928d3fdd116f19a01ec72a4` (Post-Phase 14A `origin/main` Cargo metadata verification, 2026-12-27).  
+> **Baseline:** `5a3af29f374442757aa82f3970733830fa5bfecb` (Post-Phase 14A–14E `origin/main` Cargo metadata verification, 2026-12-27).  
 > **Workspace:** 44 Cargo members.
-> **Sync Note:** Programmatically verified against `cargo metadata --format-version 1 --no-deps` after PR #35–#38 (`44/44` workspace crates, `149` direct normal edges, `13` dev-only edges, `0` diffs). Nodes and edges in this diagram match the live workspace member manifests 1-to-1.
+> **Sync Note:** Programmatically verified against `cargo metadata --format-version 1 --no-deps` after PR #38–#43 (`44/44` workspace crates, `149` direct normal edges, `13` dev-only edges, `0` diffs). Nodes and edges in this diagram match the live workspace member manifests 1-to-1.
 
 This diagram shows **direct internal Cargo path dependencies only**, derived directly from `cargo metadata --format-version 1 --no-deps`. A solid arrow `A --> B` means crate A declares B as a direct normal `[dependencies]` path dependency (149 edges); a dashed arrow `A -.-> B` means crate A declares B only under `[dev-dependencies]` (13 edges). External crates, target-specific details, optional features, and transitive dependencies are omitted. The root `Cargo.toml` and each member's `Cargo.toml` are authoritative; this visualization must be regenerated or reviewed whenever manifests change.
 
