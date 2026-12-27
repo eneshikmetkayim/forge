@@ -58,7 +58,7 @@ pub fn build_compat_report() -> CompatReport {
             "Full System.Net TLS/HTTPS, DNS, UDP, and non-loopback network sockets (loopback HTTP/1.1 HttpClient and loopback TCP TcpListener/TcpClient/NetworkStream are verified)",
         ),
         String::from(
-            "Remaining BCL & runtime gaps (multi-assembly user .dll resolution, Enum.ToString/Parse, StringComparer.OrdinalIgnoreCase, System.Xml.Linq.XDocument, arbitrary user ref structs, custom IEqualityComparer<T> LINQ GroupBy/Join, PLINQ)",
+            "Remaining BCL & runtime gaps (System.Index/Range, Memory<T>/ReadOnlyMemory<T>, ImmutableArray<T>, arbitrary user ref structs, custom IEqualityComparer<T> LINQ GroupBy/Join, PLINQ)",
         ),
         String::from("Reflection.Emit / dynamic code generation"),
         String::from("COM ABI interop & Windows Runtime (WinRT) projections"),
@@ -89,12 +89,12 @@ fn build_tier_report(info: &WorkspaceInfo, level: CompatibilityLevel) -> Compati
     let baseline = info.verified_percent(level);
     let (status, verified_percent, verified_capabilities) = match level {
         CompatibilityLevel::L1Cli => (
-            "Core Subset + Multi-Threaded Runtime + Custom x64 Tier 1/2 JIT Verified",
+            "Core Subset + Multi-Assembly + Multi-Threaded Runtime + Custom x64 Tier 1/2 JIT Verified",
             None,
             l1_capabilities(),
         ),
         CompatibilityLevel::L2ModernDotNet => (
-            "Broad CoreLib, Value Types, Collections/Streams/Regex, Numerics/Crypto/GZip, LINQ/Span, Async, Reflection, Multi-Threading & Loopback HTTP/TCP Subset Verified",
+            "Broad CoreLib, Multi-Assembly/Enum/Comparer, XML/JSON/PriorityQueue, Value Types, Collections/Streams/Regex, Numerics/BitOps/Crypto/GZip, LINQ/Span, Async, Reflection, Multi-Threading & Loopback HTTP/TCP Subset Verified",
             None,
             l2_capabilities(),
         ),
@@ -142,7 +142,10 @@ fn l1_capabilities() -> Vec<String> {
             "IEEE-754 single/double floating-point (`float`/`double`, `r4`/`r8`) CIL arithmetic, comparisons, conversions, arrays, fields, and boxing",
         ),
         String::from(
-            "Custom Windows x64 Tier 1 baseline & Tier 2 optimizing JIT (forge-ir SSA passes + forge-jit GPR/SSE2 XMM register allocation, inline bounds-checked primitive arrays & L1-cached safepoint poll, W^X, PE32+ SEH including UWOP_SAVE_XMM128, JIT GC allocation/write barriers & JIT-to-managed EH unwinding)",
+            "Multi-assembly sibling user .dll resolution and cross-assembly type/method/field execution (forge-clr, forge-cts)",
+        ),
+        String::from(
+            "Custom Windows x64 Tier 1 baseline & Tier 2 optimizing JIT (forge-ir SSA passes incl. dominator CSE & sound inductive BCE + forge-jit GPR/SSE2 XMM register allocation, inline bounds-checked primitive arrays, BitOperations x64 rol/ror/bsf/bsr & L1-cached safepoint poll, W^X, PE32+ SEH including UWOP_SAVE_XMM128, JIT GC allocation/write barriers & JIT-to-managed EH unwinding)",
         ),
     ]
 }
@@ -156,10 +159,13 @@ fn l2_capabilities() -> Vec<String> {
             "System.String (Split, Join, Trim/TrimStart/TrimEnd, Replace, PadLeft/PadRight, OrdinalIgnoreCase, string.Format), C# 10+ DefaultInterpolatedStringHandler, and System.Text.StringBuilder",
         ),
         String::from(
-            "Exact 96-bit base-10 System.Decimal (ToEven/AwayFromZero rounding, scale preservation), System.Numerics.BigInteger (256-bit+ arithmetic, Pow, ModPow, GreatestCommonDivisor, DivRem, bitwise shifts, ToByteArray), System.DateTime, System.TimeSpan, System.Guid, and System.Nullable<T>",
+            "Multi-assembly sibling user .dll resolution (Assembly.GetExecutingAssembly(), Type.Assembly), symbolic System.Enum ([Flags], ToString, Parse/TryParse, GetNames, IsDefined), and StringComparer.Ordinal / OrdinalIgnoreCase",
         ),
         String::from(
-            "System.Collections.Generic (List<T>, Dictionary<K,V>, HashSet<T> set algebra, Queue<T>, Stack<T>) and thread-safe CAS System.Collections.Concurrent.ConcurrentDictionary<K,V>",
+            "Exact 96-bit base-10 System.Decimal (ToEven/AwayFromZero rounding, scale preservation), System.Numerics.BigInteger (256-bit+ arithmetic, Pow, ModPow, GreatestCommonDivisor, DivRem, bitwise shifts, ToByteArray), System.Numerics.BitOperations (PopCount, LeadingZeroCount, TrailingZeroCount, RotateLeft/Right, Log2, IsPow2), System.DateTime, System.TimeSpan, System.Guid, and System.Nullable<T>",
+        ),
+        String::from(
+            "System.Collections.Generic (List<T>, Dictionary<K,V>, HashSet<T> set algebra, Queue<T>, Stack<T>, PriorityQueue<TElement, TPriority>) and thread-safe CAS System.Collections.Concurrent.ConcurrentDictionary<K,V>",
         ),
         String::from(
             "System.Text.Encoding (UTF8/ASCII), System.Convert (Base64/Hex + primitive conversions), System.IO.Path / File / Directory / FileStream / MemoryStream / StreamReader / StreamWriter / BinaryReader / BinaryWriter, RFC 1951/1952 System.IO.Compression.GZipStream & DeflateStream, and pure-safe bounded System.Text.RegularExpressions.Regex (IsMatch, Match/NextMatch/Matches, groups, Replace, Split, IgnoreCase/Multiline)",
@@ -180,10 +186,10 @@ fn l2_capabilities() -> Vec<String> {
             "System.Math / System.MathF (Abs, Min, Max, Clamp, Sqrt, Pow, Floor, Ceiling, Round, Truncate, Sin/Cos/Tan/Exp/Log), System.Single/Double (IsNaN, IsInfinity), System.BitConverter, System.Diagnostics.Stopwatch, and System.Environment (NewLine, CurrentManagedThreadId, ProcessorCount, TickCount64, GetEnvironmentVariable)",
         ),
         String::from(
-            "System.Text.Json.JsonSerializer (POCOs, List<T>, Dictionary<K,V>, arrays, string escaping, JsonException) and System.Text.Json.JsonDocument / JsonElement DOM (Parse, RootElement, ValueKind, GetProperty, TryGetProperty, EnumerateArray, EnumerateObject, GetRawText, Dispose)",
+            "Pure-safe XML 1.0 System.Xml.Linq (XDocument, XElement, XAttribute, XmlException), System.Text.Json.JsonSerializer with JsonSerializerOptions (CamelCase, WriteIndented, PropertyNameCaseInsensitive), [JsonPropertyName]/[JsonIgnore], Utf8JsonWriter, and JsonDocument / JsonElement DOM (Parse, RootElement, ValueKind, GetProperty, TryGetProperty, EnumerateArray, EnumerateObject, GetRawText, Dispose)",
         ),
         String::from(
-            "System.Reflection / forge-reflection (ldtoken, typeof, Object.GetType, Type, PropertyInfo, FieldInfo, ConstructorInfo, MethodBase.Invoke, Activator.CreateInstance, and ECMA-335 0x0C CustomAttribute GetCustomAttributes/IsDefined)",
+            "System.Reflection / forge-reflection (ldtoken, typeof, Object.GetType, Assembly.GetExecutingAssembly, Type.Assembly, Type, PropertyInfo, FieldInfo, ConstructorInfo, MethodBase.Invoke, Activator.CreateInstance, and ECMA-335 0x0C CustomAttribute GetCustomAttributes/IsDefined)",
         ),
         String::from(
             "System.Uri / System.UriBuilder (RFC 3986 parsing, escaping, equality, UriFormatException), System.Net.Http.HttpClient loopback HTTP/1.1 (127.0.0.1 / localhost), and loopback System.Net.Sockets (IPAddress, IPEndPoint, TcpListener, TcpClient, NetworkStream)",
@@ -219,6 +225,9 @@ fn l4_capabilities() -> Vec<String> {
         ),
         String::from(
             "Phase 18D packed primitive ArrayStorage (`int[]`/`float[]`/`double[]`) + x64/SSE2 fast-path inline bounds-checked array loads/stores, loop-preheader array view hoisting (`helper_resolve_array_view`), and L1-cached inline GC safepoint poll (`ActiveHelperContext.gc_poll_needed`)",
+        ),
+        String::from(
+            "Phase 21C Tier 2 dominator-scoped CSE, sound inductive loop Bounds-Check Elimination (BCE), and System.Numerics.BitOperations native x64 rol/ror/bsf/bsr lowering",
         ),
         String::from(
             "Tiered Tier 0 -> Tier 1 & Tier 2 hot-method promotion (JitCodeCache, forge run --tiered / --tier2), static field helpers, and live JIT-to-GC safepoint root preservation",
@@ -267,9 +276,11 @@ mod tests {
         assert_eq!(l2.level, CompatibilityLevel::L2ModernDotNet);
         for token in [
             "CoreLib",
+            "Multi-Assembly/Enum/Comparer",
+            "XML/JSON/PriorityQueue",
             "Value Types",
             "Collections/Streams/Regex",
-            "Numerics/Crypto/GZip",
+            "Numerics/BitOps/Crypto/GZip",
             "LINQ/Span",
             "Async",
             "Reflection",
@@ -279,9 +290,13 @@ mod tests {
             assert!(l2.status.contains(token), "missing L2 status `{token}`");
         }
         for needle in [
+            "Assembly.GetExecutingAssembly",
+            "System.Enum",
+            "StringComparer.Ordinal",
             "DefaultInterpolatedStringHandler",
             "System.Decimal",
             "System.Numerics.BigInteger",
+            "System.Numerics.BitOperations",
             "System.DateTime",
             "System.TimeSpan",
             "System.Guid",
@@ -290,6 +305,7 @@ mod tests {
             "HashSet<T>",
             "Queue<T>",
             "Stack<T>",
+            "PriorityQueue<TElement, TPriority>",
             "ConcurrentDictionary<K,V>",
             "System.Text.Encoding",
             "System.Convert",
@@ -315,7 +331,11 @@ mod tests {
             "System.MathF",
             "BitConverter",
             "System.Diagnostics.Stopwatch",
+            "System.Xml.Linq",
+            "XDocument",
             "JsonSerializer",
+            "JsonSerializerOptions",
+            "Utf8JsonWriter",
             "JsonDocument",
             "forge-reflection",
             "ConstructorInfo",
@@ -383,6 +403,9 @@ mod tests {
             "ArrayStorage",
             "inline bounds-checked",
             "safepoint poll",
+            "dominator-scoped CSE",
+            "Bounds-Check Elimination (BCE)",
+            "BitOperations",
             "write barriers",
         ] {
             assert!(
@@ -399,10 +422,8 @@ mod tests {
             "SIMD",
             "EventPipe",
             "TLS/HTTPS",
-            "multi-assembly",
-            "Enum.ToString",
-            "StringComparer.OrdinalIgnoreCase",
-            "XDocument",
+            "System.Index/Range",
+            "ImmutableArray<T>",
             "ARM64",
         ] {
             assert!(
@@ -410,6 +431,13 @@ mod tests {
                 "missing unsupported area `{needle}`"
             );
         }
+        assert!(!contains_any(&report.unsupported_areas, "multi-assembly"));
+        assert!(!contains_any(&report.unsupported_areas, "Enum.ToString"));
+        assert!(!contains_any(
+            &report.unsupported_areas,
+            "StringComparer.OrdinalIgnoreCase"
+        ));
+        assert!(!contains_any(&report.unsupported_areas, "XDocument"));
         assert!(!contains_any(&report.unsupported_areas, "BigInteger"));
         assert!(!contains_any(&report.unsupported_areas, "JsonDocument"));
         assert!(!contains_any(&report.unsupported_areas, "GZipStream"));
