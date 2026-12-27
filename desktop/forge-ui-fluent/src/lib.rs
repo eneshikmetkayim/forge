@@ -30,16 +30,27 @@
 #![deny(missing_docs)]
 
 pub mod combo_box;
+pub mod command_bar;
 pub mod content_dialog;
 pub mod data_grid;
 pub mod info_bar;
 pub mod nav_view;
+pub mod progress;
 pub mod scene;
 mod scene_controls;
+pub mod scene_productivity;
+pub mod tab_view;
 pub mod theme;
+pub mod tooltip;
+pub mod tree_view;
 pub mod widget;
 
 pub use combo_box::{COMBO_TYPE_AHEAD_RESET_MS, ComboBoxState};
+pub use command_bar::{
+    COMMAND_BAR_HEIGHT, COMMAND_BAR_OVERFLOW_BUTTON_WIDTH, COMMAND_BAR_SEPARATOR_WIDTH,
+    CommandBarItem, CommandBarPartition, CommandBarState, MENU_FLYOUT_ITEM_HEIGHT,
+    MENU_FLYOUT_SEPARATOR_HEIGHT, MenuFlyoutItem, MenuFlyoutOutcome, MenuFlyoutState,
+};
 pub use content_dialog::{
     CONTENT_DIALOG_CLOSE_MS, CONTENT_DIALOG_MIN_SCALE, CONTENT_DIALOG_OPEN_MS,
     ContentDialogDefaultButton, ContentDialogResult, ContentDialogState,
@@ -54,13 +65,29 @@ pub use nav_view::{
     NAV_PANE_WIDTH_COMPACT, NAV_PANE_WIDTH_EXPANDED, NavigationItem, NavigationPaneMode,
     NavigationViewState,
 };
+pub use progress::{
+    PROGRESS_DEFAULT_CYCLE_SECS, PROGRESS_RING_DEFAULT_DIAMETER, ProgressMode, ProgressState,
+    ProgressStatus, sanitize_progress_ratio,
+};
 pub use scene::{
     BuiltScene, ComboBoxMetrics, DataGridMetrics, ListViewMetrics, NavigationViewMetrics,
     ScrollViewMetrics, build_scene,
 };
+pub use scene_productivity::{
+    CommandBarMetrics, MenuFlyoutMetrics, TabViewMetrics, TooltipMetrics, TreeViewMetrics,
+};
+pub use tab_view::{TAB_STRIP_HEIGHT, TabItem, TabViewState};
 pub use theme::{
     FluentAccentRamp, FluentCornerRadius, FluentSpacing, FluentTheme, FontWeight, TextStyle,
     TextStyleMetrics, ThemeMode,
+};
+pub use tooltip::{
+    TOOLTIP_DEFAULT_HIDE_DELAY_SECS, TOOLTIP_DEFAULT_SHOW_DELAY_SECS, TOOLTIP_TARGET_GAP,
+    TOOLTIP_VIEWPORT_MARGIN, TooltipPhase, TooltipPlacement, TooltipState,
+};
+pub use tree_view::{
+    TREE_INDENT_STEP, TREE_ROW_HEIGHT, TreeNode, TreeNodeId, TreeViewError, TreeViewState,
+    VisibleTreeRow,
 };
 pub use widget::{
     BadgeTone, ButtonVariant, ButtonVisualState, ComponentTree, ListViewState, TextTone,

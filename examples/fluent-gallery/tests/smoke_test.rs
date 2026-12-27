@@ -6,6 +6,7 @@
 use std::process::Command;
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn fluent_gallery_smoke_test_exits_zero_and_verifies_phase_9c_mica_animation_and_listview()
 -> Result<(), Box<dyn std::error::Error>> {
     let exe = env!("CARGO_BIN_EXE_forge-fluent-gallery");
@@ -90,6 +91,26 @@ fn fluent_gallery_smoke_test_exits_zero_and_verifies_phase_9c_mica_animation_and
     );
     assert!(
         stdout.contains("nav_back_restored=true"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("FORGE Phase 16C Productivity Shell Smoke Test: PASS"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("p16c_tabs_after_ctrl_w=2"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("p16c_menu_invoked=duplicate"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("p16c_shortcut_saved=true"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("p16c_tooltip_clamped_visible=true"),
         "stdout:\n{stdout}"
     );
     assert!(

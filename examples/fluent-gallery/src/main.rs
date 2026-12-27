@@ -28,15 +28,17 @@ use std::process::ExitCode;
 use forge_foundation::{ErrorCode, ForgeError, Result};
 use forge_ui_accessibility::AccessibilityEvent;
 use forge_ui_core::{
-    AccessibleRole, Clipboard, CrossAlign, Easing, Edges, KeyEvent, Length, LiveRegion, Modifiers,
-    Point, ScrollState, TextAlign, TextEditState, UiEvent,
+    AccessibleRole, Clipboard, CrossAlign, Easing, Edges, KeyChord, KeyCode, KeyEvent, Length,
+    LiveRegion, Modifiers, Point, ScrollState, ShortcutRegistry, TextAlign, TextEditState, UiEvent,
 };
 use forge_ui_d2d::{AppContext, FluentApp, FluentWindow, FluentWindowConfig, ViewContext};
 use forge_ui_fluent::{
-    BadgeTone, ButtonVariant, ComboBoxState, ContentDialogDefaultButton, ContentDialogResult,
-    ContentDialogState, DataGridColumn, DataGridRow, DataGridState, FluentSpacing, InfoBarAction,
-    InfoBarSeverity, ListViewState, NavigationItem, NavigationViewState, SortDirection, TextStyle,
-    TextTone, ThemeMode, ToastHostState, VirtualItem, Widget,
+    BadgeTone, ButtonVariant, ComboBoxState, CommandBarItem, CommandBarState,
+    ContentDialogDefaultButton, ContentDialogResult, ContentDialogState, DataGridColumn,
+    DataGridRow, DataGridState, FluentSpacing, InfoBarAction, InfoBarSeverity, ListViewState,
+    MenuFlyoutItem, MenuFlyoutOutcome, MenuFlyoutState, NavigationItem, NavigationViewState,
+    ProgressState, ProgressStatus, SortDirection, TabItem, TabViewState, TextStyle, TextTone,
+    ThemeMode, ToastHostState, TooltipState, TreeViewState, VirtualItem, Widget,
 };
 use forge_windows::{BackdropMaterial, UiaControlKind, WindowVisibility};
 
@@ -74,6 +76,12 @@ const ACTION_BACKDROP_MICA: &str = "backdrop_mica";
 const ACTION_BACKDROP_ACRYLIC: &str = "backdrop_acrylic";
 const ACTION_INCREMENT: &str = "increment";
 const ACTION_RESET: &str = "reset";
+const KEY_COMMAND_BAR: &str = "prod_command_bar";
+const KEY_TAB_VIEW: &str = "prod_tab_view";
+const KEY_TREE_VIEW: &str = "prod_tree_view";
+const KEY_MENU_FLYOUT: &str = "prod_menu_flyout";
+const ACTION_OPEN_FLYOUT: &str = "prod_open_flyout";
+const KEY_TOOLTIP_TARGET: &str = "prod_tooltip_target";
 
 const ANIM_THEME_THUMB: &str = "theme_toggle_thumb";
 const ANIM_PROGRESS: &str = "counter_progress";
@@ -113,15 +121,29 @@ struct FluentGalleryApp {
     toasts: ToastHostState,
     theme_dark: bool,
     last_viewport_width: f32,
+    shortcuts: ShortcutRegistry,
+    last_shortcut: Option<String>,
+    tabs: TabViewState,
+    tree: TreeViewState,
+    command_bar: CommandBarState,
+    context_menu: MenuFlyoutState,
+    progress_det: ProgressState,
+    progress_indet: ProgressState,
+    progress_paused: ProgressState,
+    progress_error: ProgressState,
+    tooltip: TooltipState,
+    next_tab_seq: u32,
 }
 
 impl FluentGalleryApp {
+    #[allow(clippy::too_many_lines)]
     fn new(initial_dark: bool) -> Self {
         let nav = NavigationViewState::new(vec![
             NavigationItem::new("controls", "Controls", "⊞"),
             NavigationItem::new("datagrid", "DataGrid", "▦").badge("25k"),
             NavigationItem::new("overlays", "Overlays & Alerts", "◫"),
             NavigationItem::new("theme", "Theme & Mica", "◐"),
+            NavigationItem::new("productivity", "Productivity", "⌘").badge("16C"),
         ]);
 
         let mut list = ListViewState::new(
@@ -165,6 +187,72 @@ impl FluentGalleryApp {
             .with_closable(true)
             .with_default_button(ContentDialogDefaultButton::Primary);
 
+        let mut shortcuts = ShortcutRegistry::new();
+        let _ = shortcuts.register_global("file.save", KeyChord::ctrl(KeyCode::char('s')), "Save");
+        let _ = shortcuts.register_global(
+            "tabs.close",
+            KeyChord::ctrl(KeyCode::char('w')),
+            "Close Tab",
+        );
+        let _ = shortcuts.register_global("tabs.next", KeyChord::ctrl(KeyCode::Tab), "Next Tab");
+        let _ = shortcuts.register_global(
+            "tabs.prev",
+            KeyChord::ctrl_shift(KeyCode::Tab),
+            "Previous Tab",
+        );
+        let _ = shortcuts.register_global(
+            "cmd.palette",
+            KeyChord::ctrl(KeyCode::char('k')),
+            "Command Palette",
+        );
+        let _ = shortcuts.register_global("run.start", KeyChord::function(5), "Run");
+
+        let tabs = TabViewState::new(vec![
+            TabItem::new("main.rs", "main.rs")
+                .icon("🦀")
+                .closable(false)
+                .tooltip("Application entry point"),
+            TabItem::new("scene.rs", "scene.rs")
+                .icon("◈")
+                .modified(true)
+                .tooltip("Unsaved Fluent 2 scene compiler"),
+            TabItem::new("tree_view.rs", "tree_view.rs").icon("🌲"),
+        ]);
+
+        let mut tree = TreeViewState::new(180.0);
+        let root_ws = tree.add_root("forge-workspace");
+        if let Ok(desktop_dir) = tree.add_child(root_ws, "desktop") {
+            let _ = tree.add_child(desktop_dir, "forge-ui-core");
+            let _ = tree.add_child(desktop_dir, "forge-ui-fluent");
+            let _ = tree.add_child(desktop_dir, "forge-ui-accessibility");
+        }
+        if let Ok(examples_dir) = tree.add_child(root_ws, "examples") {
+            let _ = tree.add_child(examples_dir, "fluent-gallery");
+        }
+        let _ = tree.set_expanded(root_ws, true);
+
+        let command_bar = CommandBarState::new(
+            vec![
+                CommandBarItem::action("new", "New", "+").shortcut("Ctrl+N"),
+                CommandBarItem::action("save", "Save", "S")
+                    .shortcut("Ctrl+S")
+                    .tooltip("Save active document (Ctrl+S)"),
+                CommandBarItem::separator(),
+                CommandBarItem::action("run", "Run", "▶").shortcut("F5"),
+                CommandBarItem::action("deploy", "Deploy", "☁").enabled(false),
+                CommandBarItem::action("format", "Format", "≡").shortcut("Ctrl+Shift+F"),
+            ],
+            vec![CommandBarItem::action("settings", "Settings", "⚙")],
+        );
+
+        let context_menu = MenuFlyoutState::new(vec![
+            MenuFlyoutItem::action("rename", "Rename").shortcut("F2"),
+            MenuFlyoutItem::action("duplicate", "Duplicate").shortcut("Ctrl+D"),
+            MenuFlyoutItem::separator(),
+            MenuFlyoutItem::action("locked", "Locked Action").enabled(false),
+            MenuFlyoutItem::action("inspect", "Inspect UIA"),
+        ]);
+
         Self {
             nav,
             counter: 0,
@@ -182,6 +270,22 @@ impl FluentGalleryApp {
             toasts: ToastHostState::new(),
             theme_dark: initial_dark,
             last_viewport_width: 960.0,
+            shortcuts,
+            last_shortcut: None,
+            tabs,
+            tree,
+            command_bar,
+            context_menu,
+            progress_det: ProgressState::determinate(0.65).with_label("Build Progress"),
+            progress_indet: ProgressState::indeterminate().with_label("Background Sync"),
+            progress_paused: ProgressState::determinate(0.40)
+                .with_status(ProgressStatus::Paused)
+                .with_label("Indexing Paused"),
+            progress_error: ProgressState::determinate(0.85)
+                .with_status(ProgressStatus::Error)
+                .with_label("Upload Error"),
+            tooltip: TooltipState::default(),
+            next_tab_seq: 1,
         }
     }
 
@@ -642,11 +746,80 @@ impl FluentGalleryApp {
         .key(KEY_SCROLL)
     }
 
+    fn build_productivity_page(&self, ctx: &ViewContext<'_>) -> Widget {
+        let active_tab_title = self
+            .tabs
+            .active_tab()
+            .map_or("No open tabs", |t| t.title.as_str());
+        let last_cmd = self
+            .command_bar
+            .last_invoked
+            .as_deref()
+            .or(self.context_menu.last_invoked.as_deref())
+            .unwrap_or("None");
+        let last_key = self.last_shortcut.as_deref().unwrap_or("None");
+
+        Widget::scroll_view(
+            self.scroll,
+            vec![
+                Self::build_header(ctx),
+                Widget::divider(),
+                Widget::command_bar_from_state(&self.command_bar).key(KEY_COMMAND_BAR),
+                Widget::tab_view_from_state(&self.tabs).key(KEY_TAB_VIEW),
+                Widget::card(vec![
+                    Widget::row(vec![
+                        Widget::text("Phase 16C Productivity Shell", TextStyle::Subtitle),
+                        Widget::spacer(),
+                        Widget::badge(format!("Active Tab: {active_tab_title}"), BadgeTone::Accent),
+                        Widget::badge(format!("Command: {last_cmd}"), BadgeTone::Neutral),
+                        Widget::badge(format!("Shortcut: {last_key}"), BadgeTone::Success),
+                    ])
+                    .gap(FluentSpacing::SM),
+                    Widget::row(vec![
+                        Widget::button("Open Context MenuFlyout", ButtonVariant::Standard)
+                            .key(ACTION_OPEN_FLYOUT),
+                        Widget::button("Inspect Tooltip Target (F5)", ButtonVariant::Accent)
+                            .key(KEY_TOOLTIP_TARGET),
+                    ])
+                    .gap(FluentSpacing::SM),
+                ])
+                .gap(FluentSpacing::SM),
+                Widget::card(vec![
+                    Widget::text("Workspace Explorer TreeView", TextStyle::Subtitle),
+                    Widget::tree_view_from_state(&self.tree).key(KEY_TREE_VIEW),
+                ])
+                .gap(FluentSpacing::SM),
+                Widget::card(vec![
+                    Widget::text(
+                        "ProgressBar & ProgressRing (Determinate, Indeterminate, Paused, Error)",
+                        TextStyle::Subtitle,
+                    ),
+                    Widget::progress_bar_from_state(&self.progress_det),
+                    Widget::progress_bar_from_state(&self.progress_indet),
+                    Widget::progress_bar_from_state(&self.progress_paused),
+                    Widget::progress_bar_from_state(&self.progress_error),
+                    Widget::row(vec![
+                        Widget::progress_ring_from_state(&self.progress_det),
+                        Widget::progress_ring_from_state(&self.progress_indet),
+                        Widget::progress_ring_from_state(&self.progress_paused),
+                        Widget::progress_ring_from_state(&self.progress_error),
+                    ])
+                    .gap(FluentSpacing::LG),
+                ])
+                .gap(FluentSpacing::SM),
+            ],
+        )
+        .padding(Edges::all(FluentSpacing::XL))
+        .gap(FluentSpacing::MD)
+        .key(KEY_SCROLL)
+    }
+
     fn active_page_widget(&self, ctx: &ViewContext<'_>) -> Widget {
         match self.nav.selected_id().unwrap_or("controls") {
             "datagrid" => self.build_data_grid_page(ctx),
             "overlays" => self.build_overlays_page(ctx),
             "theme" => self.build_theme_page(ctx),
+            "productivity" => self.build_productivity_page(ctx),
             _ => self.build_controls_page(ctx),
         }
     }
@@ -658,8 +831,14 @@ impl FluentApp for FluentGalleryApp {
             .key(KEY_NAV);
 
         let mut layers = vec![shell];
+        if self.context_menu.is_open() {
+            layers.push(Widget::menu_flyout_from_state(&self.context_menu).key(KEY_MENU_FLYOUT));
+        }
         if !self.toasts.is_empty() {
             layers.push(Widget::toast_host(&self.toasts).key(KEY_TOAST_HOST));
+        }
+        if self.tooltip.is_visible() || self.tooltip.target_key.is_some() {
+            layers.push(Widget::tooltip_overlay(&self.tooltip));
         }
 
         if self.content_dialog.is_visible() {
@@ -704,6 +883,42 @@ impl FluentApp for FluentGalleryApp {
             return;
         }
         if self.toasts.handle_dismiss_action(KEY_TOAST_HOST, action) {
+            return;
+        }
+        if action == format!("{KEY_TAB_VIEW}::add") {
+            let seq = self.next_tab_seq;
+            self.next_tab_seq = self.next_tab_seq.saturating_add(1);
+            let _ = self.tabs.add_tab(TabItem::new(
+                format!("untitled_{seq}"),
+                format!("Untitled-{seq}.rs"),
+            ));
+            return;
+        }
+        if self.tabs.handle_action(KEY_TAB_VIEW, action) {
+            return;
+        }
+        if self.tree.handle_action(KEY_TREE_VIEW, action) {
+            return;
+        }
+        if let Some(cmd_id) =
+            self.command_bar
+                .handle_action(KEY_COMMAND_BAR, action, self.last_viewport_width)
+        {
+            if cmd_id == "save"
+                && let Some(idx) = self.tabs.active_index
+            {
+                let _ = self.tabs.set_modified(idx, false);
+            }
+            return;
+        }
+        if let Some(item_id) = action.strip_prefix(&format!("{KEY_MENU_FLYOUT}::item::")) {
+            if let Some(idx) =
+                self.context_menu.items.iter().position(
+                    |item| matches!(item, MenuFlyoutItem::Action { id, .. } if id == item_id),
+                )
+            {
+                let _ = self.context_menu.invoke_index(idx);
+            }
             return;
         }
         match action {
@@ -800,6 +1015,9 @@ impl FluentApp for FluentGalleryApp {
             }
             ACTION_BACKDROP_MICA => ctx.set_backdrop(BackdropMaterial::Mica),
             ACTION_BACKDROP_ACRYLIC => ctx.set_backdrop(BackdropMaterial::Acrylic),
+            ACTION_OPEN_FLYOUT => {
+                self.context_menu.open_at(Point::new(340.0, 200.0));
+            }
             _ => {}
         }
     }
@@ -918,6 +1136,10 @@ impl FluentApp for FluentGalleryApp {
             self.data_grid.handle_key(event)
         } else if key == KEY_COMBO_BOX {
             self.combo.handle_key(event)
+        } else if key == KEY_TREE_VIEW {
+            self.tree.handle_key(event)
+        } else if key.starts_with(KEY_TAB_VIEW) {
+            self.tabs.handle_key(event)
         } else if key.starts_with(KEY_NAV) {
             self.nav.handle_key(event)
         } else {
@@ -926,6 +1148,35 @@ impl FluentApp for FluentGalleryApp {
     }
 
     fn on_global_key(&mut self, event: KeyEvent, _ctx: &mut AppContext) -> bool {
+        if self.context_menu.is_open() {
+            return !matches!(
+                self.context_menu.handle_key(event),
+                MenuFlyoutOutcome::Ignored
+            );
+        }
+        if self.command_bar.overflow_open {
+            return !matches!(
+                self.command_bar
+                    .handle_overflow_key(event, self.last_viewport_width),
+                MenuFlyoutOutcome::Ignored
+            );
+        }
+        if let Some(binding) = self.shortcuts.match_key_event(event, &["productivity"]) {
+            let cmd = binding.id.as_str().to_owned();
+            self.last_shortcut = Some(cmd.clone());
+            match cmd.as_str() {
+                "tabs.next" => return self.tabs.select_next(),
+                "tabs.prev" => return self.tabs.select_prev(),
+                "tabs.close" => return self.tabs.close_active_tab().is_some(),
+                "file.save" => {
+                    if let Some(idx) = self.tabs.active_index {
+                        return self.tabs.set_modified(idx, false);
+                    }
+                    return true;
+                }
+                _ => return true,
+            }
+        }
         if let KeyEvent::Left(mods) = event
             && mods.alt
             && !self.content_dialog.is_open()
@@ -937,6 +1188,15 @@ impl FluentApp for FluentGalleryApp {
     }
 
     fn on_escape(&mut self, _ctx: &mut AppContext) -> bool {
+        if self.context_menu.close() {
+            return true;
+        }
+        if self.command_bar.close_overflow() {
+            return true;
+        }
+        if self.tooltip.is_visible() {
+            self.tooltip.hide_immediate();
+        }
         if self.content_dialog.handle_escape().is_some() {
             return true;
         }
@@ -953,6 +1213,15 @@ impl FluentApp for FluentGalleryApp {
 
     fn on_tick(&mut self, dt_ms: f32, _ctx: &mut AppContext) -> bool {
         let mut changed = false;
+        let dt_secs = dt_ms / 1000.0;
+        let prev_phase = self.progress_indet.phase;
+        let next_phase = self.progress_indet.advance(dt_secs);
+        if (next_phase - prev_phase).abs() > f32::EPSILON {
+            changed = true;
+        }
+        if self.tooltip.advance(dt_secs) {
+            changed = true;
+        }
         if self.content_dialog.is_visible() {
             let before = self.content_dialog.opacity();
             let after = self.content_dialog.advance(dt_ms);
@@ -1466,6 +1735,147 @@ fn verify_phase_14b_advanced_controls(
     })
 }
 
+struct Phase16cCheckReport {
+    tab_count_after_ctrl_w: usize,
+    tree_visible_rows: usize,
+    menu_invoked: String,
+    shortcut_saved: bool,
+    tooltip_clamped_visible: bool,
+}
+
+#[allow(clippy::too_many_lines)]
+fn verify_phase_16c_productivity_shell(
+    window: &mut FluentWindow<FluentGalleryApp>,
+) -> Result<Phase16cCheckReport> {
+    // Switch to the Phase 16C Productivity page (item::4).
+    let nav_prod_rect = require_rect(window, &format!("{KEY_NAV}::item::4"))?;
+    let _ = window.simulate_pointer_click(nav_prod_rect.center())?;
+    if window.app().nav.selected_id() != Some("productivity") {
+        return Err(ForgeError::new(
+            ErrorCode::INTERNAL_INVARIANT,
+            "NavigationView click did not switch to 'productivity' page",
+        ));
+    }
+    window.accessibility().verify_tree_integrity()?;
+    let report = window.accessibility().inspect();
+    for role in [
+        AccessibleRole::Tab,
+        AccessibleRole::TabItem,
+        AccessibleRole::Tree,
+        AccessibleRole::TreeItem,
+        AccessibleRole::MenuBar,
+        AccessibleRole::MenuItem,
+        AccessibleRole::ProgressBar,
+    ] {
+        if !report.has_role(role) {
+            return Err(ForgeError::new(
+                ErrorCode::INTERNAL_INVARIANT,
+                format!("Phase 16C productivity page missing UIA role {role:?}"),
+            ));
+        }
+    }
+
+    // ShortcutRegistry: Ctrl+Tab advances active tab to dirty "scene.rs", Ctrl+S clears dirty dot,
+    // Ctrl+W closes active closable tab.
+    let _ = window.simulate_key(KeyEvent::Shortcut(KeyChord::ctrl(KeyCode::Tab)))?;
+    let _ = window.simulate_key(KeyEvent::Shortcut(KeyChord::ctrl(KeyCode::char('s'))))?;
+    let shortcut_saved = window
+        .app()
+        .tabs
+        .active_tab()
+        .is_some_and(|t| t.id == "scene.rs" && !t.modified);
+    if !shortcut_saved {
+        return Err(ForgeError::new(
+            ErrorCode::INTERNAL_INVARIANT,
+            "Ctrl+Tab + Ctrl+S did not clear dirty-dot indicator on scene.rs tab",
+        ));
+    }
+    let _ = window.simulate_key(KeyEvent::Shortcut(KeyChord::ctrl(KeyCode::char('w'))))?;
+    let tab_count_after_ctrl_w = window.app().tabs.len();
+    if tab_count_after_ctrl_w != 2 {
+        return Err(ForgeError::new(
+            ErrorCode::INTERNAL_INVARIANT,
+            format!("expected 2 tabs after Ctrl+W, got {tab_count_after_ctrl_w}"),
+        ));
+    }
+
+    // TreeView: expand desktop node and confirm visible_rows updates cleanly.
+    let desktop_id = window
+        .app()
+        .tree
+        .visible_rows()
+        .get(1)
+        .map(|r| r.id)
+        .ok_or_else(|| {
+            ForgeError::new(
+                ErrorCode::INTERNAL_INVARIANT,
+                "expected 'desktop' child row in TreeView",
+            )
+        })?;
+    let _ = window.app_mut().tree.set_expanded(desktop_id, true);
+    let _ = window.render_frame()?;
+    window.accessibility().verify_tree_integrity()?;
+    let tree_visible_rows = window.app().tree.visible_rows().len();
+    if tree_visible_rows < 5 {
+        return Err(ForgeError::new(
+            ErrorCode::INTERNAL_INVARIANT,
+            format!("expected >= 5 visible TreeView rows after expand, got {tree_visible_rows}"),
+        ));
+    }
+
+    // MenuFlyout: open via button, Down skips separator+disabled -> Enter invokes "duplicate".
+    let flyout_btn = require_rect(window, ACTION_OPEN_FLYOUT)?;
+    let _ = window.simulate_pointer_click(flyout_btn.center())?;
+    let _ = window.simulate_key(KeyEvent::Down(Modifiers::NONE))?;
+    let _ = window.simulate_key(KeyEvent::Enter)?;
+    let menu_invoked = window
+        .app()
+        .context_menu
+        .last_invoked
+        .clone()
+        .unwrap_or_default();
+    if menu_invoked != "duplicate" {
+        return Err(ForgeError::new(
+            ErrorCode::INTERNAL_INVARIANT,
+            format!("expected MenuFlyout invoke 'duplicate', got '{menu_invoked}'"),
+        ));
+    }
+
+    // Tooltip: trigger hover near target, advance deterministic clock 500ms -> visible & clamped.
+    let target_rect = require_rect(window, KEY_TOOLTIP_TARGET)?;
+    window.app_mut().tooltip.on_hover_enter(
+        "Run workspace diagnostics (F5)",
+        target_rect,
+        Some(String::from(KEY_TOOLTIP_TARGET)),
+    );
+    let _ = window.advance_animations(500.0)?;
+    window.accessibility().verify_tree_integrity()?;
+    let tooltip_clamped_visible = window.app().tooltip.is_visible()
+        && window
+            .accessibility()
+            .inspect()
+            .has_role(AccessibleRole::Tooltip);
+    if !tooltip_clamped_visible {
+        return Err(ForgeError::new(
+            ErrorCode::INTERNAL_INVARIANT,
+            "Tooltip did not become visible with UIA Tooltip role after 500ms clock step",
+        ));
+    }
+    window.app_mut().tooltip.on_hover_leave();
+    let _ = window.advance_animations(250.0)?;
+
+    // Navigate back to controls cleanly.
+    let _ = window.simulate_key(KeyEvent::Left(Modifiers::ALT))?;
+
+    Ok(Phase16cCheckReport {
+        tab_count_after_ctrl_w,
+        tree_visible_rows,
+        menu_invoked,
+        shortcut_saved,
+        tooltip_clamped_visible,
+    })
+}
+
 fn verify_toggle_and_thumb_animation(
     window: &mut FluentWindow<FluentGalleryApp>,
     initial_theme: ThemeMode,
@@ -1518,6 +1928,7 @@ struct SmokeReport<'a> {
     counter_before: u32,
     list_report: &'a VirtualListCheckReport,
     p14b_report: &'a Phase14bCheckReport,
+    p16c_report: &'a Phase16cCheckReport,
 }
 
 fn print_smoke_report(r: &SmokeReport<'_>) {
@@ -1527,6 +1938,7 @@ fn print_smoke_report(r: &SmokeReport<'_>) {
 
     println!("FORGE Phase 9C Fluent Gallery Smoke Test: PASS");
     println!("FORGE Phase 14B Advanced Fluent Controls Smoke Test: PASS");
+    println!("FORGE Phase 16C Productivity Shell Smoke Test: PASS");
     println!("os_version={}", env.version());
     println!("windows_11={}", env.is_windows_11());
     println!("window_dpi={}", r.dpi.dpi());
@@ -1602,6 +2014,17 @@ fn print_smoke_report(r: &SmokeReport<'_>) {
         r.p14b_report.toast_expired_deterministically
     );
     println!("nav_back_restored={}", r.p14b_report.nav_back_restored);
+    println!(
+        "p16c_tabs_after_ctrl_w={}",
+        r.p16c_report.tab_count_after_ctrl_w
+    );
+    println!("p16c_tree_visible_rows={}", r.p16c_report.tree_visible_rows);
+    println!("p16c_menu_invoked={}", r.p16c_report.menu_invoked);
+    println!("p16c_shortcut_saved={}", r.p16c_report.shortcut_saved);
+    println!(
+        "p16c_tooltip_clamped_visible={}",
+        r.p16c_report.tooltip_clamped_visible
+    );
     println!("resized_client={}x{}", r.resized.width, r.resized.height);
     println!("frames_rendered={}", r.final_frame.frames_rendered);
 }
@@ -1647,6 +2070,7 @@ fn run_smoke_test(mut window: FluentWindow<FluentGalleryApp>) -> Result<()> {
     let prog_steps = verify_modal_and_increment(&mut window, counter_before)?;
     let list_report = verify_virtualized_list_10k(&mut window)?;
     let p14b_report = verify_phase_14b_advanced_controls(&mut window)?;
+    let productivity_report = verify_phase_16c_productivity_shell(&mut window)?;
 
     let checked_announcements = window
         .accessibility()
@@ -1678,6 +2102,7 @@ fn run_smoke_test(mut window: FluentWindow<FluentGalleryApp>) -> Result<()> {
         counter_before,
         list_report: &list_report,
         p14b_report: &p14b_report,
+        p16c_report: &productivity_report,
     });
 
     drop(window);
@@ -1792,7 +2217,7 @@ mod tests {
         };
         let mut app = FluentGalleryApp::new(true);
 
-        let page_ids = ["controls", "datagrid", "overlays", "theme"];
+        let page_ids = ["controls", "datagrid", "overlays", "theme", "productivity"];
         for (idx, page_id) in page_ids.iter().enumerate() {
             let _ = app.nav.select_index(idx);
             assert_eq!(app.nav.selected_id(), Some(*page_id));
@@ -1823,6 +2248,14 @@ mod tests {
             if *page_id == "overlays" {
                 assert!(scene.accessibility.has_role(AccessibleRole::ComboBox));
                 assert!(scene.accessibility.has_role(AccessibleRole::Alert));
+            }
+            if *page_id == "productivity" {
+                assert!(scene.accessibility.has_role(AccessibleRole::Tab));
+                assert!(scene.accessibility.has_role(AccessibleRole::TabItem));
+                assert!(scene.accessibility.has_role(AccessibleRole::Tree));
+                assert!(scene.accessibility.has_role(AccessibleRole::TreeItem));
+                assert!(scene.accessibility.has_role(AccessibleRole::MenuBar));
+                assert!(scene.accessibility.has_role(AccessibleRole::ProgressBar));
             }
             if let Some(m) = scene.navigation_view_by_key(KEY_NAV) {
                 assert_eq!(m.mode, NavigationPaneMode::Expanded);

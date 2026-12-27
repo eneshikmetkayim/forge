@@ -3,8 +3,8 @@
 
 use forge_foundation::Result;
 use forge_ui_core::{
-    Clipboard, Color, DpiScale, DrawCommand, EstimatedTextMeasurer, KeyEvent, Modifiers, Point,
-    Size, TextAlign, TextMeasurer, TextStyleId,
+    Clipboard, Color, DpiScale, DrawCommand, EstimatedTextMeasurer, KeyChord, KeyCode, KeyEvent,
+    Modifiers, Point, Size, TextAlign, TextMeasurer, TextStyleId,
 };
 use forge_ui_fluent::{FluentTheme, TextStyle, ThemeMode};
 use forge_windows::{
@@ -114,7 +114,9 @@ pub const fn translate_key(key: Win32Key, win_modifiers: Win32Modifiers) -> Opti
         Win32Key::Home => Some(KeyEvent::Home(mods)),
         Win32Key::End => Some(KeyEvent::End(mods)),
         Win32Key::Tab => {
-            if mods.shift {
+            if mods.ctrl {
+                Some(KeyEvent::Shortcut(KeyChord::new(mods, KeyCode::Tab)))
+            } else if mods.shift {
                 Some(KeyEvent::BackTab)
             } else {
                 Some(KeyEvent::Tab)
@@ -123,9 +125,30 @@ pub const fn translate_key(key: Win32Key, win_modifiers: Win32Modifiers) -> Opti
         Win32Key::Enter => Some(KeyEvent::Enter),
         Win32Key::Space => Some(KeyEvent::Space),
         Win32Key::Escape => Some(KeyEvent::Escape),
-        Win32Key::CharKey(letter) => KeyEvent::from_ctrl_shortcut(letter, mods),
+        Win32Key::CharKey(letter) => {
+            if mods.ctrl
+                && !mods.alt
+                && !mods.shift
+                && let Some(clip) = KeyEvent::from_ctrl_shortcut(letter, mods)
+            {
+                return Some(clip);
+            }
+            if mods.ctrl || mods.alt {
+                Some(KeyEvent::Shortcut(KeyChord::new(
+                    mods,
+                    KeyCode::char(letter),
+                )))
+            } else {
+                None
+            }
+        }
         Win32Key::Other(0x21) => Some(KeyEvent::PageUp(mods)),
         Win32Key::Other(0x22) => Some(KeyEvent::PageDown(mods)),
+        Win32Key::Other(vk @ 0x70..=0x87) => {
+            #[allow(clippy::cast_possible_truncation)]
+            let f_num = (vk - 0x6F) as u8;
+            Some(KeyEvent::Shortcut(KeyChord::new(mods, KeyCode::F(f_num))))
+        }
         Win32Key::Other(_) => None,
     }
 }

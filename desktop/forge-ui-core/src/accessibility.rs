@@ -66,6 +66,22 @@ pub enum AccessibleRole {
     ComboBox,
     /// Live-region status banner or toast alert (`InfoBar` / `ToastHost`).
     Alert,
+    /// Tab strip container (`TabView`).
+    Tab,
+    /// Individual selectable tab within a [`Self::Tab`] strip (`TabView`).
+    TabItem,
+    /// Hierarchical collapsible tree container (`TreeView`).
+    Tree,
+    /// Individual hierarchical node within a [`Self::Tree`] (`TreeView`).
+    TreeItem,
+    /// Top toolbar or menu bar container (`CommandBar`).
+    MenuBar,
+    /// Popup or overflow menu container (`MenuFlyout`).
+    Menu,
+    /// Actionable menu item within a [`Self::MenuBar`] or [`Self::Menu`].
+    MenuItem,
+    /// Floating tooltip surface (`Tooltip`).
+    Tooltip,
 }
 
 /// A single node in an OS-independent [`AccessibilityTree`].
@@ -113,6 +129,21 @@ pub struct AccessibleNode {
     /// Optional total logical column count for [`AccessibleRole::Table`].
     #[serde(default)]
     pub col_count: Option<usize>,
+    /// Optional 1-based hierarchical depth/level for [`AccessibleRole::TreeItem`] (`UIA Level`).
+    #[serde(default)]
+    pub tree_level: Option<usize>,
+    /// Optional minimum range value for [`AccessibleRole::ProgressBar`] (`UIA RangeValue::Minimum`).
+    #[serde(default)]
+    pub range_min: Option<f64>,
+    /// Optional maximum range value for [`AccessibleRole::ProgressBar`] (`UIA RangeValue::Maximum`).
+    #[serde(default)]
+    pub range_max: Option<f64>,
+    /// Optional current range value for [`AccessibleRole::ProgressBar`] (`UIA RangeValue::Value`).
+    #[serde(default)]
+    pub range_value: Option<f64>,
+    /// Optional assistive help text / tooltip description (`UIA HelpText`).
+    #[serde(default)]
+    pub help_text: Option<String>,
     /// Ordered child [`NodeId`]s in visual/semantic hierarchy order.
     pub children: Vec<NodeId>,
 }
@@ -139,6 +170,11 @@ impl AccessibleNode {
             col_index: None,
             row_count: None,
             col_count: None,
+            tree_level: None,
+            range_min: None,
+            range_max: None,
+            range_value: None,
+            help_text: None,
             children: Vec::new(),
         }
     }

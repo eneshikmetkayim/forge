@@ -355,7 +355,8 @@ impl TextEditState {
             | KeyEvent::BackTab
             | KeyEvent::Enter
             | KeyEvent::Space
-            | KeyEvent::Escape => false,
+            | KeyEvent::Escape
+            | KeyEvent::Shortcut(_) => false,
         }
     }
 }
