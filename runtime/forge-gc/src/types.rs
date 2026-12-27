@@ -1,6 +1,8 @@
 //! Core managed value, handle, and heap object definitions for `forge-gc`.
 
 use core::fmt;
+use std::collections::VecDeque;
+use std::time::Instant;
 
 /// Runtime type identifier assigned by `forge-cts` (with reserved well-known built-in IDs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -213,8 +215,58 @@ impl TypeId {
     pub const STRING_SPLIT_OPTIONS: Self = Self(102);
     /// Built-in runtime type identifier for `System.MidpointRounding`.
     pub const MIDPOINT_ROUNDING: Self = Self(103);
+    /// Built-in runtime type identifier for open generic `System.Collections.Generic.HashSet<T>`.
+    pub const HASH_SET: Self = Self(104);
+    /// Built-in runtime type identifier for open generic `System.Collections.Generic.HashSet<T>.Enumerator`.
+    pub const HASH_SET_ENUMERATOR: Self = Self(105);
+    /// Built-in runtime type identifier for open generic `System.Collections.Generic.Queue<T>`.
+    pub const QUEUE: Self = Self(106);
+    /// Built-in runtime type identifier for open generic `System.Collections.Generic.Queue<T>.Enumerator`.
+    pub const QUEUE_ENUMERATOR: Self = Self(107);
+    /// Built-in runtime type identifier for open generic `System.Collections.Generic.Stack<T>`.
+    pub const STACK: Self = Self(108);
+    /// Built-in runtime type identifier for open generic `System.Collections.Generic.Stack<T>.Enumerator`.
+    pub const STACK_ENUMERATOR: Self = Self(109);
+    /// Built-in runtime type identifier for open generic `System.Collections.Concurrent.ConcurrentDictionary<TKey, TValue>`.
+    pub const CONCURRENT_DICTIONARY: Self = Self(110);
+    /// Built-in runtime type identifier for `System.Text.Encoding`.
+    pub const ENCODING: Self = Self(111);
+    /// Built-in runtime type identifier for `System.IO.Stream`.
+    pub const STREAM: Self = Self(112);
+    /// Built-in runtime type identifier for `System.IO.MemoryStream`.
+    pub const MEMORY_STREAM: Self = Self(113);
+    /// Built-in runtime type identifier for `System.IO.TextReader`.
+    pub const TEXT_READER: Self = Self(114);
+    /// Built-in runtime type identifier for `System.IO.StreamReader`.
+    pub const STREAM_READER: Self = Self(115);
+    /// Built-in runtime type identifier for `System.IO.TextWriter`.
+    pub const TEXT_WRITER: Self = Self(116);
+    /// Built-in runtime type identifier for `System.IO.StreamWriter`.
+    pub const STREAM_WRITER: Self = Self(117);
+    /// Built-in runtime type identifier for `System.IO.SeekOrigin`.
+    pub const SEEK_ORIGIN: Self = Self(118);
+    /// Built-in runtime type identifier for `System.Diagnostics.Stopwatch`.
+    pub const STOPWATCH: Self = Self(119);
+    /// Built-in runtime type identifier for `System.Text.RegularExpressions.Regex`.
+    pub const REGEX: Self = Self(120);
+    /// Built-in runtime type identifier for `System.Text.RegularExpressions.RegexOptions`.
+    pub const REGEX_OPTIONS: Self = Self(121);
+    /// Built-in runtime type identifier for `System.Text.RegularExpressions.Match`.
+    pub const REGEX_MATCH: Self = Self(122);
+    /// Built-in runtime type identifier for `System.Text.RegularExpressions.Group`.
+    pub const REGEX_GROUP: Self = Self(123);
+    /// Built-in runtime type identifier for `System.Text.RegularExpressions.Capture`.
+    pub const REGEX_CAPTURE: Self = Self(124);
+    /// Built-in runtime type identifier for `System.Text.RegularExpressions.GroupCollection`.
+    pub const REGEX_GROUP_COLLECTION: Self = Self(125);
+    /// Built-in runtime type identifier for `System.Text.RegularExpressions.MatchCollection`.
+    pub const REGEX_MATCH_COLLECTION: Self = Self(126);
+    /// Built-in runtime type identifier for `System.Text.RegularExpressions.RegexParseException`.
+    pub const REGEX_PARSE_EXCEPTION: Self = Self(127);
+    /// Built-in runtime type identifier for `System.ObjectDisposedException`.
+    pub const OBJECT_DISPOSED_EXCEPTION: Self = Self(128);
     /// First runtime type identifier allocated for user-defined assembly `TypeDef` rows.
-    pub const FIRST_USER_TYPE_ID: u32 = 104;
+    pub const FIRST_USER_TYPE_ID: u32 = 129;
 
     /// Constructs a [`TypeId`] from a raw non-zero numeric identifier.
     pub const fn from_raw(raw: u32) -> Self {
@@ -453,6 +505,46 @@ pub enum TaskState {
     Completed,
     /// Task faulted with an unhandled managed exception.
     Faulted,
+}
+
+/// Character encoding kind represented by `System.Text.Encoding`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EncodingKind {
+    /// `System.Text.Encoding.UTF8` (UTF-8 without BOM by default).
+    Utf8,
+    /// `System.Text.Encoding.ASCII` (7-bit US-ASCII with `'?'` fallback).
+    Ascii,
+}
+
+/// Backing destination for a managed `System.IO.StreamWriter`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamWriterTarget {
+    /// Writes into a GC-managed `System.IO.MemoryStream`.
+    MemoryStream {
+        /// Target `MemoryStream` handle (traced by GC).
+        stream: GcRef,
+        /// Whether `Dispose()` leaves the underlying stream open.
+        leave_open: bool,
+    },
+    /// Writes into an OS file at `path`.
+    FilePath {
+        /// Destination filesystem path.
+        path: String,
+    },
+}
+
+/// Captured group data stored inside a `System.Text.RegularExpressions.Match` or
+/// `GroupCollection`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegexGroupData {
+    /// Whether this capturing group participated in the match.
+    pub success: bool,
+    /// Captured substring (`""` when `!success`).
+    pub value: String,
+    /// Starting UTF-16 code unit offset in the input string (`0` when `!success`).
+    pub index: usize,
+    /// Length in UTF-16 code units (`0` when `!success`).
+    pub length: usize,
 }
 
 /// Safe, GC-rooted backing storage for `System.Span<T>` and `System.ReadOnlySpan<T>`.
@@ -762,6 +854,26 @@ pub enum EnumeratorKind {
     },
     /// `Enumerable.Empty<T>()` enumerator.
     Empty,
+    /// Snapshot enumerator over materialized items (used for `GroupCollection` and safe snapshots).
+    Snapshot {
+        /// Snapshot items traced by GC.
+        items: Vec<ManagedValue>,
+        /// Next element index to read.
+        index: usize,
+        /// Most recently read item.
+        current: ManagedValue,
+    },
+    /// Snapshot enumerator yielding `KeyValuePair<K, V>` entries (used by `ConcurrentDictionary<K, V>`).
+    SnapshotKvp {
+        /// Snapshot `(key, value)` entries traced by GC.
+        entries: Vec<(ManagedValue, ManagedValue)>,
+        /// Closed `KeyValuePair<K, V>` runtime [`TypeId`].
+        kvp_type_id: TypeId,
+        /// Next entry index to read.
+        index: usize,
+        /// Most recently allocated `KeyValuePair<K, V>` instance.
+        current: ManagedValue,
+    },
     /// Deferred `System.Linq.Enumerable` operator enumerator.
     LinqOperator(Box<LinqEnumeratorState>),
 }
@@ -953,6 +1065,146 @@ pub enum HeapObject {
         /// Accumulated interpolated text buffer.
         buffer: String,
     },
+    /// Managed `System.Collections.Generic.HashSet<T>` instance whose elements are precisely
+    /// traced by [`crate::GcHeap`].
+    HashSet {
+        /// Concrete closed generic [`TypeId`] of this `HashSet<T>` instantiation.
+        type_id: TypeId,
+        /// Element classification of items stored in this set.
+        element_kind: ArrayElementKind,
+        /// Deduplicated insertion-ordered items traced during GC mark traversal.
+        items: Vec<ManagedValue>,
+    },
+    /// Managed FIFO `System.Collections.Generic.Queue<T>` instance whose elements are
+    /// precisely traced by [`crate::GcHeap`].
+    Queue {
+        /// Concrete closed generic [`TypeId`] of this `Queue<T>` instantiation.
+        type_id: TypeId,
+        /// Element classification of items stored in this queue.
+        element_kind: ArrayElementKind,
+        /// FIFO element storage traced during GC mark traversal.
+        items: VecDeque<ManagedValue>,
+    },
+    /// Managed LIFO `System.Collections.Generic.Stack<T>` instance whose elements are
+    /// precisely traced by [`crate::GcHeap`].
+    Stack {
+        /// Concrete closed generic [`TypeId`] of this `Stack<T>` instantiation.
+        type_id: TypeId,
+        /// Element classification of items stored in this stack.
+        element_kind: ArrayElementKind,
+        /// LIFO element storage (top of stack at the back) traced during GC mark traversal.
+        items: Vec<ManagedValue>,
+    },
+    /// Managed thread-safe `System.Collections.Concurrent.ConcurrentDictionary<TKey, TValue>`
+    /// instance whose keys and values are precisely traced by [`crate::GcHeap`], with
+    /// per-entry monotonic version counters supporting lock-free CAS `AddOrUpdate` retries.
+    ConcurrentDictionary {
+        /// Concrete closed generic [`TypeId`] of this `ConcurrentDictionary<K, V>`.
+        type_id: TypeId,
+        /// `(key, value, version)` entries traced during GC mark traversal.
+        entries: Vec<(ManagedValue, ManagedValue, u64)>,
+        /// Next monotonic entry version tag.
+        next_version: u64,
+    },
+    /// Managed `System.Text.Encoding` instance (`Encoding.UTF8` / `Encoding.ASCII`).
+    Encoding {
+        /// Concrete character encoding variant.
+        kind: EncodingKind,
+    },
+    /// Managed `System.IO.MemoryStream` instance backed by a growable byte buffer.
+    MemoryStream {
+        /// Raw byte payload.
+        buffer: Vec<u8>,
+        /// Current stream read/write cursor.
+        position: usize,
+        /// Whether writes are permitted (true for `new MemoryStream()` and `new MemoryStream(byte[])`).
+        writable: bool,
+        /// Whether `Dispose()` / `Close()` has been invoked.
+        closed: bool,
+    },
+    /// Managed `System.IO.StreamWriter` instance targeting a `MemoryStream` or file path.
+    StreamWriter {
+        /// Destination stream or filesystem path.
+        target: StreamWriterTarget,
+        /// Character encoding used to serialize written text.
+        encoding: EncodingKind,
+        /// Buffered encoded bytes awaiting `Flush()` or `Dispose()`.
+        buffer: Vec<u8>,
+        /// Whether `Dispose()` / `Close()` has been invoked.
+        closed: bool,
+    },
+    /// Managed `System.IO.StreamReader` instance reading from a `MemoryStream` or file path.
+    StreamReader {
+        /// Optional backing `MemoryStream` handle (traced by GC).
+        stream: Option<GcRef>,
+        /// Whether `Dispose()` leaves the underlying stream open.
+        leave_open: bool,
+        /// Character encoding used to decode bytes.
+        encoding: EncodingKind,
+        /// Buffered decoded byte storage.
+        buffer: Vec<u8>,
+        /// Current byte read cursor within `buffer`.
+        byte_pos: usize,
+        /// Whether leading UTF-8 BOM detection has already run.
+        bom_checked: bool,
+        /// Whether `Dispose()` / `Close()` has been invoked.
+        closed: bool,
+    },
+    /// Managed `System.Diagnostics.Stopwatch` high-resolution monotonic timer.
+    Stopwatch {
+        /// Accumulated elapsed ticks in `Stopwatch.Frequency` (`10_000_000` ticks/sec).
+        elapsed_ticks: i64,
+        /// Start instant when `IsRunning == true`.
+        started_at: Option<Instant>,
+    },
+    /// Managed `System.Text.RegularExpressions.Regex` compiled pattern descriptor.
+    Regex {
+        /// Regular expression pattern text.
+        pattern: String,
+        /// Bitmask of `System.Text.RegularExpressions.RegexOptions`.
+        options: i32,
+    },
+    /// Managed `System.Text.RegularExpressions.Match` result object.
+    RegexMatch {
+        /// Whether the match succeeded.
+        success: bool,
+        /// Original input text (used for `NextMatch()`).
+        input: String,
+        /// Starting UTF-16 code unit offset of the match.
+        index: usize,
+        /// Length of the match in UTF-16 code units.
+        length: usize,
+        /// Capturing groups (`groups[0]` is the full match).
+        groups: Vec<RegexGroupData>,
+        /// Next character index in `input` for `NextMatch()`.
+        next_char_index: usize,
+        /// Pattern used to produce this match (for `NextMatch()`).
+        pattern: String,
+        /// `RegexOptions` bitmask used to produce this match (for `NextMatch()`).
+        options: i32,
+    },
+    /// Managed `System.Text.RegularExpressions.Group` object.
+    RegexGroup {
+        /// Whether the group matched.
+        success: bool,
+        /// Captured text.
+        value: String,
+        /// Starting UTF-16 code unit offset.
+        index: usize,
+        /// Length in UTF-16 code units.
+        length: usize,
+    },
+    /// Managed `System.Text.RegularExpressions.GroupCollection` object.
+    RegexGroupCollection {
+        /// Ordered capturing groups (`0..count`).
+        groups: Vec<RegexGroupData>,
+    },
+    /// Managed `System.Text.RegularExpressions.MatchCollection` object whose match handles
+    /// are traced by [`crate::GcHeap`].
+    RegexMatchCollection {
+        /// Ordered `RegexMatch` object references traced by GC.
+        matches: Vec<GcRef>,
+    },
 }
 
 impl HeapObject {
@@ -965,6 +1217,10 @@ impl HeapObject {
             | Self::Delegate { type_id, .. }
             | Self::List { type_id, .. }
             | Self::Dictionary { type_id, .. }
+            | Self::HashSet { type_id, .. }
+            | Self::Queue { type_id, .. }
+            | Self::Stack { type_id, .. }
+            | Self::ConcurrentDictionary { type_id, .. }
             | Self::Task { type_id, .. }
             | Self::Span { type_id, .. }
             | Self::Enumerator { type_id, .. }
@@ -983,6 +1239,16 @@ impl HeapObject {
             Self::TimeSpan { .. } => TypeId::TIME_SPAN,
             Self::Guid { .. } => TypeId::GUID,
             Self::InterpolatedStringHandler { .. } => TypeId::DEFAULT_INTERPOLATED_STRING_HANDLER,
+            Self::Encoding { .. } => TypeId::ENCODING,
+            Self::MemoryStream { .. } => TypeId::MEMORY_STREAM,
+            Self::StreamWriter { .. } => TypeId::STREAM_WRITER,
+            Self::StreamReader { .. } => TypeId::STREAM_READER,
+            Self::Stopwatch { .. } => TypeId::STOPWATCH,
+            Self::Regex { .. } => TypeId::REGEX,
+            Self::RegexMatch { .. } => TypeId::REGEX_MATCH,
+            Self::RegexGroup { .. } => TypeId::REGEX_GROUP,
+            Self::RegexGroupCollection { .. } => TypeId::REGEX_GROUP_COLLECTION,
+            Self::RegexMatchCollection { .. } => TypeId::REGEX_MATCH_COLLECTION,
         }
     }
 }

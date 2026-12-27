@@ -1,11 +1,15 @@
 //! Non-moving mark-sweep managed heap implementation with generational handles,
 //! precise reference tracing, and deterministic collection statistics.
 
+use std::collections::VecDeque;
+use std::time::Instant;
+
 use forge_foundation::{ForgeError, Result};
 
 use crate::types::{
-    ArrayElementKind, EnumeratorKind, GcRef, HeapObject, LinqEnumeratorState, LinqSequenceKind,
-    ManagedValue, MethodHandle, SpanBacking, TaskState, TypeId,
+    ArrayElementKind, EncodingKind, EnumeratorKind, GcRef, HeapObject, LinqEnumeratorState,
+    LinqSequenceKind, ManagedValue, MethodHandle, RegexGroupData, SpanBacking, StreamWriterTarget,
+    TaskState, TypeId,
 };
 
 /// Default maximum number of live objects allowed in [`GcHeap`].
@@ -1107,6 +1111,506 @@ impl GcHeap {
         }
     }
 
+    /// Allocates a managed `System.Collections.Generic.HashSet<T>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_hash_set(
+        &mut self,
+        type_id: TypeId,
+        element_kind: ArrayElementKind,
+        capacity: usize,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::HashSet {
+            type_id,
+            element_kind,
+            items: Vec::with_capacity(capacity.min(65_536)),
+        })
+    }
+
+    /// Returns `(type_id, element_kind, count)` for the `HashSet<T>` referenced by `r`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or not a [`HeapObject::HashSet`].
+    pub fn hash_set_info(&self, r: GcRef) -> Result<(TypeId, ArrayElementKind, usize)> {
+        match self.get(r)? {
+            HeapObject::HashSet {
+                type_id,
+                element_kind,
+                items,
+            } => Ok((*type_id, *element_kind, items.len())),
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a System.Collections.Generic.HashSet<T>"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Returns shared access to `(element_kind, items)` for the `HashSet<T>` referenced by `r`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or not a [`HeapObject::HashSet`].
+    pub fn hash_set_items(&self, r: GcRef) -> Result<(ArrayElementKind, &[ManagedValue])> {
+        match self.get(r)? {
+            HeapObject::HashSet {
+                element_kind,
+                items,
+                ..
+            } => Ok((*element_kind, items.as_slice())),
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a System.Collections.Generic.HashSet<T>"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Returns mutable access to `(element_kind, items)` for the `HashSet<T>` referenced by `r`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or not a [`HeapObject::HashSet`].
+    pub fn hash_set_items_mut(
+        &mut self,
+        r: GcRef,
+    ) -> Result<(ArrayElementKind, &mut Vec<ManagedValue>)> {
+        match self.get_mut(r)? {
+            HeapObject::HashSet {
+                element_kind,
+                items,
+                ..
+            } => Ok((*element_kind, items)),
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a System.Collections.Generic.HashSet<T>"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Allocates a managed `System.Collections.Generic.Queue<T>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_queue(
+        &mut self,
+        type_id: TypeId,
+        element_kind: ArrayElementKind,
+        capacity: usize,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::Queue {
+            type_id,
+            element_kind,
+            items: VecDeque::with_capacity(capacity.min(65_536)),
+        })
+    }
+
+    /// Returns `(type_id, element_kind, count)` for the `Queue<T>` referenced by `r`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or not a [`HeapObject::Queue`].
+    pub fn queue_info(&self, r: GcRef) -> Result<(TypeId, ArrayElementKind, usize)> {
+        match self.get(r)? {
+            HeapObject::Queue {
+                type_id,
+                element_kind,
+                items,
+            } => Ok((*type_id, *element_kind, items.len())),
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a System.Collections.Generic.Queue<T>"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Returns shared access to `(element_kind, items)` for the `Queue<T>` referenced by `r`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or not a [`HeapObject::Queue`].
+    pub fn queue_items(&self, r: GcRef) -> Result<(ArrayElementKind, &VecDeque<ManagedValue>)> {
+        match self.get(r)? {
+            HeapObject::Queue {
+                element_kind,
+                items,
+                ..
+            } => Ok((*element_kind, items)),
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a System.Collections.Generic.Queue<T>"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Returns mutable access to `(element_kind, items)` for the `Queue<T>` referenced by `r`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or not a [`HeapObject::Queue`].
+    pub fn queue_items_mut(
+        &mut self,
+        r: GcRef,
+    ) -> Result<(ArrayElementKind, &mut VecDeque<ManagedValue>)> {
+        match self.get_mut(r)? {
+            HeapObject::Queue {
+                element_kind,
+                items,
+                ..
+            } => Ok((*element_kind, items)),
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a System.Collections.Generic.Queue<T>"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Allocates a managed `System.Collections.Generic.Stack<T>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_stack(
+        &mut self,
+        type_id: TypeId,
+        element_kind: ArrayElementKind,
+        capacity: usize,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::Stack {
+            type_id,
+            element_kind,
+            items: Vec::with_capacity(capacity.min(65_536)),
+        })
+    }
+
+    /// Returns `(type_id, element_kind, count)` for the `Stack<T>` referenced by `r`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or not a [`HeapObject::Stack`].
+    pub fn stack_info(&self, r: GcRef) -> Result<(TypeId, ArrayElementKind, usize)> {
+        match self.get(r)? {
+            HeapObject::Stack {
+                type_id,
+                element_kind,
+                items,
+            } => Ok((*type_id, *element_kind, items.len())),
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a System.Collections.Generic.Stack<T>"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Returns shared access to `(element_kind, items)` for the `Stack<T>` referenced by `r`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or not a [`HeapObject::Stack`].
+    pub fn stack_items(&self, r: GcRef) -> Result<(ArrayElementKind, &[ManagedValue])> {
+        match self.get(r)? {
+            HeapObject::Stack {
+                element_kind,
+                items,
+                ..
+            } => Ok((*element_kind, items.as_slice())),
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a System.Collections.Generic.Stack<T>"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Returns mutable access to `(element_kind, items)` for the `Stack<T>` referenced by `r`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or not a [`HeapObject::Stack`].
+    pub fn stack_items_mut(
+        &mut self,
+        r: GcRef,
+    ) -> Result<(ArrayElementKind, &mut Vec<ManagedValue>)> {
+        match self.get_mut(r)? {
+            HeapObject::Stack {
+                element_kind,
+                items,
+                ..
+            } => Ok((*element_kind, items)),
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a System.Collections.Generic.Stack<T>"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Allocates a managed `System.Collections.Concurrent.ConcurrentDictionary<TKey, TValue>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_concurrent_dictionary(
+        &mut self,
+        type_id: TypeId,
+        capacity: usize,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::ConcurrentDictionary {
+            type_id,
+            entries: Vec::with_capacity(capacity.min(65_536)),
+            next_version: 1,
+        })
+    }
+
+    /// Returns `(type_id, count)` for the `ConcurrentDictionary<K, V>` referenced by `r`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or not a
+    /// [`HeapObject::ConcurrentDictionary`].
+    pub fn concurrent_dictionary_info(&self, r: GcRef) -> Result<(TypeId, usize)> {
+        match self.get(r)? {
+            HeapObject::ConcurrentDictionary {
+                type_id, entries, ..
+            } => Ok((*type_id, entries.len())),
+            other => Err(ForgeError::runtime(
+                506,
+                format!(
+                    "managed object {r} is not a System.Collections.Concurrent.ConcurrentDictionary<K, V>"
+                ),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Returns shared access to `(key, value, version)` entries for the
+    /// `ConcurrentDictionary<K, V>` referenced by `r`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or not a
+    /// [`HeapObject::ConcurrentDictionary`].
+    pub fn concurrent_dictionary_entries(
+        &self,
+        r: GcRef,
+    ) -> Result<&[(ManagedValue, ManagedValue, u64)]> {
+        match self.get(r)? {
+            HeapObject::ConcurrentDictionary { entries, .. } => Ok(entries.as_slice()),
+            other => Err(ForgeError::runtime(
+                506,
+                format!(
+                    "managed object {r} is not a System.Collections.Concurrent.ConcurrentDictionary<K, V>"
+                ),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Returns mutable access to `(entries, next_version)` for the
+    /// `ConcurrentDictionary<K, V>` referenced by `r`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or not a
+    /// [`HeapObject::ConcurrentDictionary`].
+    #[allow(clippy::type_complexity)]
+    pub fn concurrent_dictionary_entries_mut(
+        &mut self,
+        r: GcRef,
+    ) -> Result<(&mut Vec<(ManagedValue, ManagedValue, u64)>, &mut u64)> {
+        match self.get_mut(r)? {
+            HeapObject::ConcurrentDictionary {
+                entries,
+                next_version,
+                ..
+            } => Ok((entries, next_version)),
+            other => Err(ForgeError::runtime(
+                506,
+                format!(
+                    "managed object {r} is not a System.Collections.Concurrent.ConcurrentDictionary<K, V>"
+                ),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Allocates a managed `System.Text.Encoding` instance.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_encoding(&mut self, kind: EncodingKind) -> Result<GcRef> {
+        self.alloc(HeapObject::Encoding { kind })
+    }
+
+    /// Reads the [`EncodingKind`] from the `System.Text.Encoding` referenced by `r`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or not a [`HeapObject::Encoding`].
+    pub fn get_encoding(&self, r: GcRef) -> Result<EncodingKind> {
+        match self.get(r)? {
+            HeapObject::Encoding { kind } => Ok(*kind),
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a System.Text.Encoding"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Allocates a managed `System.IO.MemoryStream`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_memory_stream(&mut self, buffer: Vec<u8>, writable: bool) -> Result<GcRef> {
+        self.alloc(HeapObject::MemoryStream {
+            buffer,
+            position: 0,
+            writable,
+            closed: false,
+        })
+    }
+
+    /// Allocates a managed `System.IO.StreamWriter`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_stream_writer(
+        &mut self,
+        target: StreamWriterTarget,
+        encoding: EncodingKind,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::StreamWriter {
+            target,
+            encoding,
+            buffer: Vec::new(),
+            closed: false,
+        })
+    }
+
+    /// Allocates a managed `System.IO.StreamReader`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_stream_reader(
+        &mut self,
+        stream: Option<GcRef>,
+        leave_open: bool,
+        encoding: EncodingKind,
+        buffer: Vec<u8>,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::StreamReader {
+            stream,
+            leave_open,
+            encoding,
+            buffer,
+            byte_pos: 0,
+            bom_checked: false,
+            closed: false,
+        })
+    }
+
+    /// Allocates a managed `System.Diagnostics.Stopwatch`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_stopwatch(&mut self, started_at: Option<Instant>) -> Result<GcRef> {
+        self.alloc(HeapObject::Stopwatch {
+            elapsed_ticks: 0,
+            started_at,
+        })
+    }
+
+    /// Allocates a managed `System.Text.RegularExpressions.Regex`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_regex(&mut self, pattern: String, options: i32) -> Result<GcRef> {
+        self.alloc(HeapObject::Regex { pattern, options })
+    }
+
+    /// Allocates a managed `System.Text.RegularExpressions.Match`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn alloc_regex_match(
+        &mut self,
+        success: bool,
+        input: String,
+        index: usize,
+        length: usize,
+        groups: Vec<RegexGroupData>,
+        next_char_index: usize,
+        pattern: String,
+        options: i32,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::RegexMatch {
+            success,
+            input,
+            index,
+            length,
+            groups,
+            next_char_index,
+            pattern,
+            options,
+        })
+    }
+
+    /// Allocates a managed `System.Text.RegularExpressions.Group`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_regex_group(
+        &mut self,
+        success: bool,
+        value: String,
+        index: usize,
+        length: usize,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::RegexGroup {
+            success,
+            value,
+            index,
+            length,
+        })
+    }
+
+    /// Allocates a managed `System.Text.RegularExpressions.GroupCollection`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_regex_group_collection(&mut self, groups: Vec<RegexGroupData>) -> Result<GcRef> {
+        self.alloc(HeapObject::RegexGroupCollection { groups })
+    }
+
+    /// Allocates a managed `System.Text.RegularExpressions.MatchCollection`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_regex_match_collection(&mut self, matches: Vec<GcRef>) -> Result<GcRef> {
+        self.alloc(HeapObject::RegexMatchCollection { matches })
+    }
+
     /// Reads `(type_id, target, method)` from a delegate object referenced by `r`.
     ///
     /// # Errors
@@ -1484,7 +1988,53 @@ impl GcHeap {
             | HeapObject::DateTime { .. }
             | HeapObject::TimeSpan { .. }
             | HeapObject::Guid { .. }
-            | HeapObject::InterpolatedStringHandler { .. } => {}
+            | HeapObject::InterpolatedStringHandler { .. }
+            | HeapObject::Encoding { .. }
+            | HeapObject::MemoryStream { .. }
+            | HeapObject::Stopwatch { .. }
+            | HeapObject::Regex { .. }
+            | HeapObject::RegexMatch { .. }
+            | HeapObject::RegexGroup { .. }
+            | HeapObject::RegexGroupCollection { .. } => {}
+            HeapObject::StreamWriter { target, .. } => {
+                if let StreamWriterTarget::MemoryStream { stream, .. } = target {
+                    out.push(*stream);
+                }
+            }
+            HeapObject::StreamReader { stream, .. } => {
+                if let Some(s) = stream {
+                    out.push(*s);
+                }
+            }
+            HeapObject::RegexMatchCollection { matches } => {
+                out.extend(matches.iter().copied());
+            }
+            HeapObject::List { items, .. }
+            | HeapObject::HashSet { items, .. }
+            | HeapObject::Stack { items, .. } => {
+                for val in items {
+                    if let ManagedValue::Object(child) = val {
+                        out.push(*child);
+                    }
+                }
+            }
+            HeapObject::Queue { items, .. } => {
+                for val in items {
+                    if let ManagedValue::Object(child) = val {
+                        out.push(*child);
+                    }
+                }
+            }
+            HeapObject::ConcurrentDictionary { entries, .. } => {
+                for (key, val, _) in entries {
+                    if let ManagedValue::Object(child) = key {
+                        out.push(*child);
+                    }
+                    if let ManagedValue::Object(child) = val {
+                        out.push(*child);
+                    }
+                }
+            }
             HeapObject::Nullable {
                 has_value, value, ..
             } => {
@@ -1514,13 +2064,6 @@ impl GcHeap {
             HeapObject::Delegate { target, .. } => {
                 if let Some(child) = target {
                     out.push(*child);
-                }
-            }
-            HeapObject::List { items, .. } => {
-                for val in items {
-                    if let ManagedValue::Object(child) = val {
-                        out.push(*child);
-                    }
                 }
             }
             HeapObject::Dictionary { entries, .. } => {
@@ -1571,6 +2114,31 @@ impl GcHeap {
                     SpanBacking::Array(r) | SpanBacking::String(r) => out.push(*r),
                 },
                 EnumeratorKind::Range { .. } | EnumeratorKind::Empty => {}
+                EnumeratorKind::Snapshot { items, current, .. } => {
+                    for val in items {
+                        if let ManagedValue::Object(child) = val {
+                            out.push(*child);
+                        }
+                    }
+                    if let ManagedValue::Object(c) = current {
+                        out.push(*c);
+                    }
+                }
+                EnumeratorKind::SnapshotKvp {
+                    entries, current, ..
+                } => {
+                    for (k, v) in entries {
+                        if let ManagedValue::Object(child) = k {
+                            out.push(*child);
+                        }
+                        if let ManagedValue::Object(child) = v {
+                            out.push(*child);
+                        }
+                    }
+                    if let ManagedValue::Object(c) = current {
+                        out.push(*c);
+                    }
+                }
                 EnumeratorKind::Repeat {
                     element, current, ..
                 } => {
@@ -2337,6 +2905,82 @@ mod tests {
         assert!(heap.is_live(list));
         assert!(heap.is_live(seq_item));
         assert!(!heap.is_live(unrooted_arr));
+        Ok(())
+    }
+
+    #[test]
+    fn traces_and_sweeps_phase15c_collections_streams_and_regex_objects() -> Result<()> {
+        let mut heap = GcHeap::new(
+            GcPolicy::new()
+                .with_max_heap_objects(1_024)
+                .with_collection_threshold(None),
+        );
+
+        let hs = heap.alloc_hash_set(TypeId::HASH_SET, ArrayElementKind::String, 2)?;
+        let hs_item = heap.alloc_string("set-item")?;
+        heap.hash_set_items_mut(hs)?
+            .1
+            .push(ManagedValue::Object(hs_item));
+
+        let q = heap.alloc_queue(TypeId::QUEUE, ArrayElementKind::String, 2)?;
+        let q_item = heap.alloc_string("queue-item")?;
+        heap.queue_items_mut(q)?
+            .1
+            .push_back(ManagedValue::Object(q_item));
+
+        let st = heap.alloc_stack(TypeId::STACK, ArrayElementKind::String, 2)?;
+        let st_item = heap.alloc_string("stack-item")?;
+        heap.stack_items_mut(st)?
+            .1
+            .push(ManagedValue::Object(st_item));
+
+        let cd = heap.alloc_concurrent_dictionary(TypeId::CONCURRENT_DICTIONARY, 2)?;
+        let cd_key = heap.alloc_string("cd-key")?;
+        let cd_val = heap.alloc_string("cd-val")?;
+        heap.concurrent_dictionary_entries_mut(cd)?.0.push((
+            ManagedValue::Object(cd_key),
+            ManagedValue::Object(cd_val),
+            1,
+        ));
+
+        let ms = heap.alloc_memory_stream(b"abc".to_vec(), true)?;
+        let sw = heap.alloc_stream_writer(
+            StreamWriterTarget::MemoryStream {
+                stream: ms,
+                leave_open: true,
+            },
+            EncodingKind::Utf8,
+        )?;
+        let sr = heap.alloc_stream_reader(Some(ms), true, EncodingKind::Utf8, Vec::new())?;
+
+        let m_obj = heap.alloc_regex_match(
+            true,
+            String::from("abc"),
+            0,
+            3,
+            vec![RegexGroupData {
+                success: true,
+                value: String::from("abc"),
+                index: 0,
+                length: 3,
+            }],
+            3,
+            String::from("abc"),
+            0,
+        )?;
+        let mc = heap.alloc_regex_match_collection(vec![m_obj])?;
+
+        let garbage = heap.alloc_string("unreachable-p15c")?;
+
+        // Root only containers/wrappers (`hs`, `q`, `st`, `cd`, `sw`, `sr`, `mc`):
+        // all nested strings, `ms`, and `m_obj` MUST survive while `garbage` sweeps!
+        let report = heap.collect(&[hs, q, st, cd, sw, sr, mc])?;
+        assert_eq!(report.marked_objects, 14);
+        assert_eq!(report.reclaimed_objects, 1);
+        for live in [hs_item, q_item, st_item, cd_key, cd_val, ms, m_obj] {
+            assert!(heap.is_live(live));
+        }
+        assert!(!heap.is_live(garbage));
         Ok(())
     }
 }

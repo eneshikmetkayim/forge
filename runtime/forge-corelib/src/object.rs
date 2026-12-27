@@ -49,6 +49,7 @@ pub fn format_boxed_value(type_id: TypeId, value: ManagedValue) -> String {
 /// # Errors
 ///
 /// Returns a [`ForgeError`] if `receiver` is invalid or string allocation fails.
+#[allow(clippy::too_many_lines)]
 pub fn default_object_to_string(ctx: &mut CoreLibContext<'_>, receiver: GcRef) -> Result<GcRef> {
     let display_name = match ctx.heap.get(receiver)? {
         HeapObject::String(_) => return Ok(receiver),
@@ -87,9 +88,32 @@ pub fn default_object_to_string(ctx: &mut CoreLibContext<'_>, receiver: GcRef) -
         HeapObject::Delegate { type_id, .. }
         | HeapObject::List { type_id, .. }
         | HeapObject::Dictionary { type_id, .. }
+        | HeapObject::HashSet { type_id, .. }
+        | HeapObject::Queue { type_id, .. }
+        | HeapObject::Stack { type_id, .. }
+        | HeapObject::ConcurrentDictionary { type_id, .. }
         | HeapObject::Task { type_id, .. }
         | HeapObject::Enumerator { type_id, .. }
         | HeapObject::LinqSequence { type_id, .. } => ctx.types.get(*type_id)?.full_name.clone(),
+        HeapObject::Encoding { kind } => match kind {
+            forge_gc::EncodingKind::Utf8 => String::from("System.Text.UTF8Encoding"),
+            forge_gc::EncodingKind::Ascii => String::from("System.Text.ASCIIEncoding"),
+        },
+        HeapObject::MemoryStream { .. } => String::from("System.IO.MemoryStream"),
+        HeapObject::StreamWriter { .. } => String::from("System.IO.StreamWriter"),
+        HeapObject::StreamReader { .. } => String::from("System.IO.StreamReader"),
+        HeapObject::Stopwatch { .. } => String::from("System.Diagnostics.Stopwatch"),
+        HeapObject::Regex { pattern, .. } => pattern.clone(),
+        HeapObject::RegexMatch { groups, .. } => {
+            groups.first().map_or_else(String::new, |g| g.value.clone())
+        }
+        HeapObject::RegexGroup { value, .. } => value.clone(),
+        HeapObject::RegexGroupCollection { .. } => {
+            String::from("System.Text.RegularExpressions.GroupCollection")
+        }
+        HeapObject::RegexMatchCollection { .. } => {
+            String::from("System.Text.RegularExpressions.MatchCollection")
+        }
         HeapObject::Boxed { type_id, value } => format_boxed_value(*type_id, *value),
         HeapObject::Decimal { lo, mid, hi, flags } => {
             ForgeDecimal::from_raw(*lo, *mid, *hi, *flags).format_invariant()

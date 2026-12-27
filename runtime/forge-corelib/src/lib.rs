@@ -41,10 +41,12 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+mod collections;
 mod console;
 mod datetime;
 mod decimal;
 mod dictionary;
+mod encoding;
 mod enumerable;
 mod environment;
 mod float;
@@ -60,7 +62,10 @@ mod monitor;
 mod nullable;
 mod object;
 mod reflection;
+mod regex;
 mod span;
+mod stopwatch;
+mod streams;
 mod string;
 mod string_builder;
 mod task;
@@ -77,6 +82,13 @@ use forge_gc::{ArrayElementKind, GcHeap, GcRef, ManagedValue, TypeId};
 use forge_metadata::{ElementType, MetadataToken, MethodSig};
 use forge_threading::{ManagedThreadId, MonitorTable};
 
+pub use collections::{
+    HashSetBulkOp, apply_hash_set_bulk_op, dispatch_concurrent_dict_get_enumerator,
+    dispatch_concurrent_dict_keys_or_values, dispatch_concurrent_dict_method,
+    dispatch_concurrent_dict_newobj, dispatch_hash_set_method, dispatch_hash_set_newobj,
+    dispatch_queue_method, dispatch_queue_newobj, dispatch_stack_method, dispatch_stack_newobj,
+    find_concurrent_dict_key,
+};
 pub use datetime::{
     MAX_DATETIME_TICKS, MIN_DATETIME_TICKS, UNIX_EPOCH_TICKS, format_datetime, format_timespan,
 };
@@ -111,6 +123,8 @@ pub use span::{
     dispatch_span_enumerator_instance, dispatch_span_instance, dispatch_span_newobj,
     dispatch_span_static,
 };
+pub use stopwatch::{STOPWATCH_FREQUENCY, stopwatch_get_timestamp};
+pub use streams::dispose_managed_stream_object;
 pub use task::{
     dispatch_builder_of_t_instance, dispatch_builder_of_t_static, dispatch_task_awaiter_instance,
     dispatch_task_generic_static, dispatch_task_of_t_instance,
@@ -666,6 +680,11 @@ pub fn dispatch_newobj(
         ("System.Runtime.CompilerServices", "DefaultInterpolatedStringHandler") => {
             interpolated::dispatch_ctor(ctx, sig, args)
         }
+        ("System.IO", "MemoryStream") => streams::dispatch_memory_stream_ctor(ctx, sig, args),
+        ("System.IO", "StreamWriter") => streams::dispatch_stream_writer_ctor(ctx, sig, args),
+        ("System.IO", "StreamReader") => streams::dispatch_stream_reader_ctor(ctx, sig, args),
+        ("System.Diagnostics", "Stopwatch") => stopwatch::dispatch_ctor(ctx, sig, args),
+        ("System.Text.RegularExpressions", "Regex") => regex::dispatch_regex_ctor(ctx, sig, args),
         _ => Ok(CoreLibOutcome::NotHandled),
     }
 }
@@ -786,6 +805,16 @@ pub fn dispatch_instance_method(
                 CoreValue::ObjectRef(r)
                     if matches!(
                         ctx.heap.get(r)?,
+                        forge_gc::HeapObject::MemoryStream { .. }
+                            | forge_gc::HeapObject::StreamWriter { .. }
+                            | forge_gc::HeapObject::StreamReader { .. }
+                    ) =>
+                {
+                    dispose_managed_stream_object(ctx, r)
+                }
+                CoreValue::ObjectRef(r)
+                    if matches!(
+                        ctx.heap.get(r)?,
                         forge_gc::HeapObject::HttpClient { .. }
                             | forge_gc::HeapObject::HttpResponseMessage { .. }
                             | forge_gc::HeapObject::Instance {
@@ -812,6 +841,33 @@ pub fn dispatch_instance_method(
         ("System", "Guid") => guid::dispatch_instance(ctx, method_name, sig, receiver, args),
         ("System.Runtime.CompilerServices", "DefaultInterpolatedStringHandler") => {
             interpolated::dispatch_instance(ctx, method_name, sig, receiver, args)
+        }
+        ("System.Text", "Encoding" | "UTF8Encoding" | "ASCIIEncoding") => {
+            encoding::dispatch_encoding_instance(ctx, method_name, sig, receiver, args)
+        }
+        ("System.IO", "MemoryStream" | "Stream") => {
+            streams::dispatch_memory_stream_instance(ctx, method_name, sig, receiver, args)
+        }
+        ("System.IO", "StreamWriter" | "TextWriter") => {
+            streams::dispatch_stream_writer_instance(ctx, method_name, sig, receiver, args)
+        }
+        ("System.IO", "StreamReader" | "TextReader") => {
+            streams::dispatch_stream_reader_instance(ctx, method_name, sig, receiver, args)
+        }
+        ("System.Diagnostics", "Stopwatch") => {
+            stopwatch::dispatch_instance(ctx, method_name, sig, receiver, args)
+        }
+        ("System.Text.RegularExpressions", "Regex") => {
+            regex::dispatch_regex_instance(ctx, method_name, sig, receiver, args)
+        }
+        ("System.Text.RegularExpressions", "Match" | "Group" | "Capture") => {
+            regex::dispatch_match_or_group_instance(ctx, method_name, sig, receiver, args)
+        }
+        ("System.Text.RegularExpressions", "GroupCollection") => {
+            regex::dispatch_group_collection_instance(ctx, method_name, sig, receiver, args)
+        }
+        ("System.Text.RegularExpressions", "MatchCollection") => {
+            regex::dispatch_match_collection_instance(ctx, method_name, sig, receiver, args)
         }
         ("System", "ValueType") => {
             object::dispatch_valuetype_instance(ctx, method_name, sig, receiver, args)
@@ -910,6 +966,19 @@ pub fn dispatch_static_method(
         }
         ("System.Runtime.CompilerServices", "AsyncTaskMethodBuilder") => {
             task::dispatch_builder_static(ctx, method_name, sig)
+        }
+        ("System.Text", "Encoding") => {
+            encoding::dispatch_encoding_static(ctx, method_name, sig, args)
+        }
+        ("System", "Convert") => encoding::dispatch_convert_static(ctx, method_name, sig, args),
+        ("System.Diagnostics", "Stopwatch") => {
+            stopwatch::dispatch_static(ctx, method_name, sig, args)
+        }
+        ("System.Text.RegularExpressions", "Regex") => {
+            regex::dispatch_regex_static(ctx, method_name, sig, args)
+        }
+        ("System.Text.RegularExpressions", "Match") => {
+            regex::dispatch_match_static(ctx, method_name, sig)
         }
         _ => Ok(CoreLibOutcome::NotHandled),
     }

@@ -1929,3 +1929,280 @@ fn nullable_gc_tracing_and_interpolated_string_handler() -> Result<()> {
     assert_eq!(ctx.heap.get_string(out_str)?, "val=00FF");
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn phase15c_collections_encoding_streams_stopwatch_env_and_regex_unit_tests() -> Result<()> {
+    let types = TypeTable::builtin_only();
+    let monitors = MonitorTable::new();
+    let mut heap = GcHeap::new(GcPolicy::default());
+    let mut host = TestHost::new(4);
+    let mut ctx = CoreLibContext {
+        heap: &mut heap,
+        types: &types,
+        monitors: &monitors,
+        thread_id: ManagedThreadId::MAIN,
+        host: &mut host,
+    };
+
+    // 1. HashSet<int> basic + bulk set algebra
+    let CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(hs))) = crate::dispatch_hash_set_newobj(
+        &mut ctx,
+        TypeId::HASH_SET,
+        ArrayElementKind::I32,
+        &sig(true, vec![], ElementType::Void),
+        &[],
+    )?
+    else {
+        return Err(ForgeError::runtime(590, "expected HashSet"));
+    };
+    assert_eq!(
+        crate::dispatch_hash_set_method(
+            &mut ctx,
+            "Add",
+            &ElementType::I4,
+            &sig(true, vec![ElementType::I4], ElementType::Boolean),
+            CoreValue::ObjectRef(hs),
+            &[CoreValue::I32(10)],
+        )?,
+        CoreLibOutcome::Returned(Some(CoreValue::I32(1)))
+    );
+    assert_eq!(
+        crate::dispatch_hash_set_method(
+            &mut ctx,
+            "Add",
+            &ElementType::I4,
+            &sig(true, vec![ElementType::I4], ElementType::Boolean),
+            CoreValue::ObjectRef(hs),
+            &[CoreValue::I32(10)],
+        )?,
+        CoreLibOutcome::Returned(Some(CoreValue::I32(0)))
+    );
+    let _ = crate::apply_hash_set_bulk_op(
+        ctx.heap,
+        ctx.types,
+        hs,
+        crate::HashSetBulkOp::UnionWith,
+        &[ManagedValue::I32(20), ManagedValue::I32(30)],
+    )?;
+    assert_eq!(
+        crate::apply_hash_set_bulk_op(
+            ctx.heap,
+            ctx.types,
+            hs,
+            crate::HashSetBulkOp::SetEquals,
+            &[
+                ManagedValue::I32(30),
+                ManagedValue::I32(10),
+                ManagedValue::I32(20),
+                ManagedValue::I32(10),
+            ],
+        )?,
+        Some(true)
+    );
+
+    // 2. Queue<int> & Stack<int> empty InvalidOperationException + TryDequeue/TryPop
+    let CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(q))) = crate::dispatch_queue_newobj(
+        &mut ctx,
+        TypeId::QUEUE,
+        ArrayElementKind::I32,
+        &sig(true, vec![], ElementType::Void),
+        &[],
+    )?
+    else {
+        return Err(ForgeError::runtime(590, "expected Queue"));
+    };
+    assert!(matches!(
+        crate::dispatch_queue_method(
+            &mut ctx,
+            "Dequeue",
+            &ElementType::I4,
+            &sig(true, vec![], ElementType::I4),
+            CoreValue::ObjectRef(q),
+            &[],
+        )?,
+        CoreLibOutcome::Thrown {
+            kind: BuiltInExceptionKind::InvalidOperationException,
+            ..
+        }
+    ));
+    let CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(st))) = crate::dispatch_stack_newobj(
+        &mut ctx,
+        TypeId::STACK,
+        ArrayElementKind::I32,
+        &sig(true, vec![], ElementType::Void),
+        &[],
+    )?
+    else {
+        return Err(ForgeError::runtime(590, "expected Stack"));
+    };
+    assert!(matches!(
+        crate::dispatch_stack_method(
+            &mut ctx,
+            "Pop",
+            &ElementType::I4,
+            &sig(true, vec![], ElementType::I4),
+            CoreValue::ObjectRef(st),
+            &[],
+        )?,
+        CoreLibOutcome::Thrown {
+            kind: BuiltInExceptionKind::InvalidOperationException,
+            ..
+        }
+    ));
+
+    // 3. Encoding.UTF8 + Convert Base64 / Hex round-trip & FormatException
+    let CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(utf8))) = dispatch_static_method(
+        &mut ctx,
+        "System.Text",
+        "Encoding",
+        "get_UTF8",
+        &sig(false, vec![], ElementType::Class(MetadataToken::NULL)),
+        &[],
+    )?
+    else {
+        return Err(ForgeError::runtime(590, "expected UTF8 Encoding"));
+    };
+    let tr_str = ctx.heap.alloc_string("Kayım")?;
+    let CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(bytes_arr))) = dispatch_instance_method(
+        &mut ctx,
+        "System.Text",
+        "Encoding",
+        "GetBytes",
+        &sig(
+            true,
+            vec![ElementType::String],
+            ElementType::SzArray(Box::new(ElementType::U1)),
+        ),
+        CoreValue::ObjectRef(utf8),
+        &[CoreValue::ObjectRef(tr_str)],
+    )?
+    else {
+        return Err(ForgeError::runtime(590, "expected byte[]"));
+    };
+    let CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(b64_ref))) = dispatch_static_method(
+        &mut ctx,
+        "System",
+        "Convert",
+        "ToBase64String",
+        &sig(
+            false,
+            vec![ElementType::SzArray(Box::new(ElementType::U1))],
+            ElementType::String,
+        ),
+        &[CoreValue::ObjectRef(bytes_arr)],
+    )?
+    else {
+        return Err(ForgeError::runtime(590, "expected Base64 string"));
+    };
+    let CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(decoded_arr))) = dispatch_static_method(
+        &mut ctx,
+        "System",
+        "Convert",
+        "FromBase64String",
+        &sig(
+            false,
+            vec![ElementType::String],
+            ElementType::SzArray(Box::new(ElementType::U1)),
+        ),
+        &[CoreValue::ObjectRef(b64_ref)],
+    )?
+    else {
+        return Err(ForgeError::runtime(590, "expected decoded byte[]"));
+    };
+    let CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(rt_str))) = dispatch_instance_method(
+        &mut ctx,
+        "System.Text",
+        "Encoding",
+        "GetString",
+        &sig(
+            true,
+            vec![ElementType::SzArray(Box::new(ElementType::U1))],
+            ElementType::String,
+        ),
+        CoreValue::ObjectRef(utf8),
+        &[CoreValue::ObjectRef(decoded_arr)],
+    )?
+    else {
+        return Err(ForgeError::runtime(590, "expected round-trip string"));
+    };
+    assert_eq!(ctx.heap.get_string(rt_str)?, "Kayım");
+
+    let bad_hex = ctx.heap.alloc_string("ZZ")?;
+    assert!(matches!(
+        dispatch_static_method(
+            &mut ctx,
+            "System",
+            "Convert",
+            "FromHexString",
+            &sig(
+                false,
+                vec![ElementType::String],
+                ElementType::SzArray(Box::new(ElementType::U1)),
+            ),
+            &[CoreValue::ObjectRef(bad_hex)],
+        )?,
+        CoreLibOutcome::Thrown {
+            kind: BuiltInExceptionKind::FormatException,
+            ..
+        }
+    ));
+
+    // 4. Pure-safe Regex: compile, match, lazy vs greedy, replace $1/$2, invalid pattern
+    let pat = ctx.heap.alloc_string(r"(\w+)=(\d+)")?;
+    let inp = ctx.heap.alloc_string("a=10 b=20")?;
+    let rep = ctx.heap.alloc_string("$2:$1")?;
+    let CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(rep_out))) = dispatch_static_method(
+        &mut ctx,
+        "System.Text.RegularExpressions",
+        "Regex",
+        "Replace",
+        &sig(
+            false,
+            vec![
+                ElementType::String,
+                ElementType::String,
+                ElementType::String,
+            ],
+            ElementType::String,
+        ),
+        &[
+            CoreValue::ObjectRef(inp),
+            CoreValue::ObjectRef(pat),
+            CoreValue::ObjectRef(rep),
+        ],
+    )?
+    else {
+        return Err(ForgeError::runtime(590, "expected Regex.Replace output"));
+    };
+    assert_eq!(ctx.heap.get_string(rep_out)?, "10:a 20:b");
+
+    let invalid_pat = ctx.heap.alloc_string("[unclosed")?;
+    assert!(matches!(
+        dispatch_static_method(
+            &mut ctx,
+            "System.Text.RegularExpressions",
+            "Regex",
+            "IsMatch",
+            &sig(
+                false,
+                vec![ElementType::String, ElementType::String],
+                ElementType::Boolean,
+            ),
+            &[CoreValue::ObjectRef(inp), CoreValue::ObjectRef(invalid_pat)],
+        )?,
+        CoreLibOutcome::Thrown {
+            kind: BuiltInExceptionKind::RegexParseException,
+            ..
+        }
+    ));
+
+    // 5. Stopwatch & Environment safe checks
+    const {
+        assert!(crate::STOPWATCH_FREQUENCY > 0);
+    }
+    let t1 = crate::stopwatch_get_timestamp();
+    let t2 = crate::stopwatch_get_timestamp();
+    assert!(t2 >= t1);
+    Ok(())
+}

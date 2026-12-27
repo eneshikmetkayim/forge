@@ -9,7 +9,10 @@
 
 use core::cmp::Ordering;
 
-use forge_corelib::{compare_managed_values, managed_values_equal};
+use forge_corelib::{
+    HashSetBulkOp, apply_hash_set_bulk_op, compare_managed_values, managed_values_equal,
+    managed_values_equal_with_types,
+};
 use forge_eh::BuiltInExceptionKind;
 use forge_foundation::{ForgeError, Result};
 use forge_gc::{
@@ -56,6 +59,50 @@ pub enum TerminalState {
         /// Element kind for `HeapObject::Array`.
         elem_kind: ArrayElementKind,
         /// Accumulated items.
+        items: Vec<ManagedValue>,
+    },
+    /// `new HashSet<T>(IEnumerable<T>)` / `Enumerable.ToHashSet<T>(source)`.
+    ToHashSet {
+        /// Closed `HashSet<T>` runtime [`TypeId`].
+        set_type_id: TypeId,
+        /// Element type `T`.
+        elem_type: ElementType,
+        /// Element kind for `HeapObject::HashSet`.
+        elem_kind: ArrayElementKind,
+        /// Accumulated items.
+        items: Vec<ManagedValue>,
+    },
+    /// `new Queue<T>(IEnumerable<T>)`.
+    ToQueue {
+        /// Closed `Queue<T>` runtime [`TypeId`].
+        queue_type_id: TypeId,
+        /// Element type `T`.
+        elem_type: ElementType,
+        /// Element kind for `HeapObject::Queue`.
+        elem_kind: ArrayElementKind,
+        /// Accumulated items.
+        items: Vec<ManagedValue>,
+    },
+    /// `new Stack<T>(IEnumerable<T>)`.
+    ToStack {
+        /// Closed `Stack<T>` runtime [`TypeId`].
+        stack_type_id: TypeId,
+        /// Element type `T`.
+        elem_type: ElementType,
+        /// Element kind for `HeapObject::Stack`.
+        elem_kind: ArrayElementKind,
+        /// Accumulated items.
+        items: Vec<ManagedValue>,
+    },
+    /// `HashSet<T>.UnionWith` / `IntersectWith` / `ExceptWith` / `IsSubsetOf` / `SetEquals`.
+    HashSetOp {
+        /// Target `HashSet<T>` receiver handle.
+        set_ref: GcRef,
+        /// Bulk set-algebra operation.
+        op: HashSetBulkOp,
+        /// Element type `T`.
+        elem_type: ElementType,
+        /// Materialized items from `other`.
         items: Vec<ManagedValue>,
     },
     /// `string.Join<T>(separator, IEnumerable<T>)`.
@@ -202,7 +249,18 @@ impl TerminalState {
         match self {
             Self::ToList { items, .. }
             | Self::ToArray { items, .. }
+            | Self::ToHashSet { items, .. }
+            | Self::ToQueue { items, .. }
+            | Self::ToStack { items, .. }
             | Self::StringJoin { items, .. } => {
+                for v in items {
+                    if let ManagedValue::Object(r) = v {
+                        out.push(*r);
+                    }
+                }
+            }
+            Self::HashSetOp { set_ref, items, .. } => {
+                out.push(*set_ref);
                 for v in items {
                     if let ManagedValue::Object(r) = v {
                         out.push(*r);
@@ -848,6 +906,10 @@ pub(crate) trait LinqDriverHost {
     ) -> Result<String>;
     /// Shared access to the managed GC heap.
     fn heap(&self) -> &forge_gc::GcHeap;
+    /// Shared access to the CTS `TypeTable`.
+    fn types(&self) -> &forge_cts::TypeTable;
+    /// Mutable access to the managed GC heap alongside shared access to `TypeTable`.
+    fn heap_mut_and_types(&mut self) -> (&mut forge_gc::GcHeap, &forge_cts::TypeTable);
     /// Resolves (or instantiates) the closed `KeyValuePair<K, V>` `TypeId` for a closed
     /// `Dictionary<K, V>` `TypeId`.
     ///
@@ -943,7 +1005,12 @@ fn start_get_enumerator_step(
     task: &mut LinqTask,
 ) -> Result<StepProgress> {
     let obj_snapshot = match host.heap().get(source_ref)? {
-        HeapObject::Array { .. } | HeapObject::List { .. } => {
+        HeapObject::Array { .. }
+        | HeapObject::List { .. }
+        | HeapObject::HashSet { .. }
+        | HeapObject::Queue { .. }
+        | HeapObject::Stack { .. }
+        | HeapObject::RegexMatchCollection { .. } => {
             let enum_ref = host.heap_mut().alloc_enumerator(
                 TypeId::LINQ_ENUMERATOR,
                 EnumeratorKind::Collection {
@@ -964,6 +1031,47 @@ fn start_get_enumerator_step(
                 EnumeratorKind::Dictionary {
                     dict: source_ref,
                     kvp_type_id,
+                    index: 0,
+                    current: ManagedValue::Null,
+                },
+            )?;
+            return Ok(StepProgress::Signal(LinqSignal::CallReturn(Some(
+                Value::ObjectRef(enum_ref),
+            ))));
+        }
+        HeapObject::ConcurrentDictionary {
+            type_id, entries, ..
+        } => {
+            let dict_ty = *type_id;
+            let snapshot: Vec<(ManagedValue, ManagedValue)> =
+                entries.iter().map(|&(k, v, _)| (k, v)).collect();
+            let kvp_type_id = host.resolve_kvp_type_for_dictionary(dict_ty)?;
+            let enum_ref = host.heap_mut().alloc_enumerator(
+                TypeId::LINQ_ENUMERATOR,
+                EnumeratorKind::SnapshotKvp {
+                    entries: snapshot,
+                    kvp_type_id,
+                    index: 0,
+                    current: ManagedValue::Null,
+                },
+            )?;
+            return Ok(StepProgress::Signal(LinqSignal::CallReturn(Some(
+                Value::ObjectRef(enum_ref),
+            ))));
+        }
+        HeapObject::RegexGroupCollection { groups } => {
+            let groups_clone = groups.clone();
+            let mut items = Vec::with_capacity(groups_clone.len());
+            for g in groups_clone {
+                let g_ref = host
+                    .heap_mut()
+                    .alloc_regex_group(g.success, g.value, g.index, g.length)?;
+                items.push(ManagedValue::Object(g_ref));
+            }
+            let enum_ref = host.heap_mut().alloc_enumerator(
+                TypeId::LINQ_ENUMERATOR,
+                EnumeratorKind::Snapshot {
+                    items,
                     index: 0,
                     current: ManagedValue::Null,
                 },
@@ -1182,8 +1290,21 @@ fn start_pull_next_step(
     match kind_clone {
         EnumeratorKind::Collection { source, index, .. } => {
             let next_item = match host.heap().get(source)? {
-                HeapObject::List { items, .. } => items.get(index).copied(),
+                HeapObject::List { items, .. } | HeapObject::HashSet { items, .. } => {
+                    items.get(index).copied()
+                }
                 HeapObject::Array { elements, .. } => elements.get(index).copied(),
+                HeapObject::Queue { items, .. } => items.get(index).copied(),
+                HeapObject::Stack { items, .. } => {
+                    if index < items.len() {
+                        Some(items[items.len() - 1 - index])
+                    } else {
+                        None
+                    }
+                }
+                HeapObject::RegexMatchCollection { matches } => {
+                    matches.get(index).copied().map(ManagedValue::Object)
+                }
                 other => {
                     return Err(ForgeError::runtime(
                         506,
@@ -1322,6 +1443,45 @@ fn start_pull_next_step(
         }
         EnumeratorKind::Empty | EnumeratorKind::Span { .. } => {
             Ok(StepProgress::Signal(LinqSignal::NextItem(None)))
+        }
+        EnumeratorKind::Snapshot { items, index, .. } => {
+            if let Some(&item) = items.get(index) {
+                if let EnumeratorKind::Snapshot {
+                    index: idx_mut,
+                    current,
+                    ..
+                } = host.heap_mut().enumerator_mut(enum_ref)?.1
+                {
+                    *idx_mut = index + 1;
+                    *current = item;
+                }
+                Ok(StepProgress::Signal(LinqSignal::NextItem(Some(item))))
+            } else {
+                Ok(StepProgress::Signal(LinqSignal::NextItem(None)))
+            }
+        }
+        EnumeratorKind::SnapshotKvp {
+            entries,
+            kvp_type_id,
+            index,
+            ..
+        } => {
+            if let Some(&(k, v)) = entries.get(index) {
+                let kvp_ref = host.heap_mut().alloc_instance(kvp_type_id, vec![k, v])?;
+                let mv = ManagedValue::Object(kvp_ref);
+                if let EnumeratorKind::SnapshotKvp {
+                    index: idx_mut,
+                    current,
+                    ..
+                } = host.heap_mut().enumerator_mut(enum_ref)?.1
+                {
+                    *idx_mut = index + 1;
+                    *current = mv;
+                }
+                Ok(StepProgress::Signal(LinqSignal::NextItem(Some(mv))))
+            } else {
+                Ok(StepProgress::Signal(LinqSignal::NextItem(None)))
+            }
         }
         EnumeratorKind::LinqOperator(state) => match *state {
             LinqEnumeratorState::Where {
@@ -2819,6 +2979,18 @@ fn handle_terminal_item(
         | TerminalState::ToArray {
             elem_type, items, ..
         }
+        | TerminalState::ToHashSet {
+            elem_type, items, ..
+        }
+        | TerminalState::ToQueue {
+            elem_type, items, ..
+        }
+        | TerminalState::ToStack {
+            elem_type, items, ..
+        }
+        | TerminalState::HashSetOp {
+            elem_type, items, ..
+        }
         | TerminalState::StringJoin {
             elem_type, items, ..
         } => {
@@ -3244,6 +3416,74 @@ fn finish_terminal_on_end(
                 enum_ref,
                 Some(Value::ObjectRef(arr_ref)),
             ))
+        }
+        TerminalState::ToHashSet {
+            set_type_id,
+            elem_kind,
+            items,
+            ..
+        } => {
+            let mut dedup: Vec<ManagedValue> = Vec::with_capacity(items.len());
+            {
+                let heap = host.heap();
+                let types = host.types();
+                for item in items {
+                    if !dedup.iter().any(|&existing| {
+                        managed_values_equal_with_types(heap, types, existing, item)
+                    }) {
+                        dedup.push(item);
+                    }
+                }
+            }
+            let set_ref = host
+                .heap_mut()
+                .alloc_hash_set(set_type_id, elem_kind, dedup.len())?;
+            host.heap_mut().hash_set_items_mut(set_ref)?.1.extend(dedup);
+            Ok(dispose_and_return(
+                task,
+                enum_ref,
+                Some(Value::ObjectRef(set_ref)),
+            ))
+        }
+        TerminalState::ToQueue {
+            queue_type_id,
+            elem_kind,
+            items,
+            ..
+        } => {
+            let q_ref = host
+                .heap_mut()
+                .alloc_queue(queue_type_id, elem_kind, items.len())?;
+            host.heap_mut().queue_items_mut(q_ref)?.1.extend(items);
+            Ok(dispose_and_return(
+                task,
+                enum_ref,
+                Some(Value::ObjectRef(q_ref)),
+            ))
+        }
+        TerminalState::ToStack {
+            stack_type_id,
+            elem_kind,
+            items,
+            ..
+        } => {
+            let s_ref = host
+                .heap_mut()
+                .alloc_stack(stack_type_id, elem_kind, items.len())?;
+            host.heap_mut().stack_items_mut(s_ref)?.1.extend(items);
+            Ok(dispose_and_return(
+                task,
+                enum_ref,
+                Some(Value::ObjectRef(s_ref)),
+            ))
+        }
+        TerminalState::HashSetOp {
+            set_ref, op, items, ..
+        } => {
+            let (heap, types) = host.heap_mut_and_types();
+            let res = apply_hash_set_bulk_op(heap, types, set_ref, op, &items)?;
+            let ret = res.map(|b| Value::I32(i32::from(b)));
+            Ok(dispose_and_return(task, enum_ref, ret))
         }
         TerminalState::StringJoin {
             separator,

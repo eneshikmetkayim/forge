@@ -45,6 +45,7 @@ pub use heap::{
     GcStats,
 };
 pub use types::{
-    ArrayElementKind, EnumeratorKind, GcRef, HeapObject, LinqEnumeratorState, LinqSequenceKind,
-    ManagedValue, MethodHandle, SpanBacking, TaskState, TypeId,
+    ArrayElementKind, EncodingKind, EnumeratorKind, GcRef, HeapObject, LinqEnumeratorState,
+    LinqSequenceKind, ManagedValue, MethodHandle, RegexGroupData, SpanBacking, StreamWriterTarget,
+    TaskState, TypeId,
 };
