@@ -1745,6 +1745,393 @@ impl GcHeap {
         }
     }
 
+    /// Allocates a managed `System.Index` value (`value >= 0`, `from_end`).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_index(&mut self, value: i32, from_end: bool) -> Result<GcRef> {
+        self.alloc(HeapObject::Index { value, from_end })
+    }
+
+    /// Reads `(value, from_end)` from a managed [`HeapObject::Index`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or not a [`HeapObject::Index`].
+    pub fn get_index(&self, r: GcRef) -> Result<(i32, bool)> {
+        match self.get(r)? {
+            HeapObject::Index { value, from_end } => Ok((*value, *from_end)),
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a System.Index"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Allocates a managed `System.Range` value (`start..end`).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_range(
+        &mut self,
+        start_value: i32,
+        start_from_end: bool,
+        end_value: i32,
+        end_from_end: bool,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::Range {
+            start_value,
+            start_from_end,
+            end_value,
+            end_from_end,
+        })
+    }
+
+    /// Reads `(start_value, start_from_end, end_value, end_from_end)` from a managed [`HeapObject::Range`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or not a [`HeapObject::Range`].
+    pub fn get_range(&self, r: GcRef) -> Result<(i32, bool, i32, bool)> {
+        match self.get(r)? {
+            HeapObject::Range {
+                start_value,
+                start_from_end,
+                end_value,
+                end_from_end,
+            } => Ok((*start_value, *start_from_end, *end_value, *end_from_end)),
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a System.Range"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Allocates a GC-traced `System.Memory<T>` or `System.ReadOnlyMemory<T>` view.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_memory(
+        &mut self,
+        type_id: TypeId,
+        is_readonly: bool,
+        element_kind: ArrayElementKind,
+        backing: SpanBacking,
+        offset: usize,
+        length: usize,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::Memory {
+            type_id,
+            is_readonly,
+            element_kind,
+            backing,
+            offset,
+            length,
+        })
+    }
+
+    /// Reads `(type_id, is_readonly, element_kind, backing, offset, length)` from a managed
+    /// `Memory<T>` or `ReadOnlyMemory<T>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or not a [`HeapObject::Memory`].
+    pub fn memory_info(
+        &self,
+        r: GcRef,
+    ) -> Result<(TypeId, bool, ArrayElementKind, SpanBacking, usize, usize)> {
+        match self.get(r)? {
+            HeapObject::Memory {
+                type_id,
+                is_readonly,
+                element_kind,
+                backing,
+                offset,
+                length,
+            } => Ok((
+                *type_id,
+                *is_readonly,
+                *element_kind,
+                *backing,
+                *offset,
+                *length,
+            )),
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a System.Memory<T> or ReadOnlyMemory<T>"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Allocates a GC-traced `System.ArraySegment<T>` view.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_array_segment(
+        &mut self,
+        type_id: TypeId,
+        element_kind: ArrayElementKind,
+        array: Option<GcRef>,
+        offset: usize,
+        count: usize,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::ArraySegment {
+            type_id,
+            element_kind,
+            array,
+            offset,
+            count,
+        })
+    }
+
+    /// Reads `(type_id, element_kind, array, offset, count)` from a managed [`HeapObject::ArraySegment`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or not a [`HeapObject::ArraySegment`].
+    pub fn array_segment_info(
+        &self,
+        r: GcRef,
+    ) -> Result<(TypeId, ArrayElementKind, Option<GcRef>, usize, usize)> {
+        match self.get(r)? {
+            HeapObject::ArraySegment {
+                type_id,
+                element_kind,
+                array,
+                offset,
+                count,
+            } => Ok((*type_id, *element_kind, *array, *offset, *count)),
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a System.ArraySegment<T>"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Allocates a GC-traced `System.Buffers.ArrayPool<T>` bucket pool.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_array_pool(
+        &mut self,
+        type_id: TypeId,
+        element_kind: ArrayElementKind,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::ArrayPool {
+            type_id,
+            element_kind,
+            buckets: Vec::new(),
+        })
+    }
+
+    /// Returns mutable access to `(element_kind, buckets)` of a managed [`HeapObject::ArrayPool`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or not a [`HeapObject::ArrayPool`].
+    pub fn array_pool_mut(&mut self, r: GcRef) -> Result<(ArrayElementKind, &mut Vec<Vec<GcRef>>)> {
+        match self.get_mut(r)? {
+            HeapObject::ArrayPool {
+                element_kind,
+                buckets,
+                ..
+            } => Ok((*element_kind, buckets)),
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a System.Buffers.ArrayPool<T>"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Allocates an immutable `System.Collections.Immutable.ImmutableArray<T>` snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_immutable_array(
+        &mut self,
+        type_id: TypeId,
+        element_kind: ArrayElementKind,
+        backing: Option<GcRef>,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::ImmutableArray {
+            type_id,
+            element_kind,
+            backing,
+        })
+    }
+
+    /// Reads `(type_id, element_kind, backing)` from a managed [`HeapObject::ImmutableArray`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or not a [`HeapObject::ImmutableArray`].
+    pub fn immutable_array_info(
+        &self,
+        r: GcRef,
+    ) -> Result<(TypeId, ArrayElementKind, Option<GcRef>)> {
+        match self.get(r)? {
+            HeapObject::ImmutableArray {
+                type_id,
+                element_kind,
+                backing,
+            } => Ok((*type_id, *element_kind, *backing)),
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not an ImmutableArray<T>"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Allocates a mutable `System.Collections.Immutable.ImmutableArray<T>.Builder`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_immutable_array_builder(
+        &mut self,
+        type_id: TypeId,
+        element_kind: ArrayElementKind,
+        capacity: usize,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::ImmutableArrayBuilder {
+            type_id,
+            element_kind,
+            items: Vec::with_capacity(capacity.min(65_536)),
+            capacity,
+        })
+    }
+
+    /// Allocates an immutable `System.Collections.Immutable.ImmutableList<T>` snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_immutable_list(
+        &mut self,
+        type_id: TypeId,
+        element_kind: ArrayElementKind,
+        items: Vec<ManagedValue>,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::ImmutableList {
+            type_id,
+            element_kind,
+            items,
+        })
+    }
+
+    /// Reads `(type_id, element_kind, items)` from a managed [`HeapObject::ImmutableList`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or not a [`HeapObject::ImmutableList`].
+    pub fn immutable_list_info(
+        &self,
+        r: GcRef,
+    ) -> Result<(TypeId, ArrayElementKind, &[ManagedValue])> {
+        match self.get(r)? {
+            HeapObject::ImmutableList {
+                type_id,
+                element_kind,
+                items,
+            } => Ok((*type_id, *element_kind, items.as_slice())),
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not an ImmutableList<T>"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Allocates a mutable `System.Collections.Immutable.ImmutableList<T>.Builder`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_immutable_list_builder(
+        &mut self,
+        type_id: TypeId,
+        element_kind: ArrayElementKind,
+        items: Vec<ManagedValue>,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::ImmutableListBuilder {
+            type_id,
+            element_kind,
+            items,
+        })
+    }
+
+    /// Allocates an immutable `System.Collections.Immutable.ImmutableDictionary<TKey, TValue>` snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_immutable_dictionary(
+        &mut self,
+        type_id: TypeId,
+        comparer: Option<GcRef>,
+        entries: Vec<(ManagedValue, ManagedValue)>,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::ImmutableDictionary {
+            type_id,
+            comparer,
+            entries,
+        })
+    }
+
+    /// Reads `(type_id, comparer, entries)` from a managed [`HeapObject::ImmutableDictionary`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or not a [`HeapObject::ImmutableDictionary`].
+    #[allow(clippy::type_complexity)]
+    pub fn immutable_dictionary_info(
+        &self,
+        r: GcRef,
+    ) -> Result<(TypeId, Option<GcRef>, &[(ManagedValue, ManagedValue)])> {
+        match self.get(r)? {
+            HeapObject::ImmutableDictionary {
+                type_id,
+                comparer,
+                entries,
+            } => Ok((*type_id, *comparer, entries.as_slice())),
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not an ImmutableDictionary<TKey, TValue>"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Allocates a mutable `System.Collections.Immutable.ImmutableDictionary<TKey, TValue>.Builder`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_immutable_dictionary_builder(
+        &mut self,
+        type_id: TypeId,
+        comparer: Option<GcRef>,
+        entries: Vec<(ManagedValue, ManagedValue)>,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::ImmutableDictionaryBuilder {
+            type_id,
+            comparer,
+            entries,
+        })
+    }
+
     /// Returns `(type_id, element_kind, count)` for the `HashSet<T>` referenced by `r`.
     ///
     /// # Errors
@@ -3078,7 +3465,28 @@ impl GcHeap {
             | HeapObject::StringComparer { .. }
             | HeapObject::XmlName { .. }
             | HeapObject::JsonNamingPolicy { .. }
-            | HeapObject::JsonWriterOptions { .. } => {}
+            | HeapObject::JsonWriterOptions { .. }
+            | HeapObject::Index { .. }
+            | HeapObject::Range { .. } => {}
+            HeapObject::Memory { backing, .. } => match backing {
+                SpanBacking::Empty => {}
+                SpanBacking::Array(r) | SpanBacking::String(r) => out.push(*r),
+            },
+            HeapObject::ArraySegment { array, .. } => {
+                if let Some(arr) = array {
+                    out.push(*arr);
+                }
+            }
+            HeapObject::ArrayPool { buckets, .. } => {
+                for bucket in buckets {
+                    out.extend(bucket.iter().copied());
+                }
+            }
+            HeapObject::ImmutableArray { backing, .. } => {
+                if let Some(arr) = backing {
+                    out.push(*arr);
+                }
+            }
             HeapObject::XmlAttribute { name, .. } => {
                 out.push(*name);
             }
@@ -3155,7 +3563,11 @@ impl GcHeap {
             HeapObject::RegexMatchCollection { matches } => {
                 out.extend(matches.iter().copied());
             }
-            HeapObject::List { items, .. } | HeapObject::Stack { items, .. } => {
+            HeapObject::List { items, .. }
+            | HeapObject::Stack { items, .. }
+            | HeapObject::ImmutableArrayBuilder { items, .. }
+            | HeapObject::ImmutableList { items, .. }
+            | HeapObject::ImmutableListBuilder { items, .. } => {
                 for val in items {
                     if let ManagedValue::Object(child) = val {
                         out.push(*child);
@@ -3225,6 +3637,12 @@ impl GcHeap {
                 }
             }
             HeapObject::Dictionary {
+                comparer, entries, ..
+            }
+            | HeapObject::ImmutableDictionary {
+                comparer, entries, ..
+            }
+            | HeapObject::ImmutableDictionaryBuilder {
                 comparer, entries, ..
             } => {
                 if let Some(cmp) = comparer {
@@ -4486,6 +4904,138 @@ mod tests {
         assert!(heap.get(stream).is_ok());
         assert_eq!(heap.get_string(pq_elem)?, "task");
         assert_eq!(heap.get_string(pq_prio)?, "p1");
+        Ok(())
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines, clippy::similar_names)]
+    fn phase23a_memory_array_pool_and_immutable_collections_traced_by_gc() -> Result<()> {
+        let mut heap = GcHeap::new(GcPolicy::default());
+
+        // 1. Memory<T> -> backing array with string elements; ReadOnlyMemory<char> -> string
+        let mem_item = heap.alloc_string("mem-live")?;
+        let mem_arr = heap.alloc_array_with_elements(
+            ArrayElementKind::String,
+            vec![ManagedValue::Object(mem_item)],
+        )?;
+        let mem = heap.alloc_memory(
+            TypeId::MEMORY_OF_T,
+            false,
+            ArrayElementKind::String,
+            SpanBacking::Array(mem_arr),
+            0,
+            1,
+        )?;
+        let mem_str = heap.alloc_string("hello-memory")?;
+        let ro_char_mem = heap.alloc_memory(
+            TypeId::READONLY_MEMORY_OF_T,
+            true,
+            ArrayElementKind::I32,
+            SpanBacking::String(mem_str),
+            0,
+            5,
+        )?;
+
+        // 2. ArrayPool<string> -> pooled bucket array -> contained string
+        let pool = heap.alloc_array_pool(TypeId::ARRAY_POOL_OF_T, ArrayElementKind::String)?;
+        let pooled_str = heap.alloc_string("pooled-elem")?;
+        let pooled_arr = heap.alloc_array_with_elements(
+            ArrayElementKind::String,
+            vec![ManagedValue::Object(pooled_str)],
+        )?;
+        heap.array_pool_mut(pool)?.1.push(vec![pooled_arr]);
+
+        // 3. ImmutableArray<string> + ImmutableArray<string>.Builder
+        let ia_str = heap.alloc_string("ia-item")?;
+        let ia_backing = heap.alloc_array_with_elements(
+            ArrayElementKind::String,
+            vec![ManagedValue::Object(ia_str)],
+        )?;
+        let imm_arr = heap.alloc_immutable_array(
+            TypeId::IMMUTABLE_ARRAY_OF_T,
+            ArrayElementKind::String,
+            Some(ia_backing),
+        )?;
+        let iab_str = heap.alloc_string("iab-item")?;
+        let imm_arr_builder = heap.alloc_immutable_array_builder(
+            TypeId::IMMUTABLE_ARRAY_BUILDER,
+            ArrayElementKind::String,
+            4,
+        )?;
+        if let HeapObject::ImmutableArrayBuilder { items, .. } = heap.get_mut(imm_arr_builder)? {
+            items.push(ManagedValue::Object(iab_str));
+        }
+
+        // 4. ImmutableList<string> + ImmutableList<string>.Builder
+        let il_str = heap.alloc_string("il-item")?;
+        let imm_list = heap.alloc_immutable_list(
+            TypeId::IMMUTABLE_LIST_OF_T,
+            ArrayElementKind::String,
+            vec![ManagedValue::Object(il_str)],
+        )?;
+        let ilb_str = heap.alloc_string("ilb-item")?;
+        let imm_list_builder = heap.alloc_immutable_list_builder(
+            TypeId::IMMUTABLE_LIST_BUILDER,
+            ArrayElementKind::String,
+            vec![ManagedValue::Object(ilb_str)],
+        )?;
+
+        // 5. ImmutableDictionary<string, string> + Builder (comparer + keys + values)
+        let cmp =
+            heap.alloc_string_comparer(crate::types::StringComparerKind::OrdinalIgnoreCase)?;
+        let id_k = heap.alloc_string("KeyA")?;
+        let id_v = heap.alloc_string("ValA")?;
+        let imm_dict = heap.alloc_immutable_dictionary(
+            TypeId::IMMUTABLE_DICTIONARY_OF_KV,
+            Some(cmp),
+            vec![(ManagedValue::Object(id_k), ManagedValue::Object(id_v))],
+        )?;
+        let idb_k = heap.alloc_string("KeyB")?;
+        let idb_v = heap.alloc_string("ValB")?;
+        let imm_dict_builder = heap.alloc_immutable_dictionary_builder(
+            TypeId::IMMUTABLE_DICTIONARY_BUILDER,
+            Some(cmp),
+            vec![(ManagedValue::Object(idb_k), ManagedValue::Object(idb_v))],
+        )?;
+
+        // 6. Unreachable objects (including Index, Range, unreachable Memory, and dead string)
+        let dead_idx = heap.alloc_index(3, true)?;
+        let dead_rng = heap.alloc_range(1, false, 2, true)?;
+        let dead_str = heap.alloc_string("dead-garbage")?;
+
+        let report = heap.collect(&[
+            mem,
+            ro_char_mem,
+            pool,
+            imm_arr,
+            imm_arr_builder,
+            imm_list,
+            imm_list_builder,
+            imm_dict,
+            imm_dict_builder,
+        ])?;
+        assert_eq!(report.reclaimed_objects, 3);
+        assert!(heap.get(dead_idx).is_err());
+        assert!(heap.get(dead_rng).is_err());
+        assert!(heap.get(dead_str).is_err());
+
+        // All transitively referenced objects survive!
+        assert_eq!(heap.get_string(mem_item)?, "mem-live");
+        assert_eq!(heap.get_string(mem_str)?, "hello-memory");
+        assert_eq!(heap.get_string(pooled_str)?, "pooled-elem");
+        assert_eq!(heap.get_string(ia_str)?, "ia-item");
+        assert_eq!(heap.get_string(iab_str)?, "iab-item");
+        assert_eq!(heap.get_string(il_str)?, "il-item");
+        assert_eq!(heap.get_string(ilb_str)?, "ilb-item");
+        assert!(heap.get(cmp).is_ok());
+        assert_eq!(heap.get_string(id_k)?, "KeyA");
+        assert_eq!(heap.get_string(id_v)?, "ValA");
+        assert_eq!(heap.get_string(idb_k)?, "KeyB");
+        assert_eq!(heap.get_string(idb_v)?, "ValB");
+
+        // Dropping all roots reclaims the entire graph cleanly.
+        let final_report = heap.collect(&[])?;
+        assert_eq!(final_report.live_after, 0);
         Ok(())
     }
 }

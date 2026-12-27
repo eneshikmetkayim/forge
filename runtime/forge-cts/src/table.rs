@@ -1884,6 +1884,11 @@ impl TypeTable {
         let builtin_match = match source_def {
             TypeId::ARRAY
             | TypeId::LIST
+            | TypeId::IMMUTABLE_ARRAY_OF_T
+            | TypeId::IMMUTABLE_ARRAY_BUILDER
+            | TypeId::IMMUTABLE_LIST_OF_T
+            | TypeId::IMMUTABLE_LIST_BUILDER
+            | TypeId::ARRAY_SEGMENT_OF_T
             | TypeId::REGEX_MATCH_COLLECTION
             | TypeId::REGEX_GROUP_COLLECTION => matches!(
                 target_def,
@@ -1897,6 +1902,8 @@ impl TypeTable {
             TypeId::STRING => matches!(target_def, TypeId::IENUMERABLE | TypeId::IENUMERABLE_OF_T),
             TypeId::DICTIONARY
             | TypeId::CONCURRENT_DICTIONARY
+            | TypeId::IMMUTABLE_DICTIONARY_OF_KV
+            | TypeId::IMMUTABLE_DICTIONARY_BUILDER
             | TypeId::HASH_SET
             | TypeId::DICTIONARY_KEY_COLLECTION
             | TypeId::DICTIONARY_VALUE_COLLECTION => matches!(
@@ -1915,6 +1922,9 @@ impl TypeTable {
                 TypeId::IENUMERABLE | TypeId::IENUMERABLE_OF_T | TypeId::IORDERED_ENUMERABLE_OF_T
             ),
             TypeId::LIST_ENUMERATOR
+            | TypeId::IMMUTABLE_ARRAY_ENUMERATOR
+            | TypeId::IMMUTABLE_LIST_ENUMERATOR
+            | TypeId::IMMUTABLE_DICTIONARY_ENUMERATOR
             | TypeId::HASH_SET_ENUMERATOR
             | TypeId::QUEUE_ENUMERATOR
             | TypeId::STACK_ENUMERATOR
@@ -3999,6 +4009,179 @@ impl TypeTable {
                 Some(TypeId::OBJECT),
                 FieldLayout::new(),
             ),
+            make_builtin(
+                TypeId::INDEX,
+                "System",
+                "Index",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::RANGE,
+                "System",
+                "Range",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::VALUE_TUPLE_2,
+                "System",
+                "ValueTuple`2",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::from_fields(vec![
+                    FieldDescriptor {
+                        token: MetadataToken::NULL,
+                        owner_type_id: TypeId::VALUE_TUPLE_2,
+                        name: String::from("Item1"),
+                        flags: 0,
+                        is_static: false,
+                        slot_index: 0,
+                        field_type: ElementType::Var(0),
+                        default_value: ManagedValue::Null,
+                    },
+                    FieldDescriptor {
+                        token: MetadataToken::NULL,
+                        owner_type_id: TypeId::VALUE_TUPLE_2,
+                        name: String::from("Item2"),
+                        flags: 0,
+                        is_static: false,
+                        slot_index: 1,
+                        field_type: ElementType::Var(1),
+                        default_value: ManagedValue::Null,
+                    },
+                ]),
+            ),
+            make_builtin(
+                TypeId::MEMORY_OF_T,
+                "System",
+                "Memory`1",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::READONLY_MEMORY_OF_T,
+                "System",
+                "ReadOnlyMemory`1",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::ARRAY_SEGMENT_OF_T,
+                "System",
+                "ArraySegment`1",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::ARRAY_POOL_OF_T,
+                "System.Buffers",
+                "ArrayPool`1",
+                0x0000_0001,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::IMMUTABLE_ARRAY_OF_T,
+                "System.Collections.Immutable",
+                "ImmutableArray`1",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::IMMUTABLE_ARRAY_BUILDER,
+                "System.Collections.Immutable",
+                "ImmutableArray`1+Builder",
+                0x0000_0001,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::IMMUTABLE_ARRAY_ENUMERATOR,
+                "System.Collections.Immutable",
+                "ImmutableArray`1+Enumerator",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::IMMUTABLE_LIST_OF_T,
+                "System.Collections.Immutable",
+                "ImmutableList`1",
+                0x0000_0001,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::IMMUTABLE_LIST_BUILDER,
+                "System.Collections.Immutable",
+                "ImmutableList`1+Builder",
+                0x0000_0001,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::IMMUTABLE_LIST_ENUMERATOR,
+                "System.Collections.Immutable",
+                "ImmutableList`1+Enumerator",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::IMMUTABLE_DICTIONARY_OF_KV,
+                "System.Collections.Immutable",
+                "ImmutableDictionary`2",
+                0x0000_0001,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::IMMUTABLE_DICTIONARY_BUILDER,
+                "System.Collections.Immutable",
+                "ImmutableDictionary`2+Builder",
+                0x0000_0001,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::IMMUTABLE_DICTIONARY_ENUMERATOR,
+                "System.Collections.Immutable",
+                "ImmutableDictionary`2+Enumerator",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::IMMUTABLE_ARRAY_STATIC,
+                "System.Collections.Immutable",
+                "ImmutableArray",
+                0x0000_0001,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::IMMUTABLE_LIST_STATIC,
+                "System.Collections.Immutable",
+                "ImmutableList",
+                0x0000_0001,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::IMMUTABLE_DICTIONARY_STATIC,
+                "System.Collections.Immutable",
+                "ImmutableDictionary",
+                0x0000_0001,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
         ];
 
         for mut desc in builtins {
@@ -4300,6 +4483,41 @@ fn builtin_type_id_by_name(namespace: &str, name: &str) -> Option<TypeId> {
             Some(TypeId::JSON_IGNORE_ATTRIBUTE)
         }
         ("System.Collections.Generic", "PriorityQueue`2") => Some(TypeId::PRIORITY_QUEUE),
+        ("System", "Index") => Some(TypeId::INDEX),
+        ("System", "Range") => Some(TypeId::RANGE),
+        ("System", "ValueTuple`2") => Some(TypeId::VALUE_TUPLE_2),
+        ("System", "Memory`1") => Some(TypeId::MEMORY_OF_T),
+        ("System", "ReadOnlyMemory`1") => Some(TypeId::READONLY_MEMORY_OF_T),
+        ("System", "ArraySegment`1") => Some(TypeId::ARRAY_SEGMENT_OF_T),
+        ("System.Buffers", "ArrayPool`1") => Some(TypeId::ARRAY_POOL_OF_T),
+        ("System.Collections.Immutable", "ImmutableArray`1") => Some(TypeId::IMMUTABLE_ARRAY_OF_T),
+        ("System.Collections.Immutable", "ImmutableArray`1+Builder") => {
+            Some(TypeId::IMMUTABLE_ARRAY_BUILDER)
+        }
+        ("System.Collections.Immutable", "ImmutableArray`1+Enumerator") => {
+            Some(TypeId::IMMUTABLE_ARRAY_ENUMERATOR)
+        }
+        ("System.Collections.Immutable", "ImmutableList`1") => Some(TypeId::IMMUTABLE_LIST_OF_T),
+        ("System.Collections.Immutable", "ImmutableList`1+Builder") => {
+            Some(TypeId::IMMUTABLE_LIST_BUILDER)
+        }
+        ("System.Collections.Immutable", "ImmutableList`1+Enumerator") => {
+            Some(TypeId::IMMUTABLE_LIST_ENUMERATOR)
+        }
+        ("System.Collections.Immutable", "ImmutableDictionary`2") => {
+            Some(TypeId::IMMUTABLE_DICTIONARY_OF_KV)
+        }
+        ("System.Collections.Immutable", "ImmutableDictionary`2+Builder") => {
+            Some(TypeId::IMMUTABLE_DICTIONARY_BUILDER)
+        }
+        ("System.Collections.Immutable", "ImmutableDictionary`2+Enumerator") => {
+            Some(TypeId::IMMUTABLE_DICTIONARY_ENUMERATOR)
+        }
+        ("System.Collections.Immutable", "ImmutableArray") => Some(TypeId::IMMUTABLE_ARRAY_STATIC),
+        ("System.Collections.Immutable", "ImmutableList") => Some(TypeId::IMMUTABLE_LIST_STATIC),
+        ("System.Collections.Immutable", "ImmutableDictionary") => {
+            Some(TypeId::IMMUTABLE_DICTIONARY_STATIC)
+        }
         _ => None,
     }
 }

@@ -2874,3 +2874,205 @@ fn phase21c_bit_operations_corelib_semantics() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn phase23a_index_range_memory_pool_and_immutable_unit_tests() -> Result<()> {
+    let mut heap = GcHeap::new(GcPolicy::default());
+    let types = TypeTable::builtin_only();
+    let monitors = MonitorTable::new();
+    let mut host = TestHost::new(0);
+    let mut ctx = CoreLibContext {
+        heap: &mut heap,
+        types: &types,
+        monitors: &monitors,
+        thread_id: ManagedThreadId::MAIN,
+        host: &mut host,
+    };
+
+    // 1. Index & Range: negative index throws, GetOffset
+    let bad_idx = dispatch_newobj(
+        &mut ctx,
+        "System",
+        "Index",
+        &sig(
+            true,
+            vec![ElementType::I4, ElementType::Boolean],
+            ElementType::Void,
+        ),
+        &[CoreValue::I32(-1), CoreValue::I32(0)],
+    )?;
+    assert_eq!(
+        bad_idx,
+        CoreLibOutcome::throw(BuiltInExceptionKind::ArgumentOutOfRangeException)
+    );
+
+    let CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(idx_ref))) = dispatch_static_method(
+        &mut ctx,
+        "System",
+        "Index",
+        "FromEnd",
+        &sig(false, vec![ElementType::I4], ElementType::Object),
+        &[CoreValue::I32(2)],
+    )?
+    else {
+        return Err(ForgeError::runtime(590, "expected Index object"));
+    };
+    let off = dispatch_instance_method(
+        &mut ctx,
+        "System",
+        "Index",
+        "GetOffset",
+        &sig(true, vec![ElementType::I4], ElementType::I4),
+        CoreValue::ObjectRef(idx_ref),
+        &[CoreValue::I32(10)],
+    )?;
+    assert_eq!(off, CoreLibOutcome::Returned(Some(CoreValue::I32(8))));
+
+    // 2. ArrayPool<int> Rent/Return(clearArray: true) reuse & GC tracing across forced collect()
+    let pool_ref = ctx
+        .heap
+        .alloc_array_pool(TypeId::ARRAY_POOL_OF_T, ArrayElementKind::I32)?;
+    let rent_sig = sig(true, vec![ElementType::I4], ElementType::Object);
+    let CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(arr1))) =
+        crate::dispatch_array_pool_instance(
+            &mut ctx,
+            "Rent",
+            &rent_sig,
+            CoreValue::ObjectRef(pool_ref),
+            &[CoreValue::I32(20)],
+        )?
+    else {
+        return Err(ForgeError::runtime(590, "expected rented array"));
+    };
+    assert_eq!(ctx.heap.array_info(arr1)?.1, 32);
+    ctx.heap
+        .set_array_element(arr1, 0, ManagedValue::I32(999))?;
+    ctx.heap
+        .set_array_element(arr1, 19, ManagedValue::I32(888))?;
+
+    let return_sig = sig(
+        true,
+        vec![ElementType::Object, ElementType::Boolean],
+        ElementType::Void,
+    );
+    assert_eq!(
+        crate::dispatch_array_pool_instance(
+            &mut ctx,
+            "Return",
+            &return_sig,
+            CoreValue::ObjectRef(pool_ref),
+            &[CoreValue::ObjectRef(arr1), CoreValue::I32(1)],
+        )?,
+        CoreLibOutcome::Returned(None)
+    );
+
+    // Force GC with only `pool_ref` rooted: pooled array must survive!
+    let _ = ctx.heap.collect(&[pool_ref])?;
+    let CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(arr2))) =
+        crate::dispatch_array_pool_instance(
+            &mut ctx,
+            "Rent",
+            &rent_sig,
+            CoreValue::ObjectRef(pool_ref),
+            &[CoreValue::I32(20)],
+        )?
+    else {
+        return Err(ForgeError::runtime(590, "expected re-rented array"));
+    };
+    assert_eq!(arr1, arr2, "ArrayPool should reuse returned bucket array");
+    assert_eq!(
+        ctx.heap.get_array_element(arr2, 0)?.1,
+        ManagedValue::I32(0),
+        "clearArray=true must zero element 0"
+    );
+    assert_eq!(
+        ctx.heap.get_array_element(arr2, 19)?.1,
+        ManagedValue::I32(0),
+        "clearArray=true must zero element 19"
+    );
+
+    // 3. ReadOnlyMemory<char>.ToString() across forced GC cycle
+    let str_ref = ctx.heap.alloc_string("ForgeCLR-23A")?;
+    let ro_mem = ctx.heap.alloc_memory(
+        TypeId::READONLY_MEMORY_OF_T,
+        true,
+        ArrayElementKind::I32,
+        forge_gc::SpanBacking::String(str_ref),
+        5,
+        3,
+    )?;
+    let _ = ctx.heap.collect(&[ro_mem])?;
+    let CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(s_out))) =
+        crate::dispatch_memory_instance(
+            &mut ctx,
+            TypeId::READONLY_MEMORY_OF_T,
+            true,
+            TypeId::READONLY_SPAN_OF_T,
+            &ElementType::Char,
+            ArrayElementKind::I32,
+            "ToString",
+            &sig(true, vec![], ElementType::String),
+            CoreValue::ObjectRef(ro_mem),
+            &[],
+        )?
+    else {
+        return Err(ForgeError::runtime(
+            590,
+            "expected ReadOnlyMemory<char>.ToString() string",
+        ));
+    };
+    assert_eq!(ctx.heap.get_string(s_out)?, "CLR");
+
+    // 4. ImmutableList snapshot isolation across Add/SetItem + GC cycle
+    let il0 = ctx.heap.alloc_immutable_list(
+        TypeId::IMMUTABLE_LIST_OF_T,
+        ArrayElementKind::I32,
+        vec![],
+    )?;
+    let CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(il1))) =
+        crate::dispatch_immutable_list_instance(
+            &mut ctx,
+            TypeId::IMMUTABLE_LIST_OF_T,
+            TypeId::IMMUTABLE_LIST_BUILDER,
+            TypeId::IMMUTABLE_LIST_ENUMERATOR,
+            &ElementType::I4,
+            "Add",
+            &sig(true, vec![ElementType::I4], ElementType::Object),
+            CoreValue::ObjectRef(il0),
+            &[CoreValue::I32(10)],
+        )?
+    else {
+        return Err(ForgeError::runtime(590, "expected ImmutableList"));
+    };
+    let CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(il2))) =
+        crate::dispatch_immutable_list_instance(
+            &mut ctx,
+            TypeId::IMMUTABLE_LIST_OF_T,
+            TypeId::IMMUTABLE_LIST_BUILDER,
+            TypeId::IMMUTABLE_LIST_ENUMERATOR,
+            &ElementType::I4,
+            "SetItem",
+            &sig(
+                true,
+                vec![ElementType::I4, ElementType::I4],
+                ElementType::Object,
+            ),
+            CoreValue::ObjectRef(il1),
+            &[CoreValue::I32(0), CoreValue::I32(99)],
+        )?
+    else {
+        return Err(ForgeError::runtime(590, "expected ImmutableList"));
+    };
+    let _ = ctx.heap.collect(&[il0, il1, il2])?;
+    assert_eq!(ctx.heap.immutable_list_info(il0)?.2, &[]);
+    assert_eq!(
+        ctx.heap.immutable_list_info(il1)?.2,
+        &[ManagedValue::I32(10)]
+    );
+    assert_eq!(
+        ctx.heap.immutable_list_info(il2)?.2,
+        &[ManagedValue::I32(99)]
+    );
+    Ok(())
+}

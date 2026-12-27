@@ -234,7 +234,8 @@ impl Value {
             | ElementType::Class(_)
             | ElementType::ValueType(_)
             | ElementType::SzArray(_)
-            | ElementType::GenericInst { .. } => Ok(Self::Null),
+            | ElementType::GenericInst { .. }
+            | ElementType::ByRef(_) => Ok(Self::Null),
             other => Err(ForgeError::runtime(
                 508,
                 format!("unsupported managed type for local/slot initialization: {other:?}"),

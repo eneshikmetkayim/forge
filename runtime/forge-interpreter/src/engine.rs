@@ -12,7 +12,8 @@ use forge_corelib::{
     ByRefTarget, CoreLibContext, CoreLibHost, CoreLibOutcome, CoreValue, ForgeBigInt, ForgeDecimal,
     HashSetBulkOp, MAX_DATETIME_TICKS, MIN_DATETIME_TICKS, STOPWATCH_FREQUENCY, UNIX_EPOCH_TICKS,
     apply_alignment, default_object_to_string as corelib_default_to_string,
-    dispatch_builder_of_t_instance, dispatch_builder_of_t_static,
+    dispatch_array_pool_instance, dispatch_array_segment_instance, dispatch_array_segment_newobj,
+    dispatch_array_segment_static, dispatch_builder_of_t_instance, dispatch_builder_of_t_static,
     dispatch_builtin_enumerator_instance, dispatch_collection_get_enumerator,
     dispatch_compression_stream_newobj, dispatch_concurrent_dict_get_enumerator,
     dispatch_concurrent_dict_keys_or_values, dispatch_concurrent_dict_method,
@@ -21,17 +22,25 @@ use forge_corelib::{
     dispatch_dictionary_projection_collection, dispatch_enum_generic_static,
     dispatch_enumerable_empty, dispatch_enumerable_range, dispatch_enumerable_repeat,
     dispatch_equality_comparer, dispatch_hash_set_method, dispatch_hash_set_newobj,
-    dispatch_http_client_instance, dispatch_http_content_instance, dispatch_instance_method,
+    dispatch_http_client_instance, dispatch_http_content_instance,
+    dispatch_immutable_array_builder_instance, dispatch_immutable_array_instance,
+    dispatch_immutable_array_static_generic, dispatch_immutable_dict_builder_instance,
+    dispatch_immutable_dict_instance, dispatch_immutable_dict_static_generic,
+    dispatch_immutable_list_builder_instance, dispatch_immutable_list_instance,
+    dispatch_immutable_list_static_generic, dispatch_instance_method,
     dispatch_interpolated_append_generic, dispatch_json_deserialize, dispatch_json_serialize,
     dispatch_kvp_instance, dispatch_kvp_newobj, dispatch_list_method, dispatch_list_newobj,
-    dispatch_memory_extensions_generic, dispatch_memory_extensions_static, dispatch_newobj,
+    dispatch_memory_extensions_generic, dispatch_memory_extensions_static,
+    dispatch_memory_instance, dispatch_memory_newobj, dispatch_memory_static, dispatch_newobj,
     dispatch_nullable_helper_generic, dispatch_nullable_instance, dispatch_nullable_newobj,
     dispatch_nullable_static, dispatch_priority_queue_method, dispatch_priority_queue_newobj,
-    dispatch_queue_method, dispatch_queue_newobj, dispatch_reflection_instance,
-    dispatch_reflection_static, dispatch_span_enumerator_instance, dispatch_span_instance,
-    dispatch_span_newobj, dispatch_span_static, dispatch_stack_method, dispatch_stack_newobj,
-    dispatch_static_method, dispatch_string_comparer_instance, dispatch_task_awaiter_instance,
-    dispatch_task_generic_static, dispatch_task_of_t_instance, dispatch_value_task_of_t_ctor,
+    dispatch_queue_method, dispatch_queue_newobj, dispatch_range_instance,
+    dispatch_reflection_instance, dispatch_reflection_static,
+    dispatch_runtime_helpers_get_sub_array, dispatch_span_enumerator_instance,
+    dispatch_span_instance, dispatch_span_newobj, dispatch_span_static, dispatch_stack_method,
+    dispatch_stack_newobj, dispatch_static_method, dispatch_string_comparer_instance,
+    dispatch_task_awaiter_instance, dispatch_task_generic_static, dispatch_task_of_t_instance,
+    dispatch_value_task_of_t_ctor, dispatch_value_tuple2_instance, dispatch_value_tuple2_newobj,
     dispose_managed_stream_object, dispose_utf8_json_writer, find_concurrent_dict_key,
     format_boxed_value, format_datetime, format_guid, format_timespan, inspect_cancellation_token,
     managed_value_hash_code, managed_values_equal_with_types,
@@ -149,6 +158,7 @@ struct SharedRuntimeState {
     heap: GcHeap,
     interned_strings: HashMap<(usize, MetadataToken), GcRef>,
     interned_types: HashMap<TypeId, GcRef>,
+    shared_array_pools: HashMap<TypeId, GcRef>,
     method_cache: HashMap<MetadataToken, CompiledMethod>,
     method_targets: Vec<ResolvedMethodTarget>,
     method_target_cache: HashMap<ResolvedMethodTarget, MethodHandle>,
@@ -176,6 +186,7 @@ impl SharedRuntimeState {
             heap,
             interned_strings: HashMap::new(),
             interned_types: HashMap::new(),
+            shared_array_pools: HashMap::new(),
             method_cache: HashMap::new(),
             method_targets: Vec::new(),
             method_target_cache: HashMap::new(),
@@ -202,6 +213,7 @@ impl SharedRuntimeState {
     fn collect_shared_non_static_roots(&self, out: &mut Vec<GcRef>) {
         out.extend(self.interned_strings.values().copied());
         out.extend(self.interned_types.values().copied());
+        out.extend(self.shared_array_pools.values().copied());
         out.extend(self.thread_objects.values().copied());
         out.extend(self.uncaught_thread_exceptions.iter().copied());
         for roots in self.pinned_worker_roots.values() {
@@ -2998,6 +3010,93 @@ impl<'a, 'b> StepExec<'a, 'b> {
                             }
                         }
 
+                        if matches!(
+                            self.state.types.get(owner_type_id)?.generic_def,
+                            Some(TypeId::MEMORY_OF_T | TypeId::READONLY_MEMORY_OF_T)
+                        ) && member_ref.name == ".ctor"
+                        {
+                            let is_ro = self.state.types.get(owner_type_id)?.generic_def
+                                == Some(TypeId::READONLY_MEMORY_OF_T);
+                            let elem_ty = self
+                                .state
+                                .types
+                                .get(owner_type_id)?
+                                .generic_type_args
+                                .first()
+                                .cloned()
+                                .unwrap_or(ElementType::Object);
+                            let elem_kind = self.element_type_to_array_kind(&elem_ty)?;
+                            let core_args = pop_core_args(call_stack, sig.params.len())?;
+                            let outcome = self.run_corelib(call_stack, |ctx| {
+                                dispatch_memory_newobj(
+                                    ctx,
+                                    owner_type_id,
+                                    is_ro,
+                                    elem_kind,
+                                    &sig,
+                                    &core_args,
+                                )
+                            })?;
+                            if self.apply_corelib_outcome(call_stack, outcome)? {
+                                return Ok(());
+                            }
+                        }
+
+                        if self.state.types.get(owner_type_id)?.generic_def
+                            == Some(TypeId::ARRAY_SEGMENT_OF_T)
+                            && member_ref.name == ".ctor"
+                        {
+                            let elem_ty = self
+                                .state
+                                .types
+                                .get(owner_type_id)?
+                                .generic_type_args
+                                .first()
+                                .cloned()
+                                .unwrap_or(ElementType::Object);
+                            let elem_kind = self.element_type_to_array_kind(&elem_ty)?;
+                            let core_args = pop_core_args(call_stack, sig.params.len())?;
+                            let outcome = self.run_corelib(call_stack, |ctx| {
+                                dispatch_array_segment_newobj(
+                                    ctx,
+                                    owner_type_id,
+                                    elem_kind,
+                                    &sig,
+                                    &core_args,
+                                )
+                            })?;
+                            if self.apply_corelib_outcome(call_stack, outcome)? {
+                                return Ok(());
+                            }
+                        }
+
+                        if self.state.types.get(owner_type_id)?.generic_def
+                            == Some(TypeId::VALUE_TUPLE_2)
+                            && member_ref.name == ".ctor"
+                        {
+                            let (t1, t2) = {
+                                let gargs = &self.state.types.get(owner_type_id)?.generic_type_args;
+                                (
+                                    gargs.first().cloned().unwrap_or(ElementType::Object),
+                                    gargs.get(1).cloned().unwrap_or(ElementType::Object),
+                                )
+                            };
+                            let core_args = pop_core_args(call_stack, sig.params.len())?;
+                            let outcome = self.run_corelib(call_stack, |ctx| {
+                                dispatch_value_tuple2_newobj(
+                                    ctx,
+                                    owner_type_id,
+                                    &t1,
+                                    &t2,
+                                    &sig,
+                                    &core_args,
+                                )
+                            })?;
+                            if self.apply_corelib_outcome(call_stack, outcome)? {
+                                return Ok(());
+                            }
+                        }
+
                         if self.state.types.get(owner_type_id)?.generic_def
                             == Some(TypeId::KEY_VALUE_PAIR)
                             && member_ref.name == ".ctor"
@@ -3899,6 +3998,7 @@ impl<'a, 'b> StepExec<'a, 'b> {
         current_frame_mut(call_stack)?.push(val)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn try_load_bcl_static_field(
         &mut self,
         call_stack: &[CallFrame],
@@ -3909,6 +4009,60 @@ impl<'a, 'b> StepExec<'a, 'b> {
         }
         let cur_metadata = self.current_metadata(call_stack);
         let mr = cur_metadata.member_ref(token.row_index())?;
+        if mr.class.table() == Some(TableId::TypeSpec) && mr.name == "Empty" {
+            let asm_idx = self.current_asm_idx(call_stack);
+            let (type_args, method_args) = call_stack.last().map_or_else(
+                || (Vec::new(), Vec::new()),
+                |f| (f.type_args().to_vec(), f.method_args().to_vec()),
+            );
+            let owner_id = self
+                .state
+                .types
+                .resolve_type_token_in_context_in_assemblies(
+                    asm_idx,
+                    mr.class,
+                    self.metadatas,
+                    &type_args,
+                    &method_args,
+                )?;
+            let (generic_def, gargs) = {
+                let d = self.state.types.get(owner_id)?;
+                (d.generic_def, d.generic_type_args.clone())
+            };
+            match generic_def {
+                Some(TypeId::IMMUTABLE_ARRAY_OF_T) => {
+                    let elem_ty = gargs.first().cloned().unwrap_or(ElementType::Object);
+                    let elem_kind = self.element_type_to_array_kind(&elem_ty)?;
+                    self.maybe_collect_garbage(call_stack, &[])?;
+                    let empty_arr = self.state.heap.alloc_array(elem_kind, 0)?;
+                    let imm_ref = self.state.heap.alloc_immutable_array(
+                        owner_id,
+                        elem_kind,
+                        Some(empty_arr),
+                    )?;
+                    return Ok(Some(Value::ObjectRef(imm_ref)));
+                }
+                Some(TypeId::IMMUTABLE_LIST_OF_T) => {
+                    let elem_ty = gargs.first().cloned().unwrap_or(ElementType::Object);
+                    let elem_kind = self.element_type_to_array_kind(&elem_ty)?;
+                    self.maybe_collect_garbage(call_stack, &[])?;
+                    let imm_ref =
+                        self.state
+                            .heap
+                            .alloc_immutable_list(owner_id, elem_kind, Vec::new())?;
+                    return Ok(Some(Value::ObjectRef(imm_ref)));
+                }
+                Some(TypeId::IMMUTABLE_DICTIONARY_OF_KV) => {
+                    self.maybe_collect_garbage(call_stack, &[])?;
+                    let imm_ref =
+                        self.state
+                            .heap
+                            .alloc_immutable_dictionary(owner_id, None, Vec::new())?;
+                    return Ok(Some(Value::ObjectRef(imm_ref)));
+                }
+                _ => return Ok(None),
+            }
+        }
         if mr.class.table() != Some(TableId::TypeRef) {
             return Ok(None);
         }
@@ -4744,6 +4898,208 @@ impl<'a, 'b> StepExec<'a, 'b> {
                         )?;
                         self.apply_corelib_outcome(call_stack, outcome)
                     }
+                    ("System.Runtime.CompilerServices", "RuntimeHelpers", "GetSubArray") => {
+                        let sig = MethodSig::parse(member_ref.signature)?;
+                        let elem_ty = method_args.first().cloned().unwrap_or(ElementType::Object);
+                        let elem_kind = self.element_type_to_array_kind(&elem_ty)?;
+                        let core_args = pop_core_args(call_stack, sig.params.len())?;
+                        let outcome = self.run_corelib(call_stack, |ctx| {
+                            dispatch_runtime_helpers_get_sub_array(ctx, elem_kind, &core_args)
+                        })?;
+                        self.apply_corelib_outcome(call_stack, outcome)
+                    }
+                    ("System.Runtime.CompilerServices", "RuntimeHelpers", "CreateSpan") => {
+                        let elem_ty = method_args.first().cloned().unwrap_or(ElementType::Object);
+                        let elem_kind = self.element_type_to_array_kind(&elem_ty)?;
+                        let handle_val = current_frame_mut(call_stack)?.pop()?;
+                        let field_tok_raw = match handle_val {
+                            Value::I64(v) => u32::try_from(v).map_err(|_| {
+                                ForgeError::runtime(546, format!("invalid RuntimeFieldHandle {v}"))
+                            })?,
+                            Value::I32(v) => v.cast_unsigned(),
+                            other => {
+                                return Err(ForgeError::runtime(
+                                    509,
+                                    format!(
+                                        "RuntimeHelpers.CreateSpan expected RuntimeFieldHandle, found {other}"
+                                    ),
+                                ));
+                            }
+                        };
+                        let field_tok = MetadataToken::from_raw(field_tok_raw);
+                        let (field_asm_idx, local_field_tok) =
+                            unscope_token(field_tok, self.metadatas.len());
+                        let field_md = self.metadatas[field_asm_idx];
+                        let field_pe = &self.pes[field_asm_idx];
+                        let rva = field_md.find_field_rva(local_field_tok)?.ok_or_else(|| {
+                            ForgeError::runtime(
+                                547,
+                                format!(
+                                    "FieldRVA entry missing for RuntimeFieldHandle {field_tok}"
+                                ),
+                            )
+                        })?;
+                        let raw_data = field_pe.slice_from_rva(rva)?;
+                        let blob_size: usize = if local_field_tok.table() == Some(TableId::Field) {
+                            field_md
+                                .field(local_field_tok.row_index())
+                                .ok()
+                                .and_then(|f| forge_metadata::FieldSig::parse(f.signature).ok())
+                                .and_then(|fs| match fs.field_type {
+                                    ElementType::I1 | ElementType::U1 | ElementType::Boolean => {
+                                        Some(1)
+                                    }
+                                    ElementType::I2 | ElementType::U2 | ElementType::Char => {
+                                        Some(2)
+                                    }
+                                    ElementType::I4 | ElementType::U4 | ElementType::R4 => Some(4),
+                                    ElementType::I8 | ElementType::U8 | ElementType::R8 => Some(8),
+                                    ElementType::ValueType(tok) | ElementType::Class(tok)
+                                        if tok.table() == Some(TableId::TypeDef) =>
+                                    {
+                                        field_md.type_def(tok.row_index()).ok().and_then(|td| {
+                                            td.type_name
+                                                .strip_prefix("__StaticArrayInitTypeSize=")
+                                                .and_then(|rest| rest.split('_').next())
+                                                .and_then(|n| n.parse::<usize>().ok())
+                                        })
+                                    }
+                                    _ => None,
+                                })
+                                .unwrap_or(0)
+                        } else {
+                            0
+                        };
+                        let elements: Vec<ManagedValue> = match elem_ty {
+                            ElementType::Boolean => (0..blob_size)
+                                .map(|i| {
+                                    raw_data
+                                        .get(i)
+                                        .map(|&b| ManagedValue::Bool(b != 0))
+                                        .ok_or_else(|| {
+                                            ForgeError::runtime(541, "truncated FieldRVA bool span")
+                                        })
+                                })
+                                .collect::<Result<Vec<_>>>()?,
+                            ElementType::I1 => (0..blob_size)
+                                .map(|i| {
+                                    raw_data
+                                        .get(i)
+                                        .map(|&b| {
+                                            ManagedValue::I32(i32::from(i8::from_le_bytes([b])))
+                                        })
+                                        .ok_or_else(|| {
+                                            ForgeError::runtime(
+                                                541,
+                                                "truncated FieldRVA sbyte span",
+                                            )
+                                        })
+                                })
+                                .collect::<Result<Vec<_>>>()?,
+                            ElementType::U1 => (0..blob_size)
+                                .map(|i| {
+                                    raw_data
+                                        .get(i)
+                                        .map(|&b| ManagedValue::I32(i32::from(b)))
+                                        .ok_or_else(|| {
+                                            ForgeError::runtime(541, "truncated FieldRVA byte span")
+                                        })
+                                })
+                                .collect::<Result<Vec<_>>>()?,
+                            ElementType::I2 => (0..blob_size / 2)
+                                .map(|i| {
+                                    let b = raw_data.get(i * 2..i * 2 + 2).ok_or_else(|| {
+                                        ForgeError::runtime(541, "truncated FieldRVA i16 span")
+                                    })?;
+                                    Ok(ManagedValue::I32(i32::from(i16::from_le_bytes([
+                                        b[0], b[1],
+                                    ]))))
+                                })
+                                .collect::<Result<Vec<_>>>()?,
+                            ElementType::U2 | ElementType::Char => (0..blob_size / 2)
+                                .map(|i| {
+                                    let b = raw_data.get(i * 2..i * 2 + 2).ok_or_else(|| {
+                                        ForgeError::runtime(541, "truncated FieldRVA u16/char span")
+                                    })?;
+                                    Ok(ManagedValue::I32(i32::from(u16::from_le_bytes([
+                                        b[0], b[1],
+                                    ]))))
+                                })
+                                .collect::<Result<Vec<_>>>()?,
+                            ElementType::I4 | ElementType::U4 => (0..blob_size / 4)
+                                .map(|i| {
+                                    let b = raw_data.get(i * 4..i * 4 + 4).ok_or_else(|| {
+                                        ForgeError::runtime(541, "truncated FieldRVA i32 span")
+                                    })?;
+                                    Ok(ManagedValue::I32(i32::from_le_bytes([
+                                        b[0], b[1], b[2], b[3],
+                                    ])))
+                                })
+                                .collect::<Result<Vec<_>>>()?,
+                            ElementType::I8 | ElementType::U8 => (0..blob_size / 8)
+                                .map(|i| {
+                                    let b = raw_data.get(i * 8..i * 8 + 8).ok_or_else(|| {
+                                        ForgeError::runtime(541, "truncated FieldRVA i64 span")
+                                    })?;
+                                    Ok(ManagedValue::I64(i64::from_le_bytes([
+                                        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+                                    ])))
+                                })
+                                .collect::<Result<Vec<_>>>()?,
+                            ElementType::R4 => (0..blob_size / 4)
+                                .map(|i| {
+                                    let b = raw_data.get(i * 4..i * 4 + 4).ok_or_else(|| {
+                                        ForgeError::runtime(541, "truncated FieldRVA f32 span")
+                                    })?;
+                                    Ok(ManagedValue::F32(u32::from_le_bytes([
+                                        b[0], b[1], b[2], b[3],
+                                    ])))
+                                })
+                                .collect::<Result<Vec<_>>>()?,
+                            ElementType::R8 => (0..blob_size / 8)
+                                .map(|i| {
+                                    let b = raw_data.get(i * 8..i * 8 + 8).ok_or_else(|| {
+                                        ForgeError::runtime(541, "truncated FieldRVA f64 span")
+                                    })?;
+                                    Ok(ManagedValue::F64(u64::from_le_bytes([
+                                        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+                                    ])))
+                                })
+                                .collect::<Result<Vec<_>>>()?,
+                            other => {
+                                return Err(ForgeError::runtime(
+                                    531,
+                                    format!(
+                                        "RuntimeHelpers.CreateSpan unsupported for element type {other:?}"
+                                    ),
+                                ));
+                            }
+                        };
+                        let len = elements.len();
+                        let ro_span_type_id = self
+                            .state
+                            .types
+                            .instantiate_generic_type_by_id_in_assemblies(
+                                TypeId::READONLY_SPAN_OF_T,
+                                vec![elem_ty],
+                                self.metadatas,
+                            )?;
+                        self.maybe_collect_garbage(call_stack, &[])?;
+                        let arr_ref = self
+                            .state
+                            .heap
+                            .alloc_array_with_elements(elem_kind, elements)?;
+                        let span_ref = self.state.heap.alloc_span(
+                            ro_span_type_id,
+                            true,
+                            elem_kind,
+                            forge_gc::SpanBacking::Array(arr_ref),
+                            0,
+                            len,
+                        )?;
+                        current_frame_mut(call_stack)?.push(Value::ObjectRef(span_ref))?;
+                        Ok(true)
+                    }
                     ("System", "MemoryExtensions", _) => {
                         let sig = MethodSig::parse(member_ref.signature)?;
                         let elem_ty = method_args.first().cloned().unwrap_or(ElementType::Object);
@@ -4756,13 +5112,336 @@ impl<'a, 'b> StepExec<'a, 'b> {
                                 vec![elem_ty.clone()],
                                 self.metadatas,
                             )?;
+                        let mem_type_id = self
+                            .state
+                            .types
+                            .instantiate_generic_type_by_id_in_assemblies(
+                                TypeId::MEMORY_OF_T,
+                                vec![elem_ty.clone()],
+                                self.metadatas,
+                            )?;
                         let core_args = pop_core_args(call_stack, sig.params.len())?;
                         let outcome = self.run_corelib(call_stack, |ctx| {
                             dispatch_memory_extensions_generic(
                                 ctx,
                                 span_type_id,
+                                mem_type_id,
                                 &elem_ty,
                                 elem_kind,
+                                member_ref.name,
+                                &sig,
+                                &core_args,
+                            )
+                        })?;
+                        self.apply_corelib_outcome(call_stack, outcome)
+                    }
+                    ("System.Collections.Immutable", "ImmutableArray", _) => {
+                        let sig = MethodSig::parse(member_ref.signature)?;
+                        let elem_ty = method_args.first().cloned().unwrap_or(ElementType::Object);
+                        let elem_kind = self.element_type_to_array_kind(&elem_ty)?;
+                        let imm_arr_type_id = self
+                            .state
+                            .types
+                            .instantiate_generic_type_by_id_in_assemblies(
+                                TypeId::IMMUTABLE_ARRAY_OF_T,
+                                vec![elem_ty.clone()],
+                                self.metadatas,
+                            )?;
+                        let builder_type_id = self
+                            .state
+                            .types
+                            .instantiate_generic_type_by_id_in_assemblies(
+                                TypeId::IMMUTABLE_ARRAY_BUILDER,
+                                vec![elem_ty.clone()],
+                                self.metadatas,
+                            )?;
+                        if matches!(member_ref.name, "CreateRange" | "ToImmutableArray")
+                            && sig.params.len() == 1
+                        {
+                            let src = current_frame_mut(call_stack)?.pop()?;
+                            let Value::ObjectRef(src_ref) = src else {
+                                self.throw_builtin_with_message(
+                                    call_stack,
+                                    BuiltInExceptionKind::ArgumentNullException,
+                                    Some("Value cannot be null. (Parameter 'items')"),
+                                )?;
+                                return Ok(true);
+                            };
+                            if let HeapObject::ImmutableArrayBuilder { items, .. } =
+                                self.state.heap.get(src_ref)?
+                            {
+                                let snapshot = items.clone();
+                                self.maybe_collect_garbage(call_stack, &[src_ref])?;
+                                let arr_ref = self
+                                    .state
+                                    .heap
+                                    .alloc_array_with_elements(elem_kind, snapshot)?;
+                                let imm_ref = self.state.heap.alloc_immutable_array(
+                                    imm_arr_type_id,
+                                    elem_kind,
+                                    Some(arr_ref),
+                                )?;
+                                current_frame_mut(call_stack)?.push(Value::ObjectRef(imm_ref))?;
+                                return Ok(true);
+                            }
+                            let task = LinqTask::with_root(LinqCont::TerminalStart {
+                                state: TerminalState::ToImmutableArray {
+                                    imm_array_type_id: imm_arr_type_id,
+                                    elem_type: elem_ty,
+                                    elem_kind,
+                                    items: Vec::new(),
+                                },
+                            });
+                            let _ = self.drive_linq_continuation(
+                                call_stack,
+                                task,
+                                DriveStart::GetEnumerator(src_ref),
+                            )?;
+                            return Ok(true);
+                        }
+                        let core_args = pop_core_args(call_stack, sig.params.len())?;
+                        let outcome = self.run_corelib(call_stack, |ctx| {
+                            dispatch_immutable_array_static_generic(
+                                ctx,
+                                imm_arr_type_id,
+                                builder_type_id,
+                                &elem_ty,
+                                elem_kind,
+                                member_ref.name,
+                                &sig,
+                                &core_args,
+                            )
+                        })?;
+                        self.apply_corelib_outcome(call_stack, outcome)
+                    }
+                    ("System.Collections.Immutable", "ImmutableList", _) => {
+                        let sig = MethodSig::parse(member_ref.signature)?;
+                        let elem_ty = method_args.first().cloned().unwrap_or(ElementType::Object);
+                        let elem_kind = self.element_type_to_array_kind(&elem_ty)?;
+                        let imm_list_type_id = self
+                            .state
+                            .types
+                            .instantiate_generic_type_by_id_in_assemblies(
+                                TypeId::IMMUTABLE_LIST_OF_T,
+                                vec![elem_ty.clone()],
+                                self.metadatas,
+                            )?;
+                        let builder_type_id = self
+                            .state
+                            .types
+                            .instantiate_generic_type_by_id_in_assemblies(
+                                TypeId::IMMUTABLE_LIST_BUILDER,
+                                vec![elem_ty.clone()],
+                                self.metadatas,
+                            )?;
+                        if matches!(member_ref.name, "CreateRange" | "ToImmutableList")
+                            && sig.params.len() == 1
+                        {
+                            let src = current_frame_mut(call_stack)?.pop()?;
+                            let Value::ObjectRef(src_ref) = src else {
+                                self.throw_builtin_with_message(
+                                    call_stack,
+                                    BuiltInExceptionKind::ArgumentNullException,
+                                    Some("Value cannot be null. (Parameter 'source')"),
+                                )?;
+                                return Ok(true);
+                            };
+                            let task = LinqTask::with_root(LinqCont::TerminalStart {
+                                state: TerminalState::ToImmutableList {
+                                    imm_list_type_id,
+                                    elem_type: elem_ty,
+                                    elem_kind,
+                                    items: Vec::new(),
+                                },
+                            });
+                            let _ = self.drive_linq_continuation(
+                                call_stack,
+                                task,
+                                DriveStart::GetEnumerator(src_ref),
+                            )?;
+                            return Ok(true);
+                        }
+                        let core_args = pop_core_args(call_stack, sig.params.len())?;
+                        let outcome = self.run_corelib(call_stack, |ctx| {
+                            dispatch_immutable_list_static_generic(
+                                ctx,
+                                imm_list_type_id,
+                                builder_type_id,
+                                &elem_ty,
+                                elem_kind,
+                                member_ref.name,
+                                &sig,
+                                &core_args,
+                            )
+                        })?;
+                        self.apply_corelib_outcome(call_stack, outcome)
+                    }
+                    ("System.Collections.Immutable", "ImmutableDictionary", _) => {
+                        let sig = MethodSig::parse(member_ref.signature)?;
+                        if matches!(member_ref.name, "CreateRange" | "ToImmutableDictionary") {
+                            let param_count = sig.params.len();
+                            let mut args = Vec::with_capacity(param_count);
+                            {
+                                let caller = current_frame_mut(call_stack)?;
+                                for _ in 0..param_count {
+                                    args.push(caller.pop()?);
+                                }
+                            }
+                            args.reverse();
+                            let (src_val, key_sel, elem_sel, comparer, key_ty, val_ty) =
+                                if member_ref.name == "CreateRange" {
+                                    let key_ty =
+                                        method_args.first().cloned().unwrap_or(ElementType::Object);
+                                    let val_ty =
+                                        method_args.get(1).cloned().unwrap_or(ElementType::Object);
+                                    match param_count {
+                                        1 => (args[0], None, None, None, key_ty, val_ty),
+                                        2 => {
+                                            let cmp = match args[0] {
+                                                Value::ObjectRef(r) => Some(r),
+                                                _ => None,
+                                            };
+                                            (args[1], None, None, cmp, key_ty, val_ty)
+                                        }
+                                        3 => {
+                                            let cmp = match args[0] {
+                                                Value::ObjectRef(r) => Some(r),
+                                                _ => None,
+                                            };
+                                            (args[2], None, None, cmp, key_ty, val_ty)
+                                        }
+                                        _ => return Ok(false),
+                                    }
+                                } else {
+                                    let is_kvp_overload = param_count == 1
+                                        || (method_args.len() == 2
+                                            && args.get(1).is_some_and(|v| match v {
+                                                Value::ObjectRef(r) => !matches!(
+                                                    self.state.heap.get(*r),
+                                                    Ok(HeapObject::Delegate { .. })
+                                                ),
+                                                _ => false,
+                                            }));
+                                    if is_kvp_overload {
+                                        let key_ty = method_args
+                                            .first()
+                                            .cloned()
+                                            .unwrap_or(ElementType::Object);
+                                        let val_ty = method_args
+                                            .get(1)
+                                            .cloned()
+                                            .unwrap_or(ElementType::Object);
+                                        let cmp = args.get(1).and_then(|v| match *v {
+                                            Value::ObjectRef(r) => Some(r),
+                                            _ => None,
+                                        });
+                                        (args[0], None, None, cmp, key_ty, val_ty)
+                                    } else {
+                                        let src_ty = method_args
+                                            .first()
+                                            .cloned()
+                                            .unwrap_or(ElementType::Object);
+                                        let key_ty = method_args
+                                            .get(1)
+                                            .cloned()
+                                            .unwrap_or(ElementType::Object);
+                                        let has_elem_sel = method_args.len() >= 3;
+                                        let val_ty = if has_elem_sel {
+                                            method_args
+                                                .get(2)
+                                                .cloned()
+                                                .unwrap_or(ElementType::Object)
+                                        } else {
+                                            src_ty
+                                        };
+                                        let Value::ObjectRef(ks) = args[1] else {
+                                            self.throw_builtin_with_message(
+                                                call_stack,
+                                                BuiltInExceptionKind::ArgumentNullException,
+                                                Some("Value cannot be null. (Parameter 'keySelector')"),
+                                            )?;
+                                            return Ok(true);
+                                        };
+                                        let (es, cmp_idx) = if has_elem_sel {
+                                            let Value::ObjectRef(es_ref) = args[2] else {
+                                                self.throw_builtin_with_message(
+                                                    call_stack,
+                                                    BuiltInExceptionKind::ArgumentNullException,
+                                                    Some(
+                                                        "Value cannot be null. (Parameter 'elementSelector')",
+                                                    ),
+                                                )?;
+                                                return Ok(true);
+                                            };
+                                            (Some(es_ref), 3usize)
+                                        } else {
+                                            (None, 2usize)
+                                        };
+                                        let cmp = args.get(cmp_idx).and_then(|v| match *v {
+                                            Value::ObjectRef(r) => Some(r),
+                                            _ => None,
+                                        });
+                                        (args[0], Some(ks), es, cmp, key_ty, val_ty)
+                                    }
+                                };
+                            let Value::ObjectRef(src_ref) = src_val else {
+                                self.throw_builtin_with_message(
+                                    call_stack,
+                                    BuiltInExceptionKind::ArgumentNullException,
+                                    Some("Value cannot be null. (Parameter 'source')"),
+                                )?;
+                                return Ok(true);
+                            };
+                            let imm_dict_type_id = self
+                                .state
+                                .types
+                                .instantiate_generic_type_by_id_in_assemblies(
+                                    TypeId::IMMUTABLE_DICTIONARY_OF_KV,
+                                    vec![key_ty.clone(), val_ty.clone()],
+                                    self.metadatas,
+                                )?;
+                            let task = LinqTask::with_root(LinqCont::TerminalStart {
+                                state: TerminalState::ToImmutableDictionary {
+                                    imm_dict_type_id,
+                                    key_type: key_ty,
+                                    val_type: val_ty,
+                                    key_selector: key_sel,
+                                    elem_selector: elem_sel,
+                                    comparer,
+                                    entries: Vec::new(),
+                                },
+                            });
+                            let _ = self.drive_linq_continuation(
+                                call_stack,
+                                task,
+                                DriveStart::GetEnumerator(src_ref),
+                            )?;
+                            return Ok(true);
+                        }
+                        let key_ty = method_args.first().cloned().unwrap_or(ElementType::Object);
+                        let val_ty = method_args.get(1).cloned().unwrap_or(ElementType::Object);
+                        let imm_dict_type_id = self
+                            .state
+                            .types
+                            .instantiate_generic_type_by_id_in_assemblies(
+                                TypeId::IMMUTABLE_DICTIONARY_OF_KV,
+                                vec![key_ty.clone(), val_ty.clone()],
+                                self.metadatas,
+                            )?;
+                        let builder_type_id = self
+                            .state
+                            .types
+                            .instantiate_generic_type_by_id_in_assemblies(
+                                TypeId::IMMUTABLE_DICTIONARY_BUILDER,
+                                vec![key_ty, val_ty],
+                                self.metadatas,
+                            )?;
+                        let core_args = pop_core_args(call_stack, sig.params.len())?;
+                        let outcome = self.run_corelib(call_stack, |ctx| {
+                            dispatch_immutable_dict_static_generic(
+                                ctx,
+                                imm_dict_type_id,
+                                builder_type_id,
                                 member_ref.name,
                                 &sig,
                                 &core_args,
@@ -5698,11 +6377,16 @@ impl<'a, 'b> StepExec<'a, 'b> {
             if matches!(
                 def_id,
                 TypeId::LIST_ENUMERATOR
+                    | TypeId::IMMUTABLE_ARRAY_ENUMERATOR
+                    | TypeId::IMMUTABLE_LIST_ENUMERATOR
+                    | TypeId::IMMUTABLE_DICTIONARY_ENUMERATOR
                     | TypeId::DICTIONARY_ENUMERATOR
                     | TypeId::DICTIONARY_KEY_COLLECTION_ENUMERATOR
                     | TypeId::DICTIONARY_VALUE_COLLECTION_ENUMERATOR
                     | TypeId::SPAN_OF_T
                     | TypeId::READONLY_SPAN_OF_T
+                    | TypeId::MEMORY_OF_T
+                    | TypeId::READONLY_MEMORY_OF_T
                     | TypeId::SPAN_ENUMERATOR
                     | TypeId::READONLY_SPAN_ENUMERATOR
                     | TypeId::JSON_ARRAY_ENUMERATOR
@@ -6531,6 +7215,9 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 self.state.types.get(owner_type_id)?.generic_def,
                 Some(
                     TypeId::LIST_ENUMERATOR
+                        | TypeId::IMMUTABLE_ARRAY_ENUMERATOR
+                        | TypeId::IMMUTABLE_LIST_ENUMERATOR
+                        | TypeId::IMMUTABLE_DICTIONARY_ENUMERATOR
                         | TypeId::HASH_SET_ENUMERATOR
                         | TypeId::QUEUE_ENUMERATOR
                         | TypeId::STACK_ENUMERATOR
@@ -6704,6 +7391,665 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 let (receiver, _) = pop_core_receiver_and_args(call_stack, sig.params.len())?;
                 let outcome = self.run_corelib(call_stack, |ctx| {
                     dispatch_span_enumerator_instance(ctx, member_ref.name, &sig, receiver)
+                })?;
+                if self.apply_corelib_outcome(call_stack, outcome)? {
+                    return Ok(());
+                }
+            }
+
+            if self.state.types.get(owner_type_id)?.generic_def == Some(TypeId::VALUE_TUPLE_2)
+                && sig.has_this
+            {
+                let (t1, t2) = {
+                    let gargs = &self.state.types.get(owner_type_id)?.generic_type_args;
+                    (
+                        gargs.first().cloned().unwrap_or(ElementType::Object),
+                        gargs.get(1).cloned().unwrap_or(ElementType::Object),
+                    )
+                };
+                let (receiver, core_args) =
+                    pop_core_receiver_and_args(call_stack, sig.params.len())?;
+                let outcome = self.run_corelib(call_stack, |ctx| {
+                    dispatch_value_tuple2_instance(
+                        ctx,
+                        owner_type_id,
+                        &t1,
+                        &t2,
+                        member_ref.name,
+                        &sig,
+                        receiver,
+                        &core_args,
+                    )
+                })?;
+                if self.apply_corelib_outcome(call_stack, outcome)? {
+                    return Ok(());
+                }
+            }
+
+            if matches!(
+                self.state.types.get(owner_type_id)?.generic_def,
+                Some(TypeId::MEMORY_OF_T | TypeId::READONLY_MEMORY_OF_T)
+            ) {
+                let is_ro = self.state.types.get(owner_type_id)?.generic_def
+                    == Some(TypeId::READONLY_MEMORY_OF_T);
+                let elem_ty = self
+                    .state
+                    .types
+                    .get(owner_type_id)?
+                    .generic_type_args
+                    .first()
+                    .cloned()
+                    .unwrap_or(ElementType::Object);
+                let elem_kind = self.element_type_to_array_kind(&elem_ty)?;
+                if sig.has_this {
+                    let span_def = if is_ro {
+                        TypeId::READONLY_SPAN_OF_T
+                    } else {
+                        TypeId::SPAN_OF_T
+                    };
+                    let span_type_id = self
+                        .state
+                        .types
+                        .instantiate_generic_type_by_id_in_assemblies(
+                            span_def,
+                            vec![elem_ty.clone()],
+                            self.metadatas,
+                        )?;
+                    let (receiver, core_args) =
+                        pop_core_receiver_and_args(call_stack, sig.params.len())?;
+                    let outcome = self.run_corelib(call_stack, |ctx| {
+                        dispatch_memory_instance(
+                            ctx,
+                            owner_type_id,
+                            is_ro,
+                            span_type_id,
+                            &elem_ty,
+                            elem_kind,
+                            member_ref.name,
+                            &sig,
+                            receiver,
+                            &core_args,
+                        )
+                    })?;
+                    if self.apply_corelib_outcome(call_stack, outcome)? {
+                        return Ok(());
+                    }
+                } else {
+                    let ro_mem_type_id = self
+                        .state
+                        .types
+                        .instantiate_generic_type_by_id_in_assemblies(
+                            TypeId::READONLY_MEMORY_OF_T,
+                            vec![elem_ty.clone()],
+                            self.metadatas,
+                        )?;
+                    let core_args = pop_core_args(call_stack, sig.params.len())?;
+                    let outcome = self.run_corelib(call_stack, |ctx| {
+                        dispatch_memory_static(
+                            ctx,
+                            owner_type_id,
+                            is_ro,
+                            ro_mem_type_id,
+                            elem_kind,
+                            member_ref.name,
+                            &sig,
+                            &core_args,
+                        )
+                    })?;
+                    if self.apply_corelib_outcome(call_stack, outcome)? {
+                        return Ok(());
+                    }
+                }
+            }
+
+            if self.state.types.get(owner_type_id)?.generic_def == Some(TypeId::ARRAY_SEGMENT_OF_T)
+            {
+                let elem_ty = self
+                    .state
+                    .types
+                    .get(owner_type_id)?
+                    .generic_type_args
+                    .first()
+                    .cloned()
+                    .unwrap_or(ElementType::Object);
+                let elem_kind = self.element_type_to_array_kind(&elem_ty)?;
+                if sig.has_this {
+                    let (receiver, core_args) =
+                        pop_core_receiver_and_args(call_stack, sig.params.len())?;
+                    let outcome = self.run_corelib(call_stack, |ctx| {
+                        dispatch_array_segment_instance(
+                            ctx,
+                            owner_type_id,
+                            &elem_ty,
+                            elem_kind,
+                            member_ref.name,
+                            &sig,
+                            receiver,
+                            &core_args,
+                        )
+                    })?;
+                    if self.apply_corelib_outcome(call_stack, outcome)? {
+                        return Ok(());
+                    }
+                } else {
+                    let core_args = pop_core_args(call_stack, sig.params.len())?;
+                    let outcome = self.run_corelib(call_stack, |ctx| {
+                        dispatch_array_segment_static(
+                            ctx,
+                            owner_type_id,
+                            elem_kind,
+                            member_ref.name,
+                            &sig,
+                            &core_args,
+                        )
+                    })?;
+                    if self.apply_corelib_outcome(call_stack, outcome)? {
+                        return Ok(());
+                    }
+                }
+            }
+
+            if self.state.types.get(owner_type_id)?.generic_def == Some(TypeId::ARRAY_POOL_OF_T) {
+                let elem_ty = self
+                    .state
+                    .types
+                    .get(owner_type_id)?
+                    .generic_type_args
+                    .first()
+                    .cloned()
+                    .unwrap_or(ElementType::Object);
+                let elem_kind = self.element_type_to_array_kind(&elem_ty)?;
+                if !sig.has_this && member_ref.name == "get_Shared" && sig.params.is_empty() {
+                    let pool_ref = if let Some(&existing) =
+                        self.state.shared_array_pools.get(&owner_type_id)
+                        && self.state.heap.is_live(existing)
+                    {
+                        existing
+                    } else {
+                        self.maybe_collect_garbage(call_stack, &[])?;
+                        let fresh = self.state.heap.alloc_array_pool(owner_type_id, elem_kind)?;
+                        self.state.shared_array_pools.insert(owner_type_id, fresh);
+                        fresh
+                    };
+                    current_frame_mut(call_stack)?.push(Value::ObjectRef(pool_ref))?;
+                    return Ok(());
+                }
+                if sig.has_this {
+                    let (receiver, core_args) =
+                        pop_core_receiver_and_args(call_stack, sig.params.len())?;
+                    let outcome = self.run_corelib(call_stack, |ctx| {
+                        dispatch_array_pool_instance(
+                            ctx,
+                            member_ref.name,
+                            &sig,
+                            receiver,
+                            &core_args,
+                        )
+                    })?;
+                    if self.apply_corelib_outcome(call_stack, outcome)? {
+                        return Ok(());
+                    }
+                }
+            }
+
+            if self.state.types.get(owner_type_id)?.generic_def
+                == Some(TypeId::IMMUTABLE_ARRAY_OF_T)
+                && sig.has_this
+            {
+                let elem_ty = self
+                    .state
+                    .types
+                    .get(owner_type_id)?
+                    .generic_type_args
+                    .first()
+                    .cloned()
+                    .unwrap_or(ElementType::Object);
+                let elem_kind = self.element_type_to_array_kind(&elem_ty)?;
+                let ro_span_type_id = self
+                    .state
+                    .types
+                    .instantiate_generic_type_by_id_in_assemblies(
+                        TypeId::READONLY_SPAN_OF_T,
+                        vec![elem_ty.clone()],
+                        self.metadatas,
+                    )?;
+                let ro_mem_type_id = self
+                    .state
+                    .types
+                    .instantiate_generic_type_by_id_in_assemblies(
+                        TypeId::READONLY_MEMORY_OF_T,
+                        vec![elem_ty.clone()],
+                        self.metadatas,
+                    )?;
+                let builder_type_id = self
+                    .state
+                    .types
+                    .instantiate_generic_type_by_id_in_assemblies(
+                        TypeId::IMMUTABLE_ARRAY_BUILDER,
+                        vec![elem_ty.clone()],
+                        self.metadatas,
+                    )?;
+                let enum_type_id = self
+                    .state
+                    .types
+                    .instantiate_generic_type_by_id_in_assemblies(
+                        TypeId::IMMUTABLE_ARRAY_ENUMERATOR,
+                        vec![elem_ty.clone()],
+                        self.metadatas,
+                    )?;
+                let (receiver, core_args) =
+                    pop_core_receiver_and_args(call_stack, sig.params.len())?;
+                let outcome = self.run_corelib(call_stack, |ctx| {
+                    dispatch_immutable_array_instance(
+                        ctx,
+                        owner_type_id,
+                        ro_span_type_id,
+                        ro_mem_type_id,
+                        builder_type_id,
+                        enum_type_id,
+                        &elem_ty,
+                        elem_kind,
+                        member_ref.name,
+                        &sig,
+                        receiver,
+                        &core_args,
+                    )
+                })?;
+                if matches!(outcome, CoreLibOutcome::NotHandled)
+                    && member_ref.name == "AddRange"
+                    && sig.params.len() == 1
+                {
+                    let resolved_recv = match receiver {
+                        CoreValue::ByRef(t) => {
+                            self.run_corelib(call_stack, |ctx| ctx.load_byref(t))?
+                        }
+                        other => other,
+                    };
+                    let backing_opt = match resolved_recv {
+                        CoreValue::ObjectRef(r) => self.state.heap.immutable_array_info(r)?.2,
+                        _ => None,
+                    };
+                    let Some(arr_ref) = backing_opt else {
+                        self.throw_builtin(
+                            call_stack,
+                            BuiltInExceptionKind::NullReferenceException,
+                        )?;
+                        return Ok(());
+                    };
+                    let Some(src_ref) = core_args.first().copied().and_then(CoreValue::as_gc_ref)
+                    else {
+                        self.throw_builtin(
+                            call_stack,
+                            BuiltInExceptionKind::ArgumentNullException,
+                        )?;
+                        return Ok(());
+                    };
+                    let (_, len) = self.state.heap.array_info(arr_ref)?;
+                    let mut seed = Vec::with_capacity(len);
+                    for i in 0..len {
+                        seed.push(self.state.heap.get_array_element(arr_ref, i)?.1);
+                    }
+                    let task = LinqTask::with_root(LinqCont::TerminalStart {
+                        state: TerminalState::ToImmutableArray {
+                            imm_array_type_id: owner_type_id,
+                            elem_type: elem_ty,
+                            elem_kind,
+                            items: seed,
+                        },
+                    });
+                    let _ = self.drive_linq_continuation(
+                        call_stack,
+                        task,
+                        DriveStart::GetEnumerator(src_ref),
+                    )?;
+                    return Ok(());
+                }
+                if self.apply_corelib_outcome(call_stack, outcome)? {
+                    return Ok(());
+                }
+            }
+
+            if self.state.types.get(owner_type_id)?.generic_def
+                == Some(TypeId::IMMUTABLE_ARRAY_BUILDER)
+                && sig.has_this
+            {
+                let elem_ty = self
+                    .state
+                    .types
+                    .get(owner_type_id)?
+                    .generic_type_args
+                    .first()
+                    .cloned()
+                    .unwrap_or(ElementType::Object);
+                let imm_arr_type_id = self
+                    .state
+                    .types
+                    .instantiate_generic_type_by_id_in_assemblies(
+                        TypeId::IMMUTABLE_ARRAY_OF_T,
+                        vec![elem_ty.clone()],
+                        self.metadatas,
+                    )?;
+                let enum_type_id = self
+                    .state
+                    .types
+                    .instantiate_generic_type_by_id_in_assemblies(
+                        TypeId::IMMUTABLE_ARRAY_ENUMERATOR,
+                        vec![elem_ty.clone()],
+                        self.metadatas,
+                    )?;
+                let (receiver, core_args) =
+                    pop_core_receiver_and_args(call_stack, sig.params.len())?;
+                if member_ref.name == "AddRange" && sig.params.len() == 1 {
+                    let Some(builder_ref) = receiver.as_gc_ref() else {
+                        self.throw_builtin(
+                            call_stack,
+                            BuiltInExceptionKind::NullReferenceException,
+                        )?;
+                        return Ok(());
+                    };
+                    let Some(src_ref) = core_args.first().copied().and_then(CoreValue::as_gc_ref)
+                    else {
+                        self.throw_builtin(
+                            call_stack,
+                            BuiltInExceptionKind::ArgumentNullException,
+                        )?;
+                        return Ok(());
+                    };
+                    let task = LinqTask::with_root(LinqCont::TerminalStart {
+                        state: TerminalState::ImmutableBuilderAddRange {
+                            builder_ref,
+                            elem_type: elem_ty,
+                            items: Vec::new(),
+                        },
+                    });
+                    let _ = self.drive_linq_continuation(
+                        call_stack,
+                        task,
+                        DriveStart::GetEnumerator(src_ref),
+                    )?;
+                    return Ok(());
+                }
+                let outcome = self.run_corelib(call_stack, |ctx| {
+                    dispatch_immutable_array_builder_instance(
+                        ctx,
+                        imm_arr_type_id,
+                        enum_type_id,
+                        &elem_ty,
+                        member_ref.name,
+                        &sig,
+                        receiver,
+                        &core_args,
+                    )
+                })?;
+                if self.apply_corelib_outcome(call_stack, outcome)? {
+                    return Ok(());
+                }
+            }
+
+            if self.state.types.get(owner_type_id)?.generic_def == Some(TypeId::IMMUTABLE_LIST_OF_T)
+                && sig.has_this
+            {
+                let elem_ty = self
+                    .state
+                    .types
+                    .get(owner_type_id)?
+                    .generic_type_args
+                    .first()
+                    .cloned()
+                    .unwrap_or(ElementType::Object);
+                let elem_kind = self.element_type_to_array_kind(&elem_ty)?;
+                let builder_type_id = self
+                    .state
+                    .types
+                    .instantiate_generic_type_by_id_in_assemblies(
+                        TypeId::IMMUTABLE_LIST_BUILDER,
+                        vec![elem_ty.clone()],
+                        self.metadatas,
+                    )?;
+                let enum_type_id = self
+                    .state
+                    .types
+                    .instantiate_generic_type_by_id_in_assemblies(
+                        TypeId::IMMUTABLE_LIST_ENUMERATOR,
+                        vec![elem_ty.clone()],
+                        self.metadatas,
+                    )?;
+                let (receiver, core_args) =
+                    pop_core_receiver_and_args(call_stack, sig.params.len())?;
+                if member_ref.name == "AddRange" && sig.params.len() == 1 {
+                    let Some(list_ref) = receiver.as_gc_ref() else {
+                        self.throw_builtin(
+                            call_stack,
+                            BuiltInExceptionKind::NullReferenceException,
+                        )?;
+                        return Ok(());
+                    };
+                    let Some(src_ref) = core_args.first().copied().and_then(CoreValue::as_gc_ref)
+                    else {
+                        self.throw_builtin(
+                            call_stack,
+                            BuiltInExceptionKind::ArgumentNullException,
+                        )?;
+                        return Ok(());
+                    };
+                    let seed = self.state.heap.immutable_list_info(list_ref)?.2.to_vec();
+                    let task = LinqTask::with_root(LinqCont::TerminalStart {
+                        state: TerminalState::ToImmutableList {
+                            imm_list_type_id: owner_type_id,
+                            elem_type: elem_ty,
+                            elem_kind,
+                            items: seed,
+                        },
+                    });
+                    let _ = self.drive_linq_continuation(
+                        call_stack,
+                        task,
+                        DriveStart::GetEnumerator(src_ref),
+                    )?;
+                    return Ok(());
+                }
+                let outcome = self.run_corelib(call_stack, |ctx| {
+                    dispatch_immutable_list_instance(
+                        ctx,
+                        owner_type_id,
+                        builder_type_id,
+                        enum_type_id,
+                        &elem_ty,
+                        member_ref.name,
+                        &sig,
+                        receiver,
+                        &core_args,
+                    )
+                })?;
+                if self.apply_corelib_outcome(call_stack, outcome)? {
+                    return Ok(());
+                }
+            }
+
+            if self.state.types.get(owner_type_id)?.generic_def
+                == Some(TypeId::IMMUTABLE_LIST_BUILDER)
+                && sig.has_this
+            {
+                let elem_ty = self
+                    .state
+                    .types
+                    .get(owner_type_id)?
+                    .generic_type_args
+                    .first()
+                    .cloned()
+                    .unwrap_or(ElementType::Object);
+                let imm_list_type_id = self
+                    .state
+                    .types
+                    .instantiate_generic_type_by_id_in_assemblies(
+                        TypeId::IMMUTABLE_LIST_OF_T,
+                        vec![elem_ty.clone()],
+                        self.metadatas,
+                    )?;
+                let enum_type_id = self
+                    .state
+                    .types
+                    .instantiate_generic_type_by_id_in_assemblies(
+                        TypeId::IMMUTABLE_LIST_ENUMERATOR,
+                        vec![elem_ty.clone()],
+                        self.metadatas,
+                    )?;
+                let (receiver, core_args) =
+                    pop_core_receiver_and_args(call_stack, sig.params.len())?;
+                if member_ref.name == "AddRange" && sig.params.len() == 1 {
+                    let Some(builder_ref) = receiver.as_gc_ref() else {
+                        self.throw_builtin(
+                            call_stack,
+                            BuiltInExceptionKind::NullReferenceException,
+                        )?;
+                        return Ok(());
+                    };
+                    let Some(src_ref) = core_args.first().copied().and_then(CoreValue::as_gc_ref)
+                    else {
+                        self.throw_builtin(
+                            call_stack,
+                            BuiltInExceptionKind::ArgumentNullException,
+                        )?;
+                        return Ok(());
+                    };
+                    let task = LinqTask::with_root(LinqCont::TerminalStart {
+                        state: TerminalState::ImmutableBuilderAddRange {
+                            builder_ref,
+                            elem_type: elem_ty,
+                            items: Vec::new(),
+                        },
+                    });
+                    let _ = self.drive_linq_continuation(
+                        call_stack,
+                        task,
+                        DriveStart::GetEnumerator(src_ref),
+                    )?;
+                    return Ok(());
+                }
+                let outcome = self.run_corelib(call_stack, |ctx| {
+                    dispatch_immutable_list_builder_instance(
+                        ctx,
+                        imm_list_type_id,
+                        enum_type_id,
+                        &elem_ty,
+                        member_ref.name,
+                        &sig,
+                        receiver,
+                        &core_args,
+                    )
+                })?;
+                if self.apply_corelib_outcome(call_stack, outcome)? {
+                    return Ok(());
+                }
+            }
+
+            if self.state.types.get(owner_type_id)?.generic_def
+                == Some(TypeId::IMMUTABLE_DICTIONARY_OF_KV)
+                && sig.has_this
+            {
+                let (key_ty, val_ty) = {
+                    let gargs = &self.state.types.get(owner_type_id)?.generic_type_args;
+                    (
+                        gargs.first().cloned().unwrap_or(ElementType::Object),
+                        gargs.get(1).cloned().unwrap_or(ElementType::Object),
+                    )
+                };
+                let builder_type_id = self
+                    .state
+                    .types
+                    .instantiate_generic_type_by_id_in_assemblies(
+                        TypeId::IMMUTABLE_DICTIONARY_BUILDER,
+                        vec![key_ty.clone(), val_ty.clone()],
+                        self.metadatas,
+                    )?;
+                let enum_type_id = self
+                    .state
+                    .types
+                    .instantiate_generic_type_by_id_in_assemblies(
+                        TypeId::IMMUTABLE_DICTIONARY_ENUMERATOR,
+                        vec![key_ty.clone(), val_ty.clone()],
+                        self.metadatas,
+                    )?;
+                let kvp_type_id = self
+                    .state
+                    .types
+                    .instantiate_generic_type_by_id_in_assemblies(
+                        TypeId::KEY_VALUE_PAIR,
+                        vec![key_ty.clone(), val_ty.clone()],
+                        self.metadatas,
+                    )?;
+                let (receiver, core_args) =
+                    pop_core_receiver_and_args(call_stack, sig.params.len())?;
+                let outcome = self.run_corelib(call_stack, |ctx| {
+                    dispatch_immutable_dict_instance(
+                        ctx,
+                        owner_type_id,
+                        builder_type_id,
+                        enum_type_id,
+                        kvp_type_id,
+                        &key_ty,
+                        &val_ty,
+                        member_ref.name,
+                        &sig,
+                        receiver,
+                        &core_args,
+                    )
+                })?;
+                if self.apply_corelib_outcome(call_stack, outcome)? {
+                    return Ok(());
+                }
+            }
+
+            if self.state.types.get(owner_type_id)?.generic_def
+                == Some(TypeId::IMMUTABLE_DICTIONARY_BUILDER)
+                && sig.has_this
+            {
+                let (key_ty, val_ty) = {
+                    let gargs = &self.state.types.get(owner_type_id)?.generic_type_args;
+                    (
+                        gargs.first().cloned().unwrap_or(ElementType::Object),
+                        gargs.get(1).cloned().unwrap_or(ElementType::Object),
+                    )
+                };
+                let imm_dict_type_id = self
+                    .state
+                    .types
+                    .instantiate_generic_type_by_id_in_assemblies(
+                        TypeId::IMMUTABLE_DICTIONARY_OF_KV,
+                        vec![key_ty.clone(), val_ty.clone()],
+                        self.metadatas,
+                    )?;
+                let enum_type_id = self
+                    .state
+                    .types
+                    .instantiate_generic_type_by_id_in_assemblies(
+                        TypeId::IMMUTABLE_DICTIONARY_ENUMERATOR,
+                        vec![key_ty.clone(), val_ty.clone()],
+                        self.metadatas,
+                    )?;
+                let kvp_type_id = self
+                    .state
+                    .types
+                    .instantiate_generic_type_by_id_in_assemblies(
+                        TypeId::KEY_VALUE_PAIR,
+                        vec![key_ty.clone(), val_ty.clone()],
+                        self.metadatas,
+                    )?;
+                let (receiver, core_args) =
+                    pop_core_receiver_and_args(call_stack, sig.params.len())?;
+                let outcome = self.run_corelib(call_stack, |ctx| {
+                    dispatch_immutable_dict_builder_instance(
+                        ctx,
+                        imm_dict_type_id,
+                        enum_type_id,
+                        kvp_type_id,
+                        &key_ty,
+                        &val_ty,
+                        member_ref.name,
+                        &sig,
+                        receiver,
+                        &core_args,
+                    )
                 })?;
                 if self.apply_corelib_outcome(call_stack, outcome)? {
                     return Ok(());
@@ -7811,6 +9157,29 @@ impl<'a, 'b> StepExec<'a, 'b> {
                     ));
                     return Ok(());
                 }
+                if tr_namespace == "System" && tr_name == "Range" {
+                    let vt_int_int_type_id = self
+                        .state
+                        .types
+                        .instantiate_generic_type_by_id_in_assemblies(
+                            TypeId::VALUE_TUPLE_2,
+                            vec![ElementType::I4, ElementType::I4],
+                            self.metadatas,
+                        )?;
+                    let outcome = self.run_corelib(call_stack, |ctx| {
+                        dispatch_range_instance(
+                            ctx,
+                            vt_int_int_type_id,
+                            member_ref.name,
+                            &sig,
+                            receiver,
+                            &core_args,
+                        )
+                    })?;
+                    if self.apply_corelib_outcome(call_stack, outcome)? {
+                        return Ok(());
+                    }
+                }
                 let outcome = self.run_corelib(call_stack, |ctx| {
                     dispatch_instance_method(
                         ctx,
@@ -8147,11 +9516,20 @@ impl<'a, 'b> StepExec<'a, 'b> {
                         vec![ElementType::Char],
                         self.metadatas,
                     )?;
+                let ro_char_mem_id = self
+                    .state
+                    .types
+                    .instantiate_generic_type_by_id_in_assemblies(
+                        TypeId::READONLY_MEMORY_OF_T,
+                        vec![ElementType::Char],
+                        self.metadatas,
+                    )?;
                 let core_args = try_pop_core_args(call_stack, sig.params.len())?;
                 let outcome = self.run_corelib(call_stack, |ctx| {
                     dispatch_memory_extensions_static(
                         ctx,
                         ro_char_span_id,
+                        ro_char_mem_id,
                         member_ref.name,
                         &sig,
                         &core_args,
@@ -8228,6 +9606,7 @@ impl<'a, 'b> StepExec<'a, 'b> {
             statics: &mut self.state.statics,
             interned_strings: &self.state.interned_strings,
             interned_types: &mut self.state.interned_types,
+            shared_array_pools: &self.state.shared_array_pools,
             thread_objects: &self.state.thread_objects,
             pinned_worker_roots: &self.state.pinned_worker_roots,
             uncaught_thread_exceptions: &self.state.uncaught_thread_exceptions,
@@ -9374,6 +10753,8 @@ impl<'a, 'b> StepExec<'a, 'b> {
                             | TypeId::DATE_TIME
                             | TypeId::TIME_SPAN
                             | TypeId::GUID
+                            | TypeId::INDEX
+                            | TypeId::RANGE
                             | TypeId::DEFAULT_INTERPOLATED_STRING_HANDLER
                             | TypeId::BIG_INTEGER
                             | TypeId::JSON_ELEMENT
@@ -9402,7 +10783,14 @@ impl<'a, 'b> StepExec<'a, 'b> {
                     .types
                     .resolve_scoped_type_token(*generic_type, self.metadatas)
                 {
-                    if ty_id == TypeId::NULLABLE_OF_T {
+                    if matches!(
+                        ty_id,
+                        TypeId::NULLABLE_OF_T
+                            | TypeId::VALUE_TUPLE_2
+                            | TypeId::MEMORY_OF_T
+                            | TypeId::READONLY_MEMORY_OF_T
+                            | TypeId::IMMUTABLE_ARRAY_OF_T
+                    ) {
                         return true;
                     }
                     if let Ok(desc) = self.state.types.get(ty_id)
@@ -9487,6 +10875,14 @@ impl<'a, 'b> StepExec<'a, 'b> {
                         }
                         TypeId::GUID => {
                             let r = self.state.heap.alloc_guid([0u8; 16])?;
+                            return Ok(Value::ObjectRef(r));
+                        }
+                        TypeId::INDEX => {
+                            let r = self.state.heap.alloc_index(0, false)?;
+                            return Ok(Value::ObjectRef(r));
+                        }
+                        TypeId::RANGE => {
+                            let r = self.state.heap.alloc_range(0, false, 0, false)?;
                             return Ok(Value::ObjectRef(r));
                         }
                         TypeId::BIG_INTEGER => {
@@ -9616,6 +11012,54 @@ impl<'a, 'b> StepExec<'a, 'b> {
                             def_inner,
                             None,
                         )?;
+                        return Ok(Value::ObjectRef(r));
+                    }
+                    if def_id == TypeId::VALUE_TUPLE_2 {
+                        let closed_id = self
+                            .state
+                            .types
+                            .resolve_element_type_to_type_id_in_assemblies(
+                                elem_ty,
+                                self.metadatas,
+                            )?;
+                        let fields = self.alloc_default_fields_for_type(closed_id, depth + 1)?;
+                        let obj_ref = self.state.heap.alloc_instance(closed_id, fields)?;
+                        return Ok(Value::ObjectRef(obj_ref));
+                    }
+                    if matches!(def_id, TypeId::MEMORY_OF_T | TypeId::READONLY_MEMORY_OF_T) {
+                        let closed_id = self
+                            .state
+                            .types
+                            .resolve_element_type_to_type_id_in_assemblies(
+                                elem_ty,
+                                self.metadatas,
+                            )?;
+                        let inner_ty = type_args.first().cloned().unwrap_or(ElementType::Object);
+                        let elem_kind = self.element_type_to_array_kind(&inner_ty)?;
+                        let r = self.state.heap.alloc_memory(
+                            closed_id,
+                            def_id == TypeId::READONLY_MEMORY_OF_T,
+                            elem_kind,
+                            forge_gc::SpanBacking::Empty,
+                            0,
+                            0,
+                        )?;
+                        return Ok(Value::ObjectRef(r));
+                    }
+                    if def_id == TypeId::IMMUTABLE_ARRAY_OF_T {
+                        let closed_id = self
+                            .state
+                            .types
+                            .resolve_element_type_to_type_id_in_assemblies(
+                                elem_ty,
+                                self.metadatas,
+                            )?;
+                        let inner_ty = type_args.first().cloned().unwrap_or(ElementType::Object);
+                        let elem_kind = self.element_type_to_array_kind(&inner_ty)?;
+                        let r = self
+                            .state
+                            .heap
+                            .alloc_immutable_array(closed_id, elem_kind, None)?;
                         return Ok(Value::ObjectRef(r));
                     }
                     if self.state.types.get(def_id)?.token.is_some() {
@@ -10196,10 +11640,20 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 let count = match self.state.heap.get(obj_ref)? {
                     HeapObject::List { items, .. }
                     | HeapObject::HashSet { items, .. }
-                    | HeapObject::Stack { items, .. } => items.len(),
+                    | HeapObject::Stack { items, .. }
+                    | HeapObject::ImmutableArrayBuilder { items, .. }
+                    | HeapObject::ImmutableList { items, .. }
+                    | HeapObject::ImmutableListBuilder { items, .. } => items.len(),
+                    HeapObject::ImmutableArray { backing, .. } => match *backing {
+                        Some(arr_ref) => self.state.heap.array_info(arr_ref)?.1,
+                        None => 0,
+                    },
+                    HeapObject::ArraySegment { count, .. } => *count,
                     HeapObject::Queue { items, .. } => items.len(),
                     HeapObject::Array { elements, .. } => elements.len(),
-                    HeapObject::Dictionary { entries, .. } => entries.len(),
+                    HeapObject::Dictionary { entries, .. }
+                    | HeapObject::ImmutableDictionary { entries, .. }
+                    | HeapObject::ImmutableDictionaryBuilder { entries, .. } => entries.len(),
                     HeapObject::ConcurrentDictionary { entries, .. } => entries.len(),
                     HeapObject::RegexMatchCollection { matches } => matches.len(),
                     HeapObject::RegexGroupCollection { groups } => groups.len(),
@@ -10288,6 +11742,50 @@ impl<'a, 'b> StepExec<'a, 'b> {
                                 CoreLibOutcome::Returned(Some(CoreValue::from_managed(mv)))
                             }
                             Err(_) => CoreLibOutcome::throw(
+                                BuiltInExceptionKind::ArgumentOutOfRangeException,
+                            ),
+                        }
+                    }
+                    HeapObject::ImmutableArray { backing, .. } => {
+                        let Some(arr_ref) = *backing else {
+                            return self.apply_corelib_outcome(
+                                call_stack,
+                                CoreLibOutcome::throw(BuiltInExceptionKind::NullReferenceException),
+                            );
+                        };
+                        let idx = core_args[0].expect_i32("IReadOnlyList<T>.get_Item")?;
+                        let Ok(u) = usize::try_from(idx) else {
+                            return self.apply_corelib_outcome(
+                                call_stack,
+                                CoreLibOutcome::throw(
+                                    BuiltInExceptionKind::IndexOutOfRangeException,
+                                ),
+                            );
+                        };
+                        match self.state.heap.get_array_element(arr_ref, u) {
+                            Ok((_, mv)) => {
+                                CoreLibOutcome::Returned(Some(CoreValue::from_managed(mv)))
+                            }
+                            Err(_) => CoreLibOutcome::throw(
+                                BuiltInExceptionKind::IndexOutOfRangeException,
+                            ),
+                        }
+                    }
+                    HeapObject::ImmutableList { items, .. }
+                    | HeapObject::ImmutableListBuilder { items, .. }
+                    | HeapObject::ImmutableArrayBuilder { items, .. } => {
+                        let idx = core_args[0].expect_i32("IReadOnlyList<T>.get_Item")?;
+                        let Ok(u) = usize::try_from(idx) else {
+                            return self.apply_corelib_outcome(
+                                call_stack,
+                                CoreLibOutcome::throw(
+                                    BuiltInExceptionKind::ArgumentOutOfRangeException,
+                                ),
+                            );
+                        };
+                        match items.get(u).copied() {
+                            Some(mv) => CoreLibOutcome::Returned(Some(CoreValue::from_managed(mv))),
+                            None => CoreLibOutcome::throw(
                                 BuiltInExceptionKind::ArgumentOutOfRangeException,
                             ),
                         }
@@ -13247,6 +14745,7 @@ struct InterpreterCoreHost<'a> {
     statics: &'a mut StaticStorage,
     interned_strings: &'a HashMap<(usize, MetadataToken), GcRef>,
     interned_types: &'a mut HashMap<TypeId, GcRef>,
+    shared_array_pools: &'a HashMap<TypeId, GcRef>,
     thread_objects: &'a HashMap<ManagedThreadId, GcRef>,
     pinned_worker_roots: &'a HashMap<ManagedThreadId, Vec<GcRef>>,
     uncaught_thread_exceptions: &'a [GcRef],
@@ -13389,6 +14888,7 @@ impl CoreLibHost for InterpreterCoreHost<'_> {
         self.statics.collect_roots(&mut roots);
         roots.extend(self.interned_strings.values().copied());
         roots.extend(self.interned_types.values().copied());
+        roots.extend(self.shared_array_pools.values().copied());
         roots.extend(self.thread_objects.values().copied());
         roots.extend(self.uncaught_thread_exceptions.iter().copied());
         for pinned in self.pinned_worker_roots.values() {

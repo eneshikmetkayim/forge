@@ -57,12 +57,15 @@ mod environment;
 mod float;
 mod guid;
 mod http;
+mod immutable;
+mod index_range;
 mod interlocked;
 mod interpolated;
 mod io;
 mod json;
 mod list;
 mod math;
+mod memory;
 mod monitor;
 mod net;
 mod nullable;
@@ -119,10 +122,26 @@ pub use enumerable::{
 pub use float::{format_f32_invariant, format_f64_invariant};
 pub use guid::format_guid;
 pub use http::{dispatch_http_client_instance, dispatch_http_content_instance};
+pub use immutable::{
+    dispatch_immutable_array_builder_instance, dispatch_immutable_array_instance,
+    dispatch_immutable_array_static_generic, dispatch_immutable_dict_builder_instance,
+    dispatch_immutable_dict_instance, dispatch_immutable_dict_static_generic,
+    dispatch_immutable_list_builder_instance, dispatch_immutable_list_instance,
+    dispatch_immutable_list_static_generic,
+};
+pub use index_range::{
+    dispatch_range_instance, dispatch_runtime_helpers_get_sub_array,
+    dispatch_value_tuple2_instance, dispatch_value_tuple2_newobj,
+};
 pub use interpolated::{
     apply_alignment, dispatch_interpolated_append_generic, format_value_with_spec,
 };
 pub use json::{dispatch_json_deserialize, dispatch_json_serialize, dispose_utf8_json_writer};
+pub use memory::{
+    dispatch_array_pool_instance, dispatch_array_segment_instance, dispatch_array_segment_newobj,
+    dispatch_array_segment_static, dispatch_memory_instance, dispatch_memory_newobj,
+    dispatch_memory_static,
+};
 pub use nullable::{
     dispatch_equality_comparer, dispatch_nullable_helper_generic, dispatch_nullable_instance,
     dispatch_nullable_newobj, dispatch_nullable_static, is_null_nullable,
@@ -779,6 +798,8 @@ pub fn dispatch_newobj(
         ("System.Text", "StringBuilder") => string_builder::dispatch_ctor(ctx, sig, args),
         ("System.Net.Http", "HttpClient") => http::dispatch_http_client_ctor(ctx, sig, args),
         ("System", "Decimal") => decimal::dispatch_ctor(ctx, sig, args),
+        ("System", "Index") => index_range::dispatch_index_newobj(ctx, sig, args),
+        ("System", "Range") => index_range::dispatch_range_newobj(ctx, sig, args),
         ("System", "TimeSpan") => datetime::dispatch_timespan_ctor(ctx, sig, args),
         ("System", "DateTime") => datetime::dispatch_datetime_ctor(ctx, sig, args),
         ("System", "Guid") => guid::dispatch_ctor(ctx, sig, args),
@@ -1018,6 +1039,9 @@ pub fn dispatch_instance_method(
             float::dispatch_float_instance(ctx, type_name, method_name, sig, receiver, args)
         }
         ("System", "Decimal") => decimal::dispatch_instance(ctx, method_name, sig, receiver, args),
+        ("System", "Index") => {
+            index_range::dispatch_index_instance(ctx, method_name, sig, receiver, args)
+        }
         ("System", "TimeSpan") => {
             datetime::dispatch_timespan_instance(ctx, method_name, sig, receiver, args)
         }
@@ -1231,6 +1255,8 @@ pub fn dispatch_static_method(
         ("System", "Math") => math::dispatch_static(ctx, method_name, sig, args),
         ("System", "MathF") => math::dispatch_mathf_static(ctx, method_name, sig, args),
         ("System", "Decimal") => decimal::dispatch_static(ctx, method_name, sig, args),
+        ("System", "Index") => index_range::dispatch_index_static(ctx, method_name, sig, args),
+        ("System", "Range") => index_range::dispatch_range_static(ctx, method_name, sig, args),
         ("System", "TimeSpan") => datetime::dispatch_timespan_static(ctx, method_name, sig, args),
         ("System", "DateTime") => datetime::dispatch_datetime_static(ctx, method_name, sig, args),
         ("System", "Guid") => guid::dispatch_static(ctx, method_name, sig, args),
