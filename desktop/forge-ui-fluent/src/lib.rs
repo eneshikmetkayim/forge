@@ -29,18 +29,23 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod auto_suggest;
 pub mod badge;
 pub mod breadcrumb;
+pub mod chart;
+pub mod color_picker;
 pub mod combo_box;
 pub mod command_bar;
 pub mod content_dialog;
 pub mod data_grid;
+pub mod date_picker;
 pub mod info_bar;
 pub mod nav_view;
 pub mod numeric;
 pub mod progress;
 pub mod scene;
 mod scene_controls;
+pub mod scene_pickers;
 pub mod scene_productivity;
 pub mod scene_settings;
 pub mod settings;
@@ -51,10 +56,24 @@ pub mod tooltip;
 pub mod tree_view;
 pub mod widget;
 
+pub use auto_suggest::{
+    AutoSuggestBox, AutoSuggestOutcome, AutoSuggestUiaMetadata, DEFAULT_MAX_VISIBLE_SUGGESTIONS,
+    RankedSuggestion,
+};
 pub use badge::{DEFAULT_INFO_BADGE_MAX_DISPLAY, InfoBadge, InfoBadgeSeverity, InfoBadgeVariant};
 pub use breadcrumb::{
     BreadcrumbBar, BreadcrumbEntry, BreadcrumbItem, BreadcrumbNavigation, UiaBreadcrumbLink,
     UiaBreadcrumbMetadata,
+};
+pub use chart::{
+    ChartAxisTick, ChartColorToken, ChartKind, ChartLayout, ChartPlottedPoint, ChartPoint,
+    ChartSeries, ChartTooltipHit, DataChart,
+};
+pub use color_picker::{
+    ColorChannel, ColorParseError, ColorPicker, HsvColor, RgbColor, WCAG_AA_LARGE_THRESHOLD,
+    WCAG_AA_NORMAL_THRESHOLD, WCAG_AAA_LARGE_THRESHOLD, WCAG_AAA_NORMAL_THRESHOLD,
+    WcagContrastReport, contrast_ratio, default_fluent_swatches, meets_wcag_aa, meets_wcag_aaa,
+    relative_luminance,
 };
 pub use combo_box::{COMBO_TYPE_AHEAD_RESET_MS, ComboBoxState};
 pub use command_bar::{
@@ -70,6 +89,11 @@ pub use data_grid::{
     DATA_GRID_H_SCROLL_STEP, DATA_GRID_HEADER_HEIGHT, DataGridColumn, DataGridRow,
     DataGridRowProvider, DataGridSort, DataGridState, SortDirection,
 };
+pub use date_picker::{
+    CALENDAR_GRID_CELLS, CALENDAR_GRID_COLS, CALENDAR_GRID_ROWS, CalendarDate, CalendarDateError,
+    CalendarDatePicker, CalendarDatePickerUiaMetadata, CalendarGridCell, MAX_CALENDAR_YEAR,
+    MIN_CALENDAR_YEAR, Weekday, days_in_month, is_leap_year, month_name,
+};
 pub use info_bar::{InfoBarAction, InfoBarSeverity, ToastEntry, ToastHostState};
 pub use nav_view::{
     NAV_BREAKPOINT_COMPACT, NAV_BREAKPOINT_EXPANDED, NAV_HEADER_HEIGHT_MINIMAL,
@@ -84,6 +108,9 @@ pub use progress::{
 pub use scene::{
     BuiltScene, ComboBoxMetrics, DataGridMetrics, ListViewMetrics, NavigationViewMetrics,
     ScrollViewMetrics, build_scene,
+};
+pub use scene_pickers::{
+    AutoSuggestBoxMetrics, CalendarDatePickerMetrics, ColorPickerMetrics, DataChartMetrics,
 };
 pub use scene_productivity::{
     CommandBarMetrics, MenuFlyoutMetrics, TabViewMetrics, TooltipMetrics, TreeViewMetrics,
