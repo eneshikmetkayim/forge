@@ -9,6 +9,8 @@ use forge_ui_core::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::badge::InfoBadge;
+use crate::breadcrumb::BreadcrumbBar;
 use crate::combo_box::ComboBoxState;
 use crate::command_bar::{CommandBarState, MenuFlyoutItem, MenuFlyoutState};
 use crate::content_dialog::{ContentDialogDefaultButton, ContentDialogState};
@@ -18,11 +20,14 @@ use crate::data_grid::{
 };
 use crate::info_bar::{InfoBarAction, InfoBarSeverity, ToastEntry, ToastHostState};
 use crate::nav_view::{NavigationItem, NavigationViewState};
+use crate::numeric::{NumberBox, Slider};
 use crate::progress::{
     PROGRESS_RING_DEFAULT_DIAMETER, ProgressMode, ProgressState, ProgressStatus,
     sanitize_progress_ratio,
 };
 use crate::scene::{BuiltScene, build_scene};
+use crate::settings::{SettingsCard, SettingsExpander};
+use crate::split_pane::SplitPane;
 use crate::tab_view::{TabItem, TabViewState};
 use crate::theme::{FluentSpacing, FluentTheme, TextStyle};
 use crate::tooltip::TooltipState;
@@ -752,6 +757,74 @@ pub enum Widget {
         /// Stable host key used to namespace dismiss button keys (`"{key}::dismiss::{id}"`).
         key: Option<String>,
     },
+    /// Windows 11 Explorer-style clickable [`BreadcrumbBar`] path trail with ellipsis overflow.
+    BreadcrumbBar {
+        /// Breadcrumb bar controller state.
+        state: BreadcrumbBar,
+        /// Width sizing behavior.
+        width: Length,
+        /// Optional stable key.
+        key: Option<String>,
+    },
+    /// Resizable two-pane Fluent 2 [`SplitPane`] container dividing `primary` and `secondary`
+    /// subtrees with an interactive divider.
+    SplitPane {
+        /// Split pane controller state.
+        state: SplitPane,
+        /// Primary (left or top) pane content widget.
+        primary: Box<Self>,
+        /// Secondary (right or bottom) pane content widget.
+        secondary: Box<Self>,
+        /// Width sizing behavior.
+        width: Length,
+        /// Height sizing behavior.
+        height: Length,
+        /// Optional stable key.
+        key: Option<String>,
+    },
+    /// Signature Windows 11 Settings app [`SettingsCard`].
+    SettingsCard {
+        /// Settings card descriptor.
+        card: SettingsCard,
+        /// Width sizing behavior.
+        width: Length,
+        /// Optional stable key.
+        key: Option<String>,
+    },
+    /// Collapsible Windows 11 Settings group [`SettingsExpander`] with nested child cards.
+    SettingsExpander {
+        /// Settings expander state.
+        expander: SettingsExpander,
+        /// Width sizing behavior.
+        width: Length,
+        /// Optional stable key.
+        key: Option<String>,
+    },
+    /// Fluent 2 quantized or continuous numeric range [`Slider`].
+    Slider {
+        /// Slider controller state.
+        state: Slider,
+        /// Width sizing behavior.
+        width: Length,
+        /// Optional stable key.
+        key: Option<String>,
+    },
+    /// Fluent 2 formatted numeric spin [`NumberBox`].
+    NumberBox {
+        /// `NumberBox` controller state.
+        state: NumberBox,
+        /// Width sizing behavior.
+        width: Length,
+        /// Optional stable key.
+        key: Option<String>,
+    },
+    /// Fluent 2 status/counter [`InfoBadge`] (`Dot`, `Numeric`, or `Icon`).
+    InfoBadge {
+        /// `InfoBadge` descriptor.
+        badge: InfoBadge,
+        /// Optional stable key.
+        key: Option<String>,
+    },
     /// Flexible empty spacer consuming remaining axis space.
     Spacer {
         /// Width sizing behavior.
@@ -1192,6 +1265,71 @@ impl Widget {
         }
     }
 
+    /// Creates a Windows 11 [`Widget::BreadcrumbBar`] from a [`BreadcrumbBar`] controller.
+    pub fn breadcrumb_bar(state: &BreadcrumbBar) -> Self {
+        Self::BreadcrumbBar {
+            state: state.clone(),
+            width: Length::Fill,
+            key: None,
+        }
+    }
+
+    /// Creates a resizable two-pane [`Widget::SplitPane`] from a [`SplitPane`] controller.
+    pub fn split_pane(state: &SplitPane, primary: Self, secondary: Self) -> Self {
+        Self::SplitPane {
+            state: state.clone(),
+            primary: Box::new(primary),
+            secondary: Box::new(secondary),
+            width: Length::Fill,
+            height: Length::Fill,
+            key: None,
+        }
+    }
+
+    /// Creates a Windows 11 [`Widget::SettingsCard`] from a [`SettingsCard`] descriptor.
+    pub fn settings_card(card: &SettingsCard) -> Self {
+        Self::SettingsCard {
+            card: card.clone(),
+            width: Length::Fill,
+            key: None,
+        }
+    }
+
+    /// Creates a collapsible Windows 11 [`Widget::SettingsExpander`] from a [`SettingsExpander`].
+    pub fn settings_expander(expander: &SettingsExpander) -> Self {
+        Self::SettingsExpander {
+            expander: expander.clone(),
+            width: Length::Fill,
+            key: None,
+        }
+    }
+
+    /// Creates a Fluent 2 [`Widget::Slider`] from a [`Slider`] controller.
+    pub fn slider(state: &Slider) -> Self {
+        Self::Slider {
+            state: state.clone(),
+            width: Length::Fill,
+            key: None,
+        }
+    }
+
+    /// Creates a Fluent 2 [`Widget::NumberBox`] from a [`NumberBox`] controller.
+    pub fn number_box(state: &NumberBox) -> Self {
+        Self::NumberBox {
+            state: state.clone(),
+            width: Length::Fixed(164.0),
+            key: None,
+        }
+    }
+
+    /// Creates a Fluent 2 [`Widget::InfoBadge`] from an [`InfoBadge`] descriptor.
+    pub fn info_badge(badge: &InfoBadge) -> Self {
+        Self::InfoBadge {
+            badge: badge.clone(),
+            key: None,
+        }
+    }
+
     /// Creates a flexible [`Widget::Spacer`].
     pub const fn spacer() -> Self {
         Self::Spacer {
@@ -1260,6 +1398,12 @@ impl Widget {
             | Self::ListView { width, .. }
             | Self::DataGrid { width, .. }
             | Self::ComboBox { width, .. }
+            | Self::BreadcrumbBar { width, .. }
+            | Self::SplitPane { width, .. }
+            | Self::SettingsCard { width, .. }
+            | Self::SettingsExpander { width, .. }
+            | Self::Slider { width, .. }
+            | Self::NumberBox { width, .. }
             | Self::Spacer { width, .. } => {
                 *width = value;
             }
@@ -1279,6 +1423,7 @@ impl Widget {
             | Self::ListView { height, .. }
             | Self::TreeView { height, .. }
             | Self::DataGrid { height, .. }
+            | Self::SplitPane { height, .. }
             | Self::Spacer { height, .. } => {
                 *height = value;
             }
@@ -1520,7 +1665,14 @@ impl Widget {
             | Self::TabView { key, .. }
             | Self::TreeView { key, .. }
             | Self::CommandBar { key, .. }
-            | Self::MenuFlyout { key, .. } => {
+            | Self::MenuFlyout { key, .. }
+            | Self::BreadcrumbBar { key, .. }
+            | Self::SplitPane { key, .. }
+            | Self::SettingsCard { key, .. }
+            | Self::SettingsExpander { key, .. }
+            | Self::Slider { key, .. }
+            | Self::NumberBox { key, .. }
+            | Self::InfoBadge { key, .. } => {
                 *key = Some(value.into());
             }
             _ => {}

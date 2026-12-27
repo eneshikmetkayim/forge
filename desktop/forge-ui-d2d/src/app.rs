@@ -230,6 +230,19 @@ pub trait FluentApp {
         false
     }
 
+    /// Handles a raw pointer event (`Down`, `Move`, `Up`, `Leave`) against the latest
+    /// compiled [`BuiltScene`] for custom interactive dragging such as `SplitPane` divider
+    /// resizing, `Slider` scrubbing, or `DragDropSession` reordering. Returns `true` when
+    /// application state changed.
+    fn on_pointer_event(
+        &mut self,
+        _event: PointerEvent,
+        _scene: &BuiltScene,
+        _ctx: &mut AppContext,
+    ) -> bool {
+        false
+    }
+
     /// Handles a deterministic animation tick step (`dt_ms` milliseconds). Returns `true`
     /// when application state changed.
     fn on_tick(&mut self, _dt_ms: f32, _ctx: &mut AppContext) -> bool {
@@ -756,6 +769,55 @@ impl<A: FluentApp> FluentWindow<A> {
         Ok(all_events)
     }
 
+    /// Deterministically simulates a single [`PointerEvent`] (`Down`, `Move`, `Up`, or
+    /// `Leave`), forwarding to [`FluentApp::on_pointer_event`] and re-rendering when state
+    /// or hover/focus changes.
+    ///
+    /// # Errors
+    ///
+    /// Returns a platform [`ForgeError`](forge_foundation::ForgeError) if rendering fails.
+    pub fn simulate_pointer_event(&mut self, event: PointerEvent) -> Result<Vec<UiEvent>> {
+        if self.last_scene.is_none() {
+            let _ = self.render_frame()?;
+        }
+        let mut activated_keys = Vec::new();
+        let mut action_ctx = AppContext::default();
+        let mut app_changed = false;
+        let events = if let Some(scene) = self.last_scene.as_ref() {
+            app_changed = self.app.on_pointer_event(event, scene, &mut action_ctx);
+            let emitted = self
+                .input_state
+                .handle_pointer(event, &scene.interactive_nodes);
+            collect_activated_keys(&emitted, scene, &mut activated_keys);
+            emitted
+        } else {
+            Vec::new()
+        };
+        for action in &activated_keys {
+            self.app.on_action(action, &mut action_ctx);
+        }
+        self.apply_action_context(&action_ctx)?;
+        if app_changed || !events.is_empty() || !activated_keys.is_empty() {
+            let _ = self.render_frame()?;
+        }
+        Ok(events)
+    }
+
+    /// Deterministically simulates a pointer drag (`Down(from)` -> `Move(mid)` -> `Move(to)`
+    /// -> `Up(to)`) in viewport DIPs.
+    ///
+    /// # Errors
+    ///
+    /// Returns a platform [`ForgeError`](forge_foundation::ForgeError) if rendering fails.
+    pub fn simulate_pointer_drag(&mut self, from: Point, to: Point) -> Result<()> {
+        let mid = Point::new(f32::midpoint(from.x, to.x), f32::midpoint(from.y, to.y));
+        let _ = self.simulate_pointer_event(PointerEvent::Down(from))?;
+        let _ = self.simulate_pointer_event(PointerEvent::Move(mid))?;
+        let _ = self.simulate_pointer_event(PointerEvent::Move(to))?;
+        let _ = self.simulate_pointer_event(PointerEvent::Up(to))?;
+        Ok(())
+    }
+
     /// Deterministically simulates a mouse wheel scroll at `point` (in DIPs) with vertical
     /// offset delta `delta_y` DIPs (positive scrolls down), routing to [`FluentApp::on_scroll`]
     /// and re-rendering when changed.
@@ -965,6 +1027,7 @@ struct LoopState<'a, A: FluentApp> {
 
 #[derive(Default)]
 struct EventDispatchBatch {
+    pointer_events: Vec<PointerEvent>,
     activated_keys: Vec<String>,
     text_keys: Vec<(String, KeyEvent)>,
     nav_keys: Vec<(String, KeyEvent)>,
@@ -981,7 +1044,8 @@ struct EventDispatchBatch {
 
 impl EventDispatchBatch {
     fn has_work(&self) -> bool {
-        !self.activated_keys.is_empty()
+        !self.pointer_events.is_empty()
+            || !self.activated_keys.is_empty()
             || !self.text_keys.is_empty()
             || !self.nav_keys.is_empty()
             || !self.global_keys.is_empty()
@@ -1022,6 +1086,7 @@ fn process_pointer_win32_event<A: FluentApp>(
     match event {
         Win32Event::PointerMove { x_px, y_px } => {
             let pt = physical_px_to_dip(x_px, y_px, dpi);
+            batch.pointer_events.push(PointerEvent::Move(pt));
             if let Some(lv) = scene.list_view_at(pt) {
                 batch
                     .list_hovers
@@ -1042,6 +1107,7 @@ fn process_pointer_win32_event<A: FluentApp>(
         }
         Win32Event::PointerDown { x_px, y_px } => {
             let pt = physical_px_to_dip(x_px, y_px, dpi);
+            batch.pointer_events.push(PointerEvent::Down(pt));
             let _ = state
                 .input_state
                 .handle_pointer(PointerEvent::Down(pt), &scene.interactive_nodes);
@@ -1050,6 +1116,7 @@ fn process_pointer_win32_event<A: FluentApp>(
         }
         Win32Event::PointerUp { x_px, y_px } => {
             let pt = physical_px_to_dip(x_px, y_px, dpi);
+            batch.pointer_events.push(PointerEvent::Up(pt));
             let ui_events = state
                 .input_state
                 .handle_pointer(PointerEvent::Up(pt), &scene.interactive_nodes);
@@ -1080,6 +1147,7 @@ fn process_pointer_win32_event<A: FluentApp>(
             true
         }
         Win32Event::PointerLeave => {
+            batch.pointer_events.push(PointerEvent::Leave);
             let ui_events = state
                 .input_state
                 .handle_pointer(PointerEvent::Leave, &scene.interactive_nodes);
@@ -1222,6 +1290,16 @@ fn apply_loop_batch<A: FluentApp>(
     needs_render: &mut bool,
 ) {
     let mut action_ctx = AppContext::default();
+    if let Some(scene) = state.last_scene.as_ref() {
+        for &pointer_ev in &batch.pointer_events {
+            if state
+                .app
+                .on_pointer_event(pointer_ev, scene, &mut action_ctx)
+            {
+                *needs_render = true;
+            }
+        }
+    }
     for &key_ev in &batch.global_keys {
         if state.app.on_global_key(key_ev, &mut action_ctx) {
             *needs_render = true;

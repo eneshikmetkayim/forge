@@ -83,6 +83,19 @@ pub enum LayoutKind {
         /// Style identifier passed to [`TextMeasurer`].
         style_id: TextStyleId,
     },
+    /// Two-pane resizable split layout expecting `[primary, divider, secondary]` children.
+    Split {
+        /// `true` for left/right horizontal split; `false` for top/bottom vertical split.
+        horizontal: bool,
+        /// Normalized split ratio in `[0.0, 1.0]`.
+        ratio: f32,
+        /// Minimum primary pane extent along the split axis in DIPs.
+        min_primary: f32,
+        /// Minimum secondary pane extent along the split axis in DIPs.
+        min_secondary: f32,
+        /// Divider thickness along the split axis in DIPs.
+        divider_thickness: f32,
+    },
 }
 
 /// Hit-testing and keyboard interaction capability of a [`UiNode`].
@@ -147,7 +160,7 @@ impl LayoutStyle {
     pub fn new(kind: LayoutKind) -> Self {
         let (width, height, clip_children) = match &kind {
             LayoutKind::Spacer | LayoutKind::Overlay => (Length::Fill, Length::Fill, false),
-            LayoutKind::ScrollView => (Length::Fill, Length::Fill, true),
+            LayoutKind::ScrollView | LayoutKind::Split { .. } => (Length::Fill, Length::Fill, true),
             _ => (Length::Auto, Length::Auto, false),
         };
         Self {
@@ -213,6 +226,44 @@ impl LayoutStyle {
             text: text.into(),
             style_id,
         })
+    }
+
+    /// Creates a two-pane [`LayoutKind::Split`] layout style expecting `[primary, divider, secondary]`.
+    pub fn split(
+        horizontal: bool,
+        ratio: f32,
+        min_primary: f32,
+        min_secondary: f32,
+        divider_thickness: f32,
+    ) -> Self {
+        let safe_ratio = if ratio.is_finite() {
+            ratio.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let safe_min_p = if min_primary.is_finite() && min_primary > 0.0 {
+            min_primary
+        } else {
+            0.0
+        };
+        let safe_min_s = if min_secondary.is_finite() && min_secondary > 0.0 {
+            min_secondary
+        } else {
+            0.0
+        };
+        let safe_div = if divider_thickness.is_finite() && divider_thickness > 0.0 {
+            divider_thickness
+        } else {
+            0.0
+        };
+        Self::new(LayoutKind::Split {
+            horizontal,
+            ratio: safe_ratio,
+            min_primary: safe_min_p,
+            min_secondary: safe_min_s,
+            divider_thickness: safe_div,
+        })
+        .with_cross_align(CrossAlign::Stretch)
     }
 
     /// Sets the width [`Length`].
@@ -691,6 +742,45 @@ fn measure_node(
         LayoutKind::Text { text, style_id } => {
             measurer.measure_text(text, *style_id, inner_avail_w)
         }
+        LayoutKind::Split {
+            horizontal,
+            min_primary,
+            min_secondary,
+            divider_thickness,
+            ..
+        } => {
+            if *horizontal {
+                Size::new(
+                    (min_primary + min_secondary + divider_thickness).max(
+                        if inner_avail_w.is_finite() {
+                            inner_avail_w
+                        } else {
+                            0.0
+                        },
+                    ),
+                    if inner_avail_h.is_finite() {
+                        inner_avail_h
+                    } else {
+                        0.0
+                    },
+                )
+            } else {
+                Size::new(
+                    if inner_avail_w.is_finite() {
+                        inner_avail_w
+                    } else {
+                        0.0
+                    },
+                    (min_primary + min_secondary + divider_thickness).max(
+                        if inner_avail_h.is_finite() {
+                            inner_avail_h
+                        } else {
+                            0.0
+                        },
+                    ),
+                )
+            }
+        }
     };
 
     let border_w = match style.width {
@@ -862,6 +952,27 @@ fn arrange_node(
         }
         LayoutKind::Overlay => {
             arrange_overlay(tree, node, content_rect, child_clip, measurer, output);
+        }
+        LayoutKind::Split {
+            horizontal,
+            ratio,
+            min_primary,
+            min_secondary,
+            divider_thickness,
+        } => {
+            arrange_split(
+                tree,
+                node,
+                content_rect,
+                child_clip,
+                *horizontal,
+                *ratio,
+                *min_primary,
+                *min_secondary,
+                *divider_thickness,
+                measurer,
+                output,
+            );
         }
         LayoutKind::Spacer | LayoutKind::Leaf | LayoutKind::Text { .. } => {}
     }
@@ -1082,6 +1193,108 @@ fn arrange_hstack(
             output,
         );
         cursor_x += child_w + cs.margin.horizontal();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn arrange_split(
+    tree: &UiTree,
+    node: &UiNode,
+    content_rect: Rect,
+    child_clip: Option<Rect>,
+    horizontal: bool,
+    ratio: f32,
+    min_primary: f32,
+    min_secondary: f32,
+    divider_thickness: f32,
+    measurer: &dyn TextMeasurer,
+    output: &mut ComputedLayout,
+) {
+    let total_w = if content_rect.width.is_finite() {
+        content_rect.width.max(0.0)
+    } else {
+        0.0
+    };
+    let total_h = if content_rect.height.is_finite() {
+        content_rect.height.max(0.0)
+    } else {
+        0.0
+    };
+    let total_axis = if horizontal { total_w } else { total_h };
+    let div_len = if divider_thickness.is_finite() {
+        divider_thickness.max(0.0).min(total_axis)
+    } else {
+        0.0
+    };
+    let avail = (total_axis - div_len).max(0.0);
+    let safe_ratio = if ratio.is_finite() {
+        ratio.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let min_p = if min_primary.is_finite() {
+        min_primary.max(0.0)
+    } else {
+        0.0
+    };
+    let min_s = if min_secondary.is_finite() {
+        min_secondary.max(0.0)
+    } else {
+        0.0
+    };
+    let primary_len = if avail <= 0.0 {
+        0.0
+    } else if min_p + min_s <= avail {
+        (safe_ratio * avail).clamp(min_p, avail - min_s)
+    } else {
+        let sum = min_p + min_s;
+        if sum > 0.0 {
+            (avail * (min_p / sum)).clamp(0.0, avail)
+        } else {
+            0.0
+        }
+    };
+    let secondary_len = (avail - primary_len).max(0.0);
+
+    let (primary_rect, divider_rect, secondary_rect) = if horizontal {
+        (
+            Rect::new(content_rect.x, content_rect.y, primary_len, total_h),
+            Rect::new(
+                content_rect.x + primary_len,
+                content_rect.y,
+                div_len,
+                total_h,
+            ),
+            Rect::new(
+                content_rect.x + primary_len + div_len,
+                content_rect.y,
+                secondary_len,
+                total_h,
+            ),
+        )
+    } else {
+        (
+            Rect::new(content_rect.x, content_rect.y, total_w, primary_len),
+            Rect::new(
+                content_rect.x,
+                content_rect.y + primary_len,
+                total_w,
+                div_len,
+            ),
+            Rect::new(
+                content_rect.x,
+                content_rect.y + primary_len + div_len,
+                total_w,
+                secondary_len,
+            ),
+        )
+    };
+
+    let rects = [primary_rect, divider_rect, secondary_rect];
+    for (idx, &child_id) in node.children().iter().enumerate() {
+        if let Some(&slot_rect) = rects.get(idx) {
+            arrange_node(tree, child_id, slot_rect, child_clip, measurer, output);
+        }
     }
 }
 

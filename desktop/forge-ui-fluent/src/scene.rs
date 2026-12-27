@@ -15,6 +15,10 @@ use crate::nav_view::NavigationPaneMode;
 use crate::scene_productivity::{
     CommandBarMetrics, MenuFlyoutMetrics, TabViewMetrics, TooltipMetrics, TreeViewMetrics,
 };
+use crate::scene_settings::{
+    BreadcrumbBarMetrics, NumberBoxMetrics, SettingsExpanderMetrics, SliderMetrics,
+    SplitPaneMetrics, SplitPaneNodes,
+};
 use crate::theme::{FluentCornerRadius, FluentSpacing, FluentTheme, TextStyle};
 use crate::widget::{BadgeTone, ButtonVariant, ButtonVisualState, VirtualItemProvider, Widget};
 
@@ -264,6 +268,16 @@ pub struct BuiltScene {
     pub menu_flyouts: Vec<MenuFlyoutMetrics>,
     /// Tooltips compiled in this frame (paint order).
     pub tooltips: Vec<TooltipMetrics>,
+    /// Breadcrumb bars compiled in this frame (paint order).
+    pub breadcrumb_bars: Vec<BreadcrumbBarMetrics>,
+    /// Resizable split panes compiled in this frame (paint order).
+    pub split_panes: Vec<SplitPaneMetrics>,
+    /// Settings expanders compiled in this frame (paint order).
+    pub settings_expanders: Vec<SettingsExpanderMetrics>,
+    /// Numeric sliders compiled in this frame (paint order).
+    pub sliders: Vec<SliderMetrics>,
+    /// Numeric spin boxes compiled in this frame (paint order).
+    pub number_boxes: Vec<NumberBoxMetrics>,
     key_to_node: HashMap<String, NodeId>,
     node_to_key: HashMap<NodeId, String>,
     extra_rects: HashMap<NodeId, Rect>,
@@ -359,6 +373,47 @@ impl BuiltScene {
     pub fn menu_flyout_by_key(&self, key: &str) -> Option<&MenuFlyoutMetrics> {
         self.menu_flyouts.iter().find(|menu| menu.key == key)
     }
+
+    /// Looks up compiled [`BreadcrumbBarMetrics`] by `key`.
+    pub fn breadcrumb_bar_by_key(&self, key: &str) -> Option<&BreadcrumbBarMetrics> {
+        self.breadcrumb_bars.iter().find(|bar| bar.key == key)
+    }
+
+    /// Looks up compiled [`SplitPaneMetrics`] by `key`.
+    pub fn split_pane_by_key(&self, key: &str) -> Option<&SplitPaneMetrics> {
+        self.split_panes.iter().find(|pane| pane.key == key)
+    }
+
+    /// Finds the topmost [`SplitPaneMetrics`] containing `point`, if any.
+    pub fn split_pane_at(&self, point: Point) -> Option<&SplitPaneMetrics> {
+        self.split_panes
+            .iter()
+            .rev()
+            .find(|pane| pane.bounds.contains(point))
+    }
+
+    /// Looks up compiled [`SettingsExpanderMetrics`] by `key`.
+    pub fn settings_expander_by_key(&self, key: &str) -> Option<&SettingsExpanderMetrics> {
+        self.settings_expanders.iter().find(|exp| exp.key == key)
+    }
+
+    /// Looks up compiled [`SliderMetrics`] by `key`.
+    pub fn slider_by_key(&self, key: &str) -> Option<&SliderMetrics> {
+        self.sliders.iter().find(|slider| slider.key == key)
+    }
+
+    /// Finds the topmost [`SliderMetrics`] containing `point`, if any.
+    pub fn slider_at(&self, point: Point) -> Option<&SliderMetrics> {
+        self.sliders
+            .iter()
+            .rev()
+            .find(|slider| slider.rect.contains(point))
+    }
+
+    /// Looks up compiled [`NumberBoxMetrics`] by `key`.
+    pub fn number_box_by_key(&self, key: &str) -> Option<&NumberBoxMetrics> {
+        self.number_boxes.iter().find(|nb| nb.key == key)
+    }
 }
 
 /// Compiles `root_widget` into a [`BuiltScene`] for the given `viewport`, `theme`,
@@ -386,6 +441,7 @@ pub fn build_scene(
         nav_slots: &lower.nav_slots,
         content_dialog_slots: &lower.content_dialog_slots,
         info_bar_slots: &lower.info_bar_slots,
+        split_pane_slots: &lower.split_pane_slots,
         cursor: 0,
         next_synthetic_id: window_a11y_id.raw().saturating_add(1),
         next_extra_order: base_order,
@@ -413,6 +469,11 @@ pub fn build_scene(
         command_bars: Vec::new(),
         menu_flyouts: Vec::new(),
         tooltips: Vec::new(),
+        breadcrumb_bars: Vec::new(),
+        split_panes: Vec::new(),
+        settings_expanders: Vec::new(),
+        sliders: Vec::new(),
+        number_boxes: Vec::new(),
         pending_help_text: Vec::new(),
         a11y_nodes: Vec::new(),
     };
@@ -465,6 +526,11 @@ pub fn build_scene(
     let command_bars = emitter.command_bars;
     let menu_flyouts = emitter.menu_flyouts;
     let tooltips = emitter.tooltips;
+    let breadcrumb_bars = emitter.breadcrumb_bars;
+    let split_panes = emitter.split_panes;
+    let settings_expanders = emitter.settings_expanders;
+    let sliders = emitter.sliders;
+    let number_boxes = emitter.number_boxes;
     let extra_rects = emitter.extra_rects;
 
     BuiltScene {
@@ -482,6 +548,11 @@ pub fn build_scene(
         command_bars,
         menu_flyouts,
         tooltips,
+        breadcrumb_bars,
+        split_panes,
+        settings_expanders,
+        sliders,
+        number_boxes,
         key_to_node,
         node_to_key,
         extra_rects,
@@ -535,6 +606,7 @@ pub(crate) struct LowerContext<'a> {
     pub(crate) nav_slots: HashMap<NodeId, NavViewNodes>,
     pub(crate) content_dialog_slots: HashMap<NodeId, ContentDialogNodes>,
     pub(crate) info_bar_slots: HashMap<NodeId, InfoBarNodes>,
+    pub(crate) split_pane_slots: HashMap<NodeId, SplitPaneNodes>,
     pub(crate) text_measurer: &'a dyn TextMeasurer,
     pub(crate) viewport: Size,
 }
@@ -550,6 +622,7 @@ impl<'a> LowerContext<'a> {
             nav_slots: HashMap::new(),
             content_dialog_slots: HashMap::new(),
             info_bar_slots: HashMap::new(),
+            split_pane_slots: HashMap::new(),
             text_measurer,
             viewport,
         }
@@ -692,6 +765,14 @@ impl<'a> LowerContext<'a> {
                 key.as_deref(),
             ),
             Widget::ToastHost { key, .. } => self.lower_toast_host(key.as_deref()),
+            Widget::SplitPane {
+                state,
+                primary,
+                secondary,
+                width,
+                height,
+                key,
+            } => self.lower_split_pane(state, primary, secondary, *width, *height, key.as_deref()),
             _ => self.lower_leaf(widget),
         }
     }
@@ -992,6 +1073,30 @@ impl<'a> LowerContext<'a> {
             }
             Widget::MenuFlyout { key, .. } => (Self::menu_flyout_layout_style(), key.as_deref()),
             Widget::TooltipOverlay { .. } => (Self::tooltip_overlay_layout_style(), None),
+            Widget::BreadcrumbBar { width, key, .. } => {
+                (Self::breadcrumb_bar_layout_style(*width), key.as_deref())
+            }
+            Widget::SettingsCard { card, width, key } => (
+                Self::settings_card_layout_style(card, *width),
+                key.as_deref(),
+            ),
+            Widget::SettingsExpander {
+                expander,
+                width,
+                key,
+            } => (
+                Self::settings_expander_layout_style(expander, *width),
+                key.as_deref(),
+            ),
+            Widget::Slider { state, width, key } => {
+                (Self::slider_layout_style(state, *width), key.as_deref())
+            }
+            Widget::NumberBox { state, width, key } => {
+                (Self::number_box_layout_style(state, *width), key.as_deref())
+            }
+            Widget::InfoBadge { badge, key } => {
+                (self.info_badge_layout_style(badge), key.as_deref())
+            }
             Widget::Spacer { width, height } => (
                 LayoutStyle::spacer()
                     .with_width(*width)
@@ -1007,7 +1112,8 @@ impl<'a> LowerContext<'a> {
             | Widget::NavigationView { .. }
             | Widget::ContentDialog { .. }
             | Widget::InfoBar { .. }
-            | Widget::ToastHost { .. } => (LayoutStyle::leaf(), None),
+            | Widget::ToastHost { .. }
+            | Widget::SplitPane { .. } => (LayoutStyle::leaf(), None),
         }
     }
 
@@ -1085,6 +1191,7 @@ pub(crate) struct EmitContext<'a> {
     pub(crate) nav_slots: &'a HashMap<NodeId, NavViewNodes>,
     pub(crate) content_dialog_slots: &'a HashMap<NodeId, ContentDialogNodes>,
     pub(crate) info_bar_slots: &'a HashMap<NodeId, InfoBarNodes>,
+    pub(crate) split_pane_slots: &'a HashMap<NodeId, SplitPaneNodes>,
     cursor: usize,
     next_synthetic_id: u32,
     next_extra_order: usize,
@@ -1112,6 +1219,11 @@ pub(crate) struct EmitContext<'a> {
     pub(crate) command_bars: Vec<CommandBarMetrics>,
     pub(crate) menu_flyouts: Vec<MenuFlyoutMetrics>,
     pub(crate) tooltips: Vec<TooltipMetrics>,
+    pub(crate) breadcrumb_bars: Vec<BreadcrumbBarMetrics>,
+    pub(crate) split_panes: Vec<SplitPaneMetrics>,
+    pub(crate) settings_expanders: Vec<SettingsExpanderMetrics>,
+    pub(crate) sliders: Vec<SliderMetrics>,
+    pub(crate) number_boxes: Vec<NumberBoxMetrics>,
     pub(crate) pending_help_text: Vec<(String, String)>,
     pub(crate) a11y_nodes: Vec<AccessibleNode>,
 }
@@ -1372,6 +1484,29 @@ impl EmitContext<'_> {
                 key.as_deref(),
             ),
             Widget::TooltipOverlay { state } => self.emit_tooltip_overlay(state),
+            Widget::BreadcrumbBar { state, key, .. } => {
+                self.emit_breadcrumb_bar(node_id, rect, state, key.as_deref())
+            }
+            Widget::SplitPane {
+                state,
+                primary,
+                secondary,
+                key,
+                ..
+            } => self.emit_split_pane(node_id, rect, state, primary, secondary, key.as_deref()),
+            Widget::SettingsCard { card, key, .. } => {
+                self.emit_settings_card(node_id, rect, card, key.as_deref())
+            }
+            Widget::SettingsExpander { expander, key, .. } => {
+                self.emit_settings_expander(node_id, rect, expander, key.as_deref())
+            }
+            Widget::Slider { state, key, .. } => {
+                self.emit_slider(node_id, rect, state, key.as_deref())
+            }
+            Widget::NumberBox { state, key, .. } => {
+                self.emit_number_box(node_id, rect, state, key.as_deref())
+            }
+            Widget::InfoBadge { badge, .. } => self.emit_info_badge(node_id, rect, badge),
             Widget::Spacer { .. } => Vec::new(),
         }
     }

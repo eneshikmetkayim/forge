@@ -282,7 +282,7 @@ impl InfoBadge {
     pub fn to_accessible_node(&self, id: NodeId, bounds: Rect) -> AccessibleNode {
         let role = match self.severity {
             InfoBadgeSeverity::Critical => AccessibleRole::Alert,
-            _ => AccessibleRole::Text,
+            _ => AccessibleRole::Status,
         };
         let mut node = AccessibleNode::new(id, role, self.accessible_label(), bounds);
         node.value = self.display_text();

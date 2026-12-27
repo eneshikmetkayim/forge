@@ -15,17 +15,20 @@ pub const fn role_to_uia_control_kind(role: AccessibleRole) -> UiaControlKind {
         AccessibleRole::Group
         | AccessibleRole::Navigation
         | AccessibleRole::Alert
-        | AccessibleRole::MenuBar => UiaControlKind::Group,
-        AccessibleRole::Button | AccessibleRole::ColumnHeader | AccessibleRole::ComboBox => {
-            UiaControlKind::Button
-        }
-        AccessibleRole::Text | AccessibleRole::TableCell | AccessibleRole::Tooltip => {
-            UiaControlKind::Text
-        }
-        AccessibleRole::TextInput => UiaControlKind::Edit,
+        | AccessibleRole::MenuBar
+        | AccessibleRole::Expander => UiaControlKind::Group,
+        AccessibleRole::Button
+        | AccessibleRole::ColumnHeader
+        | AccessibleRole::ComboBox
+        | AccessibleRole::Splitter => UiaControlKind::Button,
+        AccessibleRole::Text
+        | AccessibleRole::TableCell
+        | AccessibleRole::Tooltip
+        | AccessibleRole::Status => UiaControlKind::Text,
+        AccessibleRole::TextInput | AccessibleRole::SpinButton => UiaControlKind::Edit,
         AccessibleRole::CheckBox => UiaControlKind::CheckBox,
         AccessibleRole::ToggleSwitch => UiaControlKind::ToggleSwitch,
-        AccessibleRole::ProgressBar => UiaControlKind::ProgressBar,
+        AccessibleRole::ProgressBar | AccessibleRole::Slider => UiaControlKind::ProgressBar,
         AccessibleRole::ScrollArea => UiaControlKind::ScrollArea,
         AccessibleRole::Dialog => UiaControlKind::Dialog,
         AccessibleRole::List
@@ -57,10 +60,13 @@ pub const fn role_to_uia_control_type_id(role: AccessibleRole) -> i32 {
         AccessibleRole::Table => 50028,        // UIA_DataGridControlTypeId
         AccessibleRole::TableRow => 50029,     // UIA_DataItemControlTypeId
         AccessibleRole::ColumnHeader => 50035, // UIA_HeaderItemControlTypeId
-        AccessibleRole::TableCell => 50020,    // UIA_TextControlTypeId
+        AccessibleRole::TableCell | AccessibleRole::Status => 50020, // UIA_TextControlTypeId
         AccessibleRole::Navigation => 50033,   // UIA_PaneControlTypeId
         AccessibleRole::NavigationItem => 50007, // UIA_ListItemControlTypeId
-        AccessibleRole::Alert => 50026,        // UIA_GroupControlTypeId (with LiveSetting)
+        AccessibleRole::Alert | AccessibleRole::Expander => 50026, // UIA_GroupControlTypeId
+        AccessibleRole::Slider => 50015,       // UIA_SliderControlTypeId
+        AccessibleRole::SpinButton => 50016,   // UIA_SpinnerControlTypeId
+        AccessibleRole::Splitter => 50027,     // UIA_ThumbControlTypeId
         _ => uia_control_type_id(role_to_uia_control_kind(role)),
     }
 }
@@ -407,6 +413,10 @@ const fn is_interactive_role(role: AccessibleRole) -> bool {
             | AccessibleRole::MenuBar
             | AccessibleRole::Menu
             | AccessibleRole::MenuItem
+            | AccessibleRole::Slider
+            | AccessibleRole::SpinButton
+            | AccessibleRole::Splitter
+            | AccessibleRole::Expander
     )
 }
 
@@ -462,16 +472,29 @@ fn diff_matched_node(
             checked,
         });
     }
-    if prev_node.value != next_node.value
+    let value_changed = prev_node.value != next_node.value
+        || (matches!(
+            next_node.role,
+            AccessibleRole::Slider | AccessibleRole::SpinButton | AccessibleRole::Splitter
+        ) && prev_node.range_value != next_node.range_value);
+    if value_changed
         && matches!(
             next_node.role,
-            AccessibleRole::TextInput | AccessibleRole::ProgressBar | AccessibleRole::ComboBox
+            AccessibleRole::TextInput
+                | AccessibleRole::ProgressBar
+                | AccessibleRole::ComboBox
+                | AccessibleRole::Slider
+                | AccessibleRole::SpinButton
+                | AccessibleRole::Splitter
         )
     {
         out.push(AccessibilityEvent::ValueChanged {
             node_id: next_node.id,
             name: next_node.name.clone(),
-            value: next_node.value.clone(),
+            value: next_node
+                .value
+                .clone()
+                .or_else(|| next_node.range_value.map(|v| format!("{v}"))),
         });
     }
     if prev_node.expanded != next_node.expanded
@@ -492,9 +515,11 @@ fn diff_matched_node(
             size_of_set: next_node.size_of_set,
         });
     }
-    if next_node.role == AccessibleRole::Alert
-        && next_node.live_region != LiveRegion::Off
-        && prev_node.value != next_node.value
+    if matches!(
+        next_node.role,
+        AccessibleRole::Alert | AccessibleRole::Status
+    ) && next_node.live_region != LiveRegion::Off
+        && (prev_node.value != next_node.value || prev_node.name != next_node.name)
     {
         out.push(AccessibilityEvent::LiveRegionAnnouncement {
             node_id: next_node.id,
@@ -523,7 +548,11 @@ fn diff_added_node(next_node: &AccessibleNode, out: &mut Vec<AccessibilityEvent>
             size_of_set: next_node.size_of_set,
         });
     }
-    if next_node.role == AccessibleRole::Alert && next_node.live_region != LiveRegion::Off {
+    if matches!(
+        next_node.role,
+        AccessibleRole::Alert | AccessibleRole::Status
+    ) && next_node.live_region != LiveRegion::Off
+    {
         out.push(AccessibilityEvent::LiveRegionAnnouncement {
             node_id: next_node.id,
             name: next_node.name.clone(),
@@ -746,6 +775,14 @@ mod tests {
         assert_eq!(role_to_uia_control_type_id(AccessibleRole::MenuBar), 50010);
         assert_eq!(role_to_uia_control_type_id(AccessibleRole::MenuItem), 50011);
         assert_eq!(role_to_uia_control_type_id(AccessibleRole::Tooltip), 50022);
+        assert_eq!(role_to_uia_control_type_id(AccessibleRole::Slider), 50015);
+        assert_eq!(
+            role_to_uia_control_type_id(AccessibleRole::SpinButton),
+            50016
+        );
+        assert_eq!(role_to_uia_control_type_id(AccessibleRole::Splitter), 50027);
+        assert_eq!(role_to_uia_control_type_id(AccessibleRole::Expander), 50026);
+        assert_eq!(role_to_uia_control_type_id(AccessibleRole::Status), 50020);
         let _listening = AccessibilitySession::uia_clients_listening();
     }
 

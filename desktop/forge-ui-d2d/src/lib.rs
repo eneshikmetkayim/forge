@@ -29,7 +29,7 @@ pub mod bridge;
 pub use app::{AppContext, FluentApp, FluentWindow, FluentWindowConfig, ViewContext};
 pub use bridge::{
     DirectWriteTextMeasurer, WindowsClipboard, commands_to_primitives, core_dpi_to_info,
-    dpi_info_to_scale, mode_to_system_theme, platform_dpi_to_core, system_theme_info_to_mode,
-    system_theme_to_mode, theme_from_system_info, translate_key, translate_modifiers,
-    wheel_delta_to_dip,
+    dpi_info_to_scale, mode_to_system_theme, platform_dpi_to_core, primitives_are_well_formed,
+    system_theme_info_to_mode, system_theme_to_mode, theme_from_system_info, translate_key,
+    translate_modifiers, wheel_delta_to_dip,
 };
