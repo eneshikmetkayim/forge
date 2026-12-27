@@ -58,11 +58,12 @@ pub fn build_compat_report() -> CompatReport {
             "Full System.Net TLS/HTTPS, DNS, and raw sockets (only loopback HTTP/1.1 HttpClient is verified)",
         ),
         String::from(
-            "Remaining BCL & type-system gaps (arbitrary user structs, Nullable<T>, decimal, DateTime, arbitrary ref structs, full System.Collections.Generic such as HashSet<T>/Queue<T>)",
+            "Remaining BCL & async/numerics gaps (CancellationToken, System.Threading.Channels.Channel<T>, System.Numerics.BigInteger, arbitrary user ref structs, custom IEqualityComparer<T> LINQ GroupBy/Join, PLINQ)",
         ),
         String::from("Reflection.Emit / dynamic code generation"),
         String::from("COM ABI interop & Windows Runtime (WinRT) projections"),
         String::from("Hardware SIMD intrinsics (SSE/AVX2) & EventPipe/CLR diagnostics"),
+        String::from("Windows ARM64 (aarch64-pc-windows-msvc) native JIT & P/Invoke target"),
         String::from(
             "Managed ASP.NET Core / EF Core (Rust-native web/data frameworks operate on the Rust-native plane)",
         ),
@@ -93,7 +94,7 @@ fn build_tier_report(info: &WorkspaceInfo, level: CompatibilityLevel) -> Compati
             l1_capabilities(),
         ),
         CompatibilityLevel::L2ModernDotNet => (
-            "Broad CoreLib, LINQ/Span, Async, Reflection, Multi-Threading & Loopback HTTP Subset Verified",
+            "Broad CoreLib, Value Types, Collections/Streams/Regex, LINQ/Span, Async, Reflection, Multi-Threading & Loopback HTTP Subset Verified",
             None,
             l2_capabilities(),
         ),
@@ -129,6 +130,9 @@ fn l1_capabilities() -> Vec<String> {
             "Managed objects, fields, 1D arrays, VTable callvirt, InterfaceImpl dispatch, and isinst/castclass checks (forge-cts)",
         ),
         String::from("Two-pass try/catch/finally/fault structured exception handling (forge-eh)"),
+        String::from(
+            "Custom struct / record struct value semantics (copy-by-value isolation, ref/out/in, struct[], ValueType.Equals, constrained. calls) and Nullable<T> ECMA-335 III.4.1/III.4.33 box/unbox.any + lifted operators",
+        ),
         String::from("Boxing/unboxing, delegates, and closed generic instantiations"),
         String::from("Deterministic non-moving mark-sweep garbage collection (forge-gc)"),
         String::from(
@@ -149,11 +153,19 @@ fn l2_capabilities() -> Vec<String> {
             "System.Console (Write, WriteLine overloads) and System.Object (ToString, GetType, ReferenceEquals)",
         ),
         String::from(
-            "System.String (concat, comparison, Trim, Substring, IndexOf, casing) and System.Text.StringBuilder",
+            "System.String (Split, Join, Trim/TrimStart/TrimEnd, Replace, PadLeft/PadRight, OrdinalIgnoreCase, string.Format), C# 10+ DefaultInterpolatedStringHandler, and System.Text.StringBuilder",
         ),
-        String::from("System.Collections.Generic.List<T> and GC-traced Dictionary<K,V>"),
         String::from(
-            "IEnumerable<T> / IEnumerator<T> / IDisposable & foreach (arrays, List<T>, Dictionary<K,V>, string, and real Roslyn yield return / yield break iterator state machines with try/finally disposal)",
+            "Exact 96-bit base-10 System.Decimal (ToEven/AwayFromZero rounding, scale preservation), System.DateTime, System.TimeSpan, System.Guid, and System.Nullable<T>",
+        ),
+        String::from(
+            "System.Collections.Generic (List<T>, Dictionary<K,V>, HashSet<T> set algebra, Queue<T>, Stack<T>) and thread-safe CAS System.Collections.Concurrent.ConcurrentDictionary<K,V>",
+        ),
+        String::from(
+            "System.Text.Encoding (UTF8/ASCII), System.Convert (Base64/Hex + primitive conversions), System.IO.Path / File / Directory / MemoryStream / StreamReader / StreamWriter, and pure-safe bounded System.Text.RegularExpressions.Regex (IsMatch, Match/NextMatch/Matches, groups, Replace, Split, IgnoreCase/Multiline)",
+        ),
+        String::from(
+            "IEnumerable<T> / IEnumerator<T> / IDisposable & foreach (arrays, List<T>, Dictionary<K,V>, HashSet<T>, Queue<T>, Stack<T>, ConcurrentDictionary<K,V>, string, and real Roslyn yield return / yield break iterator state machines with try/finally disposal)",
         ),
         String::from(
             "System.Linq.Enumerable core deferred & terminal streaming operators (Where, Select, SelectMany, OrderBy/ThenBy, Take/Skip, Distinct, Concat, Zip, Range/Repeat/Empty, Count/Sum/Min/Max/Average/Aggregate, First/Last/Single, Any/All/Contains, ToList/ToArray/ToDictionary)",
@@ -161,9 +173,8 @@ fn l2_capabilities() -> Vec<String> {
         String::from(
             "Pure-safe GC-rooted System.Span<T>, System.ReadOnlySpan<T>, and System.MemoryExtensions (AsSpan, Slice, IndexOf, Contains, SequenceEqual, CopyTo, Fill, Clear, bounds-checked indexing)",
         ),
-        String::from("System.IO.Path, System.IO.File, and System.IO.Directory"),
         String::from(
-            "System.Math / System.MathF (Abs, Min, Max, Clamp, Sqrt, Pow, Floor, Ceiling, Round, Truncate, Sin/Cos/Tan/Exp/Log), System.Single/Double (IsNaN, IsInfinity), System.BitConverter, and System.Environment (NewLine, CurrentManagedThreadId)",
+            "System.Math / System.MathF (Abs, Min, Max, Clamp, Sqrt, Pow, Floor, Ceiling, Round, Truncate, Sin/Cos/Tan/Exp/Log), System.Single/Double (IsNaN, IsInfinity), System.BitConverter, System.Diagnostics.Stopwatch, and System.Environment (NewLine, CurrentManagedThreadId, ProcessorCount, TickCount64, GetEnvironmentVariable)",
         ),
         String::from(
             "System.Text.Json.JsonSerializer (POCOs, List<T>, Dictionary<K,V>, arrays, string escaping, JsonException)",
@@ -238,6 +249,60 @@ mod tests {
         items.iter().any(|item| item.contains(needle))
     }
 
+    fn assert_l2_tier(l2: &CompatibilityTierReport) {
+        assert_eq!(l2.level, CompatibilityLevel::L2ModernDotNet);
+        for token in [
+            "CoreLib",
+            "Value Types",
+            "Collections/Streams/Regex",
+            "LINQ/Span",
+            "Async",
+            "Reflection",
+            "Multi-Threading",
+            "Loopback HTTP",
+        ] {
+            assert!(l2.status.contains(token), "missing L2 status `{token}`");
+        }
+        for needle in [
+            "DefaultInterpolatedStringHandler",
+            "System.Decimal",
+            "System.DateTime",
+            "System.TimeSpan",
+            "System.Guid",
+            "System.Nullable<T>",
+            "Dictionary<K,V>",
+            "HashSet<T>",
+            "Queue<T>",
+            "Stack<T>",
+            "ConcurrentDictionary<K,V>",
+            "System.Text.Encoding",
+            "System.Convert",
+            "MemoryStream",
+            "StreamReader",
+            "System.Text.RegularExpressions.Regex",
+            "IEnumerable<T>",
+            "yield return",
+            "System.Linq.Enumerable",
+            "System.Span<T>",
+            "MemoryExtensions",
+            "System.IO.Path",
+            "System.MathF",
+            "BitConverter",
+            "System.Diagnostics.Stopwatch",
+            "JsonSerializer",
+            "forge-reflection",
+            "HttpClient",
+            "System.Threading.Thread",
+            "Task.WhenAll",
+            "[DllImport]",
+        ] {
+            assert!(
+                contains_any(&l2.verified_capabilities, needle),
+                "missing L2 capability `{needle}`"
+            );
+        }
+    }
+
     #[test]
     fn compat_report_is_honest_and_round_trips_json() -> Result<(), Box<dyn std::error::Error>> {
         let report = build_compat_report();
@@ -256,39 +321,7 @@ mod tests {
         assert!(l1.status.contains("Tier 1/2 JIT"));
         assert!(l1.verified_capabilities.len() >= 8);
 
-        assert_eq!(l2.level, CompatibilityLevel::L2ModernDotNet);
-        for token in [
-            "CoreLib",
-            "LINQ/Span",
-            "Async",
-            "Reflection",
-            "Multi-Threading",
-            "Loopback HTTP",
-        ] {
-            assert!(l2.status.contains(token), "missing L2 status `{token}`");
-        }
-        for needle in [
-            "Dictionary<K,V>",
-            "IEnumerable<T>",
-            "yield return",
-            "System.Linq.Enumerable",
-            "System.Span<T>",
-            "MemoryExtensions",
-            "System.IO.Path",
-            "System.MathF",
-            "BitConverter",
-            "JsonSerializer",
-            "forge-reflection",
-            "HttpClient",
-            "System.Threading.Thread",
-            "Task.WhenAll",
-            "[DllImport]",
-        ] {
-            assert!(
-                contains_any(&l2.verified_capabilities, needle),
-                "missing L2 capability `{needle}`"
-            );
-        }
+        assert_l2_tier(l2);
 
         assert_eq!(l3.level, CompatibilityLevel::L3Framework);
         assert_eq!(l3.verified_percent, Some(0));
@@ -316,9 +349,11 @@ mod tests {
             "Reflection.Emit",
             "COM ABI",
             "SIMD",
-            "decimal",
-            "Nullable<T>",
-            "DateTime",
+            "EventPipe",
+            "CancellationToken",
+            "Channel<T>",
+            "BigInteger",
+            "ARM64",
         ] {
             assert!(
                 contains_any(&report.unsupported_areas, needle),
@@ -326,6 +361,10 @@ mod tests {
             );
         }
         assert!(!contains_any(&report.unsupported_areas, "floating-point"));
+        assert!(!contains_any(&report.unsupported_areas, "System.Decimal"));
+        assert!(!contains_any(&report.unsupported_areas, "Nullable<T>"));
+        assert!(!contains_any(&report.unsupported_areas, "DateTime"));
+        assert!(!contains_any(&report.unsupported_areas, "HashSet<T>"));
         assert!(!contains_any(
             &report.unsupported_areas,
             "Multi-threaded OS scheduler"
