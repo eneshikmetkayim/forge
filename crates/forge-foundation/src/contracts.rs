@@ -400,7 +400,7 @@ impl fmt::Display for PlatformTarget {
 /// assert_eq!(info.codename(), "FORGE");
 /// assert_eq!(info.reference_runtime(), ".NET 10 LTS");
 /// assert_eq!(info.normative_spec(), "ECMA-335 6th Edition");
-/// assert_eq!(info.license(), "MIT OR Apache-2.0");
+/// assert_eq!(info.license(), "PolyForm-Noncommercial-1.0.0");
 /// assert_eq!(info.primary_target(), PlatformTarget::windows_x64());
 /// for level in CompatibilityLevel::all() {
 ///     assert_eq!(info.verified_percent(level), 0);
@@ -458,7 +458,7 @@ impl WorkspaceInfo {
         &self.normative_spec
     }
 
-    /// Returns the SPDX license expression (`"MIT OR Apache-2.0"`).
+    /// Returns the SPDX license identifier (`"PolyForm-Noncommercial-1.0.0"`).
     pub fn license(&self) -> &str {
         &self.license
     }
@@ -575,7 +575,7 @@ mod tests {
         assert_eq!(info.workspace_version(), "0.1.0");
         assert_eq!(info.reference_runtime(), ".NET 10 LTS");
         assert_eq!(info.normative_spec(), "ECMA-335 6th Edition");
-        assert_eq!(info.license(), "MIT OR Apache-2.0");
+        assert_eq!(info.license(), "PolyForm-Noncommercial-1.0.0");
         assert_eq!(
             info.repository(),
             "https://github.com/eneshikmetkayim/forge"

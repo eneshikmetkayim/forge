@@ -25,7 +25,7 @@ FORGE operates across three high-consequence security boundaries that require st
 
 - Pin the Rust toolchain in `rust-toolchain.toml` (`1.100.0`).
 - Review `Cargo.toml` and `Cargo.lock` changes in every PR.
-- Keep dependencies minimal and license-compatible (`MIT OR Apache-2.0`).
+- Keep dependencies minimal and review their licenses against the project's noncommercial distribution model. Third-party components retain their own licenses and notices; see [docs/DEPENDENCIES.md](DEPENDENCIES.md) and [docs/LICENSING.md](LICENSING.md).
 
 ## 3. Vulnerability Reporting
 

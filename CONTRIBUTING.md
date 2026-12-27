@@ -14,4 +14,4 @@ Thank you for your interest in contributing to **FORGE**. For the detailed engin
    cargo test --workspace
    cargo test --workspace --doc
    ```
-5. **Dual Licensing:** By submitting a contribution, you agree that it is dual-licensed under MIT and Apache-2.0 as described in [LICENSE](LICENSE).
+5. **Licensing:** Contributions submitted after the license transition must be made available under PolyForm Noncommercial 1.0.0. You retain your copyright and must have the authority to grant the required permissions. Do not submit third-party material unless you have the necessary rights. See [Licensing](docs/LICENSING.md).

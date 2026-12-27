@@ -57,7 +57,7 @@ Canonical portable bundle directory layout:
 <output-dir>/
 ├── <name>-<version>.zip          # Deterministic Stored ZIP (IEEE CRC-32, fixed DOS timestamp)
 │   ├── AppxManifest.xml          # Validated Windows 11 MSIX manifest (optional in portable zip)
-│   ├── LICENSE.txt               # Dual MIT / Apache-2.0 license notice
+│   ├── LICENSE.txt               # PolyForm Noncommercial 1.0.0 terms + Required Notice
 │   ├── README.txt                # Bundle usage notes
 │   └── bin/
 │       └── <native-binary>.exe   # Self-contained native Windows 11 x64 executable
