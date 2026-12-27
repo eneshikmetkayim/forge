@@ -275,16 +275,20 @@ extern "win64" fn helper_push_roots(
     0
 }
 
-/// Audited `extern "win64"` helper popping `count` caller JIT frame GC roots from the shadow
-/// root stack after an intra-module native call returns.
-extern "win64" fn helper_pop_roots(ctx: *mut OpaqueJitContext, count: u32) -> i32 {
+/// Audited `extern "win64"` helper popping the most recently pushed caller JIT frame's GC
+/// roots from the shadow root stack after an intra-module native call returns.
+///
+/// The exact number of non-null `GcRef`s pushed by the paired [`helper_push_roots`] call is
+/// tracked on `JitRuntimeContext`'s frame-length stack so null slots filtered out during
+/// push can never over-pop roots belonging to outer JIT frames.
+extern "win64" fn helper_pop_roots(ctx: *mut OpaqueJitContext, _slot_count: u32) -> i32 {
     if ctx.is_null() {
         return 1;
     }
     // SAFETY: `ctx` points to the active stack-pinned `ActiveHelperContext` exclusively
     // borrowed for this synchronous Win64 helper call under `CompiledModule::invoke_lock`.
     let active = unsafe { &mut *ctx.cast::<ActiveHelperContext<'_, '_>>() };
-    active.ctx.pop_frame_roots(count as usize);
+    active.ctx.pop_frame_roots();
     0
 }
 

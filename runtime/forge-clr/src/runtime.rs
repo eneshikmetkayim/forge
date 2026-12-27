@@ -600,9 +600,7 @@ impl ForgeClrRuntime {
                 &mut *self.host_io,
             )?;
             for owner in required_owners {
-                if let Some(cctor_tok) = interp.statics().needs_cctor(interp.types(), owner) {
-                    let _ = interp.execute_method(cctor_tok, Vec::new())?;
-                }
+                interp.run_cctor_synchronously(owner)?;
             }
             let (h, s, _) = interp.into_parts();
             heap = h;

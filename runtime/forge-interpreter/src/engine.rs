@@ -167,8 +167,7 @@ impl SharedRuntimeState {
         )
     }
 
-    fn collect_shared_roots(&self, out: &mut Vec<GcRef>) {
-        self.statics.collect_roots(out);
+    fn collect_shared_non_static_roots(&self, out: &mut Vec<GcRef>) {
         out.extend(self.interned_strings.values().copied());
         out.extend(self.interned_types.values().copied());
         out.extend(self.thread_objects.values().copied());
@@ -182,6 +181,11 @@ impl SharedRuntimeState {
                 out.push(c.state_machine);
             }
         }
+    }
+
+    fn collect_shared_roots(&self, out: &mut Vec<GcRef>) {
+        self.statics.collect_roots(out);
+        self.collect_shared_non_static_roots(out);
     }
 
     fn drain_stdout_into(&mut self, host_io: &mut dyn HostIo) -> Result<()> {
@@ -503,7 +507,15 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
         Ok(outcome)
     }
 
-    fn run_cctor_synchronously(&mut self, owner_type: TypeId) -> Result<()> {
+    /// Executes the static type initializer (`.cctor`) for `owner_type` synchronously on Tier 0
+    /// if it has not yet run, recording `ManagedThreadId::MAIN` in `cctor_owners` so
+    /// self-referential `stsfld`/`ldsfld`/`newobj` inside the `.cctor` proceed without
+    /// re-entering `.cctor` or spinning on `WaitCctor`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if executing the `.cctor` fails.
+    pub fn run_cctor_synchronously(&mut self, owner_type: TypeId) -> Result<()> {
         let Some(cctor_tok) = self
             .state
             .statics
@@ -512,7 +524,11 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
             return Ok(());
         };
         self.state.statics.mark_cctor_running(owner_type);
+        self.state
+            .cctor_owners
+            .insert(owner_type, ManagedThreadId::MAIN);
         let result = self.execute_method_tier0(cctor_tok, Vec::new());
+        self.state.cctor_owners.remove(&owner_type);
         if result.is_ok() {
             self.state.statics.mark_cctor_initialized(owner_type);
         }
@@ -600,9 +616,14 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
 
         let field_descs =
             resolve_compiled_static_fields(&self.state.types, self.tiered.as_ref(), key)?;
-        let mut external_roots: Vec<GcRef> =
-            self.state.interned_strings.values().copied().collect();
-        external_roots.extend(self.state.interned_types.values().copied());
+        let mut external_roots = Vec::new();
+        for arg in args {
+            if let Value::ObjectRef(r) = *arg {
+                external_roots.push(r);
+            }
+        }
+        self.state
+            .collect_shared_non_static_roots(&mut external_roots);
 
         let (invoke_res, safepoint_cycles, safepoint_reclaimed) = {
             let Some(tiered) = self.tiered.as_mut() else {
@@ -618,6 +639,7 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                 &field_descs,
                 &external_roots,
             )
+            .with_type_table(&self.state.types)
             .with_force_collect_once(force_gc);
             let res = compiled.invoke_with_context(&jit_args, &mut ctx);
             (
@@ -3783,14 +3805,19 @@ impl<'a, 'b> StepExec<'a, 'b> {
                         key,
                     )?;
                     let mut external_roots = Vec::new();
+                    for arg in &args {
+                        if let Value::ObjectRef(r) = *arg {
+                            external_roots.push(r);
+                        }
+                    }
                     for frame in call_stack.iter() {
                         frame.collect_roots(&mut external_roots);
                     }
                     for plan in self.unwind_stack.iter() {
                         external_roots.push(plan.exception_ref);
                     }
-                    external_roots.extend(self.state.interned_strings.values().copied());
-                    external_roots.extend(self.state.interned_types.values().copied());
+                    self.state
+                        .collect_shared_non_static_roots(&mut external_roots);
 
                     let (invoke_res, safepoint_cycles, safepoint_reclaimed) = {
                         let Some(tiered) = self.tiered.as_mut() else {

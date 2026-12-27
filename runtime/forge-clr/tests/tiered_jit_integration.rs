@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use forge_clr::{
-    ExecutionConfig, ExecutionMode, ForgeClrRuntime, ManagedAssembly, TieredConfig, Value,
+    ExecutionConfig, ExecutionMode, ForgeClrRuntime, ManagedAssembly, OptLevel, TieredConfig, Value,
 };
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -498,6 +498,92 @@ fn proves_phase7c_jit_array_alloc_object_write_barrier_gc_survival_and_eh_unwind
         stats.safepoint_reclaimed_objects >= 2,
         "expected cyclic garbage reclaimed during JIT GC, got {stats:?}"
     );
+
+    Ok(())
+}
+
+const P13_CCTOR_AND_THREAD_ROOTING_CS: &str = r#"using System;
+using System.Threading;
+
+namespace Phase13TieredCctorThreadRooting
+{
+    public static class Program
+    {
+        private static readonly object Gate = new object();
+        private static int _cctorRuns = InitCctor();
+
+        private static int InitCctor()
+        {
+            return 1;
+        }
+
+        public static int AllocateScratch(int n)
+        {
+            int[] arr = new int[n];
+            int sum = 0;
+            for (int i = 0; i < arr.Length; i++)
+            {
+                arr[i] = i + 1;
+                sum += arr[i];
+            }
+            return sum;
+        }
+
+        public static int Main()
+        {
+            int tidBefore = Thread.CurrentThread.ManagedThreadId;
+            int total = 0;
+            for (int i = 0; i < 8; i++)
+            {
+                total += AllocateScratch(6);
+            }
+            int tidAfter = Thread.CurrentThread.ManagedThreadId;
+            bool ok = Gate != null && _cctorRuns == 1 && tidBefore > 0 && tidBefore == tidAfter;
+            Console.WriteLine("total=" + total.ToString() + ",cctor=" + _cctorRuns.ToString() + ",ok=" + ok.ToString());
+            return ok ? 0 : 1;
+        }
+    }
+}
+"#;
+
+#[test]
+fn regression_tiered_jit_cctor_runs_once_and_thread_current_survives_jit_safepoint_gc()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempDirGuard::create("p13_cctor_thread_rooting")?;
+    let assembly = build_csharp_assembly(
+        &temp.path,
+        "Phase13TieredCctorThreadRooting",
+        P13_CCTOR_AND_THREAD_ROOTING_CS,
+        "Release",
+    )?;
+    let tight_gc = ExecutionConfig::default().with_gc_collection_threshold(Some(4));
+
+    let mut interp =
+        ForgeClrRuntime::with_config(tight_gc).with_execution_mode(ExecutionMode::InterpreterOnly);
+    let interp_res = interp.execute_entry_point(&assembly)?;
+    assert_eq!(interp_res.exit_code, 0);
+    assert!(interp_res.stdout.contains("total=168,cctor=1,ok=True"));
+
+    for level in [OptLevel::Tier1Baseline, OptLevel::Tier2Optimizing] {
+        let mut tiered = ForgeClrRuntime::with_config(tight_gc).with_execution_mode(
+            ExecutionMode::TieredJit(TieredConfig::new(2).with_opt_level(level)),
+        );
+        let res = tiered.execute_entry_point(&assembly)?;
+        assert_eq!(res.exit_code, 0, "level={level:?}");
+        assert_eq!(res.stdout, interp_res.stdout, "level={level:?}");
+        assert!(tiered.last_execution_used_jit(), "level={level:?}");
+        assert!(
+            tiered.tiered_stats().safepoint_gc_cycles >= 1,
+            "expected JIT safepoint GC cycle while Thread.CurrentThread is cached ({level:?})"
+        );
+        assert!(
+            tiered
+                .jit_cache()
+                .compiled_reports()
+                .iter()
+                .all(|r| r.opt_level == level && r.unwind_entry_verified)
+        );
+    }
 
     Ok(())
 }
