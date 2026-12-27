@@ -5,7 +5,7 @@
 ## 1. Dependency Governance Policy
 
 1. **Minimal Workspace Footprint:** Add a crate to `[workspace.dependencies]` only when an existing workspace member requires it. Do not pre-add dependencies for unimplemented future phases.
-2. **License Compatibility:** Every runtime and build dependency MUST be compatible with FORGE's dual **MIT / Apache-2.0** license (ADR-002). Strong copyleft (GPL/AGPL) dependencies are prohibited.
+2. **License Review:** Every runtime and build dependency MUST be reviewed for compatibility with FORGE's source-available, noncommercial distribution model (ADR-007). Dependencies and third-party components retain their own licenses; FORGE's license does not relicense them. Preserve all required notices and redistribution conditions. Strong copyleft (GPL/AGPL) dependencies remain prohibited by project policy.
 3. **Architecture Alignment:** Dependencies MUST NOT violate accepted ADRs (especially ADR-004 and ADR-005) or leak platform-specific types outside `platforms/`.
 4. **Clean-Room Rule for `.NET`:** `dotnet/runtime` may ONLY be used as an external behavioral reference and differential test oracle (installed `.NET 10 LTS` SDK / public ECMA-335 specification). Never vendor or translate `dotnet/runtime` source files into FORGE crates.
 5. **Version Pinning & Supply Chain:** Keep `Cargo.lock` reviewed in PRs, restrict default features where practical, and avoid unmaintained crates.
