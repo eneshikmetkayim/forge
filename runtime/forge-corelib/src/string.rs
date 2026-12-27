@@ -6,7 +6,9 @@ use forge_foundation::{ForgeError, Result};
 use forge_gc::{ArrayElementKind, ManagedValue};
 use forge_metadata::{ElementType, MethodSig};
 
-use crate::interpolated::{format_composite_string, format_value_with_spec};
+use crate::interpolated::{
+    format_composite_string, format_composite_string_with_hints, format_value_with_spec,
+};
 use crate::object::format_core_value_to_string;
 use crate::{CoreLibContext, CoreLibOutcome, CoreValue, collect_roots, require_arg};
 
@@ -1470,6 +1472,148 @@ pub(crate) fn dispatch_static(
                 Err(kind) => Ok(CoreLibOutcome::throw(kind)),
             }
         }
+        // --- string.Format(IFormatProvider?, CompositeFormat, params object?[] / ReadOnlySpan<object?>) ---
+        ("Format", [_, ElementType::Class(_), ElementType::SzArray(_)], ElementType::String) => {
+            let CoreValue::ObjectRef(cf_ref) = require_arg(args, 1)? else {
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::ArgumentNullException,
+                    "Value cannot be null. (Parameter 'format')",
+                ));
+            };
+            let CoreValue::ObjectRef(arr_ref) = require_arg(args, 2)? else {
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::ArgumentNullException,
+                    "Value cannot be null. (Parameter 'args')",
+                ));
+            };
+            let (fmt, min_args) = {
+                let (f, m) = ctx.heap.get_composite_format(cf_ref)?;
+                (f.to_owned(), m)
+            };
+            let (_, len) = ctx.heap.array_info(arr_ref)?;
+            if len < min_args {
+                return Ok(CoreLibOutcome::throw(BuiltInExceptionKind::FormatException));
+            }
+            let mut fmt_args = Vec::with_capacity(len);
+            for i in 0..len {
+                let (_, elem) = ctx.heap.get_array_element(arr_ref, i)?;
+                fmt_args.push(CoreValue::from_managed(elem));
+            }
+            match format_composite_string(ctx, &fmt, &fmt_args)? {
+                Ok(text) => {
+                    let roots = collect_roots(None, args);
+                    ctx.maybe_gc(&roots)?;
+                    let id = ctx.heap.alloc_string(text)?;
+                    Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(id))))
+                }
+                Err(kind) => Ok(CoreLibOutcome::throw(kind)),
+            }
+        }
+        (
+            "Format",
+            [_, ElementType::Class(_), ElementType::GenericInst { .. }],
+            ElementType::String,
+        ) => {
+            let CoreValue::ObjectRef(cf_ref) = require_arg(args, 1)? else {
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::ArgumentNullException,
+                    "Value cannot be null. (Parameter 'format')",
+                ));
+            };
+            let (fmt, min_args) = {
+                let (f, m) = ctx.heap.get_composite_format(cf_ref)?;
+                (f.to_owned(), m)
+            };
+            let span_val = match require_arg(args, 2)? {
+                CoreValue::ByRef(t) => ctx.load_byref(t)?,
+                other => other,
+            };
+            let fmt_args = match span_val {
+                CoreValue::Null => Vec::new(),
+                CoreValue::ObjectRef(span_ref) => {
+                    let (_, _, _, backing, offset, length) = ctx.heap.span_info(span_ref)?;
+                    if length == 0 {
+                        Vec::new()
+                    } else {
+                        match backing {
+                            forge_gc::SpanBacking::Empty => Vec::new(),
+                            forge_gc::SpanBacking::Array(arr_ref) => {
+                                let mut out = Vec::with_capacity(length);
+                                for i in 0..length {
+                                    let (_, elem) =
+                                        ctx.heap.get_array_element(arr_ref, offset + i)?;
+                                    out.push(CoreValue::from_managed(elem));
+                                }
+                                out
+                            }
+                            forge_gc::SpanBacking::String(_) => {
+                                return Err(ForgeError::runtime(
+                                    509,
+                                    "string.Format ReadOnlySpan<object?> cannot be backed by string",
+                                ));
+                            }
+                        }
+                    }
+                }
+                other => {
+                    return Err(ForgeError::runtime(
+                        509,
+                        format!("string.Format expected ReadOnlySpan<object?>, found {other}"),
+                    ));
+                }
+            };
+            if fmt_args.len() < min_args {
+                return Ok(CoreLibOutcome::throw(BuiltInExceptionKind::FormatException));
+            }
+            match format_composite_string(ctx, &fmt, &fmt_args)? {
+                Ok(text) => {
+                    let roots = collect_roots(None, args);
+                    ctx.maybe_gc(&roots)?;
+                    let id = ctx.heap.alloc_string(text)?;
+                    Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(id))))
+                }
+                Err(kind) => Ok(CoreLibOutcome::throw(kind)),
+            }
+        }
         _ => Ok(CoreLibOutcome::NotHandled),
+    }
+}
+
+/// Dispatches generic `System.String.Format<TArg0[, TArg1[, TArg2]]>(IFormatProvider?, CompositeFormat, ...)`
+/// calls invoked through a `MethodSpec`.
+///
+/// # Errors
+///
+/// Returns a [`ForgeError`] if argument extraction or heap allocation fails.
+pub fn dispatch_string_format_composite_generic(
+    ctx: &mut CoreLibContext<'_>,
+    type_args: &[ElementType],
+    args: &[CoreValue],
+) -> Result<CoreLibOutcome> {
+    if args.len() < 2 {
+        return Ok(CoreLibOutcome::NotHandled);
+    }
+    let CoreValue::ObjectRef(cf_ref) = require_arg(args, 1)? else {
+        return Ok(CoreLibOutcome::throw_with_message(
+            BuiltInExceptionKind::ArgumentNullException,
+            "Value cannot be null. (Parameter 'format')",
+        ));
+    };
+    let (fmt, min_args) = {
+        let (f, m) = ctx.heap.get_composite_format(cf_ref)?;
+        (f.to_owned(), m)
+    };
+    let fmt_args = &args[2..];
+    if fmt_args.len() < min_args {
+        return Ok(CoreLibOutcome::throw(BuiltInExceptionKind::FormatException));
+    }
+    match format_composite_string_with_hints(ctx, &fmt, fmt_args, Some(type_args))? {
+        Ok(text) => {
+            let roots = collect_roots(None, args);
+            ctx.maybe_gc(&roots)?;
+            let id = ctx.heap.alloc_string(text)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(id))))
+        }
+        Err(kind) => Ok(CoreLibOutcome::throw(kind)),
     }
 }

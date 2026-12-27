@@ -429,6 +429,54 @@ impl Assembler {
         Ok(())
     }
 
+    /// Emits `movzx dst32, byte ptr [base + index*scale]` (scale must be `1`, `2`, `4`, or `8`;
+    /// `index` must not be `Reg::Rsp`; zero-extends unsigned 8-bit element into 64-bit `dst`).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `index == Reg::Rsp` or `scale` is not in `{1, 2, 4, 8}`.
+    pub fn movzx_rm8_indexed(&mut self, dst: Reg, base: Reg, index: Reg, scale: u8) -> Result<()> {
+        let ss = sib_scale_bits(scale)?;
+        if index == Reg::Rsp {
+            return Err(ForgeError::runtime(
+                745,
+                "x64 SIB index register cannot be RSP",
+            ));
+        }
+        self.emit_rex(false, dst.is_ext(), index.is_ext(), base.is_ext(), false);
+        self.buf.extend_from_slice(&[0x0F, 0xB6]);
+        self.emit_sib_mem(dst.low3(), base, index, ss);
+        Ok(())
+    }
+
+    /// Emits `mov byte ptr [base + index*scale], src8` (scale must be `1`, `2`, `4`, or `8`;
+    /// `index` must not be `Reg::Rsp`). Automatically forces a REX prefix when `src` is
+    /// `SPL`/`BPL`/`SIL`/`DIL` or `R8B..=R15B` so low byte registers are encoded rather than
+    /// `AH`/`CH`/`DH`/`BH`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `index == Reg::Rsp` or `scale` is not in `{1, 2, 4, 8}`.
+    pub fn mov_mr8_indexed(&mut self, base: Reg, index: Reg, scale: u8, src: Reg) -> Result<()> {
+        let ss = sib_scale_bits(scale)?;
+        if index == Reg::Rsp {
+            return Err(ForgeError::runtime(
+                745,
+                "x64 SIB index register cannot be RSP",
+            ));
+        }
+        self.emit_rex(
+            false,
+            src.is_ext(),
+            index.is_ext(),
+            base.is_ext(),
+            src.needs_rex_for_byte(),
+        );
+        self.buf.push(0x88);
+        self.emit_sib_mem(src.low3(), base, index, ss);
+        Ok(())
+    }
+
     /// Emits `mov dword ptr [base + disp], imm32`.
     pub fn mov_mi32(&mut self, base: Reg, disp: i32, imm: i32) {
         if base.is_ext() {

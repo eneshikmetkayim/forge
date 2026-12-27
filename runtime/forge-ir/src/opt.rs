@@ -2247,6 +2247,7 @@ fn is_side_effecting(inst: &IrInst, consts: &HashMap<ValueId, ConstVal>) -> bool
         | IrInst::StoreStaticF64 { .. }
         | IrInst::AllocArrayI32 { .. }
         | IrInst::AllocArrayI64 { .. }
+        | IrInst::AllocArrayU8 { .. }
         | IrInst::AllocArrayF32 { .. }
         | IrInst::AllocArrayF64 { .. }
         | IrInst::LoadArrayLen { .. }
@@ -2254,6 +2255,8 @@ fn is_side_effecting(inst: &IrInst, consts: &HashMap<ValueId, ConstVal>) -> bool
         | IrInst::StoreArrayElemI32 { .. }
         | IrInst::LoadArrayElemI64 { .. }
         | IrInst::StoreArrayElemI64 { .. }
+        | IrInst::LoadArrayElemU8 { .. }
+        | IrInst::StoreArrayElemU8 { .. }
         | IrInst::LoadArrayElemF32 { .. }
         | IrInst::StoreArrayElemF32 { .. }
         | IrInst::LoadArrayElemF64 { .. }
@@ -2263,6 +2266,8 @@ fn is_side_effecting(inst: &IrInst, consts: &HashMap<ValueId, ConstVal>) -> bool
         | IrInst::FastStoreArrayElemI32 { .. }
         | IrInst::FastLoadArrayElemI64 { .. }
         | IrInst::FastStoreArrayElemI64 { .. }
+        | IrInst::FastLoadArrayElemU8 { .. }
+        | IrInst::FastStoreArrayElemU8 { .. }
         | IrInst::FastLoadArrayElemF32 { .. }
         | IrInst::FastStoreArrayElemF32 { .. }
         | IrInst::FastLoadArrayElemF64 { .. }
@@ -2473,6 +2478,7 @@ fn apply_copy_map(func: &mut IrFunction, copy_map: &HashMap<ValueId, ValueId>) {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 const fn inst_dst(inst: &IrInst) -> Option<ValueId> {
     match *inst {
         IrInst::ConstI32 { dst, .. }
@@ -2532,11 +2538,13 @@ const fn inst_dst(inst: &IrInst) -> Option<ValueId> {
         | IrInst::LoadStaticF64 { dst, .. }
         | IrInst::AllocArrayI32 { dst, .. }
         | IrInst::AllocArrayI64 { dst, .. }
+        | IrInst::AllocArrayU8 { dst, .. }
         | IrInst::AllocArrayF32 { dst, .. }
         | IrInst::AllocArrayF64 { dst, .. }
         | IrInst::LoadArrayLen { dst, .. }
         | IrInst::LoadArrayElemI32 { dst, .. }
         | IrInst::LoadArrayElemI64 { dst, .. }
+        | IrInst::LoadArrayElemU8 { dst, .. }
         | IrInst::LoadArrayElemF32 { dst, .. }
         | IrInst::LoadArrayElemF64 { dst, .. }
         | IrInst::ResolveArrayDataPtr { dst, .. }
@@ -2544,6 +2552,7 @@ const fn inst_dst(inst: &IrInst) -> Option<ValueId> {
         | IrInst::FastLoadArrayLen { dst, .. }
         | IrInst::FastLoadArrayElemI32 { dst, .. }
         | IrInst::FastLoadArrayElemI64 { dst, .. }
+        | IrInst::FastLoadArrayElemU8 { dst, .. }
         | IrInst::FastLoadArrayElemF32 { dst, .. }
         | IrInst::FastLoadArrayElemF64 { dst, .. }
         | IrInst::AllocInstance { dst, .. }
@@ -2560,10 +2569,12 @@ const fn inst_dst(inst: &IrInst) -> Option<ValueId> {
         | IrInst::StoreStaticF64 { .. }
         | IrInst::StoreArrayElemI32 { .. }
         | IrInst::StoreArrayElemI64 { .. }
+        | IrInst::StoreArrayElemU8 { .. }
         | IrInst::StoreArrayElemF32 { .. }
         | IrInst::StoreArrayElemF64 { .. }
         | IrInst::FastStoreArrayElemI32 { .. }
         | IrInst::FastStoreArrayElemI64 { .. }
+        | IrInst::FastStoreArrayElemU8 { .. }
         | IrInst::FastStoreArrayElemF32 { .. }
         | IrInst::FastStoreArrayElemF64 { .. }
         | IrInst::StoreFieldI32 { .. }
@@ -2644,6 +2655,7 @@ fn visit_inst_uses(inst: &IrInst, mut f: impl FnMut(ValueId)) {
         }
         IrInst::AllocArrayI32 { length, .. }
         | IrInst::AllocArrayI64 { length, .. }
+        | IrInst::AllocArrayU8 { length, .. }
         | IrInst::AllocArrayF32 { length, .. }
         | IrInst::AllocArrayF64 { length, .. } => f(*length),
         IrInst::LoadArrayLen { array, .. }
@@ -2667,6 +2679,13 @@ fn visit_inst_uses(inst: &IrInst, mut f: impl FnMut(ValueId)) {
             ..
         }
         | IrInst::FastLoadArrayElemI64 {
+            array,
+            data_ptr,
+            len,
+            index,
+            ..
+        }
+        | IrInst::FastLoadArrayElemU8 {
             array,
             data_ptr,
             len,
@@ -2708,6 +2727,14 @@ fn visit_inst_uses(inst: &IrInst, mut f: impl FnMut(ValueId)) {
             value,
             ..
         }
+        | IrInst::FastStoreArrayElemU8 {
+            array,
+            data_ptr,
+            len,
+            index,
+            value,
+            ..
+        }
         | IrInst::FastStoreArrayElemF32 {
             array,
             data_ptr,
@@ -2732,6 +2759,7 @@ fn visit_inst_uses(inst: &IrInst, mut f: impl FnMut(ValueId)) {
         }
         IrInst::LoadArrayElemI32 { array, index, .. }
         | IrInst::LoadArrayElemI64 { array, index, .. }
+        | IrInst::LoadArrayElemU8 { array, index, .. }
         | IrInst::LoadArrayElemF32 { array, index, .. }
         | IrInst::LoadArrayElemF64 { array, index, .. } => {
             f(*array);
@@ -2743,6 +2771,11 @@ fn visit_inst_uses(inst: &IrInst, mut f: impl FnMut(ValueId)) {
             value,
         }
         | IrInst::StoreArrayElemI64 {
+            array,
+            index,
+            value,
+        }
+        | IrInst::StoreArrayElemU8 {
             array,
             index,
             value,
@@ -2871,6 +2904,7 @@ fn rewrite_inst_uses(inst: &mut IrInst, map: &HashMap<ValueId, ValueId>) {
         }
         IrInst::AllocArrayI32 { length, .. }
         | IrInst::AllocArrayI64 { length, .. }
+        | IrInst::AllocArrayU8 { length, .. }
         | IrInst::AllocArrayF32 { length, .. }
         | IrInst::AllocArrayF64 { length, .. } => r(length),
         IrInst::LoadArrayLen { array, .. }
@@ -2894,6 +2928,13 @@ fn rewrite_inst_uses(inst: &mut IrInst, map: &HashMap<ValueId, ValueId>) {
             ..
         }
         | IrInst::FastLoadArrayElemI64 {
+            array,
+            data_ptr,
+            len,
+            index,
+            ..
+        }
+        | IrInst::FastLoadArrayElemU8 {
             array,
             data_ptr,
             len,
@@ -2935,6 +2976,14 @@ fn rewrite_inst_uses(inst: &mut IrInst, map: &HashMap<ValueId, ValueId>) {
             value,
             ..
         }
+        | IrInst::FastStoreArrayElemU8 {
+            array,
+            data_ptr,
+            len,
+            index,
+            value,
+            ..
+        }
         | IrInst::FastStoreArrayElemF32 {
             array,
             data_ptr,
@@ -2959,6 +3008,7 @@ fn rewrite_inst_uses(inst: &mut IrInst, map: &HashMap<ValueId, ValueId>) {
         }
         IrInst::LoadArrayElemI32 { array, index, .. }
         | IrInst::LoadArrayElemI64 { array, index, .. }
+        | IrInst::LoadArrayElemU8 { array, index, .. }
         | IrInst::LoadArrayElemF32 { array, index, .. }
         | IrInst::LoadArrayElemF64 { array, index, .. } => {
             r(array);
@@ -2970,6 +3020,11 @@ fn rewrite_inst_uses(inst: &mut IrInst, map: &HashMap<ValueId, ValueId>) {
             value,
         }
         | IrInst::StoreArrayElemI64 {
+            array,
+            index,
+            value,
+        }
+        | IrInst::StoreArrayElemU8 {
             array,
             index,
             value,
@@ -3102,6 +3157,7 @@ fn remap_inst_values_single_hop(inst: &mut IrInst, map: &HashMap<ValueId, ValueI
         }
         IrInst::AllocArrayI32 { dst, length }
         | IrInst::AllocArrayI64 { dst, length }
+        | IrInst::AllocArrayU8 { dst, length }
         | IrInst::AllocArrayF32 { dst, length }
         | IrInst::AllocArrayF64 { dst, length } => {
             r(dst);
@@ -3133,6 +3189,14 @@ fn remap_inst_values_single_hop(inst: &mut IrInst, map: &HashMap<ValueId, ValueI
             ..
         }
         | IrInst::FastLoadArrayElemI64 {
+            dst,
+            array,
+            data_ptr,
+            len,
+            index,
+            ..
+        }
+        | IrInst::FastLoadArrayElemU8 {
             dst,
             array,
             data_ptr,
@@ -3178,6 +3242,14 @@ fn remap_inst_values_single_hop(inst: &mut IrInst, map: &HashMap<ValueId, ValueI
             value,
             ..
         }
+        | IrInst::FastStoreArrayElemU8 {
+            array,
+            data_ptr,
+            len,
+            index,
+            value,
+            ..
+        }
         | IrInst::FastStoreArrayElemF32 {
             array,
             data_ptr,
@@ -3202,6 +3274,7 @@ fn remap_inst_values_single_hop(inst: &mut IrInst, map: &HashMap<ValueId, ValueI
         }
         IrInst::LoadArrayElemI32 { dst, array, index }
         | IrInst::LoadArrayElemI64 { dst, array, index }
+        | IrInst::LoadArrayElemU8 { dst, array, index }
         | IrInst::LoadArrayElemF32 { dst, array, index }
         | IrInst::LoadArrayElemF64 { dst, array, index } => {
             r(dst);
@@ -3214,6 +3287,11 @@ fn remap_inst_values_single_hop(inst: &mut IrInst, map: &HashMap<ValueId, ValueI
             value,
         }
         | IrInst::StoreArrayElemI64 {
+            array,
+            index,
+            value,
+        }
+        | IrInst::StoreArrayElemU8 {
             array,
             index,
             value,
@@ -3427,6 +3505,7 @@ fn is_small_pure_leaf(func: &IrFunction) -> bool {
     has_ret
 }
 
+#[allow(clippy::too_many_lines)]
 const fn is_inlineable_leaf_inst(inst: &IrInst) -> bool {
     match *inst {
         IrInst::ConstI32 { .. }
@@ -3493,6 +3572,7 @@ const fn is_inlineable_leaf_inst(inst: &IrInst) -> bool {
         | IrInst::StoreStaticF64 { .. }
         | IrInst::AllocArrayI32 { .. }
         | IrInst::AllocArrayI64 { .. }
+        | IrInst::AllocArrayU8 { .. }
         | IrInst::AllocArrayF32 { .. }
         | IrInst::AllocArrayF64 { .. }
         | IrInst::LoadArrayLen { .. }
@@ -3500,6 +3580,8 @@ const fn is_inlineable_leaf_inst(inst: &IrInst) -> bool {
         | IrInst::StoreArrayElemI32 { .. }
         | IrInst::LoadArrayElemI64 { .. }
         | IrInst::StoreArrayElemI64 { .. }
+        | IrInst::LoadArrayElemU8 { .. }
+        | IrInst::StoreArrayElemU8 { .. }
         | IrInst::LoadArrayElemF32 { .. }
         | IrInst::StoreArrayElemF32 { .. }
         | IrInst::LoadArrayElemF64 { .. }
@@ -3511,6 +3593,8 @@ const fn is_inlineable_leaf_inst(inst: &IrInst) -> bool {
         | IrInst::FastStoreArrayElemI32 { .. }
         | IrInst::FastLoadArrayElemI64 { .. }
         | IrInst::FastStoreArrayElemI64 { .. }
+        | IrInst::FastLoadArrayElemU8 { .. }
+        | IrInst::FastStoreArrayElemU8 { .. }
         | IrInst::FastLoadArrayElemF32 { .. }
         | IrInst::FastStoreArrayElemF32 { .. }
         | IrInst::FastLoadArrayElemF64 { .. }
@@ -4390,6 +4474,7 @@ pub fn hoist_array_views(func: &mut IrFunction) -> Result<usize> {
                 match *inst {
                     IrInst::AllocArrayI32 { .. }
                     | IrInst::AllocArrayI64 { .. }
+                    | IrInst::AllocArrayU8 { .. }
                     | IrInst::AllocArrayF32 { .. }
                     | IrInst::AllocArrayF64 { .. }
                     | IrInst::AllocInstance { .. }
@@ -4483,6 +4568,10 @@ pub fn hoist_array_views(func: &mut IrFunction) -> Result<usize> {
                     IrInst::LoadArrayElemI64 { array, .. }
                     | IrInst::StoreArrayElemI64 { array, .. } => {
                         Some((array, FastArrayElemKind::I64))
+                    }
+                    IrInst::LoadArrayElemU8 { array, .. }
+                    | IrInst::StoreArrayElemU8 { array, .. } => {
+                        Some((array, FastArrayElemKind::U8))
                     }
                     _ => None,
                 };
@@ -4677,6 +4766,38 @@ pub fn hoist_array_views(func: &mut IrFunction) -> Result<usize> {
                             && let Some(&(root_arr, data_ptr, len)) = hoisted_views.get(&key)
                         {
                             *inst = IrInst::FastStoreArrayElemI64 {
+                                array: root_arr,
+                                data_ptr,
+                                len,
+                                index,
+                                value,
+                                bounds_proven: false,
+                            };
+                        }
+                    }
+                    IrInst::LoadArrayElemU8 { dst, array, index } => {
+                        if let Some(key) = resolve_source(array)
+                            && let Some(&(root_arr, data_ptr, len)) = hoisted_views.get(&key)
+                        {
+                            *inst = IrInst::FastLoadArrayElemU8 {
+                                dst,
+                                array: root_arr,
+                                data_ptr,
+                                len,
+                                index,
+                                bounds_proven: false,
+                            };
+                        }
+                    }
+                    IrInst::StoreArrayElemU8 {
+                        array,
+                        index,
+                        value,
+                    } => {
+                        if let Some(key) = resolve_source(array)
+                            && let Some(&(root_arr, data_ptr, len)) = hoisted_views.get(&key)
+                        {
+                            *inst = IrInst::FastStoreArrayElemU8 {
                                 array: root_arr,
                                 data_ptr,
                                 len,
@@ -5460,6 +5581,7 @@ pub fn eliminate_proven_bounds_checks(func: &mut IrFunction) -> Result<usize> {
             match func.blocks[db].instructions[di] {
                 IrInst::AllocArrayI32 { length, .. }
                 | IrInst::AllocArrayI64 { length, .. }
+                | IrInst::AllocArrayU8 { length, .. }
                 | IrInst::AllocArrayF32 { length, .. }
                 | IrInst::AllocArrayF64 { length, .. } => {
                     return val_origin(length, db);
@@ -5769,6 +5891,22 @@ pub fn eliminate_proven_bounds_checks(func: &mut IrFunction) -> Result<usize> {
                         bounds_proven: false,
                         ..
                     } => Some((array, data_ptr, len, index, FastArrayElemKind::I64)),
+                    IrInst::FastLoadArrayElemU8 {
+                        array,
+                        data_ptr,
+                        len,
+                        index,
+                        bounds_proven: false,
+                        ..
+                    }
+                    | IrInst::FastStoreArrayElemU8 {
+                        array,
+                        data_ptr,
+                        len,
+                        index,
+                        bounds_proven: false,
+                        ..
+                    } => Some((array, data_ptr, len, index, FastArrayElemKind::U8)),
                     _ => None,
                 };
 
@@ -5829,6 +5967,8 @@ pub fn eliminate_proven_bounds_checks(func: &mut IrFunction) -> Result<usize> {
             | IrInst::FastStoreArrayElemI32 { bounds_proven, .. }
             | IrInst::FastLoadArrayElemI64 { bounds_proven, .. }
             | IrInst::FastStoreArrayElemI64 { bounds_proven, .. }
+            | IrInst::FastLoadArrayElemU8 { bounds_proven, .. }
+            | IrInst::FastStoreArrayElemU8 { bounds_proven, .. }
             | IrInst::FastLoadArrayElemF32 { bounds_proven, .. }
             | IrInst::FastStoreArrayElemF32 { bounds_proven, .. }
             | IrInst::FastLoadArrayElemF64 { bounds_proven, .. }

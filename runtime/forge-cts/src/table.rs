@@ -5012,6 +5012,14 @@ impl TypeTable {
                 Some(TypeId::OBJECT),
                 FieldLayout::new(),
             ),
+            make_builtin(
+                TypeId::COMPOSITE_FORMAT,
+                "System.Text",
+                "CompositeFormat",
+                0x0000_0101,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
         ];
 
         for mut desc in builtins {
@@ -5462,6 +5470,7 @@ fn builtin_type_id_by_name(namespace: &str, name: &str) -> Option<TypeId> {
         ("System.Collections.Concurrent", "BlockingCollection`1") => {
             Some(TypeId::BLOCKING_COLLECTION)
         }
+        ("System.Text", "CompositeFormat") => Some(TypeId::COMPOSITE_FORMAT),
         _ => None,
     }
 }

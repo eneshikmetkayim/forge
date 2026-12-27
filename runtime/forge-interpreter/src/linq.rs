@@ -10,10 +10,11 @@
 use core::cmp::Ordering;
 
 use forge_corelib::{
-    ForgeDecimal, FrozenSetBulkOp, HashSetBulkOp, SortedSetBulkOp, apply_frozen_set_bulk_op,
-    apply_hash_set_bulk_op, apply_sorted_set_bulk_op, compare_managed_values,
-    compare_managed_values_with_comparer, linked_list_append_value, managed_values_equal,
-    managed_values_equal_with_comparer, populate_ordered_dictionary, populate_sorted_set_builtin,
+    CoreLibOutcome, ForgeDecimal, FrozenSetBulkOp, HashSetBulkOp, SortedSetBulkOp,
+    apply_frozen_set_bulk_op, apply_hash_set_bulk_op, apply_sorted_set_bulk_op,
+    compare_managed_values, compare_managed_values_with_comparer, linked_list_append_value,
+    managed_values_equal, managed_values_equal_with_comparer, populate_ordered_dictionary,
+    populate_sorted_set_builtin, write_lines_to_path,
 };
 use forge_eh::BuiltInExceptionKind;
 use forge_foundation::{ForgeError, Result};
@@ -177,6 +178,15 @@ pub enum TerminalState {
         /// Element type `T`.
         elem_type: ElementType,
         /// Accumulated items.
+        items: Vec<ManagedValue>,
+    },
+    /// `File.WriteAllLines(path, IEnumerable<string>)` / `File.AppendAllLines(path, IEnumerable<string>)`.
+    FileWriteLines {
+        /// Target filesystem path.
+        path: String,
+        /// `true` for `AppendAllLines`, `false` for `WriteAllLines`.
+        append: bool,
+        /// Accumulated string items.
         items: Vec<ManagedValue>,
     },
     /// `ToDictionary<TSource, TKey[, TElement]>(source, keySelector[, elemSelector][, comparer])`.
@@ -444,7 +454,8 @@ impl TerminalState {
             | Self::ToConcurrentQueue { items, .. }
             | Self::ToConcurrentBag { items, .. }
             | Self::ToLinkedList { items, .. }
-            | Self::StringJoin { items, .. } => {
+            | Self::StringJoin { items, .. }
+            | Self::FileWriteLines { items, .. } => {
                 for v in items {
                     if let ManagedValue::Object(r) = v {
                         out.push(*r);
@@ -5298,6 +5309,11 @@ fn handle_terminal_item(
             task.stack.push(LinqCont::TerminalStep { state, enum_ref });
             Ok(StepProgress::Recurse(DriveStart::PullNext(enum_ref)))
         }
+        TerminalState::FileWriteLines { items, .. } => {
+            items.push(coerce_managed_for_type(item, &ElementType::String)?);
+            task.stack.push(LinqCont::TerminalStep { state, enum_ref });
+            Ok(StepProgress::Recurse(DriveStart::PullNext(enum_ref)))
+        }
         TerminalState::ToDictionary { key_selector, .. } => {
             let ks = *key_selector;
             task.stack.push(LinqCont::TerminalDictKey {
@@ -6097,6 +6113,33 @@ fn finish_terminal_on_end(
                 enum_ref,
                 Some(Value::ObjectRef(str_ref)),
             ))
+        }
+        TerminalState::FileWriteLines {
+            path,
+            append,
+            items,
+        } => {
+            let mut lines = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    ManagedValue::Null => lines.push(String::new()),
+                    ManagedValue::Object(sr) => {
+                        lines.push(host.heap().get_string(sr)?.to_owned());
+                    }
+                    other => {
+                        return Err(ForgeError::runtime(
+                            509,
+                            format!("File.*AllLines expected string elements, found {other}"),
+                        ));
+                    }
+                }
+            }
+            match write_lines_to_path(&path, &lines, append) {
+                CoreLibOutcome::Thrown { kind, message } => {
+                    dispose_and_throw(task, enum_ref, kind, message)
+                }
+                _ => Ok(dispose_and_return(task, enum_ref, None)),
+            }
         }
         TerminalState::ToDictionary {
             dict_type_id,

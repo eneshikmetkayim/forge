@@ -383,8 +383,10 @@ pub fn default_object_to_string(ctx: &mut CoreLibContext<'_>, receiver: GcRef) -
         HeapObject::ParallelLoopResult { .. } => {
             String::from("System.Threading.Tasks.ParallelLoopResult")
         }
+        HeapObject::CompositeFormat { .. } => String::from("System.Text.CompositeFormat"),
         HeapObject::Array { element_kind, .. } => match element_kind {
             ArrayElementKind::Bool => String::from("System.Boolean[]"),
+            ArrayElementKind::U8 => String::from("System.Byte[]"),
             ArrayElementKind::I32 => String::from("System.Int32[]"),
             ArrayElementKind::I64 => String::from("System.Int64[]"),
             ArrayElementKind::F32 => String::from("System.Single[]"),

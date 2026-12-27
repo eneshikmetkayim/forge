@@ -46,12 +46,13 @@ use forge_corelib::{
     dispatch_ordered_dict_method, dispatch_ordered_dict_newobj,
     dispatch_ordered_dict_projection_collection, dispatch_priority_queue_method,
     dispatch_priority_queue_newobj, dispatch_queue_method, dispatch_queue_newobj,
-    dispatch_range_instance, dispatch_reflection_instance, dispatch_reflection_static,
-    dispatch_runtime_helpers_get_sub_array, dispatch_search_values_instance,
-    dispatch_search_values_static, dispatch_sorted_dict_method, dispatch_sorted_dict_newobj,
-    dispatch_sorted_set_method, dispatch_sorted_set_newobj, dispatch_span_enumerator_instance,
-    dispatch_span_instance, dispatch_span_newobj, dispatch_span_static, dispatch_stack_method,
-    dispatch_stack_newobj, dispatch_static_method, dispatch_string_comparer_instance,
+    dispatch_random_generic_instance, dispatch_range_instance, dispatch_reflection_instance,
+    dispatch_reflection_static, dispatch_runtime_helpers_get_sub_array,
+    dispatch_search_values_instance, dispatch_search_values_static, dispatch_sorted_dict_method,
+    dispatch_sorted_dict_newobj, dispatch_sorted_set_method, dispatch_sorted_set_newobj,
+    dispatch_span_enumerator_instance, dispatch_span_instance, dispatch_span_newobj,
+    dispatch_span_static, dispatch_stack_method, dispatch_stack_newobj, dispatch_static_method,
+    dispatch_string_comparer_instance, dispatch_string_format_composite_generic,
     dispatch_task_awaiter_instance, dispatch_task_generic_static, dispatch_task_of_t_instance,
     dispatch_value_task_of_t_ctor, dispatch_value_tuple2_instance, dispatch_value_tuple2_newobj,
     dispose_managed_stream_object, dispose_utf8_json_writer, dispose_zip_archive,
@@ -176,6 +177,7 @@ struct SharedRuntimeState {
     interned_strings: HashMap<(usize, MetadataToken), GcRef>,
     interned_types: HashMap<TypeId, GcRef>,
     shared_array_pools: HashMap<TypeId, GcRef>,
+    shared_random: Option<GcRef>,
     method_cache: HashMap<MetadataToken, CompiledMethod>,
     method_targets: Vec<ResolvedMethodTarget>,
     method_target_cache: HashMap<ResolvedMethodTarget, MethodHandle>,
@@ -207,6 +209,7 @@ impl SharedRuntimeState {
             interned_strings: HashMap::new(),
             interned_types: HashMap::new(),
             shared_array_pools: HashMap::new(),
+            shared_random: None,
             method_cache: HashMap::new(),
             method_targets: Vec::new(),
             method_target_cache: HashMap::new(),
@@ -237,6 +240,9 @@ impl SharedRuntimeState {
         out.extend(self.interned_strings.values().copied());
         out.extend(self.interned_types.values().copied());
         out.extend(self.shared_array_pools.values().copied());
+        if let Some(sr) = self.shared_random {
+            out.push(sr);
+        }
         out.extend(self.thread_objects.values().copied());
         out.extend(self.uncaught_thread_exceptions.iter().copied());
         for roots in self.pinned_worker_roots.values() {
@@ -4678,6 +4684,7 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 let (elem_kind, _) = self.state.heap.array_info(arr_ref)?;
                 let elem_ty = match elem_kind {
                     ArrayElementKind::Bool => ElementType::Boolean,
+                    ArrayElementKind::U8 => ElementType::U1,
                     ArrayElementKind::I32 => ElementType::I4,
                     ArrayElementKind::I64 => ElementType::I8,
                     ArrayElementKind::F32 => ElementType::R4,
@@ -5464,6 +5471,7 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 let raw = val.expect_i32("stelem.i1")?;
                 match elem_kind {
                     ArrayElementKind::Bool => ManagedValue::Bool(raw != 0),
+                    ArrayElementKind::U8 => ManagedValue::I32(i32::from(raw.to_le_bytes()[0])),
                     ArrayElementKind::I32 => {
                         let b = raw.to_le_bytes()[0];
                         ManagedValue::I32(i32::from(i8::from_le_bytes([b])))
@@ -6725,6 +6733,32 @@ impl<'a, 'b> StepExec<'a, 'b> {
                         let elem_ty = method_args.first().cloned().unwrap_or(ElementType::Object);
                         self.execute_string_join_enumerable(call_stack, &sig, elem_ty, offset)?;
                         Ok(true)
+                    }
+                    ("System", "String", "Format") => {
+                        let sig = MethodSig::parse(member_ref.signature)?;
+                        let core_args = pop_core_args(call_stack, sig.params.len())?;
+                        let outcome = self.run_corelib(call_stack, |ctx| {
+                            dispatch_string_format_composite_generic(ctx, &method_args, &core_args)
+                        })?;
+                        self.apply_corelib_outcome(call_stack, outcome)
+                    }
+                    ("System", "Random", "Shuffle" | "GetItems") => {
+                        let sig = MethodSig::parse(member_ref.signature)?;
+                        let elem_ty = method_args.first().cloned().unwrap_or(ElementType::Object);
+                        let elem_kind = self.element_type_to_array_kind(&elem_ty)?;
+                        let core_args = pop_core_args(call_stack, sig.params.len())?;
+                        let receiver = current_frame_mut(call_stack)?.pop()?.to_core_value()?;
+                        let outcome = self.run_corelib(call_stack, |ctx| {
+                            dispatch_random_generic_instance(
+                                ctx,
+                                elem_kind,
+                                member_ref.name,
+                                &sig,
+                                receiver,
+                                &core_args,
+                            )
+                        })?;
+                        self.apply_corelib_outcome(call_stack, outcome)
                     }
                     _ => Ok(false),
                 }
@@ -11555,6 +11589,18 @@ impl<'a, 'b> StepExec<'a, 'b> {
                             )?;
                         }
                     }
+                    ArrayElementKind::U8 => {
+                        for idx in 0..len {
+                            let byte = *raw_data.get(idx).ok_or_else(|| {
+                                ForgeError::runtime(541, "truncated FieldRVA byte array data")
+                            })?;
+                            self.state.heap.set_array_element(
+                                arr_ref,
+                                idx,
+                                ManagedValue::I32(i32::from(byte)),
+                            )?;
+                        }
+                    }
                     ArrayElementKind::I32 => {
                         let elem_size = if len > 0 {
                             field_blob_size.map_or(4, |sz| sz / len)
@@ -11835,6 +11881,51 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 return Ok(());
             }
 
+            if type_ref.type_namespace == "System.IO"
+                && type_ref.type_name == "File"
+                && matches!(member_ref.name, "WriteAllLines" | "AppendAllLines")
+                && matches!(
+                    sig.params.as_slice(),
+                    [ElementType::String, ElementType::GenericInst { .. }]
+                )
+            {
+                let (path_val, seq_val) = {
+                    let caller = current_frame_mut(call_stack)?;
+                    let seq = caller.pop()?;
+                    let path = caller.pop()?;
+                    (path, seq)
+                };
+                let Value::ObjectRef(path_ref) = path_val else {
+                    return self
+                        .throw_builtin(call_stack, BuiltInExceptionKind::ArgumentNullException);
+                };
+                let path = self.state.heap.get_string(path_ref)?.to_owned();
+                if path.is_empty() {
+                    return self.throw_builtin_with_message(
+                        call_stack,
+                        BuiltInExceptionKind::ArgumentException,
+                        Some("The value cannot be an empty string."),
+                    );
+                }
+                let Value::ObjectRef(seq_ref) = seq_val else {
+                    return self
+                        .throw_builtin(call_stack, BuiltInExceptionKind::ArgumentNullException);
+                };
+                let task = LinqTask::with_root(LinqCont::TerminalStart {
+                    state: TerminalState::FileWriteLines {
+                        path,
+                        append: member_ref.name == "AppendAllLines",
+                        items: Vec::new(),
+                    },
+                });
+                let _ = self.drive_linq_continuation(
+                    call_stack,
+                    task,
+                    DriveStart::GetEnumerator(seq_ref),
+                )?;
+                return Ok(());
+            }
+
             if type_ref.type_namespace == "System"
                 && type_ref.type_name == "Math"
                 && member_ref.name == "DivRem"
@@ -11910,6 +12001,7 @@ impl<'a, 'b> StepExec<'a, 'b> {
             interned_strings: &self.state.interned_strings,
             interned_types: &mut self.state.interned_types,
             shared_array_pools: &self.state.shared_array_pools,
+            shared_random: &mut self.state.shared_random,
             thread_objects: &self.state.thread_objects,
             pinned_worker_roots: &self.state.pinned_worker_roots,
             uncaught_thread_exceptions: &self.state.uncaught_thread_exceptions,
@@ -18866,9 +18958,9 @@ pub(super) fn element_type_to_array_kind_in_table_multi(
 ) -> Result<ArrayElementKind> {
     match elem_ty {
         ElementType::Boolean => Ok(ArrayElementKind::Bool),
+        ElementType::U1 => Ok(ArrayElementKind::U8),
         ElementType::Char
         | ElementType::I1
-        | ElementType::U1
         | ElementType::I2
         | ElementType::U2
         | ElementType::I4
@@ -19131,6 +19223,7 @@ struct InterpreterCoreHost<'a> {
     interned_strings: &'a HashMap<(usize, MetadataToken), GcRef>,
     interned_types: &'a mut HashMap<TypeId, GcRef>,
     shared_array_pools: &'a HashMap<TypeId, GcRef>,
+    shared_random: &'a mut Option<GcRef>,
     thread_objects: &'a HashMap<ManagedThreadId, GcRef>,
     pinned_worker_roots: &'a HashMap<ManagedThreadId, Vec<GcRef>>,
     uncaught_thread_exceptions: &'a [GcRef],
@@ -19274,6 +19367,9 @@ impl CoreLibHost for InterpreterCoreHost<'_> {
         roots.extend(self.interned_strings.values().copied());
         roots.extend(self.interned_types.values().copied());
         roots.extend(self.shared_array_pools.values().copied());
+        if let Some(sr) = *self.shared_random {
+            roots.push(sr);
+        }
         roots.extend(self.thread_objects.values().copied());
         roots.extend(self.uncaught_thread_exceptions.iter().copied());
         for pinned in self.pinned_worker_roots.values() {
@@ -19298,6 +19394,17 @@ impl CoreLibHost for InterpreterCoreHost<'_> {
         let rt_ref = heap.alloc_runtime_type(type_id, full_name)?;
         self.interned_types.insert(type_id, rt_ref);
         Ok(rt_ref)
+    }
+
+    fn shared_random_instance(&mut self, heap: &mut GcHeap) -> Result<GcRef> {
+        if let Some(existing) = *self.shared_random
+            && heap.is_live(existing)
+        {
+            return Ok(existing);
+        }
+        let fresh = heap.alloc_random(forge_gc::RandomStateKind::Shared)?;
+        *self.shared_random = Some(fresh);
+        Ok(fresh)
     }
 
     fn current_assembly_index(&self) -> usize {

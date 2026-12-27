@@ -644,8 +644,10 @@ impl TypeId {
     pub const BLOCKING_COLLECTION_CONSUMING_ENUMERABLE: Self = Self(316);
     /// Built-in runtime type identifier for internal `BlockingCollection<T>` consuming enumerator.
     pub const BLOCKING_COLLECTION_CONSUMING_ENUMERATOR: Self = Self(317);
+    /// Built-in runtime type identifier for `System.Text.CompositeFormat`.
+    pub const COMPOSITE_FORMAT: Self = Self(318);
     /// First runtime type identifier allocated for user-defined assembly `TypeDef` rows.
-    pub const FIRST_USER_TYPE_ID: u32 = 318;
+    pub const FIRST_USER_TYPE_ID: u32 = 319;
 
     /// Constructs a [`TypeId`] from a raw non-zero numeric identifier.
     pub const fn from_raw(raw: u32) -> Self {
@@ -842,7 +844,9 @@ impl fmt::Display for ManagedValue {
 pub enum ArrayElementKind {
     /// `System.Boolean` (`bool[]`).
     Bool,
-    /// 32-bit integer element (`int[]`, `uint[]`, or narrower integer arrays).
+    /// Unsigned 8-bit integer element (`byte[]`).
+    U8,
+    /// 32-bit integer element (`int[]`, `uint[]`, `char[]`, `short[]`, `ushort[]`, `sbyte[]`).
     I32,
     /// 64-bit integer element (`long[]`, `ulong[]`, `nint[]`, `nuint[]`).
     I64,
@@ -861,7 +865,7 @@ impl ArrayElementKind {
     pub const fn default_value(self) -> ManagedValue {
         match self {
             Self::Bool => ManagedValue::Bool(false),
-            Self::I32 => ManagedValue::I32(0),
+            Self::U8 | Self::I32 => ManagedValue::I32(0),
             Self::I64 => ManagedValue::I64(0),
             Self::F32 => ManagedValue::F32(0),
             Self::F64 => ManagedValue::F64(0),
@@ -1774,13 +1778,16 @@ pub enum EnumeratorKind {
 
 /// Contiguous element storage backing a [`HeapObject::Array`].
 ///
-/// `I32`, `I64`, `F32`, and `F64` arrays store packed native primitive elements (`Vec<i32>`,
-/// `Vec<i64>`, `Vec<u32>`, `Vec<u64>`) so JIT fast-path loops can read and write elements
-/// directly via x86-64/SSE2 indexed memory operands (`[base + idx*4]` / `[base + idx*8]`)
-/// while preserving exact `Eq` semantics, IEEE-754 bit patterns, and O(1) GC tracing.
+/// `U8`, `I32`, `I64`, `F32`, and `F64` arrays store packed native primitive elements (`Vec<u8>`,
+/// `Vec<i32>`, `Vec<i64>`, `Vec<u32>`, `Vec<u64>`) so JIT fast-path loops can read and write
+/// elements directly via x86-64/SSE2 indexed memory operands (`[base + idx]`, `[base + idx*4]`,
+/// `[base + idx*8]`) while preserving exact `Eq` semantics, IEEE-754 bit patterns, and O(1) GC
+/// tracing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ArrayStorage {
-    /// Packed 32-bit integer elements (`int[]`, `uint[]`, `byte[]`, `char[]`, etc.).
+    /// Packed unsigned 8-bit integer elements (`byte[]`).
+    U8(Vec<u8>),
+    /// Packed 32-bit integer elements (`int[]`, `uint[]`, `char[]`, `short[]`, `sbyte[]`, etc.).
     I32(Vec<i32>),
     /// Packed 64-bit integer elements (`long[]`, `ulong[]`, `nint[]`, `nuint[]`).
     I64(Vec<i64>),
@@ -1796,6 +1803,7 @@ impl ArrayStorage {
     /// Creates zero/default-initialized storage for `element_kind` and `length`.
     pub fn with_default(element_kind: ArrayElementKind, length: usize) -> Self {
         match element_kind {
+            ArrayElementKind::U8 => Self::U8(vec![0u8; length]),
             ArrayElementKind::I32 => Self::I32(vec![0i32; length]),
             ArrayElementKind::I64 => Self::I64(vec![0i64; length]),
             ArrayElementKind::F32 => Self::F32(vec![0u32; length]),
@@ -1806,10 +1814,21 @@ impl ArrayStorage {
         }
     }
 
-    /// Creates storage from a `Vec<ManagedValue>`, packing `I32`/`I64`/`F32`/`F64` arrays
+    /// Creates storage from a `Vec<ManagedValue>`, packing `U8`/`I32`/`I64`/`F32`/`F64` arrays
     /// into contiguous primitive buffers when every element matches `element_kind`.
     pub fn from_managed(element_kind: ArrayElementKind, elements: Vec<ManagedValue>) -> Self {
         match element_kind {
+            ArrayElementKind::U8 => {
+                let mut packed = Vec::with_capacity(elements.len());
+                for &v in &elements {
+                    match v {
+                        ManagedValue::I32(x) => packed.push(x.to_le_bytes()[0]),
+                        ManagedValue::Bool(b) => packed.push(u8::from(b)),
+                        _ => return Self::Generic(elements),
+                    }
+                }
+                Self::U8(packed)
+            }
             ArrayElementKind::I32 => {
                 let mut packed = Vec::with_capacity(elements.len());
                 for &v in &elements {
@@ -1860,6 +1879,7 @@ impl ArrayStorage {
     /// Returns the number of elements in this array storage.
     pub const fn len(&self) -> usize {
         match self {
+            Self::U8(v) => v.len(),
             Self::I32(v) => v.len(),
             Self::I64(v) => v.len(),
             Self::F32(v) => v.len(),
@@ -1876,6 +1896,10 @@ impl ArrayStorage {
     /// Returns the element at `index` as a [`ManagedValue`], or `None` if out of bounds.
     pub fn get(&self, index: usize) -> Option<ManagedValue> {
         match self {
+            Self::U8(v) => v
+                .get(index)
+                .copied()
+                .map(|b| ManagedValue::I32(i32::from(b))),
             Self::I32(v) => v.get(index).copied().map(ManagedValue::I32),
             Self::I64(v) => v.get(index).copied().map(ManagedValue::I64),
             Self::F32(v) => v.get(index).copied().map(ManagedValue::F32),
@@ -1893,6 +1917,14 @@ impl ArrayStorage {
             return false;
         }
         match (self, value) {
+            (Self::U8(v), ManagedValue::I32(x)) => {
+                v[index] = x.to_le_bytes()[0];
+                true
+            }
+            (Self::U8(v), ManagedValue::Bool(b)) => {
+                v[index] = u8::from(b);
+                true
+            }
             (Self::I32(v), ManagedValue::I32(x)) => {
                 v[index] = x;
                 true
@@ -1929,6 +1961,11 @@ impl ArrayStorage {
     /// Materializes all elements as a newly allocated `Vec<ManagedValue>`.
     pub fn to_managed_vec(&self) -> Vec<ManagedValue> {
         match self {
+            Self::U8(v) => v
+                .iter()
+                .copied()
+                .map(|b| ManagedValue::I32(i32::from(b)))
+                .collect(),
             Self::I32(v) => v.iter().copied().map(ManagedValue::I32).collect(),
             Self::I64(v) => v.iter().copied().map(ManagedValue::I64).collect(),
             Self::F32(v) => v.iter().copied().map(ManagedValue::F32).collect(),
@@ -1942,6 +1979,11 @@ impl ArrayStorage {
         let clamped_end = end.min(self.len());
         let clamped_start = start.min(clamped_end);
         match self {
+            Self::U8(v) => v[clamped_start..clamped_end]
+                .iter()
+                .copied()
+                .map(|b| ManagedValue::I32(i32::from(b)))
+                .collect(),
             Self::I32(v) => v[clamped_start..clamped_end]
                 .iter()
                 .copied()
@@ -1969,12 +2011,29 @@ impl ArrayStorage {
     /// Returns a lazy iterator yielding each element as a [`ManagedValue`].
     pub fn iter_managed(&self) -> impl ExactSizeIterator<Item = ManagedValue> + '_ {
         (0..self.len()).map(move |idx| match self {
+            Self::U8(v) => ManagedValue::I32(i32::from(v[idx])),
             Self::I32(v) => ManagedValue::I32(v[idx]),
             Self::I64(v) => ManagedValue::I64(v[idx]),
             Self::F32(v) => ManagedValue::F32(v[idx]),
             Self::F64(v) => ManagedValue::F64(v[idx]),
             Self::Generic(v) => v[idx],
         })
+    }
+
+    /// Returns a shared slice of packed `u8` elements if this array uses [`Self::U8`].
+    pub fn as_u8_slice(&self) -> Option<&[u8]> {
+        match self {
+            Self::U8(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
+    /// Returns a mutable slice of packed `u8` elements if this array uses [`Self::U8`].
+    pub fn as_u8_mut_slice(&mut self) -> Option<&mut [u8]> {
+        match self {
+            Self::U8(v) => Some(v.as_mut_slice()),
+            _ => None,
+        }
     }
 
     /// Returns a shared slice of packed `i32` elements if this array uses [`Self::I32`].
@@ -3309,6 +3368,13 @@ pub enum HeapObject {
         /// `true` if constructed from a pre-canceled token (`new CancellationToken(true)`).
         always_canceled: bool,
     },
+    /// Managed `System.Text.CompositeFormat` parsed composite format template.
+    CompositeFormat {
+        /// Original validated composite format string (`CompositeFormat.Format`).
+        format: String,
+        /// Minimum argument count required by placeholders (`CompositeFormat.MinimumArgumentCount`).
+        min_arg_count: usize,
+    },
 }
 
 impl HeapObject {
@@ -3447,6 +3513,7 @@ impl HeapObject {
             Self::ActivityContext { .. } => TypeId::ACTIVITY_CONTEXT,
             Self::ClientWebSocket { .. } => TypeId::CLIENT_WEB_SOCKET,
             Self::WebSocketReceiveResult { .. } => TypeId::WEB_SOCKET_RECEIVE_RESULT,
+            Self::CompositeFormat { .. } => TypeId::COMPOSITE_FORMAT,
         }
     }
 }

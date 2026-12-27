@@ -3,7 +3,9 @@
 
 use forge_eh::BuiltInExceptionKind;
 use forge_foundation::{ForgeError, Result};
-use forge_gc::{ArrayElementKind, EncodingKind, GcRef, HeapObject, ManagedValue, TypeId};
+use forge_gc::{
+    ArrayElementKind, ArrayStorage, EncodingKind, GcRef, HeapObject, ManagedValue, TypeId,
+};
 use forge_metadata::{ElementType, MethodSig};
 
 use crate::decimal::ForgeDecimal;
@@ -13,6 +15,7 @@ use crate::{CoreLibContext, CoreLibOutcome, CoreValue, collect_roots, require_ar
 
 const BASE64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 
 // ============================================================================
 // Pure Safe Encoding / Base64 / Hex Helpers
@@ -150,6 +153,16 @@ pub(crate) fn encode_hex_upper(bytes: &[u8]) -> String {
     out
 }
 
+/// Encodes `bytes` into lowercase hexadecimal (`Convert.ToHexStringLower`, `.NET 9/10`).
+pub(crate) fn encode_hex_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(char::from(HEX_LOWER[(b >> 4) as usize]));
+        out.push(char::from(HEX_LOWER[(b & 0x0F) as usize]));
+    }
+    out
+}
+
 const fn hex_nibble(b: u8) -> Option<u8> {
     match b {
         b'0'..=b'9' => Some(b - b'0'),
@@ -176,9 +189,13 @@ pub(crate) fn decode_hex(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Reads a managed `byte[]` (`HeapObject::Array` of `I32`) into a `Vec<u8>`.
+/// Reads a managed `byte[]` (`HeapObject::Array` of `U8` or `I32`) into a `Vec<u8>`.
 pub(crate) fn read_byte_array(ctx: &CoreLibContext<'_>, arr_ref: GcRef) -> Result<Vec<u8>> {
     match ctx.heap.get(arr_ref)? {
+        HeapObject::Array {
+            elements: ArrayStorage::U8(buf),
+            ..
+        } => Ok(buf.clone()),
         HeapObject::Array { elements, .. } => {
             let mut out = Vec::with_capacity(elements.len());
             for mv in elements.iter_managed() {
@@ -203,19 +220,16 @@ pub(crate) fn read_byte_array(ctx: &CoreLibContext<'_>, arr_ref: GcRef) -> Resul
     }
 }
 
-/// Allocates a managed `byte[]` (`ArrayElementKind::I32`) from a Rust `&[u8]`.
+/// Allocates a packed managed `byte[]` (`ArrayElementKind::U8` / [`ArrayStorage::U8`])
+/// from a Rust `&[u8]`.
 pub(crate) fn alloc_byte_array(
     ctx: &mut CoreLibContext<'_>,
     bytes: &[u8],
     roots: &[GcRef],
 ) -> Result<GcRef> {
     ctx.maybe_gc(roots)?;
-    let elements: Vec<ManagedValue> = bytes
-        .iter()
-        .map(|&b| ManagedValue::I32(i32::from(b)))
-        .collect();
     ctx.heap
-        .alloc_array_with_elements(ArrayElementKind::I32, elements)
+        .alloc_array_with_storage(ArrayElementKind::U8, ArrayStorage::U8(bytes.to_vec()))
 }
 
 fn check_slice_bounds(
@@ -724,7 +738,7 @@ pub(crate) fn dispatch_convert_static(
         }
 
         // ---- Hex ----
-        ("ToHexString", [ElementType::SzArray(_)]) => {
+        ("ToHexString" | "ToHexStringLower", [ElementType::SzArray(_)]) => {
             let arg = require_arg(args, 0)?;
             let CoreValue::ObjectRef(arr_ref) = arg else {
                 if arg == CoreValue::Null {
@@ -735,16 +749,23 @@ pub(crate) fn dispatch_convert_static(
                 }
                 return Err(ForgeError::runtime(
                     509,
-                    format!("Convert.ToHexString expected byte[], found {arg}"),
+                    format!("Convert.{method_name} expected byte[], found {arg}"),
                 ));
             };
             let raw = read_byte_array(ctx, arr_ref)?;
-            let encoded = encode_hex_upper(&raw);
+            let encoded = if method_name == "ToHexStringLower" {
+                encode_hex_lower(&raw)
+            } else {
+                encode_hex_upper(&raw)
+            };
             ctx.maybe_gc(&roots)?;
             let s_ref = ctx.heap.alloc_string(encoded)?;
             Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(s_ref))))
         }
-        ("ToHexString", [ElementType::SzArray(_), ElementType::I4, ElementType::I4]) => {
+        (
+            "ToHexString" | "ToHexStringLower",
+            [ElementType::SzArray(_), ElementType::I4, ElementType::I4],
+        ) => {
             let arg = require_arg(args, 0)?;
             let CoreValue::ObjectRef(arr_ref) = arg else {
                 if arg == CoreValue::Null {
@@ -755,7 +776,7 @@ pub(crate) fn dispatch_convert_static(
                 }
                 return Err(ForgeError::runtime(
                     509,
-                    format!("Convert.ToHexString expected byte[], found {arg}"),
+                    format!("Convert.{method_name} expected byte[], found {arg}"),
                 ));
             };
             let offset =
@@ -767,10 +788,117 @@ pub(crate) fn dispatch_convert_static(
                 Ok(pair) => pair,
                 Err(ex) => return Ok(CoreLibOutcome::throw(ex)),
             };
-            let encoded = encode_hex_upper(&raw[start..end]);
+            let encoded = if method_name == "ToHexStringLower" {
+                encode_hex_lower(&raw[start..end])
+            } else {
+                encode_hex_upper(&raw[start..end])
+            };
             ctx.maybe_gc(&roots)?;
             let s_ref = ctx.heap.alloc_string(encoded)?;
             Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(s_ref))))
+        }
+        ("ToHexString" | "ToHexStringLower", [ElementType::GenericInst { .. }]) => {
+            let resolved = match require_arg(args, 0)? {
+                CoreValue::ByRef(target) => ctx.load_byref(target)?,
+                other => other,
+            };
+            let raw = match resolved {
+                CoreValue::Null => Vec::new(),
+                CoreValue::ObjectRef(span_ref) => {
+                    let (_, _, _, backing, offset, length) = ctx.heap.span_info(span_ref)?;
+                    if length == 0 {
+                        Vec::new()
+                    } else {
+                        match backing {
+                            forge_gc::SpanBacking::Empty => Vec::new(),
+                            forge_gc::SpanBacking::Array(arr_ref) => {
+                                let all = read_byte_array(ctx, arr_ref)?;
+                                all[offset..offset + length].to_vec()
+                            }
+                            forge_gc::SpanBacking::String(_) => {
+                                return Err(ForgeError::runtime(
+                                    509,
+                                    "Convert.ToHexString*(ReadOnlySpan<byte>) cannot be backed by string",
+                                ));
+                            }
+                        }
+                    }
+                }
+                other => {
+                    return Err(ForgeError::runtime(
+                        509,
+                        format!("Convert.{method_name} expected ReadOnlySpan<byte>, found {other}"),
+                    ));
+                }
+            };
+            let encoded = if method_name == "ToHexStringLower" {
+                encode_hex_lower(&raw)
+            } else {
+                encode_hex_upper(&raw)
+            };
+            ctx.maybe_gc(&roots)?;
+            let s_ref = ctx.heap.alloc_string(encoded)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(s_ref))))
+        }
+        ("FromHexString", [ElementType::GenericInst { .. }]) => {
+            let resolved = match require_arg(args, 0)? {
+                CoreValue::ByRef(target) => ctx.load_byref(target)?,
+                other => other,
+            };
+            let s = match resolved {
+                CoreValue::Null => String::new(),
+                CoreValue::ObjectRef(span_ref) => {
+                    let (_, _, _, backing, offset, length) = ctx.heap.span_info(span_ref)?;
+                    if length == 0 {
+                        String::new()
+                    } else {
+                        match backing {
+                            forge_gc::SpanBacking::Empty => String::new(),
+                            forge_gc::SpanBacking::String(sr) => {
+                                let units: Vec<u16> = ctx
+                                    .heap
+                                    .get_string(sr)?
+                                    .encode_utf16()
+                                    .skip(offset)
+                                    .take(length)
+                                    .collect();
+                                String::from_utf16_lossy(&units)
+                            }
+                            forge_gc::SpanBacking::Array(arr_ref) => {
+                                let mut units = Vec::with_capacity(length);
+                                for i in 0..length {
+                                    let (_, mv) =
+                                        ctx.heap.get_array_element(arr_ref, offset + i)?;
+                                    let ManagedValue::I32(ch) = mv else {
+                                        return Err(ForgeError::runtime(
+                                            509,
+                                            "expected char in ReadOnlySpan<char>",
+                                        ));
+                                    };
+                                    units.push(u16::try_from(ch & 0xFFFF).unwrap_or(0));
+                                }
+                                String::from_utf16_lossy(&units)
+                            }
+                        }
+                    }
+                }
+                other => {
+                    return Err(ForgeError::runtime(
+                        509,
+                        format!("Convert.FromHexString expected ReadOnlySpan<char>, found {other}"),
+                    ));
+                }
+            };
+            let Some(bytes) = decode_hex(&s) else {
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::FormatException,
+                    "The input is not a valid hex string.",
+                ));
+            };
+            let arr_ref = alloc_byte_array(ctx, &bytes, &roots)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
+                arr_ref,
+            ))))
         }
         ("FromHexString", [ElementType::String]) => {
             let arg = require_arg(args, 0)?;

@@ -3720,6 +3720,19 @@ impl GcHeap {
     }
 
     /// Returns a safe mutable backing-buffer pointer and element count `(ptr, len)` for a
+    /// live packed `byte[]` array (`ArrayElementKind::U8` with [`ArrayStorage::U8`]), or
+    /// `None` if `r` is stale, not an array, or has a different element kind/storage.
+    pub fn array_u8_mut_view(&mut self, r: GcRef) -> Option<(*mut u8, usize)> {
+        match self.get_mut(r).ok()? {
+            HeapObject::Array {
+                element_kind: ArrayElementKind::U8,
+                elements: ArrayStorage::U8(buf),
+            } => Some((buf.as_mut_ptr(), buf.len())),
+            _ => None,
+        }
+    }
+
+    /// Returns a safe mutable backing-buffer pointer and element count `(ptr, len)` for a
     /// live packed `int[]` array (`ArrayElementKind::I32` with [`ArrayStorage::I32`]), or
     /// `None` if `r` is stale, not an array, or has a different element kind/storage.
     pub fn array_i32_mut_view(&mut self, r: GcRef) -> Option<(*mut i32, usize)> {
@@ -3772,8 +3785,9 @@ impl GcHeap {
     }
 
     /// Returns the raw backing-buffer base address and element count `(addr, len)` for a
-    /// live packed primitive array (`I32`, `I64`, `F32`, or `F64`) matching `expected_kind`,
-    /// or `None` if `r` is stale, not an array, or does not match `expected_kind`.
+    /// live packed primitive array (`U8`, `I32`, `I64`, `F32`, or `F64`) matching
+    /// `expected_kind`, or `None` if `r` is stale, not an array, or does not match
+    /// `expected_kind`.
     ///
     /// Because [`GcHeap`] is non-moving mark-sweep and managed arrays have fixed length
     /// (their backing `Vec` buffers are never reallocated or resized), the returned address
@@ -3784,6 +3798,9 @@ impl GcHeap {
         expected_kind: ArrayElementKind,
     ) -> Option<(usize, usize)> {
         match expected_kind {
+            ArrayElementKind::U8 => self
+                .array_u8_mut_view(r)
+                .map(|(ptr, len)| (ptr.addr(), len)),
             ArrayElementKind::I32 => self
                 .array_i32_mut_view(r)
                 .map(|(ptr, len)| (ptr.addr(), len)),
@@ -3797,6 +3814,41 @@ impl GcHeap {
                 .array_f64_bits_mut_view(r)
                 .map(|(ptr, len)| (ptr.addr(), len)),
             _ => None,
+        }
+    }
+
+    /// Allocates a managed `System.Text.CompositeFormat` object on the heap.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap allocation limit is exceeded.
+    pub fn alloc_composite_format(
+        &mut self,
+        format: String,
+        min_arg_count: usize,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::CompositeFormat {
+            format,
+            min_arg_count,
+        })
+    }
+
+    /// Reads `(format, min_arg_count)` from a managed `System.Text.CompositeFormat`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or not a [`HeapObject::CompositeFormat`].
+    pub fn get_composite_format(&self, r: GcRef) -> Result<(&str, usize)> {
+        match self.get(r)? {
+            HeapObject::CompositeFormat {
+                format,
+                min_arg_count,
+            } => Ok((format.as_str(), *min_arg_count)),
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a System.Text.CompositeFormat"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
         }
     }
 
@@ -4509,7 +4561,8 @@ impl GcHeap {
             | HeapObject::ActivitySpanId { .. }
             | HeapObject::ActivityContext { .. }
             | HeapObject::ClientWebSocket { .. }
-            | HeapObject::WebSocketReceiveResult { .. } => {}
+            | HeapObject::WebSocketReceiveResult { .. }
+            | HeapObject::CompositeFormat { .. } => {}
             HeapObject::ParallelOptions {
                 cancellation_token, ..
             } => {
@@ -7007,6 +7060,66 @@ mod tests {
         ] {
             assert!(heap.is_live(live), "expected {live} to survive GC");
         }
+
+        let final_report = heap.collect(&[])?;
+        assert_eq!(final_report.live_after, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn phase28b_packed_u8_array_storage_and_composite_format_gc() -> Result<()> {
+        let mut heap = GcHeap::new(GcPolicy::new().with_collection_threshold(None));
+
+        // 1. Packed ArrayStorage::U8 allocation, unsigned 0..=255 high-byte fidelity, truncation
+        //    on store, and non-moving raw view stability across GC.
+        let arr = heap.alloc_array(ArrayElementKind::U8, 5)?;
+        let expected_bytes = [0x00u8, 0x7Fu8, 0x80u8, 0xA5u8, 0xFFu8];
+        heap.set_array_element(arr, 0, ManagedValue::I32(0x00))?;
+        heap.set_array_element(arr, 1, ManagedValue::I32(0x7F))?;
+        heap.set_array_element(arr, 2, ManagedValue::I32(0x80))?;
+        heap.set_array_element(arr, 3, ManagedValue::I32(0x1234_56A5))?; // low 8 bits -> 0xA5
+        heap.set_array_element(arr, 4, ManagedValue::I32(-1))?; // low 8 bits -> 0xFF
+
+        let packed_match = matches!(
+            heap.get(arr)?,
+            HeapObject::Array {
+                element_kind: ArrayElementKind::U8,
+                elements: ArrayStorage::U8(buf),
+            } if buf.as_slice() == expected_bytes
+        );
+        assert!(packed_match, "expected packed ArrayStorage::U8");
+        for (i, &b) in expected_bytes.iter().enumerate() {
+            assert_eq!(
+                heap.get_array_element(arr, i)?,
+                (ArrayElementKind::U8, ManagedValue::I32(i32::from(b)))
+            );
+        }
+
+        let (addr_before, len_before) = heap
+            .array_primitive_raw_view(arr, ArrayElementKind::U8)
+            .ok_or_else(|| ForgeError::runtime(590, "expected raw view for U8 array"))?;
+        assert_ne!(addr_before, 0);
+        assert_eq!(len_before, 5);
+        assert!(
+            heap.array_primitive_raw_view(arr, ArrayElementKind::I32)
+                .is_none(),
+            "U8 array must not resolve as I32 raw view"
+        );
+
+        // 2. CompositeFormat allocation, inspection, and GC sweeping.
+        let live_cf = heap.alloc_composite_format(String::from("{0}:{1:X2}"), 2)?;
+        let dead_cf = heap.alloc_composite_format(String::from("dead-{0}"), 1)?;
+        assert_eq!(heap.get_composite_format(live_cf)?, ("{0}:{1:X2}", 2));
+        assert_eq!(heap.object_type_id(live_cf)?, TypeId::COMPOSITE_FORMAT);
+
+        let report = heap.collect(&[arr, live_cf])?;
+        assert_eq!(report.reclaimed_objects, 1);
+        assert!(!heap.is_live(dead_cf));
+        assert!(heap.is_live(live_cf));
+        assert_eq!(
+            heap.array_primitive_raw_view(arr, ArrayElementKind::U8),
+            Some((addr_before, 5))
+        );
 
         let final_report = heap.collect(&[])?;
         assert_eq!(final_report.live_after, 0);

@@ -3315,3 +3315,219 @@ fn phase25c_ir_clamp_sign_fround_validate_and_optimize() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn phase28b_u8_array_fast_path_hoisting_and_bce_soundness() -> Result<()> {
+    // Counted loop: `for (int i = 0; i < buf.Length; i++) { buf[i] = (byte)(buf[i] ^ 0xA5); acc += buf[i]; }`
+    let mut func = IrFunction {
+        name: String::from("XorTransformU8"),
+        params: vec![IrType::GC_REF],
+        return_type: Some(IrType::I32),
+        locals: vec![IrType::I32, IrType::I32],
+        value_types: vec![
+            IrType::I32,    // v0: 0
+            IrType::I32,    // v1: 0
+            IrType::I32,    // v2: load i (header)
+            IrType::GC_REF, // v3: load buf (header)
+            IrType::I32,    // v4: buf.Length
+            IrType::GC_REF, // v5: load buf (load)
+            IrType::I32,    // v6: load i (load)
+            IrType::I32,    // v7: buf[i] (u8 -> i32 0..=255)
+            IrType::I32,    // v8: 0xA5
+            IrType::I32,    // v9: buf[i] ^ 0xA5
+            IrType::GC_REF, // v10: load buf (store)
+            IrType::I32,    // v11: load i (store)
+            IrType::I32,    // v12: load acc
+            IrType::I32,    // v13: acc + v9
+            IrType::I32,    // v14: load i (step)
+            IrType::I32,    // v15: 1
+            IrType::I32,    // v16: i + 1
+            IrType::I32,    // v17: ret acc
+        ],
+        blocks: vec![
+            BasicBlock {
+                id: BlockId(0),
+                il_start_offset: 0,
+                instructions: vec![
+                    IrInst::ConstI32 {
+                        dst: ValueId(0),
+                        value: 0,
+                    },
+                    IrInst::StoreLocal {
+                        index: 0,
+                        value: ValueId(0),
+                        ty: IrType::I32,
+                    },
+                    IrInst::ConstI32 {
+                        dst: ValueId(1),
+                        value: 0,
+                    },
+                    IrInst::StoreLocal {
+                        index: 1,
+                        value: ValueId(1),
+                        ty: IrType::I32,
+                    },
+                ],
+                terminator: Terminator::Br { target: BlockId(1) },
+            },
+            BasicBlock {
+                id: BlockId(1),
+                il_start_offset: 8,
+                instructions: vec![
+                    IrInst::LoadLocal {
+                        dst: ValueId(2),
+                        index: 0,
+                        ty: IrType::I32,
+                    },
+                    IrInst::LoadArg {
+                        dst: ValueId(3),
+                        index: 0,
+                        ty: IrType::GC_REF,
+                    },
+                    IrInst::LoadArrayLen {
+                        dst: ValueId(4),
+                        array: ValueId(3),
+                    },
+                ],
+                terminator: Terminator::CondBr {
+                    kind: CondBranchKind::Blt,
+                    lhs: ValueId(2),
+                    rhs: ValueId(4),
+                    operand_ty: IrType::I32,
+                    target: BlockId(2),
+                    fallthrough: BlockId(3),
+                },
+            },
+            BasicBlock {
+                id: BlockId(2),
+                il_start_offset: 16,
+                instructions: vec![
+                    IrInst::LoadArg {
+                        dst: ValueId(5),
+                        index: 0,
+                        ty: IrType::GC_REF,
+                    },
+                    IrInst::LoadLocal {
+                        dst: ValueId(6),
+                        index: 0,
+                        ty: IrType::I32,
+                    },
+                    IrInst::LoadArrayElemU8 {
+                        dst: ValueId(7),
+                        array: ValueId(5),
+                        index: ValueId(6),
+                    },
+                    IrInst::ConstI32 {
+                        dst: ValueId(8),
+                        value: 0xA5,
+                    },
+                    IrInst::Xor {
+                        dst: ValueId(9),
+                        lhs: ValueId(7),
+                        rhs: ValueId(8),
+                        ty: IrType::I32,
+                    },
+                    IrInst::LoadArg {
+                        dst: ValueId(10),
+                        index: 0,
+                        ty: IrType::GC_REF,
+                    },
+                    IrInst::LoadLocal {
+                        dst: ValueId(11),
+                        index: 0,
+                        ty: IrType::I32,
+                    },
+                    IrInst::StoreArrayElemU8 {
+                        array: ValueId(10),
+                        index: ValueId(11),
+                        value: ValueId(9),
+                    },
+                    IrInst::LoadLocal {
+                        dst: ValueId(12),
+                        index: 1,
+                        ty: IrType::I32,
+                    },
+                    IrInst::Add {
+                        dst: ValueId(13),
+                        lhs: ValueId(12),
+                        rhs: ValueId(9),
+                        ty: IrType::I32,
+                    },
+                    IrInst::StoreLocal {
+                        index: 1,
+                        value: ValueId(13),
+                        ty: IrType::I32,
+                    },
+                    IrInst::LoadLocal {
+                        dst: ValueId(14),
+                        index: 0,
+                        ty: IrType::I32,
+                    },
+                    IrInst::ConstI32 {
+                        dst: ValueId(15),
+                        value: 1,
+                    },
+                    IrInst::Add {
+                        dst: ValueId(16),
+                        lhs: ValueId(14),
+                        rhs: ValueId(15),
+                        ty: IrType::I32,
+                    },
+                    IrInst::StoreLocal {
+                        index: 0,
+                        value: ValueId(16),
+                        ty: IrType::I32,
+                    },
+                ],
+                terminator: Terminator::Br { target: BlockId(1) },
+            },
+            BasicBlock {
+                id: BlockId(3),
+                il_start_offset: 40,
+                instructions: vec![IrInst::LoadLocal {
+                    dst: ValueId(17),
+                    index: 1,
+                    ty: IrType::I32,
+                }],
+                terminator: Terminator::Ret(Some((ValueId(17), IrType::I32))),
+            },
+        ],
+        safepoints: Vec::new(),
+    };
+
+    let stats = crate::optimize_function(&mut func)?;
+    func.validate()?;
+    assert_eq!(stats.array_views_hoisted, 1);
+    assert_eq!(stats.bounds_checks_eliminated, 2);
+    assert!(func.blocks[0].instructions.iter().any(|i| matches!(
+        i,
+        IrInst::ResolveArrayDataPtr {
+            elem_kind: crate::FastArrayElemKind::U8,
+            ..
+        }
+    )));
+    assert!(func.blocks[2].instructions.iter().any(|i| matches!(
+        i,
+        IrInst::FastLoadArrayElemU8 {
+            bounds_proven: true,
+            ..
+        }
+    )));
+    assert!(func.blocks[2].instructions.iter().any(|i| matches!(
+        i,
+        IrInst::FastStoreArrayElemU8 {
+            bounds_proven: true,
+            ..
+        }
+    )));
+
+    // Mismatched elem_kind (I32 vs U8) on ResolveArrayDataPtr must fail `validate()`.
+    for inst in &mut func.blocks[0].instructions {
+        if let IrInst::ResolveArrayDataPtr { elem_kind, .. } = inst {
+            *elem_kind = crate::FastArrayElemKind::I32;
+        }
+    }
+    assert!(func.validate().is_err());
+    Ok(())
+}

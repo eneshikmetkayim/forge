@@ -480,6 +480,166 @@ fn format_boxed_with_spec(type_id: TypeId, value: ManagedValue, format: Option<&
     }
 }
 
+/// Parses and validates a `.NET 8–10` composite format string (`CompositeFormat.Parse`),
+/// returning the `MinimumArgumentCount` (one more than the highest placeholder index, or `0`
+/// if no placeholders exist), or `FormatException` if braces/indices/alignments are invalid.
+pub(crate) fn parse_composite_format(
+    format_str: &str,
+) -> core::result::Result<usize, BuiltInExceptionKind> {
+    let chars: Vec<char> = format_str.chars().collect();
+    let mut i = 0usize;
+    let mut min_args = 0usize;
+
+    while i < chars.len() {
+        match chars[i] {
+            '{' => {
+                if i + 1 < chars.len() && chars[i + 1] == '{' {
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+                // Argument index MUST start immediately with an ASCII digit (no leading whitespace).
+                let idx_start = i;
+                while i < chars.len() && chars[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if i == idx_start || i >= chars.len() {
+                    return Err(BuiltInExceptionKind::FormatException);
+                }
+                let idx_str: String = chars[idx_start..i].iter().collect();
+                let Ok(arg_idx) = idx_str.parse::<usize>() else {
+                    return Err(BuiltInExceptionKind::FormatException);
+                };
+                if arg_idx >= 1_000_000 {
+                    return Err(BuiltInExceptionKind::FormatException);
+                }
+                min_args = min_args.max(arg_idx + 1);
+
+                while i < chars.len() && chars[i] == ' ' {
+                    i += 1;
+                }
+                if i < chars.len() && chars[i] == ',' {
+                    i += 1;
+                    while i < chars.len() && chars[i] == ' ' {
+                        i += 1;
+                    }
+                    let align_start = i;
+                    if i < chars.len() && chars[i] == '-' {
+                        i += 1;
+                    }
+                    let digits_start = i;
+                    while i < chars.len() && chars[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                    if i == digits_start {
+                        return Err(BuiltInExceptionKind::FormatException);
+                    }
+                    let align_str: String = chars[align_start..i].iter().collect();
+                    let Ok(align_val) = align_str.parse::<i32>() else {
+                        return Err(BuiltInExceptionKind::FormatException);
+                    };
+                    if align_val.unsigned_abs() >= 1_000_000 {
+                        return Err(BuiltInExceptionKind::FormatException);
+                    }
+                    while i < chars.len() && chars[i] == ' ' {
+                        i += 1;
+                    }
+                }
+                if i < chars.len() && chars[i] == ':' {
+                    i += 1;
+                    while i < chars.len() && chars[i] != '}' {
+                        if chars[i] == '{' {
+                            return Err(BuiltInExceptionKind::FormatException);
+                        }
+                        i += 1;
+                    }
+                }
+                if i >= chars.len() || chars[i] != '}' {
+                    return Err(BuiltInExceptionKind::FormatException);
+                }
+                i += 1;
+            }
+            '}' => {
+                if i + 1 < chars.len() && chars[i + 1] == '}' {
+                    i += 2;
+                } else {
+                    return Err(BuiltInExceptionKind::FormatException);
+                }
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    Ok(min_args)
+}
+
+/// Dispatches static methods on `System.Text.CompositeFormat` (`Parse(string)`).
+pub(crate) fn dispatch_composite_format_static(
+    ctx: &mut CoreLibContext<'_>,
+    method_name: &str,
+    sig: &MethodSig,
+    args: &[CoreValue],
+) -> Result<CoreLibOutcome> {
+    let roots = collect_roots(None, args);
+    match (method_name, sig.params.as_slice()) {
+        ("Parse", [ElementType::String]) => {
+            let CoreValue::ObjectRef(str_ref) = require_arg(args, 0)? else {
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::ArgumentNullException,
+                    "Value cannot be null. (Parameter 'format')",
+                ));
+            };
+            let fmt = ctx.heap.get_string(str_ref)?.to_owned();
+            let min_args = match parse_composite_format(&fmt) {
+                Ok(n) => n,
+                Err(kind) => return Ok(CoreLibOutcome::throw(kind)),
+            };
+            ctx.maybe_gc(&roots)?;
+            let cf_ref = ctx.heap.alloc_composite_format(fmt, min_args)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(cf_ref))))
+        }
+        _ => Ok(CoreLibOutcome::NotHandled),
+    }
+}
+
+/// Dispatches instance properties on `System.Text.CompositeFormat` (`Format`,
+/// `MinimumArgumentCount`).
+pub(crate) fn dispatch_composite_format_instance(
+    ctx: &mut CoreLibContext<'_>,
+    method_name: &str,
+    sig: &MethodSig,
+    receiver: CoreValue,
+    _args: &[CoreValue],
+) -> Result<CoreLibOutcome> {
+    let CoreValue::ObjectRef(cf_ref) = receiver else {
+        if receiver == CoreValue::Null {
+            return Ok(CoreLibOutcome::throw(
+                BuiltInExceptionKind::NullReferenceException,
+            ));
+        }
+        return Err(ForgeError::runtime(
+            509,
+            format!("CompositeFormat::{method_name} expected object receiver, found {receiver}"),
+        ));
+    };
+    match (method_name, sig.params.as_slice()) {
+        ("get_Format", []) => {
+            let (fmt, _) = ctx.heap.get_composite_format(cf_ref)?;
+            let owned = fmt.to_owned();
+            ctx.maybe_gc(&[cf_ref])?;
+            let sr = ctx.heap.alloc_string(owned)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(sr))))
+        }
+        ("get_MinimumArgumentCount", []) => {
+            let (_, min_args) = ctx.heap.get_composite_format(cf_ref)?;
+            let count = i32::try_from(min_args).unwrap_or(i32::MAX);
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(count))))
+        }
+        _ => Ok(CoreLibOutcome::NotHandled),
+    }
+}
+
 /// Evaluates `.NET` composite formatting (`string.Format(format, args)`).
 ///
 /// # Errors
@@ -489,6 +649,18 @@ pub(crate) fn format_composite_string(
     ctx: &mut CoreLibContext<'_>,
     format_str: &str,
     args: &[CoreValue],
+) -> Result<core::result::Result<String, BuiltInExceptionKind>> {
+    format_composite_string_with_hints(ctx, format_str, args, None)
+}
+
+/// Evaluates `.NET` composite formatting with optional per-argument [`ElementType`] hints
+/// (used by generic `string.Format<TArg0, ...>(IFormatProvider?, CompositeFormat, ...)` so
+/// unboxed primitives like `bool`, `char`, `byte`, `uint` format with exact `.NET` types).
+pub(crate) fn format_composite_string_with_hints(
+    ctx: &mut CoreLibContext<'_>,
+    format_str: &str,
+    args: &[CoreValue],
+    arg_hints: Option<&[ElementType]>,
 ) -> Result<core::result::Result<String, BuiltInExceptionKind>> {
     let chars: Vec<char> = format_str.chars().collect();
     let mut out = String::with_capacity(format_str.len() + 16);
@@ -536,7 +708,8 @@ pub(crate) fn format_composite_string(
                 let Some(&arg_val) = args.get(arg_idx) else {
                     return Ok(Err(BuiltInExceptionKind::FormatException));
                 };
-                let formatted = format_value_with_spec(ctx, arg_val, None, fmt_spec)?;
+                let hint = arg_hints.and_then(|h| h.get(arg_idx));
+                let formatted = format_value_with_spec(ctx, arg_val, hint, fmt_spec)?;
                 out.push_str(&apply_alignment(&formatted, align));
             }
             '}' => {
