@@ -5,19 +5,32 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
-  CARGO_TARGET_DIR: G:\actions-runner\forge\_cargo_target
   RUSTFLAGS: "-D warnings"
 
 jobs:
   verify:
     name: Format, Lint, and Test (Windows x64)
-    runs-on: [self-hosted, windows, X64]
+    if: github.event_name == 'pull_request'
+    runs-on: windows-latest
+    permissions:
+      contents: read
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
 
       - name: Verify Rust toolchain and .NET SDK
         shell: pwsh
@@ -32,14 +45,69 @@ jobs:
         shell: pwsh
         run: cargo fmt --all -- --check
 
-      - name: Run Clippy
+      - name: Run Clippy (locked)
         shell: pwsh
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - name: Run workspace unit and integration tests
+      - name: Run workspace unit and integration tests (locked)
         shell: pwsh
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
 
-      - name: Run workspace doc tests
+      - name: Run workspace doc tests (locked)
         shell: pwsh
-        run: cargo test --workspace --doc
+        run: cargo test --workspace --doc --locked
+
+      - name: Run workspace policy, license, and DAG audit (locked)
+        shell: pwsh
+        run: cargo run --locked -p forge-cli -- audit --json
+
+      - name: Verify deterministic SPDX 2.3 SBOM generation (locked)
+        shell: pwsh
+        run: cargo run --locked -p forge-pack -- sbom . --out target/sbom.spdx.json
+
+  verify-main-self-hosted:
+    name: Trusted Main Verification (Self-Hosted Windows x64)
+    if: github.repository == 'eneshikmetkayim/forge' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: [self-hosted, windows, X64, forge-local]
+    permissions:
+      contents: read
+    env:
+      CARGO_TARGET_DIR: G:\actions-runner\forge\_cargo_target
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Verify Rust toolchain and .NET SDK
+        shell: pwsh
+        run: |
+          rustup install --no-self-update
+          rustup show active-toolchain
+          rustc --version
+          cargo --version
+          dotnet --version
+
+      - name: Check formatting
+        shell: pwsh
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy (locked)
+        shell: pwsh
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Run workspace unit and integration tests (locked)
+        shell: pwsh
+        run: cargo test --workspace --locked
+
+      - name: Run workspace doc tests (locked)
+        shell: pwsh
+        run: cargo test --workspace --doc --locked
+
+      - name: Run workspace policy, license, and DAG audit (locked)
+        shell: pwsh
+        run: cargo run --locked -p forge-cli -- audit --json
+
+      - name: Verify deterministic SPDX 2.3 SBOM generation (locked)
+        shell: pwsh
+        run: cargo run --locked -p forge-pack -- sbom . --out target/sbom.spdx.json

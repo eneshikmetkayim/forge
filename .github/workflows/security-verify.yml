@@ -1,0 +1,119 @@
+name: Security Verification
+
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+
+jobs:
+  security-verify:
+    name: Locked Security, SBOM, Adversarial, and Bundle Verification (Windows x64)
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Verify Rust toolchain and .NET SDK
+        shell: pwsh
+        run: |
+          rustup install --no-self-update
+          rustup show active-toolchain
+          rustc --version
+          cargo --version
+          dotnet --version
+
+      - name: Run locked workspace policy, license, and DAG audit
+        shell: pwsh
+        run: cargo run --locked -p forge-cli -- audit --json
+
+      - name: Verify deterministic SPDX 2.3 SBOM generation
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo run --locked -p forge-pack -- sbom . --out target/sbom.spdx.json --json
+          cargo run --locked -p forge-pack -- sbom . --out target/sbom-repro.spdx.json --json
+          $h1 = (Get-FileHash -Algorithm SHA256 target/sbom.spdx.json).Hash
+          $h2 = (Get-FileHash -Algorithm SHA256 target/sbom-repro.spdx.json).Hash
+          if ($h1 -ne $h2) {
+            throw "Non-deterministic SPDX SBOM output: $h1 != $h2"
+          }
+          Write-Host "Deterministic SPDX 2.3 SBOM SHA-256: $h1"
+
+      - name: Verify workspace unsafe-boundary audit (0 violations)
+        shell: pwsh
+        run: cargo test --locked -p forge-pack --test pack_integration workspace_unsafe_boundary_audit_passes
+
+      - name: Run adversarial runtime and reliability stress suites
+        shell: pwsh
+        run: cargo test --locked -p forge-clr --test phase13_adversarial_runtime --test phase13_reliability_stress
+
+      - name: Run cryptographic, MFA, auth, and binary parser boundary suites
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo test --locked -p forge-foundation
+          cargo test --locked -p forge-security
+          cargo test --locked -p forge-auth
+          cargo test --locked -p forge-pe
+          cargo test --locked -p forge-metadata
+          cargo test --locked -p forge-cil
+
+      - name: Verify staged release bundle, SBOM, and reproducible SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo build --locked -p forge-cli
+          cargo run --locked -p forge-pack -- stage `
+            --binary target/debug/forge.exe `
+            --output-dir target/security-stage-a `
+            --name forge-security-verify `
+            --version 0.1.0 `
+            --license-file LICENSE `
+            --third-party-notices THIRD_PARTY_NOTICES.txt `
+            --with-sbom `
+            --sbom-workspace . `
+            --json
+          cargo run --locked -p forge-pack -- stage `
+            --binary target/debug/forge.exe `
+            --output-dir target/security-stage-b `
+            --name forge-security-verify `
+            --version 0.1.0 `
+            --license-file LICENSE `
+            --third-party-notices THIRD_PARTY_NOTICES.txt `
+            --with-sbom `
+            --sbom-workspace . `
+            --json
+          cargo run --locked -p forge-pack -- verify `
+            --bundle target/security-stage-a/forge-security-verify-0.1.0.zip `
+            --checksums target/security-stage-a/SHA256SUMS.txt `
+            --json
+          cargo run --locked -p forge-pack -- verify `
+            --dir target/security-stage-a/forge-security-verify-0.1.0 `
+            --json
+          $zipA = (Get-FileHash -Algorithm SHA256 target/security-stage-a/forge-security-verify-0.1.0.zip).Hash
+          $zipB = (Get-FileHash -Algorithm SHA256 target/security-stage-b/forge-security-verify-0.1.0.zip).Hash
+          $sumsA = (Get-FileHash -Algorithm SHA256 target/security-stage-a/SHA256SUMS.txt).Hash
+          $sumsB = (Get-FileHash -Algorithm SHA256 target/security-stage-b/SHA256SUMS.txt).Hash
+          if ($zipA -ne $zipB -or $sumsA -ne $sumsB) {
+            throw "Reproducible staged bundle mismatch: zip ($zipA vs $zipB), sums ($sumsA vs $sumsB)"
+          }
+          Write-Host "Reproducible staged bundle SHA-256: $zipA"
+          Write-Host "Reproducible SHA256SUMS.txt SHA-256: $sumsA"
