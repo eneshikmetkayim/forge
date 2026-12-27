@@ -58,7 +58,7 @@ pub fn build_compat_report() -> CompatReport {
             "Full System.Net TLS/HTTPS, DNS, and raw sockets (only loopback HTTP/1.1 HttpClient is verified)",
         ),
         String::from(
-            "Full BCL coverage (LINQ, Span<T>, ref struct, decimal, arbitrary user structs)",
+            "Remaining BCL & type-system gaps (arbitrary user structs, Nullable<T>, decimal, DateTime, arbitrary ref structs, full System.Collections.Generic such as HashSet<T>/Queue<T>)",
         ),
         String::from("Reflection.Emit / dynamic code generation"),
         String::from("COM ABI interop & Windows Runtime (WinRT) projections"),
@@ -93,7 +93,7 @@ fn build_tier_report(info: &WorkspaceInfo, level: CompatibilityLevel) -> Compati
             l1_capabilities(),
         ),
         CompatibilityLevel::L2ModernDotNet => (
-            "Broad CoreLib, Async, Reflection, Multi-Threading & Loopback HTTP Subset Verified",
+            "Broad CoreLib, LINQ/Span, Async, Reflection, Multi-Threading & Loopback HTTP Subset Verified",
             None,
             l2_capabilities(),
         ),
@@ -152,6 +152,15 @@ fn l2_capabilities() -> Vec<String> {
             "System.String (concat, comparison, Trim, Substring, IndexOf, casing) and System.Text.StringBuilder",
         ),
         String::from("System.Collections.Generic.List<T> and GC-traced Dictionary<K,V>"),
+        String::from(
+            "IEnumerable<T> / IEnumerator<T> / IDisposable & foreach (arrays, List<T>, Dictionary<K,V>, string, and real Roslyn yield return / yield break iterator state machines with try/finally disposal)",
+        ),
+        String::from(
+            "System.Linq.Enumerable core deferred & terminal streaming operators (Where, Select, SelectMany, OrderBy/ThenBy, Take/Skip, Distinct, Concat, Zip, Range/Repeat/Empty, Count/Sum/Min/Max/Average/Aggregate, First/Last/Single, Any/All/Contains, ToList/ToArray/ToDictionary)",
+        ),
+        String::from(
+            "Pure-safe GC-rooted System.Span<T>, System.ReadOnlySpan<T>, and System.MemoryExtensions (AsSpan, Slice, IndexOf, Contains, SequenceEqual, CopyTo, Fill, Clear, bounds-checked indexing)",
+        ),
         String::from("System.IO.Path, System.IO.File, and System.IO.Directory"),
         String::from(
             "System.Math / System.MathF (Abs, Min, Max, Clamp, Sqrt, Pow, Floor, Ceiling, Round, Truncate, Sin/Cos/Tan/Exp/Log), System.Single/Double (IsNaN, IsInfinity), System.BitConverter, and System.Environment (NewLine, CurrentManagedThreadId)",
@@ -250,6 +259,7 @@ mod tests {
         assert_eq!(l2.level, CompatibilityLevel::L2ModernDotNet);
         for token in [
             "CoreLib",
+            "LINQ/Span",
             "Async",
             "Reflection",
             "Multi-Threading",
@@ -259,6 +269,11 @@ mod tests {
         }
         for needle in [
             "Dictionary<K,V>",
+            "IEnumerable<T>",
+            "yield return",
+            "System.Linq.Enumerable",
+            "System.Span<T>",
+            "MemoryExtensions",
             "System.IO.Path",
             "System.MathF",
             "BitConverter",
@@ -302,6 +317,8 @@ mod tests {
             "COM ABI",
             "SIMD",
             "decimal",
+            "Nullable<T>",
+            "DateTime",
         ] {
             assert!(
                 contains_any(&report.unsupported_areas, needle),
