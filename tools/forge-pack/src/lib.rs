@@ -18,8 +18,8 @@
 //! - **Programmatic Workspace `unsafe` Auditor ([`audit`]):** Token-accurate Rust scanner
 //!   verifying `#![forbid(unsafe_code)]` crates, enforcing the approved FFI/JIT allowlist,
 //!   and checking `// SAFETY:` / `# Safety` documentation coverage across all `src/` files.
-//! - **CLI (`forge-pack` binary, [`cli`]):** `bundle`, `verify`, `extract`, and `manifest`
-//!   subcommands with `--json` machine-readable output.
+//! - **CLI (`forge-pack` binary, [`cli`]):** `bundle`, `stage`, `verify`, `extract`, and
+//!   `manifest` subcommands with `--json` machine-readable output.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -38,13 +38,14 @@ pub use audit::{
 };
 pub use bundle::{
     BundleEntryDigest, ExtractBundleReport, FORGE_REQUIRED_NOTICE, POLYFORM_NONCOMMERCIAL_URL,
-    PortableBundleReport, PortableBundleSpec, SHA256SUMS_HEADER, VerifyBundleReport,
-    create_portable_bundle, extract_portable_bundle, format_sha256sums, parse_sha256sums,
-    validate_license_notice, verify_portable_bundle,
+    PortableBundleReport, PortableBundleSpec, SHA256SUMS_HEADER, StageReleaseReport,
+    StageReleaseSpec, VerifyBundleReport, create_portable_bundle, extract_portable_bundle,
+    format_sha256sums, parse_sha256sums, stage_release_bundle, validate_license_notice,
+    verify_portable_bundle,
 };
 pub use cli::{
-    BundleArgs, CliCommand, CliOutput, ExtractArgs, ManifestArgs, VerifyArgs, execute_command,
-    parse_args,
+    BundleArgs, CliCommand, CliOutput, ExtractArgs, ManifestArgs, StageArgs, VerifyArgs,
+    execute_command, parse_args,
 };
 pub use manifest::{
     DEFAULT_MAX_VERSION_TESTED, DEFAULT_MIN_WINDOWS_11_VERSION, ManifestValidationReport,

@@ -12,9 +12,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use forge_pack::{
     APPROVED_UNSAFE_CRATES, ERR_PACK_INVALID_ARGUMENT, ERR_PACK_INVALID_MANIFEST,
     ERR_PACK_VERIFICATION_FAILED, ExtractBundleReport, FORGE_REQUIRED_NOTICE, MsixManifestSpec,
-    POLYFORM_NONCOMMERCIAL_URL, PortableBundleReport, PortableBundleSpec, VerifyBundleReport,
-    audit_workspace, create_portable_bundle, extract_portable_bundle, generate_appx_manifest,
-    parse_sha256sums, validate_appx_manifest, validate_license_notice, verify_portable_bundle,
+    POLYFORM_NONCOMMERCIAL_URL, PortableBundleReport, PortableBundleSpec, StageReleaseReport,
+    StageReleaseSpec, VerifyBundleReport, audit_workspace, create_portable_bundle,
+    extract_portable_bundle, generate_appx_manifest, parse_sha256sums, stage_release_bundle,
+    validate_appx_manifest, validate_license_notice, verify_portable_bundle,
 };
 
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(1);
@@ -910,6 +911,282 @@ fn bundle_rejects_missing_conflicting_or_invalid_license_and_notices()
             .iter()
             .any(|e| e.path == "THIRD_PARTY_NOTICES.txt")
     );
+
+    Ok(())
+}
+
+fn run_stage_cli_json(
+    bin_path: &Path,
+    output_dir: &Path,
+    license_file: &Path,
+    notices_file: &Path,
+) -> Result<StageReleaseReport, Box<dyn std::error::Error>> {
+    let output = Command::new(forge_pack_bin())
+        .args([
+            "stage",
+            "--binary",
+            &bin_path.display().to_string(),
+            "--output-dir",
+            &output_dir.display().to_string(),
+            "--name",
+            "forge-release-win11-x64",
+            "--version",
+            "0.1.0",
+            "--license-file",
+            &license_file.display().to_string(),
+            "--third-party-notices",
+            &notices_file.display().to_string(),
+            "--msix-publisher",
+            "CN=FORGE Project",
+            "--msix-name",
+            "Forge.Release.Win11",
+            "--json",
+        ])
+        .output()?;
+    assert!(
+        output.status.success(),
+        "forge-pack stage failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(serde_json::from_slice(&output.stdout)?)
+}
+
+fn assert_staged_exe_executes_and_verifies(
+    staged_exe: &Path,
+    install_dir: &Path,
+    report: &StageReleaseReport,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let version_out = Command::new(staged_exe)
+        .current_dir(install_dir)
+        .arg("--version")
+        .output()?;
+    assert!(version_out.status.success());
+    assert!(String::from_utf8_lossy(&version_out.stdout).contains("forge-pack"));
+
+    let verify_out = Command::new(staged_exe)
+        .current_dir(install_dir)
+        .args([
+            "verify",
+            "--bundle",
+            &report.bundle_path,
+            "--checksums",
+            &report.checksums_path,
+            "--json",
+        ])
+        .output()?;
+    assert!(verify_out.status.success());
+    let verified: VerifyBundleReport = serde_json::from_slice(&verify_out.stdout)?;
+    assert!(verified.verified);
+    assert_eq!(verified.bundle_sha256, report.bundle_sha256);
+    assert_eq!(verified.verified_entry_count, 4);
+    Ok(())
+}
+
+#[test]
+fn e2e_stage_release_bundle_cli_extract_and_execute_outside_target()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp = TempDirGuard::new("e2e-stage")?;
+    let dist_a = temp.path().join("dist-a");
+    let dist_b = temp.path().join("dist-b");
+    let install_dir = temp.path().join("installed-stage");
+
+    let root = workspace_root()?;
+    let root_license = root.join("LICENSE");
+    let root_notices = root.join("THIRD_PARTY_NOTICES.txt");
+    let bin_path = Path::new(forge_pack_bin());
+    let bin_name = bin_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or("failed to determine forge-pack binary filename")?;
+    let original_bin_bytes = fs::read(bin_path)?;
+
+    // 1. Single-command validated release staging via `forge-pack stage --json`.
+    let report_a = run_stage_cli_json(bin_path, &dist_a, &root_license, &root_notices)?;
+    assert!(report_a.verified);
+    assert!(report_a.manifest_included);
+    assert_eq!(
+        report_a.bundle_filename,
+        "forge-release-win11-x64-0.1.0.zip"
+    );
+    assert_eq!(report_a.staged_binaries, vec![format!("bin/{bin_name}")]);
+    assert_eq!(report_a.entries.len(), 4);
+    assert_eq!(report_a.verified_entry_count, 4);
+
+    let manifest_report = report_a
+        .manifest
+        .as_ref()
+        .ok_or("expected validated AppxManifest report")?;
+    assert!(manifest_report.valid);
+    assert_eq!(manifest_report.name, "Forge.Release.Win11");
+    assert_eq!(manifest_report.publisher, "CN=FORGE Project");
+    assert_eq!(manifest_report.version, "0.1.0.0");
+    assert_eq!(manifest_report.executable, format!("bin\\{bin_name}"));
+
+    // 2. Reproducibility check: second `stage` produces byte-identical archive & checksums.
+    let report_b = run_stage_cli_json(bin_path, &dist_b, &root_license, &root_notices)?;
+    assert_eq!(report_a.bundle_sha256, report_b.bundle_sha256);
+    assert_eq!(
+        fs::read(&report_a.bundle_path)?,
+        fs::read(&report_b.bundle_path)?
+    );
+    assert_eq!(
+        fs::read_to_string(&report_a.checksums_path)?,
+        fs::read_to_string(&report_b.checksums_path)?
+    );
+
+    // 3. Extract the staged bundle via `forge-pack extract --json` outside target/.
+    let extract_cmd = Command::new(forge_pack_bin())
+        .args([
+            "extract",
+            "--bundle",
+            &report_a.bundle_path,
+            "--checksums",
+            &report_a.checksums_path,
+            "--output",
+            &install_dir.display().to_string(),
+            "--json",
+        ])
+        .output()?;
+    assert!(
+        extract_cmd.status.success(),
+        "forge-pack extract failed: {}",
+        String::from_utf8_lossy(&extract_cmd.stderr)
+    );
+    let extract_report: ExtractBundleReport = serde_json::from_slice(&extract_cmd.stdout)?;
+    assert!(extract_report.verified);
+    assert_eq!(extract_report.extracted_files.len(), 4);
+    assert_eq!(extract_report.bundle_sha256, report_a.bundle_sha256);
+
+    assert_eq!(
+        fs::read(install_dir.join("LICENSE"))?,
+        fs::read(&root_license)?
+    );
+    assert_eq!(
+        fs::read(install_dir.join("THIRD_PARTY_NOTICES.txt"))?,
+        fs::read(&root_notices)?
+    );
+    let revalidated =
+        validate_appx_manifest(&fs::read_to_string(install_dir.join("AppxManifest.xml"))?)?;
+    assert!(revalidated.valid);
+
+    let staged_exe = install_dir.join("bin").join(bin_name);
+    assert!(staged_exe.is_file());
+    assert_eq!(fs::read(&staged_exe)?, original_bin_bytes);
+
+    // 4. Execute the staged binary outside target/ and self-verify the release bundle.
+    assert_staged_exe_executes_and_verifies(&staged_exe, &install_dir, &report_a)?;
+    Ok(())
+}
+
+#[test]
+fn stage_release_bundle_rejects_invalid_inputs_and_supports_multiple_binaries()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp = TempDirGuard::new("stage-validation")?;
+    let root = workspace_root()?;
+    let root_license = root.join("LICENSE");
+    let root_notices = root.join("THIRD_PARTY_NOTICES.txt");
+
+    let bin_a = temp.path().join("forge.exe");
+    let bin_b = temp.path().join("forge-run.exe");
+    fs::write(&bin_a, b"MZ-FORGE-PRIMARY")?;
+    fs::write(&bin_b, b"MZ-FORGE-RUNNER")?;
+
+    let bad_license = temp.path().join("BAD_LICENSE");
+    fs::write(&bad_license, b"Truncated license stub\n")?;
+    let empty_notices = temp.path().join("EMPTY_NOTICES.txt");
+    fs::write(&empty_notices, b"  \n")?;
+
+    // 1. Truncated license rejected before creating output dir.
+    let err_lic = stage_release_bundle(&StageReleaseSpec {
+        binaries: vec![bin_a.clone()],
+        output_dir: temp.path().join("out-bad-lic"),
+        name: String::from("forge-pkg"),
+        version: String::from("0.1.0"),
+        license_file: bad_license,
+        third_party_notices: root_notices.clone(),
+        msix_publisher: None,
+        msix_name: None,
+        msix_display_name: None,
+    })
+    .err();
+    assert_eq!(err_lic.map(|e| e.code()), Some(ERR_PACK_INVALID_ARGUMENT));
+    assert!(!temp.path().join("out-bad-lic").exists());
+
+    // 2. Empty notices rejected.
+    let err_notices = stage_release_bundle(&StageReleaseSpec {
+        binaries: vec![bin_a.clone()],
+        output_dir: temp.path().join("out-empty-notices"),
+        name: String::from("forge-pkg"),
+        version: String::from("0.1.0"),
+        license_file: root_license.clone(),
+        third_party_notices: empty_notices,
+        msix_publisher: None,
+        msix_name: None,
+        msix_display_name: None,
+    })
+    .err();
+    assert_eq!(
+        err_notices.map(|e| e.code()),
+        Some(ERR_PACK_INVALID_ARGUMENT)
+    );
+
+    // 3. Unpaired --msix-publisher without --msix-name rejected.
+    let err_msix_pair = stage_release_bundle(&StageReleaseSpec {
+        binaries: vec![bin_a.clone()],
+        output_dir: temp.path().join("out-unpaired-msix"),
+        name: String::from("forge-pkg"),
+        version: String::from("0.1.0"),
+        license_file: root_license.clone(),
+        third_party_notices: root_notices.clone(),
+        msix_publisher: Some(String::from("CN=FORGE Project")),
+        msix_name: None,
+        msix_display_name: None,
+    })
+    .err();
+    assert_eq!(
+        err_msix_pair.map(|e| e.code()),
+        Some(ERR_PACK_INVALID_ARGUMENT)
+    );
+
+    // 4. Duplicate binary filenames rejected.
+    let dup_dir = temp.path().join("dup");
+    fs::create_dir_all(&dup_dir)?;
+    let dup_bin = dup_dir.join("forge.exe");
+    fs::write(&dup_bin, b"MZ-DUP")?;
+    let err_dup = stage_release_bundle(&StageReleaseSpec {
+        binaries: vec![bin_a.clone(), dup_bin],
+        output_dir: temp.path().join("out-dup"),
+        name: String::from("forge-pkg"),
+        version: String::from("0.1.0"),
+        license_file: root_license.clone(),
+        third_party_notices: root_notices.clone(),
+        msix_publisher: None,
+        msix_name: None,
+        msix_display_name: None,
+    })
+    .err();
+    assert_eq!(err_dup.map(|e| e.code()), Some(ERR_PACK_INVALID_ARGUMENT));
+
+    // 5. Multiple distinct binaries without MSIX succeeds cleanly and self-verifies.
+    let multi = stage_release_bundle(&StageReleaseSpec {
+        binaries: vec![bin_a, bin_b],
+        output_dir: temp.path().join("out-multi"),
+        name: String::from("forge-suite"),
+        version: String::from("0.1.0"),
+        license_file: root_license,
+        third_party_notices: root_notices,
+        msix_publisher: None,
+        msix_name: None,
+        msix_display_name: None,
+    })?;
+    assert!(multi.verified);
+    assert!(!multi.manifest_included);
+    assert!(multi.manifest.is_none());
+    assert_eq!(
+        multi.staged_binaries,
+        vec!["bin/forge-run.exe", "bin/forge.exe"]
+    );
+    assert_eq!(multi.verified_entry_count, 4);
 
     Ok(())
 }

@@ -35,10 +35,12 @@ pub mod content_dialog;
 pub mod data_grid;
 pub mod info_bar;
 pub mod nav_view;
+pub mod numeric;
 pub mod progress;
 pub mod scene;
 mod scene_controls;
 pub mod scene_productivity;
+pub mod split_pane;
 pub mod tab_view;
 pub mod theme;
 pub mod tooltip;
@@ -65,6 +67,7 @@ pub use nav_view::{
     NAV_PANE_WIDTH_COMPACT, NAV_PANE_WIDTH_EXPANDED, NavigationItem, NavigationPaneMode,
     NavigationViewState,
 };
+pub use numeric::{NumberBox, Slider, SliderOrientation, UiaRangeMetadata};
 pub use progress::{
     PROGRESS_DEFAULT_CYCLE_SECS, PROGRESS_RING_DEFAULT_DIAMETER, ProgressMode, ProgressState,
     ProgressStatus, sanitize_progress_ratio,
@@ -75,6 +78,10 @@ pub use scene::{
 };
 pub use scene_productivity::{
     CommandBarMetrics, MenuFlyoutMetrics, TabViewMetrics, TooltipMetrics, TreeViewMetrics,
+};
+pub use split_pane::{
+    SPLIT_PANE_DEFAULT_DIVIDER_THICKNESS, SPLIT_PANE_DEFAULT_KEYBOARD_STEP,
+    SPLIT_PANE_DEFAULT_RATIO, SplitOrientation, SplitPane,
 };
 pub use tab_view::{TAB_STRIP_HEIGHT, TabItem, TabViewState};
 pub use theme::{
