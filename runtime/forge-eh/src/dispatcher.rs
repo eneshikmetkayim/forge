@@ -308,12 +308,56 @@ impl ExceptionDispatcher {
     /// stack when a nested exception produces `inner`, or be aborted because `inner` escapes
     /// the outer plan's currently executing `Finally`/`Fault` handler.
     pub const fn should_preserve_outer_unwind(outer: &UnwindPlan, inner: &UnwindPlan) -> bool {
-        let Some(active) = outer.active_handler else {
+        Self::active_handler_contains_catch(
+            outer.active_handler,
+            inner.catch_frame_index,
+            inner.catch_handler_offset,
+        )
+    }
+
+    /// Returns `true` if a catch handler at `(catch_frame_index, catch_handler_offset)` lies
+    /// strictly inside `active` (either in a deeper callee frame or within `active`'s own
+    /// bytecode range), meaning an outer unwind executing `active` must be preserved.
+    pub const fn active_handler_contains_catch(
+        active: Option<PendingHandler>,
+        catch_frame_index: usize,
+        catch_handler_offset: u32,
+    ) -> bool {
+        let Some(active) = active else {
             return false;
         };
-        if inner.catch_frame_index > active.frame_index {
+        if catch_frame_index > active.frame_index {
             return true;
         }
-        inner.catch_frame_index == active.frame_index && active.covers(inner.catch_handler_offset)
+        catch_frame_index == active.frame_index && active.covers(catch_handler_offset)
+    }
+
+    /// Collects every enclosing `Finally` and `Fault` handler across all `frames` (ordered
+    /// bottom `0` to top `frames.len() - 1`) in innermost-to-outermost Pass-2 unwind order.
+    ///
+    /// Used by host catch-all boundaries (such as background `Task.Run` and `Thread` worker
+    /// delegates) so `finally` / `fault` blocks (including `lock` / `Monitor.Exit` releases)
+    /// execute deterministically before an uncaught delegate exception faults the task or
+    /// propagates to `Thread.Join()`.
+    pub fn collect_unhandled_handlers(frames: &[EhFrameView<'_>]) -> VecDeque<PendingHandler> {
+        let mut pending = VecDeque::new();
+        for frame in frames.iter().rev() {
+            for clause in frame.clauses {
+                if !clause.covers_try(frame.fault_offset) {
+                    continue;
+                }
+                if matches!(
+                    clause.kind,
+                    ResolvedClauseKind::Finally | ResolvedClauseKind::Fault
+                ) {
+                    pending.push_back(PendingHandler {
+                        frame_index: frame.frame_index,
+                        handler_offset: clause.handler_offset,
+                        handler_length: clause.handler_length,
+                    });
+                }
+            }
+        }
+        pending
     }
 }

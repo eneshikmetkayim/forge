@@ -3,7 +3,7 @@
 //! `VTable` dispatch, closed generics, and static storage with `.cctor`), and `forge-eh`
 //! (two-pass managed exception handling).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -23,8 +23,9 @@ use forge_cts::{
     default_value_for_element_type, substitute_element_type,
 };
 use forge_eh::{
-    ActiveCatch, BuiltInExceptionKind, EhFrameView, ExceptionDispatcher, ThrowResolution,
-    UnwindPlan, allocate_exception, exception_message, resolve_clauses, set_exception_message,
+    ActiveCatch, BuiltInExceptionKind, EhFrameView, ExceptionDispatcher, PendingHandler,
+    ThrowResolution, UnwindPlan, allocate_exception, exception_message, resolve_clauses,
+    set_exception_message,
 };
 use forge_foundation::{ForgeError, Result};
 use forge_gc::{
@@ -670,6 +671,55 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
     }
 }
 
+/// Active Pass-2 exception unwind entry tracked on a thread's unwind stack.
+///
+/// Covers both standard matched `Catch` unwinds (`Handled`) and host catch-all boundary
+/// unwinds (`Terminal`, used by background `Task.Run` / `Thread` delegates so enclosing
+/// `finally`/`fault` blocks — including `lock`/`Monitor.Exit` — always execute before the
+/// worker faults).
+#[derive(Debug)]
+enum ActiveUnwind {
+    Handled(UnwindPlan),
+    Terminal {
+        exception_ref: GcRef,
+        exception_type: TypeId,
+        pending_handlers: VecDeque<PendingHandler>,
+        active_handler: Option<PendingHandler>,
+    },
+}
+
+impl ActiveUnwind {
+    const fn exception_ref(&self) -> GcRef {
+        match self {
+            Self::Handled(plan) => plan.exception_ref,
+            Self::Terminal { exception_ref, .. } => *exception_ref,
+        }
+    }
+
+    const fn active_handler(&self) -> Option<PendingHandler> {
+        match self {
+            Self::Handled(plan) => plan.active_handler,
+            Self::Terminal { active_handler, .. } => *active_handler,
+        }
+    }
+
+    fn pop_next_handler(&mut self) -> Option<PendingHandler> {
+        match self {
+            Self::Handled(plan) => plan.pending_handlers.pop_front(),
+            Self::Terminal {
+                pending_handlers, ..
+            } => pending_handlers.pop_front(),
+        }
+    }
+
+    const fn set_active_handler(&mut self, handler: Option<PendingHandler>) {
+        match self {
+            Self::Handled(plan) => plan.active_handler = handler,
+            Self::Terminal { active_handler, .. } => *active_handler = handler,
+        }
+    }
+}
+
 /// Per-OS-thread managed execution runner sharing Level 1 [`SharedRuntimeState`],
 /// Level 2 [`MonitorTable`], and Level 3 [`ThreadRegistry`] across a `std::thread::scope`.
 struct ThreadRunner<'a, 'scope, 'env> {
@@ -683,7 +733,7 @@ struct ThreadRunner<'a, 'scope, 'env> {
     scope: &'scope std::thread::Scope<'scope, 'env>,
     thread_id: ManagedThreadId,
     call_stack: Vec<CallFrame>,
-    unwind_stack: Vec<UnwindPlan>,
+    unwind_stack: Vec<ActiveUnwind>,
     pending_constrained: Option<MetadataToken>,
     unhandled_exception: Option<GcRef>,
 }
@@ -1562,7 +1612,7 @@ struct StepExec<'a, 'b> {
     thread_ids: &'b ThreadIdAllocator,
     threads: &'b ThreadRegistry,
     thread_id: ManagedThreadId,
-    unwind_stack: &'b mut Vec<UnwindPlan>,
+    unwind_stack: &'b mut Vec<ActiveUnwind>,
     pending_constrained: &'b mut Option<MetadataToken>,
     unhandled_exception: &'b mut Option<GcRef>,
     pending_step_override: Option<StepOutcome>,
@@ -1580,7 +1630,7 @@ impl<'a, 'b> StepExec<'a, 'b> {
         thread_ids: &'b ThreadIdAllocator,
         threads: &'b ThreadRegistry,
         thread_id: ManagedThreadId,
-        unwind_stack: &'b mut Vec<UnwindPlan>,
+        unwind_stack: &'b mut Vec<ActiveUnwind>,
         pending_constrained: &'b mut Option<MetadataToken>,
         unhandled_exception: &'b mut Option<GcRef>,
         tiered: Option<&'b mut TieredAttachment<'a>>,
@@ -1615,7 +1665,7 @@ impl<'a, 'b> StepExec<'a, 'b> {
             frame.collect_roots(&mut roots);
         }
         for plan in self.unwind_stack.iter() {
-            roots.push(plan.exception_ref);
+            roots.push(plan.exception_ref());
         }
         self.state.collect_shared_roots(&mut roots);
         roots.extend_from_slice(extra_roots);
@@ -3814,7 +3864,7 @@ impl<'a, 'b> StepExec<'a, 'b> {
                         frame.collect_roots(&mut external_roots);
                     }
                     for plan in self.unwind_stack.iter() {
-                        external_roots.push(plan.exception_ref);
+                        external_roots.push(plan.exception_ref());
                     }
                     self.state
                         .collect_shared_non_static_roots(&mut external_roots);
@@ -5893,37 +5943,63 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 exception_ref,
                 exception_type,
             } => {
-                *self.unhandled_exception = Some(exception_ref);
-                let type_name = self
-                    .state
-                    .types
-                    .get(exception_type)
-                    .map_or("System.Exception", |d| d.full_name.as_str());
-                let msg = exception_message(&self.state.heap, &self.state.types, exception_ref)?;
-                Err(ForgeError::runtime(560, format!("{type_name}: {msg}")))
+                if self.thread_id != ManagedThreadId::MAIN {
+                    let pending_handlers = ExceptionDispatcher::collect_unhandled_handlers(&views);
+                    if !pending_handlers.is_empty() {
+                        // Unhandled exception escapes any outer active finally/fault handler.
+                        self.unwind_stack.clear();
+                        self.unwind_stack.push(ActiveUnwind::Terminal {
+                            exception_ref,
+                            exception_type,
+                            pending_handlers,
+                            active_handler: None,
+                        });
+                        return self.resume_unwind(call_stack);
+                    }
+                }
+                self.finish_unhandled_exception(exception_ref, exception_type)
             }
             ThrowResolution::Handled(plan) => {
                 while let Some(outer) = self.unwind_stack.last() {
-                    if ExceptionDispatcher::should_preserve_outer_unwind(outer, &plan) {
+                    if ExceptionDispatcher::active_handler_contains_catch(
+                        outer.active_handler(),
+                        plan.catch_frame_index,
+                        plan.catch_handler_offset,
+                    ) {
                         break;
                     }
                     let _ = self.unwind_stack.pop();
                 }
-                self.unwind_stack.push(plan);
+                self.unwind_stack.push(ActiveUnwind::Handled(plan));
                 self.resume_unwind(call_stack)
             }
         }
     }
 
+    fn finish_unhandled_exception(
+        &mut self,
+        exception_ref: GcRef,
+        exception_type: TypeId,
+    ) -> Result<()> {
+        *self.unhandled_exception = Some(exception_ref);
+        let type_name = self
+            .state
+            .types
+            .get(exception_type)
+            .map_or("System.Exception", |d| d.full_name.as_str());
+        let msg = exception_message(&self.state.heap, &self.state.types, exception_ref)?;
+        Err(ForgeError::runtime(560, format!("{type_name}: {msg}")))
+    }
+
     fn resume_unwind(&mut self, call_stack: &mut Vec<CallFrame>) -> Result<()> {
-        let Some(mut plan) = self.unwind_stack.pop() else {
+        let Some(mut active) = self.unwind_stack.pop() else {
             return Err(ForgeError::runtime(
                 561,
                 "endfinally executed with no active exception unwind plan",
             ));
         };
 
-        if let Some(next_handler) = plan.pending_handlers.pop_front() {
+        if let Some(next_handler) = active.pop_next_handler() {
             while call_stack.len() > next_handler.frame_index + 1 {
                 let _ = call_stack.pop();
             }
@@ -5938,33 +6014,43 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 frame.clear_leave_stack();
                 frame.set_pc(handler_pc);
             }
-            plan.active_handler = Some(next_handler);
-            self.unwind_stack.push(plan);
+            active.set_active_handler(Some(next_handler));
+            self.unwind_stack.push(active);
             return Ok(());
         }
 
-        // All intervening `Finally`/`Fault` handlers have completed; enter the matched `Catch`!
-        while call_stack.len() > plan.catch_frame_index + 1 {
-            let _ = call_stack.pop();
+        match active {
+            ActiveUnwind::Terminal {
+                exception_ref,
+                exception_type,
+                ..
+            } => self.finish_unhandled_exception(exception_ref, exception_type),
+            ActiveUnwind::Handled(plan) => {
+                // All intervening `Finally`/`Fault` handlers have completed; enter the matched `Catch`!
+                while call_stack.len() > plan.catch_frame_index + 1 {
+                    let _ = call_stack.pop();
+                }
+                let catch_token = call_stack
+                    .get(plan.catch_frame_index)
+                    .ok_or_else(|| ForgeError::runtime(515, "catch target frame missing"))?
+                    .method_token();
+                let catch_pc =
+                    self.instruction_index_for_offset(catch_token, plan.catch_handler_offset)?;
+                if let Some(frame) = call_stack.get_mut(plan.catch_frame_index) {
+                    frame.clear_stack();
+                    frame.clear_leave_stack();
+                    frame.prune_catches_outside(plan.catch_handler_offset);
+                    frame.push_active_catch(ActiveCatch {
+                        exception_ref: plan.exception_ref,
+                        handler_offset: plan.catch_handler_offset,
+                        handler_length: plan.catch_handler_length,
+                    });
+                    frame.push(Value::ObjectRef(plan.exception_ref))?;
+                    frame.set_pc(catch_pc);
+                }
+                Ok(())
+            }
         }
-        let catch_token = call_stack
-            .get(plan.catch_frame_index)
-            .ok_or_else(|| ForgeError::runtime(515, "catch target frame missing"))?
-            .method_token();
-        let catch_pc = self.instruction_index_for_offset(catch_token, plan.catch_handler_offset)?;
-        if let Some(frame) = call_stack.get_mut(plan.catch_frame_index) {
-            frame.clear_stack();
-            frame.clear_leave_stack();
-            frame.prune_catches_outside(plan.catch_handler_offset);
-            frame.push_active_catch(ActiveCatch {
-                exception_ref: plan.exception_ref,
-                handler_offset: plan.catch_handler_offset,
-                handler_length: plan.catch_handler_length,
-            });
-            frame.push(Value::ObjectRef(plan.exception_ref))?;
-            frame.set_pc(catch_pc);
-        }
-        Ok(())
     }
 
     fn execute_throw(&mut self, call_stack: &mut Vec<CallFrame>) -> Result<()> {
@@ -7432,7 +7518,7 @@ struct InterpreterCoreHost<'a> {
     pinned_worker_roots: &'a HashMap<ManagedThreadId, Vec<GcRef>>,
     uncaught_thread_exceptions: &'a [GcRef],
     active_worker_threads: usize,
-    unwind_stack: &'a [UnwindPlan],
+    unwind_stack: &'a [ActiveUnwind],
     pending_continuations: &'a HashMap<GcRef, Vec<PendingContinuation>>,
 }
 
@@ -7521,7 +7607,7 @@ impl CoreLibHost for InterpreterCoreHost<'_> {
             frame.collect_roots(&mut roots);
         }
         for plan in self.unwind_stack {
-            roots.push(plan.exception_ref);
+            roots.push(plan.exception_ref());
         }
         for (&task_ref, conts) in self.pending_continuations {
             roots.push(task_ref);

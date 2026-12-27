@@ -20,5 +20,9 @@ forge-jit = { path = "../forge-jit" }
 forge-metadata = { path = "../forge-metadata" }
 forge-pe = { path = "../forge-pe" }
 
+[dev-dependencies]
+forge-eh = { path = "../forge-eh" }
+forge-windows = { path = "../../platforms/forge-windows" }
+
 [lints]
 workspace = true

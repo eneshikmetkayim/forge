@@ -1974,17 +1974,21 @@ fn simulate_type_step(
             let rhs = pop_ty(fn_name, off, stack, "binary")?;
             let lhs = pop_ty(fn_name, off, stack, "binary")?;
             check_ty_eq(fn_name, off, lhs, rhs, "binary")?;
+            check_integer_ty(fn_name, off, lhs, "binary")?;
             stack.push(lhs);
             Ok(TypeStepFlow::Continue)
         }
         Instruction::Shl | Instruction::Shr | Instruction::ShrUn => {
-            let _shift_amt = pop_ty(fn_name, off, stack, "shift")?;
+            let shift_amt = pop_ty(fn_name, off, stack, "shift amount")?;
+            check_integer_ty(fn_name, off, shift_amt, "shift amount")?;
             let lhs = pop_ty(fn_name, off, stack, "shift")?;
+            check_integer_ty(fn_name, off, lhs, "shift")?;
             stack.push(lhs);
             Ok(TypeStepFlow::Continue)
         }
         Instruction::Neg | Instruction::Not => {
             let src = pop_ty(fn_name, off, stack, "unary")?;
+            check_integer_ty(fn_name, off, src, "unary")?;
             stack.push(src);
             Ok(TypeStepFlow::Continue)
         }
@@ -1996,6 +2000,17 @@ fn simulate_type_step(
             let rhs = pop_ty(fn_name, off, stack, "cmp")?;
             let lhs = pop_ty(fn_name, off, stack, "cmp")?;
             check_ty_eq(fn_name, off, lhs, rhs, "cmp")?;
+            if lhs.is_gc_ref()
+                && !matches!(decoded.instruction, Instruction::Ceq | Instruction::CgtUn)
+            {
+                return Err(ForgeError::cil(
+                    739,
+                    format!(
+                        "method `{fn_name}` ordered comparison `{}` on GC reference at IL_{off:04X} is unverifiable",
+                        decoded.instruction
+                    ),
+                ));
+            }
             stack.push(IrType::I32);
             Ok(TypeStepFlow::Continue)
         }
@@ -2005,12 +2020,14 @@ fn simulate_type_step(
         | Instruction::ConvU1
         | Instruction::ConvU2
         | Instruction::ConvU4 => {
-            let _ = pop_ty(fn_name, off, stack, "conv32")?;
+            let src = pop_ty(fn_name, off, stack, "conv32")?;
+            check_integer_ty(fn_name, off, src, "conv32")?;
             stack.push(IrType::I32);
             Ok(TypeStepFlow::Continue)
         }
         Instruction::ConvI8 | Instruction::ConvI | Instruction::ConvU8 | Instruction::ConvU => {
-            let _ = pop_ty(fn_name, off, stack, "conv64")?;
+            let src = pop_ty(fn_name, off, stack, "conv64")?;
+            check_integer_ty(fn_name, off, src, "conv64")?;
             stack.push(IrType::I64);
             Ok(TypeStepFlow::Continue)
         }
@@ -2153,6 +2170,20 @@ fn simulate_type_step(
             let rhs = pop_ty(fn_name, off, stack, "cond_br")?;
             let lhs = pop_ty(fn_name, off, stack, "cond_br")?;
             check_ty_eq(fn_name, off, lhs, rhs, "cond_br")?;
+            if lhs.is_gc_ref()
+                && !matches!(
+                    decoded.instruction,
+                    Instruction::Beq(_) | Instruction::BneUn(_)
+                )
+            {
+                return Err(ForgeError::cil(
+                    739,
+                    format!(
+                        "method `{fn_name}` ordered branch `{}` on GC reference at IL_{off:04X} is unverifiable",
+                        decoded.instruction
+                    ),
+                ));
+            }
             let target = decoded
                 .branch_target()?
                 .ok_or_else(|| ForgeError::cil(731, "missing branch target"))?;
@@ -2327,6 +2358,18 @@ fn check_ty_eq(
             739,
             format!(
                 "method `{fn_name}` type mismatch at IL_{offset:04X} ({op}): expected {expected}, got {actual}"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn check_integer_ty(fn_name: &str, offset: usize, actual: IrType, op: &str) -> Result<()> {
+    if !matches!(actual, IrType::I32 | IrType::I64) {
+        return Err(ForgeError::cil(
+            739,
+            format!(
+                "method `{fn_name}` type violation at IL_{offset:04X} ({op}): expected integer (i32/i64), got {actual}"
             ),
         ));
     }
