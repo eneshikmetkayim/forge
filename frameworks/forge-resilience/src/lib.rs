@@ -10,9 +10,12 @@
 //! - **Circuit Breaker** ([`CircuitBreaker`], [`CircuitBreakerConfig`], [`CircuitState`])
 //!   implementing the `Closed -> Open -> HalfOpen -> Closed` (and `HalfOpen -> Open`)
 //!   state machine driven by a deterministic [`Clock`] ([`SystemClock`] / [`ManualClock`]).
+//! - **Bulkhead Concurrency Limiter** ([`Bulkhead`], [`BulkheadPolicy`], [`BulkheadPermit`],
+//!   [`BulkheadSnapshot`]) bounding active executions with RAII permit release and live metrics.
 //! - **Timeout Policy** ([`TimeoutPolicy`]) wrapping async futures with `tokio::time::timeout`.
-//! - **Composable Pipeline & Tower Layer** ([`ResiliencePipeline`], [`ResilienceLayer`],
-//!   [`ResilienceService`]) ready to wrap `forge-http` and `forge-web` services.
+//! - **Composable Pipeline, Fallback & Tower Layer** ([`ResiliencePipeline`],
+//!   [`FallbackPolicy`], [`FallbackPipeline`], [`ResilienceLayer`], [`ResilienceService`])
+//!   ready to wrap `forge-http` and `forge-web` services.
 //!
 //! # Examples
 //!
@@ -35,6 +38,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod bulkhead;
 pub mod circuit_breaker;
 pub mod clock;
 pub mod pipeline;
@@ -43,11 +47,15 @@ pub mod timeout;
 
 use forge_foundation::{ErrorCode, ErrorDomain};
 
+pub use bulkhead::{Bulkhead, BulkheadPermit, BulkheadPolicy, BulkheadSnapshot};
 pub use circuit_breaker::{
     CircuitBreaker, CircuitBreakerConfig, CircuitBreakerSnapshot, CircuitState,
 };
 pub use clock::{Clock, ManualClock, MonotonicTime, SystemClock};
-pub use pipeline::{BoxResilienceFuture, ResilienceLayer, ResiliencePipeline, ResilienceService};
+pub use pipeline::{
+    BoxResilienceFuture, FallbackPipeline, FallbackPolicy, ResilienceLayer, ResiliencePipeline,
+    ResilienceService,
+};
 pub use retry::{
     BackoffSleeper, BackoffStrategy, BoxSleepFuture, RecordingSleeper, RetryPolicy, TokioSleeper,
     always_retry,
@@ -60,3 +68,6 @@ pub const ERR_RESILIENCE_INVALID_CONFIG: ErrorCode = ErrorCode::new(ErrorDomain:
 pub const ERR_RESILIENCE_CIRCUIT_OPEN: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 901);
 /// Error code returned when a [`TimeoutPolicy`] expires before the operation completes.
 pub const ERR_RESILIENCE_TIMEOUT: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 902);
+/// Error code returned when a [`Bulkhead`] rejects a call because `max_concurrent` is saturated.
+pub const ERR_RESILIENCE_BULKHEAD_REJECTED: ErrorCode =
+    ErrorCode::new(ErrorDomain::Foundation, 903);

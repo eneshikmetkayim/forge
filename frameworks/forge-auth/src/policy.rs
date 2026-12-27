@@ -6,6 +6,7 @@ use core::fmt;
 use forge_foundation::ForgeError;
 use forge_http::{HeaderValue, HttpRequest, HttpResponse, StatusCode, header};
 
+use crate::api_key::AuthPrincipal;
 use crate::jwt::{Hs256Auth, Principal, extract_bearer_token};
 use crate::{ERR_AUTH_FORBIDDEN, ERR_AUTH_UNAUTHORIZED};
 
@@ -33,6 +34,48 @@ impl AuthPolicy {
     /// Returns [`AuthRejection::Forbidden`] when the authenticated principal
     /// lacks the required role(s).
     pub fn evaluate(&self, principal: &Principal) -> Result<(), AuthRejection> {
+        match self {
+            Self::Authenticated => Ok(()),
+            Self::RequireRole(role) => {
+                if principal.has_role(role) {
+                    Ok(())
+                } else {
+                    Err(AuthRejection::Forbidden(format!(
+                        "principal '{}' lacks required role '{role}'",
+                        principal.sub()
+                    )))
+                }
+            }
+            Self::RequireAnyRole(roles) => {
+                if !roles.is_empty() && principal.has_any_role(roles) {
+                    Ok(())
+                } else {
+                    Err(AuthRejection::Forbidden(format!(
+                        "principal '{}' does not possess any required role",
+                        principal.sub()
+                    )))
+                }
+            }
+            Self::RequireAllRoles(roles) => {
+                if principal.has_all_roles(roles) {
+                    Ok(())
+                } else {
+                    Err(AuthRejection::Forbidden(format!(
+                        "principal '{}' does not possess all required roles",
+                        principal.sub()
+                    )))
+                }
+            }
+        }
+    }
+
+    /// Evaluates this policy against an [`AuthPrincipal`] (e.g. from API key authentication).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AuthRejection::Forbidden`] when the authenticated principal
+    /// lacks the required role(s).
+    pub fn evaluate_auth_principal(&self, principal: &AuthPrincipal) -> Result<(), AuthRejection> {
         match self {
             Self::Authenticated => Ok(()),
             Self::RequireRole(role) => {

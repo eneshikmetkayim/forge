@@ -15,6 +15,12 @@
 //! - **Constant-Time Helpers:** [`ct_eq_bytes`] and [`constant_time_verify_token`].
 //! - **Audited SHA-256 & HMAC-SHA256:** [`sha256`], [`sha256_hex`], [`hmac_sha256`],
 //!   [`hmac_sha256_hex`], [`verify_hmac_sha256`], and [`verify_hmac_sha256_truncated`].
+//! - **Key Derivation Functions (KDF):** RFC 5869 HKDF-SHA256 ([`hkdf_extract`],
+//!   [`hkdf_expand`], [`hkdf_sha256`]) and RFC 2898 / NIST SP 800-132 PBKDF2-HMAC-SHA256
+//!   ([`pbkdf2_hmac_sha256`]).
+//! - **Constant-Time Password Hashing:** Salted PBKDF2-HMAC-SHA256 via [`PasswordHasher`]
+//!   and PHC-style [`PasswordHash`] encoding with a minimum iteration floor and
+//!   [`zeroize::Zeroizing`] derived key buffers.
 //!
 //! # Examples
 //!
@@ -45,6 +51,8 @@
 #![deny(missing_docs)]
 
 pub mod crypto;
+pub mod kdf;
+pub mod password;
 pub mod secret;
 
 use forge_foundation::{ErrorCode, ErrorDomain};
@@ -54,10 +62,26 @@ pub use crypto::{
     encode_hex_lower, hmac_sha256, hmac_sha256_hex, sha256, sha256_hex, verify_hmac_sha256,
     verify_hmac_sha256_truncated,
 };
+pub use kdf::{
+    HKDF_SHA256_MAX_OUTPUT_LEN, hkdf_expand, hkdf_extract, hkdf_sha256, pbkdf2_hmac_sha256,
+};
+pub use password::{
+    DEFAULT_PASSWORD_ITERATIONS, MIN_PASSWORD_ITERATIONS, MIN_PASSWORD_SALT_LEN, PASSWORD_HASH_LEN,
+    PASSWORD_HASH_SCHEME, PasswordHash, PasswordHasher,
+};
 pub use secret::{REDACTED_PLACEHOLDER, SecretBytes, SecretString, ct_eq_bytes};
+pub use zeroize::Zeroizing;
 
 /// Error code for an invalid cryptographic key length or initialization failure.
 pub const ERR_SECURITY_INVALID_KEY: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 1000);
 
 /// Error code for malformed hexadecimal input passed to [`decode_hex`].
 pub const ERR_SECURITY_INVALID_HEX: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 1001);
+
+/// Error code for invalid HKDF, PBKDF2, or password hashing parameters.
+pub const ERR_SECURITY_INVALID_KDF_PARAMS: ErrorCode =
+    ErrorCode::new(ErrorDomain::Foundation, 1002);
+
+/// Error code for malformed or policy-violating PHC password hashes.
+pub const ERR_SECURITY_INVALID_PASSWORD_HASH: ErrorCode =
+    ErrorCode::new(ErrorDomain::Foundation, 1003);

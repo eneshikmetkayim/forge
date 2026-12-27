@@ -8,8 +8,10 @@
 //!   real-time sleeps.
 //! - A bounded, thread-safe, O(1) LRU + TTL [`MemoryCache`] supporting default and
 //!   per-entry expirations, lazy expiration on access, explicit [`MemoryCache::purge_expired`],
-//!   fallible read-through population via [`MemoryCache::get_or_try_insert_with`], and
-//!   structured [`CacheStats`] counters.
+//!   tag-based atomic group invalidation ([`MemoryCache::insert_with_tags`],
+//!   [`MemoryCache::invalidate_tag`]) with leak-free reverse index cleanup, cache-aside
+//!   helpers ([`MemoryCache::get_or_insert_with`], [`MemoryCache::try_get_or_insert_with`]),
+//!   and structured [`CacheStats`] counters.
 //!
 //! # Examples
 //!

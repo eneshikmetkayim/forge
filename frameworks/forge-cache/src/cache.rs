@@ -2,7 +2,7 @@
 
 use core::hash::Hash;
 use core::time::Duration;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, PoisonError};
 
 use forge_foundation::{ForgeError, Result};
@@ -53,7 +53,7 @@ impl CacheConfig {
     }
 }
 
-/// Snapshot of [`MemoryCache`] lookup, eviction, and expiration counters.
+/// Snapshot of [`MemoryCache`] lookup, eviction, expiration, and tag-invalidation counters.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CacheStats {
     /// Number of successful non-expired lookups.
@@ -64,6 +64,8 @@ pub struct CacheStats {
     pub evictions: u64,
     /// Number of entries removed due to TTL expiration (lazy or via `purge_expired`).
     pub expirations: u64,
+    /// Number of live entries removed via tag-based group invalidation.
+    pub tag_invalidations: u64,
 }
 
 #[derive(Debug)]
@@ -71,6 +73,7 @@ struct Node<K, V> {
     key: K,
     value: V,
     expires_at: Option<MonotonicTime>,
+    tags: Vec<String>,
     prev: Option<usize>,
     next: Option<usize>,
 }
@@ -82,6 +85,7 @@ struct CacheInner<K, V> {
     map: HashMap<K, usize>,
     nodes: Vec<Option<Node<K, V>>>,
     free_indices: Vec<usize>,
+    tag_index: HashMap<String, HashSet<usize>>,
     head: Option<usize>,
     tail: Option<usize>,
     stats: CacheStats,
@@ -98,6 +102,7 @@ where
             map: HashMap::new(),
             nodes: Vec::new(),
             free_indices: Vec::new(),
+            tag_index: HashMap::new(),
             head: None,
             tail: None,
             stats: CacheStats::default(),
@@ -156,10 +161,31 @@ where
         self.push_front(idx);
     }
 
+    fn attach_tags(&mut self, idx: usize, tags: &[String]) {
+        for tag in tags {
+            self.tag_index.entry(tag.clone()).or_default().insert(idx);
+        }
+    }
+
+    fn detach_tags(&mut self, idx: usize, tags: &[String]) {
+        for tag in tags {
+            let remove_bucket = if let Some(indices) = self.tag_index.get_mut(tag) {
+                indices.remove(&idx);
+                indices.is_empty()
+            } else {
+                false
+            };
+            if remove_bucket {
+                self.tag_index.remove(tag);
+            }
+        }
+    }
+
     fn remove_node(&mut self, idx: usize) -> Option<Node<K, V>> {
         self.unlink(idx);
         let removed = self.nodes.get_mut(idx).and_then(Option::take)?;
         self.map.remove(&removed.key);
+        self.detach_tags(idx, &removed.tags);
         self.free_indices.push(idx);
         Some(removed)
     }
@@ -199,7 +225,14 @@ where
         count
     }
 
-    fn insert_at(&mut self, key: K, value: V, ttl: Option<Duration>, now: MonotonicTime) {
+    fn insert_at(
+        &mut self,
+        key: K,
+        value: V,
+        ttl: Option<Duration>,
+        tags: Vec<String>,
+        now: MonotonicTime,
+    ) {
         let expires_at = ttl.map(|d| now.saturating_add(d));
 
         // Zero-duration TTL entries are already expired upon insertion.
@@ -212,9 +245,25 @@ where
         }
 
         if let Some(&existing_idx) = self.map.get(&key) {
-            if let Some(node) = self.nodes.get_mut(existing_idx).and_then(Option::as_mut) {
-                node.value = value;
-                node.expires_at = expires_at;
+            let old_tags = self
+                .nodes
+                .get_mut(existing_idx)
+                .and_then(Option::as_mut)
+                .map(|node| {
+                    node.value = value;
+                    node.expires_at = expires_at;
+                    core::mem::replace(&mut node.tags, tags)
+                });
+            if let Some(old_tags) = old_tags {
+                self.detach_tags(existing_idx, &old_tags);
+            }
+            if let Some(new_tags) = self
+                .nodes
+                .get(existing_idx)
+                .and_then(Option::as_ref)
+                .map(|node| node.tags.clone())
+            {
+                self.attach_tags(existing_idx, &new_tags);
             }
             self.move_to_front(existing_idx);
             return;
@@ -238,11 +287,32 @@ where
             key: key.clone(),
             value,
             expires_at,
+            tags: tags.clone(),
             prev: None,
             next: None,
         });
         self.map.insert(key, idx);
+        self.attach_tags(idx, &tags);
         self.push_front(idx);
+    }
+
+    fn invalidate_tag_at(&mut self, tag: &str, now: MonotonicTime) -> usize {
+        let Some(indices) = self.tag_index.remove(tag) else {
+            return 0;
+        };
+
+        let mut live_invalidated = 0_usize;
+        for idx in indices {
+            if let Some(removed) = self.remove_node(idx) {
+                if Self::is_expired(removed.expires_at, now) {
+                    self.stats.expirations = self.stats.expirations.saturating_add(1);
+                } else {
+                    live_invalidated += 1;
+                    self.stats.tag_invalidations = self.stats.tag_invalidations.saturating_add(1);
+                }
+            }
+        }
+        live_invalidated
     }
 
     fn get_at(&mut self, key: &K, now: MonotonicTime) -> Option<V>
@@ -295,6 +365,7 @@ where
         self.map.clear();
         self.nodes.clear();
         self.free_indices.clear();
+        self.tag_index.clear();
         self.head = None;
         self.tail = None;
     }
@@ -346,7 +417,7 @@ where
         let now = self.clock.now();
         let mut guard = self.lock_inner();
         let ttl = guard.default_ttl;
-        guard.insert_at(key, value, ttl, now);
+        guard.insert_at(key, value, ttl, Vec::new(), now);
     }
 
     /// Inserts `(key, value)` with an explicit per-entry `ttl` override (`None` means no
@@ -354,7 +425,45 @@ where
     pub fn insert_with_ttl(&self, key: K, value: V, ttl: Option<Duration>) {
         let now = self.clock.now();
         let mut guard = self.lock_inner();
-        guard.insert_at(key, value, ttl, now);
+        guard.insert_at(key, value, ttl, Vec::new(), now);
+    }
+
+    /// Inserts `(key, value)` associated with zero or more string `tags` (such as
+    /// `&["users", "tenant:42"]`) using the cache's configured `default_ttl`.
+    pub fn insert_with_tags<I, S>(&self, key: K, value: V, tags: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let normalized = normalize_tags(tags);
+        let now = self.clock.now();
+        let mut guard = self.lock_inner();
+        let ttl = guard.default_ttl;
+        guard.insert_at(key, value, ttl, normalized, now);
+    }
+
+    /// Inserts `(key, value)` with both an explicit per-entry `ttl` override and
+    /// associated `tags`.
+    pub fn insert_with_ttl_and_tags<I, S>(&self, key: K, value: V, ttl: Option<Duration>, tags: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let normalized = normalize_tags(tags);
+        let now = self.clock.now();
+        let mut guard = self.lock_inner();
+        guard.insert_at(key, value, ttl, normalized, now);
+    }
+
+    /// Atomically evicts all entries associated with `tag`, returning the number of
+    /// live (unexpired) entries invalidated.
+    ///
+    /// Reverse tag indices for all other tags carried by the invalidated entries are
+    /// also cleaned up immediately so tag metadata never leaks memory.
+    pub fn invalidate_tag(&self, tag: &str) -> usize {
+        let now = self.clock.now();
+        let mut guard = self.lock_inner();
+        guard.invalidate_tag_at(tag, now)
     }
 
     /// Looks up `key`, returning a cloned value if present and unexpired.
@@ -367,6 +476,83 @@ where
         let now = self.clock.now();
         let mut guard = self.lock_inner();
         guard.get_at(key, now)
+    }
+
+    /// Cache-aside helper: returns the cached value for `key` if present and unexpired,
+    /// or computes and caches a new value via `f()` outside the cache lock using
+    /// `default_ttl`.
+    pub fn get_or_insert_with<F>(&self, key: &K, f: F) -> V
+    where
+        V: Clone,
+        F: FnOnce() -> V,
+    {
+        if let Some(existing) = self.get(key) {
+            return existing;
+        }
+        let computed = f();
+        self.insert(key.clone(), computed.clone());
+        computed
+    }
+
+    /// Tagged cache-aside helper: returns the cached value for `key` if present and
+    /// unexpired, or computes and caches a new value tagged with `tags` via `f()`.
+    pub fn get_or_insert_with_tags<I, S, F>(&self, key: &K, tags: I, f: F) -> V
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+        V: Clone,
+        F: FnOnce() -> V,
+    {
+        if let Some(existing) = self.get(key) {
+            return existing;
+        }
+        let computed = f();
+        self.insert_with_tags(key.clone(), computed.clone(), tags);
+        computed
+    }
+
+    /// Fallible cache-aside helper: returns the cached value for `key` if present and
+    /// unexpired, or invokes `f()` outside the cache lock to compute and insert a new
+    /// value using `default_ttl`.
+    ///
+    /// If `f()` returns `Err(err)`, nothing is inserted and `err` is propagated directly.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any error returned by `f`.
+    pub fn try_get_or_insert_with<E, F>(&self, key: &K, f: F) -> core::result::Result<V, E>
+    where
+        V: Clone,
+        F: FnOnce() -> core::result::Result<V, E>,
+    {
+        self.get_or_try_insert_with(key, f)
+    }
+
+    /// Tagged fallible cache-aside helper: returns the cached value for `key` if present
+    /// and unexpired, or invokes `f()` outside the cache lock to compute and insert a
+    /// new value associated with `tags`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any error returned by `f`.
+    pub fn try_get_or_insert_with_tags<I, S, E, F>(
+        &self,
+        key: &K,
+        tags: I,
+        f: F,
+    ) -> core::result::Result<V, E>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+        V: Clone,
+        F: FnOnce() -> core::result::Result<V, E>,
+    {
+        if let Some(existing) = self.get(key) {
+            return Ok(existing);
+        }
+        let computed = f()?;
+        self.insert_with_tags(key.clone(), computed.clone(), tags);
+        Ok(computed)
     }
 
     /// Returns the cached value for `key` if present and unexpired, or invokes `f()` outside
@@ -432,9 +618,35 @@ where
         self.lock_inner().stats
     }
 
+    /// Returns the number of distinct active tags currently tracked in the reverse tag index.
+    pub fn tracked_tag_count(&self) -> usize {
+        self.lock_inner().tag_index.len()
+    }
+
+    /// Returns the number of entries currently indexed under `tag`.
+    pub fn tag_entry_count(&self, tag: &str) -> usize {
+        self.lock_inner().tag_index.get(tag).map_or(0, HashSet::len)
+    }
+
     fn lock_inner(&self) -> std::sync::MutexGuard<'_, CacheInner<K, V>> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+fn normalize_tags<I, S>(tags: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for tag in tags {
+        let s = tag.as_ref();
+        if !s.is_empty() && seen.insert(s.to_owned()) {
+            out.push(s.to_owned());
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -637,6 +849,185 @@ mod tests {
         let sys_cache = MemoryCache::<&str, u32>::new(CacheConfig::new(2))?;
         sys_cache.insert("live", 9);
         assert_eq!(sys_cache.get(&"live"), Some(9));
+        Ok(())
+    }
+
+    #[test]
+    fn tag_invalidation_removes_matching_group_and_cleans_reverse_indices() -> Result<()> {
+        let clock = ManualClock::new();
+        let cache = MemoryCache::with_clock(CacheConfig::new(10), clock)?;
+
+        cache.insert_with_tags("user:1", "alice", ["users", "tenant:42", "users"]);
+        cache.insert_with_tags("user:2", "bob", ["users", "tenant:42"]);
+        cache.insert_with_tags("user:3", "carol", ["users", "tenant:99"]);
+        cache.insert_with_tags("order:1", "o1", ["orders", "tenant:42"]);
+        cache.insert("global:cfg", "v1");
+
+        assert_eq!(cache.tracked_tag_count(), 4);
+        assert_eq!(cache.tag_entry_count("tenant:42"), 3);
+        assert_eq!(cache.tag_entry_count("users"), 3);
+        assert_eq!(cache.tag_entry_count("orders"), 1);
+
+        // Invalidate tenant:42 -> removes user:1, user:2, order:1 atomically,
+        // and cleans up "orders" completely while reducing "users" to 1.
+        let invalidated = cache.invalidate_tag("tenant:42");
+        assert_eq!(invalidated, 3);
+        assert_eq!(cache.stats().tag_invalidations, 3);
+        assert_eq!(cache.get(&"user:1"), None);
+        assert_eq!(cache.get(&"user:2"), None);
+        assert_eq!(cache.get(&"order:1"), None);
+        assert_eq!(cache.get(&"user:3"), Some("carol"));
+        assert_eq!(cache.get(&"global:cfg"), Some("v1"));
+
+        assert_eq!(cache.tag_entry_count("tenant:42"), 0);
+        assert_eq!(cache.tag_entry_count("orders"), 0);
+        assert_eq!(cache.tag_entry_count("users"), 1);
+        assert_eq!(cache.tracked_tag_count(), 2); // only "users" and "tenant:99"
+
+        // Re-invalidating an already-empty or unknown tag is a no-op.
+        assert_eq!(cache.invalidate_tag("tenant:42"), 0);
+        assert_eq!(cache.invalidate_tag("nonexistent"), 0);
+
+        // Overwriting user:3 with a new tag set detaches old tags cleanly.
+        cache.insert_with_tags("user:3", "carol-v2", ["vip"]);
+        assert_eq!(cache.tag_entry_count("users"), 0);
+        assert_eq!(cache.tag_entry_count("tenant:99"), 0);
+        assert_eq!(cache.tag_entry_count("vip"), 1);
+        assert_eq!(cache.tracked_tag_count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn reverse_tag_indices_do_not_leak_on_lru_eviction_ttl_expiration_or_clear() -> Result<()> {
+        let clock = ManualClock::new();
+        let config = CacheConfig::new(2).with_default_ttl(Duration::from_millis(100));
+        let cache = MemoryCache::with_clock(config, clock.clone())?;
+
+        // 1. LRU eviction cleans up tag indices completely.
+        cache.insert_with_tags("k1", 1_u32, ["tag-a", "shared"]);
+        cache.insert_with_tags("k2", 2_u32, ["tag-b", "shared"]);
+        assert_eq!(cache.tracked_tag_count(), 3);
+
+        // Inserting k3 evicts k1 (LRU) -> "tag-a" MUST be removed from tag_index!
+        cache.insert_with_tags("k3", 3_u32, ["tag-c"]);
+        assert_eq!(cache.stats().evictions, 1);
+        assert_eq!(cache.tag_entry_count("tag-a"), 0);
+        assert_eq!(cache.tag_entry_count("shared"), 1);
+        assert_eq!(cache.tracked_tag_count(), 3); // tag-b, shared, tag-c
+
+        // 2. Lazy TTL expiration on get() cleans up tag indices.
+        clock.advance_millis(100);
+        assert_eq!(cache.get(&"k2"), None);
+        assert_eq!(cache.tag_entry_count("tag-b"), 0);
+        assert_eq!(cache.tag_entry_count("shared"), 0);
+        assert_eq!(cache.tracked_tag_count(), 1); // only tag-c (k3 still awaiting purge)
+
+        // 3. purge_expired() cleans up remaining expired tags.
+        assert_eq!(cache.purge_expired(), 1);
+        assert_eq!(cache.tracked_tag_count(), 0);
+        assert_eq!(cache.stats().expirations, 2);
+
+        // 4. invalidate_tag on an already-expired entry counts as expiration, not tag_invalidation.
+        cache.insert_with_ttl_and_tags("k4", 4_u32, Some(Duration::from_millis(20)), ["ephemeral"]);
+        clock.advance_millis(20);
+        assert_eq!(cache.invalidate_tag("ephemeral"), 0);
+        assert_eq!(cache.stats().tag_invalidations, 0);
+        assert_eq!(cache.stats().expirations, 3);
+        assert_eq!(cache.tracked_tag_count(), 0);
+
+        // 5. clear() clears tag indices.
+        cache.insert_with_tags("k5", 5_u32, ["cleanme"]);
+        assert_eq!(cache.tracked_tag_count(), 1);
+        cache.clear();
+        assert_eq!(cache.tracked_tag_count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn cache_aside_get_or_insert_with_and_try_get_or_insert_with_work_with_tags() -> Result<()> {
+        let clock = ManualClock::new();
+        let config = CacheConfig::new(8).with_default_ttl(Duration::from_secs(30));
+        let cache = MemoryCache::with_clock(config, clock)?;
+        let loader_calls = AtomicUsize::new(0);
+
+        // Infallible get_or_insert_with populates on miss and skips loader on hit.
+        let v1 = cache.get_or_insert_with(&"cfg:theme", || {
+            loader_calls.fetch_add(1, Ordering::SeqCst);
+            String::from("dark")
+        });
+        assert_eq!(v1, "dark");
+        let v2 = cache.get_or_insert_with(&"cfg:theme", || {
+            loader_calls.fetch_add(1, Ordering::SeqCst);
+            String::from("light")
+        });
+        assert_eq!(v2, "dark");
+        assert_eq!(loader_calls.load(Ordering::SeqCst), 1);
+
+        // Tagged try_get_or_insert_with_tags caches on Ok, propagates Err without caching,
+        // and invalidates cleanly via invalidate_tag.
+        let user = cache.try_get_or_insert_with_tags(
+            &"tenant:7:profile",
+            ["profiles", "tenant:7"],
+            || -> Result<String> {
+                loader_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(String::from("profile-v1"))
+            },
+        )?;
+        assert_eq!(user, "profile-v1");
+        assert_eq!(loader_calls.load(Ordering::SeqCst), 2);
+
+        let err_res = cache.try_get_or_insert_with(&"tenant:7:broken", || -> Result<String> {
+            loader_calls.fetch_add(1, Ordering::SeqCst);
+            Err(ForgeError::foundation(898, "db unavailable"))
+        });
+        assert!(err_res.is_err());
+        assert_eq!(cache.get(&"tenant:7:broken"), None);
+
+        // Invalidate tenant:7 -> subsequent cache-aside call recomputes.
+        assert_eq!(cache.invalidate_tag("tenant:7"), 1);
+        let refreshed =
+            cache.get_or_insert_with_tags(&"tenant:7:profile", &["profiles", "tenant:7"], || {
+                loader_calls.fetch_add(1, Ordering::SeqCst);
+                String::from("profile-v2")
+            });
+        assert_eq!(refreshed, "profile-v2");
+        assert_eq!(loader_calls.load(Ordering::SeqCst), 4);
+        assert_eq!(cache.stats().tag_invalidations, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_tagged_inserts_and_invalidations_remain_consistent() -> Result<()> {
+        let clock = ManualClock::new();
+        let config = CacheConfig::new(64).with_default_ttl(Duration::from_millis(50));
+        let cache = Arc::new(MemoryCache::with_clock(config, clock.clone())?);
+
+        thread::scope(|scope| {
+            for worker in 0_u32..4 {
+                let cache_ref = Arc::clone(&cache);
+                let clock_ref = clock.clone();
+                scope.spawn(move || {
+                    for step in 0_u32..150 {
+                        let tenant = format!("tenant:{}", (worker + step) % 4);
+                        let key = format!("k:{worker}:{step}");
+                        cache_ref.insert_with_tags(key.clone(), step, [tenant.as_str(), "all"]);
+                        let _ = cache_ref.get_or_insert_with(&key, || step);
+                        if step % 15 == 0 {
+                            let _ = cache_ref.invalidate_tag(&tenant);
+                        }
+                        if step % 30 == 0 {
+                            clock_ref.advance_millis(10);
+                            let _ = cache_ref.purge_expired();
+                        }
+                    }
+                });
+            }
+        });
+
+        assert!(cache.len() <= 64);
+        cache.clear();
+        assert!(cache.is_empty());
+        assert_eq!(cache.tracked_tag_count(), 0);
         Ok(())
     }
 }
