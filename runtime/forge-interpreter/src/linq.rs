@@ -10,15 +10,16 @@
 use core::cmp::Ordering;
 
 use forge_corelib::{
-    ForgeDecimal, HashSetBulkOp, SortedSetBulkOp, apply_hash_set_bulk_op, apply_sorted_set_bulk_op,
-    compare_managed_values, linked_list_append_value, managed_values_equal,
-    managed_values_equal_with_comparer, populate_sorted_set_builtin,
+    ForgeDecimal, FrozenSetBulkOp, HashSetBulkOp, SortedSetBulkOp, apply_frozen_set_bulk_op,
+    apply_hash_set_bulk_op, apply_sorted_set_bulk_op, compare_managed_values,
+    compare_managed_values_with_comparer, linked_list_append_value, managed_values_equal,
+    managed_values_equal_with_comparer, populate_ordered_dictionary, populate_sorted_set_builtin,
 };
 use forge_eh::BuiltInExceptionKind;
 use forge_foundation::{ForgeError, Result};
 use forge_gc::{
     ArrayElementKind, EnumeratorKind, GcRef, HeapObject, LinqEnumeratorState, LinqSequenceKind,
-    ManagedValue, TypeId,
+    ManagedValue, OrderKeySpec, TypeId,
 };
 use forge_metadata::ElementType;
 
@@ -328,6 +329,75 @@ pub enum TerminalState {
         /// Current minimum or maximum value.
         best: Option<ManagedValue>,
     },
+    /// `new OrderedDictionary<K, V>(IEnumerable<KeyValuePair<K, V>>[, IEqualityComparer<K>])`.
+    ToOrderedDictionary {
+        /// Closed `OrderedDictionary<TKey, TValue>` runtime [`TypeId`].
+        dict_type_id: TypeId,
+        /// Key element type.
+        key_type: ElementType,
+        /// Value element type.
+        val_type: ElementType,
+        /// Optional `IEqualityComparer<TKey>` handle.
+        comparer: Option<GcRef>,
+        /// Accumulated `(key, value)` pairs.
+        entries: Vec<(ManagedValue, ManagedValue)>,
+    },
+    /// `FrozenDictionary.ToFrozenDictionary(...)`.
+    ToFrozenDictionary {
+        /// Closed `FrozenDictionary<TKey, TValue>` runtime [`TypeId`].
+        dict_type_id: TypeId,
+        /// Key element type.
+        key_type: ElementType,
+        /// Value element type.
+        val_type: ElementType,
+        /// Optional key selector delegate (`None` when source yields `KeyValuePair<K, V>`).
+        key_selector: Option<GcRef>,
+        /// Optional element selector delegate `Func<TSource, TElement>`.
+        elem_selector: Option<GcRef>,
+        /// Optional `IEqualityComparer<TKey>` handle.
+        comparer: Option<GcRef>,
+        /// Accumulated `(key, value)` entries (last key wins, matching `.NET 8–10`).
+        entries: Vec<(ManagedValue, ManagedValue)>,
+    },
+    /// `FrozenSet.ToFrozenSet<T>(source[, comparer])`.
+    ToFrozenSet {
+        /// Closed `FrozenSet<T>` runtime [`TypeId`].
+        set_type_id: TypeId,
+        /// Element type `T`.
+        elem_type: ElementType,
+        /// Element kind for `HeapObject::FrozenSet`.
+        elem_kind: ArrayElementKind,
+        /// Optional `IEqualityComparer<T>` handle.
+        comparer: Option<GcRef>,
+        /// Accumulated items.
+        items: Vec<ManagedValue>,
+    },
+    /// `FrozenSet<T>.IsSubsetOf` / `IsSupersetOf` / `Overlaps` / `SetEquals` / etc.
+    FrozenSetOp {
+        /// Target `FrozenSet<T>` receiver handle.
+        set_ref: GcRef,
+        /// Bulk set-algebra predicate operation.
+        op: FrozenSetBulkOp,
+        /// Element type `T`.
+        elem_type: ElementType,
+        /// Materialized items from `other`.
+        items: Vec<ManagedValue>,
+    },
+    /// `MinBy` / `MaxBy` (`.NET 6–10`).
+    MinMaxBy {
+        /// `true` for `MaxBy`, `false` for `MinBy`.
+        is_max: bool,
+        /// `true` if `TSource` is a non-nullable value type (empty throws `InvalidOperationException`).
+        is_value_type: bool,
+        /// Key selector delegate `Func<TSource, TKey>`.
+        key_selector: GcRef,
+        /// Optional `IComparer<TKey>` handle.
+        comparer: Option<GcRef>,
+        /// Best element seen so far.
+        best_item: Option<ManagedValue>,
+        /// Best key corresponding to `best_item`.
+        best_key: Option<ManagedValue>,
+    },
     /// `Aggregate` (with or without seed and optional result selector).
     Aggregate {
         /// Accumulator delegate `Func<TAcc, TSource, TAcc>`.
@@ -373,6 +443,13 @@ impl TerminalState {
                 comparer,
                 entries,
                 ..
+            }
+            | Self::ToFrozenDictionary {
+                key_selector,
+                elem_selector,
+                comparer,
+                entries,
+                ..
             } => {
                 if let Some(ks) = key_selector {
                     out.push(*ks);
@@ -397,6 +474,9 @@ impl TerminalState {
             }
             | Self::ToSortedSet {
                 comparer, items, ..
+            }
+            | Self::ToFrozenSet {
+                comparer, items, ..
             } => {
                 if let Some(cmp) = comparer {
                     out.push(*cmp);
@@ -407,7 +487,9 @@ impl TerminalState {
                     }
                 }
             }
-            Self::HashSetOp { set_ref, items, .. } | Self::SortedSetOp { set_ref, items, .. } => {
+            Self::HashSetOp { set_ref, items, .. }
+            | Self::SortedSetOp { set_ref, items, .. }
+            | Self::FrozenSetOp { set_ref, items, .. } => {
                 out.push(*set_ref);
                 for v in items {
                     if let ManagedValue::Object(r) = v {
@@ -498,6 +580,39 @@ impl TerminalState {
                     out.push(*s);
                 }
                 if let Some(ManagedValue::Object(r)) = best {
+                    out.push(*r);
+                }
+            }
+            Self::ToOrderedDictionary {
+                comparer, entries, ..
+            } => {
+                if let Some(cmp) = comparer {
+                    out.push(*cmp);
+                }
+                for (k, v) in entries {
+                    if let ManagedValue::Object(r) = k {
+                        out.push(*r);
+                    }
+                    if let ManagedValue::Object(r) = v {
+                        out.push(*r);
+                    }
+                }
+            }
+            Self::MinMaxBy {
+                key_selector,
+                comparer,
+                best_item,
+                best_key,
+                ..
+            } => {
+                out.push(*key_selector);
+                if let Some(cmp) = comparer {
+                    out.push(*cmp);
+                }
+                if let Some(ManagedValue::Object(r)) = best_item {
+                    out.push(*r);
+                }
+                if let Some(ManagedValue::Object(r)) = best_key {
                     out.push(*r);
                 }
             }
@@ -599,6 +714,25 @@ pub enum LinqCont {
     InitConcat {
         /// Deferred second sequence.
         second: GcRef,
+    },
+    /// Wrap upstream enumerator in `LinqEnumeratorState::Chunk`.
+    InitChunk {
+        /// Positive chunk size.
+        size: usize,
+        /// Array element classification for allocated chunk arrays.
+        elem_kind: ArrayElementKind,
+    },
+    /// Wrap upstream enumerator in `LinqEnumeratorState::DistinctBy`.
+    InitDistinctBy {
+        /// Key selector delegate.
+        key_selector: GcRef,
+        /// Optional `IEqualityComparer<TKey>` handle.
+        comparer: Option<GcRef>,
+    },
+    /// Wrap upstream enumerator in `LinqEnumeratorState::Index`.
+    InitIndex {
+        /// Closed `ValueTuple<int, TSource>` runtime [`TypeId`].
+        tuple_type_id: TypeId,
     },
 
     // --- Deferred operator `MoveNext()` continuations ---
@@ -728,6 +862,139 @@ pub enum LinqCont {
         /// Active `Concat` enumerator handle.
         enum_ref: GcRef,
     },
+    /// Collects up to `size` upstream items for `Chunk`.
+    ChunkPull {
+        /// Active `Chunk` enumerator handle.
+        enum_ref: GcRef,
+        /// Accumulated items for the current chunk.
+        pending: Vec<ManagedValue>,
+    },
+    /// Consumes upstream `PullNext` for `DistinctBy`.
+    DistinctByPull {
+        /// Active `DistinctBy` enumerator handle.
+        enum_ref: GcRef,
+    },
+    /// Consumes `key_selector(item)` for `DistinctBy`.
+    DistinctByKeyCheck {
+        /// Active `DistinctBy` enumerator handle.
+        enum_ref: GcRef,
+        /// Candidate upstream item.
+        item: ManagedValue,
+    },
+    /// Stores materialized exclusion keys for `ExceptBy` and opens `first`.
+    ExceptByMaterialized {
+        /// Active `ExceptBy` enumerator handle.
+        enum_ref: GcRef,
+    },
+    /// Stores opened `first_enum` for `ExceptBy` and begins pulling.
+    ExceptByOpenFirst {
+        /// Active `ExceptBy` enumerator handle.
+        enum_ref: GcRef,
+    },
+    /// Consumes `first_enum` pull for `ExceptBy`.
+    ExceptByPull {
+        /// Active `ExceptBy` enumerator handle.
+        enum_ref: GcRef,
+    },
+    /// Consumes `key_selector(item)` for `ExceptBy`.
+    ExceptByKeyCheck {
+        /// Active `ExceptBy` enumerator handle.
+        enum_ref: GcRef,
+        /// Candidate item from `first`.
+        item: ManagedValue,
+    },
+    /// Stores materialized inclusion keys for `IntersectBy` and opens `first`.
+    IntersectByMaterialized {
+        /// Active `IntersectBy` enumerator handle.
+        enum_ref: GcRef,
+    },
+    /// Stores opened `first_enum` for `IntersectBy` and begins pulling.
+    IntersectByOpenFirst {
+        /// Active `IntersectBy` enumerator handle.
+        enum_ref: GcRef,
+    },
+    /// Consumes `first_enum` pull for `IntersectBy`.
+    IntersectByPull {
+        /// Active `IntersectBy` enumerator handle.
+        enum_ref: GcRef,
+    },
+    /// Consumes `key_selector(item)` for `IntersectBy`.
+    IntersectByKeyCheck {
+        /// Active `IntersectBy` enumerator handle.
+        enum_ref: GcRef,
+        /// Candidate item from `first`.
+        item: ManagedValue,
+    },
+    /// Starts grouping materialized items for `CountBy`.
+    CountByMaterialized {
+        /// Active `CountBy` enumerator handle.
+        enum_ref: GcRef,
+    },
+    /// Consumes `key_selector(items[item_idx])` for `CountBy`.
+    CountByEvalKey {
+        /// Active `CountBy` enumerator handle.
+        enum_ref: GcRef,
+        /// Materialized upstream items.
+        items: Vec<ManagedValue>,
+        /// Current item index.
+        item_idx: usize,
+        /// First-seen ordered `(key, count)` pairs.
+        counts: Vec<(ManagedValue, i32)>,
+    },
+    /// Starts grouping materialized items for `AggregateBy`.
+    AggregateByMaterialized {
+        /// Active `AggregateBy` enumerator handle.
+        enum_ref: GcRef,
+    },
+    /// Consumes `key_selector(items[item_idx])` for `AggregateBy`.
+    AggregateByEvalKey {
+        /// Active `AggregateBy` enumerator handle.
+        enum_ref: GcRef,
+        /// Materialized upstream items.
+        items: Vec<ManagedValue>,
+        /// Current item index.
+        item_idx: usize,
+        /// First-seen ordered `(key, accumulator)` pairs.
+        groups: Vec<(ManagedValue, ManagedValue)>,
+    },
+    /// Consumes `seed_selector(key)` for a newly seen key in `AggregateBy`.
+    AggregateByEvalSeed {
+        /// Active `AggregateBy` enumerator handle.
+        enum_ref: GcRef,
+        /// Materialized upstream items.
+        items: Vec<ManagedValue>,
+        /// Current item index.
+        item_idx: usize,
+        /// Newly discovered group key.
+        key: ManagedValue,
+        /// First-seen ordered `(key, accumulator)` pairs.
+        groups: Vec<(ManagedValue, ManagedValue)>,
+    },
+    /// Consumes `func(acc, item)` for `AggregateBy`.
+    AggregateByEvalFunc {
+        /// Active `AggregateBy` enumerator handle.
+        enum_ref: GcRef,
+        /// Materialized upstream items.
+        items: Vec<ManagedValue>,
+        /// Current item index.
+        item_idx: usize,
+        /// Group key being updated.
+        key: ManagedValue,
+        /// Existing index in `groups`, or `None` to append a new group.
+        existing_idx: Option<usize>,
+        /// First-seen ordered `(key, accumulator)` pairs.
+        groups: Vec<(ManagedValue, ManagedValue)>,
+    },
+    /// Consumes upstream `PullNext` for `Index()`.
+    IndexPull {
+        /// Active `Index` enumerator handle.
+        enum_ref: GcRef,
+    },
+    /// Stores range-sliced buffer for `Take(Range)` and yields first element.
+    TakeRangeMaterialized {
+        /// Active `TakeRange` enumerator handle.
+        enum_ref: GcRef,
+    },
 
     // --- Terminal operator continuations ---
     /// Receives source enumerator handle and starts driving `state`.
@@ -776,6 +1043,15 @@ pub enum LinqCont {
         /// Already-validated dictionary key.
         key: ManagedValue,
     },
+    /// Receives `key_selector(item)` for `MinBy` / `MaxBy`.
+    TerminalMinMaxByKey {
+        /// Terminal operator state (`TerminalState::MinMaxBy`).
+        state: TerminalState,
+        /// Active source enumerator handle.
+        enum_ref: GcRef,
+        /// Source element associated with the evaluated key.
+        item: ManagedValue,
+    },
     /// Receives `func(acc, item)` for `Aggregate`.
     TerminalAggregateAcc {
         /// Terminal operator state (`TerminalState::Aggregate`).
@@ -805,9 +1081,20 @@ impl LinqCont {
             | Self::AfterManagedCurrent
             | Self::InitTake { .. }
             | Self::InitSkip { .. }
+            | Self::InitChunk { .. }
+            | Self::InitIndex { .. }
             | Self::MaterializeStart
             | Self::TerminalAggregateResult => {}
             Self::InitDistinct { comparer } => {
+                if let Some(cmp) = comparer {
+                    out.push(*cmp);
+                }
+            }
+            Self::InitDistinctBy {
+                key_selector,
+                comparer,
+            } => {
+                out.push(*key_selector);
                 if let Some(cmp) = comparer {
                     out.push(*cmp);
                 }
@@ -836,7 +1123,106 @@ impl LinqCont {
             | Self::OrderByMaterialized { enum_ref }
             | Self::ConcatFirstPull { enum_ref }
             | Self::ConcatOpenSecond { enum_ref }
-            | Self::ConcatSecondPull { enum_ref } => out.push(*enum_ref),
+            | Self::ConcatSecondPull { enum_ref }
+            | Self::DistinctByPull { enum_ref }
+            | Self::ExceptByMaterialized { enum_ref }
+            | Self::ExceptByOpenFirst { enum_ref }
+            | Self::ExceptByPull { enum_ref }
+            | Self::IntersectByMaterialized { enum_ref }
+            | Self::IntersectByOpenFirst { enum_ref }
+            | Self::IntersectByPull { enum_ref }
+            | Self::CountByMaterialized { enum_ref }
+            | Self::AggregateByMaterialized { enum_ref }
+            | Self::IndexPull { enum_ref }
+            | Self::TakeRangeMaterialized { enum_ref } => out.push(*enum_ref),
+            Self::ChunkPull { enum_ref, pending } => {
+                out.push(*enum_ref);
+                for v in pending {
+                    if let ManagedValue::Object(r) = v {
+                        out.push(*r);
+                    }
+                }
+            }
+            Self::DistinctByKeyCheck { enum_ref, item }
+            | Self::ExceptByKeyCheck { enum_ref, item }
+            | Self::IntersectByKeyCheck { enum_ref, item }
+            | Self::WhereCheck { enum_ref, item } => {
+                out.push(*enum_ref);
+                if let ManagedValue::Object(r) = item {
+                    out.push(*r);
+                }
+            }
+            Self::CountByEvalKey {
+                enum_ref,
+                items,
+                counts,
+                ..
+            } => {
+                out.push(*enum_ref);
+                for v in items {
+                    if let ManagedValue::Object(r) = v {
+                        out.push(*r);
+                    }
+                }
+                for (k, _) in counts {
+                    if let ManagedValue::Object(r) = k {
+                        out.push(*r);
+                    }
+                }
+            }
+            Self::AggregateByEvalKey {
+                enum_ref,
+                items,
+                groups,
+                ..
+            } => {
+                out.push(*enum_ref);
+                for v in items {
+                    if let ManagedValue::Object(r) = v {
+                        out.push(*r);
+                    }
+                }
+                for (k, v) in groups {
+                    if let ManagedValue::Object(r) = k {
+                        out.push(*r);
+                    }
+                    if let ManagedValue::Object(r) = v {
+                        out.push(*r);
+                    }
+                }
+            }
+            Self::AggregateByEvalSeed {
+                enum_ref,
+                items,
+                key,
+                groups,
+                ..
+            }
+            | Self::AggregateByEvalFunc {
+                enum_ref,
+                items,
+                key,
+                groups,
+                ..
+            } => {
+                out.push(*enum_ref);
+                for v in items {
+                    if let ManagedValue::Object(r) = v {
+                        out.push(*r);
+                    }
+                }
+                if let ManagedValue::Object(r) = key {
+                    out.push(*r);
+                }
+                for (k, v) in groups {
+                    if let ManagedValue::Object(r) = k {
+                        out.push(*r);
+                    }
+                    if let ManagedValue::Object(r) = v {
+                        out.push(*r);
+                    }
+                }
+            }
             Self::DisposeMany { remaining } => out.extend(remaining.iter().copied()),
             Self::InitWhere { predicate, .. } => out.push(*predicate),
             Self::InitSelect { selector, .. } => out.push(*selector),
@@ -850,12 +1236,6 @@ impl LinqCont {
                 }
             }
             Self::InitConcat { second } => out.push(*second),
-            Self::WhereCheck { enum_ref, item } => {
-                out.push(*enum_ref);
-                if let ManagedValue::Object(r) = item {
-                    out.push(*r);
-                }
-            }
             Self::MaterializeStep { enum_ref, items } => {
                 out.push(*enum_ref);
                 for v in items {
@@ -911,6 +1291,11 @@ impl LinqCont {
                 item,
             }
             | Self::TerminalDictKey {
+                state,
+                enum_ref,
+                item,
+            }
+            | Self::TerminalMinMaxByKey {
                 state,
                 enum_ref,
                 item,
@@ -1168,6 +1553,7 @@ fn start_get_enumerator_step(
         | HeapObject::List { .. }
         | HeapObject::HashSet { .. }
         | HeapObject::SortedSet { .. }
+        | HeapObject::FrozenSet { .. }
         | HeapObject::Queue { .. }
         | HeapObject::Stack { .. }
         | HeapObject::ImmutableArray { .. }
@@ -1203,6 +1589,8 @@ fn start_get_enumerator_step(
         }
         HeapObject::Dictionary { type_id, .. }
         | HeapObject::SortedDictionary { type_id, .. }
+        | HeapObject::OrderedDictionary { type_id, .. }
+        | HeapObject::FrozenDictionary { type_id, .. }
         | HeapObject::ImmutableDictionary { type_id, .. }
         | HeapObject::ImmutableDictionaryBuilder { type_id, .. } => {
             let dict_ty = *type_id;
@@ -1446,6 +1834,155 @@ fn start_get_enumerator_step(
             task.stack.push(LinqCont::InitConcat { second });
             Ok(StepProgress::Recurse(DriveStart::GetEnumerator(first)))
         }
+        LinqSequenceKind::Chunk {
+            source,
+            size,
+            elem_kind,
+        } => {
+            task.stack.push(LinqCont::InitChunk { size, elem_kind });
+            Ok(StepProgress::Recurse(DriveStart::GetEnumerator(source)))
+        }
+        LinqSequenceKind::DistinctBy {
+            source,
+            key_selector,
+            comparer,
+        } => {
+            task.stack.push(LinqCont::InitDistinctBy {
+                key_selector,
+                comparer,
+            });
+            Ok(StepProgress::Recurse(DriveStart::GetEnumerator(source)))
+        }
+        LinqSequenceKind::ExceptBy {
+            first,
+            second,
+            key_selector,
+            comparer,
+        } => {
+            let enum_ref = host.heap_mut().alloc_enumerator(
+                TypeId::LINQ_ENUMERATOR,
+                EnumeratorKind::LinqOperator(Box::new(LinqEnumeratorState::ExceptBy {
+                    first,
+                    first_enum: None,
+                    second,
+                    key_selector,
+                    comparer,
+                    excluded_keys: None,
+                    current: ManagedValue::Null,
+                    done: false,
+                })),
+            )?;
+            Ok(StepProgress::Signal(LinqSignal::CallReturn(Some(
+                Value::ObjectRef(enum_ref),
+            ))))
+        }
+        LinqSequenceKind::IntersectBy {
+            first,
+            second,
+            key_selector,
+            comparer,
+        } => {
+            let enum_ref = host.heap_mut().alloc_enumerator(
+                TypeId::LINQ_ENUMERATOR,
+                EnumeratorKind::LinqOperator(Box::new(LinqEnumeratorState::IntersectBy {
+                    first,
+                    first_enum: None,
+                    second,
+                    key_selector,
+                    comparer,
+                    allowed_keys: None,
+                    current: ManagedValue::Null,
+                    done: false,
+                })),
+            )?;
+            Ok(StepProgress::Signal(LinqSignal::CallReturn(Some(
+                Value::ObjectRef(enum_ref),
+            ))))
+        }
+        LinqSequenceKind::CountBy {
+            source,
+            key_selector,
+            comparer,
+            kvp_type_id,
+        } => {
+            let enum_ref = host.heap_mut().alloc_enumerator(
+                TypeId::LINQ_ENUMERATOR,
+                EnumeratorKind::LinqOperator(Box::new(LinqEnumeratorState::CountBy {
+                    source,
+                    key_selector,
+                    comparer,
+                    kvp_type_id,
+                    buffer: None,
+                    index: 0,
+                    current: ManagedValue::Null,
+                    done: false,
+                })),
+            )?;
+            Ok(StepProgress::Signal(LinqSignal::CallReturn(Some(
+                Value::ObjectRef(enum_ref),
+            ))))
+        }
+        LinqSequenceKind::AggregateBy {
+            source,
+            key_selector,
+            seed_value,
+            seed_selector,
+            func,
+            comparer,
+            kvp_type_id,
+        } => {
+            let enum_ref = host.heap_mut().alloc_enumerator(
+                TypeId::LINQ_ENUMERATOR,
+                EnumeratorKind::LinqOperator(Box::new(LinqEnumeratorState::AggregateBy {
+                    source,
+                    key_selector,
+                    seed_value,
+                    seed_selector,
+                    func,
+                    comparer,
+                    kvp_type_id,
+                    buffer: None,
+                    index: 0,
+                    current: ManagedValue::Null,
+                    done: false,
+                })),
+            )?;
+            Ok(StepProgress::Signal(LinqSignal::CallReturn(Some(
+                Value::ObjectRef(enum_ref),
+            ))))
+        }
+        LinqSequenceKind::Index {
+            source,
+            tuple_type_id,
+        } => {
+            task.stack.push(LinqCont::InitIndex { tuple_type_id });
+            Ok(StepProgress::Recurse(DriveStart::GetEnumerator(source)))
+        }
+        LinqSequenceKind::TakeRange {
+            source,
+            start_value,
+            start_from_end,
+            end_value,
+            end_from_end,
+        } => {
+            let enum_ref = host.heap_mut().alloc_enumerator(
+                TypeId::LINQ_ENUMERATOR,
+                EnumeratorKind::LinqOperator(Box::new(LinqEnumeratorState::TakeRange {
+                    source,
+                    start_value,
+                    start_from_end,
+                    end_value,
+                    end_from_end,
+                    buffer: None,
+                    index: 0,
+                    current: ManagedValue::Null,
+                    done: false,
+                })),
+            )?;
+            Ok(StepProgress::Signal(LinqSignal::CallReturn(Some(
+                Value::ObjectRef(enum_ref),
+            ))))
+        }
     }
 }
 
@@ -1474,6 +2011,7 @@ fn start_pull_next_step(
                 HeapObject::List { items, .. }
                 | HeapObject::HashSet { items, .. }
                 | HeapObject::SortedSet { items, .. }
+                | HeapObject::FrozenSet { items, .. }
                 | HeapObject::ImmutableArrayBuilder { items, .. }
                 | HeapObject::ImmutableList { items, .. }
                 | HeapObject::ImmutableListBuilder { items, .. } => items.get(index).copied(),
@@ -1548,6 +2086,8 @@ fn start_pull_next_step(
             let entry = match host.heap().get(dict)? {
                 HeapObject::Dictionary { entries, .. }
                 | HeapObject::SortedDictionary { entries, .. }
+                | HeapObject::OrderedDictionary { entries, .. }
+                | HeapObject::FrozenDictionary { entries, .. }
                 | HeapObject::ImmutableDictionary { entries, .. }
                 | HeapObject::ImmutableDictionaryBuilder { entries, .. } => {
                     entries.get(index).copied()
@@ -1580,6 +2120,8 @@ fn start_pull_next_step(
             let entry = match host.heap().get(dict)? {
                 HeapObject::Dictionary { entries, .. }
                 | HeapObject::SortedDictionary { entries, .. }
+                | HeapObject::OrderedDictionary { entries, .. }
+                | HeapObject::FrozenDictionary { entries, .. }
                 | HeapObject::ImmutableDictionary { entries, .. }
                 | HeapObject::ImmutableDictionaryBuilder { entries, .. } => {
                     entries.get(index).copied()
@@ -1913,10 +2455,207 @@ fn start_pull_next_step(
                     Ok(StepProgress::Signal(LinqSignal::NextItem(None)))
                 }
             }
+            LinqEnumeratorState::Chunk {
+                source_enum, done, ..
+            } => {
+                if done {
+                    return Ok(StepProgress::Signal(LinqSignal::NextItem(None)));
+                }
+                task.stack.push(LinqCont::ChunkPull {
+                    enum_ref,
+                    pending: Vec::new(),
+                });
+                Ok(StepProgress::Recurse(DriveStart::PullNext(source_enum)))
+            }
+            LinqEnumeratorState::DistinctBy {
+                source_enum, done, ..
+            } => {
+                if done {
+                    return Ok(StepProgress::Signal(LinqSignal::NextItem(None)));
+                }
+                task.stack.push(LinqCont::DistinctByPull { enum_ref });
+                Ok(StepProgress::Recurse(DriveStart::PullNext(source_enum)))
+            }
+            LinqEnumeratorState::ExceptBy {
+                first_enum,
+                second,
+                excluded_keys,
+                done,
+                ..
+            } => {
+                if done {
+                    return Ok(StepProgress::Signal(LinqSignal::NextItem(None)));
+                }
+                if excluded_keys.is_none() {
+                    task.stack.push(LinqCont::ExceptByMaterialized { enum_ref });
+                    task.stack.push(LinqCont::MaterializeStart);
+                    return Ok(StepProgress::Recurse(DriveStart::GetEnumerator(second)));
+                }
+                if let Some(fe) = first_enum {
+                    task.stack.push(LinqCont::ExceptByPull { enum_ref });
+                    Ok(StepProgress::Recurse(DriveStart::PullNext(fe)))
+                } else {
+                    Ok(StepProgress::Signal(LinqSignal::NextItem(None)))
+                }
+            }
+            LinqEnumeratorState::IntersectBy {
+                first_enum,
+                second,
+                allowed_keys,
+                done,
+                ..
+            } => {
+                if done {
+                    return Ok(StepProgress::Signal(LinqSignal::NextItem(None)));
+                }
+                if allowed_keys.is_none() {
+                    task.stack
+                        .push(LinqCont::IntersectByMaterialized { enum_ref });
+                    task.stack.push(LinqCont::MaterializeStart);
+                    return Ok(StepProgress::Recurse(DriveStart::GetEnumerator(second)));
+                }
+                if let Some(fe) = first_enum {
+                    task.stack.push(LinqCont::IntersectByPull { enum_ref });
+                    Ok(StepProgress::Recurse(DriveStart::PullNext(fe)))
+                } else {
+                    Ok(StepProgress::Signal(LinqSignal::NextItem(None)))
+                }
+            }
+            LinqEnumeratorState::CountBy {
+                source,
+                kvp_type_id,
+                buffer,
+                index,
+                done,
+                ..
+            } => {
+                if done {
+                    return Ok(StepProgress::Signal(LinqSignal::NextItem(None)));
+                }
+                if let Some(buf) = buffer {
+                    if let Some(&(k, cnt)) = buf.get(index) {
+                        let kvp_ref = host
+                            .heap_mut()
+                            .alloc_instance(kvp_type_id, vec![k, ManagedValue::I32(cnt)])?;
+                        let mv = ManagedValue::Object(kvp_ref);
+                        if let EnumeratorKind::LinqOperator(st) =
+                            host.heap_mut().enumerator_mut(enum_ref)?.1
+                            && let LinqEnumeratorState::CountBy {
+                                index: idx_mut,
+                                current,
+                                ..
+                            } = st.as_mut()
+                        {
+                            *idx_mut = index + 1;
+                            *current = mv;
+                        }
+                        return Ok(StepProgress::Signal(LinqSignal::NextItem(Some(mv))));
+                    }
+                    if let EnumeratorKind::LinqOperator(st) =
+                        host.heap_mut().enumerator_mut(enum_ref)?.1
+                        && let LinqEnumeratorState::CountBy { done: d, .. } = st.as_mut()
+                    {
+                        *d = true;
+                    }
+                    return Ok(StepProgress::Signal(LinqSignal::NextItem(None)));
+                }
+                task.stack.push(LinqCont::CountByMaterialized { enum_ref });
+                task.stack.push(LinqCont::MaterializeStart);
+                Ok(StepProgress::Recurse(DriveStart::GetEnumerator(source)))
+            }
+            LinqEnumeratorState::AggregateBy {
+                source,
+                kvp_type_id,
+                buffer,
+                index,
+                done,
+                ..
+            } => {
+                if done {
+                    return Ok(StepProgress::Signal(LinqSignal::NextItem(None)));
+                }
+                if let Some(buf) = buffer {
+                    if let Some(&(k, acc)) = buf.get(index) {
+                        let kvp_ref = host.heap_mut().alloc_instance(kvp_type_id, vec![k, acc])?;
+                        let mv = ManagedValue::Object(kvp_ref);
+                        if let EnumeratorKind::LinqOperator(st) =
+                            host.heap_mut().enumerator_mut(enum_ref)?.1
+                            && let LinqEnumeratorState::AggregateBy {
+                                index: idx_mut,
+                                current,
+                                ..
+                            } = st.as_mut()
+                        {
+                            *idx_mut = index + 1;
+                            *current = mv;
+                        }
+                        return Ok(StepProgress::Signal(LinqSignal::NextItem(Some(mv))));
+                    }
+                    if let EnumeratorKind::LinqOperator(st) =
+                        host.heap_mut().enumerator_mut(enum_ref)?.1
+                        && let LinqEnumeratorState::AggregateBy { done: d, .. } = st.as_mut()
+                    {
+                        *d = true;
+                    }
+                    return Ok(StepProgress::Signal(LinqSignal::NextItem(None)));
+                }
+                task.stack
+                    .push(LinqCont::AggregateByMaterialized { enum_ref });
+                task.stack.push(LinqCont::MaterializeStart);
+                Ok(StepProgress::Recurse(DriveStart::GetEnumerator(source)))
+            }
+            LinqEnumeratorState::Index {
+                source_enum, done, ..
+            } => {
+                if done {
+                    return Ok(StepProgress::Signal(LinqSignal::NextItem(None)));
+                }
+                task.stack.push(LinqCont::IndexPull { enum_ref });
+                Ok(StepProgress::Recurse(DriveStart::PullNext(source_enum)))
+            }
+            LinqEnumeratorState::TakeRange {
+                source,
+                buffer,
+                index,
+                done,
+                ..
+            } => {
+                if done {
+                    return Ok(StepProgress::Signal(LinqSignal::NextItem(None)));
+                }
+                if let Some(buf) = buffer {
+                    if let Some(&item) = buf.get(index) {
+                        if let EnumeratorKind::LinqOperator(st) =
+                            host.heap_mut().enumerator_mut(enum_ref)?.1
+                            && let LinqEnumeratorState::TakeRange {
+                                index: idx_mut,
+                                current,
+                                ..
+                            } = st.as_mut()
+                        {
+                            *idx_mut = index + 1;
+                            *current = item;
+                        }
+                        return Ok(StepProgress::Signal(LinqSignal::NextItem(Some(item))));
+                    }
+                    if let EnumeratorKind::LinqOperator(st) =
+                        host.heap_mut().enumerator_mut(enum_ref)?.1
+                        && let LinqEnumeratorState::TakeRange { done: d, .. } = st.as_mut()
+                    {
+                        *d = true;
+                    }
+                    return Ok(StepProgress::Signal(LinqSignal::NextItem(None)));
+                }
+                task.stack
+                    .push(LinqCont::TakeRangeMaterialized { enum_ref });
+                task.stack.push(LinqCont::MaterializeStart);
+                Ok(StepProgress::Recurse(DriveStart::GetEnumerator(source)))
+            }
         },
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn start_dispose_step(
     host: &mut dyn LinqDriverHost,
     enum_ref: GcRef,
@@ -1955,6 +2694,15 @@ fn start_dispose_step(
         }
         | LinqEnumeratorState::Distinct {
             source_enum, done, ..
+        }
+        | LinqEnumeratorState::Chunk {
+            source_enum, done, ..
+        }
+        | LinqEnumeratorState::DistinctBy {
+            source_enum, done, ..
+        }
+        | LinqEnumeratorState::Index {
+            source_enum, done, ..
         } => {
             if !*done {
                 *done = true;
@@ -1983,7 +2731,22 @@ fn start_dispose_step(
                 to_dispose.push(se);
             }
         }
-        LinqEnumeratorState::Reverse { done, .. } | LinqEnumeratorState::OrderBy { done, .. } => {
+        LinqEnumeratorState::ExceptBy {
+            first_enum, done, ..
+        }
+        | LinqEnumeratorState::IntersectBy {
+            first_enum, done, ..
+        } => {
+            *done = true;
+            if let Some(fe) = first_enum.take() {
+                to_dispose.push(fe);
+            }
+        }
+        LinqEnumeratorState::Reverse { done, .. }
+        | LinqEnumeratorState::OrderBy { done, .. }
+        | LinqEnumeratorState::CountBy { done, .. }
+        | LinqEnumeratorState::AggregateBy { done, .. }
+        | LinqEnumeratorState::TakeRange { done, .. } => {
             *done = true;
         }
         LinqEnumeratorState::Concat {
@@ -2206,6 +2969,58 @@ fn handle_continuation(
                     first_enum: Some(first_enum),
                     second_seq: second,
                     second_enum: None,
+                    current: ManagedValue::Null,
+                    done: false,
+                })),
+            )?;
+            Ok(StepProgress::Signal(LinqSignal::CallReturn(Some(
+                Value::ObjectRef(enum_ref),
+            ))))
+        }
+        LinqCont::InitChunk { size, elem_kind } => {
+            let source_enum = expect_enum_ref_from_signal(signal)?;
+            let enum_ref = host.heap_mut().alloc_enumerator(
+                TypeId::LINQ_ENUMERATOR,
+                EnumeratorKind::LinqOperator(Box::new(LinqEnumeratorState::Chunk {
+                    source_enum,
+                    size,
+                    elem_kind,
+                    current: ManagedValue::Null,
+                    done: false,
+                })),
+            )?;
+            Ok(StepProgress::Signal(LinqSignal::CallReturn(Some(
+                Value::ObjectRef(enum_ref),
+            ))))
+        }
+        LinqCont::InitDistinctBy {
+            key_selector,
+            comparer,
+        } => {
+            let source_enum = expect_enum_ref_from_signal(signal)?;
+            let enum_ref = host.heap_mut().alloc_enumerator(
+                TypeId::LINQ_ENUMERATOR,
+                EnumeratorKind::LinqOperator(Box::new(LinqEnumeratorState::DistinctBy {
+                    source_enum,
+                    key_selector,
+                    comparer,
+                    seen_keys: Vec::new(),
+                    current: ManagedValue::Null,
+                    done: false,
+                })),
+            )?;
+            Ok(StepProgress::Signal(LinqSignal::CallReturn(Some(
+                Value::ObjectRef(enum_ref),
+            ))))
+        }
+        LinqCont::InitIndex { tuple_type_id } => {
+            let source_enum = expect_enum_ref_from_signal(signal)?;
+            let enum_ref = host.heap_mut().alloc_enumerator(
+                TypeId::LINQ_ENUMERATOR,
+                EnumeratorKind::LinqOperator(Box::new(LinqEnumeratorState::Index {
+                    source_enum,
+                    tuple_type_id,
+                    next_index: 0,
                     current: ManagedValue::Null,
                     done: false,
                 })),
@@ -2756,7 +3571,7 @@ fn handle_continuation(
         },
         LinqCont::OrderByMaterialized { enum_ref } => match signal {
             LinqSignal::Materialized(items) => {
-                let first_key_sel = {
+                let keys_spec: Vec<OrderKeySpec> = {
                     let EnumeratorKind::LinqOperator(st) = host.heap().enumerator(enum_ref)?.1
                     else {
                         return Err(ForgeError::runtime(506, "expected OrderBy enumerator"));
@@ -2764,9 +3579,9 @@ fn handle_continuation(
                     let LinqEnumeratorState::OrderBy { keys, .. } = st.as_ref() else {
                         return Err(ForgeError::runtime(506, "expected OrderBy state"));
                     };
-                    keys.first().map(|&(k, _)| k)
+                    keys.clone()
                 };
-                if items.is_empty() || first_key_sel.is_none() {
+                if items.is_empty() || keys_spec.is_empty() {
                     let first = items.first().copied();
                     if let EnumeratorKind::LinqOperator(st) =
                         host.heap_mut().enumerator_mut(enum_ref)?.1
@@ -2788,22 +3603,8 @@ fn handle_continuation(
                     }
                     return Ok(StepProgress::Signal(LinqSignal::NextItem(first)));
                 }
-                let first_item = items[0];
                 let all_keys = vec![Vec::new(); items.len()];
-                let key_sel = first_key_sel.unwrap_or(enum_ref);
-                task.stack.push(LinqCont::OrderByEvalKey {
-                    enum_ref,
-                    items,
-                    key_idx: 0,
-                    item_idx: 0,
-                    all_keys,
-                });
-                let owned_task = core::mem::replace(task, LinqTask { stack: Vec::new() });
-                Ok(StepProgress::Action(LinqAction::InvokeDelegate {
-                    delegate_ref: key_sel,
-                    args: vec![Value::from_managed(first_item)],
-                    task: owned_task,
-                }))
+                advance_orderby_key_eval(host, task, enum_ref, items, 0, 0, all_keys, &keys_spec)
             }
             _ => Err(ForgeError::runtime(
                 515,
@@ -2821,7 +3622,7 @@ fn handle_continuation(
                 let key_mv = opt.map_or(ManagedValue::Null, value_to_managed_generic);
                 all_keys[item_idx].push(key_mv);
 
-                let keys_spec: Vec<(GcRef, bool)> = {
+                let keys_spec: Vec<OrderKeySpec> = {
                     let EnumeratorKind::LinqOperator(st) = host.heap().enumerator(enum_ref)?.1
                     else {
                         return Err(ForgeError::runtime(506, "expected OrderBy enumerator"));
@@ -2832,93 +3633,21 @@ fn handle_continuation(
                     keys.clone()
                 };
 
-                let next_item_idx = item_idx + 1;
-                if next_item_idx < items.len() {
-                    let next_item = items[next_item_idx];
-                    let key_sel = keys_spec[key_idx].0;
-                    task.stack.push(LinqCont::OrderByEvalKey {
-                        enum_ref,
-                        items,
-                        key_idx,
-                        item_idx: next_item_idx,
-                        all_keys,
-                    });
-                    let owned_task = core::mem::replace(task, LinqTask { stack: Vec::new() });
-                    return Ok(StepProgress::Action(LinqAction::InvokeDelegate {
-                        delegate_ref: key_sel,
-                        args: vec![Value::from_managed(next_item)],
-                        task: owned_task,
-                    }));
-                }
-
-                let next_key_idx = key_idx + 1;
-                if next_key_idx < keys_spec.len() {
-                    let first_item = items[0];
-                    let key_sel = keys_spec[next_key_idx].0;
-                    task.stack.push(LinqCont::OrderByEvalKey {
-                        enum_ref,
-                        items,
-                        key_idx: next_key_idx,
-                        item_idx: 0,
-                        all_keys,
-                    });
-                    let owned_task = core::mem::replace(task, LinqTask { stack: Vec::new() });
-                    return Ok(StepProgress::Action(LinqAction::InvokeDelegate {
-                        delegate_ref: key_sel,
-                        args: vec![Value::from_managed(first_item)],
-                        task: owned_task,
-                    }));
-                }
-
-                // All keys evaluated: perform guaranteed stable sort matching `.NET 10`!
-                let mut indices: Vec<usize> = (0..items.len()).collect();
-                let mut cmp_err: Option<ForgeError> = None;
-                indices.sort_by(|&a, &b| {
-                    for (k_i, &(_, descending)) in keys_spec.iter().enumerate() {
-                        match compare_managed_values(
-                            host.heap(),
-                            all_keys[a][k_i],
-                            all_keys[b][k_i],
-                        ) {
-                            Ok(Ordering::Equal) => {}
-                            Ok(ord) => {
-                                return if descending { ord.reverse() } else { ord };
-                            }
-                            Err(e) => {
-                                if cmp_err.is_none() {
-                                    cmp_err = Some(e);
-                                }
-                                return Ordering::Equal;
-                            }
-                        }
-                    }
-                    Ordering::Equal
-                });
-                if let Some(err) = cmp_err {
-                    return Err(err);
-                }
-
-                let sorted: Vec<ManagedValue> = indices.into_iter().map(|i| items[i]).collect();
-                let first = sorted.first().copied();
-                if let EnumeratorKind::LinqOperator(st) =
-                    host.heap_mut().enumerator_mut(enum_ref)?.1
-                    && let LinqEnumeratorState::OrderBy {
-                        buffer,
-                        index,
-                        current,
-                        done,
-                        ..
-                    } = st.as_mut()
-                {
-                    *buffer = Some(sorted);
-                    if let Some(f) = first {
-                        *index = 1;
-                        *current = f;
-                    } else {
-                        *done = true;
-                    }
-                }
-                Ok(StepProgress::Signal(LinqSignal::NextItem(first)))
+                let (next_key_idx, next_item_idx) = if item_idx + 1 < items.len() {
+                    (key_idx, item_idx + 1)
+                } else {
+                    (key_idx + 1, 0)
+                };
+                advance_orderby_key_eval(
+                    host,
+                    task,
+                    enum_ref,
+                    items,
+                    next_key_idx,
+                    next_item_idx,
+                    all_keys,
+                    &keys_spec,
+                )
             }
             _ => Err(ForgeError::runtime(
                 515,
@@ -3023,6 +3752,978 @@ fn handle_continuation(
                 "unexpected signal in ConcatSecondPull",
             )),
         },
+        LinqCont::ChunkPull {
+            enum_ref,
+            mut pending,
+        } => match signal {
+            LinqSignal::NextItem(Some(item)) => {
+                pending.push(item);
+                let (source_enum, size, elem_kind) = {
+                    let EnumeratorKind::LinqOperator(st) = host.heap().enumerator(enum_ref)?.1
+                    else {
+                        return Err(ForgeError::runtime(506, "expected Chunk enumerator"));
+                    };
+                    let LinqEnumeratorState::Chunk {
+                        source_enum,
+                        size,
+                        elem_kind,
+                        ..
+                    } = st.as_ref()
+                    else {
+                        return Err(ForgeError::runtime(506, "expected Chunk state"));
+                    };
+                    (*source_enum, *size, *elem_kind)
+                };
+                if pending.len() >= size {
+                    let arr_ref = host
+                        .heap_mut()
+                        .alloc_array_with_elements(elem_kind, pending)?;
+                    let mv = ManagedValue::Object(arr_ref);
+                    if let EnumeratorKind::LinqOperator(st) =
+                        host.heap_mut().enumerator_mut(enum_ref)?.1
+                        && let LinqEnumeratorState::Chunk { current, .. } = st.as_mut()
+                    {
+                        *current = mv;
+                    }
+                    Ok(StepProgress::Signal(LinqSignal::NextItem(Some(mv))))
+                } else {
+                    task.stack.push(LinqCont::ChunkPull { enum_ref, pending });
+                    Ok(StepProgress::Recurse(DriveStart::PullNext(source_enum)))
+                }
+            }
+            LinqSignal::NextItem(None) => {
+                let (source_enum, elem_kind) = {
+                    let EnumeratorKind::LinqOperator(st) =
+                        host.heap_mut().enumerator_mut(enum_ref)?.1
+                    else {
+                        return Err(ForgeError::runtime(506, "expected Chunk enumerator"));
+                    };
+                    let LinqEnumeratorState::Chunk {
+                        source_enum,
+                        elem_kind,
+                        done,
+                        ..
+                    } = st.as_mut()
+                    else {
+                        return Err(ForgeError::runtime(506, "expected Chunk state"));
+                    };
+                    *done = true;
+                    (*source_enum, *elem_kind)
+                };
+                if pending.is_empty() {
+                    task.stack.push(LinqCont::AfterDisposeYieldNone);
+                    Ok(StepProgress::Recurse(DriveStart::Dispose(source_enum)))
+                } else {
+                    let arr_ref = host
+                        .heap_mut()
+                        .alloc_array_with_elements(elem_kind, pending)?;
+                    let mv = ManagedValue::Object(arr_ref);
+                    if let EnumeratorKind::LinqOperator(st) =
+                        host.heap_mut().enumerator_mut(enum_ref)?.1
+                        && let LinqEnumeratorState::Chunk { current, .. } = st.as_mut()
+                    {
+                        *current = mv;
+                    }
+                    Ok(StepProgress::Signal(LinqSignal::NextItem(Some(mv))))
+                }
+            }
+            _ => Err(ForgeError::runtime(515, "unexpected signal in ChunkPull")),
+        },
+        LinqCont::DistinctByPull { enum_ref } => match signal {
+            LinqSignal::NextItem(Some(item)) => {
+                let key_selector = {
+                    let EnumeratorKind::LinqOperator(st) = host.heap().enumerator(enum_ref)?.1
+                    else {
+                        return Err(ForgeError::runtime(506, "expected DistinctBy enumerator"));
+                    };
+                    let LinqEnumeratorState::DistinctBy { key_selector, .. } = st.as_ref() else {
+                        return Err(ForgeError::runtime(506, "expected DistinctBy state"));
+                    };
+                    *key_selector
+                };
+                task.stack
+                    .push(LinqCont::DistinctByKeyCheck { enum_ref, item });
+                let owned_task = core::mem::replace(task, LinqTask { stack: Vec::new() });
+                Ok(StepProgress::Action(LinqAction::InvokeDelegate {
+                    delegate_ref: key_selector,
+                    args: vec![Value::from_managed(item)],
+                    task: owned_task,
+                }))
+            }
+            LinqSignal::NextItem(None) => {
+                let source_enum = {
+                    let EnumeratorKind::LinqOperator(st) =
+                        host.heap_mut().enumerator_mut(enum_ref)?.1
+                    else {
+                        return Err(ForgeError::runtime(506, "expected DistinctBy enumerator"));
+                    };
+                    let LinqEnumeratorState::DistinctBy {
+                        source_enum, done, ..
+                    } = st.as_mut()
+                    else {
+                        return Err(ForgeError::runtime(506, "expected DistinctBy state"));
+                    };
+                    *done = true;
+                    *source_enum
+                };
+                task.stack.push(LinqCont::AfterDisposeYieldNone);
+                Ok(StepProgress::Recurse(DriveStart::Dispose(source_enum)))
+            }
+            _ => Err(ForgeError::runtime(
+                515,
+                "unexpected signal in DistinctByPull",
+            )),
+        },
+        LinqCont::DistinctByKeyCheck { enum_ref, item } => match signal {
+            LinqSignal::CallReturn(opt) => {
+                let key = opt.map_or(ManagedValue::Null, value_to_managed_generic);
+                let (already_seen, source_enum) = {
+                    let EnumeratorKind::LinqOperator(st) = host.heap().enumerator(enum_ref)?.1
+                    else {
+                        return Err(ForgeError::runtime(506, "expected DistinctBy enumerator"));
+                    };
+                    let LinqEnumeratorState::DistinctBy {
+                        source_enum,
+                        comparer,
+                        seen_keys,
+                        ..
+                    } = st.as_ref()
+                    else {
+                        return Err(ForgeError::runtime(506, "expected DistinctBy state"));
+                    };
+                    let found = seen_keys.iter().any(|&ek| {
+                        managed_values_equal_with_comparer(
+                            host.heap(),
+                            host.types(),
+                            *comparer,
+                            ek,
+                            key,
+                        )
+                    });
+                    (found, *source_enum)
+                };
+                if already_seen {
+                    task.stack.push(LinqCont::DistinctByPull { enum_ref });
+                    Ok(StepProgress::Recurse(DriveStart::PullNext(source_enum)))
+                } else {
+                    if let EnumeratorKind::LinqOperator(st) =
+                        host.heap_mut().enumerator_mut(enum_ref)?.1
+                        && let LinqEnumeratorState::DistinctBy {
+                            seen_keys, current, ..
+                        } = st.as_mut()
+                    {
+                        seen_keys.push(key);
+                        *current = item;
+                    }
+                    Ok(StepProgress::Signal(LinqSignal::NextItem(Some(item))))
+                }
+            }
+            _ => Err(ForgeError::runtime(
+                515,
+                "unexpected signal in DistinctByKeyCheck",
+            )),
+        },
+        LinqCont::ExceptByMaterialized { enum_ref } => match signal {
+            LinqSignal::Materialized(second_keys) => {
+                let first_seq = {
+                    let EnumeratorKind::LinqOperator(st) =
+                        host.heap_mut().enumerator_mut(enum_ref)?.1
+                    else {
+                        return Err(ForgeError::runtime(506, "expected ExceptBy enumerator"));
+                    };
+                    let LinqEnumeratorState::ExceptBy {
+                        first,
+                        excluded_keys,
+                        ..
+                    } = st.as_mut()
+                    else {
+                        return Err(ForgeError::runtime(506, "expected ExceptBy state"));
+                    };
+                    *excluded_keys = Some(second_keys);
+                    *first
+                };
+                task.stack.push(LinqCont::ExceptByOpenFirst { enum_ref });
+                Ok(StepProgress::Recurse(DriveStart::GetEnumerator(first_seq)))
+            }
+            _ => Err(ForgeError::runtime(
+                515,
+                "unexpected signal in ExceptByMaterialized",
+            )),
+        },
+        LinqCont::ExceptByOpenFirst { enum_ref } => {
+            let fe = expect_enum_ref_from_signal(signal)?;
+            if let EnumeratorKind::LinqOperator(st) = host.heap_mut().enumerator_mut(enum_ref)?.1
+                && let LinqEnumeratorState::ExceptBy { first_enum, .. } = st.as_mut()
+            {
+                *first_enum = Some(fe);
+            }
+            task.stack.push(LinqCont::ExceptByPull { enum_ref });
+            Ok(StepProgress::Recurse(DriveStart::PullNext(fe)))
+        }
+        LinqCont::ExceptByPull { enum_ref } => match signal {
+            LinqSignal::NextItem(Some(item)) => {
+                let key_selector = {
+                    let EnumeratorKind::LinqOperator(st) = host.heap().enumerator(enum_ref)?.1
+                    else {
+                        return Err(ForgeError::runtime(506, "expected ExceptBy enumerator"));
+                    };
+                    let LinqEnumeratorState::ExceptBy { key_selector, .. } = st.as_ref() else {
+                        return Err(ForgeError::runtime(506, "expected ExceptBy state"));
+                    };
+                    *key_selector
+                };
+                task.stack
+                    .push(LinqCont::ExceptByKeyCheck { enum_ref, item });
+                let owned_task = core::mem::replace(task, LinqTask { stack: Vec::new() });
+                Ok(StepProgress::Action(LinqAction::InvokeDelegate {
+                    delegate_ref: key_selector,
+                    args: vec![Value::from_managed(item)],
+                    task: owned_task,
+                }))
+            }
+            LinqSignal::NextItem(None) => {
+                let fe_opt = {
+                    let EnumeratorKind::LinqOperator(st) =
+                        host.heap_mut().enumerator_mut(enum_ref)?.1
+                    else {
+                        return Err(ForgeError::runtime(506, "expected ExceptBy enumerator"));
+                    };
+                    let LinqEnumeratorState::ExceptBy {
+                        first_enum, done, ..
+                    } = st.as_mut()
+                    else {
+                        return Err(ForgeError::runtime(506, "expected ExceptBy state"));
+                    };
+                    *done = true;
+                    first_enum.take()
+                };
+                if let Some(fe) = fe_opt {
+                    task.stack.push(LinqCont::AfterDisposeYieldNone);
+                    Ok(StepProgress::Recurse(DriveStart::Dispose(fe)))
+                } else {
+                    Ok(StepProgress::Signal(LinqSignal::NextItem(None)))
+                }
+            }
+            _ => Err(ForgeError::runtime(
+                515,
+                "unexpected signal in ExceptByPull",
+            )),
+        },
+        LinqCont::ExceptByKeyCheck { enum_ref, item } => match signal {
+            LinqSignal::CallReturn(opt) => {
+                let key = opt.map_or(ManagedValue::Null, value_to_managed_generic);
+                let (excluded, fe_opt) = {
+                    let EnumeratorKind::LinqOperator(st) = host.heap().enumerator(enum_ref)?.1
+                    else {
+                        return Err(ForgeError::runtime(506, "expected ExceptBy enumerator"));
+                    };
+                    let LinqEnumeratorState::ExceptBy {
+                        first_enum,
+                        comparer,
+                        excluded_keys,
+                        ..
+                    } = st.as_ref()
+                    else {
+                        return Err(ForgeError::runtime(506, "expected ExceptBy state"));
+                    };
+                    let found = excluded_keys.as_deref().unwrap_or(&[]).iter().any(|&ek| {
+                        managed_values_equal_with_comparer(
+                            host.heap(),
+                            host.types(),
+                            *comparer,
+                            ek,
+                            key,
+                        )
+                    });
+                    (found, *first_enum)
+                };
+                if excluded {
+                    if let Some(fe) = fe_opt {
+                        task.stack.push(LinqCont::ExceptByPull { enum_ref });
+                        Ok(StepProgress::Recurse(DriveStart::PullNext(fe)))
+                    } else {
+                        Ok(StepProgress::Signal(LinqSignal::NextItem(None)))
+                    }
+                } else {
+                    if let EnumeratorKind::LinqOperator(st) =
+                        host.heap_mut().enumerator_mut(enum_ref)?.1
+                        && let LinqEnumeratorState::ExceptBy {
+                            excluded_keys,
+                            current,
+                            ..
+                        } = st.as_mut()
+                    {
+                        if let Some(keys) = excluded_keys {
+                            keys.push(key);
+                        }
+                        *current = item;
+                    }
+                    Ok(StepProgress::Signal(LinqSignal::NextItem(Some(item))))
+                }
+            }
+            _ => Err(ForgeError::runtime(
+                515,
+                "unexpected signal in ExceptByKeyCheck",
+            )),
+        },
+        LinqCont::IntersectByMaterialized { enum_ref } => match signal {
+            LinqSignal::Materialized(second_keys) => {
+                let (comparer, first_seq) = {
+                    let EnumeratorKind::LinqOperator(st) = host.heap().enumerator(enum_ref)?.1
+                    else {
+                        return Err(ForgeError::runtime(506, "expected IntersectBy enumerator"));
+                    };
+                    let LinqEnumeratorState::IntersectBy {
+                        first, comparer, ..
+                    } = st.as_ref()
+                    else {
+                        return Err(ForgeError::runtime(506, "expected IntersectBy state"));
+                    };
+                    (*comparer, *first)
+                };
+                let mut dedup: Vec<ManagedValue> = Vec::with_capacity(second_keys.len());
+                {
+                    let heap = host.heap();
+                    let types = host.types();
+                    for k in second_keys {
+                        if !dedup.iter().any(|&ek| {
+                            managed_values_equal_with_comparer(heap, types, comparer, ek, k)
+                        }) {
+                            dedup.push(k);
+                        }
+                    }
+                }
+                if let EnumeratorKind::LinqOperator(st) =
+                    host.heap_mut().enumerator_mut(enum_ref)?.1
+                    && let LinqEnumeratorState::IntersectBy { allowed_keys, .. } = st.as_mut()
+                {
+                    *allowed_keys = Some(dedup);
+                }
+                task.stack.push(LinqCont::IntersectByOpenFirst { enum_ref });
+                Ok(StepProgress::Recurse(DriveStart::GetEnumerator(first_seq)))
+            }
+            _ => Err(ForgeError::runtime(
+                515,
+                "unexpected signal in IntersectByMaterialized",
+            )),
+        },
+        LinqCont::IntersectByOpenFirst { enum_ref } => {
+            let fe = expect_enum_ref_from_signal(signal)?;
+            if let EnumeratorKind::LinqOperator(st) = host.heap_mut().enumerator_mut(enum_ref)?.1
+                && let LinqEnumeratorState::IntersectBy { first_enum, .. } = st.as_mut()
+            {
+                *first_enum = Some(fe);
+            }
+            task.stack.push(LinqCont::IntersectByPull { enum_ref });
+            Ok(StepProgress::Recurse(DriveStart::PullNext(fe)))
+        }
+        LinqCont::IntersectByPull { enum_ref } => match signal {
+            LinqSignal::NextItem(Some(item)) => {
+                let key_selector = {
+                    let EnumeratorKind::LinqOperator(st) = host.heap().enumerator(enum_ref)?.1
+                    else {
+                        return Err(ForgeError::runtime(506, "expected IntersectBy enumerator"));
+                    };
+                    let LinqEnumeratorState::IntersectBy { key_selector, .. } = st.as_ref() else {
+                        return Err(ForgeError::runtime(506, "expected IntersectBy state"));
+                    };
+                    *key_selector
+                };
+                task.stack
+                    .push(LinqCont::IntersectByKeyCheck { enum_ref, item });
+                let owned_task = core::mem::replace(task, LinqTask { stack: Vec::new() });
+                Ok(StepProgress::Action(LinqAction::InvokeDelegate {
+                    delegate_ref: key_selector,
+                    args: vec![Value::from_managed(item)],
+                    task: owned_task,
+                }))
+            }
+            LinqSignal::NextItem(None) => {
+                let fe_opt = {
+                    let EnumeratorKind::LinqOperator(st) =
+                        host.heap_mut().enumerator_mut(enum_ref)?.1
+                    else {
+                        return Err(ForgeError::runtime(506, "expected IntersectBy enumerator"));
+                    };
+                    let LinqEnumeratorState::IntersectBy {
+                        first_enum, done, ..
+                    } = st.as_mut()
+                    else {
+                        return Err(ForgeError::runtime(506, "expected IntersectBy state"));
+                    };
+                    *done = true;
+                    first_enum.take()
+                };
+                if let Some(fe) = fe_opt {
+                    task.stack.push(LinqCont::AfterDisposeYieldNone);
+                    Ok(StepProgress::Recurse(DriveStart::Dispose(fe)))
+                } else {
+                    Ok(StepProgress::Signal(LinqSignal::NextItem(None)))
+                }
+            }
+            _ => Err(ForgeError::runtime(
+                515,
+                "unexpected signal in IntersectByPull",
+            )),
+        },
+        LinqCont::IntersectByKeyCheck { enum_ref, item } => match signal {
+            LinqSignal::CallReturn(opt) => {
+                let key = opt.map_or(ManagedValue::Null, value_to_managed_generic);
+                let (match_pos, fe_opt) = {
+                    let EnumeratorKind::LinqOperator(st) = host.heap().enumerator(enum_ref)?.1
+                    else {
+                        return Err(ForgeError::runtime(506, "expected IntersectBy enumerator"));
+                    };
+                    let LinqEnumeratorState::IntersectBy {
+                        first_enum,
+                        comparer,
+                        allowed_keys,
+                        ..
+                    } = st.as_ref()
+                    else {
+                        return Err(ForgeError::runtime(506, "expected IntersectBy state"));
+                    };
+                    let pos = allowed_keys
+                        .as_deref()
+                        .unwrap_or(&[])
+                        .iter()
+                        .position(|&ek| {
+                            managed_values_equal_with_comparer(
+                                host.heap(),
+                                host.types(),
+                                *comparer,
+                                ek,
+                                key,
+                            )
+                        });
+                    (pos, *first_enum)
+                };
+                if let Some(pos) = match_pos {
+                    if let EnumeratorKind::LinqOperator(st) =
+                        host.heap_mut().enumerator_mut(enum_ref)?.1
+                        && let LinqEnumeratorState::IntersectBy {
+                            allowed_keys,
+                            current,
+                            ..
+                        } = st.as_mut()
+                    {
+                        if let Some(keys) = allowed_keys {
+                            let _ = keys.remove(pos);
+                        }
+                        *current = item;
+                    }
+                    Ok(StepProgress::Signal(LinqSignal::NextItem(Some(item))))
+                } else if let Some(fe) = fe_opt {
+                    task.stack.push(LinqCont::IntersectByPull { enum_ref });
+                    Ok(StepProgress::Recurse(DriveStart::PullNext(fe)))
+                } else {
+                    Ok(StepProgress::Signal(LinqSignal::NextItem(None)))
+                }
+            }
+            _ => Err(ForgeError::runtime(
+                515,
+                "unexpected signal in IntersectByKeyCheck",
+            )),
+        },
+        LinqCont::CountByMaterialized { enum_ref } => match signal {
+            LinqSignal::Materialized(items) => {
+                if items.is_empty() {
+                    if let EnumeratorKind::LinqOperator(st) =
+                        host.heap_mut().enumerator_mut(enum_ref)?.1
+                        && let LinqEnumeratorState::CountBy { buffer, done, .. } = st.as_mut()
+                    {
+                        *buffer = Some(Vec::new());
+                        *done = true;
+                    }
+                    return Ok(StepProgress::Signal(LinqSignal::NextItem(None)));
+                }
+                let key_selector = {
+                    let EnumeratorKind::LinqOperator(st) = host.heap().enumerator(enum_ref)?.1
+                    else {
+                        return Err(ForgeError::runtime(506, "expected CountBy enumerator"));
+                    };
+                    let LinqEnumeratorState::CountBy { key_selector, .. } = st.as_ref() else {
+                        return Err(ForgeError::runtime(506, "expected CountBy state"));
+                    };
+                    *key_selector
+                };
+                let first_item = items[0];
+                task.stack.push(LinqCont::CountByEvalKey {
+                    enum_ref,
+                    items,
+                    item_idx: 0,
+                    counts: Vec::new(),
+                });
+                let owned_task = core::mem::replace(task, LinqTask { stack: Vec::new() });
+                Ok(StepProgress::Action(LinqAction::InvokeDelegate {
+                    delegate_ref: key_selector,
+                    args: vec![Value::from_managed(first_item)],
+                    task: owned_task,
+                }))
+            }
+            _ => Err(ForgeError::runtime(
+                515,
+                "unexpected signal in CountByMaterialized",
+            )),
+        },
+        LinqCont::CountByEvalKey {
+            enum_ref,
+            items,
+            item_idx,
+            mut counts,
+        } => match signal {
+            LinqSignal::CallReturn(opt) => {
+                let key = opt.map_or(ManagedValue::Null, value_to_managed_generic);
+                let (key_selector, comparer, kvp_type_id) = {
+                    let EnumeratorKind::LinqOperator(st) = host.heap().enumerator(enum_ref)?.1
+                    else {
+                        return Err(ForgeError::runtime(506, "expected CountBy enumerator"));
+                    };
+                    let LinqEnumeratorState::CountBy {
+                        key_selector,
+                        comparer,
+                        kvp_type_id,
+                        ..
+                    } = st.as_ref()
+                    else {
+                        return Err(ForgeError::runtime(506, "expected CountBy state"));
+                    };
+                    (*key_selector, *comparer, *kvp_type_id)
+                };
+                if let Some(pos) = counts.iter().position(|&(ek, _)| {
+                    managed_values_equal_with_comparer(host.heap(), host.types(), comparer, ek, key)
+                }) {
+                    let Some(next_cnt) = counts[pos].1.checked_add(1) else {
+                        return Ok(StepProgress::Action(LinqAction::Throw {
+                            kind: BuiltInExceptionKind::OverflowException,
+                            message: None,
+                        }));
+                    };
+                    counts[pos].1 = next_cnt;
+                } else {
+                    counts.push((key, 1));
+                }
+
+                let next_idx = item_idx + 1;
+                if next_idx < items.len() {
+                    let next_item = items[next_idx];
+                    task.stack.push(LinqCont::CountByEvalKey {
+                        enum_ref,
+                        items,
+                        item_idx: next_idx,
+                        counts,
+                    });
+                    let owned_task = core::mem::replace(task, LinqTask { stack: Vec::new() });
+                    return Ok(StepProgress::Action(LinqAction::InvokeDelegate {
+                        delegate_ref: key_selector,
+                        args: vec![Value::from_managed(next_item)],
+                        task: owned_task,
+                    }));
+                }
+
+                let first_opt = counts.first().copied();
+                let first_mv = if let Some((k, cnt)) = first_opt {
+                    let kvp_ref = host
+                        .heap_mut()
+                        .alloc_instance(kvp_type_id, vec![k, ManagedValue::I32(cnt)])?;
+                    Some(ManagedValue::Object(kvp_ref))
+                } else {
+                    None
+                };
+                if let EnumeratorKind::LinqOperator(st) =
+                    host.heap_mut().enumerator_mut(enum_ref)?.1
+                    && let LinqEnumeratorState::CountBy {
+                        buffer,
+                        index,
+                        current,
+                        done,
+                        ..
+                    } = st.as_mut()
+                {
+                    *buffer = Some(counts);
+                    if let Some(mv) = first_mv {
+                        *index = 1;
+                        *current = mv;
+                    } else {
+                        *done = true;
+                    }
+                }
+                Ok(StepProgress::Signal(LinqSignal::NextItem(first_mv)))
+            }
+            _ => Err(ForgeError::runtime(
+                515,
+                "unexpected signal in CountByEvalKey",
+            )),
+        },
+        LinqCont::AggregateByMaterialized { enum_ref } => match signal {
+            LinqSignal::Materialized(items) => {
+                if items.is_empty() {
+                    if let EnumeratorKind::LinqOperator(st) =
+                        host.heap_mut().enumerator_mut(enum_ref)?.1
+                        && let LinqEnumeratorState::AggregateBy { buffer, done, .. } = st.as_mut()
+                    {
+                        *buffer = Some(Vec::new());
+                        *done = true;
+                    }
+                    return Ok(StepProgress::Signal(LinqSignal::NextItem(None)));
+                }
+                let key_selector = {
+                    let EnumeratorKind::LinqOperator(st) = host.heap().enumerator(enum_ref)?.1
+                    else {
+                        return Err(ForgeError::runtime(506, "expected AggregateBy enumerator"));
+                    };
+                    let LinqEnumeratorState::AggregateBy { key_selector, .. } = st.as_ref() else {
+                        return Err(ForgeError::runtime(506, "expected AggregateBy state"));
+                    };
+                    *key_selector
+                };
+                let first_item = items[0];
+                task.stack.push(LinqCont::AggregateByEvalKey {
+                    enum_ref,
+                    items,
+                    item_idx: 0,
+                    groups: Vec::new(),
+                });
+                let owned_task = core::mem::replace(task, LinqTask { stack: Vec::new() });
+                Ok(StepProgress::Action(LinqAction::InvokeDelegate {
+                    delegate_ref: key_selector,
+                    args: vec![Value::from_managed(first_item)],
+                    task: owned_task,
+                }))
+            }
+            _ => Err(ForgeError::runtime(
+                515,
+                "unexpected signal in AggregateByMaterialized",
+            )),
+        },
+        LinqCont::AggregateByEvalKey {
+            enum_ref,
+            items,
+            item_idx,
+            groups,
+        } => match signal {
+            LinqSignal::CallReturn(opt) => {
+                let key = opt.map_or(ManagedValue::Null, value_to_managed_generic);
+                let (seed_value, seed_selector, func, comparer) = {
+                    let EnumeratorKind::LinqOperator(st) = host.heap().enumerator(enum_ref)?.1
+                    else {
+                        return Err(ForgeError::runtime(506, "expected AggregateBy enumerator"));
+                    };
+                    let LinqEnumeratorState::AggregateBy {
+                        seed_value,
+                        seed_selector,
+                        func,
+                        comparer,
+                        ..
+                    } = st.as_ref()
+                    else {
+                        return Err(ForgeError::runtime(506, "expected AggregateBy state"));
+                    };
+                    (*seed_value, *seed_selector, *func, *comparer)
+                };
+                let existing_idx = groups.iter().position(|&(ek, _)| {
+                    managed_values_equal_with_comparer(host.heap(), host.types(), comparer, ek, key)
+                });
+                let cur_item = items[item_idx];
+                if let Some(pos) = existing_idx {
+                    let cur_acc = groups[pos].1;
+                    task.stack.push(LinqCont::AggregateByEvalFunc {
+                        enum_ref,
+                        items,
+                        item_idx,
+                        key,
+                        existing_idx: Some(pos),
+                        groups,
+                    });
+                    let owned_task = core::mem::replace(task, LinqTask { stack: Vec::new() });
+                    Ok(StepProgress::Action(LinqAction::InvokeDelegate {
+                        delegate_ref: func,
+                        args: vec![Value::from_managed(cur_acc), Value::from_managed(cur_item)],
+                        task: owned_task,
+                    }))
+                } else if let Some(seed_sel) = seed_selector {
+                    task.stack.push(LinqCont::AggregateByEvalSeed {
+                        enum_ref,
+                        items,
+                        item_idx,
+                        key,
+                        groups,
+                    });
+                    let owned_task = core::mem::replace(task, LinqTask { stack: Vec::new() });
+                    Ok(StepProgress::Action(LinqAction::InvokeDelegate {
+                        delegate_ref: seed_sel,
+                        args: vec![Value::from_managed(key)],
+                        task: owned_task,
+                    }))
+                } else {
+                    task.stack.push(LinqCont::AggregateByEvalFunc {
+                        enum_ref,
+                        items,
+                        item_idx,
+                        key,
+                        existing_idx: None,
+                        groups,
+                    });
+                    let owned_task = core::mem::replace(task, LinqTask { stack: Vec::new() });
+                    Ok(StepProgress::Action(LinqAction::InvokeDelegate {
+                        delegate_ref: func,
+                        args: vec![
+                            Value::from_managed(seed_value),
+                            Value::from_managed(cur_item),
+                        ],
+                        task: owned_task,
+                    }))
+                }
+            }
+            _ => Err(ForgeError::runtime(
+                515,
+                "unexpected signal in AggregateByEvalKey",
+            )),
+        },
+        LinqCont::AggregateByEvalSeed {
+            enum_ref,
+            items,
+            item_idx,
+            key,
+            groups,
+        } => match signal {
+            LinqSignal::CallReturn(opt) => {
+                let init_acc = opt.map_or(ManagedValue::Null, value_to_managed_generic);
+                let func = {
+                    let EnumeratorKind::LinqOperator(st) = host.heap().enumerator(enum_ref)?.1
+                    else {
+                        return Err(ForgeError::runtime(506, "expected AggregateBy enumerator"));
+                    };
+                    let LinqEnumeratorState::AggregateBy { func, .. } = st.as_ref() else {
+                        return Err(ForgeError::runtime(506, "expected AggregateBy state"));
+                    };
+                    *func
+                };
+                let cur_item = items[item_idx];
+                task.stack.push(LinqCont::AggregateByEvalFunc {
+                    enum_ref,
+                    items,
+                    item_idx,
+                    key,
+                    existing_idx: None,
+                    groups,
+                });
+                let owned_task = core::mem::replace(task, LinqTask { stack: Vec::new() });
+                Ok(StepProgress::Action(LinqAction::InvokeDelegate {
+                    delegate_ref: func,
+                    args: vec![Value::from_managed(init_acc), Value::from_managed(cur_item)],
+                    task: owned_task,
+                }))
+            }
+            _ => Err(ForgeError::runtime(
+                515,
+                "unexpected signal in AggregateByEvalSeed",
+            )),
+        },
+        LinqCont::AggregateByEvalFunc {
+            enum_ref,
+            items,
+            item_idx,
+            key,
+            existing_idx,
+            mut groups,
+        } => match signal {
+            LinqSignal::CallReturn(opt) => {
+                let new_acc = opt.map_or(ManagedValue::Null, value_to_managed_generic);
+                if let Some(pos) = existing_idx {
+                    groups[pos].1 = new_acc;
+                } else {
+                    groups.push((key, new_acc));
+                }
+                let (key_selector, kvp_type_id) = {
+                    let EnumeratorKind::LinqOperator(st) = host.heap().enumerator(enum_ref)?.1
+                    else {
+                        return Err(ForgeError::runtime(506, "expected AggregateBy enumerator"));
+                    };
+                    let LinqEnumeratorState::AggregateBy {
+                        key_selector,
+                        kvp_type_id,
+                        ..
+                    } = st.as_ref()
+                    else {
+                        return Err(ForgeError::runtime(506, "expected AggregateBy state"));
+                    };
+                    (*key_selector, *kvp_type_id)
+                };
+                let next_idx = item_idx + 1;
+                if next_idx < items.len() {
+                    let next_item = items[next_idx];
+                    task.stack.push(LinqCont::AggregateByEvalKey {
+                        enum_ref,
+                        items,
+                        item_idx: next_idx,
+                        groups,
+                    });
+                    let owned_task = core::mem::replace(task, LinqTask { stack: Vec::new() });
+                    return Ok(StepProgress::Action(LinqAction::InvokeDelegate {
+                        delegate_ref: key_selector,
+                        args: vec![Value::from_managed(next_item)],
+                        task: owned_task,
+                    }));
+                }
+
+                let first_opt = groups.first().copied();
+                let first_mv = if let Some((k, acc)) = first_opt {
+                    let kvp_ref = host.heap_mut().alloc_instance(kvp_type_id, vec![k, acc])?;
+                    Some(ManagedValue::Object(kvp_ref))
+                } else {
+                    None
+                };
+                if let EnumeratorKind::LinqOperator(st) =
+                    host.heap_mut().enumerator_mut(enum_ref)?.1
+                    && let LinqEnumeratorState::AggregateBy {
+                        buffer,
+                        index,
+                        current,
+                        done,
+                        ..
+                    } = st.as_mut()
+                {
+                    *buffer = Some(groups);
+                    if let Some(mv) = first_mv {
+                        *index = 1;
+                        *current = mv;
+                    } else {
+                        *done = true;
+                    }
+                }
+                Ok(StepProgress::Signal(LinqSignal::NextItem(first_mv)))
+            }
+            _ => Err(ForgeError::runtime(
+                515,
+                "unexpected signal in AggregateByEvalFunc",
+            )),
+        },
+        LinqCont::IndexPull { enum_ref } => match signal {
+            LinqSignal::NextItem(Some(item)) => {
+                let (tuple_type_id, cur_idx) = {
+                    let EnumeratorKind::LinqOperator(st) = host.heap().enumerator(enum_ref)?.1
+                    else {
+                        return Err(ForgeError::runtime(506, "expected Index enumerator"));
+                    };
+                    let LinqEnumeratorState::Index {
+                        tuple_type_id,
+                        next_index,
+                        ..
+                    } = st.as_ref()
+                    else {
+                        return Err(ForgeError::runtime(506, "expected Index state"));
+                    };
+                    (*tuple_type_id, *next_index)
+                };
+                let Some(next_after) = cur_idx.checked_add(1) else {
+                    return Ok(StepProgress::Action(LinqAction::Throw {
+                        kind: BuiltInExceptionKind::OverflowException,
+                        message: None,
+                    }));
+                };
+                let tuple_ref = host
+                    .heap_mut()
+                    .alloc_instance(tuple_type_id, vec![ManagedValue::I32(cur_idx), item])?;
+                let mv = ManagedValue::Object(tuple_ref);
+                if let EnumeratorKind::LinqOperator(st) =
+                    host.heap_mut().enumerator_mut(enum_ref)?.1
+                    && let LinqEnumeratorState::Index {
+                        next_index,
+                        current,
+                        ..
+                    } = st.as_mut()
+                {
+                    *next_index = next_after;
+                    *current = mv;
+                }
+                Ok(StepProgress::Signal(LinqSignal::NextItem(Some(mv))))
+            }
+            LinqSignal::NextItem(None) => {
+                let source_enum = {
+                    let EnumeratorKind::LinqOperator(st) =
+                        host.heap_mut().enumerator_mut(enum_ref)?.1
+                    else {
+                        return Err(ForgeError::runtime(506, "expected Index enumerator"));
+                    };
+                    let LinqEnumeratorState::Index {
+                        source_enum, done, ..
+                    } = st.as_mut()
+                    else {
+                        return Err(ForgeError::runtime(506, "expected Index state"));
+                    };
+                    *done = true;
+                    *source_enum
+                };
+                task.stack.push(LinqCont::AfterDisposeYieldNone);
+                Ok(StepProgress::Recurse(DriveStart::Dispose(source_enum)))
+            }
+            _ => Err(ForgeError::runtime(515, "unexpected signal in IndexPull")),
+        },
+        LinqCont::TakeRangeMaterialized { enum_ref } => match signal {
+            LinqSignal::Materialized(items) => {
+                let (sv, sfe, ev, efe) = {
+                    let EnumeratorKind::LinqOperator(st) = host.heap().enumerator(enum_ref)?.1
+                    else {
+                        return Err(ForgeError::runtime(506, "expected TakeRange enumerator"));
+                    };
+                    let LinqEnumeratorState::TakeRange {
+                        start_value,
+                        start_from_end,
+                        end_value,
+                        end_from_end,
+                        ..
+                    } = st.as_ref()
+                    else {
+                        return Err(ForgeError::runtime(506, "expected TakeRange state"));
+                    };
+                    (*start_value, *start_from_end, *end_value, *end_from_end)
+                };
+                let n = items.len();
+                let n_i64 = i64::try_from(n).unwrap_or(i64::MAX);
+                let start_i64 = if sfe {
+                    (n_i64 - i64::from(sv)).clamp(0, n_i64)
+                } else {
+                    i64::from(sv).clamp(0, n_i64)
+                };
+                let end_i64 = if efe {
+                    (n_i64 - i64::from(ev)).clamp(0, n_i64)
+                } else {
+                    i64::from(ev).clamp(0, n_i64)
+                };
+                let start = usize::try_from(start_i64).unwrap_or(0);
+                let end = usize::try_from(end_i64).unwrap_or(0);
+                let sliced = if start < end {
+                    items[start..end].to_vec()
+                } else {
+                    Vec::new()
+                };
+                let first = sliced.first().copied();
+                if let EnumeratorKind::LinqOperator(st) =
+                    host.heap_mut().enumerator_mut(enum_ref)?.1
+                    && let LinqEnumeratorState::TakeRange {
+                        buffer,
+                        index,
+                        current,
+                        done,
+                        ..
+                    } = st.as_mut()
+                {
+                    *buffer = Some(sliced);
+                    if let Some(f) = first {
+                        *index = 1;
+                        *current = f;
+                    } else {
+                        *done = true;
+                    }
+                }
+                Ok(StepProgress::Signal(LinqSignal::NextItem(first)))
+            }
+            _ => Err(ForgeError::runtime(
+                515,
+                "unexpected signal in TakeRangeMaterialized",
+            )),
+        },
 
         // --- Terminal operator continuations ---
         LinqCont::TerminalStart { state } => {
@@ -3079,7 +4780,7 @@ fn handle_continuation(
                         Some(String::from("Value cannot be null. (Parameter 'key')")),
                     );
                 }
-                let (key_mv, elem_selector, is_dup) = match &state {
+                let (key_mv, elem_selector, is_dup, allow_overwrite) = match &state {
                     TerminalState::ToDictionary {
                         key_type,
                         elem_selector,
@@ -3105,11 +4806,20 @@ fn handle_continuation(
                                 k,
                             )
                         });
-                        (k, *elem_selector, dup)
+                        (k, *elem_selector, dup, false)
+                    }
+                    TerminalState::ToFrozenDictionary {
+                        key_type,
+                        elem_selector,
+                        ..
+                    } => {
+                        let k =
+                            coerce_managed_for_type(value_to_managed_generic(key_val), key_type)?;
+                        (k, *elem_selector, false, true)
                     }
                     _ => return Err(ForgeError::runtime(515, "expected ToDictionary state")),
                 };
-                if is_dup {
+                if is_dup && !allow_overwrite {
                     return dispose_and_throw(
                         task,
                         enum_ref,
@@ -3132,15 +4842,38 @@ fn handle_continuation(
                         task: owned_task,
                     }))
                 } else {
-                    if let TerminalState::ToDictionary {
-                        val_type, entries, ..
-                    }
-                    | TerminalState::ToImmutableDictionary {
-                        val_type, entries, ..
-                    } = &mut state
-                    {
-                        let v = coerce_managed_for_type(item, val_type)?;
-                        entries.push((key_mv, v));
+                    match &mut state {
+                        TerminalState::ToDictionary {
+                            val_type, entries, ..
+                        }
+                        | TerminalState::ToImmutableDictionary {
+                            val_type, entries, ..
+                        } => {
+                            let v = coerce_managed_for_type(item, val_type)?;
+                            entries.push((key_mv, v));
+                        }
+                        TerminalState::ToFrozenDictionary {
+                            val_type,
+                            comparer,
+                            entries,
+                            ..
+                        } => {
+                            let v = coerce_managed_for_type(item, val_type)?;
+                            if let Some(idx) = entries.iter().position(|&(ek, _)| {
+                                managed_values_equal_with_comparer(
+                                    host.heap(),
+                                    host.types(),
+                                    *comparer,
+                                    ek,
+                                    key_mv,
+                                )
+                            }) {
+                                entries[idx].1 = v;
+                            } else {
+                                entries.push((key_mv, v));
+                            }
+                        }
+                        _ => {}
                     }
                     task.stack.push(LinqCont::TerminalStep { state, enum_ref });
                     Ok(StepProgress::Recurse(DriveStart::PullNext(enum_ref)))
@@ -3158,15 +4891,38 @@ fn handle_continuation(
         } => match signal {
             LinqSignal::CallReturn(opt) => {
                 let raw_v = opt.map_or(ManagedValue::Null, value_to_managed_generic);
-                if let TerminalState::ToDictionary {
-                    val_type, entries, ..
-                }
-                | TerminalState::ToImmutableDictionary {
-                    val_type, entries, ..
-                } = &mut state
-                {
-                    let v = coerce_managed_for_type(raw_v, val_type)?;
-                    entries.push((key, v));
+                match &mut state {
+                    TerminalState::ToDictionary {
+                        val_type, entries, ..
+                    }
+                    | TerminalState::ToImmutableDictionary {
+                        val_type, entries, ..
+                    } => {
+                        let v = coerce_managed_for_type(raw_v, val_type)?;
+                        entries.push((key, v));
+                    }
+                    TerminalState::ToFrozenDictionary {
+                        val_type,
+                        comparer,
+                        entries,
+                        ..
+                    } => {
+                        let v = coerce_managed_for_type(raw_v, val_type)?;
+                        if let Some(idx) = entries.iter().position(|&(ek, _)| {
+                            managed_values_equal_with_comparer(
+                                host.heap(),
+                                host.types(),
+                                *comparer,
+                                ek,
+                                key,
+                            )
+                        }) {
+                            entries[idx].1 = v;
+                        } else {
+                            entries.push((key, v));
+                        }
+                    }
+                    _ => {}
                 }
                 task.stack.push(LinqCont::TerminalStep { state, enum_ref });
                 Ok(StepProgress::Recurse(DriveStart::PullNext(enum_ref)))
@@ -3174,6 +4930,61 @@ fn handle_continuation(
             _ => Err(ForgeError::runtime(
                 515,
                 "unexpected signal in TerminalDictVal",
+            )),
+        },
+        LinqCont::TerminalMinMaxByKey {
+            mut state,
+            enum_ref,
+            item,
+        } => match signal {
+            LinqSignal::CallReturn(opt) => {
+                let key = opt.map_or(ManagedValue::Null, value_to_managed_generic);
+                if let TerminalState::MinMaxBy {
+                    is_max,
+                    comparer,
+                    best_item,
+                    best_key,
+                    ..
+                } = &mut state
+                {
+                    match (*best_item, *best_key) {
+                        (None, _) | (Some(_), None) => {
+                            *best_item = Some(item);
+                            *best_key = Some(key);
+                        }
+                        (Some(_), Some(ManagedValue::Null)) => {
+                            if key != ManagedValue::Null {
+                                *best_item = Some(item);
+                                *best_key = Some(key);
+                            }
+                        }
+                        (Some(_), Some(bk)) => {
+                            if key != ManagedValue::Null {
+                                let ord = compare_managed_values_with_comparer(
+                                    host.heap(),
+                                    *comparer,
+                                    key,
+                                    bk,
+                                )?;
+                                let replace = if *is_max {
+                                    ord == Ordering::Greater
+                                } else {
+                                    ord == Ordering::Less
+                                };
+                                if replace {
+                                    *best_item = Some(item);
+                                    *best_key = Some(key);
+                                }
+                            }
+                        }
+                    }
+                }
+                task.stack.push(LinqCont::TerminalStep { state, enum_ref });
+                Ok(StepProgress::Recurse(DriveStart::PullNext(enum_ref)))
+            }
+            _ => Err(ForgeError::runtime(
+                515,
+                "unexpected signal in TerminalMinMaxByKey",
             )),
         },
         LinqCont::TerminalAggregateAcc {
@@ -3223,6 +5034,93 @@ fn expect_enum_ref_from_signal(signal: LinqSignal) -> Result<GcRef> {
             format!("GetEnumerator() did not return an object reference: {other:?}"),
         )),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn advance_orderby_key_eval(
+    host: &mut dyn LinqDriverHost,
+    task: &mut LinqTask,
+    enum_ref: GcRef,
+    items: Vec<ManagedValue>,
+    mut key_idx: usize,
+    mut item_idx: usize,
+    mut all_keys: Vec<Vec<ManagedValue>>,
+    keys_spec: &[OrderKeySpec],
+) -> Result<StepProgress> {
+    while key_idx < keys_spec.len() {
+        if let Some(key_sel) = keys_spec[key_idx].selector {
+            let cur_item = items[item_idx];
+            task.stack.push(LinqCont::OrderByEvalKey {
+                enum_ref,
+                items,
+                key_idx,
+                item_idx,
+                all_keys,
+            });
+            let owned_task = core::mem::replace(task, LinqTask { stack: Vec::new() });
+            return Ok(StepProgress::Action(LinqAction::InvokeDelegate {
+                delegate_ref: key_sel,
+                args: vec![Value::from_managed(cur_item)],
+                task: owned_task,
+            }));
+        }
+        // Identity key (`Order()` / `OrderDescending()`): no delegate invocation needed!
+        for i in item_idx..items.len() {
+            all_keys[i].push(items[i]);
+        }
+        key_idx += 1;
+        item_idx = 0;
+    }
+
+    // All keys evaluated: perform guaranteed stable sort matching `.NET 10`!
+    let mut indices: Vec<usize> = (0..items.len()).collect();
+    let mut cmp_err: Option<ForgeError> = None;
+    indices.sort_by(|&a, &b| {
+        for (k_i, spec) in keys_spec.iter().enumerate() {
+            match compare_managed_values_with_comparer(
+                host.heap(),
+                spec.comparer,
+                all_keys[a][k_i],
+                all_keys[b][k_i],
+            ) {
+                Ok(Ordering::Equal) => {}
+                Ok(ord) => {
+                    return if spec.descending { ord.reverse() } else { ord };
+                }
+                Err(e) => {
+                    if cmp_err.is_none() {
+                        cmp_err = Some(e);
+                    }
+                    return Ordering::Equal;
+                }
+            }
+        }
+        Ordering::Equal
+    });
+    if let Some(err) = cmp_err {
+        return Err(err);
+    }
+
+    let sorted: Vec<ManagedValue> = indices.into_iter().map(|i| items[i]).collect();
+    let first = sorted.first().copied();
+    if let EnumeratorKind::LinqOperator(st) = host.heap_mut().enumerator_mut(enum_ref)?.1
+        && let LinqEnumeratorState::OrderBy {
+            buffer,
+            index,
+            current,
+            done,
+            ..
+        } = st.as_mut()
+    {
+        *buffer = Some(sorted);
+        if let Some(f) = first {
+            *index = 1;
+            *current = f;
+        } else {
+            *done = true;
+        }
+    }
+    Ok(StepProgress::Signal(LinqSignal::NextItem(first)))
 }
 
 fn dispose_and_return(task: &mut LinqTask, enum_ref: GcRef, result: Option<Value>) -> StepProgress {
@@ -3288,6 +5186,12 @@ fn handle_terminal_item(
         | TerminalState::SortedSetOp {
             elem_type, items, ..
         }
+        | TerminalState::ToFrozenSet {
+            elem_type, items, ..
+        }
+        | TerminalState::FrozenSetOp {
+            elem_type, items, ..
+        }
         | TerminalState::ToLinkedList {
             elem_type, items, ..
         }
@@ -3301,6 +5205,95 @@ fn handle_terminal_item(
         TerminalState::ToDictionary { key_selector, .. } => {
             let ks = *key_selector;
             task.stack.push(LinqCont::TerminalDictKey {
+                state,
+                enum_ref,
+                item,
+            });
+            let owned_task = core::mem::replace(task, LinqTask { stack: Vec::new() });
+            Ok(StepProgress::Action(LinqAction::InvokeDelegate {
+                delegate_ref: ks,
+                args: vec![Value::from_managed(item)],
+                task: owned_task,
+            }))
+        }
+        TerminalState::ToOrderedDictionary {
+            key_type,
+            val_type,
+            entries,
+            ..
+        } => {
+            let (raw_k, raw_v) = match item {
+                ManagedValue::Object(r) => {
+                    (host.heap().get_field(r, 0)?, host.heap().get_field(r, 1)?)
+                }
+                _ => {
+                    return Err(ForgeError::runtime(
+                        509,
+                        "OrderedDictionary<K, V>..ctor(IEnumerable<KVP>) expected KeyValuePair<K, V>",
+                    ));
+                }
+            };
+            let k = coerce_managed_for_type(raw_k, key_type)?;
+            let v = coerce_managed_for_type(raw_v, val_type)?;
+            entries.push((k, v));
+            task.stack.push(LinqCont::TerminalStep { state, enum_ref });
+            Ok(StepProgress::Recurse(DriveStart::PullNext(enum_ref)))
+        }
+        TerminalState::ToFrozenDictionary {
+            key_selector,
+            key_type,
+            val_type,
+            comparer,
+            entries,
+            ..
+        } => {
+            if let Some(ks) = *key_selector {
+                task.stack.push(LinqCont::TerminalDictKey {
+                    state,
+                    enum_ref,
+                    item,
+                });
+                let owned_task = core::mem::replace(task, LinqTask { stack: Vec::new() });
+                return Ok(StepProgress::Action(LinqAction::InvokeDelegate {
+                    delegate_ref: ks,
+                    args: vec![Value::from_managed(item)],
+                    task: owned_task,
+                }));
+            }
+            let (raw_k, raw_v) = match item {
+                ManagedValue::Object(r) => {
+                    (host.heap().get_field(r, 0)?, host.heap().get_field(r, 1)?)
+                }
+                _ => {
+                    return Err(ForgeError::runtime(
+                        509,
+                        "FrozenDictionary.ToFrozenDictionary expected KeyValuePair<K, V> elements",
+                    ));
+                }
+            };
+            if raw_k.is_null() {
+                return dispose_and_throw(
+                    task,
+                    enum_ref,
+                    BuiltInExceptionKind::ArgumentNullException,
+                    Some(String::from("Value cannot be null. (Parameter 'key')")),
+                );
+            }
+            let k = coerce_managed_for_type(raw_k, key_type)?;
+            let v = coerce_managed_for_type(raw_v, val_type)?;
+            if let Some(idx) = entries.iter().position(|&(ek, _)| {
+                managed_values_equal_with_comparer(host.heap(), host.types(), *comparer, ek, k)
+            }) {
+                entries[idx].1 = v;
+            } else {
+                entries.push((k, v));
+            }
+            task.stack.push(LinqCont::TerminalStep { state, enum_ref });
+            Ok(StepProgress::Recurse(DriveStart::PullNext(enum_ref)))
+        }
+        TerminalState::MinMaxBy { key_selector, .. } => {
+            let ks = *key_selector;
+            task.stack.push(LinqCont::TerminalMinMaxByKey {
                 state,
                 enum_ref,
                 item,
@@ -4031,6 +6024,102 @@ fn finish_terminal_on_end(
                 enum_ref,
                 Some(Value::ObjectRef(imm_ref)),
             ))
+        }
+        TerminalState::ToOrderedDictionary {
+            dict_type_id,
+            comparer,
+            entries,
+            ..
+        } => {
+            let dict_ref =
+                host.heap_mut()
+                    .alloc_ordered_dictionary(dict_type_id, entries.len(), comparer)?;
+            let (heap, types) = host.heap_mut_and_types();
+            if let Some((ex_kind, ex_msg)) =
+                populate_ordered_dictionary(heap, types, dict_ref, &entries)?
+            {
+                return dispose_and_throw(task, enum_ref, ex_kind, Some(String::from(ex_msg)));
+            }
+            Ok(dispose_and_return(
+                task,
+                enum_ref,
+                Some(Value::ObjectRef(dict_ref)),
+            ))
+        }
+        TerminalState::ToFrozenDictionary {
+            dict_type_id,
+            comparer,
+            entries,
+            ..
+        } => {
+            let dict_ref =
+                host.heap_mut()
+                    .alloc_frozen_dictionary(dict_type_id, comparer, entries)?;
+            Ok(dispose_and_return(
+                task,
+                enum_ref,
+                Some(Value::ObjectRef(dict_ref)),
+            ))
+        }
+        TerminalState::ToFrozenSet {
+            set_type_id,
+            elem_kind,
+            comparer,
+            items,
+            ..
+        } => {
+            let mut dedup: Vec<ManagedValue> = Vec::with_capacity(items.len());
+            {
+                let heap = host.heap();
+                let types = host.types();
+                for item in items {
+                    if !dedup.iter().any(|&existing| {
+                        managed_values_equal_with_comparer(heap, types, comparer, existing, item)
+                    }) {
+                        dedup.push(item);
+                    }
+                }
+            }
+            let set_ref =
+                host.heap_mut()
+                    .alloc_frozen_set(set_type_id, elem_kind, comparer, dedup)?;
+            Ok(dispose_and_return(
+                task,
+                enum_ref,
+                Some(Value::ObjectRef(set_ref)),
+            ))
+        }
+        TerminalState::FrozenSetOp {
+            set_ref, op, items, ..
+        } => {
+            let res = apply_frozen_set_bulk_op(host.heap(), host.types(), set_ref, op, &items)?;
+            Ok(dispose_and_return(
+                task,
+                enum_ref,
+                Some(Value::I32(i32::from(res))),
+            ))
+        }
+        TerminalState::MinMaxBy {
+            is_value_type,
+            best_item,
+            ..
+        } => {
+            if let Some(mv) = best_item {
+                Ok(dispose_and_return(
+                    task,
+                    enum_ref,
+                    Some(Value::from_managed(mv)),
+                ))
+            } else if is_value_type {
+                dispose_and_throw(
+                    task,
+                    enum_ref,
+                    BuiltInExceptionKind::InvalidOperationException,
+                    Some(String::from("Sequence contains no elements.")),
+                )
+            } else {
+                Ok(dispose_and_return(task, enum_ref, Some(Value::Null)))
+            }
         }
         TerminalState::ToImmutableDictionary {
             imm_dict_type_id,

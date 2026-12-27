@@ -10,8 +10,8 @@ use forge_foundation::{ForgeError, Result};
 use crate::types::{
     ArrayElementKind, ArrayStorage, CompressionModeKind, CompressionStreamKind, EncodingKind,
     EnumeratorKind, GcRef, HeapObject, JsonDomNode, LazyState, LinqEnumeratorState,
-    LinqSequenceKind, ManagedValue, MethodHandle, RandomStateKind, RegexGroupData, SpanBacking,
-    StreamWriterTarget, TaskState, TypeId, ZipArchiveModeKind,
+    LinqSequenceKind, ManagedValue, MethodHandle, RandomStateKind, RegexGroupData,
+    SearchValuesKind, SpanBacking, StreamWriterTarget, TaskState, TypeId, ZipArchiveModeKind,
 };
 
 /// Default maximum number of live objects allowed in [`GcHeap`].
@@ -3800,6 +3800,204 @@ impl GcHeap {
         }
     }
 
+    /// Allocates a managed `System.Collections.Generic.OrderedDictionary<TKey, TValue>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap allocation limit is exceeded.
+    pub fn alloc_ordered_dictionary(
+        &mut self,
+        type_id: TypeId,
+        capacity: usize,
+        comparer: Option<GcRef>,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::OrderedDictionary {
+            type_id,
+            comparer,
+            entries: Vec::with_capacity(capacity),
+        })
+    }
+
+    /// Returns `(type_id, comparer, count)` for the `OrderedDictionary<K, V>` referenced by `r`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or is not a
+    /// [`HeapObject::OrderedDictionary`].
+    pub fn ordered_dictionary_info(&self, r: GcRef) -> Result<(TypeId, Option<GcRef>, usize)> {
+        match self.get(r)? {
+            HeapObject::OrderedDictionary {
+                type_id,
+                comparer,
+                entries,
+            } => Ok((*type_id, *comparer, entries.len())),
+            other => Err(ForgeError::runtime(
+                506,
+                format!(
+                    "managed object {r} is not a System.Collections.Generic.OrderedDictionary<K, V>"
+                ),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Returns a shared slice of `(key, value)` entries for `OrderedDictionary<K, V>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or is not an
+    /// [`HeapObject::OrderedDictionary`].
+    pub fn ordered_dictionary_entries(&self, r: GcRef) -> Result<&[(ManagedValue, ManagedValue)]> {
+        match self.get(r)? {
+            HeapObject::OrderedDictionary { entries, .. } => Ok(entries),
+            other => Err(ForgeError::runtime(
+                506,
+                format!(
+                    "managed object {r} is not a System.Collections.Generic.OrderedDictionary<K, V>"
+                ),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Returns a mutable reference to `(key, value)` entries for `OrderedDictionary<K, V>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or is not an
+    /// [`HeapObject::OrderedDictionary`].
+    pub fn ordered_dictionary_entries_mut(
+        &mut self,
+        r: GcRef,
+    ) -> Result<&mut Vec<(ManagedValue, ManagedValue)>> {
+        match self.get_mut(r)? {
+            HeapObject::OrderedDictionary { entries, .. } => Ok(entries),
+            other => Err(ForgeError::runtime(
+                506,
+                format!(
+                    "managed object {r} is not a System.Collections.Generic.OrderedDictionary<K, V>"
+                ),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Allocates an immutable `System.Collections.Frozen.FrozenDictionary<TKey, TValue>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap allocation limit is exceeded.
+    pub fn alloc_frozen_dictionary(
+        &mut self,
+        type_id: TypeId,
+        comparer: Option<GcRef>,
+        entries: Vec<(ManagedValue, ManagedValue)>,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::FrozenDictionary {
+            type_id,
+            comparer,
+            entries,
+        })
+    }
+
+    /// Reads `(type_id, comparer, entries)` from a managed [`HeapObject::FrozenDictionary`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or not a [`HeapObject::FrozenDictionary`].
+    #[allow(clippy::type_complexity)]
+    pub fn frozen_dictionary_info(
+        &self,
+        r: GcRef,
+    ) -> Result<(TypeId, Option<GcRef>, &[(ManagedValue, ManagedValue)])> {
+        match self.get(r)? {
+            HeapObject::FrozenDictionary {
+                type_id,
+                comparer,
+                entries,
+            } => Ok((*type_id, *comparer, entries)),
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a FrozenDictionary<TKey, TValue>"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Allocates an immutable `System.Collections.Frozen.FrozenSet<T>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap allocation limit is exceeded.
+    pub fn alloc_frozen_set(
+        &mut self,
+        type_id: TypeId,
+        element_kind: ArrayElementKind,
+        comparer: Option<GcRef>,
+        items: Vec<ManagedValue>,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::FrozenSet {
+            type_id,
+            element_kind,
+            comparer,
+            items,
+        })
+    }
+
+    /// Reads `(type_id, element_kind, comparer, items)` from a managed [`HeapObject::FrozenSet`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or not a [`HeapObject::FrozenSet`].
+    #[allow(clippy::type_complexity)]
+    pub fn frozen_set_info(
+        &self,
+        r: GcRef,
+    ) -> Result<(TypeId, ArrayElementKind, Option<GcRef>, &[ManagedValue])> {
+        match self.get(r)? {
+            HeapObject::FrozenSet {
+                type_id,
+                element_kind,
+                comparer,
+                items,
+            } => Ok((*type_id, *element_kind, *comparer, items)),
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a FrozenSet<T>"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Allocates a pure-safe `System.Buffers.SearchValues<T>` lookup object.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap allocation limit is exceeded.
+    pub fn alloc_search_values(
+        &mut self,
+        type_id: TypeId,
+        kind: SearchValuesKind,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::SearchValues { type_id, kind })
+    }
+
+    /// Reads `(type_id, kind)` from a managed [`HeapObject::SearchValues`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or not a [`HeapObject::SearchValues`].
+    pub fn search_values_info(&self, r: GcRef) -> Result<(TypeId, &SearchValuesKind)> {
+        match self.get(r)? {
+            HeapObject::SearchValues { type_id, kind } => Ok((*type_id, kind)),
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a System.Buffers.SearchValues<T>"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
     /// Returns every outgoing [`GcRef`] directly referenced by the live object `r`
     /// (visiting all [`ManagedValue::Object`] entries in `Instance.fields` and
     /// `Array.elements`).
@@ -4003,7 +4201,8 @@ impl GcHeap {
             | HeapObject::DateOnly { .. }
             | HeapObject::TimeOnly { .. }
             | HeapObject::DateTimeOffset { .. }
-            | HeapObject::ParallelLoopResult { .. } => {}
+            | HeapObject::ParallelLoopResult { .. }
+            | HeapObject::SearchValues { .. } => {}
             HeapObject::ParallelOptions {
                 cancellation_token, ..
             } => {
@@ -4184,6 +4383,9 @@ impl GcHeap {
             }
             | HeapObject::SortedSet {
                 comparer, items, ..
+            }
+            | HeapObject::FrozenSet {
+                comparer, items, ..
             } => {
                 if let Some(cmp) = comparer {
                     out.push(*cmp);
@@ -4248,6 +4450,12 @@ impl GcHeap {
                 comparer, entries, ..
             }
             | HeapObject::SortedDictionary {
+                comparer, entries, ..
+            }
+            | HeapObject::OrderedDictionary {
+                comparer, entries, ..
+            }
+            | HeapObject::FrozenDictionary {
                 comparer, entries, ..
             }
             | HeapObject::ImmutableDictionary {
@@ -4416,6 +4624,16 @@ impl GcHeap {
                         source_enum,
                         current,
                         ..
+                    }
+                    | LinqEnumeratorState::Chunk {
+                        source_enum,
+                        current,
+                        ..
+                    }
+                    | LinqEnumeratorState::Index {
+                        source_enum,
+                        current,
+                        ..
                     } => {
                         out.push(*source_enum);
                         if let ManagedValue::Object(c) = current {
@@ -4447,6 +4665,12 @@ impl GcHeap {
                         buffer,
                         current,
                         ..
+                    }
+                    | LinqEnumeratorState::TakeRange {
+                        source,
+                        buffer,
+                        current,
+                        ..
                     } => {
                         out.push(*source);
                         if let Some(buf) = buffer {
@@ -4468,8 +4692,13 @@ impl GcHeap {
                         ..
                     } => {
                         out.push(*source);
-                        for &(k_sel, _) in keys {
-                            out.push(k_sel);
+                        for spec in keys {
+                            if let Some(k_sel) = spec.selector {
+                                out.push(k_sel);
+                            }
+                            if let Some(cmp) = spec.comparer {
+                                out.push(cmp);
+                            }
                         }
                         if let Some(buf) = buffer {
                             for v in buf {
@@ -4495,6 +4724,129 @@ impl GcHeap {
                         out.push(*second_seq);
                         if let Some(se) = second_enum {
                             out.push(*se);
+                        }
+                        if let ManagedValue::Object(c) = current {
+                            out.push(*c);
+                        }
+                    }
+                    LinqEnumeratorState::DistinctBy {
+                        source_enum,
+                        key_selector,
+                        comparer,
+                        seen_keys,
+                        current,
+                        ..
+                    } => {
+                        out.push(*source_enum);
+                        out.push(*key_selector);
+                        if let Some(cmp) = comparer {
+                            out.push(*cmp);
+                        }
+                        for v in seen_keys {
+                            if let ManagedValue::Object(r) = v {
+                                out.push(*r);
+                            }
+                        }
+                        if let ManagedValue::Object(c) = current {
+                            out.push(*c);
+                        }
+                    }
+                    LinqEnumeratorState::ExceptBy {
+                        first,
+                        first_enum,
+                        second,
+                        key_selector,
+                        comparer,
+                        excluded_keys: key_set,
+                        current,
+                        ..
+                    }
+                    | LinqEnumeratorState::IntersectBy {
+                        first,
+                        first_enum,
+                        second,
+                        key_selector,
+                        comparer,
+                        allowed_keys: key_set,
+                        current,
+                        ..
+                    } => {
+                        out.push(*first);
+                        if let Some(fe) = first_enum {
+                            out.push(*fe);
+                        }
+                        out.push(*second);
+                        out.push(*key_selector);
+                        if let Some(cmp) = comparer {
+                            out.push(*cmp);
+                        }
+                        if let Some(keys) = key_set {
+                            for v in keys {
+                                if let ManagedValue::Object(r) = v {
+                                    out.push(*r);
+                                }
+                            }
+                        }
+                        if let ManagedValue::Object(c) = current {
+                            out.push(*c);
+                        }
+                    }
+                    LinqEnumeratorState::CountBy {
+                        source,
+                        key_selector,
+                        comparer,
+                        buffer,
+                        current,
+                        ..
+                    } => {
+                        out.push(*source);
+                        out.push(*key_selector);
+                        if let Some(cmp) = comparer {
+                            out.push(*cmp);
+                        }
+                        if let Some(buf) = buffer {
+                            for (k, _) in buf {
+                                if let ManagedValue::Object(r) = k {
+                                    out.push(*r);
+                                }
+                            }
+                        }
+                        if let ManagedValue::Object(c) = current {
+                            out.push(*c);
+                        }
+                    }
+                    LinqEnumeratorState::AggregateBy {
+                        source,
+                        key_selector,
+                        seed_value,
+                        seed_selector,
+                        func,
+                        comparer,
+                        buffer,
+                        current,
+                        ..
+                    } => {
+                        out.push(*source);
+                        out.push(*key_selector);
+                        if let ManagedValue::Object(s) = seed_value {
+                            out.push(*s);
+                        }
+                        if let Some(ss) = seed_selector {
+                            out.push(*ss);
+                        }
+                        out.push(*func);
+                        if let Some(cmp) = comparer {
+                            out.push(*cmp);
+                        }
+                        if let Some(buf) = buffer {
+                            for (k, v) in buf {
+                                if let ManagedValue::Object(r) = k {
+                                    out.push(*r);
+                                }
+                                if let ManagedValue::Object(r) = v {
+                                    out.push(*r);
+                                }
+                            }
                         }
                         if let ManagedValue::Object(c) = current {
                             out.push(*c);
@@ -4534,7 +4886,10 @@ impl GcHeap {
                 }
                 LinqSequenceKind::Take { source, .. }
                 | LinqSequenceKind::Skip { source, .. }
-                | LinqSequenceKind::Reverse { source } => {
+                | LinqSequenceKind::Reverse { source }
+                | LinqSequenceKind::Chunk { source, .. }
+                | LinqSequenceKind::Index { source, .. }
+                | LinqSequenceKind::TakeRange { source, .. } => {
                     out.push(*source);
                 }
                 LinqSequenceKind::Distinct { source, comparer } => {
@@ -4543,10 +4898,73 @@ impl GcHeap {
                         out.push(*cmp);
                     }
                 }
+                LinqSequenceKind::DistinctBy {
+                    source,
+                    key_selector,
+                    comparer,
+                }
+                | LinqSequenceKind::CountBy {
+                    source,
+                    key_selector,
+                    comparer,
+                    ..
+                } => {
+                    out.push(*source);
+                    out.push(*key_selector);
+                    if let Some(cmp) = comparer {
+                        out.push(*cmp);
+                    }
+                }
+                LinqSequenceKind::ExceptBy {
+                    first,
+                    second,
+                    key_selector,
+                    comparer,
+                }
+                | LinqSequenceKind::IntersectBy {
+                    first,
+                    second,
+                    key_selector,
+                    comparer,
+                } => {
+                    out.push(*first);
+                    out.push(*second);
+                    out.push(*key_selector);
+                    if let Some(cmp) = comparer {
+                        out.push(*cmp);
+                    }
+                }
+                LinqSequenceKind::AggregateBy {
+                    source,
+                    key_selector,
+                    seed_value,
+                    seed_selector,
+                    func,
+                    comparer,
+                    ..
+                } => {
+                    out.push(*source);
+                    out.push(*key_selector);
+                    if let ManagedValue::Object(s) = seed_value {
+                        out.push(*s);
+                    }
+                    if let Some(ss) = seed_selector {
+                        out.push(*ss);
+                    }
+                    out.push(*func);
+                    if let Some(cmp) = comparer {
+                        out.push(*cmp);
+                    }
+                }
                 LinqSequenceKind::OrderBy { source, keys } => {
                     out.push(*source);
-                    for &(k_sel, _) in keys {
-                        out.push(k_sel);
+                    for spec in keys {
+                        if let Some(k_sel) = spec.selector {
+                            out.push(k_sel);
+                        }
+                        if let Some(cmp) = spec.comparer {
+                            out.push(cmp);
+                        }
                     }
                 }
                 LinqSequenceKind::Concat { first, second } => {
@@ -5906,6 +6324,111 @@ mod tests {
         }
 
         // Reclaiming all roots sweeps the entire cyclic graph down to 0 live objects.
+        let final_report = heap.collect(&[])?;
+        assert_eq!(final_report.live_after, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn phase27a_ordered_frozen_searchvalues_and_modern_linq_gc_tracing() -> Result<()> {
+        let mut heap = GcHeap::new(GcPolicy::default());
+
+        // 1. OrderedDictionary<string, string> with comparer + entries
+        let od_cmp =
+            heap.alloc_string_comparer(crate::types::StringComparerKind::OrdinalIgnoreCase)?;
+        let od_k = heap.alloc_string("alpha")?;
+        let od_v = heap.alloc_string("one")?;
+        let od = heap.alloc_ordered_dictionary(TypeId::ORDERED_DICTIONARY, 4, Some(od_cmp))?;
+        heap.ordered_dictionary_entries_mut(od)?
+            .push((ManagedValue::Object(od_k), ManagedValue::Object(od_v)));
+
+        // 2. FrozenDictionary<string, string> with comparer + entries
+        let fd_cmp = heap.alloc_string_comparer(crate::types::StringComparerKind::Ordinal)?;
+        let fd_k = heap.alloc_string("beta")?;
+        let fd_v = heap.alloc_string("two")?;
+        let fd = heap.alloc_frozen_dictionary(
+            TypeId::FROZEN_DICTIONARY,
+            Some(fd_cmp),
+            vec![(ManagedValue::Object(fd_k), ManagedValue::Object(fd_v))],
+        )?;
+
+        // 3. FrozenSet<string> with comparer + items
+        let set_cmp =
+            heap.alloc_string_comparer(crate::types::StringComparerKind::OrdinalIgnoreCase)?;
+        let set_item = heap.alloc_string("gamma")?;
+        let frozen_set = heap.alloc_frozen_set(
+            TypeId::FROZEN_SET,
+            ArrayElementKind::String,
+            Some(set_cmp),
+            vec![ManagedValue::Object(set_item)],
+        )?;
+
+        // 4. SearchValues<char> and SearchValues<byte>
+        let sv_chars = heap.alloc_search_values(
+            TypeId::SEARCH_VALUES_OF_T,
+            SearchValuesKind::from_utf16(&['a' as u16, 'e' as u16, 0x011F]),
+        )?;
+        let sv_bytes = heap.alloc_search_values(
+            TypeId::SEARCH_VALUES_OF_T,
+            SearchValuesKind::from_bytes(&[0x0A, 0x0D, 0xFF]),
+        )?;
+
+        // 5. Modern LINQ sequences (AggregateBy with seed + selector + comparer)
+        let linq_src = heap.alloc_list(TypeId::LIST, ArrayElementKind::String, 0)?;
+        let linq_ks =
+            heap.alloc_delegate(TypeId::DELEGATE, None, MethodHandle::from_raw(0x0600_0001))?;
+        let linq_fn =
+            heap.alloc_delegate(TypeId::DELEGATE, None, MethodHandle::from_raw(0x0600_0002))?;
+        let linq_seed = heap.alloc_string("seed-init")?;
+        let linq_cmp =
+            heap.alloc_string_comparer(crate::types::StringComparerKind::OrdinalIgnoreCase)?;
+        let linq_agg = heap.alloc_linq_sequence(
+            TypeId::LINQ_SEQUENCE,
+            LinqSequenceKind::AggregateBy {
+                source: linq_src,
+                key_selector: linq_ks,
+                seed_value: ManagedValue::Object(linq_seed),
+                seed_selector: None,
+                func: linq_fn,
+                comparer: Some(linq_cmp),
+                kvp_type_id: TypeId::KEY_VALUE_PAIR,
+            },
+        )?;
+
+        // Unreachable garbage objects that must be swept
+        let dead_sv = heap.alloc_search_values(
+            TypeId::SEARCH_VALUES_OF_T,
+            SearchValuesKind::from_bytes(&[1, 2, 3]),
+        )?;
+        let dead_str = heap.alloc_string("garbage")?;
+
+        let report = heap.collect(&[od, fd, frozen_set, sv_chars, sv_bytes, linq_agg])?;
+        assert_eq!(report.reclaimed_objects, 2);
+        assert!(!heap.is_live(dead_sv));
+        assert!(!heap.is_live(dead_str));
+
+        for live in [
+            od, od_cmp, od_k, od_v, fd, fd_cmp, fd_k, fd_v, frozen_set, set_cmp, set_item,
+            sv_chars, sv_bytes, linq_agg, linq_src, linq_ks, linq_fn, linq_seed, linq_cmp,
+        ] {
+            assert!(heap.is_live(live), "expected {live} to survive GC");
+        }
+
+        assert!(
+            heap.search_values_info(sv_chars)?
+                .1
+                .contains_char('a' as u16)
+        );
+        assert!(heap.search_values_info(sv_chars)?.1.contains_char(0x011F));
+        assert!(
+            !heap
+                .search_values_info(sv_chars)?
+                .1
+                .contains_char('z' as u16)
+        );
+        assert!(heap.search_values_info(sv_bytes)?.1.contains_byte(0xFF));
+        assert!(!heap.search_values_info(sv_bytes)?.1.contains_byte(0x00));
+
         let final_report = heap.collect(&[])?;
         assert_eq!(final_report.live_after, 0);
         Ok(())

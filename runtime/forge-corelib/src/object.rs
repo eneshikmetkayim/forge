@@ -342,7 +342,11 @@ pub fn default_object_to_string(ctx: &mut CoreLibContext<'_>, receiver: GcRef) -
         HeapObject::TaskCompletionSource { type_id, .. }
         | HeapObject::Channel { type_id, .. }
         | HeapObject::ChannelReader { type_id, .. }
-        | HeapObject::ChannelWriter { type_id, .. } => ctx
+        | HeapObject::ChannelWriter { type_id, .. }
+        | HeapObject::OrderedDictionary { type_id, .. }
+        | HeapObject::FrozenDictionary { type_id, .. }
+        | HeapObject::FrozenSet { type_id, .. }
+        | HeapObject::SearchValues { type_id, .. } => ctx
             .types
             .get(*type_id)
             .map_or("System.Object", |d| d.full_name.as_str())

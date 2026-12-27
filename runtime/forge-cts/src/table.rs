@@ -1911,7 +1911,12 @@ impl TypeTable {
             | TypeId::SORTED_DICTIONARY_KEY_COLLECTION
             | TypeId::SORTED_DICTIONARY_VALUE_COLLECTION
             | TypeId::SORTED_SET
-            | TypeId::LINKED_LIST => matches!(
+            | TypeId::LINKED_LIST
+            | TypeId::ORDERED_DICTIONARY
+            | TypeId::ORDERED_DICTIONARY_KEY_COLLECTION
+            | TypeId::ORDERED_DICTIONARY_VALUE_COLLECTION
+            | TypeId::FROZEN_DICTIONARY
+            | TypeId::FROZEN_SET => matches!(
                 target_def,
                 TypeId::IENUMERABLE
                     | TypeId::IENUMERABLE_OF_T
@@ -1941,6 +1946,11 @@ impl TypeTable {
             | TypeId::SORTED_DICTIONARY_VALUE_COLLECTION_ENUMERATOR
             | TypeId::SORTED_SET_ENUMERATOR
             | TypeId::LINKED_LIST_ENUMERATOR
+            | TypeId::ORDERED_DICTIONARY_ENUMERATOR
+            | TypeId::ORDERED_DICTIONARY_KEY_COLLECTION_ENUMERATOR
+            | TypeId::ORDERED_DICTIONARY_VALUE_COLLECTION_ENUMERATOR
+            | TypeId::FROZEN_DICTIONARY_ENUMERATOR
+            | TypeId::FROZEN_SET_ENUMERATOR
             | TypeId::CHAR_ENUMERATOR
             | TypeId::LINQ_ENUMERATOR => matches!(
                 target_def,
@@ -4661,6 +4671,118 @@ impl TypeTable {
                 Some(TypeId::OBJECT),
                 FieldLayout::new(),
             ),
+            make_builtin(
+                TypeId::ORDERED_DICTIONARY,
+                "System.Collections.Generic",
+                "OrderedDictionary`2",
+                0x0000_0001,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::ORDERED_DICTIONARY_ENUMERATOR,
+                "System.Collections.Generic",
+                "OrderedDictionary`2+Enumerator",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::ORDERED_DICTIONARY_KEY_COLLECTION,
+                "System.Collections.Generic",
+                "OrderedDictionary`2+KeyCollection",
+                0x0000_0001,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::ORDERED_DICTIONARY_KEY_COLLECTION_ENUMERATOR,
+                "System.Collections.Generic",
+                "OrderedDictionary`2+KeyCollection+Enumerator",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::ORDERED_DICTIONARY_VALUE_COLLECTION,
+                "System.Collections.Generic",
+                "OrderedDictionary`2+ValueCollection",
+                0x0000_0001,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::ORDERED_DICTIONARY_VALUE_COLLECTION_ENUMERATOR,
+                "System.Collections.Generic",
+                "OrderedDictionary`2+ValueCollection+Enumerator",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::FROZEN_DICTIONARY_STATIC,
+                "System.Collections.Frozen",
+                "FrozenDictionary",
+                0x0000_0181,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::FROZEN_DICTIONARY,
+                "System.Collections.Frozen",
+                "FrozenDictionary`2",
+                0x0000_0081,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::FROZEN_DICTIONARY_ENUMERATOR,
+                "System.Collections.Frozen",
+                "FrozenDictionary`2+Enumerator",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::FROZEN_SET_STATIC,
+                "System.Collections.Frozen",
+                "FrozenSet",
+                0x0000_0181,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::FROZEN_SET,
+                "System.Collections.Frozen",
+                "FrozenSet`1",
+                0x0000_0081,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::FROZEN_SET_ENUMERATOR,
+                "System.Collections.Frozen",
+                "FrozenSet`1+Enumerator",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::SEARCH_VALUES_STATIC,
+                "System.Buffers",
+                "SearchValues",
+                0x0000_0181,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::SEARCH_VALUES_OF_T,
+                "System.Buffers",
+                "SearchValues`1",
+                0x0000_0001,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
         ];
 
         for mut desc in builtins {
@@ -5053,6 +5175,34 @@ fn builtin_type_id_by_name(namespace: &str, name: &str) -> Option<TypeId> {
             Some(TypeId::RFC2898_DERIVE_BYTES)
         }
         ("System.Security.Cryptography", "HKDF") => Some(TypeId::HKDF),
+        ("System.Collections.Generic", "OrderedDictionary`2") => Some(TypeId::ORDERED_DICTIONARY),
+        ("System.Collections.Generic", "OrderedDictionary`2+Enumerator") => {
+            Some(TypeId::ORDERED_DICTIONARY_ENUMERATOR)
+        }
+        ("System.Collections.Generic", "OrderedDictionary`2+KeyCollection") => {
+            Some(TypeId::ORDERED_DICTIONARY_KEY_COLLECTION)
+        }
+        ("System.Collections.Generic", "OrderedDictionary`2+KeyCollection+Enumerator") => {
+            Some(TypeId::ORDERED_DICTIONARY_KEY_COLLECTION_ENUMERATOR)
+        }
+        ("System.Collections.Generic", "OrderedDictionary`2+ValueCollection") => {
+            Some(TypeId::ORDERED_DICTIONARY_VALUE_COLLECTION)
+        }
+        ("System.Collections.Generic", "OrderedDictionary`2+ValueCollection+Enumerator") => {
+            Some(TypeId::ORDERED_DICTIONARY_VALUE_COLLECTION_ENUMERATOR)
+        }
+        ("System.Collections.Frozen", "FrozenDictionary") => Some(TypeId::FROZEN_DICTIONARY_STATIC),
+        ("System.Collections.Frozen", "FrozenDictionary`2") => Some(TypeId::FROZEN_DICTIONARY),
+        ("System.Collections.Frozen", "FrozenDictionary`2+Enumerator") => {
+            Some(TypeId::FROZEN_DICTIONARY_ENUMERATOR)
+        }
+        ("System.Collections.Frozen", "FrozenSet") => Some(TypeId::FROZEN_SET_STATIC),
+        ("System.Collections.Frozen", "FrozenSet`1") => Some(TypeId::FROZEN_SET),
+        ("System.Collections.Frozen", "FrozenSet`1+Enumerator") => {
+            Some(TypeId::FROZEN_SET_ENUMERATOR)
+        }
+        ("System.Buffers", "SearchValues") => Some(TypeId::SEARCH_VALUES_STATIC),
+        ("System.Buffers", "SearchValues`1") => Some(TypeId::SEARCH_VALUES_OF_T),
         _ => None,
     }
 }

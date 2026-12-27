@@ -166,6 +166,21 @@ pub(crate) fn dispatch_instance(
             *ctx.heap.list_items_mut(list_ref)?.1 = snapshot;
             Ok(CoreLibOutcome::Returned(None))
         }
+        ("Sort", 1) if sig.return_type == ElementType::Void => {
+            let comparer = match require_arg(args, 0)? {
+                CoreValue::ObjectRef(r) => Some(r),
+                _ => None,
+            };
+            let mut snapshot = ctx.heap.list_items(list_ref)?.1.to_vec();
+            snapshot.sort_by(|&a, &b| {
+                crate::sorted_collections::compare_managed_values_with_comparer(
+                    ctx.heap, comparer, a, b,
+                )
+                .unwrap_or(core::cmp::Ordering::Equal)
+            });
+            *ctx.heap.list_items_mut(list_ref)?.1 = snapshot;
+            Ok(CoreLibOutcome::Returned(None))
+        }
         ("Reverse", 0) if sig.return_type == ElementType::Void => {
             ctx.heap.list_items_mut(list_ref)?.1.reverse();
             Ok(CoreLibOutcome::Returned(None))
