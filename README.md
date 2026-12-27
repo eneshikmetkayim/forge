@@ -2,7 +2,7 @@
 
 **A Rust-native developer platform for Windows.**
 
-FORGE is an open-source engineering project exploring a different way to build Windows software. The goal is to bring the parts of application development that are usually spread across separate tools and runtimes into one coherent platform, with Rust at its foundation.
+FORGE is an source-available engineering project exploring a different way to build Windows software. The goal is to bring the parts of application development that are usually spread across separate tools and runtimes into one coherent platform, with Rust at its foundation.
 
 That means more than a UI toolkit or a backend framework. FORGE brings together native Windows desktop development, Rust application and service frameworks, an independently implemented managed runtime, and the tooling needed to build, inspect, test, and package software.
 
@@ -135,4 +135,6 @@ cargo run --bin forge-native-web -- --smoke-test
 
 ## License
 
-FORGE is dual-licensed under the [MIT License](LICENSE-MIT) or [Apache License 2.0](LICENSE-APACHE), at your option. See [LICENSE](LICENSE) for details.
+FORGE is source-available under the PolyForm Noncommercial License 1.0.0. You can use, study, modify, and share FORGE and FORGE-based work for noncommercial purposes. Commercial use is not permitted, including selling, monetizing, or offering FORGE or a product built on FORGE as a paid application, service, hosted platform, or commercial component.
+
+This is not an OSI-approved open-source license because it restricts commercial use. See [Licensing](docs/LICENSING.md) for practical examples and the historical license transition. The full terms are in [LICENSE](LICENSE).
