@@ -97,6 +97,10 @@ pub enum KeyEvent {
     Up(Modifiers),
     /// Down arrow navigation (`VK_DOWN`) with active [`Modifiers`].
     Down(Modifiers),
+    /// Page-up navigation (`VK_PRIOR`) with active [`Modifiers`].
+    PageUp(Modifiers),
+    /// Page-down navigation (`VK_NEXT`) with active [`Modifiers`].
+    PageDown(Modifiers),
     /// Home navigation (`VK_HOME`) with active [`Modifiers`].
     Home(Modifiers),
     /// End navigation (`VK_END`) with active [`Modifiers`].
@@ -137,6 +141,21 @@ impl KeyEvent {
         }
     }
 
+    /// Returns `true` if this event is a directional or paging navigation key.
+    pub const fn is_navigation(self) -> bool {
+        matches!(
+            self,
+            Self::Left(_)
+                | Self::Right(_)
+                | Self::Up(_)
+                | Self::Down(_)
+                | Self::PageUp(_)
+                | Self::PageDown(_)
+                | Self::Home(_)
+                | Self::End(_)
+        )
+    }
+
     /// Returns `true` if this event is a text editing or caret navigation key.
     pub const fn is_text_editing(self) -> bool {
         matches!(
@@ -148,6 +167,8 @@ impl KeyEvent {
                 | Self::Right(_)
                 | Self::Up(_)
                 | Self::Down(_)
+                | Self::PageUp(_)
+                | Self::PageDown(_)
                 | Self::Home(_)
                 | Self::End(_)
                 | Self::SelectAll
@@ -193,6 +214,7 @@ pub enum UiEvent {
 
 /// Hit-testable layout descriptor for an interactive node.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct InteractiveNode {
     /// Node identifier.
     pub id: NodeId,
@@ -206,6 +228,12 @@ pub struct InteractiveNode {
     pub focusable: bool,
     /// Whether the node accepts character/text-editing keyboard input when focused.
     pub accepts_text: bool,
+    /// Whether the node accepts type-ahead character navigation (e.g. `ComboBox`) when focused.
+    #[serde(default)]
+    pub accepts_type_ahead: bool,
+    /// Whether this node belongs to an active modal keyboard focus trap (e.g. `ContentDialog`).
+    #[serde(default)]
+    pub focus_trap: bool,
     /// Explicit z-order layer (higher values sit on top).
     pub z_index: i32,
     /// Paint-order index (higher values sit on top within the same z-index).
@@ -286,8 +314,42 @@ impl InputState {
             })
     }
 
+    /// Returns the focusable candidates eligible for `Tab` / `Shift+Tab` traversal.
+    ///
+    /// When one or more enabled focusable nodes are marked with `focus_trap == true`
+    /// (such as buttons inside an open modal `ContentDialog`), traversal is strictly
+    /// restricted to the highest `z_index` focus-trap group so focus can never escape
+    /// to background controls.
+    pub fn focusable_candidates(nodes: &[InteractiveNode]) -> Vec<InteractiveNode> {
+        let trap_z = nodes
+            .iter()
+            .filter(|node| node.enabled && node.focusable && node.focus_trap)
+            .map(|node| node.z_index)
+            .max();
+
+        let mut focusable: Vec<InteractiveNode> = nodes
+            .iter()
+            .copied()
+            .filter(|node| {
+                node.enabled
+                    && node.focusable
+                    && trap_z.is_none_or(|tz| node.focus_trap && node.z_index == tz)
+            })
+            .collect();
+        focusable.sort_by_key(|node| node.order);
+        focusable
+    }
+
+    /// Returns `true` when an active modal focus trap is present in `nodes`.
+    pub fn has_active_focus_trap(nodes: &[InteractiveNode]) -> bool {
+        nodes
+            .iter()
+            .any(|node| node.enabled && node.focusable && node.focus_trap)
+    }
+
     /// Reconciles tracked `hovered`, `pressed`, and `focused` IDs against the latest
-    /// frame's interactive node list, clearing any IDs that disappeared or became disabled.
+    /// frame's interactive node list, clearing any IDs that disappeared or became disabled
+    /// and enforcing any active modal keyboard focus trap.
     pub fn reconcile(&mut self, nodes: &[InteractiveNode]) {
         let is_live_enabled =
             |target: NodeId| nodes.iter().any(|node| node.id == target && node.enabled);
@@ -301,10 +363,16 @@ impl InputState {
         {
             self.pressed = None;
         }
-        if let Some(id) = self.focused
-            && !nodes
-                .iter()
-                .any(|node| node.id == id && node.enabled && node.focusable)
+        let candidates = Self::focusable_candidates(nodes);
+        if Self::has_active_focus_trap(nodes) {
+            let focused_in_trap = self
+                .focused
+                .is_some_and(|id| candidates.iter().any(|node| node.id == id));
+            if !focused_in_trap {
+                self.focused = candidates.first().map(|node| node.id);
+            }
+        } else if let Some(id) = self.focused
+            && !candidates.iter().any(|node| node.id == id)
         {
             self.focused = None;
         }
@@ -339,7 +407,11 @@ impl InputState {
                 }
                 self.pressed = next_hover;
 
-                let next_focus = hit.filter(|node| node.focusable).map(|node| node.id);
+                let next_focus = match hit.filter(|node| node.focusable).map(|node| node.id) {
+                    Some(id) => Some(id),
+                    None if Self::has_active_focus_trap(nodes) => self.focused,
+                    None => None,
+                };
                 if next_focus != self.focused {
                     self.focused = next_focus;
                     events.push(UiEvent::FocusChanged(self.focused));
@@ -379,12 +451,7 @@ impl InputState {
         let mut events = Vec::new();
         match event {
             KeyEvent::Tab | KeyEvent::BackTab => {
-                let mut focusable: Vec<InteractiveNode> = nodes
-                    .iter()
-                    .copied()
-                    .filter(|node| node.enabled && node.focusable)
-                    .collect();
-                focusable.sort_by_key(|node| node.order);
+                let focusable = Self::focusable_candidates(nodes);
 
                 let reverse = matches!(event, KeyEvent::BackTab);
                 let next_focus = if focusable.is_empty() {
@@ -415,11 +482,18 @@ impl InputState {
             }
             KeyEvent::Enter => {
                 if let Some(focused_id) = self.focused
-                    && nodes
+                    && let Some(node) = nodes
                         .iter()
-                        .any(|node| node.id == focused_id && node.enabled)
+                        .find(|node| node.id == focused_id && node.enabled)
                 {
-                    events.push(UiEvent::Activated(focused_id));
+                    if node.accepts_type_ahead {
+                        events.push(UiEvent::NavigationKey {
+                            node: focused_id,
+                            key: KeyEvent::Enter,
+                        });
+                    } else {
+                        events.push(UiEvent::Activated(focused_id));
+                    }
                 }
             }
             KeyEvent::Space => {
@@ -429,12 +503,19 @@ impl InputState {
                         .find(|node| node.id == focused_id && node.enabled)
                     && !node.accepts_text
                 {
-                    events.push(UiEvent::Activated(focused_id));
+                    if node.accepts_type_ahead {
+                        events.push(UiEvent::NavigationKey {
+                            node: focused_id,
+                            key: KeyEvent::Space,
+                        });
+                    } else {
+                        events.push(UiEvent::Activated(focused_id));
+                    }
                 }
             }
             KeyEvent::Escape => {
                 self.pressed = None;
-                if self.focused.take().is_some() {
+                if !Self::has_active_focus_trap(nodes) && self.focused.take().is_some() {
                     events.push(UiEvent::FocusChanged(None));
                 }
             }
@@ -449,10 +530,9 @@ impl InputState {
                             node: focused_id,
                             key: other,
                         });
-                    } else if matches!(
-                        other,
-                        KeyEvent::Up(_) | KeyEvent::Down(_) | KeyEvent::Home(_) | KeyEvent::End(_)
-                    ) {
+                    } else if other.is_navigation()
+                        || (node.accepts_type_ahead && matches!(other, KeyEvent::Char(_)))
+                    {
                         events.push(UiEvent::NavigationKey {
                             node: focused_id,
                             key: other,
@@ -479,6 +559,8 @@ mod tests {
                 enabled: true,
                 focusable: true,
                 accepts_text: false,
+                accepts_type_ahead: false,
+                focus_trap: false,
                 z_index: 0,
                 order: 1,
             },
@@ -489,6 +571,8 @@ mod tests {
                 enabled: false,
                 focusable: true,
                 accepts_text: false,
+                accepts_type_ahead: false,
+                focus_trap: false,
                 z_index: 0,
                 order: 2,
             },
@@ -499,6 +583,8 @@ mod tests {
                 enabled: true,
                 focusable: true,
                 accepts_text: false,
+                accepts_type_ahead: false,
+                focus_trap: false,
                 z_index: 0,
                 order: 3,
             },
@@ -509,6 +595,8 @@ mod tests {
                 enabled: true,
                 focusable: true,
                 accepts_text: true,
+                accepts_type_ahead: false,
+                focus_trap: false,
                 z_index: 0,
                 order: 4,
             },
@@ -607,5 +695,73 @@ mod tests {
             input.handle_key(KeyEvent::Escape, &nodes),
             vec![UiEvent::FocusChanged(None)]
         );
+    }
+
+    #[test]
+    fn focus_trap_strictly_cycles_modal_nodes_and_type_ahead_routes_chars() {
+        let mut nodes = sample_nodes();
+        nodes.push(InteractiveNode {
+            id: NodeId::new(10),
+            rect: Rect::new(0.0, 0.0, 600.0, 400.0),
+            clip: None,
+            enabled: false,
+            focusable: false,
+            accepts_text: false,
+            accepts_type_ahead: false,
+            focus_trap: false,
+            z_index: 100,
+            order: 10,
+        });
+        nodes.push(InteractiveNode {
+            id: NodeId::new(11),
+            rect: Rect::new(200.0, 200.0, 90.0, 34.0),
+            clip: None,
+            enabled: true,
+            focusable: true,
+            accepts_text: false,
+            accepts_type_ahead: false,
+            focus_trap: true,
+            z_index: 102,
+            order: 11,
+        });
+        nodes.push(InteractiveNode {
+            id: NodeId::new(12),
+            rect: Rect::new(300.0, 200.0, 90.0, 34.0),
+            clip: None,
+            enabled: true,
+            focusable: true,
+            accepts_text: false,
+            accepts_type_ahead: true,
+            focus_trap: true,
+            z_index: 102,
+            order: 12,
+        });
+
+        let mut input = InputState::new();
+        input.set_focused(Some(NodeId::new(1)));
+        // Reconcile pulls focus from background node 1 strictly into the modal trap.
+        input.reconcile(&nodes);
+        assert_eq!(input.focused(), Some(NodeId::new(11)));
+
+        // Tab & BackTab cycle strictly between 11 and 12 (never touching 1, 3, or 4).
+        let _ = input.handle_key(KeyEvent::Tab, &nodes);
+        assert_eq!(input.focused(), Some(NodeId::new(12)));
+        let _ = input.handle_key(KeyEvent::Tab, &nodes);
+        assert_eq!(input.focused(), Some(NodeId::new(11)));
+        let _ = input.handle_key(KeyEvent::BackTab, &nodes);
+        assert_eq!(input.focused(), Some(NodeId::new(12)));
+
+        // Type-ahead character routes to NavigationKey on node 12.
+        assert_eq!(
+            input.handle_key(KeyEvent::Char('w'), &nodes),
+            vec![UiEvent::NavigationKey {
+                node: NodeId::new(12),
+                key: KeyEvent::Char('w'),
+            }]
+        );
+
+        // Clicking scrim does not drop focus out of the focus trap.
+        let _ = input.handle_pointer(PointerEvent::Down(Point::new(20.0, 20.0)), &nodes);
+        assert_eq!(input.focused(), Some(NodeId::new(12)));
     }
 }

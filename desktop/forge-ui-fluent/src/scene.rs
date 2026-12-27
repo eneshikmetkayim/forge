@@ -10,15 +10,20 @@ use forge_ui_core::{
     TextMeasurer, UiTree, VirtualListViewport, VisibleRange,
 };
 
+use crate::data_grid::DataGridSort;
+use crate::nav_view::NavigationPaneMode;
 use crate::theme::{FluentCornerRadius, FluentSpacing, FluentTheme, TextStyle};
 use crate::widget::{BadgeTone, ButtonVariant, ButtonVisualState, VirtualItemProvider, Widget};
 
-const SCROLLBAR_RESERVE_WIDTH: f32 = 12.0;
-const SCROLLBAR_TRACK_WIDTH: f32 = 6.0;
-const SCROLLBAR_MIN_THUMB_HEIGHT: f32 = 24.0;
-const MODAL_Z_SCRIM: i32 = 100;
-const MODAL_Z_SURFACE: i32 = 101;
-const MODAL_Z_ACTION: i32 = 102;
+pub(crate) const SCROLLBAR_RESERVE_WIDTH: f32 = 12.0;
+pub(crate) const SCROLLBAR_TRACK_WIDTH: f32 = 6.0;
+pub(crate) const SCROLLBAR_MIN_THUMB_HEIGHT: f32 = 24.0;
+pub(crate) const COMBO_Z_POPUP: i32 = 50;
+pub(crate) const TOAST_Z_SURFACE: i32 = 80;
+pub(crate) const TOAST_Z_ACTION: i32 = 81;
+pub(crate) const MODAL_Z_SCRIM: i32 = 100;
+pub(crate) const MODAL_Z_SURFACE: i32 = 101;
+pub(crate) const MODAL_Z_ACTION: i32 = 102;
 
 /// Layout and scroll metrics captured for a compiled [`Widget::ScrollView`].
 #[derive(Debug, Clone, PartialEq)]
@@ -91,6 +96,140 @@ impl ListViewMetrics {
     }
 }
 
+/// Layout and responsive mode metrics captured for a compiled [`Widget::NavigationView`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct NavigationViewMetrics {
+    /// Layout node identifier of the navigation view root.
+    pub node_id: NodeId,
+    /// Registered stable key.
+    pub key: String,
+    /// Computed navigation pane (or minimal top bar) rectangle in DIPs.
+    pub pane_rect: Rect,
+    /// Computed content host rectangle in DIPs.
+    pub content_rect: Rect,
+    /// Effective resolved [`NavigationPaneMode`] for this frame's viewport width.
+    pub mode: NavigationPaneMode,
+    /// Currently selected navigation item index.
+    pub selected_index: usize,
+    /// Bounding rectangles of visible navigation items in pane order.
+    pub item_rects: Vec<Rect>,
+}
+
+/// Layout, header, and row hit-testing metrics captured for a compiled [`Widget::DataGrid`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct DataGridMetrics {
+    /// Layout node identifier of the data grid.
+    pub node_id: NodeId,
+    /// Registered stable key.
+    pub key: String,
+    /// Outer bounding rectangle in DIPs.
+    pub rect: Rect,
+    /// Column header bar clipping rectangle in DIPs.
+    pub header_rect: Rect,
+    /// Scrollable row body clipping rectangle in DIPs.
+    pub body_rect: Rect,
+    /// Computed bounding rectangles of each column header (shifted by `-scroll_offset_x`).
+    pub header_rects: Vec<Rect>,
+    /// Total logical number of rows.
+    pub total_rows: usize,
+    /// Fixed height of each row in DIPs.
+    pub row_height: f32,
+    /// Clamped vertical scroll offset in DIPs.
+    pub scroll_offset_y: f32,
+    /// Clamped horizontal scroll offset in DIPs.
+    pub scroll_offset_x: f32,
+    /// Overscan row count.
+    pub overscan: usize,
+    /// Computed O(visible) materialized row range.
+    pub visible: VisibleRange,
+    /// Selected visual row index, if any.
+    pub selected_row: Option<usize>,
+    /// Active column sort specification, if any.
+    pub sort: Option<DataGridSort>,
+}
+
+impl DataGridMetrics {
+    /// Hit-tests `point` against column headers, returning the zero-based column index if hit.
+    pub fn hit_test_header(&self, point: Point) -> Option<usize> {
+        if !self.header_rect.contains(point) {
+            return None;
+        }
+        self.header_rects
+            .iter()
+            .position(|rect| rect.contains(point))
+    }
+
+    /// Hit-tests `point` against the virtualized body viewport, returning the visual row index.
+    pub fn hit_test_row(&self, point: Point) -> Option<usize> {
+        if !self.body_rect.contains(point) {
+            return None;
+        }
+        let vp = VirtualListViewport::new(
+            self.total_rows,
+            self.row_height,
+            self.body_rect.height,
+            self.scroll_offset_y,
+            self.overscan,
+        );
+        vp.hit_test_row(point.y - self.body_rect.y)
+    }
+
+    /// Returns the visible header bounding rectangle for `column_index`, clipped to `header_rect`.
+    pub fn header_cell_rect(&self, column_index: usize) -> Option<Rect> {
+        self.header_rects
+            .get(column_index)
+            .and_then(|r| r.intersect(self.header_rect))
+    }
+
+    /// Returns the bounding rectangle for `visual_row` when within `self.visible`.
+    pub fn row_rect(&self, visual_row: usize) -> Option<Rect> {
+        if visual_row < self.visible.start || visual_row >= self.visible.end {
+            return None;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let offset_rows = (visual_row - self.visible.start) as f32;
+        let row_y = self.body_rect.y + self.visible.first_item_y + offset_rows * self.row_height;
+        Some(Rect::new(
+            self.body_rect.x,
+            row_y,
+            self.body_rect.width,
+            self.row_height,
+        ))
+    }
+}
+
+/// Layout and popup hit-testing metrics captured for a compiled [`Widget::ComboBox`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ComboBoxMetrics {
+    /// Layout node identifier of the `ComboBox` trigger.
+    pub node_id: NodeId,
+    /// Registered stable key.
+    pub key: String,
+    /// Trigger button bounding rectangle in DIPs.
+    pub trigger_rect: Rect,
+    /// Dropdown popup rectangle when expanded, or `None` when collapsed.
+    pub popup_rect: Option<Rect>,
+    /// Bounding rectangles of materialized dropdown option items when expanded.
+    pub option_rects: Vec<Rect>,
+    /// Whether the dropdown overlay is expanded.
+    pub expanded: bool,
+    /// Selected option index, if any.
+    pub selected_index: Option<usize>,
+}
+
+impl ComboBoxMetrics {
+    /// Hit-tests `point` against expanded dropdown option rectangles, returning the option index.
+    pub fn hit_test_option(&self, point: Point) -> Option<usize> {
+        let popup = self.popup_rect?;
+        if !popup.contains(point) {
+            return None;
+        }
+        self.option_rects
+            .iter()
+            .position(|rect| rect.contains(point))
+    }
+}
+
 /// Complete compiled frame output produced by [`build_scene`].
 #[derive(Debug, Clone)]
 pub struct BuiltScene {
@@ -106,8 +245,15 @@ pub struct BuiltScene {
     pub scroll_views: Vec<ScrollViewMetrics>,
     /// Virtualized list views compiled in this frame (paint order).
     pub list_views: Vec<ListViewMetrics>,
+    /// Navigation views compiled in this frame (paint order).
+    pub navigation_views: Vec<NavigationViewMetrics>,
+    /// Virtualized data grids compiled in this frame (paint order).
+    pub data_grids: Vec<DataGridMetrics>,
+    /// Combo boxes compiled in this frame (paint order).
+    pub combo_boxes: Vec<ComboBoxMetrics>,
     key_to_node: HashMap<String, NodeId>,
     node_to_key: HashMap<NodeId, String>,
+    extra_rects: HashMap<NodeId, Rect>,
 }
 
 impl BuiltScene {
@@ -124,7 +270,9 @@ impl BuiltScene {
     /// Looks up the computed bounding [`Rect`] for the widget registered under `key`.
     pub fn rect_by_key(&self, key: &str) -> Option<Rect> {
         let node_id = self.node_by_key(key)?;
-        self.layouts.rect(node_id)
+        self.layouts
+            .rect(node_id)
+            .or_else(|| self.extra_rects.get(&node_id).copied())
     }
 
     /// Looks up resolved [`ScrollState`] metrics for a [`Widget::ScrollView`] by `key`.
@@ -155,6 +303,29 @@ impl BuiltScene {
             .rev()
             .find(|view| view.rect.contains(point))
     }
+
+    /// Looks up compiled [`NavigationViewMetrics`] by `key`.
+    pub fn navigation_view_by_key(&self, key: &str) -> Option<&NavigationViewMetrics> {
+        self.navigation_views.iter().find(|nav| nav.key == key)
+    }
+
+    /// Looks up compiled [`DataGridMetrics`] by `key`.
+    pub fn data_grid_by_key(&self, key: &str) -> Option<&DataGridMetrics> {
+        self.data_grids.iter().find(|grid| grid.key == key)
+    }
+
+    /// Finds the topmost [`DataGridMetrics`] containing `point`, if any.
+    pub fn data_grid_at(&self, point: Point) -> Option<&DataGridMetrics> {
+        self.data_grids
+            .iter()
+            .rev()
+            .find(|grid| grid.rect.contains(point))
+    }
+
+    /// Looks up compiled [`ComboBoxMetrics`] by `key`.
+    pub fn combo_box_by_key(&self, key: &str) -> Option<&ComboBoxMetrics> {
+        self.combo_boxes.iter().find(|combo| combo.key == key)
+    }
 }
 
 /// Compiles `root_widget` into a [`BuiltScene`] for the given `viewport`, `theme`,
@@ -166,54 +337,78 @@ pub fn build_scene(
     input_state: &InputState,
     text_measurer: &dyn TextMeasurer,
 ) -> BuiltScene {
-    let mut lower = LowerContext::new(text_measurer);
+    let mut lower = LowerContext::new(text_measurer, viewport);
     let root_id = lower.lower(root_widget);
     lower.tree.set_root(root_id);
 
     let layouts = LayoutEngine::compute(&lower.tree, viewport, text_measurer);
-    let interactive_nodes = layouts.interactive_nodes().to_vec();
+    let mut interactive_nodes = layouts.interactive_nodes().to_vec();
+    let base_order = layouts.entries().len();
 
     let window_a11y_id = NodeId::new(u32::try_from(lower.tree.len()).unwrap_or(u32::MAX));
     let mut emitter = EmitContext {
         widget_node_ids: &lower.widget_node_ids,
         modal_slots: &lower.modal_slots,
+        nav_slots: &lower.nav_slots,
+        content_dialog_slots: &lower.content_dialog_slots,
+        info_bar_slots: &lower.info_bar_slots,
         cursor: 0,
         next_synthetic_id: window_a11y_id.raw().saturating_add(1),
+        next_extra_order: base_order,
+        viewport,
         layouts: &layouts,
         theme,
         input_state,
         text_measurer,
         display_list: DisplayList::new(),
+        popup_commands: DisplayList::new(),
+        toast_commands: DisplayList::new(),
+        modal_commands: DisplayList::new(),
+        extra_interactive_nodes: Vec::new(),
+        extra_key_to_node: HashMap::new(),
+        extra_node_to_key: HashMap::new(),
+        extra_rects: HashMap::new(),
         scroll_views: Vec::new(),
         list_views: Vec::new(),
+        navigation_views: Vec::new(),
+        data_grids: Vec::new(),
+        combo_boxes: Vec::new(),
         a11y_nodes: Vec::new(),
     };
     emitter.display_list.clear_color(theme.canvas_bg);
     let top_a11y_children = emitter.emit(root_widget);
 
     let mut all_a11y_nodes = Vec::with_capacity(emitter.a11y_nodes.len() + 1);
-    all_a11y_nodes.push(AccessibleNode {
-        id: window_a11y_id,
-        parent: None,
-        role: AccessibleRole::Window,
-        name: String::from("FORGE Application Window"),
-        value: None,
-        bounds: Rect::new(0.0, 0.0, viewport.width, viewport.height),
-        enabled: true,
-        focused: false,
-        checked: None,
-        selected: None,
-        position_in_set: None,
-        size_of_set: None,
-        children: top_a11y_children,
-    });
+    let mut win_node = AccessibleNode::new(
+        window_a11y_id,
+        AccessibleRole::Window,
+        "FORGE Application Window",
+        Rect::new(0.0, 0.0, viewport.width, viewport.height),
+    );
+    win_node.children = top_a11y_children;
+    all_a11y_nodes.push(win_node);
     all_a11y_nodes.extend(emitter.a11y_nodes);
 
     let mut accessibility = AccessibilityTree::new(window_a11y_id, all_a11y_nodes);
     accessibility.link_parents();
-    let commands = emitter.display_list.into_vec();
+
+    // Assemble draw commands in strict z-order: page -> popups -> toasts -> modals.
+    let mut commands = emitter.display_list.into_vec();
+    commands.extend(emitter.popup_commands.into_vec());
+    commands.extend(emitter.toast_commands.into_vec());
+    commands.extend(emitter.modal_commands.into_vec());
+
+    interactive_nodes.extend(emitter.extra_interactive_nodes);
+    let mut key_to_node = lower.key_to_node;
+    let mut node_to_key = lower.node_to_key;
+    key_to_node.extend(emitter.extra_key_to_node);
+    node_to_key.extend(emitter.extra_node_to_key);
     let scroll_views = emitter.scroll_views;
     let list_views = emitter.list_views;
+    let navigation_views = emitter.navigation_views;
+    let data_grids = emitter.data_grids;
+    let combo_boxes = emitter.combo_boxes;
+    let extra_rects = emitter.extra_rects;
 
     BuiltScene {
         layouts,
@@ -222,8 +417,12 @@ pub fn build_scene(
         accessibility,
         scroll_views,
         list_views,
-        key_to_node: lower.key_to_node,
-        node_to_key: lower.node_to_key,
+        navigation_views,
+        data_grids,
+        combo_boxes,
+        key_to_node,
+        node_to_key,
+        extra_rects,
     }
 }
 
@@ -237,28 +436,65 @@ struct ModalDialogNodes {
     secondary: Option<NodeId>,
 }
 
-struct LowerContext<'a> {
-    tree: UiTree,
+#[derive(Debug, Clone)]
+pub(crate) struct NavViewNodes {
+    pub(crate) pane: NodeId,
+    pub(crate) back: Option<NodeId>,
+    pub(crate) toggle: NodeId,
+    pub(crate) items: Vec<NodeId>,
+    pub(crate) content_host: NodeId,
+    pub(crate) mode: NavigationPaneMode,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ContentDialogNodes {
+    pub(crate) card: NodeId,
+    pub(crate) title: NodeId,
+    pub(crate) body: NodeId,
+    pub(crate) divider: NodeId,
+    pub(crate) primary: Option<NodeId>,
+    pub(crate) secondary: Option<NodeId>,
+    pub(crate) close: Option<NodeId>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct InfoBarNodes {
+    pub(crate) text_area: NodeId,
+    pub(crate) action: Option<NodeId>,
+    pub(crate) dismiss: Option<NodeId>,
+}
+
+pub(crate) struct LowerContext<'a> {
+    pub(crate) tree: UiTree,
     key_to_node: HashMap<String, NodeId>,
     node_to_key: HashMap<NodeId, String>,
-    widget_node_ids: Vec<NodeId>,
+    pub(crate) widget_node_ids: Vec<NodeId>,
     modal_slots: HashMap<NodeId, ModalDialogNodes>,
-    text_measurer: &'a dyn TextMeasurer,
+    pub(crate) nav_slots: HashMap<NodeId, NavViewNodes>,
+    pub(crate) content_dialog_slots: HashMap<NodeId, ContentDialogNodes>,
+    pub(crate) info_bar_slots: HashMap<NodeId, InfoBarNodes>,
+    pub(crate) text_measurer: &'a dyn TextMeasurer,
+    pub(crate) viewport: Size,
 }
 
 impl<'a> LowerContext<'a> {
-    fn new(text_measurer: &'a dyn TextMeasurer) -> Self {
+    fn new(text_measurer: &'a dyn TextMeasurer, viewport: Size) -> Self {
         Self {
             tree: UiTree::new(),
             key_to_node: HashMap::new(),
             node_to_key: HashMap::new(),
             widget_node_ids: Vec::new(),
             modal_slots: HashMap::new(),
+            nav_slots: HashMap::new(),
+            content_dialog_slots: HashMap::new(),
+            info_bar_slots: HashMap::new(),
             text_measurer,
+            viewport,
         }
     }
 
-    fn lower(&mut self, widget: &Widget) -> NodeId {
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn lower(&mut self, widget: &Widget) -> NodeId {
         match widget {
             Widget::Column {
                 children,
@@ -342,7 +578,58 @@ impl<'a> LowerContext<'a> {
                     .with_cross_align(CrossAlign::Stretch);
                 self.lower_container(style, key.as_deref(), children)
             }
+            Widget::NavigationView {
+                items,
+                pane_open_override,
+                can_go_back,
+                content,
+                key,
+                ..
+            } => self.lower_navigation_view(
+                items,
+                *pane_open_override,
+                *can_go_back,
+                content,
+                key.as_deref(),
+            ),
             Widget::ModalDialog { .. } => self.lower_modal_widget(widget),
+            Widget::ContentDialog {
+                title,
+                body,
+                primary_label,
+                primary_key,
+                secondary_label,
+                secondary_key,
+                close_label,
+                close_key,
+                key,
+                ..
+            } => self.lower_content_dialog(
+                title,
+                body,
+                primary_label.as_deref(),
+                primary_key.as_deref(),
+                secondary_label.as_deref(),
+                secondary_key.as_deref(),
+                close_label.as_deref(),
+                close_key.as_deref(),
+                key.as_deref(),
+            ),
+            Widget::InfoBar {
+                closable,
+                dismiss_key,
+                action,
+                open,
+                key,
+                ..
+            } => self.lower_info_bar(
+                *closable,
+                dismiss_key.as_deref(),
+                action.as_ref(),
+                *open,
+                key.as_deref(),
+            ),
+            Widget::ToastHost { key, .. } => self.lower_toast_host(key.as_deref()),
             _ => self.lower_leaf(widget),
         }
     }
@@ -468,6 +755,7 @@ impl<'a> LowerContext<'a> {
                     .with_height(Length::Fixed(min_h))
                     .with_min_size(min_w, min_h)
                     .with_interaction(InteractionMode::Enabled { focusable: true })
+                    .with_focus_trap(true)
                     .with_z_index(MODAL_Z_ACTION),
             );
             self.tree.add_child(action_row_id, id);
@@ -490,6 +778,7 @@ impl<'a> LowerContext<'a> {
                 .with_height(Length::Fixed(pri_h))
                 .with_min_size(pri_w, pri_h)
                 .with_interaction(InteractionMode::Enabled { focusable: true })
+                .with_focus_trap(true)
                 .with_z_index(MODAL_Z_ACTION),
         );
         self.tree.add_child(action_row_id, primary_id);
@@ -517,6 +806,7 @@ impl<'a> LowerContext<'a> {
         id
     }
 
+    #[allow(clippy::too_many_lines)]
     fn leaf_layout_style<'w>(&self, widget: &'w Widget) -> (LayoutStyle, Option<&'w str>) {
         match widget {
             Widget::Text {
@@ -573,6 +863,33 @@ impl<'a> LowerContext<'a> {
                 listview_layout_style(*viewport_height, *enabled, *width, *height),
                 key.as_deref(),
             ),
+            Widget::DataGrid {
+                header_height,
+                viewport_height,
+                enabled,
+                width,
+                height,
+                key,
+                ..
+            } => (
+                Self::data_grid_layout_style(
+                    *header_height,
+                    *viewport_height,
+                    *enabled,
+                    *width,
+                    *height,
+                ),
+                key.as_deref(),
+            ),
+            Widget::ComboBox {
+                enabled,
+                width,
+                key,
+                ..
+            } => (
+                Self::combo_box_layout_style(*enabled, *width),
+                key.as_deref(),
+            ),
             Widget::CheckBox {
                 label,
                 enabled,
@@ -603,7 +920,11 @@ impl<'a> LowerContext<'a> {
             | Widget::Overlay { .. }
             | Widget::ScrollView { .. }
             | Widget::Card { .. }
-            | Widget::ModalDialog { .. } => (LayoutStyle::leaf(), None),
+            | Widget::ModalDialog { .. }
+            | Widget::NavigationView { .. }
+            | Widget::ContentDialog { .. }
+            | Widget::InfoBar { .. }
+            | Widget::ToastHost { .. } => (LayoutStyle::leaf(), None),
         }
     }
 
@@ -667,7 +988,7 @@ impl<'a> LowerContext<'a> {
             .with_interaction(enabled_focusable(enabled))
     }
 
-    fn register_key(&mut self, key: Option<&str>, node_id: NodeId) {
+    pub(crate) fn register_key(&mut self, key: Option<&str>, node_id: NodeId) {
         if let Some(name) = key {
             self.key_to_node.insert(name.to_owned(), node_id);
             self.node_to_key.insert(node_id, name.to_owned());
@@ -675,30 +996,62 @@ impl<'a> LowerContext<'a> {
     }
 }
 
-struct EmitContext<'a> {
+pub(crate) struct EmitContext<'a> {
     widget_node_ids: &'a [NodeId],
     modal_slots: &'a HashMap<NodeId, ModalDialogNodes>,
+    pub(crate) nav_slots: &'a HashMap<NodeId, NavViewNodes>,
+    pub(crate) content_dialog_slots: &'a HashMap<NodeId, ContentDialogNodes>,
+    pub(crate) info_bar_slots: &'a HashMap<NodeId, InfoBarNodes>,
     cursor: usize,
     next_synthetic_id: u32,
-    layouts: &'a ComputedLayout,
-    theme: &'a FluentTheme,
-    input_state: &'a InputState,
+    next_extra_order: usize,
+    pub(crate) viewport: Size,
+    pub(crate) layouts: &'a ComputedLayout,
+    pub(crate) theme: &'a FluentTheme,
+    pub(crate) input_state: &'a InputState,
     text_measurer: &'a dyn TextMeasurer,
-    display_list: DisplayList,
-    scroll_views: Vec<ScrollViewMetrics>,
-    list_views: Vec<ListViewMetrics>,
-    a11y_nodes: Vec<AccessibleNode>,
+    pub(crate) display_list: DisplayList,
+    pub(crate) popup_commands: DisplayList,
+    pub(crate) toast_commands: DisplayList,
+    pub(crate) modal_commands: DisplayList,
+    extra_interactive_nodes: Vec<InteractiveNode>,
+    extra_key_to_node: HashMap<String, NodeId>,
+    extra_node_to_key: HashMap<NodeId, String>,
+    extra_rects: HashMap<NodeId, Rect>,
+    pub(crate) scroll_views: Vec<ScrollViewMetrics>,
+    pub(crate) list_views: Vec<ListViewMetrics>,
+    pub(crate) navigation_views: Vec<NavigationViewMetrics>,
+    pub(crate) data_grids: Vec<DataGridMetrics>,
+    pub(crate) combo_boxes: Vec<ComboBoxMetrics>,
+    pub(crate) a11y_nodes: Vec<AccessibleNode>,
 }
 
 impl EmitContext<'_> {
-    fn alloc_synthetic_node_id(&mut self) -> NodeId {
+    pub(crate) fn alloc_synthetic_node_id(&mut self) -> NodeId {
         let id = NodeId::new(self.next_synthetic_id);
         self.next_synthetic_id = self.next_synthetic_id.saturating_add(1);
         id
     }
+
+    pub(crate) fn next_extra_order(&mut self) -> usize {
+        let ord = self.next_extra_order;
+        self.next_extra_order = self.next_extra_order.saturating_add(1);
+        ord
+    }
+
+    pub(crate) fn push_extra_interactive(&mut self, node: InteractiveNode, key: Option<String>) {
+        self.extra_rects.insert(node.id, node.rect);
+        if let Some(k) = key {
+            self.extra_key_to_node.insert(k.clone(), node.id);
+            self.extra_node_to_key.insert(node.id, k);
+        }
+        self.extra_interactive_nodes.push(node);
+    }
+
     /// Emits draw commands and accessibility nodes for `widget`, returning the
     /// [`NodeId`]s of accessible nodes contributed to the enclosing accessible parent.
-    fn emit(&mut self, widget: &Widget) -> Vec<NodeId> {
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn emit(&mut self, widget: &Widget) -> Vec<NodeId> {
         let Some(&node_id) = self.widget_node_ids.get(self.cursor) else {
             return Vec::new();
         };
@@ -747,6 +1100,120 @@ impl EmitContext<'_> {
             | Widget::CheckBox { .. }
             | Widget::ModalDialog { .. }
             | Widget::ListView { .. } => self.emit_phase9b_control(node_id, rect, widget),
+            Widget::NavigationView {
+                title,
+                items,
+                selected_index,
+                focused_index,
+                can_go_back,
+                content,
+                key,
+                ..
+            } => self.emit_navigation_view(
+                node_id,
+                title,
+                items,
+                *selected_index,
+                *focused_index,
+                *can_go_back,
+                content,
+                key.as_deref(),
+            ),
+            Widget::DataGrid {
+                columns,
+                total_rows,
+                row_height,
+                header_height,
+                overscan,
+                scroll_offset_y,
+                scroll_offset_x,
+                selected_row,
+                hovered_row,
+                sort,
+                row_order,
+                row_provider,
+                enabled,
+                key,
+                ..
+            } => self.emit_data_grid(
+                node_id,
+                rect,
+                columns,
+                *total_rows,
+                *row_height,
+                *header_height,
+                *overscan,
+                *scroll_offset_y,
+                *scroll_offset_x,
+                *selected_row,
+                *hovered_row,
+                *sort,
+                row_order.as_deref(),
+                row_provider,
+                *enabled,
+                key.as_deref(),
+            ),
+            Widget::ComboBox {
+                label,
+                placeholder,
+                items,
+                selected_index,
+                highlighted_index,
+                expanded,
+                enabled,
+                key,
+                ..
+            } => self.emit_combo_box(
+                node_id,
+                rect,
+                label,
+                placeholder,
+                items,
+                *selected_index,
+                *highlighted_index,
+                *expanded,
+                *enabled,
+                key.as_deref(),
+            ),
+            Widget::ContentDialog {
+                title,
+                body,
+                primary_label,
+                secondary_label,
+                close_label,
+                default_button,
+                animation_progress,
+                ..
+            } => self.emit_content_dialog(
+                node_id,
+                rect,
+                title,
+                body,
+                primary_label.as_deref(),
+                secondary_label.as_deref(),
+                close_label.as_deref(),
+                *default_button,
+                *animation_progress,
+            ),
+            Widget::InfoBar {
+                title,
+                message,
+                severity,
+                action,
+                open,
+                ..
+            } => self.emit_info_bar(
+                node_id,
+                rect,
+                title,
+                message,
+                *severity,
+                action.as_ref(),
+                *open,
+            ),
+            Widget::ToastHost { entries, key } => {
+                self.emit_toast_host(rect, entries, key.as_deref())
+            }
             Widget::Badge { label, tone } => self.emit_badge(node_id, rect, label, *tone),
             Widget::Divider { thickness } => {
                 let mid_y = rect.y + rect.height * 0.5;
@@ -875,21 +1342,10 @@ impl EmitContext<'_> {
         self.display_list
             .stroke_rounded_rect(rect, radius, self.theme.card_stroke, 1.0);
         let child_ids = self.emit_children(children);
-        self.a11y_nodes.push(AccessibleNode {
-            id: node_id,
-            parent: None,
-            role: AccessibleRole::Group,
-            name: key.unwrap_or("Card").to_owned(),
-            value: None,
-            bounds: rect,
-            enabled: true,
-            focused: false,
-            checked: None,
-            selected: None,
-            position_in_set: None,
-            size_of_set: None,
-            children: child_ids,
-        });
+        let mut node =
+            AccessibleNode::new(node_id, AccessibleRole::Group, key.unwrap_or("Card"), rect);
+        node.children = child_ids;
+        self.a11y_nodes.push(node);
         vec![node_id]
     }
 
@@ -909,21 +1365,12 @@ impl EmitContext<'_> {
             tone.resolve(self.theme),
             align,
         );
-        self.a11y_nodes.push(AccessibleNode {
-            id: node_id,
-            parent: None,
-            role: AccessibleRole::Text,
-            name: content.to_owned(),
-            value: None,
-            bounds: rect,
-            enabled: true,
-            focused: false,
-            checked: None,
-            selected: None,
-            position_in_set: None,
-            size_of_set: None,
-            children: Vec::new(),
-        });
+        self.a11y_nodes.push(AccessibleNode::new(
+            node_id,
+            AccessibleRole::Text,
+            content,
+            rect,
+        ));
         vec![node_id]
     }
 
@@ -936,21 +1383,10 @@ impl EmitContext<'_> {
         enabled: bool,
     ) -> Vec<NodeId> {
         self.emit_button(node_id, rect, label, variant, enabled);
-        self.a11y_nodes.push(AccessibleNode {
-            id: node_id,
-            parent: None,
-            role: AccessibleRole::Button,
-            name: label.to_owned(),
-            value: None,
-            bounds: rect,
-            enabled,
-            focused: self.input_state.is_focused(node_id) && enabled,
-            checked: None,
-            selected: None,
-            position_in_set: None,
-            size_of_set: None,
-            children: Vec::new(),
-        });
+        let mut node = AccessibleNode::new(node_id, AccessibleRole::Button, label, rect);
+        node.enabled = enabled;
+        node.focused = self.input_state.is_focused(node_id) && enabled;
+        self.a11y_nodes.push(node);
         vec![node_id]
     }
 
@@ -971,21 +1407,12 @@ impl EmitContext<'_> {
             fg,
             TextAlign::Center,
         );
-        self.a11y_nodes.push(AccessibleNode {
-            id: node_id,
-            parent: None,
-            role: AccessibleRole::Text,
-            name: label.to_owned(),
-            value: None,
-            bounds: rect,
-            enabled: true,
-            focused: false,
-            checked: None,
-            selected: None,
-            position_in_set: None,
-            size_of_set: None,
-            children: Vec::new(),
-        });
+        self.a11y_nodes.push(AccessibleNode::new(
+            node_id,
+            AccessibleRole::Text,
+            label,
+            rect,
+        ));
         vec![node_id]
     }
 
@@ -999,21 +1426,9 @@ impl EmitContext<'_> {
             self.display_list
                 .fill_rounded_rect(fill_rect, radius, self.theme.accent_fill);
         }
-        self.a11y_nodes.push(AccessibleNode {
-            id: node_id,
-            parent: None,
-            role: AccessibleRole::ProgressBar,
-            name: String::from("Progress"),
-            value: Some(format!("{:.0}%", (progress * 100.0).round())),
-            bounds: rect,
-            enabled: true,
-            focused: false,
-            checked: None,
-            selected: None,
-            position_in_set: None,
-            size_of_set: None,
-            children: Vec::new(),
-        });
+        let mut node = AccessibleNode::new(node_id, AccessibleRole::ProgressBar, "Progress", rect);
+        node.value = Some(format!("{:.0}%", (progress * 100.0).round()));
+        self.a11y_nodes.push(node);
         vec![node_id]
     }
 
@@ -1082,24 +1497,13 @@ impl EmitContext<'_> {
             state: resolved,
         });
 
-        self.a11y_nodes.push(AccessibleNode {
-            id: node_id,
-            parent: None,
-            role: AccessibleRole::ScrollArea,
-            name: scroll_key,
-            value: Some(format!(
-                "{:.0}%",
-                (resolved.scroll_fraction() * 100.0).round()
-            )),
-            bounds: rect,
-            enabled: true,
-            focused: false,
-            checked: None,
-            selected: None,
-            position_in_set: None,
-            size_of_set: None,
-            children: child_ids,
-        });
+        let mut node = AccessibleNode::new(node_id, AccessibleRole::ScrollArea, scroll_key, rect);
+        node.value = Some(format!(
+            "{:.0}%",
+            (resolved.scroll_fraction() * 100.0).round()
+        ));
+        node.children = child_ids;
+        self.a11y_nodes.push(node);
         vec![node_id]
     }
 
@@ -1197,21 +1601,12 @@ impl EmitContext<'_> {
         } else {
             placeholder.to_owned()
         };
-        self.a11y_nodes.push(AccessibleNode {
-            id: node_id,
-            parent: None,
-            role: AccessibleRole::TextInput,
-            name: accessible_name,
-            value: Some(text.to_owned()),
-            bounds: rect,
-            enabled,
-            focused,
-            checked: None,
-            selected: None,
-            position_in_set: None,
-            size_of_set: None,
-            children: Vec::new(),
-        });
+        let mut node =
+            AccessibleNode::new(node_id, AccessibleRole::TextInput, accessible_name, rect);
+        node.value = Some(text.to_owned());
+        node.enabled = enabled;
+        node.focused = focused;
+        self.a11y_nodes.push(node);
         vec![node_id]
     }
 
@@ -1301,21 +1696,12 @@ impl EmitContext<'_> {
         } else {
             off_label.unwrap_or("Off")
         };
-        self.a11y_nodes.push(AccessibleNode {
-            id: node_id,
-            parent: None,
-            role: AccessibleRole::ToggleSwitch,
-            name: label.to_owned(),
-            value: Some(state_text.to_owned()),
-            bounds: rect,
-            enabled,
-            focused,
-            checked: Some(on),
-            selected: None,
-            position_in_set: None,
-            size_of_set: None,
-            children: Vec::new(),
-        });
+        let mut node = AccessibleNode::new(node_id, AccessibleRole::ToggleSwitch, label, rect);
+        node.value = Some(state_text.to_owned());
+        node.enabled = enabled;
+        node.focused = focused;
+        node.checked = Some(on);
+        self.a11y_nodes.push(node);
         vec![node_id]
     }
 
@@ -1423,21 +1809,13 @@ impl EmitContext<'_> {
             || format!("{total_items} items"),
             |sel| format!("Selected {} of {total_items}", sel + 1),
         );
-        self.a11y_nodes.push(AccessibleNode {
-            id: node_id,
-            parent: None,
-            role: AccessibleRole::List,
-            name: list_key,
-            value: Some(summary),
-            bounds: rect,
-            enabled,
-            focused,
-            checked: None,
-            selected: None,
-            position_in_set: None,
-            size_of_set: Some(total_items),
-            children: child_a11y_ids,
-        });
+        let mut node = AccessibleNode::new(node_id, AccessibleRole::List, list_key, rect);
+        node.value = Some(summary);
+        node.enabled = enabled;
+        node.focused = focused;
+        node.size_of_set = Some(total_items);
+        node.children = child_a11y_ids;
+        self.a11y_nodes.push(node);
         vec![node_id]
     }
 
@@ -1486,21 +1864,16 @@ impl EmitContext<'_> {
 
         let is_selected = matches!(flags.state, ListRowVisualState::Selected);
         let item_a11y_id = self.alloc_synthetic_node_id();
-        self.a11y_nodes.push(AccessibleNode {
-            id: item_a11y_id,
-            parent: Some(list_node_id),
-            role: AccessibleRole::ListItem,
-            name: item.title,
-            value: item.subtitle,
-            bounds: row_rect,
-            enabled: flags.enabled,
-            focused: flags.list_focused && is_selected,
-            checked: None,
-            selected: Some(is_selected),
-            position_in_set: Some(row_idx + 1),
-            size_of_set: Some(total_items),
-            children: Vec::new(),
-        });
+        let mut item_node =
+            AccessibleNode::new(item_a11y_id, AccessibleRole::ListItem, item.title, row_rect);
+        item_node.parent = Some(list_node_id);
+        item_node.value = item.subtitle;
+        item_node.enabled = flags.enabled;
+        item_node.focused = flags.list_focused && is_selected;
+        item_node.selected = Some(is_selected);
+        item_node.position_in_set = Some(row_idx + 1);
+        item_node.size_of_set = Some(total_items);
+        self.a11y_nodes.push(item_node);
         item_a11y_id
     }
 
@@ -1571,7 +1944,7 @@ impl EmitContext<'_> {
         }
     }
 
-    fn emit_overlay_scrollbar(&mut self, rect: Rect, scroll_state: ScrollState) {
+    pub(crate) fn emit_overlay_scrollbar(&mut self, rect: Rect, scroll_state: ScrollState) {
         if !scroll_state.can_scroll() {
             return;
         }
@@ -1682,21 +2055,11 @@ impl EmitContext<'_> {
             TextAlign::Start,
         );
 
-        self.a11y_nodes.push(AccessibleNode {
-            id: node_id,
-            parent: None,
-            role: AccessibleRole::CheckBox,
-            name: label.to_owned(),
-            value: None,
-            bounds: rect,
-            enabled,
-            focused,
-            checked: Some(checked),
-            selected: None,
-            position_in_set: None,
-            size_of_set: None,
-            children: Vec::new(),
-        });
+        let mut node = AccessibleNode::new(node_id, AccessibleRole::CheckBox, label, rect);
+        node.enabled = enabled;
+        node.focused = focused;
+        node.checked = Some(checked);
+        self.a11y_nodes.push(node);
         vec![node_id]
     }
 
@@ -1784,21 +2147,12 @@ impl EmitContext<'_> {
             dialog_children.push(slots.primary);
         }
 
-        self.a11y_nodes.push(AccessibleNode {
-            id: slots.card,
-            parent: None,
-            role: AccessibleRole::Dialog,
-            name: title.to_owned(),
-            value: Some(body.to_owned()),
-            bounds: card_rect,
-            enabled: true,
-            focused: any_focused,
-            checked: None,
-            selected: None,
-            position_in_set: None,
-            size_of_set: None,
-            children: dialog_children,
-        });
+        let mut dlg_node =
+            AccessibleNode::new(slots.card, AccessibleRole::Dialog, title, card_rect);
+        dlg_node.value = Some(body.to_owned());
+        dlg_node.focused = any_focused;
+        dlg_node.children = dialog_children;
+        self.a11y_nodes.push(dlg_node);
         vec![slots.card]
     }
 
@@ -1812,25 +2166,14 @@ impl EmitContext<'_> {
     ) -> bool {
         self.emit_button(button_id, rect, label, variant, true);
         let focused = self.input_state.is_focused(button_id);
-        self.a11y_nodes.push(AccessibleNode {
-            id: button_id,
-            parent: Some(dialog_id),
-            role: AccessibleRole::Button,
-            name: label.to_owned(),
-            value: None,
-            bounds: rect,
-            enabled: true,
-            focused,
-            checked: None,
-            selected: None,
-            position_in_set: None,
-            size_of_set: None,
-            children: Vec::new(),
-        });
+        let mut btn_node = AccessibleNode::new(button_id, AccessibleRole::Button, label, rect);
+        btn_node.parent = Some(dialog_id);
+        btn_node.focused = focused;
+        self.a11y_nodes.push(btn_node);
         focused
     }
 
-    fn emit_button(
+    pub(crate) fn emit_button(
         &mut self,
         node_id: NodeId,
         rect: Rect,
@@ -1860,6 +2203,51 @@ impl EmitContext<'_> {
             label,
             TextStyle::BodyStrong.style_id(),
             colors.text,
+            TextAlign::Center,
+        );
+    }
+
+    pub(crate) fn emit_button_into_modal(
+        &mut self,
+        node_id: NodeId,
+        rect: Rect,
+        label: &str,
+        variant: ButtonVariant,
+        opacity: f32,
+    ) {
+        let visual_state = resolve_button_state(true, node_id, self.input_state);
+        let colors = button_colors(variant, visual_state, self.theme);
+        let radius = FluentCornerRadius::control();
+
+        if colors.fill.a > 0.0 {
+            self.modal_commands.fill_rounded_rect(
+                rect,
+                radius,
+                colors.fill.with_alpha(colors.fill.a * opacity),
+            );
+        }
+        if let Some(stroke) = colors.stroke {
+            self.modal_commands.stroke_rounded_rect(
+                rect,
+                radius,
+                stroke.with_alpha(stroke.a * opacity),
+                1.0,
+            );
+        }
+        if self.input_state.is_focused(node_id) {
+            let ring_rect = rect.inset(Edges::all(1.5));
+            self.modal_commands.stroke_rounded_rect(
+                ring_rect,
+                radius,
+                self.theme.focus_ring.with_alpha(opacity),
+                2.0,
+            );
+        }
+        self.modal_commands.draw_text(
+            rect,
+            label,
+            TextStyle::BodyStrong.style_id(),
+            colors.text.with_alpha(colors.text.a * opacity),
             TextAlign::Center,
         );
     }
@@ -1950,7 +2338,7 @@ fn listview_layout_style(
         .with_interaction(enabled_focusable(enabled))
 }
 
-fn enabled_focusable(enabled: bool) -> InteractionMode {
+pub(crate) fn enabled_focusable(enabled: bool) -> InteractionMode {
     if enabled {
         InteractionMode::Enabled { focusable: true }
     } else {

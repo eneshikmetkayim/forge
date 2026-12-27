@@ -171,9 +171,53 @@ pub trait FluentApp {
         false
     }
 
-    /// Handles directional keyboard navigation (`Up`, `Down`, `Home`, `End`) directed at a
-    /// focused non-text interactive control such as a `ListView`. Returns `true` when state changed.
+    /// Handles a column header click on a virtualized `DataGrid` registered under
+    /// `grid_key` (typically toggling sort ascending/descending/none). Returns `true` when
+    /// state changed.
+    fn on_data_grid_header_click(
+        &mut self,
+        _grid_key: &str,
+        _column_index: usize,
+        _ctx: &mut AppContext,
+    ) -> bool {
+        false
+    }
+
+    /// Handles a body row click on a virtualized `DataGrid` registered under `grid_key`.
+    /// Returns `true` when state changed.
+    fn on_data_grid_select(
+        &mut self,
+        _grid_key: &str,
+        _row_index: usize,
+        _ctx: &mut AppContext,
+    ) -> bool {
+        false
+    }
+
+    /// Handles pointer row hover inside a virtualized `DataGrid` registered under `grid_key`.
+    /// Returns `true` when hover state changed.
+    fn on_data_grid_hover(&mut self, _grid_key: &str, _row_index: Option<usize>) -> bool {
+        false
+    }
+
+    /// Handles clicking an expanded dropdown option inside a `ComboBox` registered under
+    /// `combo_key`. Returns `true` when state changed.
+    fn on_combo_select(&mut self, _combo_key: &str, _index: usize, _ctx: &mut AppContext) -> bool {
+        false
+    }
+
+    /// Handles directional or type-ahead keyboard navigation (`Up`, `Down`, `Left`, `Right`,
+    /// `PageUp`, `PageDown`, `Home`, `End`, or `Char` on `TypeAhead` controls) directed at a
+    /// focused non-text interactive control (`ListView`, `DataGrid`, `ComboBox`, `NavigationView`).
+    /// Returns `true` when state changed.
     fn on_navigation_key(&mut self, _key: &str, _event: KeyEvent, _ctx: &mut AppContext) -> bool {
+        false
+    }
+
+    /// Handles global window-level keyboard shortcuts (such as `Alt+Left` back navigation or
+    /// dialog default actions) before or alongside focused control routing. Returns `true`
+    /// when state changed.
+    fn on_global_key(&mut self, _event: KeyEvent, _ctx: &mut AppContext) -> bool {
         false
     }
 
@@ -566,16 +610,22 @@ impl<A: FluentApp> FluentWindow<A> {
             let _ = self.render_frame()?;
         }
         let mut hover_list = None;
+        let mut hover_grid = None;
         let events = self.last_scene.as_ref().map_or_default(|scene| {
             if let Some(lv) = scene.list_view_at(point) {
                 hover_list = Some((lv.key.clone(), lv.hit_test_point(point)));
+            }
+            if let Some(grid) = scene.data_grid_at(point) {
+                hover_grid = Some((grid.key.clone(), grid.hit_test_row(point)));
             }
             self.input_state
                 .handle_pointer(PointerEvent::Move(point), &scene.interactive_nodes)
         });
         let list_hover_changed =
             hover_list.is_some_and(|(key, row)| self.app.on_list_hover(&key, row));
-        if !events.is_empty() || list_hover_changed {
+        let grid_hover_changed =
+            hover_grid.is_some_and(|(key, row)| self.app.on_data_grid_hover(&key, row));
+        if !events.is_empty() || list_hover_changed || grid_hover_changed {
             let _ = self.render_frame()?;
         }
         Ok(events)
@@ -597,6 +647,9 @@ impl<A: FluentApp> FluentWindow<A> {
         let mut all_events = Vec::new();
         let mut activated_keys = Vec::new();
         let mut list_selection = None;
+        let mut grid_header_click = None;
+        let mut grid_row_select = None;
+        let mut combo_select = None;
         if let Some(scene) = &self.last_scene {
             for pointer_ev in [
                 PointerEvent::Move(point),
@@ -615,6 +668,20 @@ impl<A: FluentApp> FluentWindow<A> {
             {
                 list_selection = Some((lv.key.clone(), row));
             }
+            if let Some(grid) = scene.data_grid_at(point)
+                && activated_keys.iter().any(|k| k == &grid.key)
+            {
+                if let Some(col) = grid.hit_test_header(point) {
+                    grid_header_click = Some((grid.key.clone(), col));
+                } else if let Some(row) = grid.hit_test_row(point) {
+                    grid_row_select = Some((grid.key.clone(), row));
+                }
+            }
+            for action in &activated_keys {
+                if let Some((combo_key, opt_idx)) = parse_combo_option_key(action) {
+                    combo_select = Some((combo_key.to_owned(), opt_idx));
+                }
+            }
         }
 
         let mut action_ctx = AppContext::default();
@@ -623,6 +690,21 @@ impl<A: FluentApp> FluentWindow<A> {
         }
         if let Some((list_key, row)) = list_selection {
             let _ = self.app.on_list_select(&list_key, row, &mut action_ctx);
+        }
+        if let Some((grid_key, col)) = grid_header_click {
+            let _ = self
+                .app
+                .on_data_grid_header_click(&grid_key, col, &mut action_ctx);
+        }
+        if let Some((grid_key, row)) = grid_row_select {
+            let _ = self
+                .app
+                .on_data_grid_select(&grid_key, row, &mut action_ctx);
+        }
+        if let Some((combo_key, opt_idx)) = combo_select {
+            let _ = self
+                .app
+                .on_combo_select(&combo_key, opt_idx, &mut action_ctx);
         }
         self.apply_action_context(&action_ctx)?;
         let _ = self.render_frame()?;
@@ -690,6 +772,7 @@ impl<A: FluentApp> FluentWindow<A> {
         };
 
         let mut action_ctx = AppContext::default();
+        let _ = self.app.on_global_key(key, &mut action_ctx);
         if matches!(key, KeyEvent::Escape) {
             let _ = self.app.on_escape(&mut action_ctx);
         }
@@ -838,9 +921,14 @@ struct EventDispatchBatch {
     activated_keys: Vec<String>,
     text_keys: Vec<(String, KeyEvent)>,
     nav_keys: Vec<(String, KeyEvent)>,
+    global_keys: Vec<KeyEvent>,
     scrolls: Vec<(String, f32, ScrollState)>,
     list_selects: Vec<(String, usize)>,
     list_hovers: Vec<(String, Option<usize>)>,
+    grid_header_clicks: Vec<(String, usize)>,
+    grid_selects: Vec<(String, usize)>,
+    grid_hovers: Vec<(String, Option<usize>)>,
+    combo_selects: Vec<(String, usize)>,
     escape_pressed: bool,
 }
 
@@ -849,11 +937,22 @@ impl EventDispatchBatch {
         !self.activated_keys.is_empty()
             || !self.text_keys.is_empty()
             || !self.nav_keys.is_empty()
+            || !self.global_keys.is_empty()
             || !self.scrolls.is_empty()
             || !self.list_selects.is_empty()
             || !self.list_hovers.is_empty()
+            || !self.grid_header_clicks.is_empty()
+            || !self.grid_selects.is_empty()
+            || !self.grid_hovers.is_empty()
+            || !self.combo_selects.is_empty()
             || self.escape_pressed
     }
+}
+
+fn parse_combo_option_key(action: &str) -> Option<(&str, usize)> {
+    let (combo_key, idx_str) = action.rsplit_once("::option::")?;
+    let idx = idx_str.parse::<usize>().ok()?;
+    Some((combo_key, idx))
 }
 
 fn process_pointer_win32_event<A: FluentApp>(
@@ -881,6 +980,11 @@ fn process_pointer_win32_event<A: FluentApp>(
                     .list_hovers
                     .push((lv.key.clone(), lv.hit_test_point(pt)));
             }
+            if let Some(grid) = scene.data_grid_at(pt) {
+                batch
+                    .grid_hovers
+                    .push((grid.key.clone(), grid.hit_test_row(pt)));
+            }
             let ui_events = state
                 .input_state
                 .handle_pointer(PointerEvent::Move(pt), &scene.interactive_nodes);
@@ -904,13 +1008,26 @@ fn process_pointer_win32_event<A: FluentApp>(
                 .handle_pointer(PointerEvent::Up(pt), &scene.interactive_nodes);
             let start_len = batch.activated_keys.len();
             collect_activated_keys(&ui_events, scene, &mut batch.activated_keys);
+            let newly_activated = &batch.activated_keys[start_len..];
             if let Some(lv) = scene.list_view_at(pt)
-                && batch.activated_keys[start_len..]
-                    .iter()
-                    .any(|k| k == &lv.key)
+                && newly_activated.iter().any(|k| k == &lv.key)
                 && let Some(row) = lv.hit_test_point(pt)
             {
                 batch.list_selects.push((lv.key.clone(), row));
+            }
+            if let Some(grid) = scene.data_grid_at(pt)
+                && newly_activated.iter().any(|k| k == &grid.key)
+            {
+                if let Some(col) = grid.hit_test_header(pt) {
+                    batch.grid_header_clicks.push((grid.key.clone(), col));
+                } else if let Some(row) = grid.hit_test_row(pt) {
+                    batch.grid_selects.push((grid.key.clone(), row));
+                }
+            }
+            for action in newly_activated {
+                if let Some((combo_key, opt_idx)) = parse_combo_option_key(action) {
+                    batch.combo_selects.push((combo_key.to_owned(), opt_idx));
+                }
             }
             *needs_render = true;
             true
@@ -952,6 +1069,7 @@ fn process_win32_event<A: FluentApp>(
             if let (Some(key_ev), Some(scene)) =
                 (translate_key(key, modifiers), state.last_scene.as_ref())
             {
+                batch.global_keys.push(key_ev);
                 if matches!(key_ev, KeyEvent::Escape) {
                     batch.escape_pressed = true;
                 }
@@ -1045,6 +1163,11 @@ fn apply_loop_batch<A: FluentApp>(
     needs_render: &mut bool,
 ) {
     let mut action_ctx = AppContext::default();
+    for &key_ev in &batch.global_keys {
+        if state.app.on_global_key(key_ev, &mut action_ctx) {
+            *needs_render = true;
+        }
+    }
     if batch.escape_pressed && state.app.on_escape(&mut action_ctx) {
         *needs_render = true;
     }
@@ -1059,6 +1182,35 @@ fn apply_loop_batch<A: FluentApp>(
     }
     for (list_key, hovered) in &batch.list_hovers {
         if state.app.on_list_hover(list_key, *hovered) {
+            *needs_render = true;
+        }
+    }
+    for (grid_key, col) in &batch.grid_header_clicks {
+        if state
+            .app
+            .on_data_grid_header_click(grid_key, *col, &mut action_ctx)
+        {
+            *needs_render = true;
+        }
+    }
+    for (grid_key, row) in &batch.grid_selects {
+        if state
+            .app
+            .on_data_grid_select(grid_key, *row, &mut action_ctx)
+        {
+            *needs_render = true;
+        }
+    }
+    for (grid_key, hovered) in &batch.grid_hovers {
+        if state.app.on_data_grid_hover(grid_key, *hovered) {
+            *needs_render = true;
+        }
+    }
+    for (combo_key, opt_idx) in &batch.combo_selects {
+        if state
+            .app
+            .on_combo_select(combo_key, *opt_idx, &mut action_ctx)
+        {
             *needs_render = true;
         }
     }
@@ -1087,6 +1239,15 @@ fn apply_loop_batch<A: FluentApp>(
         }
     }
 
+    apply_loop_action_context(&action_ctx, ctx, state, needs_render);
+}
+
+fn apply_loop_action_context<A: FluentApp>(
+    action_ctx: &AppContext,
+    ctx: &forge_windows::SurfaceLoopContext<'_>,
+    state: &mut LoopState<'_, A>,
+    needs_render: &mut bool,
+) {
     for cmd in &action_ctx.animation_commands {
         apply_animation_command(state.animations, cmd);
         *needs_render = true;
