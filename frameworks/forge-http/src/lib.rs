@@ -33,10 +33,13 @@
 #![deny(missing_docs)]
 
 pub mod body_limit;
+pub mod chunked;
 pub mod client;
+pub mod cookie;
 pub mod cors;
 pub mod middleware;
 pub mod multipart;
+pub mod negotiation;
 pub mod rate_limit;
 pub mod server;
 pub mod sse;
@@ -47,10 +50,12 @@ use forge_foundation::{ErrorCode, ErrorDomain};
 
 pub use body_limit::{BodyLimitMiddleware, BodyLimitService};
 pub use bytes::Bytes;
+pub use chunked::{decode_chunked, encode_chunked};
 pub use client::{
     DEFAULT_CLIENT_TIMEOUT_MS, DEFAULT_MAX_RESPONSE_BYTES, ForgeHttpClient, HttpClientConfig,
     HttpClientRequestBuilder, HttpClientResponse, send_http1_request,
 };
+pub use cookie::{Cookie, SameSite, SetCookie, parse_cookie_header, parse_set_cookie};
 pub use cors::{CorsMiddleware, CorsPolicy, CorsPolicyBuilder, CorsService};
 pub use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header};
 pub use middleware::{
@@ -62,6 +67,7 @@ pub use multipart::{
     DEFAULT_MAX_MULTIPART_TOTAL_BYTES, MultipartLimits, MultipartPart, parse_multipart,
     parse_multipart_boundary, parse_multipart_request,
 };
+pub use negotiation::{select_language, select_media_type};
 pub use rate_limit::{
     ClientKeyExtractor, ManualRateLimitClock, RATE_LIMIT_LIMIT_HEADER, RATE_LIMIT_REMAINING_HEADER,
     RETRY_AFTER_HEADER, RateLimitClock, RateLimitDecision, RateLimitPolicy, RateLimiterMiddleware,
@@ -121,3 +127,7 @@ pub const ERR_HTTP_CLIENT_RESPONSE_TOO_LARGE: ErrorCode =
     ErrorCode::new(ErrorDomain::Foundation, 620);
 /// Error code for invalid [`HttpClientConfig`] settings.
 pub const ERR_HTTP_CLIENT_INVALID_CONFIG: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 621);
+/// Error code for malformed or insecure RFC 6265 cookies / `Set-Cookie` headers.
+pub const ERR_HTTP_INVALID_COOKIE: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 622);
+/// Error code for malformed RFC 9112 HTTP/1.1 chunked transfer-encoding frames or limits.
+pub const ERR_HTTP_CHUNKED_INVALID: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 623);

@@ -7,9 +7,9 @@ use forge_clr::{
 };
 use forge_foundation::{ForgeError, Result, WorkspaceInfo};
 
-/// All 13 top-level subcommands exposed by the unified `forge` CLI.
-pub const ALL_SUBCOMMANDS: [&str; 13] = [
-    "doctor", "compat", "info", "audit", "new", "build", "test", "check", "bench", "pack",
+/// All 14 top-level subcommands exposed by the unified `forge` CLI.
+pub const ALL_SUBCOMMANDS: [&str; 14] = [
+    "doctor", "compat", "info", "audit", "new", "build", "test", "check", "bench", "pack", "sbom",
     "inspect", "run", "help",
 ];
 
@@ -42,6 +42,8 @@ pub enum HelpTopic {
     Bench,
     /// `forge pack` help.
     Pack,
+    /// `forge sbom` help.
+    Sbom,
 }
 
 /// Options for `forge doctor`.
@@ -205,7 +207,7 @@ pub struct BenchCliOptions {
     pub json: bool,
 }
 
-/// Options for `forge pack [--binary <path>] [--output-dir <dir>] [--name <bundle>] [--version <semver>] [--license-file <path>] [--third-party-notices <path>] [--msix-publisher <pub>] [--msix-name <id>] [--json]`.
+/// Options for `forge pack [stage] [--binary <path>] [--output-dir <dir>] [--name <bundle>] [--version <semver>] [--license-file <path>] [--third-party-notices <path>] [--msix-publisher <pub>] [--msix-name <id>] [--with-sbom] [--sbom-workspace <dir>] [--deterministic-timestamp <iso>] [--json]`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PackCliOptions {
     /// One or more executable binary paths to stage into `bin/<exe>`.
@@ -224,7 +226,26 @@ pub struct PackCliOptions {
     pub msix_publisher: Option<String>,
     /// Optional MSIX `Identity Name`; must be paired with `msix_publisher`.
     pub msix_name: Option<String>,
+    /// Generate SPDX 2.3 `sbom.spdx.json` inside the staged bundle and write sorted `SHA256SUMS.txt`.
+    pub with_sbom: bool,
+    /// Optional workspace root used for SPDX SBOM generation when `with_sbom` is `true`.
+    pub sbom_workspace_root: Option<PathBuf>,
+    /// Optional deterministic UTC ISO-8601 timestamp for SPDX SBOM generation.
+    pub sbom_deterministic_timestamp: Option<String>,
     /// Emit deterministic JSON output.
+    pub json: bool,
+}
+
+/// Options for `forge sbom [--out <path>] [--deterministic-timestamp <iso>] [--workspace <dir>] [--json]`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SbomCliOptions {
+    /// Optional output path where SPDX 2.3 JSON is written (prints SPDX JSON to stdout when omitted).
+    pub out: Option<PathBuf>,
+    /// Optional deterministic UTC ISO-8601 timestamp (`YYYY-MM-DDTHH:MM:SSZ`).
+    pub deterministic_timestamp: Option<String>,
+    /// Optional explicit Cargo workspace directory (defaults to auto-discovered FORGE workspace root).
+    pub workspace: Option<PathBuf>,
+    /// Emit structured machine-readable JSON summary output.
     pub json: bool,
 }
 
@@ -259,9 +280,11 @@ pub enum Command {
     Bench(BenchCliOptions),
     /// Stage, seal, and self-verify a deterministic Windows 11 release bundle (`forge-pack`).
     Pack(PackCliOptions),
+    /// Generate a deterministic SPDX 2.3 JSON Software Bill of Materials (`forge-pack sbom`).
+    Sbom(SbomCliOptions),
 }
 
-const TOP_USAGE: &str = "usage: forge <doctor|compat|info|audit|new|build|test|check|bench|pack|inspect|run|help> [options] | forge --version";
+const TOP_USAGE: &str = "usage: forge <doctor|compat|info|audit|new|build|test|check|bench|pack|sbom|inspect|run|help> [options] | forge --version";
 
 /// Parses command-line arguments (excluding `argv[0]`) into a typed [`Command`].
 ///
@@ -295,6 +318,7 @@ where
         "check" => parse_check_args(rest),
         "bench" => parse_bench_args(rest),
         "pack" => parse_pack_args(rest),
+        "sbom" => parse_sbom_args(rest),
         other => Err(
             ForgeError::tooling(700, format!("unrecognized command or option: {other}"))
                 .with_context(TOP_USAGE),
@@ -318,16 +342,17 @@ fn parse_help_args(args: &[String]) -> Result<Command> {
             "check" => Ok(Command::Help(HelpTopic::Check)),
             "bench" => Ok(Command::Help(HelpTopic::Bench)),
             "pack" => Ok(Command::Help(HelpTopic::Pack)),
+            "sbom" => Ok(Command::Help(HelpTopic::Sbom)),
             "help" => Ok(Command::Help(HelpTopic::General)),
             other => Err(
                 ForgeError::tooling(701, format!("unknown help topic: {other}")).with_context(
-                    "valid topics: doctor, compat, info, audit, new, build, test, check, bench, pack, inspect, run, help",
+                    "valid topics: doctor, compat, info, audit, new, build, test, check, bench, pack, sbom, inspect, run, help",
                 ),
             ),
         },
         _ => Err(
             ForgeError::tooling(702, "too many arguments to `forge help`").with_context(
-                "usage: forge help [doctor|compat|info|audit|new|build|test|check|bench|pack|inspect|run|help]",
+                "usage: forge help [doctor|compat|info|audit|new|build|test|check|bench|pack|sbom|inspect|run|help]",
             ),
         ),
     }
@@ -1004,9 +1029,9 @@ fn take_pack_flag_value(
 }
 
 fn parse_pack_args(args: &[String]) -> Result<Command> {
-    const USAGE: &str = "usage: forge pack [--binary <path>] [--output-dir <dir>] [--name <bundle>] [--version <semver>] [--license-file <path>] [--third-party-notices <path>] [--msix-publisher <pub>] [--msix-name <id>] [--json]";
+    const USAGE: &str = "usage: forge pack [stage] [--binary <path>] [--output-dir <dir>] [--name <bundle>] [--version <semver>] [--license-file <path>] [--third-party-notices <path>] [--msix-publisher <pub>] [--msix-name <id>] [--with-sbom] [--sbom-workspace <dir>] [--deterministic-timestamp <iso>] [--json]";
     let mut opts = PackCliOptions::default();
-    let mut idx = 0;
+    let mut idx = usize::from(args.first().map(String::as_str) == Some("stage"));
 
     while let Some(arg) = args.get(idx) {
         if matches!(arg.as_str(), "-h" | "--help") {
@@ -1014,6 +1039,11 @@ fn parse_pack_args(args: &[String]) -> Result<Command> {
         }
         if arg == "--json" {
             opts.json = true;
+            idx += 1;
+            continue;
+        }
+        if arg == "--with-sbom" {
+            opts.with_sbom = true;
             idx += 1;
             continue;
         }
@@ -1063,6 +1093,16 @@ fn parse_pack_args(args: &[String]) -> Result<Command> {
                     args, &mut idx, flag, inline_val, USAGE,
                 )?);
             }
+            "--sbom-workspace" => {
+                opts.sbom_workspace_root = Some(PathBuf::from(take_pack_flag_value(
+                    args, &mut idx, flag, inline_val, USAGE,
+                )?));
+            }
+            "--deterministic-timestamp" => {
+                opts.sbom_deterministic_timestamp = Some(take_pack_flag_value(
+                    args, &mut idx, flag, inline_val, USAGE,
+                )?);
+            }
             _ => {
                 return Err(ForgeError::tooling(
                     745,
@@ -1083,6 +1123,55 @@ fn parse_pack_args(args: &[String]) -> Result<Command> {
     }
 
     Ok(Command::Pack(opts))
+}
+
+fn parse_sbom_args(args: &[String]) -> Result<Command> {
+    const USAGE: &str = "usage: forge sbom [--out <path>] [--deterministic-timestamp <iso>] [--workspace <dir>] [--json]";
+    let mut opts = SbomCliOptions::default();
+    let mut idx = 0;
+
+    while let Some(arg) = args.get(idx) {
+        if matches!(arg.as_str(), "-h" | "--help") {
+            return Ok(Command::Help(HelpTopic::Sbom));
+        }
+        if arg == "--json" {
+            opts.json = true;
+            idx += 1;
+            continue;
+        }
+
+        let (flag, inline_val) = match arg.split_once('=') {
+            Some((lhs, rhs)) => (lhs, Some(rhs)),
+            None => (arg.as_str(), None),
+        };
+        match flag {
+            "--out" | "--output" => {
+                opts.out = Some(PathBuf::from(take_pack_flag_value(
+                    args, &mut idx, flag, inline_val, USAGE,
+                )?));
+            }
+            "--deterministic-timestamp" => {
+                opts.deterministic_timestamp = Some(take_pack_flag_value(
+                    args, &mut idx, flag, inline_val, USAGE,
+                )?);
+            }
+            "--workspace" | "--workspace-root" => {
+                opts.workspace = Some(PathBuf::from(take_pack_flag_value(
+                    args, &mut idx, flag, inline_val, USAGE,
+                )?));
+            }
+            _ => {
+                return Err(ForgeError::tooling(
+                    750,
+                    format!("unrecognized option or argument for `forge sbom`: {arg}"),
+                )
+                .with_context(USAGE));
+            }
+        }
+        idx += 1;
+    }
+
+    Ok(Command::Sbom(opts))
 }
 
 fn parse_workflow_flags(
@@ -1313,23 +1402,39 @@ const HELP_BENCH: &str = "Usage:\n\
    --json                 Emit deterministic machine-readable JSON output\n";
 
 const HELP_PACK: &str = "Usage:\n\
-   forge pack [--binary <path>] [--output-dir <dir>] [--name <bundle>] [--version <semver>] [--license-file <path>] [--third-party-notices <path>] [--msix-publisher <pub>] [--msix-name <id>] [--json]\n\
+   forge pack [stage] [--binary <path>] [--output-dir <dir>] [--name <bundle>] [--version <semver>] [--license-file <path>] [--third-party-notices <path>] [--msix-publisher <pub>] [--msix-name <id>] [--with-sbom] [--sbom-workspace <dir>] [--deterministic-timestamp <iso>] [--json]\n\
  \n\
  Plans and invokes `cargo run -p forge-pack -- stage ...` from the FORGE\n\
  workspace root to stage binaries, validate LICENSE/THIRD_PARTY_NOTICES.txt,\n\
- optionally generate AppxManifest.xml, seal a deterministic .zip + SHA256SUMS.txt,\n\
- and self-verify the release bundle.\n\
+ optionally generate AppxManifest.xml and SPDX 2.3 sbom.spdx.json, seal a\n\
+ deterministic .zip + SHA256SUMS.txt, and self-verify the release bundle.\n\
  \n\
  Options:\n\
-   --binary <path>               Executable binary to stage into bin/ (repeatable; defaults to current forge binary)\n\
-   --output-dir <dir>            Output directory for <name>-<version>.zip and SHA256SUMS.txt (default: <workspace>/dist)\n\
-   --name <bundle>               Release bundle package name (default: forge-win11-x64)\n\
-   --version <semver>            Release semantic version (default: workspace version)\n\
-   --license-file <path>         Authoritative LICENSE file (default: <workspace>/LICENSE)\n\
-   --third-party-notices <path>  Third-party notices file (default: <workspace>/THIRD_PARTY_NOTICES.txt)\n\
-   --msix-publisher <pub>        Optional MSIX Identity Publisher (CN=...; paired with --msix-name)\n\
-   --msix-name <id>              Optional MSIX Identity Name (paired with --msix-publisher)\n\
-   --json                        Emit deterministic machine-readable JSON output\n";
+   --binary <path>                  Executable binary to stage into bin/ (repeatable; defaults to current forge binary)\n\
+   --output-dir <dir>               Output directory for <name>-<version>.zip and SHA256SUMS.txt (default: <workspace>/dist)\n\
+   --name <bundle>                  Release bundle package name (default: forge-win11-x64)\n\
+   --version <semver>               Release semantic version (default: workspace version)\n\
+   --license-file <path>            Authoritative LICENSE file (default: <workspace>/LICENSE)\n\
+   --third-party-notices <path>     Third-party notices file (default: <workspace>/THIRD_PARTY_NOTICES.txt)\n\
+   --msix-publisher <pub>           Optional MSIX Identity Publisher (CN=...; paired with --msix-name)\n\
+   --msix-name <id>                 Optional MSIX Identity Name (paired with --msix-publisher)\n\
+   --with-sbom                      Include deterministic SPDX 2.3 sbom.spdx.json in the staged bundle\n\
+   --sbom-workspace <dir>           Optional Cargo workspace root used when generating sbom.spdx.json\n\
+   --deterministic-timestamp <iso>  Deterministic UTC ISO-8601 timestamp (YYYY-MM-DDTHH:MM:SSZ) for SBOM generation\n\
+   --json                           Emit deterministic machine-readable JSON output\n";
+
+const HELP_SBOM: &str = "Usage:\n\
+   forge sbom [--out <path>] [--deterministic-timestamp <iso>] [--workspace <dir>] [--json]\n\
+ \n\
+ Plans and invokes `cargo run -p forge-pack -- sbom ...` from the FORGE\n\
+ workspace root to emit a byte-for-byte deterministic SPDX 2.3 JSON Software\n\
+ Bill of Materials from Cargo.lock, workspace metadata, and THIRD_PARTY_NOTICES.txt.\n\
+ \n\
+ Options:\n\
+   --out <path>                     Write SPDX 2.3 JSON to <path> instead of printing it to stdout\n\
+   --deterministic-timestamp <iso>  Deterministic UTC ISO-8601 timestamp (YYYY-MM-DDTHH:MM:SSZ)\n\
+   --workspace <dir>                Target Cargo workspace directory (default: FORGE workspace root)\n\
+   --json                           Emit structured machine-readable JSON summary output\n";
 
 /// Renders help text for the requested [`HelpTopic`].
 pub fn render_help(topic: HelpTopic) -> String {
@@ -1353,6 +1458,7 @@ pub fn render_help(topic: HelpTopic) -> String {
                check    Auto-detect and run formatting/lint verification (cargo fmt + clippy / dotnet warnaserror)\n\
                bench    Run the ForgeCLR Tier 0 vs Tier 1 vs Tier 2 x64 JIT benchmark suite (forge-bench)\n\
                pack     Stage, seal, and self-verify a deterministic release bundle (forge-pack)\n\
+               sbom     Generate a deterministic SPDX 2.3 JSON SBOM for the workspace (forge-pack sbom)\n\
                inspect  Inspect ECMA-335 PE/CLI metadata and optional CIL disassembly\n\
                run      Execute a managed .NET 10 assembly independently on ForgeCLR\n\
                help     Show detailed help for a subcommand\n\
@@ -1372,6 +1478,7 @@ pub fn render_help(topic: HelpTopic) -> String {
         HelpTopic::Check => String::from(HELP_CHECK),
         HelpTopic::Bench => String::from(HELP_BENCH),
         HelpTopic::Pack => String::from(HELP_PACK),
+        HelpTopic::Sbom => String::from(HELP_SBOM),
     }
 }
 
@@ -1700,6 +1807,57 @@ mod tests {
                 third_party_notices: Some(PathBuf::from("THIRD_PARTY_NOTICES.txt")),
                 msix_publisher: Some(String::from("CN=FORGE")),
                 msix_name: Some(String::from("Forge.App")),
+                with_sbom: false,
+                sbom_workspace_root: None,
+                sbom_deterministic_timestamp: None,
+                json: true,
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn parses_pack_stage_and_sbom_subcommands() -> Result<()> {
+        assert_eq!(
+            parse_args([
+                "pack",
+                "stage",
+                "--with-sbom",
+                "--sbom-workspace=repo/forge",
+                "--deterministic-timestamp",
+                "2026-06-01T00:00:00Z",
+                "--json"
+            ])?,
+            Command::Pack(PackCliOptions {
+                with_sbom: true,
+                sbom_workspace_root: Some(PathBuf::from("repo/forge")),
+                sbom_deterministic_timestamp: Some(String::from("2026-06-01T00:00:00Z")),
+                json: true,
+                ..PackCliOptions::default()
+            })
+        );
+        assert_eq!(
+            parse_args(["help", "sbom"])?,
+            Command::Help(HelpTopic::Sbom)
+        );
+        assert_eq!(
+            parse_args(["sbom"])?,
+            Command::Sbom(SbomCliOptions::default())
+        );
+        assert_eq!(
+            parse_args([
+                "sbom",
+                "--out",
+                "dist/sbom.spdx.json",
+                "--deterministic-timestamp=2026-06-01T00:00:00Z",
+                "--workspace",
+                "repo/forge",
+                "--json"
+            ])?,
+            Command::Sbom(SbomCliOptions {
+                out: Some(PathBuf::from("dist/sbom.spdx.json")),
+                deterministic_timestamp: Some(String::from("2026-06-01T00:00:00Z")),
+                workspace: Some(PathBuf::from("repo/forge")),
                 json: true,
             })
         );
@@ -1800,6 +1958,10 @@ mod tests {
         assert!(parse_args(["pack", "--name="]).is_err());
         assert!(parse_args(["pack", "--msix-publisher", "CN=FORGE"]).is_err());
         assert!(parse_args(["pack", "--msix-name", "Forge.App"]).is_err());
+        assert!(parse_args(["sbom", "--bogus"]).is_err());
+        assert!(parse_args(["sbom", "--out"]).is_err());
+        assert!(parse_args(["sbom", "--out="]).is_err());
+        assert!(parse_args(["sbom", "--deterministic-timestamp"]).is_err());
         assert!(parse_args(["info", "--bogus"]).is_err());
         assert!(parse_args(["info", "--path"]).is_err());
         assert!(parse_args(["info", "--path="]).is_err());
@@ -1840,6 +2002,7 @@ mod tests {
             HelpTopic::Check,
             HelpTopic::Bench,
             HelpTopic::Pack,
+            HelpTopic::Sbom,
         ] {
             let text = render_help(topic);
             assert!(text.contains("Usage:"));

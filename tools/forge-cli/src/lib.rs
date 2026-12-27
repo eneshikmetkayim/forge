@@ -23,8 +23,10 @@
 //!   (`cargo fmt --check` + `cargo clippy --all-targets -- -D warnings`, or `dotnet build --no-incremental --warnaserror`).
 //! - `forge bench [--smoke] [--filter <substring>] [--warmup <n>] [--iterations <n>] [--json]` —
 //!   reproducible `ForgeCLR` Tier 0 vs Tier 1 vs Tier 2 x64 JIT benchmark execution via `forge-bench`.
-//! - `forge pack [--binary <path>] [--output-dir <dir>] [--name <bundle>] [--version <semver>] [--license-file <path>] [--third-party-notices <path>] [--msix-publisher <pub>] [--msix-name <id>] [--json]` —
+//! - `forge pack [stage] [--binary <path>] [--output-dir <dir>] [--name <bundle>] [--version <semver>] [--license-file <path>] [--third-party-notices <path>] [--msix-publisher <pub>] [--msix-name <id>] [--with-sbom] [--json]` —
 //!   deterministic release bundle staging, sealing, and self-verification via `forge-pack`.
+//! - `forge sbom [--out <path>] [--deterministic-timestamp <iso>] [--workspace <dir>] [--json]` —
+//!   deterministic SPDX 2.3 JSON Software Bill of Materials generation via `forge-pack sbom`.
 //!
 //! # Examples
 //!
@@ -73,8 +75,8 @@ pub use bench::{
 pub use cli::{
     ALL_SUBCOMMANDS, AuditCliOptions, BenchCliOptions, BuildCliOptions, CheckCliOptions, Command,
     CompatOptions, DoctorOptions, HelpTopic, InfoCliOptions, InspectCliOptions, NewAction,
-    NewCreateOptions, PackCliOptions, RunCliOptions, TestCliOptions, parse_args, render_help,
-    render_version,
+    NewCreateOptions, PackCliOptions, RunCliOptions, SbomCliOptions, TestCliOptions, parse_args,
+    render_help, render_version,
 };
 pub use compat::{CompatReport, CompatibilityTierReport, build_compat_report, format_compat_text};
 pub use doctor::{
@@ -93,9 +95,9 @@ pub use inspect::{
 };
 pub use pack::{
     DEFAULT_LICENSE_FILE, DEFAULT_PACK_NAME, DEFAULT_PACK_OUTPUT_DIR,
-    DEFAULT_THIRD_PARTY_NOTICES_FILE, PackCommandPlan, PackReport, find_pack_workspace_root_from,
-    format_pack_text, looks_like_pack_workspace, plan_pack_command, resolve_pack_workspace_root,
-    run_pack,
+    DEFAULT_THIRD_PARTY_NOTICES_FILE, PackCommandPlan, PackReport, SbomCommandPlan, SbomReport,
+    find_pack_workspace_root_from, format_pack_text, format_sbom_text, looks_like_pack_workspace,
+    plan_pack_command, plan_sbom_command, resolve_pack_workspace_root, run_pack, run_sbom,
 };
 pub use run::{
     GcStatsReport, RunReport, TieredStatsReport, execution_mode_label, format_tiered_summary_text,
@@ -202,6 +204,10 @@ pub fn execute_command(command: Command) -> Result<CommandOutput> {
         Command::Pack(opts) => {
             let report = run_pack(&opts)?;
             render_with_code(&report, report.exit_code, opts.json, format_pack_text)
+        }
+        Command::Sbom(opts) => {
+            let report = run_sbom(&opts)?;
+            render_with_code(&report, report.exit_code, opts.json, format_sbom_text)
         }
     }
 }

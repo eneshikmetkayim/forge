@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use forge_cli::{
     ALL_SUBCOMMANDS, AuditReport, BenchReport, BuildReport, CANONICAL_LAYERS, CheckReport,
     CompatReport, DoctorReport, InfoReport, InspectReport, PackReport, ProjectKind, RunReport,
-    ScaffoldReport, TemplateListReport, TestReport,
+    SbomReport, ScaffoldReport, TemplateListReport, TestReport,
 };
 use forge_foundation::{CompatibilityLevel, ExecutionPlane};
 
@@ -606,16 +606,25 @@ fn cli_run_tier2_jit_promotes_hot_methods_in_json_and_text_modes() -> Result<(),
 
 #[test]
 fn cli_help_and_unknown_project_errors_for_build_and_test() -> Result<(), Box<dyn Error>> {
-    // 1. Verify `forge --help` lists all 13 unified subcommands.
+    // 1. Verify `forge --help` lists all 14 unified subcommands (including `sbom`).
     let help_out = run_forge(&["--help"])?;
     assert_success("forge --help", &help_out);
     let help_text = String::from_utf8_lossy(&help_out.stdout);
+    assert_eq!(ALL_SUBCOMMANDS.len(), 14);
     for cmd in ALL_SUBCOMMANDS {
         assert!(
             help_text.contains(cmd),
             "expected `{cmd}` in `forge --help` output:\n{help_text}"
         );
     }
+    assert!(help_text.contains("sbom"));
+
+    let sbom_help = run_forge(&["help", "sbom"])?;
+    assert_success("forge help sbom", &sbom_help);
+    let sbom_help_text = String::from_utf8_lossy(&sbom_help.stdout);
+    assert!(sbom_help_text.contains("forge sbom"));
+    assert!(sbom_help_text.contains("--out <path>"));
+    assert!(sbom_help_text.contains("--deterministic-timestamp"));
 
     let info_help = run_forge(&["help", "info"])?;
     assert_success("forge help info", &info_help);
@@ -669,6 +678,7 @@ fn cli_help_and_unknown_project_errors_for_build_and_test() -> Result<(), Box<dy
     assert!(pack_help_text.contains("--third-party-notices"));
     assert!(pack_help_text.contains("--msix-publisher"));
     assert!(pack_help_text.contains("--msix-name"));
+    assert!(pack_help_text.contains("--with-sbom"));
 
     // 2. Unknown project directory fails cleanly with structured ForgeError.
     let tmp = TempDir::new("workflows_unknown")?;
@@ -1019,7 +1029,7 @@ fn cli_info_and_audit_verify_real_and_simulated_workspaces_end_to_end() -> Resul
     assert_eq!(info.codename, "FORGE");
     assert_eq!(info.license, "PolyForm-Noncommercial-1.0.0");
     assert!(info.total_crates >= 40);
-    assert_eq!(info.subcommands.len(), 13);
+    assert_eq!(info.subcommands.len(), 14);
     for cmd in ALL_SUBCOMMANDS {
         assert!(
             info.subcommands.iter().any(|c| c == cmd),
@@ -1038,7 +1048,7 @@ fn cli_info_and_audit_verify_real_and_simulated_workspaces_end_to_end() -> Resul
     let info_text = String::from_utf8_lossy(&info_text_out.stdout);
     assert!(info_text.contains("=== FORGE Workspace Info ==="));
     assert!(info_text.contains("PolyForm-Noncommercial-1.0.0"));
-    assert!(info_text.contains("CLI Subcommands (13):"));
+    assert!(info_text.contains("CLI Subcommands (14):"));
 
     // 2. `forge audit --path <repo_root> --json` and text mode pass on real FORGE workspace.
     let audit_json_out = run_forge(&["audit", "--path", &repo_root_str, "--json"])?;
@@ -1105,6 +1115,127 @@ fn cli_info_and_audit_verify_real_and_simulated_workspaces_end_to_end() -> Resul
             .checks
             .iter()
             .any(|c| c.name == "workspace_crate_licenses" && !c.passed)
+    );
+    Ok(())
+}
+
+#[test]
+fn cli_sbom_generates_deterministic_spdx_2_3_json_end_to_end() -> Result<(), Box<dyn Error>> {
+    let repo_root = workspace_root()?;
+    let tmp = TempDir::new("phase28a_sbom")?;
+
+    let first_path = tmp.path().join("sbom-first.spdx.json");
+    let second_path = tmp.path().join("sbom-second.spdx.json");
+    let first_arg = first_path.to_string_lossy().into_owned();
+    let second_arg = second_path.to_string_lossy().into_owned();
+
+    let first_out = Command::new(forge_bin())
+        .args([
+            "sbom",
+            "--out",
+            &first_arg,
+            "--deterministic-timestamp",
+            "2026-01-01T00:00:00Z",
+        ])
+        .current_dir(&repo_root)
+        .env("CARGO_NET_OFFLINE", "true")
+        .output()?;
+    assert_success("forge sbom --out <temp>", &first_out);
+    let first_stdout = String::from_utf8_lossy(&first_out.stdout);
+    assert!(first_stdout.contains("=== FORGE SBOM ==="));
+    assert!(first_stdout.contains("SUCCEEDED"));
+
+    let second_out = Command::new(forge_bin())
+        .args([
+            "sbom",
+            "--out",
+            &second_arg,
+            "--deterministic-timestamp=2026-01-01T00:00:00Z",
+            "--json",
+        ])
+        .current_dir(&repo_root)
+        .env("CARGO_NET_OFFLINE", "true")
+        .output()?;
+    assert_success("forge sbom --out <temp> --json", &second_out);
+    let sbom_report: SbomReport = serde_json::from_slice(&second_out.stdout)?;
+    assert!(sbom_report.success);
+    assert_eq!(sbom_report.exit_code, 0);
+    assert!(
+        sbom_report
+            .command
+            .windows(2)
+            .any(|pair| pair == ["-p", "forge-pack"])
+    );
+    assert!(sbom_report.command.iter().any(|arg| arg == "sbom"));
+
+    let first_bytes = fs::read(&first_path)?;
+    let second_bytes = fs::read(&second_path)?;
+    assert_eq!(
+        first_bytes, second_bytes,
+        "expected byte-for-byte deterministic SPDX 2.3 JSON from `forge sbom`"
+    );
+
+    let spdx: serde_json::Value = serde_json::from_slice(&first_bytes)?;
+    assert_eq!(spdx["spdxVersion"], "SPDX-2.3");
+    assert_eq!(spdx["dataLicense"], "CC0-1.0");
+    assert_eq!(spdx["creationInfo"]["created"], "2026-01-01T00:00:00Z");
+    let spdx_text = String::from_utf8(first_bytes)?;
+    assert!(spdx_text.contains("PolyForm-Noncommercial-1.0.0"));
+    let packages = spdx["packages"]
+        .as_array()
+        .ok_or("expected packages array in SPDX 2.3 JSON")?;
+    assert!(
+        packages.len() >= 100,
+        "expected >= 100 packages in FORGE SPDX 2.3 SBOM, found {}",
+        packages.len()
+    );
+    Ok(())
+}
+
+#[test]
+fn cli_pack_stage_with_sbom_forwards_flag_end_to_end() -> Result<(), Box<dyn Error>> {
+    let repo_root = workspace_root()?;
+    let tmp = TempDir::new("phase28a_pack_sbom")?;
+    let stage_out_dir = tmp.path().join("stage-with-sbom");
+    let stage_out_str = stage_out_dir.to_string_lossy().into_owned();
+
+    let pack_out = Command::new(forge_bin())
+        .args([
+            "pack",
+            "stage",
+            "--with-sbom",
+            "--binary",
+            forge_bin(),
+            "--output-dir",
+            &stage_out_str,
+            "--name",
+            "forge-cli-sbom-e2e",
+            "--version",
+            "0.1.0",
+            "--json",
+        ])
+        .current_dir(&repo_root)
+        .env("CARGO_NET_OFFLINE", "true")
+        .output()?;
+    assert_success("forge pack stage --with-sbom --json", &pack_out);
+
+    let pack_report: PackReport = serde_json::from_slice(&pack_out.stdout)?;
+    assert!(pack_report.success);
+    assert_eq!(pack_report.exit_code, 0);
+    assert!(pack_report.command.iter().any(|arg| arg == "stage"));
+    assert!(pack_report.command.iter().any(|arg| arg == "--with-sbom"));
+    let release = pack_report
+        .release
+        .as_ref()
+        .ok_or("expected StageReleaseReport JSON in PackReport::release")?;
+    assert_eq!(release["sbom_included"], true);
+    assert_eq!(release["verified"], true);
+    let sbom_pkg_count = release["sbom_package_count"]
+        .as_u64()
+        .ok_or("expected sbom_package_count in release report")?;
+    assert!(
+        sbom_pkg_count >= 100,
+        "expected >= 100 SBOM packages in staged release, found {sbom_pkg_count}"
     );
     Ok(())
 }
