@@ -2,7 +2,9 @@
 
 use std::path::PathBuf;
 
-use forge_clr::{DEFAULT_HOT_CALL_THRESHOLD, ExecutionConfig, ExecutionMode, TieredConfig};
+use forge_clr::{
+    DEFAULT_HOT_CALL_THRESHOLD, ExecutionConfig, ExecutionMode, OptLevel, TieredConfig,
+};
 use forge_foundation::{ForgeError, Result, WorkspaceInfo};
 
 /// Help topic requested by `--help` or `forge help [topic]`.
@@ -248,10 +250,11 @@ enum RunModeFlag {
 }
 
 fn parse_run_args(args: &[String]) -> Result<Command> {
-    const USAGE: &str = "usage: forge run <path-to-dll> [--interpreter|--jit|--tiered] [--hot-threshold <n>] [--max-steps <n>] [--max-depth <n>] [--json]";
+    const USAGE: &str = "usage: forge run <path-to-dll> [--interpreter|--jit|--tiered|--tier2] [--hot-threshold <n>] [--max-steps <n>] [--max-depth <n>] [--json]";
     let mut path: Option<PathBuf> = None;
     let mut config = ExecutionConfig::default();
     let mut mode_flag: Option<RunModeFlag> = None;
+    let mut tier2 = false;
     let mut hot_threshold: Option<u32> = None;
     let mut json = false;
     let mut idx = 0;
@@ -268,6 +271,10 @@ fn parse_run_args(args: &[String]) -> Result<Command> {
             }
             "--tiered" => {
                 set_run_mode_flag(&mut mode_flag, RunModeFlag::Tiered, USAGE)?;
+            }
+            "--tier2" => {
+                set_run_mode_flag(&mut mode_flag, RunModeFlag::Tiered, USAGE)?;
+                tier2 = true;
             }
             "--hot-threshold" => {
                 idx += 1;
@@ -326,20 +333,7 @@ fn parse_run_args(args: &[String]) -> Result<Command> {
         idx += 1;
     }
 
-    if hot_threshold.is_some() && mode_flag != Some(RunModeFlag::Tiered) {
-        return Err(
-            ForgeError::tooling(731, "--hot-threshold requires `--tiered` execution mode")
-                .with_context(USAGE),
-        );
-    }
-
-    let execution_mode = match mode_flag.unwrap_or(RunModeFlag::Interpreter) {
-        RunModeFlag::Interpreter => ExecutionMode::InterpreterOnly,
-        RunModeFlag::Jit => ExecutionMode::JitWithInterpreterFallback,
-        RunModeFlag::Tiered => ExecutionMode::TieredJit(TieredConfig::new(
-            hot_threshold.unwrap_or(DEFAULT_HOT_CALL_THRESHOLD),
-        )),
-    };
+    let execution_mode = resolve_run_execution_mode(mode_flag, tier2, hot_threshold, USAGE)?;
 
     let path = path.ok_or_else(|| {
         ForgeError::tooling(719, "missing assembly path argument for `forge run`")
@@ -354,13 +348,40 @@ fn parse_run_args(args: &[String]) -> Result<Command> {
     }))
 }
 
+fn resolve_run_execution_mode(
+    mode_flag: Option<RunModeFlag>,
+    tier2: bool,
+    hot_threshold: Option<u32>,
+    usage: &str,
+) -> Result<ExecutionMode> {
+    if hot_threshold.is_some() && mode_flag != Some(RunModeFlag::Tiered) {
+        return Err(ForgeError::tooling(
+            731,
+            "--hot-threshold requires `--tiered` or `--tier2` execution mode",
+        )
+        .with_context(usage));
+    }
+
+    Ok(match mode_flag.unwrap_or(RunModeFlag::Interpreter) {
+        RunModeFlag::Interpreter => ExecutionMode::InterpreterOnly,
+        RunModeFlag::Jit => ExecutionMode::JitWithInterpreterFallback,
+        RunModeFlag::Tiered => {
+            let mut tiered = TieredConfig::new(hot_threshold.unwrap_or(DEFAULT_HOT_CALL_THRESHOLD));
+            if tier2 {
+                tiered = tiered.with_opt_level(OptLevel::Tier2Optimizing);
+            }
+            ExecutionMode::TieredJit(tiered)
+        }
+    })
+}
+
 fn set_run_mode_flag(slot: &mut Option<RunModeFlag>, next: RunModeFlag, usage: &str) -> Result<()> {
     if let Some(prev) = *slot
         && prev != next
     {
         return Err(ForgeError::tooling(
             730,
-            "conflicting execution mode flags for `forge run`: choose at most one of --interpreter, --jit, or --tiered",
+            "conflicting execution mode flags for `forge run`: choose at most one of --interpreter, --jit, or --tiered/--tier2",
         )
         .with_context(usage));
     }
@@ -538,13 +559,15 @@ pub fn render_help(topic: HelpTopic) -> String {
         ),
         HelpTopic::Run => String::from(
             "Usage:\n\
-               forge run <path-to-dll> [--interpreter|--jit|--tiered] [--hot-threshold <n>] [--max-steps <n>] [--max-depth <n>] [--json]\n\
+               forge run <path-to-dll> [--interpreter|--jit|--tiered|--tier2] [--hot-threshold <n>] [--max-steps <n>] [--max-depth <n>] [--json]\n\
              \n\
              Options:\n\
                --interpreter        Execute strictly on the Tier 0 reference CIL interpreter (default)\n\
                --jit                Eagerly JIT-compile eligible methods to Windows x64 with interpreter fallback\n\
                --tiered             Run Tier 0 -> Tier 1 custom Windows x64 JIT hot-method promotion\n\
-               --hot-threshold <n>  Call count threshold for Tier 1 promotion under --tiered (default: 4)\n\
+               --tier2              Run Tier 0 -> Tier 2 optimizing custom Windows x64 JIT hot-method promotion\n\
+                                    (standalone or combined with --tiered / --hot-threshold <n>)\n\
+               --hot-threshold <n>  Call count threshold for native JIT promotion under --tiered or --tier2 (default: 4)\n\
                --max-steps <n>      Maximum CIL instruction execution budget\n\
                --max-depth <n>      Maximum managed call stack depth\n\
                --json               Capture stdout and emit structured execution, GC, and tiered JIT stats JSON\n",
@@ -686,6 +709,48 @@ mod tests {
                 json: false,
             })
         );
+
+        let tier2_standalone_cmd = parse_args(["run", "--tier2", "app.dll"])?;
+        assert_eq!(
+            tier2_standalone_cmd,
+            Command::Run(RunCliOptions {
+                path: PathBuf::from("app.dll"),
+                config: ExecutionConfig::default(),
+                execution_mode: ExecutionMode::TieredJit(
+                    TieredConfig::new(DEFAULT_HOT_CALL_THRESHOLD)
+                        .with_opt_level(OptLevel::Tier2Optimizing)
+                ),
+                json: false,
+            })
+        );
+
+        let tier2_with_threshold_cmd =
+            parse_args(["run", "--tier2", "--hot-threshold", "2", "app.dll"])?;
+        assert_eq!(
+            tier2_with_threshold_cmd,
+            Command::Run(RunCliOptions {
+                path: PathBuf::from("app.dll"),
+                config: ExecutionConfig::default(),
+                execution_mode: ExecutionMode::TieredJit(
+                    TieredConfig::new(2).with_opt_level(OptLevel::Tier2Optimizing)
+                ),
+                json: false,
+            })
+        );
+
+        let tier2_with_tiered_cmd =
+            parse_args(["run", "--tiered", "--tier2", "--hot-threshold=3", "app.dll"])?;
+        assert_eq!(
+            tier2_with_tiered_cmd,
+            Command::Run(RunCliOptions {
+                path: PathBuf::from("app.dll"),
+                config: ExecutionConfig::default(),
+                execution_mode: ExecutionMode::TieredJit(
+                    TieredConfig::new(3).with_opt_level(OptLevel::Tier2Optimizing)
+                ),
+                json: false,
+            })
+        );
         Ok(())
     }
 
@@ -700,10 +765,13 @@ mod tests {
         assert!(parse_args(["run", "app.dll", "--max-steps", "abc"]).is_err());
         assert!(parse_args(["run", "app.dll", "--max-depth"]).is_err());
         assert!(parse_args(["run", "app.dll", "--jit", "--tiered"]).is_err());
+        assert!(parse_args(["run", "app.dll", "--jit", "--tier2"]).is_err());
         assert!(parse_args(["run", "app.dll", "--interpreter", "--jit"]).is_err());
+        assert!(parse_args(["run", "app.dll", "--interpreter", "--tier2"]).is_err());
         assert!(parse_args(["run", "app.dll", "--hot-threshold", "2"]).is_err());
         assert!(parse_args(["run", "app.dll", "--jit", "--hot-threshold=2"]).is_err());
         assert!(parse_args(["run", "app.dll", "--tiered", "--hot-threshold", "xyz"]).is_err());
+        assert!(parse_args(["run", "app.dll", "--tier2", "--hot-threshold", "xyz"]).is_err());
         assert!(parse_args(["new"]).is_err());
         assert!(parse_args(["new", "managed-console"]).is_err());
         assert!(parse_args(["new", "--list", "managed-console"]).is_err());

@@ -38,6 +38,8 @@ ForgeCLR is tested incrementally against selected workloads built with the .NET 
 
 A developer platform also needs a practical workflow. FORGE includes a unified CLI, managed assembly inspection and execution tools, compatibility checks, packaging utilities, diagnostics, benchmarks, and automated verification.
 
+The managed execution CLI exposes interpreter, eager JIT, tiered Tier 1, and Tier 2 optimizing modes through `forge run`. The standalone `--tier2` mode also reports promotion telemetry while keeping diagnostics separate from the managed program's standard output.
+
 These tools are part of the platform, not an afterthought.
 
 ## How the platform fits together
@@ -107,6 +109,7 @@ Build the sample C# application, inspect its assembly, and run it with ForgeCLR:
 dotnet build examples/managed-hello/ManagedHello.csproj -c Release -o target/managed-hello-out
 cargo run --bin forge -- inspect target/managed-hello-out/ManagedHello.dll --disasm
 cargo run --bin forge -- run target/managed-hello-out/ManagedHello.dll --tiered --hot-threshold 2
+cargo run --bin forge -- run target/managed-hello-out/ManagedHello.dll --tier2 --hot-threshold 2 --json
 ```
 
 ### Explore the native Windows examples
@@ -125,6 +128,9 @@ cargo run --bin forge-native-web -- --smoke-test
 - [Roadmap](docs/ROADMAP.md)
 - [Managed runtime compatibility](docs/COMPATIBILITY.md)
 - [Security audit](docs/SECURITY_AUDIT.md)
+- [Runtime reliability and stress testing](docs/RELIABILITY.md)
+- [Release readiness](docs/RELEASE_READINESS.md)
+- [Licensing](docs/LICENSING.md)
 - [Benchmark results](benchmarks/RESULTS.md)
 - [Dependencies policy](docs/DEPENDENCIES.md)
 - [Development guide](docs/DEVELOPMENT.md)

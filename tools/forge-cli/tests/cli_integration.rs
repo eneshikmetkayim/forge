@@ -388,9 +388,7 @@ fn cli_native_desktop_compiles_offline() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-#[test]
-fn cli_run_tiered_jit_promotes_hot_methods_and_emits_stats_json() -> Result<(), Box<dyn Error>> {
-    let tmp = TempDir::new("tiered_jit_run")?;
+fn build_tiered_demo_dll(tmp: &TempDir) -> Result<String, Box<dyn Error>> {
     let project_dir = tmp.path().join("tiered-demo");
     fs::create_dir_all(&project_dir)?;
 
@@ -447,7 +445,13 @@ public static class Program
         .join("Release")
         .join("net10.0")
         .join("TieredDemo.dll");
-    let dll_str = dll_path.to_string_lossy().into_owned();
+    Ok(dll_path.to_string_lossy().into_owned())
+}
+
+#[test]
+fn cli_run_tiered_jit_promotes_hot_methods_and_emits_stats_json() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new("tiered_jit_run")?;
+    let dll_str = build_tiered_demo_dll(&tmp)?;
 
     // 1. Interpreter baseline
     let interp_out = run_forge(&["run", &dll_str, "--interpreter", "--json"])?;
@@ -459,7 +463,7 @@ public static class Program
     assert_eq!(interp_report.tiered_stats.promoted_methods, 0);
     assert_eq!(interp_report.tiered_stats.tier1_jit_calls, 0);
 
-    // 2. Tiered JIT with --hot-threshold 2
+    // 2. Tiered Tier 1 JIT with --hot-threshold 2
     let tiered_out = run_forge(&[
         "run",
         &dll_str,
@@ -471,7 +475,9 @@ public static class Program
     assert_success("forge run --tiered --hot-threshold 2 --json", &tiered_out);
     let tiered_report: RunReport = serde_json::from_slice(&tiered_out.stdout)?;
     assert_eq!(tiered_report.execution_mode, "tiered");
+    assert_eq!(tiered_report.jit_opt_level.as_deref(), Some("tier1"));
     assert_eq!(tiered_report.hot_call_threshold, Some(2));
+    assert_eq!(tiered_report.tiered_stats.tier2_promoted_methods, 0);
     assert_eq!(tiered_report.exit_code, interp_report.exit_code);
     assert_eq!(tiered_report.stdout, interp_report.stdout);
     assert!(
@@ -495,8 +501,71 @@ public static class Program
     assert_success("forge run --jit --json", &jit_out);
     let jit_report: RunReport = serde_json::from_slice(&jit_out.stdout)?;
     assert_eq!(jit_report.execution_mode, "jit");
+    assert_eq!(jit_report.jit_opt_level, None);
     assert_eq!(jit_report.exit_code, interp_report.exit_code);
     assert_eq!(jit_report.stdout, interp_report.stdout);
+
+    Ok(())
+}
+
+#[test]
+fn cli_run_tier2_jit_promotes_hot_methods_in_json_and_text_modes() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new("tier2_jit_run")?;
+    let dll_str = build_tiered_demo_dll(&tmp)?;
+
+    let interp_out = run_forge(&["run", &dll_str, "--interpreter", "--json"])?;
+    assert_success("forge run --interpreter --json", &interp_out);
+    let interp_report: RunReport = serde_json::from_slice(&interp_out.stdout)?;
+
+    // 1. Standalone `--tier2 --hot-threshold 2 --json`
+    let tier2_out = run_forge(&["run", &dll_str, "--tier2", "--hot-threshold", "2", "--json"])?;
+    assert_success("forge run --tier2 --hot-threshold 2 --json", &tier2_out);
+    let tier2_report: RunReport = serde_json::from_slice(&tier2_out.stdout)?;
+    assert_eq!(tier2_report.execution_mode, "tiered-tier2");
+    assert_eq!(tier2_report.jit_opt_level.as_deref(), Some("tier2"));
+    assert_eq!(tier2_report.hot_call_threshold, Some(2));
+    assert_eq!(tier2_report.exit_code, interp_report.exit_code);
+    assert_eq!(tier2_report.stdout, interp_report.stdout);
+    assert!(
+        tier2_report.tiered_stats.promoted_methods >= 1,
+        "expected >= 1 promoted method under --tier2, got {:?}",
+        tier2_report.tiered_stats
+    );
+    assert!(
+        tier2_report.tiered_stats.tier2_promoted_methods >= 1,
+        "expected >= 1 Tier 2 promoted method under --tier2, got {:?}",
+        tier2_report.tiered_stats
+    );
+    assert!(
+        tier2_report.tiered_stats.tier1_jit_calls > 0,
+        "expected > 0 native JIT calls under --tier2, got {:?}",
+        tier2_report.tiered_stats
+    );
+    assert!(
+        tier2_report.tiered_stats.jit_cache_hits > 0,
+        "expected > 0 JIT cache hits under --tier2, got {:?}",
+        tier2_report.tiered_stats
+    );
+
+    // 2. Combined `--tiered --tier2 --hot-threshold=2` in text mode
+    let tier2_text_out = run_forge(&["run", &dll_str, "--tiered", "--tier2", "--hot-threshold=2"])?;
+    assert_success(
+        "forge run --tiered --tier2 --hot-threshold=2",
+        &tier2_text_out,
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&tier2_text_out.stdout).as_ref(),
+        interp_report.stdout
+    );
+    let tier2_stderr = String::from_utf8_lossy(&tier2_text_out.stderr);
+    assert!(
+        tier2_stderr.contains("mode=tiered-tier2") && tier2_stderr.contains("opt_level=tier2"),
+        "expected Tier 2 promotion summary on stderr, got: {tier2_stderr}"
+    );
+    assert!(
+        tier2_stderr.contains("tier2=1"),
+        "expected tier2=1 promoted method in stderr summary, got: {tier2_stderr}"
+    );
 
     Ok(())
 }
