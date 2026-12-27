@@ -30,7 +30,7 @@ fn forge_bench_smoke_json_and_table_verify_tier0_vs_tier1_parity() -> Result<(),
     assert!(report.smoke_mode);
     assert_eq!(report.filter, None);
     assert_eq!(report.measured_iterations, SMOKE_ITERATIONS);
-    assert_eq!(report.kernels.len(), 9);
+    assert_eq!(report.kernels.len(), 11);
 
     let expected_names = [
         "fib_iter",
@@ -42,6 +42,8 @@ fn forge_bench_smoke_json_and_table_verify_tier0_vs_tier1_parity() -> Result<(),
         "newton_sqrt_f64",
         "array_dot_f64",
         "sqrt_inlined_norm_f64",
+        "array_mix_i64",
+        "bitops_hash_u64",
     ];
     for (kernel, expected_name) in report.kernels.iter().zip(expected_names.iter()) {
         assert_eq!(kernel.name, *expected_name);
@@ -166,6 +168,41 @@ fn forge_bench_smoke_json_and_table_verify_tier0_vs_tier1_parity() -> Result<(),
         norm_kernel.tier2_loop_invariants_hoisted
     );
 
+    // Verify Phase 21C / 23C Tier 2 inductive BCE on both double[] and long[] kernels,
+    // and Tier 2 Dominator CSE on bitops_hash_u64.
+    let dot_kernel = report
+        .kernels
+        .iter()
+        .find(|k| k.name == "array_dot_f64")
+        .ok_or("missing array_dot_f64 kernel")?;
+    assert!(
+        dot_kernel.tier2_bounds_checks_eliminated > 0,
+        "expected Tier 2 BCE on array_dot_f64, got {}",
+        dot_kernel.tier2_bounds_checks_eliminated
+    );
+
+    let mix_kernel = report
+        .kernels
+        .iter()
+        .find(|k| k.name == "array_mix_i64")
+        .ok_or("missing array_mix_i64 kernel")?;
+    assert!(
+        mix_kernel.tier2_bounds_checks_eliminated > 0,
+        "expected Tier 2 inductive BCE on array_mix_i64 (long[]), got {}",
+        mix_kernel.tier2_bounds_checks_eliminated
+    );
+
+    let bitops_kernel = report
+        .kernels
+        .iter()
+        .find(|k| k.name == "bitops_hash_u64")
+        .ok_or("missing bitops_hash_u64 kernel")?;
+    assert!(
+        bitops_kernel.tier2_cse_eliminated > 0,
+        "expected Tier 2 Dominator CSE on bitops_hash_u64, got {}",
+        bitops_kernel.tier2_cse_eliminated
+    );
+
     // Verify --filter f64 runs only the 5 IEEE-754 f64 SSE2 kernels cleanly.
     let filtered_out = Command::new(bin)
         .args(["--smoke", "--filter", "f64", "--json"])
@@ -200,7 +237,7 @@ fn forge_bench_smoke_json_and_table_verify_tier0_vs_tier1_parity() -> Result<(),
     assert!(!unmatched_out.status.success());
     assert!(String::from_utf8_lossy(&unmatched_out.stderr).contains("FORGE-TOOL-"));
 
-    // Verify Markdown/text table mode succeeds cleanly for all 9 kernels.
+    // Verify Markdown/text table mode succeeds cleanly for all 11 kernels.
     let text_out = Command::new(bin).args(["--smoke"]).output()?;
     assert!(
         text_out.status.success(),
@@ -211,6 +248,8 @@ fn forge_bench_smoke_json_and_table_verify_tier0_vs_tier1_parity() -> Result<(),
     for name in expected_names {
         assert!(table.contains(name), "missing {name} in Markdown table");
     }
+    assert!(table.contains("BCE"));
+    assert!(table.contains("CSE"));
     assert!(table.contains("EXACT"));
     Ok(())
 }

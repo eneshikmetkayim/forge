@@ -76,7 +76,7 @@ pub struct BenchOptions {
     pub warmup: usize,
     /// Number of timed measurement iterations per kernel.
     pub iterations: usize,
-    /// Optional case-sensitive substring filter matching kernel names (runs all 9 kernels when `None`).
+    /// Optional case-sensitive substring filter matching kernel names (runs all 11 kernels when `None`).
     pub filter: Option<String>,
     /// When `true`, uses compact workload inputs suitable for fast CI verification.
     pub smoke: bool,
@@ -110,7 +110,7 @@ pub fn render_help() -> String {
          Options:\n\
            --warmup <n>          Untimed warmup iterations per kernel (default: 3; smoke: 1)\n\
            --iterations <n>      Timed iterations per kernel (default: 25; smoke: 3)\n\
-           --filter <substring>  Run only kernels whose name contains <substring> (default: all 9 kernels)\n\
+           --filter <substring>  Run only kernels whose name contains <substring> (default: all 11 kernels)\n\
            --smoke               Use compact inputs and low iteration counts for fast CI checks\n\
            --json                Emit deterministic machine-readable JSON output\n\
            -h, --help            Display this help message\n",
@@ -258,7 +258,7 @@ pub struct BenchmarkEnvironment {
 pub struct KernelBenchmarkResult {
     /// Canonical kernel identifier (`fib_iter`, `prime_count`, `gcd_batch`, `sum_loop`,
     /// `horner_poly_f64`, `harmonic_sum_f64`, `newton_sqrt_f64`, `array_dot_f64`,
-    /// `sqrt_inlined_norm_f64`).
+    /// `sqrt_inlined_norm_f64`, `array_mix_i64`, `bitops_hash_u64`).
     pub name: String,
     /// Return value representation kind (`"i64"` or `"f64"`).
     pub value_kind: String,
@@ -326,6 +326,12 @@ pub struct KernelBenchmarkResult {
     /// Pure loop-invariant expressions hoisted into loop preheaders by Tier 2 `forge-ir`.
     #[serde(default)]
     pub tier2_loop_invariants_hoisted: usize,
+    /// Array element bounds checks eliminated by Tier 2 inductive BCE (`forge-ir`).
+    #[serde(default)]
+    pub tier2_bounds_checks_eliminated: usize,
+    /// Redundant pure operations eliminated by Tier 2 Dominator CSE (`forge-ir`).
+    #[serde(default)]
+    pub tier2_cse_eliminated: usize,
     /// Median Tier 0 interpreter execution latency in microseconds.
     pub tier0_median_us: f64,
     /// 95th-percentile Tier 0 interpreter execution latency in microseconds.
@@ -585,6 +591,52 @@ const KERNELS_CS: &str = r"namespace ForgeBenchKernels
             }
             return total;
         }
+
+        public static long ArrayMixI64(int length, int repeats)
+        {
+            long[] data = new long[length];
+            for (int i = 0; i < data.Length; i++)
+            {
+                long v = ((long)(i + 1) * 0x0101_0101_0001_0003L) ^ 0x5A5A_A5A5_1234_5678L;
+                data[i] = v;
+            }
+            long total = 0L;
+            for (int r = 0; r < repeats; r++)
+            {
+                ulong acc = (ulong)r + 0x9E37_79B9_7F4A_7C15UL;
+                for (int i = 0; i < data.Length; i++)
+                {
+                    ulong elem = (ulong)data[i];
+                    ulong rotL = System.Numerics.BitOperations.RotateLeft(elem, 13);
+                    ulong rotR = System.Numerics.BitOperations.RotateRight(acc, 7);
+                    acc = (acc ^ rotL) + rotR + 1UL;
+                }
+                total = total ^ (long)acc;
+            }
+            return total;
+        }
+
+        public static long BitopsHashU64(long seed, int rounds)
+        {
+            ulong state = (ulong)seed ^ 0x9E37_79B9_7F4A_7C15UL;
+            ulong acc = 0x243F_6A88_85A3_08D3UL;
+            for (int i = 1; i <= rounds; i++)
+            {
+                ulong mixed = state ^ ((ulong)(uint)i * 0xBF58_476D_1CE4_E5B9UL);
+                ulong r1 = System.Numerics.BitOperations.RotateLeft(mixed, 17);
+                ulong r2 = System.Numerics.BitOperations.RotateRight(mixed, 23);
+                ulong r1Dup = System.Numerics.BitOperations.RotateLeft(mixed, 17);
+                int popA = System.Numerics.BitOperations.PopCount(r1 ^ r2);
+                int popB = System.Numerics.BitOperations.PopCount(r1Dup ^ r2);
+                int lz = System.Numerics.BitOperations.LeadingZeroCount(mixed | 1UL);
+                int tz = System.Numerics.BitOperations.TrailingZeroCount(mixed | 1UL);
+                int lg = System.Numerics.BitOperations.Log2(mixed | 1UL);
+                ulong bits = (ulong)(uint)(popA + popB + lz + tz + lg);
+                state = System.Numerics.BitOperations.RotateLeft(state + r1 + bits, 9) ^ r2;
+                acc = (acc + state) ^ System.Numerics.BitOperations.RotateRight(r1Dup + bits, 5);
+            }
+            return (long)(acc ^ state);
+        }
     }
 }
 ";
@@ -647,6 +699,7 @@ struct KernelSpec {
 fn kernel_specs(smoke: bool) -> Vec<KernelSpec> {
     let mut specs = int_kernel_specs(smoke);
     specs.extend(f64_kernel_specs(smoke));
+    specs.extend(bitops_and_i64_array_kernel_specs(smoke));
     specs
 }
 
@@ -804,6 +857,37 @@ fn f64_kernel_specs(smoke: bool) -> Vec<KernelSpec> {
                 JitValue::from_f64(1.5),
                 JitValue::I32(norm_count),
             ],
+        },
+    ]
+}
+
+fn bitops_and_i64_array_kernel_specs(smoke: bool) -> Vec<KernelSpec> {
+    let (mix_len, mix_repeats, bitops_rounds) = if smoke {
+        (64, 4, 400)
+    } else {
+        (512, 40, 25_000)
+    };
+    let seed: i64 = 0x1234_5678_9ABC_DEF0_u64.cast_signed();
+    vec![
+        KernelSpec {
+            name: "array_mix_i64",
+            method_name: "ArrayMixI64",
+            return_kind: KernelReturnKind::Int,
+            needs_gc_context: true,
+            description: "Phase 23C long[] ArrayStorage::I64 + inductive BCE + BitOperations.RotateLeft/Right x64 rol/ror",
+            input_summary: format!("len={mix_len}, rep={mix_repeats}"),
+            interp_args: vec![Value::I32(mix_len), Value::I32(mix_repeats)],
+            jit_args: vec![JitValue::I32(mix_len), JitValue::I32(mix_repeats)],
+        },
+        KernelSpec {
+            name: "bitops_hash_u64",
+            method_name: "BitopsHashU64",
+            return_kind: KernelReturnKind::Int,
+            needs_gc_context: false,
+            description: "Phase 21C BitOperations (RotateLeft/Right, PopCount, LZCNT/TZCNT, Log2) + Tier 2 Dominator CSE",
+            input_summary: format!("rounds={bitops_rounds}"),
+            interp_args: vec![Value::I64(seed), Value::I32(bitops_rounds)],
+            jit_args: vec![JitValue::I64(seed), JitValue::I32(bitops_rounds)],
         },
     ]
 }
@@ -1099,6 +1183,8 @@ fn benchmark_single_kernel(
         tier2_opt_total: report_t2.opt_stats.total_optimizations(),
         tier2_functions_inlined: report_t2.opt_stats.functions_inlined,
         tier2_loop_invariants_hoisted: report_t2.opt_stats.loop_invariants_hoisted,
+        tier2_bounds_checks_eliminated: report_t2.opt_stats.bounds_checks_eliminated,
+        tier2_cse_eliminated: report_t2.opt_stats.cse_eliminated,
         tier0_median_us,
         tier0_p95_us,
         tier1_median_us,
@@ -1322,17 +1408,17 @@ pub fn format_markdown_table(report: &BenchmarkReport) -> String {
     let _ = writeln!(out);
     let _ = writeln!(
         out,
-        "| Kernel                | Type | Inputs                | Tier 0 Med (us) | Tier 1 Med (us) | Tier 2 Med (us) | Tier 2 P95 (us) |   T2/T0 | T2/T1 | Code B (T1->T2) | Regs | Parity | W^X | SEH |"
+        "| Kernel                | Type | Inputs                | Tier 0 Med (us) | Tier 1 Med (us) | Tier 2 Med (us) | Tier 2 P95 (us) |   T2/T0 | T2/T1 | Code B (T1->T2) | Regs | BCE | CSE | Parity | W^X | SEH |"
     );
     let _ = writeln!(
         out,
-        "|-----------------------|------|-----------------------|----------------:|----------------:|----------------:|----------------:|--------:|------:|----------------:|-----:|:------:|:---:|:---:|"
+        "|-----------------------|------|-----------------------|----------------:|----------------:|----------------:|----------------:|--------:|------:|----------------:|-----:|----:|----:|:------:|:---:|:---:|"
     );
     for k in &report.kernels {
         let code_col = format!("{}->{}", k.tier1_code_size_bytes, k.tier2_code_size_bytes);
         let _ = writeln!(
             out,
-            "| {:<21} | {:<4} | {:<21} | {:>15.3} | {:>15.3} | {:>15.3} | {:>15.3} | {:>6.1}x | {:>4.2}x | {:>15} | {:>4} | {:^6} | {:^3} | {:^3} |",
+            "| {:<21} | {:<4} | {:<21} | {:>15.3} | {:>15.3} | {:>15.3} | {:>15.3} | {:>6.1}x | {:>4.2}x | {:>15} | {:>4} | {:>3} | {:>3} | {:^6} | {:^3} | {:^3} |",
             k.name,
             k.value_kind,
             k.input_summary,
@@ -1344,6 +1430,8 @@ pub fn format_markdown_table(report: &BenchmarkReport) -> String {
             k.tier2_vs_tier1_speedup_x,
             code_col,
             k.tier2_registers_allocated,
+            k.tier2_bounds_checks_eliminated,
+            k.tier2_cse_eliminated,
             if k.verified_equal { "EXACT" } else { "FAIL" },
             if k.wx_execute_read_only && k.tier2_wx_execute_read_only {
                 "OK"

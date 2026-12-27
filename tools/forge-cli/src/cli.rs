@@ -190,7 +190,7 @@ impl Default for CheckCliOptions {
     }
 }
 
-/// Options for `forge bench [--smoke] [--filter <pattern>] [--warmup <n>] [--iterations <n>] [--json]`.
+/// Options for `forge bench [--smoke] [--filter <substring>] [--warmup <n>] [--iterations <n>] [--json]`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct BenchCliOptions {
     /// Use compact benchmark inputs and low iteration counts for fast smoke runs.
@@ -634,82 +634,62 @@ fn set_run_mode_flag(slot: &mut Option<RunModeFlag>, next: RunModeFlag, usage: &
     Ok(())
 }
 
-fn parse_new_args(args: &[String]) -> Result<Command> {
-    const USAGE: &str = "usage: forge new --list [--json] | forge new <template> <output-dir> [--name <name>] [--forge-root <path>] [--force] [--json]";
-    let mut list = false;
-    let mut force = false;
-    let mut json = false;
-    let mut name: Option<String> = None;
-    let mut forge_root: Option<PathBuf> = None;
-    let mut positionals: Vec<String> = Vec::new();
-    let mut idx = 0;
-
-    while let Some(arg) = args.get(idx) {
-        match arg.as_str() {
-            "-h" | "--help" => return Ok(Command::Help(HelpTopic::New)),
-            "--list" => list = true,
-            "--force" => force = true,
-            "--json" => json = true,
-            "--name" => {
-                idx += 1;
-                let value = args.get(idx).ok_or_else(|| {
-                    ForgeError::tooling(720, "--name requires a project name argument")
-                        .with_context(USAGE)
-                })?;
-                name = Some(value.clone());
-            }
-            "--forge-root" => {
-                idx += 1;
-                let value = args.get(idx).ok_or_else(|| {
-                    ForgeError::tooling(721, "--forge-root requires a directory path argument")
-                        .with_context(USAGE)
-                })?;
-                forge_root = Some(PathBuf::from(value));
-            }
-            other if other.starts_with("--name=") => {
-                name = Some(other.trim_start_matches("--name=").to_owned());
-            }
-            other if other.starts_with("--forge-root=") => {
-                forge_root = Some(PathBuf::from(other.trim_start_matches("--forge-root=")));
-            }
-            flag if flag.starts_with('-') => {
-                return Err(ForgeError::tooling(
-                    722,
-                    format!("unrecognized option for `forge new`: {flag}"),
-                )
-                .with_context(USAGE));
-            }
-            positional => positionals.push(positional.to_owned()),
-        }
-        idx += 1;
+fn parse_non_empty_template_flag(raw: &str, usage: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ForgeError::tooling(
+            720,
+            "--template requires a non-empty template identifier",
+        )
+        .with_context(usage));
     }
+    Ok(trimmed.to_owned())
+}
 
-    if list {
-        if !positionals.is_empty() || name.is_some() || forge_root.is_some() || force {
-            return Err(ForgeError::tooling(
-                723,
-                "`--list` cannot be combined with template scaffolding arguments",
-            )
-            .with_context("usage: forge new --list [--json]"));
-        }
-        return Ok(Command::New(NewAction::List { json }));
+fn take_flag_value<'a>(
+    args: &'a [String],
+    idx: &mut usize,
+    inline: Option<&'a str>,
+    code: u16,
+    msg: &str,
+    usage: &str,
+) -> Result<&'a str> {
+    if let Some(val) = inline {
+        return Ok(val);
     }
+    *idx += 1;
+    args.get(*idx)
+        .map(String::as_str)
+        .ok_or_else(|| ForgeError::tooling(code, msg).with_context(usage))
+}
 
+fn finalize_new_create(
+    template_flag: Option<String>,
+    positionals: Vec<String>,
+    name: Option<String>,
+    forge_root: Option<PathBuf>,
+    force: bool,
+    json: bool,
+    usage: &str,
+) -> Result<Command> {
     let mut pos_iter = positionals.into_iter();
-    let template = pos_iter.next().ok_or_else(|| {
-        ForgeError::tooling(724, "missing `<template>` argument for `forge new`")
-            .with_context(USAGE)
-    })?;
+    let template = match template_flag {
+        Some(explicit) => explicit,
+        None => pos_iter.next().ok_or_else(|| {
+            ForgeError::tooling(724, "missing `<template>` argument for `forge new`")
+                .with_context(usage)
+        })?,
+    };
     let output_dir = pos_iter.next().map(PathBuf::from).ok_or_else(|| {
         ForgeError::tooling(725, "missing `<output-dir>` argument for `forge new`")
-            .with_context(USAGE)
+            .with_context(usage)
     })?;
     if let Some(extra) = pos_iter.next() {
         return Err(ForgeError::tooling(
             726,
             format!("unexpected extra positional argument: {extra}"),
         )
-        .with_context(USAGE));
+        .with_context(usage));
     }
 
     Ok(Command::New(NewAction::Create(NewCreateOptions {
@@ -720,6 +700,99 @@ fn parse_new_args(args: &[String]) -> Result<Command> {
         force,
         json,
     })))
+}
+
+fn parse_new_args(args: &[String]) -> Result<Command> {
+    const USAGE: &str = "usage: forge new --list [--json] | forge new [--template] <template> <output-dir> [--name <name>] [--forge-root <path>] [--force] [--json]";
+    let mut list = false;
+    let mut force = false;
+    let mut json = false;
+    let mut template_flag: Option<String> = None;
+    let mut name: Option<String> = None;
+    let mut forge_root: Option<PathBuf> = None;
+    let mut positionals: Vec<String> = Vec::new();
+    let mut idx = 0;
+
+    while let Some(arg) = args.get(idx) {
+        let (flag, inline) = match arg.split_once('=') {
+            Some((lhs, rhs)) => (lhs, Some(rhs)),
+            None => (arg.as_str(), None),
+        };
+        match flag {
+            "-h" | "--help" if inline.is_none() => return Ok(Command::Help(HelpTopic::New)),
+            "--list" if inline.is_none() => list = true,
+            "--force" if inline.is_none() => force = true,
+            "--json" if inline.is_none() => json = true,
+            "--template" => {
+                let raw = take_flag_value(
+                    args,
+                    &mut idx,
+                    inline,
+                    720,
+                    "--template requires a template identifier",
+                    USAGE,
+                )?;
+                template_flag = Some(parse_non_empty_template_flag(raw, USAGE)?);
+            }
+            "--name" => {
+                let raw = take_flag_value(
+                    args,
+                    &mut idx,
+                    inline,
+                    720,
+                    "--name requires a project name argument",
+                    USAGE,
+                )?;
+                name = Some(raw.to_owned());
+            }
+            "--forge-root" => {
+                let raw = take_flag_value(
+                    args,
+                    &mut idx,
+                    inline,
+                    721,
+                    "--forge-root requires a directory path argument",
+                    USAGE,
+                )?;
+                forge_root = Some(PathBuf::from(raw));
+            }
+            other if other.starts_with('-') => {
+                return Err(ForgeError::tooling(
+                    722,
+                    format!("unrecognized option for `forge new`: {arg}"),
+                )
+                .with_context(USAGE));
+            }
+            _ => positionals.push(arg.clone()),
+        }
+        idx += 1;
+    }
+
+    if list {
+        if !positionals.is_empty()
+            || template_flag.is_some()
+            || name.is_some()
+            || forge_root.is_some()
+            || force
+        {
+            return Err(ForgeError::tooling(
+                723,
+                "`--list` cannot be combined with template scaffolding arguments",
+            )
+            .with_context("usage: forge new --list [--json]"));
+        }
+        return Ok(Command::New(NewAction::List { json }));
+    }
+
+    finalize_new_create(
+        template_flag,
+        positionals,
+        name,
+        forge_root,
+        force,
+        json,
+        USAGE,
+    )
 }
 
 fn parse_build_args(args: &[String]) -> Result<Command> {
@@ -811,7 +884,7 @@ fn parse_check_args(args: &[String]) -> Result<Command> {
 }
 
 fn parse_bench_args(args: &[String]) -> Result<Command> {
-    const USAGE: &str = "usage: forge bench [--smoke] [--filter <pattern>] [--warmup <n>] [--iterations <n>] [--json]";
+    const USAGE: &str = "usage: forge bench [--smoke] [--filter <substring>] [--warmup <n>] [--iterations <n>] [--json]";
     let mut smoke = false;
     let mut filter: Option<String> = None;
     let mut warmup: Option<usize> = None;
@@ -827,7 +900,7 @@ fn parse_bench_args(args: &[String]) -> Result<Command> {
             "--filter" => {
                 idx += 1;
                 let value = args.get(idx).ok_or_else(|| {
-                    ForgeError::tooling(739, "--filter requires a non-empty pattern")
+                    ForgeError::tooling(739, "--filter requires a non-empty kernel substring")
                         .with_context(USAGE)
                 })?;
                 filter = Some(parse_non_empty_pattern(value, USAGE)?);
@@ -894,7 +967,8 @@ fn parse_non_empty_pattern(raw: &str, usage: &str) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(
-            ForgeError::tooling(739, "--filter requires a non-empty pattern").with_context(usage),
+            ForgeError::tooling(739, "--filter requires a non-empty kernel substring")
+                .with_context(usage),
         );
     }
     Ok(trimmed.to_owned())
@@ -1174,16 +1248,17 @@ const HELP_RUN: &str = "Usage:\n\
 
 const HELP_NEW: &str = "Usage:\n\
    forge new --list [--json]\n\
-   forge new <template> <output-dir> [--name <name>] [--forge-root <path>] [--force] [--json]\n\
+   forge new [--template] <template> <output-dir> [--name <name>] [--forge-root <path>] [--force] [--json]\n\
  \n\
  Templates:\n\
    managed-console  Minimal .NET 10.0 C# console app executable on ForgeCLR\n\
    native-service   Rust-native service (forge-config, forge-logging, forge-di, forge-hosting)\n\
-   native-web       Rust-native HTTP web service (forge-web, forge-http, forge-telemetry)\n\
+   native-web       Rust-native HTTP web service (ObservabilityMiddleware /metrics, RequestIdMiddleware, CompressionMiddleware, health probes)\n\
    native-desktop   Windows 11 Direct2D/DirectWrite Fluent 2 desktop app (ADR-004)\n\
  \n\
  Options:\n\
    --list               List available templates and descriptions\n\
+   --template <id>      Explicitly specify the project template identifier\n\
    --name <name>        Override the generated project/package name\n\
    --forge-root <path>  Local FORGE workspace root for native path dependencies\n\
    --force              Allow scaffolding into an existing non-empty directory\n\
@@ -1224,17 +1299,18 @@ const HELP_CHECK: &str = "Usage:\n\
    --json        Emit deterministic machine-readable JSON output\n";
 
 const HELP_BENCH: &str = "Usage:\n\
-   forge bench [--smoke] [--filter <pattern>] [--warmup <n>] [--iterations <n>] [--json]\n\
+   forge bench [--smoke] [--filter <substring>] [--warmup <n>] [--iterations <n>] [--json]\n\
  \n\
  Plans and invokes `cargo run --release -p forge-bench -- ...` from the FORGE\n\
- workspace root and forwards structured Tier 0 / Tier 1 / Tier 2 benchmark results.\n\
+ workspace root and forwards structured Tier 0 / Tier 1 / Tier 2 benchmark results\n\
+ across all 11 deterministic .NET 10 JIT benchmark kernels.\n\
  \n\
  Options:\n\
-   --smoke              Use compact inputs and low iteration counts for fast checks\n\
-   --filter <pattern>   Run only kernels whose name contains <pattern>\n\
-   --warmup <n>         Override untimed warmup iterations per kernel\n\
-   --iterations <n>     Override timed measurement iterations per kernel (>= 1)\n\
-   --json               Emit deterministic machine-readable JSON output\n";
+   --smoke                Use compact inputs and low iteration counts for fast checks\n\
+   --filter <substring>   Run only kernels whose name contains <substring>\n\
+   --warmup <n>           Override untimed warmup iterations per kernel\n\
+   --iterations <n>       Override timed measurement iterations per kernel (>= 1)\n\
+   --json                 Emit deterministic machine-readable JSON output\n";
 
 const HELP_PACK: &str = "Usage:\n\
    forge pack [--binary <path>] [--output-dir <dir>] [--name <bundle>] [--version <semver>] [--license-file <path>] [--third-party-notices <path>] [--msix-publisher <pub>] [--msix-name <id>] [--json]\n\
@@ -1403,6 +1479,33 @@ mod tests {
         assert_eq!(
             parse_args(["help", "test"])?,
             Command::Help(HelpTopic::Test)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn parses_new_template_flag_variants() -> Result<()> {
+        assert_eq!(
+            parse_args(["new", "--template", "native-web", "out/web-flag", "--json"])?,
+            Command::New(NewAction::Create(NewCreateOptions {
+                template: String::from("native-web"),
+                output_dir: PathBuf::from("out/web-flag"),
+                name: None,
+                forge_root: None,
+                force: false,
+                json: true,
+            }))
+        );
+        assert_eq!(
+            parse_args(["new", "--template=native-web", "out/web-eq"])?,
+            Command::New(NewAction::Create(NewCreateOptions {
+                template: String::from("native-web"),
+                output_dir: PathBuf::from("out/web-eq"),
+                name: None,
+                forge_root: None,
+                force: false,
+                json: false,
+            }))
         );
         Ok(())
     }
@@ -1662,7 +1765,11 @@ mod tests {
         assert!(parse_args(["run", "app.dll", "--tier2", "--hot-threshold", "xyz"]).is_err());
         assert!(parse_args(["new"]).is_err());
         assert!(parse_args(["new", "managed-console"]).is_err());
+        assert!(parse_args(["new", "--template"]).is_err());
+        assert!(parse_args(["new", "--template=", "out/web"]).is_err());
+        assert!(parse_args(["new", "--template", "native-web"]).is_err());
         assert!(parse_args(["new", "--list", "managed-console"]).is_err());
+        assert!(parse_args(["new", "--list", "--template", "native-web"]).is_err());
         assert!(parse_args(["build", "--bogus"]).is_err());
         assert!(parse_args(["build", "--path"]).is_err());
         assert!(parse_args(["build", "--path="]).is_err());
@@ -1674,9 +1781,16 @@ mod tests {
         assert!(parse_args(["check", "--path="]).is_err());
         assert!(parse_args(["check", "dir1", "dir2"]).is_err());
         assert!(parse_args(["bench", "--bogus"]).is_err());
+        assert!(parse_args(["bench", "extra_positional"]).is_err());
         assert!(parse_args(["bench", "--filter"]).is_err());
         assert!(parse_args(["bench", "--filter="]).is_err());
+        assert!(parse_args(["bench", "--filter", "   "]).is_err());
+        assert!(parse_args(["bench", "--warmup"]).is_err());
+        assert!(parse_args(["bench", "--warmup="]).is_err());
         assert!(parse_args(["bench", "--warmup", "abc"]).is_err());
+        assert!(parse_args(["bench", "--iterations"]).is_err());
+        assert!(parse_args(["bench", "--iterations="]).is_err());
+        assert!(parse_args(["bench", "--iterations", "abc"]).is_err());
         assert!(parse_args(["bench", "--iterations", "0"]).is_err());
         assert!(parse_args(["bench", "--iterations=0"]).is_err());
         assert!(parse_args(["pack", "--bogus"]).is_err());

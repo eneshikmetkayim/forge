@@ -85,7 +85,7 @@ impl TemplateKind {
                 "Rust-native supervised service using OptionsMonitor, SupervisedHost/RestartPolicy, and redacted JSON logging"
             }
             Self::NativeWeb => {
-                "Rust-native HTTP web service with /health/live, /health/ready, CorsPolicy, forge-web, forge-http, and forge-telemetry"
+                "Rust-native HTTP web service with ObservabilityMiddleware (/metrics), RequestIdMiddleware, CompressionMiddleware (gzip), /health/live, /health/ready, and CorsPolicy"
             }
             Self::NativeDesktop => {
                 "Windows 11 Direct2D/DirectWrite Fluent 2 desktop app using forge-ui-core, forge-ui-fluent, and forge-ui-d2d"
@@ -848,12 +848,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use forge_di::ServiceProvider;
 use forge_foundation::Result;
 use forge_hosting::ctrl_c_trigger;
-use forge_http::{CorsPolicy, HttpResponse, Method, StatusCode};
+use forge_http::{CorsPolicy, HttpResponse, Method, REQUEST_ID_HEADER, StatusCode};
 use forge_logging::{LogConfig, LogFormat, LogLevel};
 use forge_telemetry::TelemetryConfig;
 use forge_web::{
-    HEALTH_LIVE_PATH, HEALTH_READY_PATH, HealthCheck, HealthCheckFuture, HealthCheckResult,
-    HealthRegistry, RequestContext, WebAppBuilder,
+    CompressionConfig, CompressionMiddleware, DEFAULT_METRICS_PATH, HEALTH_LIVE_PATH,
+    HEALTH_READY_PATH, HealthCheck, HealthCheckFuture, HealthCheckResult, HealthRegistry,
+    ObservabilityConfig, ObservabilityMiddleware, ObservabilityState, RequestContext,
+    RequestIdConfig, RequestIdMiddleware, WebAppBuilder,
 };
 use serde::Serialize;
 
@@ -915,14 +917,31 @@ async fn run_server() -> Result<()> {
         .with_environment("development");
     telemetry_cfg.validate()?;
 
+    let observability_state = ObservabilityState::with_config(
+        ObservabilityConfig::new().with_metrics_path(DEFAULT_METRICS_PATH),
+    )?;
+    let observability_middleware = ObservabilityMiddleware::new(observability_state);
+
+    let request_id_middleware = RequestIdMiddleware::new(
+        RequestIdConfig::new()
+            .with_header_name(REQUEST_ID_HEADER)
+            .with_prefix("req-"),
+    );
+
+    let compression_middleware = CompressionMiddleware::new(
+        CompressionConfig::new()
+            .with_gzip(true)
+            .with_deflate(true),
+    );
+
     let health_registry =
         HealthRegistry::new("__PKG_NAME__").with_readiness_check(ServiceReadinessCheck);
 
     let cors_policy = CorsPolicy::builder()
         .allow_origin("http://localhost:3000")
         .allow_methods([Method::GET, Method::POST])
-        .allow_headers(["content-type", "x-request-id"])
-        .expose_header("x-request-id")
+        .allow_headers(["content-type", REQUEST_ID_HEADER])
+        .expose_header(REQUEST_ID_HEADER)
         .max_age_secs(300)
         .build()?;
 
@@ -937,6 +956,10 @@ async fn run_server() -> Result<()> {
             services.add_singleton_instance(Arc::new(telemetry_cfg.clone()));
             Ok(())
         })
+        .with_observability_middleware(observability_middleware)
+        .mount_metrics_endpoint(DEFAULT_METRICS_PATH)
+        .with_request_id_middleware(request_id_middleware)
+        .with_compression_middleware(compression_middleware)
         .with_health_registry(health_registry)
         .add_health_probes()
         .with_cors(cors_policy)
@@ -950,9 +973,10 @@ async fn run_server() -> Result<()> {
     tracing::info!(
         service = %service_name,
         addr = %running.addr(),
+        metrics_endpoint = DEFAULT_METRICS_PATH,
         live_probe = HEALTH_LIVE_PATH,
         ready_probe = HEALTH_READY_PATH,
-        "listening on ephemeral loopback address (GET /health/live, GET /health/ready, GET /api/info); press Ctrl+C to stop"
+        "listening on ephemeral loopback address (GET /metrics, GET /health/live, GET /health/ready, GET /api/info); press Ctrl+C to stop"
     );
 
     ctrl_c_trigger().await;
@@ -1241,10 +1265,20 @@ mod tests {
         assert!(service_main.contains("format_json_log_line"));
 
         let web_main = &all_files[2][1].1;
+        assert!(web_main.contains("ObservabilityMiddleware"));
+        assert!(web_main.contains("ObservabilityState"));
+        assert!(web_main.contains("DEFAULT_METRICS_PATH"));
+        assert!(web_main.contains("mount_metrics_endpoint"));
+        assert!(web_main.contains("RequestIdMiddleware"));
+        assert!(web_main.contains("CompressionMiddleware"));
+        assert!(web_main.contains("with_gzip(true)"));
         assert!(web_main.contains("HealthRegistry"));
         assert!(web_main.contains("add_health_probes"));
         assert!(web_main.contains("HEALTH_LIVE_PATH"));
         assert!(web_main.contains("HEALTH_READY_PATH"));
+        assert!(web_main.contains("/metrics"));
+        assert!(web_main.contains("/health/live"));
+        assert!(web_main.contains("/health/ready"));
         assert!(web_main.contains("CorsPolicy"));
         assert!(web_main.contains("with_cors"));
     }
