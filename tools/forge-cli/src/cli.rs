@@ -22,6 +22,10 @@ pub enum HelpTopic {
     Run,
     /// `forge new` help.
     New,
+    /// `forge build` help.
+    Build,
+    /// `forge test` help.
+    Test,
 }
 
 /// Options for `forge doctor`.
@@ -92,6 +96,48 @@ pub struct NewCreateOptions {
     pub json: bool,
 }
 
+/// Options for `forge build [--path <dir>] [--release] [--json]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildCliOptions {
+    /// Target project directory (defaults to `.`).
+    pub path: PathBuf,
+    /// Build in release mode (`cargo build --release` / `dotnet build -c Release`).
+    pub release: bool,
+    /// Emit deterministic JSON output.
+    pub json: bool,
+}
+
+impl Default for BuildCliOptions {
+    fn default() -> Self {
+        Self {
+            path: PathBuf::from("."),
+            release: false,
+            json: false,
+        }
+    }
+}
+
+/// Options for `forge test [--path <dir>] [--release] [--json]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TestCliOptions {
+    /// Target project directory (defaults to `.`).
+    pub path: PathBuf,
+    /// Run tests in release mode (`cargo test --release` / `dotnet test -c Release`).
+    pub release: bool,
+    /// Emit deterministic JSON output.
+    pub json: bool,
+}
+
+impl Default for TestCliOptions {
+    fn default() -> Self {
+        Self {
+            path: PathBuf::from("."),
+            release: false,
+            json: false,
+        }
+    }
+}
+
 /// Parsed top-level `forge` CLI command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
@@ -109,10 +155,14 @@ pub enum Command {
     Run(RunCliOptions),
     /// List or scaffold developer project templates.
     New(NewAction),
+    /// Auto-detect and build a Rust-native (`Cargo.toml`) or managed `.NET` (`*.csproj`) project.
+    Build(BuildCliOptions),
+    /// Auto-detect and test a Rust-native (`Cargo.toml`) or managed `.NET` (`*.csproj`) project.
+    Test(TestCliOptions),
 }
 
 const TOP_USAGE: &str =
-    "usage: forge <doctor|compat|inspect|run|new|help> [options] | forge --version";
+    "usage: forge <doctor|compat|new|build|test|inspect|run|help> [options] | forge --version";
 
 /// Parses command-line arguments (excluding `argv[0]`) into a typed [`Command`].
 ///
@@ -139,6 +189,8 @@ where
         "inspect" => parse_inspect_args(rest),
         "run" => parse_run_args(rest),
         "new" => parse_new_args(rest),
+        "build" => parse_build_args(rest),
+        "test" => parse_test_args(rest),
         other => Err(
             ForgeError::tooling(700, format!("unrecognized command or option: {other}"))
                 .with_context(TOP_USAGE),
@@ -155,14 +207,16 @@ fn parse_help_args(args: &[String]) -> Result<Command> {
             "inspect" => Ok(Command::Help(HelpTopic::Inspect)),
             "run" => Ok(Command::Help(HelpTopic::Run)),
             "new" => Ok(Command::Help(HelpTopic::New)),
+            "build" => Ok(Command::Help(HelpTopic::Build)),
+            "test" => Ok(Command::Help(HelpTopic::Test)),
             other => Err(
                 ForgeError::tooling(701, format!("unknown help topic: {other}"))
-                    .with_context("valid topics: doctor, compat, inspect, run, new"),
+                    .with_context("valid topics: doctor, compat, new, build, test, inspect, run"),
             ),
         },
         _ => Err(
             ForgeError::tooling(702, "too many arguments to `forge help`")
-                .with_context("usage: forge help [doctor|compat|inspect|run|new]"),
+                .with_context("usage: forge help [doctor|compat|new|build|test|inspect|run]"),
         ),
     }
 }
@@ -477,6 +531,99 @@ fn parse_new_args(args: &[String]) -> Result<Command> {
     })))
 }
 
+fn parse_build_args(args: &[String]) -> Result<Command> {
+    const USAGE: &str = "usage: forge build [--path <dir>] [--release] [--json]";
+    let Some((path, release, json)) = parse_workflow_flags(args, "build", USAGE)? else {
+        return Ok(Command::Help(HelpTopic::Build));
+    };
+    Ok(Command::Build(BuildCliOptions {
+        path,
+        release,
+        json,
+    }))
+}
+
+fn parse_test_args(args: &[String]) -> Result<Command> {
+    const USAGE: &str = "usage: forge test [--path <dir>] [--release] [--json]";
+    let Some((path, release, json)) = parse_workflow_flags(args, "test", USAGE)? else {
+        return Ok(Command::Help(HelpTopic::Test));
+    };
+    Ok(Command::Test(TestCliOptions {
+        path,
+        release,
+        json,
+    }))
+}
+
+fn parse_workflow_flags(
+    args: &[String],
+    subcommand: &str,
+    usage: &str,
+) -> Result<Option<(PathBuf, bool, bool)>> {
+    let mut path = PathBuf::from(".");
+    let mut path_set = false;
+    let mut release = false;
+    let mut json = false;
+    let mut idx = 0;
+
+    while let Some(arg) = args.get(idx) {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(None),
+            "--release" => release = true,
+            "--json" => json = true,
+            "--path" => {
+                idx += 1;
+                let value = args.get(idx).ok_or_else(|| {
+                    ForgeError::tooling(733, "--path requires a directory path argument")
+                        .with_context(usage)
+                })?;
+                if value.trim().is_empty() {
+                    return Err(ForgeError::tooling(
+                        733,
+                        "--path requires a non-empty directory path",
+                    )
+                    .with_context(usage));
+                }
+                path = PathBuf::from(value);
+                path_set = true;
+            }
+            other if other.starts_with("--path=") => {
+                let value = other.trim_start_matches("--path=");
+                if value.trim().is_empty() {
+                    return Err(ForgeError::tooling(
+                        733,
+                        "--path requires a non-empty directory path",
+                    )
+                    .with_context(usage));
+                }
+                path = PathBuf::from(value);
+                path_set = true;
+            }
+            flag if flag.starts_with('-') => {
+                return Err(ForgeError::tooling(
+                    734,
+                    format!("unrecognized option for `forge {subcommand}`: {flag}"),
+                )
+                .with_context(usage));
+            }
+            positional => {
+                if path_set {
+                    return Err(ForgeError::tooling(
+                        735,
+                        format!("unexpected extra positional argument: {positional}"),
+                    )
+                    .with_context(usage));
+                }
+                path = PathBuf::from(positional);
+                path_set = true;
+            }
+        }
+        idx += 1;
+    }
+
+    Ok(Some((path, release, json)))
+}
+
 fn parse_u32_flag(flag: &str, raw: &str, usage: &str) -> Result<u32> {
     raw.parse::<u32>().map_err(|err| {
         ForgeError::tooling(732, format!("invalid {flag} value: {raw}"))
@@ -513,6 +660,79 @@ pub fn render_version() -> String {
     )
 }
 
+const HELP_DOCTOR: &str = "Usage:\n\
+   forge doctor [--json]\n\
+ \n\
+ Probes host OS/architecture, rustc/cargo toolchains, installed .NET SDKs\n\
+ (checking for .NET 10 LTS), and FORGE execution plane readiness.\n";
+
+const HELP_COMPAT: &str = "Usage:\n\
+   forge compat [--json]\n\
+ \n\
+ Reports FORGE's honest, evidence-backed compatibility coverage across\n\
+ L1-L4 tiers and explicitly lists unsupported runtime areas.\n";
+
+const HELP_INSPECT: &str = "Usage:\n\
+   forge inspect <path-to-dll> [--disasm] [--json]\n\
+ \n\
+ Options:\n\
+   --disasm  Decode and include CIL instructions for each method body\n\
+   --json    Emit deterministic machine-readable JSON output\n";
+
+const HELP_RUN: &str = "Usage:\n\
+   forge run <path-to-dll> [--interpreter|--jit|--tiered|--tier2] [--hot-threshold <n>] [--max-steps <n>] [--max-depth <n>] [--json]\n\
+ \n\
+ Options:\n\
+   --interpreter        Execute strictly on the Tier 0 reference CIL interpreter (default)\n\
+   --jit                Eagerly JIT-compile eligible methods to Windows x64 with interpreter fallback\n\
+   --tiered             Run Tier 0 -> Tier 1 custom Windows x64 JIT hot-method promotion\n\
+   --tier2              Run Tier 0 -> Tier 2 optimizing custom Windows x64 JIT hot-method promotion\n\
+                        (standalone or combined with --tiered / --hot-threshold <n>)\n\
+   --hot-threshold <n>  Call count threshold for native JIT promotion under --tiered or --tier2 (default: 4)\n\
+   --max-steps <n>      Maximum CIL instruction execution budget\n\
+   --max-depth <n>      Maximum managed call stack depth\n\
+   --json               Capture stdout and emit structured execution, GC, and tiered JIT stats JSON\n";
+
+const HELP_NEW: &str = "Usage:\n\
+   forge new --list [--json]\n\
+   forge new <template> <output-dir> [--name <name>] [--forge-root <path>] [--force] [--json]\n\
+ \n\
+ Templates:\n\
+   managed-console  Minimal .NET 10.0 C# console app executable on ForgeCLR\n\
+   native-service   Rust-native service (forge-config, forge-logging, forge-di, forge-hosting)\n\
+   native-web       Rust-native HTTP web service (forge-web, forge-http, forge-telemetry)\n\
+   native-desktop   Windows 11 Direct2D/DirectWrite Fluent 2 desktop app (ADR-004)\n\
+ \n\
+ Options:\n\
+   --list               List available templates and descriptions\n\
+   --name <name>        Override the generated project/package name\n\
+   --forge-root <path>  Local FORGE workspace root for native path dependencies\n\
+   --force              Allow scaffolding into an existing non-empty directory\n\
+   --json               Emit deterministic machine-readable JSON output\n";
+
+const HELP_BUILD: &str = "Usage:\n\
+   forge build [--path <dir>] [--release] [--json]\n\
+ \n\
+ Auto-detects project kind (`Cargo.toml` -> Rust-native via `cargo build`,\n\
+ `*.csproj` -> Managed .NET via `dotnet build`), executes the build, and\n\
+ reports exit status, project kind, and discovered output artifacts.\n\
+ \n\
+ Options:\n\
+   --path <dir>  Target project directory (default: current directory)\n\
+   --release     Build with release optimizations (`--release` / `-c Release`)\n\
+   --json        Emit deterministic machine-readable JSON output\n";
+
+const HELP_TEST: &str = "Usage:\n\
+   forge test [--path <dir>] [--release] [--json]\n\
+ \n\
+ Auto-detects project kind (`Cargo.toml` -> `cargo test`, `*.csproj` ->\n\
+ `dotnet test`), executes tests, and reports a structured summary.\n\
+ \n\
+ Options:\n\
+   --path <dir>  Target project directory (default: current directory)\n\
+   --release     Execute tests in release profile (`--release` / `-c Release`)\n\
+   --json        Emit deterministic machine-readable JSON output\n";
+
 /// Renders help text for the requested [`HelpTopic`].
 pub fn render_help(topic: HelpTopic) -> String {
     match topic {
@@ -527,69 +747,23 @@ pub fn render_help(topic: HelpTopic) -> String {
              Commands:\n\
                doctor   Probe Rust, Cargo, .NET 10 SDK, and FORGE execution plane readiness\n\
                compat   Display honest, evidence-backed .NET 10 LTS compatibility coverage\n\
+               new      List or scaffold managed and Rust-native FORGE project templates\n\
+               build    Auto-detect and build a Rust-native (Cargo.toml) or managed .NET (*.csproj) project\n\
+               test     Auto-detect and run tests for a Rust-native (Cargo.toml) or managed .NET (*.csproj) project\n\
                inspect  Inspect ECMA-335 PE/CLI metadata and optional CIL disassembly\n\
                run      Execute a managed .NET 10 assembly independently on ForgeCLR\n\
-               new      List or scaffold managed and Rust-native FORGE project templates\n\
                help     Show detailed help for a subcommand\n\
              \n\
              Run `forge help <command>` for subcommand options.\n",
             version = WorkspaceInfo::current().workspace_version()
         ),
-        HelpTopic::Doctor => String::from(
-            "Usage:\n\
-               forge doctor [--json]\n\
-             \n\
-             Probes host OS/architecture, rustc/cargo toolchains, installed .NET SDKs\n\
-             (checking for .NET 10 LTS), and FORGE execution plane readiness.\n",
-        ),
-        HelpTopic::Compat => String::from(
-            "Usage:\n\
-               forge compat [--json]\n\
-             \n\
-             Reports FORGE's honest, evidence-backed compatibility coverage across\n\
-             L1-L4 tiers and explicitly lists unsupported runtime areas.\n",
-        ),
-        HelpTopic::Inspect => String::from(
-            "Usage:\n\
-               forge inspect <path-to-dll> [--disasm] [--json]\n\
-             \n\
-             Options:\n\
-               --disasm  Decode and include CIL instructions for each method body\n\
-               --json    Emit deterministic machine-readable JSON output\n",
-        ),
-        HelpTopic::Run => String::from(
-            "Usage:\n\
-               forge run <path-to-dll> [--interpreter|--jit|--tiered|--tier2] [--hot-threshold <n>] [--max-steps <n>] [--max-depth <n>] [--json]\n\
-             \n\
-             Options:\n\
-               --interpreter        Execute strictly on the Tier 0 reference CIL interpreter (default)\n\
-               --jit                Eagerly JIT-compile eligible methods to Windows x64 with interpreter fallback\n\
-               --tiered             Run Tier 0 -> Tier 1 custom Windows x64 JIT hot-method promotion\n\
-               --tier2              Run Tier 0 -> Tier 2 optimizing custom Windows x64 JIT hot-method promotion\n\
-                                    (standalone or combined with --tiered / --hot-threshold <n>)\n\
-               --hot-threshold <n>  Call count threshold for native JIT promotion under --tiered or --tier2 (default: 4)\n\
-               --max-steps <n>      Maximum CIL instruction execution budget\n\
-               --max-depth <n>      Maximum managed call stack depth\n\
-               --json               Capture stdout and emit structured execution, GC, and tiered JIT stats JSON\n",
-        ),
-        HelpTopic::New => String::from(
-            "Usage:\n\
-               forge new --list [--json]\n\
-               forge new <template> <output-dir> [--name <name>] [--forge-root <path>] [--force] [--json]\n\
-             \n\
-             Templates:\n\
-               managed-console  Minimal .NET 10.0 C# console app executable on ForgeCLR\n\
-               native-service   Rust-native service (forge-config, forge-logging, forge-di, forge-hosting)\n\
-               native-web       Rust-native HTTP web service (forge-web, forge-http, forge-telemetry)\n\
-               native-desktop   Windows 11 Direct2D/DirectWrite Fluent 2 desktop app (ADR-004)\n\
-             \n\
-             Options:\n\
-               --list               List available templates and descriptions\n\
-               --name <name>        Override the generated project/package name\n\
-               --forge-root <path>  Local FORGE workspace root for native path dependencies\n\
-               --force              Allow scaffolding into an existing non-empty directory\n\
-               --json               Emit deterministic machine-readable JSON output\n",
-        ),
+        HelpTopic::Doctor => String::from(HELP_DOCTOR),
+        HelpTopic::Compat => String::from(HELP_COMPAT),
+        HelpTopic::Inspect => String::from(HELP_INSPECT),
+        HelpTopic::Run => String::from(HELP_RUN),
+        HelpTopic::New => String::from(HELP_NEW),
+        HelpTopic::Build => String::from(HELP_BUILD),
+        HelpTopic::Test => String::from(HELP_TEST),
     }
 }
 
@@ -669,6 +843,34 @@ mod tests {
                 force: true,
                 json: true,
             }))
+        );
+        assert_eq!(
+            parse_args(["build"])?,
+            Command::Build(BuildCliOptions::default())
+        );
+        assert_eq!(
+            parse_args(["build", "--path", "demo/app", "--release", "--json"])?,
+            Command::Build(BuildCliOptions {
+                path: PathBuf::from("demo/app"),
+                release: true,
+                json: true,
+            })
+        );
+        assert_eq!(
+            parse_args(["test", "--path=demo/svc", "--release"])?,
+            Command::Test(TestCliOptions {
+                path: PathBuf::from("demo/svc"),
+                release: true,
+                json: false,
+            })
+        );
+        assert_eq!(
+            parse_args(["help", "build"])?,
+            Command::Help(HelpTopic::Build)
+        );
+        assert_eq!(
+            parse_args(["help", "test"])?,
+            Command::Help(HelpTopic::Test)
         );
         Ok(())
     }
@@ -751,6 +953,34 @@ mod tests {
                 json: false,
             })
         );
+        assert_eq!(
+            parse_args(["build"])?,
+            Command::Build(BuildCliOptions::default())
+        );
+        assert_eq!(
+            parse_args(["build", "--path", "demo/app", "--release", "--json"])?,
+            Command::Build(BuildCliOptions {
+                path: PathBuf::from("demo/app"),
+                release: true,
+                json: true,
+            })
+        );
+        assert_eq!(
+            parse_args(["test", "--path=demo/svc", "--release"])?,
+            Command::Test(TestCliOptions {
+                path: PathBuf::from("demo/svc"),
+                release: true,
+                json: false,
+            })
+        );
+        assert_eq!(
+            parse_args(["help", "build"])?,
+            Command::Help(HelpTopic::Build)
+        );
+        assert_eq!(
+            parse_args(["help", "test"])?,
+            Command::Help(HelpTopic::Test)
+        );
         Ok(())
     }
 
@@ -775,6 +1005,12 @@ mod tests {
         assert!(parse_args(["new"]).is_err());
         assert!(parse_args(["new", "managed-console"]).is_err());
         assert!(parse_args(["new", "--list", "managed-console"]).is_err());
+        assert!(parse_args(["build", "--bogus"]).is_err());
+        assert!(parse_args(["build", "--path"]).is_err());
+        assert!(parse_args(["build", "--path="]).is_err());
+        assert!(parse_args(["test", "--bogus"]).is_err());
+        assert!(parse_args(["test", "--path"]).is_err());
+        assert!(parse_args(["test", "dir1", "dir2"]).is_err());
         assert!(parse_args(["help", "unknown"]).is_err());
     }
 
@@ -785,6 +1021,14 @@ mod tests {
         assert!(ver.contains("FORGE"));
         assert!(ver.contains(".NET 10 LTS"));
 
+        let general = render_help(HelpTopic::General);
+        for cmd in ["doctor", "compat", "new", "build", "test", "inspect", "run"] {
+            assert!(
+                general.contains(cmd),
+                "expected `{cmd}` in general forge --help output"
+            );
+        }
+
         for topic in [
             HelpTopic::General,
             HelpTopic::Doctor,
@@ -792,6 +1036,8 @@ mod tests {
             HelpTopic::Inspect,
             HelpTopic::Run,
             HelpTopic::New,
+            HelpTopic::Build,
+            HelpTopic::Test,
         ] {
             let text = render_help(topic);
             assert!(text.contains("Usage:"));

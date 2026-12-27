@@ -10,6 +10,10 @@
 //! - `forge run <path-to-dll> [--interpreter|--jit|--tiered|--tier2] [--hot-threshold <n>] [--max-steps <n>] [--max-depth <n>] [--json]` — independent
 //!   managed `.NET 10` execution on [`forge_clr`] / [`forge_run`].
 //! - `forge new` — offline-buildable managed C# and Rust-native project scaffolding.
+//! - `forge build [--path <dir>] [--release] [--json]` — auto-detected Rust-native (`cargo build`)
+//!   and managed `.NET` (`dotnet build`) project builds with structured artifact reporting.
+//! - `forge test [--path <dir>] [--release] [--json]` — auto-detected Rust-native (`cargo test`)
+//!   and managed `.NET` (`dotnet test`) test execution with structured summaries.
 //!
 //! # Examples
 //!
@@ -37,13 +41,15 @@ pub mod doctor;
 pub mod inspect;
 pub mod run;
 pub mod templates;
+pub mod workflow;
 
 use forge_foundation::{ForgeError, Result};
 use serde::Serialize;
 
 pub use cli::{
-    Command, CompatOptions, DoctorOptions, HelpTopic, InspectCliOptions, NewAction,
-    NewCreateOptions, RunCliOptions, parse_args, render_help, render_version,
+    BuildCliOptions, Command, CompatOptions, DoctorOptions, HelpTopic, InspectCliOptions,
+    NewAction, NewCreateOptions, RunCliOptions, TestCliOptions, parse_args, render_help,
+    render_version,
 };
 pub use compat::{CompatReport, CompatibilityTierReport, build_compat_report, format_compat_text};
 pub use doctor::{
@@ -64,6 +70,11 @@ pub use templates::{
     ScaffoldReport, TemplateDescriptor, TemplateKind, TemplateListReport, format_scaffold_text,
     format_template_list_text, list_templates, sanitize_csharp_name, sanitize_rust_package_name,
     scaffold_project,
+};
+pub use workflow::{
+    BuildReport, DetectedProject, ProjectKind, TestReport, WorkflowAction, WorkflowCommandPlan,
+    detect_project, discover_build_artifacts, format_build_text, format_test_text,
+    plan_workflow_command, run_build, run_test, summarize_test_output,
 };
 
 /// Result of executing a parsed [`Command`].
@@ -160,6 +171,32 @@ pub fn execute_command(command: Command) -> Result<CommandOutput> {
                 format_scaffold_text(&report)
             };
             Ok(CommandOutput::ok(text))
+        }
+        Command::Build(opts) => {
+            let report = run_build(&opts)?;
+            let exit_code = report.exit_code;
+            let text = if opts.json {
+                to_pretty_json(&report)?
+            } else {
+                format_build_text(&report)
+            };
+            Ok(CommandOutput {
+                exit_code,
+                stdout: text,
+            })
+        }
+        Command::Test(opts) => {
+            let report = run_test(&opts)?;
+            let exit_code = report.exit_code;
+            let text = if opts.json {
+                to_pretty_json(&report)?
+            } else {
+                format_test_text(&report)
+            };
+            Ok(CommandOutput {
+                exit_code,
+                stdout: text,
+            })
         }
     }
 }

@@ -28,10 +28,19 @@ fn forge_bench_smoke_json_and_table_verify_tier0_vs_tier1_parity() -> Result<(),
     let report: BenchmarkReport = serde_json::from_slice(&json_out.stdout)?;
     assert_eq!(report.build_profile, current_build_profile());
     assert!(report.smoke_mode);
+    assert_eq!(report.filter, None);
     assert_eq!(report.measured_iterations, SMOKE_ITERATIONS);
-    assert_eq!(report.kernels.len(), 4);
+    assert_eq!(report.kernels.len(), 7);
 
-    let expected_names = ["fib_iter", "prime_count", "gcd_batch", "sum_loop"];
+    let expected_names = [
+        "fib_iter",
+        "prime_count",
+        "gcd_batch",
+        "sum_loop",
+        "horner_poly_f64",
+        "harmonic_sum_f64",
+        "newton_sqrt_f64",
+    ];
     for (kernel, expected_name) in report.kernels.iter().zip(expected_names.iter()) {
         assert_eq!(kernel.name, *expected_name);
         assert_eq!(kernel.build_profile, current_build_profile());
@@ -48,6 +57,26 @@ fn forge_bench_smoke_json_and_table_verify_tier0_vs_tier1_parity() -> Result<(),
             "expected non-trivial non-zero verified output for {}",
             kernel.name
         );
+        if kernel.name.ends_with("_f64") {
+            assert_eq!(kernel.value_kind, "f64");
+            let t0 = kernel
+                .tier0_f64
+                .ok_or("expected tier0_f64 for f64 kernel")?;
+            let t1 = kernel
+                .tier1_f64
+                .ok_or("expected tier1_f64 for f64 kernel")?;
+            let t2 = kernel
+                .tier2_f64
+                .ok_or("expected tier2_f64 for f64 kernel")?;
+            assert!(t0.is_finite());
+            assert_eq!(t0.to_bits(), t1.to_bits());
+            assert_eq!(t0.to_bits(), t2.to_bits());
+            assert_eq!(kernel.tier0_f64_bits, kernel.tier1_f64_bits);
+            assert_eq!(kernel.tier0_f64_bits, kernel.tier2_f64_bits);
+        } else {
+            assert_eq!(kernel.value_kind, "i64");
+            assert!(kernel.tier0_f64.is_none());
+        }
         assert!(
             kernel.jit_compiled_methods > 0,
             "expected jit_compiled_methods > 0 for {}",
@@ -112,7 +141,35 @@ fn forge_bench_smoke_json_and_table_verify_tier0_vs_tier1_parity() -> Result<(),
         gcd_kernel.jit_compiled_methods
     );
 
-    // Verify Markdown/text table mode succeeds cleanly.
+    // Verify --filter f64 runs only the 3 IEEE-754 f64 SSE2 kernels cleanly.
+    let filtered_out = Command::new(bin)
+        .args(["--smoke", "--filter", "f64", "--json"])
+        .output()?;
+    assert!(
+        filtered_out.status.success(),
+        "forge-bench --smoke --filter f64 --json failed:\nstderr:\n{}",
+        String::from_utf8_lossy(&filtered_out.stderr)
+    );
+    let filtered_report: BenchmarkReport = serde_json::from_slice(&filtered_out.stdout)?;
+    assert_eq!(filtered_report.filter.as_deref(), Some("f64"));
+    let filtered_names: Vec<&str> = filtered_report
+        .kernels
+        .iter()
+        .map(|k| k.name.as_str())
+        .collect();
+    assert_eq!(
+        filtered_names,
+        vec!["horner_poly_f64", "harmonic_sum_f64", "newton_sqrt_f64"]
+    );
+
+    // Verify unmatched --filter returns a clean tooling error.
+    let unmatched_out = Command::new(bin)
+        .args(["--smoke", "--filter", "nonexistent_kernel"])
+        .output()?;
+    assert!(!unmatched_out.status.success());
+    assert!(String::from_utf8_lossy(&unmatched_out.stderr).contains("FORGE-TOOL-"));
+
+    // Verify Markdown/text table mode succeeds cleanly for all 7 kernels.
     let text_out = Command::new(bin).args(["--smoke"]).output()?;
     assert!(
         text_out.status.success(),
@@ -120,10 +177,9 @@ fn forge_bench_smoke_json_and_table_verify_tier0_vs_tier1_parity() -> Result<(),
         String::from_utf8_lossy(&text_out.stderr)
     );
     let table = String::from_utf8_lossy(&text_out.stdout);
-    assert!(table.contains("fib_iter"));
-    assert!(table.contains("prime_count"));
-    assert!(table.contains("gcd_batch"));
-    assert!(table.contains("sum_loop"));
+    for name in expected_names {
+        assert!(table.contains(name), "missing {name} in Markdown table");
+    }
     assert!(table.contains("EXACT"));
     Ok(())
 }
