@@ -12,23 +12,33 @@ use serde::{Deserialize, Serialize};
 pub const fn role_to_uia_control_kind(role: AccessibleRole) -> UiaControlKind {
     match role {
         AccessibleRole::Window => UiaControlKind::Window,
-        AccessibleRole::Group | AccessibleRole::Navigation | AccessibleRole::Alert => {
-            UiaControlKind::Group
-        }
+        AccessibleRole::Group
+        | AccessibleRole::Navigation
+        | AccessibleRole::Alert
+        | AccessibleRole::MenuBar => UiaControlKind::Group,
         AccessibleRole::Button | AccessibleRole::ColumnHeader | AccessibleRole::ComboBox => {
             UiaControlKind::Button
         }
-        AccessibleRole::Text | AccessibleRole::TableCell => UiaControlKind::Text,
+        AccessibleRole::Text | AccessibleRole::TableCell | AccessibleRole::Tooltip => {
+            UiaControlKind::Text
+        }
         AccessibleRole::TextInput => UiaControlKind::Edit,
         AccessibleRole::CheckBox => UiaControlKind::CheckBox,
         AccessibleRole::ToggleSwitch => UiaControlKind::ToggleSwitch,
         AccessibleRole::ProgressBar => UiaControlKind::ProgressBar,
         AccessibleRole::ScrollArea => UiaControlKind::ScrollArea,
         AccessibleRole::Dialog => UiaControlKind::Dialog,
-        AccessibleRole::List | AccessibleRole::Table => UiaControlKind::List,
-        AccessibleRole::ListItem | AccessibleRole::NavigationItem | AccessibleRole::TableRow => {
-            UiaControlKind::ListItem
-        }
+        AccessibleRole::List
+        | AccessibleRole::Table
+        | AccessibleRole::Tab
+        | AccessibleRole::Tree
+        | AccessibleRole::Menu => UiaControlKind::List,
+        AccessibleRole::ListItem
+        | AccessibleRole::NavigationItem
+        | AccessibleRole::TableRow
+        | AccessibleRole::TabItem
+        | AccessibleRole::TreeItem
+        | AccessibleRole::MenuItem => UiaControlKind::ListItem,
     }
 }
 
@@ -36,6 +46,14 @@ pub const fn role_to_uia_control_kind(role: AccessibleRole) -> UiaControlKind {
 pub const fn role_to_uia_control_type_id(role: AccessibleRole) -> i32 {
     match role {
         AccessibleRole::ComboBox => 50003,     // UIA_ComboBoxControlTypeId
+        AccessibleRole::Menu => 50009,         // UIA_MenuControlTypeId
+        AccessibleRole::MenuBar => 50010,      // UIA_MenuBarControlTypeId
+        AccessibleRole::MenuItem => 50011,     // UIA_MenuItemControlTypeId
+        AccessibleRole::Tab => 50018,          // UIA_TabControlTypeId
+        AccessibleRole::TabItem => 50019,      // UIA_TabItemControlTypeId
+        AccessibleRole::Tooltip => 50022,      // UIA_ToolTipControlTypeId
+        AccessibleRole::Tree => 50023,         // UIA_TreeControlTypeId
+        AccessibleRole::TreeItem => 50024,     // UIA_TreeItemControlTypeId
         AccessibleRole::Table => 50028,        // UIA_DataGridControlTypeId
         AccessibleRole::TableRow => 50029,     // UIA_DataItemControlTypeId
         AccessibleRole::ColumnHeader => 50035, // UIA_HeaderItemControlTypeId
@@ -382,6 +400,13 @@ const fn is_interactive_role(role: AccessibleRole) -> bool {
             | AccessibleRole::TableRow
             | AccessibleRole::ComboBox
             | AccessibleRole::Alert
+            | AccessibleRole::Tab
+            | AccessibleRole::TabItem
+            | AccessibleRole::Tree
+            | AccessibleRole::TreeItem
+            | AccessibleRole::MenuBar
+            | AccessibleRole::Menu
+            | AccessibleRole::MenuItem
     )
 }
 
@@ -483,7 +508,12 @@ fn diff_matched_node(
 fn diff_added_node(next_node: &AccessibleNode, out: &mut Vec<AccessibilityEvent>) {
     if matches!(
         next_node.role,
-        AccessibleRole::ListItem | AccessibleRole::NavigationItem | AccessibleRole::TableRow
+        AccessibleRole::ListItem
+            | AccessibleRole::NavigationItem
+            | AccessibleRole::TableRow
+            | AccessibleRole::TabItem
+            | AccessibleRole::TreeItem
+            | AccessibleRole::MenuItem
     ) && next_node.selected == Some(true)
     {
         out.push(AccessibilityEvent::SelectionChanged {
@@ -708,6 +738,14 @@ mod tests {
             50007
         );
         assert_eq!(role_to_uia_control_type_id(AccessibleRole::Alert), 50026);
+        assert_eq!(role_to_uia_control_type_id(AccessibleRole::Tab), 50018);
+        assert_eq!(role_to_uia_control_type_id(AccessibleRole::TabItem), 50019);
+        assert_eq!(role_to_uia_control_type_id(AccessibleRole::Tree), 50023);
+        assert_eq!(role_to_uia_control_type_id(AccessibleRole::TreeItem), 50024);
+        assert_eq!(role_to_uia_control_type_id(AccessibleRole::Menu), 50009);
+        assert_eq!(role_to_uia_control_type_id(AccessibleRole::MenuBar), 50010);
+        assert_eq!(role_to_uia_control_type_id(AccessibleRole::MenuItem), 50011);
+        assert_eq!(role_to_uia_control_type_id(AccessibleRole::Tooltip), 50022);
         let _listening = AccessibilitySession::uia_clients_listening();
     }
 
@@ -783,5 +821,125 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn session_handles_phase_16c_tab_tree_menu_progress_and_tooltip_roles() {
+        let mut session = AccessibilitySession::new("FORGE Phase 16C");
+        let root_id = NodeId::new(0);
+        let tab_id = NodeId::new(1);
+        let tab_item_id = NodeId::new(2);
+        let tree_id = NodeId::new(3);
+        let tree_item_id = NodeId::new(4);
+        let menu_bar_id = NodeId::new(5);
+        let menu_item_id = NodeId::new(6);
+        let prog_id = NodeId::new(7);
+        let tip_id = NodeId::new(8);
+
+        let mut root = AccessibleNode::new(
+            root_id,
+            AccessibleRole::Window,
+            "FORGE Phase 16C",
+            Rect::new(0.0, 0.0, 960.0, 640.0),
+        );
+        root.children = vec![tab_id, tree_id, menu_bar_id, prog_id, tip_id];
+
+        let mut tab = AccessibleNode::new(
+            tab_id,
+            AccessibleRole::Tab,
+            "Editor Tabs",
+            Rect::new(0.0, 40.0, 600.0, 38.0),
+        );
+        tab.parent = Some(root_id);
+        tab.children = vec![tab_item_id];
+
+        let mut tab_item = AccessibleNode::new(
+            tab_item_id,
+            AccessibleRole::TabItem,
+            "main.rs",
+            Rect::new(4.0, 44.0, 140.0, 34.0),
+        );
+        tab_item.parent = Some(tab_id);
+        tab_item.selected = Some(true);
+        tab_item.position_in_set = Some(1);
+        tab_item.size_of_set = Some(1);
+
+        let mut tree = AccessibleNode::new(
+            tree_id,
+            AccessibleRole::Tree,
+            "Explorer",
+            Rect::new(0.0, 80.0, 240.0, 300.0),
+        );
+        tree.parent = Some(root_id);
+        tree.children = vec![tree_item_id];
+
+        let mut tree_item = AccessibleNode::new(
+            tree_item_id,
+            AccessibleRole::TreeItem,
+            "desktop",
+            Rect::new(4.0, 84.0, 220.0, 28.0),
+        );
+        tree_item.parent = Some(tree_id);
+        tree_item.expanded = Some(true);
+        tree_item.tree_level = Some(1);
+        tree_item.selected = Some(true);
+
+        let mut menu_bar = AccessibleNode::new(
+            menu_bar_id,
+            AccessibleRole::MenuBar,
+            "CommandBar",
+            Rect::new(0.0, 0.0, 960.0, 40.0),
+        );
+        menu_bar.parent = Some(root_id);
+        menu_bar.children = vec![menu_item_id];
+
+        let mut menu_item = AccessibleNode::new(
+            menu_item_id,
+            AccessibleRole::MenuItem,
+            "Save",
+            Rect::new(8.0, 4.0, 80.0, 32.0),
+        );
+        menu_item.parent = Some(menu_bar_id);
+        menu_item.value = Some(String::from("Ctrl+S"));
+        menu_item.help_text = Some(String::from("Save workspace (Ctrl+S)"));
+
+        let mut prog = AccessibleNode::new(
+            prog_id,
+            AccessibleRole::ProgressBar,
+            "Build Progress",
+            Rect::new(16.0, 400.0, 240.0, 6.0),
+        );
+        prog.parent = Some(root_id);
+        prog.range_min = Some(0.0);
+        prog.range_max = Some(100.0);
+        prog.range_value = Some(65.0);
+        prog.value = Some(String::from("65%"));
+
+        let mut tip = AccessibleNode::new(
+            tip_id,
+            AccessibleRole::Tooltip,
+            "Save workspace (Ctrl+S)",
+            Rect::new(12.0, 42.0, 180.0, 28.0),
+        );
+        tip.parent = Some(root_id);
+
+        let _ = session.update_tree(AccessibilityTree::new(
+            root_id,
+            vec![
+                root, tab, tab_item, tree, tree_item, menu_bar, menu_item, prog, tip,
+            ],
+        ));
+        assert!(session.verify_tree_integrity().is_ok());
+        let report = session.inspect();
+        assert!(report.valid);
+        assert!(report.has_role(AccessibleRole::Tab));
+        assert!(report.has_role(AccessibleRole::TabItem));
+        assert!(report.has_role(AccessibleRole::Tree));
+        assert!(report.has_role(AccessibleRole::TreeItem));
+        assert!(report.has_role(AccessibleRole::MenuBar));
+        assert!(report.has_role(AccessibleRole::MenuItem));
+        assert!(report.has_role(AccessibleRole::ProgressBar));
+        assert!(report.has_role(AccessibleRole::Tooltip));
     }
 }

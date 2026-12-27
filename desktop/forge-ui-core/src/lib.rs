@@ -46,6 +46,7 @@ pub mod geometry;
 pub mod input;
 pub mod layout;
 pub mod scroll;
+pub mod shortcut;
 pub mod text_edit;
 pub mod window;
 
@@ -60,5 +61,8 @@ pub use layout::{
     LayoutKind, LayoutStyle, Length, NodeId, TextMeasurer, UiNode, UiTree,
 };
 pub use scroll::{ScrollState, ScrollThumbMetrics, VirtualListViewport, VisibleRange};
+pub use shortcut::{
+    KeyChord, KeyCode, ShortcutBinding, ShortcutId, ShortcutRegistry, ShortcutScope,
+};
 pub use text_edit::{Clipboard, MockClipboard, TextEditState};
 pub use window::{ManagedWindowSpec, ThemeMode, WindowHandleId, WindowManager, WindowRecord};

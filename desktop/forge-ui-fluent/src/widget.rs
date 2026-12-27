@@ -10,6 +10,7 @@ use forge_ui_core::{
 use serde::{Deserialize, Serialize};
 
 use crate::combo_box::ComboBoxState;
+use crate::command_bar::{CommandBarState, MenuFlyoutItem, MenuFlyoutState};
 use crate::content_dialog::{ContentDialogDefaultButton, ContentDialogState};
 use crate::data_grid::{
     DATA_GRID_HEADER_HEIGHT, DataGridColumn, DataGridRow, DataGridRowProvider, DataGridSort,
@@ -17,8 +18,15 @@ use crate::data_grid::{
 };
 use crate::info_bar::{InfoBarAction, InfoBarSeverity, ToastEntry, ToastHostState};
 use crate::nav_view::{NavigationItem, NavigationViewState};
+use crate::progress::{
+    PROGRESS_RING_DEFAULT_DIAMETER, ProgressMode, ProgressState, ProgressStatus,
+    sanitize_progress_ratio,
+};
 use crate::scene::{BuiltScene, build_scene};
+use crate::tab_view::{TabItem, TabViewState};
 use crate::theme::{FluentSpacing, FluentTheme, TextStyle};
+use crate::tooltip::TooltipState;
+use crate::tree_view::TreeViewState;
 
 /// Visual hierarchy variant for a Fluent 2 [`Widget::Button`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -495,14 +503,90 @@ pub enum Widget {
         /// Stroke thickness in DIPs.
         thickness: f32,
     },
-    /// Determinate horizontal progress indicator (`0.0..=1.0`).
+    /// Determinate or indeterminate horizontal progress indicator with `Active`/`Paused`/`Error` states.
     ProgressBar {
-        /// Clamped progress ratio (`0.0..=1.0`).
-        value: f32,
+        /// Progress mode (`Determinate(0.0..=1.0)` or `Indeterminate`).
+        mode: ProgressMode,
+        /// Operational status (`Active`, `Paused`, or `Error`).
+        status: ProgressStatus,
+        /// Deterministic indeterminate animation phase in `[0.0, 1.0)`.
+        phase: f32,
+        /// Accessible UIA label.
+        label: String,
         /// Track height in DIPs.
         height: f32,
         /// Width sizing behavior.
         width: Length,
+    },
+    /// Determinate or indeterminate circular Fluent 2 `ProgressRing`.
+    ProgressRing {
+        /// Progress mode (`Determinate(0.0..=1.0)` or `Indeterminate`).
+        mode: ProgressMode,
+        /// Operational status (`Active`, `Paused`, or `Error`).
+        status: ProgressStatus,
+        /// Deterministic indeterminate animation phase in `[0.0, 1.0)`.
+        phase: f32,
+        /// Accessible UIA label.
+        label: String,
+        /// Ring outer diameter in DIPs.
+        diameter: f32,
+        /// Ring arc stroke width in DIPs.
+        stroke_width: f32,
+    },
+    /// Closable, reorderable Fluent 2 `TabView` strip with dirty-dot indicators and UIA `Tab`/`TabItem`.
+    TabView {
+        /// Ordered tab descriptors.
+        tabs: Vec<TabItem>,
+        /// Active tab index, if any.
+        active_index: Option<usize>,
+        /// Hovered tab index, if any.
+        hovered_index: Option<usize>,
+        /// Whether the trailing `+` add button is rendered.
+        show_add_button: bool,
+        /// Width sizing behavior.
+        width: Length,
+        /// Optional stable key (defaults to `"tab_view"`).
+        key: Option<String>,
+    },
+    /// Hierarchical collapsible Fluent 2 `TreeView` with `O(visible)` flattened row projection.
+    TreeView {
+        /// Tree controller snapshot rendered into the scene.
+        state: TreeViewState,
+        /// Whether the tree accepts pointer and keyboard interaction.
+        enabled: bool,
+        /// Width sizing behavior.
+        width: Length,
+        /// Height sizing behavior.
+        height: Length,
+        /// Optional stable key (defaults to `"tree_view"`).
+        key: Option<String>,
+    },
+    /// Top Fluent 2 `CommandBar` toolbar with primary actions, separators, and overflow menu.
+    CommandBar {
+        /// Command bar controller state.
+        state: CommandBarState,
+        /// Width sizing behavior.
+        width: Length,
+        /// Optional stable key (defaults to `"command_bar"`).
+        key: Option<String>,
+    },
+    /// Floating Fluent 2 contextual `MenuFlyout` popup overlay.
+    MenuFlyout {
+        /// Ordered menu items and separators.
+        items: Vec<MenuFlyoutItem>,
+        /// Whether the flyout is open.
+        open: bool,
+        /// Anchor point in viewport DIPs.
+        anchor: forge_ui_core::Point,
+        /// Currently keyboard-highlighted item index, if any.
+        highlighted_index: Option<usize>,
+        /// Optional stable key (defaults to `"menu_flyout"`).
+        key: Option<String>,
+    },
+    /// Deterministic viewport-clamped Fluent 2 `Tooltip` overlay with UIA `HelpText` binding.
+    TooltipOverlay {
+        /// Tooltip controller state.
+        state: TooltipState,
     },
     /// O(visible) virtualized Fluent 2 list view supporting 10,000+ logical rows while
     /// materializing strictly `start..end` draw commands and `ListItem` accessibility nodes.
@@ -899,12 +983,101 @@ impl Widget {
         Self::Divider { thickness: 1.0 }
     }
 
-    /// Creates a determinate [`Widget::ProgressBar`] clamped to `0.0..=1.0`.
+    /// Creates a determinate [`Widget::ProgressBar`] safely clamped (NaN -> `0.0`) to `0.0..=1.0`.
     pub fn progress_bar(value: f32) -> Self {
         Self::ProgressBar {
-            value: value.clamp(0.0, 1.0),
+            mode: ProgressMode::Determinate(sanitize_progress_ratio(value)),
+            status: ProgressStatus::Active,
+            phase: 0.0,
+            label: String::from("Progress"),
             height: 6.0,
             width: Length::Fill,
+        }
+    }
+
+    /// Creates a Fluent 2 [`Widget::ProgressBar`] configured from a [`ProgressState`].
+    pub fn progress_bar_from_state(state: &ProgressState) -> Self {
+        Self::ProgressBar {
+            mode: state.mode,
+            status: state.status,
+            phase: state.phase,
+            label: state.label.clone(),
+            height: 6.0,
+            width: Length::Fill,
+        }
+    }
+
+    /// Creates a determinate circular [`Widget::ProgressRing`] safely clamped to `0.0..=1.0`.
+    pub fn progress_ring(value: f32) -> Self {
+        Self::ProgressRing {
+            mode: ProgressMode::Determinate(sanitize_progress_ratio(value)),
+            status: ProgressStatus::Active,
+            phase: 0.0,
+            label: String::from("Progress Ring"),
+            diameter: PROGRESS_RING_DEFAULT_DIAMETER,
+            stroke_width: 3.5,
+        }
+    }
+
+    /// Creates a Fluent 2 [`Widget::ProgressRing`] configured from a [`ProgressState`].
+    pub fn progress_ring_from_state(state: &ProgressState) -> Self {
+        Self::ProgressRing {
+            mode: state.mode,
+            status: state.status,
+            phase: state.phase,
+            label: state.label.clone(),
+            diameter: PROGRESS_RING_DEFAULT_DIAMETER,
+            stroke_width: 3.5,
+        }
+    }
+
+    /// Creates a Fluent 2 [`Widget::TabView`] configured from a [`TabViewState`].
+    pub fn tab_view_from_state(state: &TabViewState) -> Self {
+        Self::TabView {
+            tabs: state.tabs.clone(),
+            active_index: state.active_index,
+            hovered_index: state.hovered_index,
+            show_add_button: state.show_add_button,
+            width: Length::Fill,
+            key: None,
+        }
+    }
+
+    /// Creates a Fluent 2 [`Widget::TreeView`] configured from a [`TreeViewState`].
+    pub fn tree_view_from_state(state: &TreeViewState) -> Self {
+        Self::TreeView {
+            state: state.clone(),
+            enabled: true,
+            width: Length::Fill,
+            height: Length::Fixed(state.viewport_height),
+            key: None,
+        }
+    }
+
+    /// Creates a Fluent 2 [`Widget::CommandBar`] configured from a [`CommandBarState`].
+    pub fn command_bar_from_state(state: &CommandBarState) -> Self {
+        Self::CommandBar {
+            state: state.clone(),
+            width: Length::Fill,
+            key: None,
+        }
+    }
+
+    /// Creates a Fluent 2 [`Widget::MenuFlyout`] overlay configured from a [`MenuFlyoutState`].
+    pub fn menu_flyout_from_state(state: &MenuFlyoutState) -> Self {
+        Self::MenuFlyout {
+            items: state.items.clone(),
+            open: state.open,
+            anchor: state.anchor,
+            highlighted_index: state.highlighted_index,
+            key: None,
+        }
+    }
+
+    /// Creates a Fluent 2 [`Widget::TooltipOverlay`] configured from a [`TooltipState`].
+    pub fn tooltip_overlay(state: &TooltipState) -> Self {
+        Self::TooltipOverlay {
+            state: state.clone(),
         }
     }
 
@@ -1081,6 +1254,9 @@ impl Widget {
             | Self::Button { width, .. }
             | Self::TextBox { width, .. }
             | Self::ProgressBar { width, .. }
+            | Self::TabView { width, .. }
+            | Self::TreeView { width, .. }
+            | Self::CommandBar { width, .. }
             | Self::ListView { width, .. }
             | Self::DataGrid { width, .. }
             | Self::ComboBox { width, .. }
@@ -1101,6 +1277,7 @@ impl Widget {
             | Self::ScrollView { height, .. }
             | Self::Card { height, .. }
             | Self::ListView { height, .. }
+            | Self::TreeView { height, .. }
             | Self::DataGrid { height, .. }
             | Self::Spacer { height, .. } => {
                 *height = value;
@@ -1150,6 +1327,7 @@ impl Widget {
             | Self::ToggleSwitch { enabled, .. }
             | Self::CheckBox { enabled, .. }
             | Self::ListView { enabled, .. }
+            | Self::TreeView { enabled, .. }
             | Self::DataGrid { enabled, .. }
             | Self::ComboBox { enabled, .. } => {
                 *enabled = value;
@@ -1338,7 +1516,11 @@ impl Widget {
             | Self::ComboBox { key, .. }
             | Self::ContentDialog { key, .. }
             | Self::InfoBar { key, .. }
-            | Self::ToastHost { key, .. } => {
+            | Self::ToastHost { key, .. }
+            | Self::TabView { key, .. }
+            | Self::TreeView { key, .. }
+            | Self::CommandBar { key, .. }
+            | Self::MenuFlyout { key, .. } => {
                 *key = Some(value.into());
             }
             _ => {}

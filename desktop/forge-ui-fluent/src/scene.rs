@@ -12,6 +12,9 @@ use forge_ui_core::{
 
 use crate::data_grid::DataGridSort;
 use crate::nav_view::NavigationPaneMode;
+use crate::scene_productivity::{
+    CommandBarMetrics, MenuFlyoutMetrics, TabViewMetrics, TooltipMetrics, TreeViewMetrics,
+};
 use crate::theme::{FluentCornerRadius, FluentSpacing, FluentTheme, TextStyle};
 use crate::widget::{BadgeTone, ButtonVariant, ButtonVisualState, VirtualItemProvider, Widget};
 
@@ -251,6 +254,16 @@ pub struct BuiltScene {
     pub data_grids: Vec<DataGridMetrics>,
     /// Combo boxes compiled in this frame (paint order).
     pub combo_boxes: Vec<ComboBoxMetrics>,
+    /// Tab views compiled in this frame (paint order).
+    pub tab_views: Vec<TabViewMetrics>,
+    /// Tree views compiled in this frame (paint order).
+    pub tree_views: Vec<TreeViewMetrics>,
+    /// Command bars compiled in this frame (paint order).
+    pub command_bars: Vec<CommandBarMetrics>,
+    /// Contextual menu flyouts compiled in this frame (paint order).
+    pub menu_flyouts: Vec<MenuFlyoutMetrics>,
+    /// Tooltips compiled in this frame (paint order).
+    pub tooltips: Vec<TooltipMetrics>,
     key_to_node: HashMap<String, NodeId>,
     node_to_key: HashMap<NodeId, String>,
     extra_rects: HashMap<NodeId, Rect>,
@@ -326,10 +339,31 @@ impl BuiltScene {
     pub fn combo_box_by_key(&self, key: &str) -> Option<&ComboBoxMetrics> {
         self.combo_boxes.iter().find(|combo| combo.key == key)
     }
+
+    /// Looks up compiled [`TabViewMetrics`] by `key`.
+    pub fn tab_view_by_key(&self, key: &str) -> Option<&TabViewMetrics> {
+        self.tab_views.iter().find(|tabs| tabs.key == key)
+    }
+
+    /// Looks up compiled [`TreeViewMetrics`] by `key`.
+    pub fn tree_view_by_key(&self, key: &str) -> Option<&TreeViewMetrics> {
+        self.tree_views.iter().find(|tree| tree.key == key)
+    }
+
+    /// Looks up compiled [`CommandBarMetrics`] by `key`.
+    pub fn command_bar_by_key(&self, key: &str) -> Option<&CommandBarMetrics> {
+        self.command_bars.iter().find(|bar| bar.key == key)
+    }
+
+    /// Looks up compiled [`MenuFlyoutMetrics`] by `key`.
+    pub fn menu_flyout_by_key(&self, key: &str) -> Option<&MenuFlyoutMetrics> {
+        self.menu_flyouts.iter().find(|menu| menu.key == key)
+    }
 }
 
 /// Compiles `root_widget` into a [`BuiltScene`] for the given `viewport`, `theme`,
 /// `input_state`, and `text_measurer`.
+#[allow(clippy::too_many_lines)]
 pub fn build_scene(
     root_widget: &Widget,
     viewport: Size,
@@ -363,6 +397,7 @@ pub fn build_scene(
         display_list: DisplayList::new(),
         popup_commands: DisplayList::new(),
         toast_commands: DisplayList::new(),
+        tooltip_commands: DisplayList::new(),
         modal_commands: DisplayList::new(),
         extra_interactive_nodes: Vec::new(),
         extra_key_to_node: HashMap::new(),
@@ -373,10 +408,30 @@ pub fn build_scene(
         navigation_views: Vec::new(),
         data_grids: Vec::new(),
         combo_boxes: Vec::new(),
+        tab_views: Vec::new(),
+        tree_views: Vec::new(),
+        command_bars: Vec::new(),
+        menu_flyouts: Vec::new(),
+        tooltips: Vec::new(),
+        pending_help_text: Vec::new(),
         a11y_nodes: Vec::new(),
     };
     emitter.display_list.clear_color(theme.canvas_bg);
     let top_a11y_children = emitter.emit(root_widget);
+
+    let mut key_to_node = lower.key_to_node;
+    let mut node_to_key = lower.node_to_key;
+    key_to_node.extend(emitter.extra_key_to_node);
+    node_to_key.extend(emitter.extra_node_to_key);
+
+    // Apply deferred Tooltip UIA help-text bindings onto target accessible nodes.
+    for (target_key, help_text) in emitter.pending_help_text {
+        if let Some(&target_id) = key_to_node.get(&target_key)
+            && let Some(target_node) = emitter.a11y_nodes.iter_mut().find(|n| n.id == target_id)
+        {
+            target_node.help_text = Some(help_text);
+        }
+    }
 
     let mut all_a11y_nodes = Vec::with_capacity(emitter.a11y_nodes.len() + 1);
     let mut win_node = AccessibleNode::new(
@@ -392,22 +447,24 @@ pub fn build_scene(
     let mut accessibility = AccessibilityTree::new(window_a11y_id, all_a11y_nodes);
     accessibility.link_parents();
 
-    // Assemble draw commands in strict z-order: page -> popups -> toasts -> modals.
+    // Assemble draw commands in strict z-order: page -> popups -> toasts -> tooltips -> modals.
     let mut commands = emitter.display_list.into_vec();
     commands.extend(emitter.popup_commands.into_vec());
     commands.extend(emitter.toast_commands.into_vec());
+    commands.extend(emitter.tooltip_commands.into_vec());
     commands.extend(emitter.modal_commands.into_vec());
 
     interactive_nodes.extend(emitter.extra_interactive_nodes);
-    let mut key_to_node = lower.key_to_node;
-    let mut node_to_key = lower.node_to_key;
-    key_to_node.extend(emitter.extra_key_to_node);
-    node_to_key.extend(emitter.extra_node_to_key);
     let scroll_views = emitter.scroll_views;
     let list_views = emitter.list_views;
     let navigation_views = emitter.navigation_views;
     let data_grids = emitter.data_grids;
     let combo_boxes = emitter.combo_boxes;
+    let tab_views = emitter.tab_views;
+    let tree_views = emitter.tree_views;
+    let command_bars = emitter.command_bars;
+    let menu_flyouts = emitter.menu_flyouts;
+    let tooltips = emitter.tooltips;
     let extra_rects = emitter.extra_rects;
 
     BuiltScene {
@@ -420,6 +477,11 @@ pub fn build_scene(
         navigation_views,
         data_grids,
         combo_boxes,
+        tab_views,
+        tree_views,
+        command_bars,
+        menu_flyouts,
+        tooltips,
         key_to_node,
         node_to_key,
         extra_rects,
@@ -909,6 +971,27 @@ impl<'a> LowerContext<'a> {
                     .with_height(Length::Fixed(height.max(4.0))),
                 None,
             ),
+            Widget::ProgressRing { diameter, .. } => {
+                (Self::progress_ring_layout_style(*diameter), None)
+            }
+            Widget::TabView { width, key, .. } => {
+                (Self::tab_view_layout_style(*width), key.as_deref())
+            }
+            Widget::TreeView {
+                state,
+                enabled,
+                width,
+                height,
+                key,
+            } => (
+                Self::tree_view_layout_style(state.viewport_height, *enabled, *width, *height),
+                key.as_deref(),
+            ),
+            Widget::CommandBar { width, key, .. } => {
+                (Self::command_bar_layout_style(*width), key.as_deref())
+            }
+            Widget::MenuFlyout { key, .. } => (Self::menu_flyout_layout_style(), key.as_deref()),
+            Widget::TooltipOverlay { .. } => (Self::tooltip_overlay_layout_style(), None),
             Widget::Spacer { width, height } => (
                 LayoutStyle::spacer()
                     .with_width(*width)
@@ -1009,10 +1092,11 @@ pub(crate) struct EmitContext<'a> {
     pub(crate) layouts: &'a ComputedLayout,
     pub(crate) theme: &'a FluentTheme,
     pub(crate) input_state: &'a InputState,
-    text_measurer: &'a dyn TextMeasurer,
+    pub(crate) text_measurer: &'a dyn TextMeasurer,
     pub(crate) display_list: DisplayList,
     pub(crate) popup_commands: DisplayList,
     pub(crate) toast_commands: DisplayList,
+    pub(crate) tooltip_commands: DisplayList,
     pub(crate) modal_commands: DisplayList,
     extra_interactive_nodes: Vec<InteractiveNode>,
     extra_key_to_node: HashMap<String, NodeId>,
@@ -1023,6 +1107,12 @@ pub(crate) struct EmitContext<'a> {
     pub(crate) navigation_views: Vec<NavigationViewMetrics>,
     pub(crate) data_grids: Vec<DataGridMetrics>,
     pub(crate) combo_boxes: Vec<ComboBoxMetrics>,
+    pub(crate) tab_views: Vec<TabViewMetrics>,
+    pub(crate) tree_views: Vec<TreeViewMetrics>,
+    pub(crate) command_bars: Vec<CommandBarMetrics>,
+    pub(crate) menu_flyouts: Vec<MenuFlyoutMetrics>,
+    pub(crate) tooltips: Vec<TooltipMetrics>,
+    pub(crate) pending_help_text: Vec<(String, String)>,
     pub(crate) a11y_nodes: Vec<AccessibleNode>,
 }
 
@@ -1225,7 +1315,63 @@ impl EmitContext<'_> {
                 );
                 Vec::new()
             }
-            Widget::ProgressBar { value, .. } => self.emit_progress_bar(node_id, rect, *value),
+            Widget::ProgressBar {
+                mode,
+                status,
+                phase,
+                label,
+                ..
+            } => self.emit_progress_bar_rich(node_id, rect, *mode, *status, *phase, label),
+            Widget::ProgressRing {
+                mode,
+                status,
+                phase,
+                label,
+                stroke_width,
+                ..
+            } => {
+                self.emit_progress_ring(node_id, rect, *mode, *status, *phase, *stroke_width, label)
+            }
+            Widget::TabView {
+                tabs,
+                active_index,
+                hovered_index,
+                show_add_button,
+                key,
+                ..
+            } => self.emit_tab_view(
+                node_id,
+                rect,
+                tabs,
+                *active_index,
+                *hovered_index,
+                *show_add_button,
+                key.as_deref(),
+            ),
+            Widget::TreeView {
+                state,
+                enabled,
+                key,
+                ..
+            } => self.emit_tree_view(node_id, rect, state, *enabled, key.as_deref()),
+            Widget::CommandBar { state, key, .. } => {
+                self.emit_command_bar(node_id, rect, state, key.as_deref())
+            }
+            Widget::MenuFlyout {
+                items,
+                open,
+                anchor,
+                highlighted_index,
+                key,
+            } => self.emit_menu_flyout(
+                node_id,
+                *open,
+                *anchor,
+                items,
+                *highlighted_index,
+                key.as_deref(),
+            ),
+            Widget::TooltipOverlay { state } => self.emit_tooltip_overlay(state),
             Widget::Spacer { .. } => Vec::new(),
         }
     }
@@ -1413,22 +1559,6 @@ impl EmitContext<'_> {
             label,
             rect,
         ));
-        vec![node_id]
-    }
-
-    fn emit_progress_bar(&mut self, node_id: NodeId, rect: Rect, value: f32) -> Vec<NodeId> {
-        let progress = value.clamp(0.0, 1.0);
-        let radius = CornerRadius::uniform(rect.height * 0.5);
-        self.display_list
-            .fill_rounded_rect(rect, radius, self.theme.progress_track);
-        if progress > 0.0 {
-            let fill_rect = Rect::new(rect.x, rect.y, rect.width * progress, rect.height);
-            self.display_list
-                .fill_rounded_rect(fill_rect, radius, self.theme.accent_fill);
-        }
-        let mut node = AccessibleNode::new(node_id, AccessibleRole::ProgressBar, "Progress", rect);
-        node.value = Some(format!("{:.0}%", (progress * 100.0).round()));
-        self.a11y_nodes.push(node);
         vec![node_id]
     }
 

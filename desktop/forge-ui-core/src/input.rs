@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::geometry::{Point, Rect};
 use crate::layout::NodeId;
+use crate::shortcut::KeyChord;
 
 /// Keyboard modifier flags active during a key event.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -39,6 +40,18 @@ impl Modifiers {
     pub const ALT: Self = Self {
         shift: false,
         ctrl: false,
+        alt: true,
+    };
+    /// Control + Shift modifiers pressed.
+    pub const CTRL_SHIFT: Self = Self {
+        shift: true,
+        ctrl: true,
+        alt: false,
+    };
+    /// Control + Alt modifiers pressed.
+    pub const CTRL_ALT: Self = Self {
+        shift: false,
+        ctrl: true,
         alt: true,
     };
 
@@ -123,6 +136,8 @@ pub enum KeyEvent {
     Paste,
     /// Cut selection to clipboard shortcut (`Ctrl+X`).
     Cut,
+    /// Generic keyboard accelerator chord (e.g., `Ctrl+S`, `Ctrl+W`, `Ctrl+Tab`, `F5`).
+    Shortcut(KeyChord),
 }
 
 impl KeyEvent {
