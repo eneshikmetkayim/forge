@@ -8,7 +8,8 @@ use forge_foundation::{ForgeError, Result};
 use serde::Serialize;
 
 use crate::bundle::{
-    PortableBundleSpec, create_portable_bundle, extract_portable_bundle, verify_portable_bundle,
+    PortableBundleSpec, StageReleaseSpec, create_portable_bundle, extract_portable_bundle,
+    stage_release_bundle, verify_portable_bundle,
 };
 use crate::manifest::{
     DEFAULT_MIN_WINDOWS_11_VERSION, MsixManifestSpec, generate_appx_manifest,
@@ -84,6 +85,31 @@ pub struct ManifestArgs {
     pub json: bool,
 }
 
+/// Parsed arguments for `forge-pack stage`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StageArgs {
+    /// One or more executable binary paths staged into `bin/<exe>`.
+    pub binaries: Vec<PathBuf>,
+    /// Output directory for `<name>-<version>.zip` and `SHA256SUMS.txt`.
+    pub output_dir: PathBuf,
+    /// Release bundle package name.
+    pub name: String,
+    /// Release semantic version (e.g. `0.1.0`).
+    pub version: String,
+    /// Authoritative `LICENSE` file path.
+    pub license_file: PathBuf,
+    /// Non-empty `THIRD_PARTY_NOTICES.txt` file path.
+    pub third_party_notices: PathBuf,
+    /// Optional MSIX `Publisher` (`CN=...`); paired with `msix_name`.
+    pub msix_publisher: Option<String>,
+    /// Optional MSIX `Identity Name`; paired with `msix_publisher`.
+    pub msix_name: Option<String>,
+    /// Optional MSIX `DisplayName` (defaults to `name`).
+    pub msix_display_name: Option<String>,
+    /// Emit machine-readable JSON output.
+    pub json: bool,
+}
+
 /// Parsed `forge-pack` CLI command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliCommand {
@@ -93,6 +119,8 @@ pub enum CliCommand {
     Version,
     /// Create a deterministic portable ZIP bundle + `SHA256SUMS.txt`.
     Bundle(BundleArgs),
+    /// Stage binaries, validated license/notices, optional `AppxManifest.xml`, seal, and verify.
+    Stage(StageArgs),
     /// Verify a portable ZIP bundle against `SHA256SUMS.txt`.
     Verify(VerifyArgs),
     /// Verify and extract a portable ZIP bundle into a target directory.
@@ -146,13 +174,14 @@ where
         "-h" | "--help" | "help" => Ok(CliCommand::Help),
         "-V" | "--version" | "version" => Ok(CliCommand::Version),
         "bundle" => parse_bundle_args(&items[1..]),
+        "stage" => parse_stage_args(&items[1..]),
         "verify" => parse_verify_args(&items[1..]),
         "extract" => parse_extract_args(&items[1..]),
         "manifest" => parse_manifest_args(&items[1..]),
         other => Err(ForgeError::new(
             ERR_PACK_INVALID_ARGUMENT,
             format!(
-                "unknown subcommand `{other}` (expected `bundle`, `verify`, `extract`, or `manifest`)"
+                "unknown subcommand `{other}` (expected `bundle`, `stage`, `verify`, `extract`, or `manifest`)"
             ),
         )),
     }
@@ -174,6 +203,7 @@ pub fn execute_command(command: CliCommand) -> Result<CliOutput> {
             exit_code: 0,
         }),
         CliCommand::Bundle(args) => execute_bundle(args),
+        CliCommand::Stage(args) => execute_stage(args),
         CliCommand::Verify(args) => execute_verify(&args),
         CliCommand::Extract(args) => execute_extract(&args),
         CliCommand::Manifest(args) => execute_manifest(args),
@@ -199,6 +229,45 @@ fn execute_bundle(args: BundleArgs) -> Result<CliOutput> {
         let _ = writeln!(out, "Checksums manifest:      {}", report.checksums_path);
         let _ = writeln!(out, "Archive SHA-256:         {}", report.bundle_sha256);
         let _ = writeln!(out, "Entries packaged:        {}", report.entries.len());
+        out
+    };
+    Ok(CliOutput {
+        stdout,
+        exit_code: 0,
+    })
+}
+
+fn execute_stage(args: StageArgs) -> Result<CliOutput> {
+    let spec = StageReleaseSpec {
+        binaries: args.binaries,
+        output_dir: args.output_dir,
+        name: args.name,
+        version: args.version,
+        license_file: args.license_file,
+        third_party_notices: args.third_party_notices,
+        msix_publisher: args.msix_publisher,
+        msix_name: args.msix_name,
+        msix_display_name: args.msix_display_name,
+    };
+    let report = stage_release_bundle(&spec)?;
+    let stdout = if args.json {
+        serialize_json(&report)?
+    } else {
+        let mut out = String::new();
+        let _ = writeln!(out, "Staged release bundle:   {}", report.bundle_path);
+        let _ = writeln!(out, "Checksums manifest:      {}", report.checksums_path);
+        let _ = writeln!(out, "Archive SHA-256:         {}", report.bundle_sha256);
+        let _ = writeln!(
+            out,
+            "Binaries staged:         {}",
+            report.staged_binaries.len()
+        );
+        let _ = writeln!(out, "AppxManifest included:   {}", report.manifest_included);
+        let _ = writeln!(
+            out,
+            "Self-verified entries:   {}",
+            report.verified_entry_count
+        );
         out
     };
     Ok(CliOutput {
@@ -363,6 +432,77 @@ fn parse_bundle_args(args: &[String]) -> Result<CliCommand> {
     }))
 }
 
+fn parse_stage_args(args: &[String]) -> Result<CliCommand> {
+    let mut binaries: Vec<PathBuf> = Vec::new();
+    let mut output_dir: Option<PathBuf> = None;
+    let mut name: Option<String> = None;
+    let mut version: Option<String> = None;
+    let mut license_file: Option<PathBuf> = None;
+    let mut third_party_notices: Option<PathBuf> = None;
+    let mut msix_publisher: Option<String> = None;
+    let mut msix_name: Option<String> = None;
+    let mut msix_display_name: Option<String> = None;
+    let mut json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => return Ok(CliCommand::Help),
+            "--binary" => binaries.push(PathBuf::from(take_value(args, &mut i, "--binary")?)),
+            "--output-dir" | "--output" => {
+                output_dir = Some(PathBuf::from(take_value(args, &mut i, "--output-dir")?));
+            }
+            "--name" => name = Some(take_value(args, &mut i, "--name")?),
+            "--version" => version = Some(take_value(args, &mut i, "--version")?),
+            "--license-file" => {
+                license_file = Some(PathBuf::from(take_value(args, &mut i, "--license-file")?));
+            }
+            "--third-party-notices" => {
+                third_party_notices = Some(PathBuf::from(take_value(
+                    args,
+                    &mut i,
+                    "--third-party-notices",
+                )?));
+            }
+            "--msix-publisher" => {
+                msix_publisher = Some(take_value(args, &mut i, "--msix-publisher")?);
+            }
+            "--msix-name" => msix_name = Some(take_value(args, &mut i, "--msix-name")?),
+            "--msix-display-name" => {
+                msix_display_name = Some(take_value(args, &mut i, "--msix-display-name")?);
+            }
+            "--json" => json = true,
+            other => {
+                return Err(ForgeError::new(
+                    ERR_PACK_INVALID_ARGUMENT,
+                    format!("unrecognized flag `{other}` for `forge-pack stage`"),
+                ));
+            }
+        }
+        i += 1;
+    }
+
+    if binaries.is_empty() {
+        return Err(ForgeError::new(
+            ERR_PACK_INVALID_ARGUMENT,
+            "missing required flag `--binary` for `forge-pack stage`",
+        ));
+    }
+
+    Ok(CliCommand::Stage(StageArgs {
+        binaries,
+        output_dir: require_flag(output_dir, "--output-dir", "stage")?,
+        name: require_flag(name, "--name", "stage")?,
+        version: require_flag(version, "--version", "stage")?,
+        license_file: require_flag(license_file, "--license-file", "stage")?,
+        third_party_notices: require_flag(third_party_notices, "--third-party-notices", "stage")?,
+        msix_publisher,
+        msix_name,
+        msix_display_name,
+        json,
+    }))
+}
+
 fn parse_verify_args(args: &[String]) -> Result<CliCommand> {
     let mut bundle: Option<PathBuf> = None;
     let mut checksums: Option<PathBuf> = None;
@@ -509,6 +649,9 @@ fn help_text() -> String {
 USAGE:\n\
   forge-pack bundle   --input <dir> --output <dir> --name <pkg> --version <semver> \\\n\
                       [--license-file <path>] [--third-party-notices <path>] [--require-license] [--json]\n\
+  forge-pack stage    --binary <path> [--binary <path>...] --output-dir <dir> --name <pkg> --version <semver> \\\n\
+                      --license-file <path> --third-party-notices <path> \\\n\
+                      [--msix-publisher <CN=...> --msix-name <id> [--msix-display-name <title>]] [--json]\n\
   forge-pack verify   --bundle <zip> --checksums <SHA256SUMS.txt> [--json]\n\
   forge-pack extract  --bundle <zip> --checksums <SHA256SUMS.txt> --output <dir> [--json]\n\
   forge-pack manifest --name <id> --publisher <CN=...> --version <4-part> \\\n\
