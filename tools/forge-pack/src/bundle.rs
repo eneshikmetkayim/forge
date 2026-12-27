@@ -14,7 +14,78 @@ use crate::{ERR_PACK_INVALID_ARGUMENT, ERR_PACK_IO, ERR_PACK_VERIFICATION_FAILED
 /// Header comment line written at the top of generated `SHA256SUMS.txt` files.
 pub const SHA256SUMS_HEADER: &str = "# FORGE-PACK SHA256SUMS v1";
 
+/// Canonical URL for the `PolyForm` Noncommercial License 1.0.0 terms.
+pub const POLYFORM_NONCOMMERCIAL_URL: &str =
+    "https://polyformproject.org/licenses/noncommercial/1.0.0";
+
+/// Exact `Required Notice:` line mandated by FORGE's root `LICENSE` file under
+/// `PolyForm` Noncommercial License 1.0.0.
+pub const FORGE_REQUIRED_NOTICE: &str = "Required Notice: Copyright (c) 2026 Enes Hikmet Kayım (https://github.com/eneshikmetkayim/forge)";
+
 const PAYLOAD_PREFIX: &str = "payload/";
+const LICENSE_BUNDLE_ENTRY: &str = "LICENSE";
+const LICENSE_TXT_BUNDLE_ENTRY: &str = "LICENSE.txt";
+const THIRD_PARTY_NOTICES_BUNDLE_ENTRY: &str = "THIRD_PARTY_NOTICES.txt";
+
+/// Validates that `text` contains the complete `PolyForm` Noncommercial License 1.0.0
+/// terms/URL ([`POLYFORM_NONCOMMERCIAL_URL`]) and an exact line matching
+/// [`FORGE_REQUIRED_NOTICE`].
+///
+/// # Errors
+///
+/// Returns [`ERR_PACK_INVALID_ARGUMENT`] if the text is empty, omits the canonical
+/// `PolyForm` Noncommercial 1.0.0 URL or core terms sections, or alters/omits the exact
+/// `Required Notice:` line.
+pub fn validate_license_notice(text: &str) -> Result<()> {
+    if text.trim().is_empty() {
+        return Err(ForgeError::new(
+            ERR_PACK_INVALID_ARGUMENT,
+            "license text must not be empty",
+        ));
+    }
+
+    if !text.contains(POLYFORM_NONCOMMERCIAL_URL) {
+        return Err(ForgeError::new(
+            ERR_PACK_INVALID_ARGUMENT,
+            format!(
+                "license text is missing the canonical PolyForm Noncommercial 1.0.0 URL `{POLYFORM_NONCOMMERCIAL_URL}`"
+            ),
+        ));
+    }
+
+    for required_clause in [
+        "PolyForm Noncommercial License 1.0.0",
+        "## Acceptance",
+        "## Distribution License",
+        "## Notices",
+        "## Noncommercial Purposes",
+        "Any noncommercial purpose is a permitted purpose.",
+        "## No Liability",
+    ] {
+        if !text.contains(required_clause) {
+            return Err(ForgeError::new(
+                ERR_PACK_INVALID_ARGUMENT,
+                format!(
+                    "license text appears truncated or incomplete: missing `{required_clause}`"
+                ),
+            ));
+        }
+    }
+
+    let has_exact_notice = text
+        .lines()
+        .any(|line| line.trim_end_matches('\r') == FORGE_REQUIRED_NOTICE);
+    if !has_exact_notice {
+        return Err(ForgeError::new(
+            ERR_PACK_INVALID_ARGUMENT,
+            format!(
+                "license text is missing the exact required notice line `{FORGE_REQUIRED_NOTICE}`"
+            ),
+        ));
+    }
+
+    Ok(())
+}
 
 /// Input specification for [`create_portable_bundle`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,6 +98,15 @@ pub struct PortableBundleSpec {
     pub name: String,
     /// Semantic version string (e.g. `0.1.0`).
     pub version: String,
+    /// Optional path to an authoritative `LICENSE` file to validate via
+    /// [`validate_license_notice`] and stage into the bundle root as `LICENSE`.
+    pub license_file: Option<PathBuf>,
+    /// Optional path to a `THIRD_PARTY_NOTICES.txt` file to validate as non-empty UTF-8
+    /// and stage into the bundle root as `THIRD_PARTY_NOTICES.txt`.
+    pub third_party_notices: Option<PathBuf>,
+    /// When `true` (or when `license_file` is provided), require a validated `LICENSE` or
+    /// `LICENSE.txt` at the bundle root before sealing the archive.
+    pub require_license: bool,
 }
 
 /// Cryptographic digest record for a single payload entry inside a portable bundle.
@@ -142,9 +222,7 @@ pub fn create_portable_bundle(spec: &PortableBundleSpec) -> Result<PortableBundl
 
     collected.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let mut zip_entries = Vec::with_capacity(collected.len());
-    let mut entry_digests = Vec::with_capacity(collected.len());
-
+    let mut staged_files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     for (rel_path, full_path) in collected {
         let data = fs::read(&full_path).map_err(|err| {
             ForgeError::new(
@@ -153,6 +231,23 @@ pub fn create_portable_bundle(spec: &PortableBundleSpec) -> Result<PortableBundl
             )
             .with_source(err)
         })?;
+        staged_files.insert(rel_path, data);
+    }
+
+    if let Some(license_path) = &spec.license_file {
+        stage_validated_license(license_path, &mut staged_files)?;
+    }
+    if let Some(notices_path) = &spec.third_party_notices {
+        stage_third_party_notices(notices_path, &mut staged_files)?;
+    }
+    if spec.require_license || spec.license_file.is_some() {
+        verify_bundle_license_compliance(&staged_files)?;
+    }
+
+    let mut zip_entries = Vec::with_capacity(staged_files.len());
+    let mut entry_digests = Vec::with_capacity(staged_files.len());
+
+    for (rel_path, data) in staged_files {
         let digest = sha256_hex(&data);
         let entry = ZipEntry::new(&rel_path, data)?;
         entry_digests.push(BundleEntryDigest {
@@ -487,6 +582,127 @@ pub fn extract_portable_bundle(
         extracted_files,
         verified: true,
     })
+}
+
+fn stage_validated_license(
+    license_path: &Path,
+    staged_files: &mut BTreeMap<String, Vec<u8>>,
+) -> Result<()> {
+    let license_bytes = fs::read(license_path).map_err(|err| {
+        ForgeError::new(
+            ERR_PACK_IO,
+            format!("failed to read license file `{}`", license_path.display()),
+        )
+        .with_source(err)
+    })?;
+    let license_text = core::str::from_utf8(&license_bytes).map_err(|err| {
+        ForgeError::new(
+            ERR_PACK_INVALID_ARGUMENT,
+            format!(
+                "license file `{}` is not valid UTF-8",
+                license_path.display()
+            ),
+        )
+        .with_source(err)
+    })?;
+    validate_license_notice(license_text)?;
+
+    if let Some(existing) = staged_files.get(LICENSE_BUNDLE_ENTRY) {
+        if existing.as_slice() != license_bytes.as_slice() {
+            return Err(ForgeError::new(
+                ERR_PACK_INVALID_ARGUMENT,
+                format!(
+                    "conflicting `{LICENSE_BUNDLE_ENTRY}` already exists in input directory with different contents than `{}`",
+                    license_path.display()
+                ),
+            ));
+        }
+    } else {
+        staged_files.insert(LICENSE_BUNDLE_ENTRY.to_owned(), license_bytes);
+    }
+    Ok(())
+}
+
+fn stage_third_party_notices(
+    notices_path: &Path,
+    staged_files: &mut BTreeMap<String, Vec<u8>>,
+) -> Result<()> {
+    let notices_bytes = fs::read(notices_path).map_err(|err| {
+        ForgeError::new(
+            ERR_PACK_IO,
+            format!(
+                "failed to read third-party notices file `{}`",
+                notices_path.display()
+            ),
+        )
+        .with_source(err)
+    })?;
+    let notices_text = core::str::from_utf8(&notices_bytes).map_err(|err| {
+        ForgeError::new(
+            ERR_PACK_INVALID_ARGUMENT,
+            format!(
+                "third-party notices file `{}` is not valid UTF-8",
+                notices_path.display()
+            ),
+        )
+        .with_source(err)
+    })?;
+    if notices_text.trim().is_empty() {
+        return Err(ForgeError::new(
+            ERR_PACK_INVALID_ARGUMENT,
+            format!(
+                "third-party notices file `{}` must not be empty",
+                notices_path.display()
+            ),
+        ));
+    }
+
+    if let Some(existing) = staged_files.get(THIRD_PARTY_NOTICES_BUNDLE_ENTRY) {
+        if existing.as_slice() != notices_bytes.as_slice() {
+            return Err(ForgeError::new(
+                ERR_PACK_INVALID_ARGUMENT,
+                format!(
+                    "conflicting `{THIRD_PARTY_NOTICES_BUNDLE_ENTRY}` already exists in input directory with different contents than `{}`",
+                    notices_path.display()
+                ),
+            ));
+        }
+    } else {
+        staged_files.insert(THIRD_PARTY_NOTICES_BUNDLE_ENTRY.to_owned(), notices_bytes);
+    }
+    Ok(())
+}
+
+fn verify_bundle_license_compliance(staged_files: &BTreeMap<String, Vec<u8>>) -> Result<()> {
+    let mut found_license = false;
+    for entry_name in [LICENSE_BUNDLE_ENTRY, LICENSE_TXT_BUNDLE_ENTRY] {
+        if let Some(bytes) = staged_files.get(entry_name) {
+            found_license = true;
+            let text = core::str::from_utf8(bytes).map_err(|err| {
+                ForgeError::new(
+                    ERR_PACK_INVALID_ARGUMENT,
+                    format!("bundle entry `{entry_name}` is not valid UTF-8"),
+                )
+                .with_source(err)
+            })?;
+            validate_license_notice(text).map_err(|err| {
+                ForgeError::new(
+                    ERR_PACK_INVALID_ARGUMENT,
+                    format!("bundle entry `{entry_name}` failed PolyForm license validation"),
+                )
+                .with_source(err)
+            })?;
+        }
+    }
+    if !found_license {
+        return Err(ForgeError::new(
+            ERR_PACK_INVALID_ARGUMENT,
+            format!(
+                "bundle requires a validated `{LICENSE_BUNDLE_ENTRY}` or `{LICENSE_TXT_BUNDLE_ENTRY}` at archive root (pass `--license-file <path>` or include a valid `{LICENSE_BUNDLE_ENTRY}` in `--input`)"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn validate_package_token(label: &str, value: &str) -> Result<()> {

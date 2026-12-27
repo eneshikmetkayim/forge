@@ -1,8 +1,8 @@
 # FORGE Release Readiness — Supported Windows 11 Matrix, Packaging E2E & Authenticode Evaluation
 
-> **Last Verified:** 2026-12-27 (Phase 13 / P13-05)  
+> **Last Verified:** 2026-12-27 (Phase 14 — Licensing Hardening & Post-Phase 14A Docs Sync)  
 > **Release Tag Status:** **Not Tagged Yet** (`v0.1.0` has not been cut; this document establishes reproducible release readiness criteria, empirical host evidence, and remaining blockers)  
-> **Canonical References:** [architecture/DECISIONS.md](../architecture/DECISIONS.md) (`ADR-001`–`ADR-006`), [docs/COMPATIBILITY.md](COMPATIBILITY.md), [docs/SECURITY_AUDIT.md](SECURITY_AUDIT.md)
+> **Canonical References:** [architecture/DECISIONS.md](../architecture/DECISIONS.md) (`ADR-001`–`ADR-007`), [docs/LICENSING.md](LICENSING.md), [docs/COMPATIBILITY.md](COMPATIBILITY.md), [docs/SECURITY_AUDIT.md](SECURITY_AUDIT.md)
 
 ---
 
@@ -46,7 +46,7 @@
 
 | Subcommand / API | Behavior & Security Controls |
 |---|---|
-| `forge-pack bundle` / `create_portable_bundle` | Recursively packages a staging directory into a byte-for-byte reproducible Stored ZIP (`<name>-<version>.zip`) with normalized forward-slash UTF-8 paths, lexicographical sorting, fixed DOS timestamp (`1980-01-01 00:00:00`), and IEEE 802.3 CRC-32; rejects symlinks, path traversal (`..`), absolute paths, drive letters, and control characters; writes deterministic `SHA256SUMS.txt` containing both the archive SHA-256 and every `payload/<path>` SHA-256. |
+| `forge-pack bundle` / `create_portable_bundle` | Recursively packages a staging directory into a byte-for-byte reproducible Stored ZIP (`<name>-<version>.zip`) with normalized forward-slash UTF-8 paths, lexicographical sorting, fixed DOS timestamp (`1980-01-01 00:00:00`), and IEEE 802.3 CRC-32; rejects symlinks, path traversal (`..`), absolute paths, drive letters, and control characters; supports `--license-file <path>`, `--third-party-notices <path>`, and `--require-license` to validate and stage the complete PolyForm Noncommercial 1.0.0 `LICENSE` (including exact `Required Notice:`) and `THIRD_PARTY_NOTICES.txt` before sealing; writes deterministic `SHA256SUMS.txt` containing both the archive SHA-256 and every `payload/<path>` SHA-256. |
 | `forge-pack verify` / `verify_portable_bundle` | Validates `SHA256SUMS.txt` syntax, checks the archive's SHA-256 in constant time (`ct_eq_bytes`), parses & verifies ZIP EOCD/Central Directory/Local File Headers and every entry's IEEE CRC-32, and confirms exact 1:1 entry-set and SHA-256 parity. |
 | `forge-pack extract` / `extract_portable_bundle` | **Atomic verify-then-extract:** runs full `verify_portable_bundle` **before** creating or writing any file in the destination directory; any 1-bit tamper in the ZIP or `SHA256SUMS.txt` aborts cleanly with `ERR_PACK_VERIFICATION_FAILED` and leaves the target extraction directory uncreated. |
 | `forge-pack manifest` / `generate_appx_manifest` & `validate_appx_manifest` | Generates consistently 2-space indented, XML-escaped Windows 11 `AppxManifest.xml` and enforces stack-based XML well-formedness + strict schema checks (`Identity`, `Properties` with `DisplayName`/`PublisherDisplayName`/`Logo`, `Dependencies` with `TargetDeviceFamily Name="Windows.Desktop" MinVersion>="10.0.22000.0"`, `Resources`, `Applications` with `Executable`, `EntryPoint="Windows.FullTrustApplication"` for `runFullTrust`, `uap:VisualElements`, and `Capabilities`). |
@@ -57,8 +57,9 @@ Canonical portable bundle directory layout:
 <output-dir>/
 ├── <name>-<version>.zip          # Deterministic Stored ZIP (IEEE CRC-32, fixed DOS timestamp)
 │   ├── AppxManifest.xml          # Validated Windows 11 MSIX manifest (optional in portable zip)
-│   ├── LICENSE.txt               # PolyForm Noncommercial 1.0.0 terms + Required Notice
+│   ├── LICENSE                   # Complete PolyForm Noncommercial 1.0.0 terms + exact Required Notice
 │   ├── README.txt                # Bundle usage notes
+│   ├── THIRD_PARTY_NOTICES.txt   # Complete resolved third-party crate license notices
 │   └── bin/
 │       └── <native-binary>.exe   # Self-contained native Windows 11 x64 executable
 └── SHA256SUMS.txt                # `# FORGE-PACK SHA256SUMS v1` archive + sorted payload/* digests
@@ -72,7 +73,9 @@ Canonical portable bundle directory layout:
 | `tamper_detection_rejects_single_bit_flip_in_zip_or_checksums` | Flipping 1 bit in the ZIP archive or 1 character in `SHA256SUMS.txt` fails verification with `ERR_PACK_VERIFICATION_FAILED`. |
 | `cli_bundle_verify_and_manifest_end_to_end_json` | End-to-end CLI JSON contract for `bundle`, `verify`, `manifest`, and rejection of invalid CLI manifest flags. |
 | `manifest_rejects_injection_and_malformed_specs` | Rejects 3-part versions, missing `CN=`, XML attribute injection, `..\` executable traversal, non-`.exe` entry points, and `arm64`. |
-| `e2e_portable_bundle_real_binary_install_and_execute_outside_target` | Stages the **real compiled `forge-pack.exe`** native binary + `AppxManifest.xml` + `LICENSE.txt` + `README.txt`; builds `forge-win11-x64-0.1.0.zip` + `SHA256SUMS.txt`; verifies 1-byte tamper blocks both `verify` and `extract` with zero files written; extracts cleanly via `forge-pack extract --json` to an OS temp directory **completely outside `target/`**; asserts byte-for-byte binary parity; and **executes the unpacked `bin/forge-pack.exe`** (`--version` and `verify --json`) directly from the unpacked directory. |
+| `e2e_portable_bundle_real_binary_install_and_execute_outside_target` | Stages the **real compiled `forge-pack.exe`** native binary + `AppxManifest.xml` + `README.txt` and passes `--license-file LICENSE --third-party-notices THIRD_PARTY_NOTICES.txt --require-license` using the authoritative root `LICENSE` and `THIRD_PARTY_NOTICES.txt`; builds `forge-win11-x64-0.1.0.zip` + `SHA256SUMS.txt`; verifies 1-byte tamper blocks both `verify` and `extract` with zero files written; extracts cleanly via `forge-pack extract --json` to an OS temp directory **completely outside `target/`**; asserts byte-for-byte parity for `bin/forge-pack.exe`, `LICENSE`, and `THIRD_PARTY_NOTICES.txt`; and **executes the unpacked `bin/forge-pack.exe`** (`--version` and `verify --json`) directly from the unpacked directory. |
+| `license_validation_accepts_root_license_and_rejects_truncated_or_altered_notice` | Validates the authoritative root `LICENSE` against `validate_license_notice` and proves truncated stubs, missing PolyForm Noncommercial 1.0.0 URL/terms, altered surname diacritics (`Kayım`), or omitted repository URL in `Required Notice:` are rejected with `ERR_PACK_INVALID_ARGUMENT`. |
+| `bundle_rejects_missing_conflicting_or_invalid_license_and_notices` | Proves `--require-license`, `--license-file`, and `--third-party-notices` reject missing, truncated, conflicting, or empty notice files while cleanly deduplicating identical root `LICENSE` files. |
 | `e2e_appx_manifest_schema_well_formedness_and_optional_makeappx_pack` | Verifies 2-space XML indentation, balanced tag nesting, `Identity`/`Properties`/`Dependencies`/`TargetDeviceFamily`/`Applications`/`Executable`/`EntryPoint="Windows.FullTrustApplication"` invariants, clean rejection of unbalanced/truncated/missing-`EntryPoint`/non-`Windows.Desktop` manifests, and — when Windows 11 SDK `MakeAppx.exe` is installed — runs **real `MakeAppx.exe pack`** in an isolated OS temp dir and asserts exit code `0` and valid PKZIP `.msix` output. |
 | `workspace_unsafe_boundary_audit_passes` | Programmatically scans all 44 workspace crates to enforce `41/44` `#![forbid(unsafe_code)]`, the 3-crate allowlist, and 100% `// SAFETY:` documentation coverage. |
 
@@ -127,7 +130,7 @@ When production signing is enabled for `.exe`, `.dll`, and `.msix` release artif
 
 ### 3.4 SmartScreen Reputation & MSIX `Publisher` CN Alignment
 
-- **SmartScreen Reputation:** Unsigned binaries and newly issued standard OV certificates trigger Windows Defender SmartScreen warnings until download reputation builds. **Azure Artifact Signing** (Option A) is recommended specifically because Microsoft issues short-lived identities that establish SmartScreen trust cleanly for open-source/commercial Windows 11 software without shipping a physical USB HSM token.
+- **SmartScreen Reputation:** Unsigned binaries and newly issued standard OV certificates trigger Windows Defender SmartScreen warnings until download reputation builds. **Azure Artifact Signing** (Option A) is recommended specifically because Microsoft issues short-lived identities that establish SmartScreen trust cleanly for FORGE's source-available noncommercial Windows 11 distribution without shipping a physical USB HSM token.
 - **Exact MSIX `Publisher` Subject Match Requirement:** Windows requires `<Identity Publisher="..." />` in `AppxManifest.xml` to match the Authenticode signing certificate's X.509 `Subject` Distinguished Name **character-for-character** (identical RDN order, keys, and punctuation — e.g., `CN=FORGE Project, O=FORGE Contributors, L=..., S=..., C=...`). If they differ even by whitespace or RDN ordering, `signtool.exe sign` on the `.msix` fails immediately (`0x8007000B` / `SignTool Error: An unexpected internal error has occurred` or `APPX_E_INVALID_SIP_CLIENT_DATA`). Release automation MUST source the `AppxManifest.xml` `Publisher` value from the exact certificate subject configured in the protected release environment.
 
 ### 3.5 Strict Key Hygiene & Repository Security Rules
@@ -151,10 +154,11 @@ Every mandatory gate below MUST pass with zero warnings and zero errors before c
 | 3 | **Unit & Integration Tests** | `cargo test --workspace` | Exit `0`, `0` failed, `0` unexpected ignored | **Passing** |
 | 4 | **Documentation Tests** | `cargo test --workspace --doc` | Exit `0`, `0` failed | **Passing** |
 | 5 | **6-Layer Acyclic Crate DAG & Windows Isolation** | `cargo metadata --no-deps --format-version 1` + crate dependency inspection | Strict DAG (`crates -> platforms -> runtime/frameworks -> desktop/tools`), zero circular deps, `windows-rs` exclusively in `platforms/forge-win32`, `runtime/` zero dependency on `desktop/` | **Passing** |
-| 6 | **Security & `unsafe` Boundary Audit** | `cargo test -p forge-pack --test pack_integration workspace_unsafe_boundary_audit_passes` | `41/44` `#![forbid(unsafe_code)]`, `3/44` allowlisted (`forge-interop`, `forge-win32`, `forge-jit`), `100%` `// SAFETY:` / `# Safety` coverage, `0` violations, synchronized with [docs/SECURITY_AUDIT.md](SECURITY_AUDIT.md) | **Passing** |
+| 6 | **Security & `unsafe` Boundary Audit** | `cargo test -p forge-pack --test pack_integration workspace_unsafe_boundary_audit_passes` | `41/44` `#![forbid(unsafe_code)]`, `3/44` allowlisted (`forge-interop`, `forge-win32`, `forge-jit`), `248/248` (`100%`) `// SAFETY:` / `# Safety` coverage, `0` violations, synchronized with [docs/SECURITY_AUDIT.md](SECURITY_AUDIT.md) | **Passing** |
 | 7 | **Packaging & Install E2E Validation** | `cargo test -p forge-pack` | Deterministic portable ZIP reproducibility, `SHA256SUMS.txt` 1-bit tamper rejection, verified `extract` + native binary execution outside `target/`, well-formed Windows 11 `AppxManifest.xml` validation, and `MakeAppx.exe` pack round-trip on Windows 11 SDK hosts | **Passing** |
-| 8 | **`.NET 10 LTS` Differential & Fuzz Parity** | `cargo test -p forge-differential` (Debug & Release) | `100%` pass against pinned `.NET 10 LTS` (`10.0.405`), 2,400+ adversarial fuzz cases with zero panics, and honest compatibility status synchronized with [docs/COMPATIBILITY.md](COMPATIBILITY.md) | **Passing** |
-| 9 | **Git & Release Hygiene** | `git status --short` + branch/PR review | Clean working tree, no untracked build/temp artifacts, no secrets/keys in history, ADRs `001`–`006` unmodified, explicit owner approval before tagging | **Enforced** |
+| 8 | **Licensing & Third-Party Notice Bundle Gate** | `forge-pack bundle --input <staging> --output <dist> --name <pkg> --version <semver> --license-file LICENSE --third-party-notices THIRD_PARTY_NOTICES.txt --require-license` | Distributed bundle contains validated complete root [`LICENSE`](../LICENSE) (PolyForm Noncommercial 1.0.0 URL/terms + exact `Required Notice:`) and non-empty [`THIRD_PARTY_NOTICES.txt`](../THIRD_PARTY_NOTICES.txt) per `ADR-007` and [docs/LICENSING.md](LICENSING.md) | **Passing** |
+| 9 | **`.NET 10 LTS` Differential & Fuzz Parity** | `cargo test -p forge-differential` (Debug & Release) | `100%` pass against pinned `.NET 10 LTS` (`10.0.405`) including Phase 14A 4-way IEEE-754 `float`/`double` SSE2 JIT suite, 2,400+ adversarial fuzz cases with zero panics, and honest compatibility status synchronized with [docs/COMPATIBILITY.md](COMPATIBILITY.md) | **Passing** |
+| 10 | **Git & Release Hygiene** | `git status --short` + branch/PR review | Clean working tree, no untracked build/temp artifacts, no secrets/keys in history, ADRs `001`–`007` unmodified, license metadata aligned with [docs/LICENSING.md](LICENSING.md), explicit owner approval before tagging | **Enforced** |
 
 ### 4.2 Remaining Release Blockers / Gaps Before Public Signed GA
 

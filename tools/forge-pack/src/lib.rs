@@ -37,9 +37,10 @@ pub use audit::{
     audit_workspace,
 };
 pub use bundle::{
-    BundleEntryDigest, ExtractBundleReport, PortableBundleReport, PortableBundleSpec,
-    SHA256SUMS_HEADER, VerifyBundleReport, create_portable_bundle, extract_portable_bundle,
-    format_sha256sums, parse_sha256sums, verify_portable_bundle,
+    BundleEntryDigest, ExtractBundleReport, FORGE_REQUIRED_NOTICE, POLYFORM_NONCOMMERCIAL_URL,
+    PortableBundleReport, PortableBundleSpec, SHA256SUMS_HEADER, VerifyBundleReport,
+    create_portable_bundle, extract_portable_bundle, format_sha256sums, parse_sha256sums,
+    validate_license_notice, verify_portable_bundle,
 };
 pub use cli::{
     BundleArgs, CliCommand, CliOutput, ExtractArgs, ManifestArgs, VerifyArgs, execute_command,

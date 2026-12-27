@@ -10,10 +10,11 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use forge_pack::{
-    APPROVED_UNSAFE_CRATES, ERR_PACK_INVALID_MANIFEST, ERR_PACK_VERIFICATION_FAILED,
-    ExtractBundleReport, MsixManifestSpec, PortableBundleReport, PortableBundleSpec,
-    VerifyBundleReport, audit_workspace, create_portable_bundle, extract_portable_bundle,
-    generate_appx_manifest, parse_sha256sums, validate_appx_manifest, verify_portable_bundle,
+    APPROVED_UNSAFE_CRATES, ERR_PACK_INVALID_ARGUMENT, ERR_PACK_INVALID_MANIFEST,
+    ERR_PACK_VERIFICATION_FAILED, ExtractBundleReport, FORGE_REQUIRED_NOTICE, MsixManifestSpec,
+    POLYFORM_NONCOMMERCIAL_URL, PortableBundleReport, PortableBundleSpec, VerifyBundleReport,
+    audit_workspace, create_portable_bundle, extract_portable_bundle, generate_appx_manifest,
+    parse_sha256sums, validate_appx_manifest, validate_license_notice, verify_portable_bundle,
 };
 
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(1);
@@ -47,7 +48,17 @@ fn forge_pack_bin() -> &'static str {
     env!("CARGO_BIN_EXE_forge-pack")
 }
 
-fn populate_sample_payload(dir: &Path) -> std::io::Result<()> {
+fn workspace_root() -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = manifest_dir
+        .parent()
+        .and_then(Path::parent)
+        .ok_or("could not resolve FORGE workspace root from CARGO_MANIFEST_DIR")?;
+    Ok(root.to_path_buf())
+}
+
+fn populate_sample_payload(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let root = workspace_root()?;
     fs::create_dir_all(dir.join("bin"))?;
     fs::create_dir_all(dir.join("docs"))?;
     fs::write(
@@ -58,7 +69,11 @@ fn populate_sample_payload(dir: &Path) -> std::io::Result<()> {
         dir.join("docs").join("README.txt"),
         b"FORGE Portable Release Bundle\n",
     )?;
-    fs::write(dir.join("LICENSE.txt"), b"PolyForm Noncommercial License 1.0.0\nRequired Notice: Copyright (c) 2026 Enes Hikmet Kayim\n")?;
+    fs::copy(root.join("LICENSE"), dir.join("LICENSE"))?;
+    fs::copy(
+        root.join("THIRD_PARTY_NOTICES.txt"),
+        dir.join("THIRD_PARTY_NOTICES.txt"),
+    )?;
     Ok(())
 }
 
@@ -80,18 +95,24 @@ fn deterministic_bundle_reproducibility_and_raii_cleanup() -> Result<(), Box<dyn
             output_dir: out_a.clone(),
             name: String::from("forge-sdk"),
             version: String::from("0.1.0"),
+            license_file: None,
+            third_party_notices: None,
+            require_license: true,
         })?;
         let report_b = create_portable_bundle(&PortableBundleSpec {
             input_dir: payload_dir,
             output_dir: out_b.clone(),
             name: String::from("forge-sdk"),
             version: String::from("0.1.0"),
+            license_file: None,
+            third_party_notices: None,
+            require_license: true,
         })?;
 
         assert_eq!(report_a.bundle_sha256, report_b.bundle_sha256);
         assert_eq!(report_a.bundle_size_bytes, report_b.bundle_size_bytes);
         assert_eq!(report_a.entries, report_b.entries);
-        assert_eq!(report_a.entries.len(), 3);
+        assert_eq!(report_a.entries.len(), 4);
 
         let zip_a = fs::read(out_a.join("forge-sdk-0.1.0.zip"))?;
         let zip_b = fs::read(out_b.join("forge-sdk-0.1.0.zip"))?;
@@ -109,7 +130,7 @@ fn deterministic_bundle_reproducibility_and_raii_cleanup() -> Result<(), Box<dyn
             &out_a.join("SHA256SUMS.txt"),
         )?;
         assert!(verified.verified);
-        assert_eq!(verified.verified_entry_count, 3);
+        assert_eq!(verified.verified_entry_count, 4);
         assert_eq!(verified.bundle_sha256, report_a.bundle_sha256);
     }
 
@@ -133,6 +154,9 @@ fn tamper_detection_rejects_single_bit_flip_in_zip_or_checksums()
         output_dir: out_dir.clone(),
         name: String::from("forge-core"),
         version: String::from("0.1.0"),
+        license_file: None,
+        third_party_notices: None,
+        require_license: true,
     })?;
 
     let bundle_path = out_dir.join(&report.bundle_filename);
@@ -178,7 +202,7 @@ fn cli_bundle_verify_and_manifest_end_to_end_json() -> Result<(), Box<dyn std::e
     let manifest_path = temp.path().join("AppxManifest.xml");
     populate_sample_payload(&payload_dir)?;
 
-    // 1. forge-pack bundle --json
+    // 1. forge-pack bundle --require-license --json
     let bundle_cmd = Command::new(forge_pack_bin())
         .args([
             "bundle",
@@ -190,6 +214,7 @@ fn cli_bundle_verify_and_manifest_end_to_end_json() -> Result<(), Box<dyn std::e
             "forge-cli-pkg",
             "--version",
             "0.1.0",
+            "--require-license",
             "--json",
         ])
         .output()?;
@@ -199,7 +224,7 @@ fn cli_bundle_verify_and_manifest_end_to_end_json() -> Result<(), Box<dyn std::e
         String::from_utf8_lossy(&bundle_cmd.stderr)
     );
     let bundle_report: PortableBundleReport = serde_json::from_slice(&bundle_cmd.stdout)?;
-    assert_eq!(bundle_report.entries.len(), 3);
+    assert_eq!(bundle_report.entries.len(), 4);
 
     // 2. forge-pack verify --json
     let verify_cmd = Command::new(forge_pack_bin())
@@ -423,10 +448,6 @@ fn stage_real_binary_payload(
         staging_dir.join("README.txt"),
         b"FORGE Windows 11 x64 Portable Release Bundle\n",
     )?;
-    fs::write(
-        staging_dir.join("LICENSE.txt"),
-        b"PolyForm Noncommercial License 1.0.0\nRequired Notice: Copyright (c) 2026 Enes Hikmet Kayim\n",
-    )?;
     let manifest_xml = generate_appx_manifest(&MsixManifestSpec::new_windows11_x64(
         "Forge.Pack.Portable",
         "CN=FORGE Project",
@@ -510,7 +531,7 @@ fn assert_unpacked_binary_executes_cleanly(
     );
     let self_verify_report: VerifyBundleReport = serde_json::from_slice(&self_verify_out.stdout)?;
     assert!(self_verify_report.verified);
-    assert_eq!(self_verify_report.verified_entry_count, 4);
+    assert_eq!(self_verify_report.verified_entry_count, 5);
     assert_eq!(
         self_verify_report.bundle_sha256,
         bundle_report.bundle_sha256
@@ -533,6 +554,9 @@ fn e2e_portable_bundle_real_binary_install_and_execute_outside_target()
         "forge-pack"
     };
     let original_bin_bytes = stage_real_binary_payload(&staging_dir, bin_name)?;
+    let root = workspace_root()?;
+    let root_license = root.join("LICENSE");
+    let root_notices = root.join("THIRD_PARTY_NOTICES.txt");
 
     let bundle_cmd = Command::new(forge_pack_bin())
         .args([
@@ -545,6 +569,11 @@ fn e2e_portable_bundle_real_binary_install_and_execute_outside_target()
             "forge-win11-x64",
             "--version",
             "0.1.0",
+            "--license-file",
+            &root_license.display().to_string(),
+            "--third-party-notices",
+            &root_notices.display().to_string(),
+            "--require-license",
             "--json",
         ])
         .output()?;
@@ -555,7 +584,7 @@ fn e2e_portable_bundle_real_binary_install_and_execute_outside_target()
     );
     let bundle_report: PortableBundleReport = serde_json::from_slice(&bundle_cmd.stdout)?;
     assert_eq!(bundle_report.bundle_filename, "forge-win11-x64-0.1.0.zip");
-    assert_eq!(bundle_report.entries.len(), 4);
+    assert_eq!(bundle_report.entries.len(), 5);
 
     let sums_text = fs::read_to_string(&bundle_report.checksums_path)?;
     let parsed_sums = parse_sha256sums(&sums_text)?;
@@ -564,8 +593,9 @@ fn e2e_portable_bundle_real_binary_install_and_execute_outside_target()
     let expected_rel_bin = format!("bin/{bin_name}");
     for expected_path in [
         "AppxManifest.xml",
-        "LICENSE.txt",
+        "LICENSE",
         "README.txt",
+        "THIRD_PARTY_NOTICES.txt",
         expected_rel_bin.as_str(),
     ] {
         assert!(
@@ -599,8 +629,17 @@ fn e2e_portable_bundle_real_binary_install_and_execute_outside_target()
     );
     let extract_report: ExtractBundleReport = serde_json::from_slice(&extract_cmd.stdout)?;
     assert!(extract_report.verified);
-    assert_eq!(extract_report.extracted_files.len(), 4);
+    assert_eq!(extract_report.extracted_files.len(), 5);
     assert_eq!(extract_report.bundle_sha256, bundle_report.bundle_sha256);
+
+    assert_eq!(
+        fs::read(install_dir.join("LICENSE"))?,
+        fs::read(&root_license)?
+    );
+    assert_eq!(
+        fs::read(install_dir.join("THIRD_PARTY_NOTICES.txt"))?,
+        fs::read(&root_notices)?
+    );
 
     let installed_bin = install_dir.join("bin").join(bin_name);
     assert!(installed_bin.is_file());
@@ -719,6 +758,158 @@ fn e2e_appx_manifest_schema_well_formedness_and_optional_makeappx_pack()
     if let Some(makeappx_path) = discover_windows_sdk_makeappx() {
         verify_makeappx_pack_round_trip(&makeappx_path, &xml)?;
     }
+
+    Ok(())
+}
+
+#[test]
+fn license_validation_accepts_root_license_and_rejects_truncated_or_altered_notice()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = workspace_root()?;
+    let authoritative = fs::read_to_string(root.join("LICENSE"))?;
+    validate_license_notice(&authoritative)?;
+
+    let invalid_cases = [
+        // Empty text
+        String::new(),
+        // Old 2-line ASCII stub without URL, terms, or exact diacritic/repo URL
+        String::from(
+            "PolyForm Noncommercial License 1.0.0\nRequired Notice: Copyright (c) 2026 Enes Hikmet Kayim\n",
+        ),
+        // Missing canonical PolyForm URL
+        authoritative.replace(
+            POLYFORM_NONCOMMERCIAL_URL,
+            "https://example.invalid/license",
+        ),
+        // Altered surname diacritic (`Kayım` -> `Kayim`)
+        authoritative.replace("Enes Hikmet Kayım", "Enes Hikmet Kayim"),
+        // Omitted repository URL in Required Notice line
+        authoritative.replace(
+            FORGE_REQUIRED_NOTICE,
+            "Required Notice: Copyright (c) 2026 Enes Hikmet Kayım",
+        ),
+        // Truncated license missing terms sections even with URL and notice intact
+        format!(
+            "# PolyForm Noncommercial License 1.0.0\n{FORGE_REQUIRED_NOTICE}\n<{POLYFORM_NONCOMMERCIAL_URL}>\n"
+        ),
+    ];
+
+    for bad_text in invalid_cases {
+        let err = validate_license_notice(&bad_text).err();
+        assert!(
+            err.is_some(),
+            "expected invalid/truncated license text to be rejected: {bad_text:?}"
+        );
+        if let Some(e) = err {
+            assert_eq!(e.code(), ERR_PACK_INVALID_ARGUMENT);
+        }
+    }
+
+    Ok(())
+}
+
+fn assert_bundle_rejected(spec: &PortableBundleSpec) {
+    let err = create_portable_bundle(spec).err();
+    assert!(err.is_some(), "expected bundle error for spec: {spec:?}");
+    if let Some(e) = err {
+        assert_eq!(e.code(), ERR_PACK_INVALID_ARGUMENT);
+    }
+}
+
+#[test]
+fn bundle_rejects_missing_conflicting_or_invalid_license_and_notices()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = workspace_root()?;
+    let root_license = root.join("LICENSE");
+    let root_notices = root.join("THIRD_PARTY_NOTICES.txt");
+    let temp = TempDirGuard::new("license-enforce")?;
+
+    let bare_payload = temp.path().join("bare-payload");
+    fs::create_dir_all(&bare_payload)?;
+    fs::write(bare_payload.join("app.exe"), b"MZ-FORGE")?;
+
+    // 1. --require-license with no LICENSE in input_dir must fail cleanly.
+    assert_bundle_rejected(&PortableBundleSpec {
+        input_dir: bare_payload.clone(),
+        output_dir: temp.path().join("out-missing"),
+        name: String::from("forge-test"),
+        version: String::from("0.1.0"),
+        license_file: None,
+        third_party_notices: None,
+        require_license: true,
+    });
+
+    // 2. Truncated LICENSE.txt inside input_dir must fail under require_license.
+    let bad_license_payload = temp.path().join("bad-license-payload");
+    fs::create_dir_all(&bad_license_payload)?;
+    fs::write(bad_license_payload.join("app.exe"), b"MZ-FORGE")?;
+    fs::write(
+        bad_license_payload.join("LICENSE.txt"),
+        b"PolyForm Noncommercial License 1.0.0\nRequired Notice: Copyright (c) 2026 Enes Hikmet Kayim\n",
+    )?;
+    assert_bundle_rejected(&PortableBundleSpec {
+        input_dir: bad_license_payload,
+        output_dir: temp.path().join("out-truncated"),
+        name: String::from("forge-test"),
+        version: String::from("0.1.0"),
+        license_file: None,
+        third_party_notices: None,
+        require_license: true,
+    });
+
+    // 3. Conflicting LICENSE in input_dir when --license-file is passed must fail.
+    let conflict_payload = temp.path().join("conflict-payload");
+    fs::create_dir_all(&conflict_payload)?;
+    fs::write(conflict_payload.join("app.exe"), b"MZ-FORGE")?;
+    fs::write(
+        conflict_payload.join("LICENSE"),
+        b"different license body\n",
+    )?;
+    assert_bundle_rejected(&PortableBundleSpec {
+        input_dir: conflict_payload,
+        output_dir: temp.path().join("out-conflict"),
+        name: String::from("forge-test"),
+        version: String::from("0.1.0"),
+        license_file: Some(root_license.clone()),
+        third_party_notices: None,
+        require_license: true,
+    });
+
+    // 4. Empty --third-party-notices file must fail cleanly.
+    let empty_notices = temp.path().join("empty-notices.txt");
+    fs::write(&empty_notices, b"   \n\t\n")?;
+    assert_bundle_rejected(&PortableBundleSpec {
+        input_dir: bare_payload,
+        output_dir: temp.path().join("out-empty-notices"),
+        name: String::from("forge-test"),
+        version: String::from("0.1.0"),
+        license_file: Some(root_license.clone()),
+        third_party_notices: Some(empty_notices),
+        require_license: true,
+    });
+
+    // 5. Identical LICENSE already in input_dir deduplicates cleanly with --license-file.
+    let identical_payload = temp.path().join("identical-payload");
+    fs::create_dir_all(&identical_payload)?;
+    fs::write(identical_payload.join("app.exe"), b"MZ-FORGE")?;
+    fs::copy(&root_license, identical_payload.join("LICENSE"))?;
+    let ok_report = create_portable_bundle(&PortableBundleSpec {
+        input_dir: identical_payload,
+        output_dir: temp.path().join("out-identical"),
+        name: String::from("forge-test"),
+        version: String::from("0.1.0"),
+        license_file: Some(root_license),
+        third_party_notices: Some(root_notices),
+        require_license: true,
+    })?;
+    assert_eq!(ok_report.entries.len(), 3);
+    assert!(ok_report.entries.iter().any(|e| e.path == "LICENSE"));
+    assert!(
+        ok_report
+            .entries
+            .iter()
+            .any(|e| e.path == "THIRD_PARTY_NOTICES.txt")
+    );
 
     Ok(())
 }
