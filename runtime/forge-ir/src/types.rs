@@ -83,7 +83,8 @@ impl IrType {
             ElementType::SzArray(inner)
                 if matches!(
                     **inner,
-                    ElementType::I4
+                    ElementType::U1
+                        | ElementType::I4
                         | ElementType::I8
                         | ElementType::U8
                         | ElementType::R4

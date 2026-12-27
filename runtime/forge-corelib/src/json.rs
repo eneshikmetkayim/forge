@@ -1239,6 +1239,7 @@ const fn element_type_for_builtin_primitive(type_id: TypeId) -> ElementType {
 const fn element_type_for_array_kind(kind: ArrayElementKind) -> ElementType {
     match kind {
         ArrayElementKind::Bool => ElementType::Boolean,
+        ArrayElementKind::U8 => ElementType::U1,
         ArrayElementKind::I32 => ElementType::I4,
         ArrayElementKind::I64 => ElementType::I8,
         ArrayElementKind::F32 => ElementType::R4,
@@ -1255,9 +1256,9 @@ fn element_type_to_array_kind(
 ) -> Result<ArrayElementKind> {
     match elem_ty {
         ElementType::Boolean => Ok(ArrayElementKind::Bool),
+        ElementType::U1 => Ok(ArrayElementKind::U8),
         ElementType::Char
         | ElementType::I1
-        | ElementType::U1
         | ElementType::I2
         | ElementType::U2
         | ElementType::I4

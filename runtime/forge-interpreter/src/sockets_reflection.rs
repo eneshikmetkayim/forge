@@ -301,13 +301,10 @@ where
                     }
                 }
                 let mut state = lock_unpoisoned(&self.shared);
-                let elems: Vec<ManagedValue> = out
-                    .into_iter()
-                    .map(|b| ManagedValue::I32(i32::from(b)))
-                    .collect();
-                let arr = state
-                    .heap
-                    .alloc_array_with_elements(ArrayElementKind::I32, elems)?;
+                let arr = state.heap.alloc_array_with_storage(
+                    ArrayElementKind::U8,
+                    forge_gc::ArrayStorage::U8(out),
+                )?;
                 current_frame_mut(&mut self.call_stack)?.push(Value::ObjectRef(arr))
             }
             NetworkStreamReadOp::BinaryString { encoding } => match read_7bit_uint_tcp(&tcp) {
@@ -1217,12 +1214,12 @@ impl StepExec<'_, '_> {
                 let elem_kind = match expected_ty {
                     Some(ElementType::SzArray(inner)) => match inner.as_ref() {
                         ElementType::Boolean => ArrayElementKind::Bool,
+                        ElementType::U1 => ArrayElementKind::U8,
                         ElementType::I8 | ElementType::U8 => ArrayElementKind::I64,
                         ElementType::R4 => ArrayElementKind::F32,
                         ElementType::R8 => ArrayElementKind::F64,
                         ElementType::String => ArrayElementKind::String,
                         ElementType::I1
-                        | ElementType::U1
                         | ElementType::I2
                         | ElementType::U2
                         | ElementType::I4

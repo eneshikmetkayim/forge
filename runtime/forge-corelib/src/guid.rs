@@ -310,13 +310,10 @@ pub(crate) fn dispatch_instance(
         }
         ("ToByteArray", []) => {
             ctx.maybe_gc(&roots)?;
-            let elems: Vec<ManagedValue> = bytes
-                .iter()
-                .map(|&b| ManagedValue::I32(i32::from(b)))
-                .collect();
-            let arr = ctx
-                .heap
-                .alloc_array_with_elements(ArrayElementKind::I32, elems)?;
+            let arr = ctx.heap.alloc_array_with_storage(
+                ArrayElementKind::U8,
+                forge_gc::ArrayStorage::U8(bytes.to_vec()),
+            )?;
             Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(arr))))
         }
         ("Equals", [ElementType::ValueType(_)]) => {

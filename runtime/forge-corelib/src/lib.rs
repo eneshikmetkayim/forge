@@ -124,8 +124,9 @@ pub use compression::{
     inflate_raw,
 };
 pub use crypto::{
-    CryptoHashKind, fixed_time_equals, hkdf_derive_key, hkdf_expand, hkdf_extract, hmac_sha256,
-    hmac_sha384, hmac_sha512, pbkdf2, sha256, sha384, sha512,
+    CryptoHashKind, dispatch_random_generic_instance, fixed_time_equals, hkdf_derive_key,
+    hkdf_expand, hkdf_extract, hmac_sha256, hmac_sha384, hmac_sha512, pbkdf2, sha256, sha384,
+    sha512,
 };
 pub use datetime::{
     MAX_DATETIME_TICKS, MIN_DATETIME_TICKS, UNIX_EPOCH_TICKS, format_datetime, format_timespan,
@@ -160,6 +161,7 @@ pub use index_range::{
 pub use interpolated::{
     apply_alignment, dispatch_interpolated_append_generic, format_value_with_spec,
 };
+pub use io::write_lines_to_path;
 pub use json::{dispatch_json_deserialize, dispatch_json_serialize, dispose_utf8_json_writer};
 pub use math::dispatch_math_divrem_tuple;
 pub use memory::{
@@ -204,6 +206,7 @@ pub use streams::{
     BinaryReadKind, NetworkStreamReadOp, dispose_managed_stream_object, encode_7bit_uint,
     write_bytes_to_local_stream,
 };
+pub use string::dispatch_string_format_composite_generic;
 pub use string_comparer::{
     comparer_kind, dispatch_instance as dispatch_string_comparer_instance,
     dispatch_static as dispatch_string_comparer_static, managed_values_equal_with_comparer,
@@ -663,6 +666,16 @@ pub trait CoreLibHost {
         heap.alloc_runtime_type(type_id, full_name)
     }
 
+    /// Returns the singleton `System.Random.Shared` handle, allocating and caching it on first
+    /// lookup so `Object.ReferenceEquals(Random.Shared, Random.Shared)` holds across GC cycles.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if heap allocation fails.
+    fn shared_random_instance(&mut self, heap: &mut GcHeap) -> Result<GcRef> {
+        heap.alloc_random(forge_gc::RandomStateKind::Shared)
+    }
+
     /// Returns the 0-based assembly index of the currently executing call frame (`0` = entry
     /// assembly).
     fn current_assembly_index(&self) -> usize {
@@ -765,6 +778,7 @@ impl CoreLibContext<'_> {
                 let (elem_kind, _) = self.heap.array_info(arr_ref)?;
                 let elem_ty = match elem_kind {
                     ArrayElementKind::Bool => ElementType::Boolean,
+                    ArrayElementKind::U8 => ElementType::U1,
                     ArrayElementKind::I32 => ElementType::I4,
                     ArrayElementKind::I64 => ElementType::I8,
                     ArrayElementKind::F32 => ElementType::R4,
@@ -1263,6 +1277,9 @@ pub fn dispatch_instance_method(
         ("System.Security.Cryptography", "RandomNumberGenerator") => {
             crypto::dispatch_rng_instance(ctx, method_name, sig, receiver, args)
         }
+        ("System.Text", "CompositeFormat") => {
+            interpolated::dispatch_composite_format_instance(ctx, method_name, sig, receiver, args)
+        }
         ("System", "Random") => {
             crypto::dispatch_random_instance(ctx, method_name, sig, receiver, args)
         }
@@ -1465,6 +1482,9 @@ pub fn dispatch_static_method(
         }
         ("System.Text", "Encoding") => {
             encoding::dispatch_encoding_static(ctx, method_name, sig, args)
+        }
+        ("System.Text", "CompositeFormat") => {
+            interpolated::dispatch_composite_format_static(ctx, method_name, sig, args)
         }
         ("System", "Convert") => encoding::dispatch_convert_static(ctx, method_name, sig, args),
         ("System", "Int32") if method_name == "Parse" && sig.params == [ElementType::String] => {

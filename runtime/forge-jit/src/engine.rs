@@ -352,8 +352,8 @@ impl<'a> JitRuntimeContext<'a> {
 
     /// Non-throwing primitive array view resolver for Tier 2 hoisted loops.
     ///
-    /// - `query_kind` `0` / `1` / `2` / `6`: returns backing buffer address for `I32` / `F32` / `F64` / `I64`
-    /// - `query_kind` `3` / `4` / `5` / `7`: returns element count (`u32`) for `I32` / `F32` / `F64` / `I64`
+    /// - `query_kind` `0` / `1` / `2` / `6` / `8`: returns backing buffer address for `I32` / `F32` / `F64` / `I64` / `U8`
+    /// - `query_kind` `3` / `4` / `5` / `7` / `9`: returns element count (`u32`) for `I32` / `F32` / `F64` / `I64` / `U8`
     ///
     /// Returns `0` when `array_handle == 0` (null), stale, or not a packed primitive array of
     /// the expected kind.
@@ -370,6 +370,8 @@ impl<'a> JitRuntimeContext<'a> {
             5 => (ArrayElementKind::F64, true),
             6 => (ArrayElementKind::I64, false),
             7 => (ArrayElementKind::I64, true),
+            8 => (ArrayElementKind::U8, false),
+            9 => (ArrayElementKind::U8, true),
             _ => return 0,
         };
         let Some((addr, len)) = self.heap.array_primitive_raw_view(arr_ref, expected_kind) else {
@@ -572,6 +574,13 @@ impl<'a> JitRuntimeContext<'a> {
         if type_id == TypeId::INT64.raw() {
             return self.alloc_array_kind(
                 ArrayElementKind::I64,
+                field_count.cast_signed(),
+                jit_frame_roots,
+            );
+        }
+        if type_id == TypeId::BYTE.raw() {
+            return self.alloc_array_kind(
+                ArrayElementKind::U8,
                 field_count.cast_signed(),
                 jit_frame_roots,
             );

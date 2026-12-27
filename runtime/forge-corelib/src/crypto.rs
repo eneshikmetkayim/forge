@@ -9,7 +9,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use forge_eh::BuiltInExceptionKind;
 use forge_foundation::{ForgeError, Result};
-use forge_gc::{GcRef, HeapObject, ManagedValue, RandomStateKind, SpanBacking, TypeId};
+use forge_gc::{
+    ArrayElementKind, GcRef, HeapObject, ManagedValue, RandomStateKind, SpanBacking, TypeId,
+};
 use forge_metadata::{ElementType, MethodSig};
 
 use crate::encoding::{alloc_byte_array, read_byte_array};
@@ -2471,7 +2473,7 @@ pub(crate) fn dispatch_random_static(
     match (method_name, sig.params.as_slice()) {
         ("get_Shared", []) => {
             ctx.maybe_gc(&[])?;
-            let r = ctx.heap.alloc_random(RandomStateKind::Shared)?;
+            let r = ctx.host.shared_random_instance(ctx.heap)?;
             Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(r))))
         }
         _ => Ok(CoreLibOutcome::NotHandled),
@@ -2606,6 +2608,317 @@ pub(crate) fn dispatch_random_instance(
                 }
             }
             write_span_bytes(ctx, span_arg, &bytes)?;
+            Ok(CoreLibOutcome::Returned(None))
+        }
+        _ => Ok(CoreLibOutcome::NotHandled),
+    }
+}
+
+fn read_span_managed_elements(
+    ctx: &CoreLibContext<'_>,
+    val: CoreValue,
+) -> Result<Vec<ManagedValue>> {
+    let resolved = match val {
+        CoreValue::ByRef(target) => ctx.load_byref(target)?,
+        other => other,
+    };
+    match resolved {
+        CoreValue::Null => Ok(Vec::new()),
+        CoreValue::ObjectRef(span_ref) => {
+            let (_, _, _, backing, offset, length) = ctx.heap.span_info(span_ref)?;
+            if length == 0 {
+                return Ok(Vec::new());
+            }
+            match backing {
+                SpanBacking::Empty => Ok(Vec::new()),
+                SpanBacking::Array(arr_ref) => {
+                    let mut out = Vec::with_capacity(length);
+                    for i in 0..length {
+                        let (_, mv) = ctx.heap.get_array_element(arr_ref, offset + i)?;
+                        out.push(mv);
+                    }
+                    Ok(out)
+                }
+                SpanBacking::String(str_ref) => {
+                    let units: Vec<ManagedValue> = ctx
+                        .heap
+                        .get_string(str_ref)?
+                        .encode_utf16()
+                        .skip(offset)
+                        .take(length)
+                        .map(|u| ManagedValue::I32(i32::from(u)))
+                        .collect();
+                    Ok(units)
+                }
+            }
+        }
+        other => Err(ForgeError::runtime(
+            509,
+            format!("expected ReadOnlySpan<T>, found {other}"),
+        )),
+    }
+}
+
+/// Dispatches generic instance methods on `System.Random` (`Shuffle<T>(T[])`,
+/// `Shuffle<T>(Span<T>)`, `GetItems<T>(T[], int)`, `GetItems<T>(ReadOnlySpan<T>, int)`,
+/// and `GetItems<T>(ReadOnlySpan<T>, Span<T>)`).
+///
+/// # Errors
+///
+/// Returns a [`ForgeError`] if argument conversion or heap access fails.
+#[allow(clippy::too_many_lines)]
+pub fn dispatch_random_generic_instance(
+    ctx: &mut CoreLibContext<'_>,
+    elem_kind: ArrayElementKind,
+    method_name: &str,
+    sig: &MethodSig,
+    receiver: CoreValue,
+    args: &[CoreValue],
+) -> Result<CoreLibOutcome> {
+    let CoreValue::ObjectRef(rand_ref) = receiver else {
+        if receiver == CoreValue::Null {
+            return Ok(CoreLibOutcome::throw(
+                BuiltInExceptionKind::NullReferenceException,
+            ));
+        }
+        return Err(ForgeError::runtime(
+            509,
+            format!("Random::{method_name}<T> requires object receiver, found {receiver}"),
+        ));
+    };
+    let roots = collect_roots(Some(receiver), args);
+
+    match (method_name, sig.params.as_slice()) {
+        ("Shuffle", [ElementType::SzArray(_)]) => {
+            let arg = require_arg(args, 0)?;
+            let CoreValue::ObjectRef(arr_ref) = arg else {
+                if arg == CoreValue::Null {
+                    return Ok(CoreLibOutcome::throw_with_message(
+                        BuiltInExceptionKind::ArgumentNullException,
+                        "Value cannot be null. (Parameter 'values')",
+                    ));
+                }
+                return Err(ForgeError::runtime(
+                    509,
+                    format!("Random.Shuffle<T>(T[]) expected array, found {arg}"),
+                ));
+            };
+            let (_, len) = ctx.heap.array_info(arr_ref)?;
+            if len <= 1 {
+                return Ok(CoreLibOutcome::Returned(None));
+            }
+            let len_i32 = i32::try_from(len).map_err(|_| {
+                ForgeError::runtime(541, "Random.Shuffle array length exceeds i32::MAX")
+            })?;
+            for i in 0..(len - 1) {
+                let i_i32 = i32::try_from(i).unwrap_or(0);
+                let j_i32 = match ctx.heap.get_mut(rand_ref)? {
+                    HeapObject::Random { kind } => random_next_i32_range(kind, i_i32, len_i32),
+                    other => {
+                        return Err(ForgeError::runtime(
+                            506,
+                            format!("expected Random, found {}", other.runtime_type_id()),
+                        ));
+                    }
+                };
+                let j = usize::try_from(j_i32).unwrap_or(i);
+                if j != i {
+                    let (_, vi) = ctx.heap.get_array_element(arr_ref, i)?;
+                    let (_, vj) = ctx.heap.get_array_element(arr_ref, j)?;
+                    ctx.heap.set_array_element(arr_ref, i, vj)?;
+                    ctx.heap.set_array_element(arr_ref, j, vi)?;
+                }
+            }
+            Ok(CoreLibOutcome::Returned(None))
+        }
+        ("Shuffle", [ElementType::GenericInst { .. }]) => {
+            let resolved = match require_arg(args, 0)? {
+                CoreValue::ByRef(t) => ctx.load_byref(t)?,
+                other => other,
+            };
+            let CoreValue::ObjectRef(span_ref) = resolved else {
+                return Ok(CoreLibOutcome::Returned(None));
+            };
+            let (_, is_ro, _, backing, offset, len) = ctx.heap.span_info(span_ref)?;
+            if is_ro {
+                return Err(ForgeError::runtime(
+                    509,
+                    "Random.Shuffle<T>(Span<T>) cannot mutate a ReadOnlySpan<T>",
+                ));
+            }
+            if len <= 1 {
+                return Ok(CoreLibOutcome::Returned(None));
+            }
+            let SpanBacking::Array(arr_ref) = backing else {
+                return Ok(CoreLibOutcome::Returned(None));
+            };
+            let len_i32 = i32::try_from(len).map_err(|_| {
+                ForgeError::runtime(541, "Random.Shuffle span length exceeds i32::MAX")
+            })?;
+            for i in 0..(len - 1) {
+                let i_i32 = i32::try_from(i).unwrap_or(0);
+                let j_i32 = match ctx.heap.get_mut(rand_ref)? {
+                    HeapObject::Random { kind } => random_next_i32_range(kind, i_i32, len_i32),
+                    other => {
+                        return Err(ForgeError::runtime(
+                            506,
+                            format!("expected Random, found {}", other.runtime_type_id()),
+                        ));
+                    }
+                };
+                let j = usize::try_from(j_i32).unwrap_or(i);
+                if j != i {
+                    let (_, vi) = ctx.heap.get_array_element(arr_ref, offset + i)?;
+                    let (_, vj) = ctx.heap.get_array_element(arr_ref, offset + j)?;
+                    ctx.heap.set_array_element(arr_ref, offset + i, vj)?;
+                    ctx.heap.set_array_element(arr_ref, offset + j, vi)?;
+                }
+            }
+            Ok(CoreLibOutcome::Returned(None))
+        }
+        ("GetItems", [ElementType::SzArray(_), ElementType::I4]) => {
+            let choices_arg = require_arg(args, 0)?;
+            let CoreValue::ObjectRef(arr_ref) = choices_arg else {
+                if choices_arg == CoreValue::Null {
+                    return Ok(CoreLibOutcome::throw_with_message(
+                        BuiltInExceptionKind::ArgumentNullException,
+                        "Value cannot be null. (Parameter 'choices')",
+                    ));
+                }
+                return Err(ForgeError::runtime(
+                    509,
+                    format!("Random.GetItems<T>(T[], int) expected array, found {choices_arg}"),
+                ));
+            };
+            let length = require_arg(args, 1)?.expect_i32("Random.GetItems length")?;
+            let Ok(out_len) = usize::try_from(length) else {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentOutOfRangeException,
+                ));
+            };
+            let (arr_kind, choice_len) = ctx.heap.array_info(arr_ref)?;
+            if choice_len == 0 {
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::ArgumentException,
+                    "Choices cannot be empty.",
+                ));
+            }
+            let choice_len_i32 = i32::try_from(choice_len).map_err(|_| {
+                ForgeError::runtime(541, "Random.GetItems choices length exceeds i32::MAX")
+            })?;
+            let mut choices = Vec::with_capacity(choice_len);
+            for i in 0..choice_len {
+                let (_, mv) = ctx.heap.get_array_element(arr_ref, i)?;
+                choices.push(mv);
+            }
+            let mut result = Vec::with_capacity(out_len);
+            for _ in 0..out_len {
+                let idx_i32 = match ctx.heap.get_mut(rand_ref)? {
+                    HeapObject::Random { kind } => random_next_i32_max(kind, choice_len_i32),
+                    other => {
+                        return Err(ForgeError::runtime(
+                            506,
+                            format!("expected Random, found {}", other.runtime_type_id()),
+                        ));
+                    }
+                };
+                let idx = usize::try_from(idx_i32).unwrap_or(0);
+                result.push(choices[idx]);
+            }
+            ctx.maybe_gc(&roots)?;
+            let out_arr = ctx.heap.alloc_array_with_elements(arr_kind, result)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
+                out_arr,
+            ))))
+        }
+        ("GetItems", [ElementType::GenericInst { .. }, ElementType::I4]) => {
+            let length = require_arg(args, 1)?.expect_i32("Random.GetItems length")?;
+            let Ok(out_len) = usize::try_from(length) else {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentOutOfRangeException,
+                ));
+            };
+            let choices = read_span_managed_elements(ctx, require_arg(args, 0)?)?;
+            if choices.is_empty() {
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::ArgumentException,
+                    "Choices cannot be empty.",
+                ));
+            }
+            let choice_len_i32 = i32::try_from(choices.len()).map_err(|_| {
+                ForgeError::runtime(541, "Random.GetItems choices length exceeds i32::MAX")
+            })?;
+            let mut result = Vec::with_capacity(out_len);
+            for _ in 0..out_len {
+                let idx_i32 = match ctx.heap.get_mut(rand_ref)? {
+                    HeapObject::Random { kind } => random_next_i32_max(kind, choice_len_i32),
+                    other => {
+                        return Err(ForgeError::runtime(
+                            506,
+                            format!("expected Random, found {}", other.runtime_type_id()),
+                        ));
+                    }
+                };
+                let idx = usize::try_from(idx_i32).unwrap_or(0);
+                result.push(choices[idx]);
+            }
+            ctx.maybe_gc(&roots)?;
+            let out_arr = ctx.heap.alloc_array_with_elements(elem_kind, result)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
+                out_arr,
+            ))))
+        }
+        (
+            "GetItems",
+            [
+                ElementType::GenericInst { .. },
+                ElementType::GenericInst { .. },
+            ],
+        ) => {
+            let choices = read_span_managed_elements(ctx, require_arg(args, 0)?)?;
+            if choices.is_empty() {
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::ArgumentException,
+                    "Choices cannot be empty.",
+                ));
+            }
+            let dst_resolved = match require_arg(args, 1)? {
+                CoreValue::ByRef(t) => ctx.load_byref(t)?,
+                other => other,
+            };
+            let CoreValue::ObjectRef(dst_span_ref) = dst_resolved else {
+                return Ok(CoreLibOutcome::Returned(None));
+            };
+            let (_, is_ro, _, backing, offset, dst_len) = ctx.heap.span_info(dst_span_ref)?;
+            if is_ro {
+                return Err(ForgeError::runtime(
+                    509,
+                    "Random.GetItems<T>(ReadOnlySpan<T>, Span<T>) cannot write to ReadOnlySpan<T>",
+                ));
+            }
+            if dst_len == 0 {
+                return Ok(CoreLibOutcome::Returned(None));
+            }
+            let SpanBacking::Array(arr_ref) = backing else {
+                return Ok(CoreLibOutcome::Returned(None));
+            };
+            let choice_len_i32 = i32::try_from(choices.len()).map_err(|_| {
+                ForgeError::runtime(541, "Random.GetItems choices length exceeds i32::MAX")
+            })?;
+            for i in 0..dst_len {
+                let idx_i32 = match ctx.heap.get_mut(rand_ref)? {
+                    HeapObject::Random { kind } => random_next_i32_max(kind, choice_len_i32),
+                    other => {
+                        return Err(ForgeError::runtime(
+                            506,
+                            format!("expected Random, found {}", other.runtime_type_id()),
+                        ));
+                    }
+                };
+                let idx = usize::try_from(idx_i32).unwrap_or(0);
+                ctx.heap
+                    .set_array_element(arr_ref, offset + i, choices[idx])?;
+            }
             Ok(CoreLibOutcome::Returned(None))
         }
         _ => Ok(CoreLibOutcome::NotHandled),

@@ -3962,3 +3962,351 @@ fn phase27c_concurrent_collections_and_activity_edge_cases() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn phase28b_io_random_hex_lower_and_composite_format_unit_tests() -> Result<()> {
+    struct TempDirGuard(std::path::PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let temp_dir = std::env::temp_dir().join(format!(
+        "forge_p28b_corelib_unit_{}_{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&temp_dir).map_err(|e| ForgeError::runtime(590, e.to_string()))?;
+    let _guard = TempDirGuard(temp_dir.clone());
+
+    let mut heap = GcHeap::new(GcPolicy::default());
+    let types = TypeTable::builtin_only();
+    let monitors = MonitorTable::new();
+    let mut host = TestHost::new(4);
+    let mut ctx = CoreLibContext {
+        heap: &mut heap,
+        types: &types,
+        monitors: &monitors,
+        thread_id: ManagedThreadId::MAIN,
+        host: &mut host,
+    };
+
+    // 1. Convert.ToHexStringLower(byte[]) + FromHexString round-trip (packed ArrayStorage::U8!)
+    let raw_bytes = ctx.heap.alloc_array_with_storage(
+        ArrayElementKind::U8,
+        forge_gc::ArrayStorage::U8(vec![0x00, 0x0F, 0x80, 0xDE, 0xAD, 0xFF]),
+    )?;
+    let hex_lower_ref = match dispatch_static_method(
+        &mut ctx,
+        "System",
+        "Convert",
+        "ToHexStringLower",
+        &sig(
+            false,
+            vec![ElementType::SzArray(Box::new(ElementType::U1))],
+            ElementType::String,
+        ),
+        &[CoreValue::ObjectRef(raw_bytes)],
+    )? {
+        CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(r))) => r,
+        other => {
+            return Err(ForgeError::runtime(
+                590,
+                format!("unexpected ToHexStringLower outcome: {other:?}"),
+            ));
+        }
+    };
+    assert_eq!(ctx.heap.get_string(hex_lower_ref)?, "000f80deadff");
+
+    // 2. CompositeFormat.Parse + Format + MinimumArgumentCount + FormatException
+    let fmt_str = ctx.heap.alloc_string("user={0}, hex={1:X4}, count={2}")?;
+    let cf_ref = match dispatch_static_method(
+        &mut ctx,
+        "System.Text",
+        "CompositeFormat",
+        "Parse",
+        &sig(
+            false,
+            vec![ElementType::String],
+            ElementType::Class(MetadataToken::from_raw(0)),
+        ),
+        &[CoreValue::ObjectRef(fmt_str)],
+    )? {
+        CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(r))) => r,
+        other => {
+            return Err(ForgeError::runtime(
+                590,
+                format!("unexpected CompositeFormat.Parse outcome: {other:?}"),
+            ));
+        }
+    };
+    assert_eq!(
+        dispatch_instance_method(
+            &mut ctx,
+            "System.Text",
+            "CompositeFormat",
+            "get_MinimumArgumentCount",
+            &sig(true, vec![], ElementType::I4),
+            CoreValue::ObjectRef(cf_ref),
+            &[],
+        )?,
+        CoreLibOutcome::Returned(Some(CoreValue::I32(3)))
+    );
+    let alice = ctx.heap.alloc_string("Alice")?;
+    let formatted_ref = match crate::dispatch_string_format_composite_generic(
+        &mut ctx,
+        &[ElementType::String, ElementType::I4, ElementType::I4],
+        &[
+            CoreValue::Null,
+            CoreValue::ObjectRef(cf_ref),
+            CoreValue::ObjectRef(alice),
+            CoreValue::I32(0x2A),
+            CoreValue::I32(7),
+        ],
+    )? {
+        CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(r))) => r,
+        other => {
+            return Err(ForgeError::runtime(
+                590,
+                format!("unexpected string.Format(CompositeFormat) outcome: {other:?}"),
+            ));
+        }
+    };
+    assert_eq!(
+        ctx.heap.get_string(formatted_ref)?,
+        "user=Alice, hex=002A, count=7"
+    );
+
+    let bad_fmt = ctx.heap.alloc_string("unclosed {0")?;
+    assert!(matches!(
+        dispatch_static_method(
+            &mut ctx,
+            "System.Text",
+            "CompositeFormat",
+            "Parse",
+            &sig(
+                false,
+                vec![ElementType::String],
+                ElementType::Class(MetadataToken::from_raw(0)),
+            ),
+            &[CoreValue::ObjectRef(bad_fmt)],
+        )?,
+        CoreLibOutcome::Thrown {
+            kind: BuiltInExceptionKind::FormatException,
+            ..
+        }
+    ));
+
+    // 3. Path.ChangeExtension, HasExtension, IsPathRooted, Exists, GetRelativePath
+    let f1 = ctx.heap.alloc_string(
+        temp_dir
+            .join("sub")
+            .join("report.txt")
+            .to_string_lossy()
+            .into_owned(),
+    )?;
+    let ext_md = ctx.heap.alloc_string(".md")?;
+    let changed_ref = match dispatch_static_method(
+        &mut ctx,
+        "System.IO",
+        "Path",
+        "ChangeExtension",
+        &sig(
+            false,
+            vec![ElementType::String, ElementType::String],
+            ElementType::String,
+        ),
+        &[CoreValue::ObjectRef(f1), CoreValue::ObjectRef(ext_md)],
+    )? {
+        CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(r))) => r,
+        other => {
+            return Err(ForgeError::runtime(
+                590,
+                format!("unexpected ChangeExtension outcome: {other:?}"),
+            ));
+        }
+    };
+    assert!(ctx.heap.get_string(changed_ref)?.ends_with("report.md"));
+
+    let base_s = ctx
+        .heap
+        .alloc_string(temp_dir.to_string_lossy().into_owned())?;
+    let rel_ref = match dispatch_static_method(
+        &mut ctx,
+        "System.IO",
+        "Path",
+        "GetRelativePath",
+        &sig(
+            false,
+            vec![ElementType::String, ElementType::String],
+            ElementType::String,
+        ),
+        &[CoreValue::ObjectRef(base_s), CoreValue::ObjectRef(f1)],
+    )? {
+        CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(r))) => r,
+        other => {
+            return Err(ForgeError::runtime(
+                590,
+                format!("unexpected GetRelativePath outcome: {other:?}"),
+            ));
+        }
+    };
+    let expected_rel = if cfg!(windows) {
+        "sub\\report.txt"
+    } else {
+        "sub/report.txt"
+    };
+    assert_eq!(ctx.heap.get_string(rel_ref)?, expected_rel);
+
+    // 4. File.WriteAllLines / AppendAllLines / ReadAllLines / Copy / Move + Directory.GetFiles wildcard
+    let data_file = ctx
+        .heap
+        .alloc_string(temp_dir.join("lines.log").to_string_lossy().into_owned())?;
+    let l1 = ctx.heap.alloc_string("first")?;
+    let l2 = ctx.heap.alloc_string("second")?;
+    let lines_arr = ctx.heap.alloc_array_with_elements(
+        ArrayElementKind::String,
+        vec![ManagedValue::Object(l1), ManagedValue::Object(l2)],
+    )?;
+    assert_eq!(
+        dispatch_static_method(
+            &mut ctx,
+            "System.IO",
+            "File",
+            "WriteAllLines",
+            &sig(
+                false,
+                vec![
+                    ElementType::String,
+                    ElementType::SzArray(Box::new(ElementType::String)),
+                ],
+                ElementType::Void,
+            ),
+            &[
+                CoreValue::ObjectRef(data_file),
+                CoreValue::ObjectRef(lines_arr),
+            ],
+        )?,
+        CoreLibOutcome::Returned(None)
+    );
+    let pattern = ctx.heap.alloc_string("*.log")?;
+    let found_arr = match dispatch_static_method(
+        &mut ctx,
+        "System.IO",
+        "Directory",
+        "GetFiles",
+        &sig(
+            false,
+            vec![ElementType::String, ElementType::String],
+            ElementType::SzArray(Box::new(ElementType::String)),
+        ),
+        &[CoreValue::ObjectRef(base_s), CoreValue::ObjectRef(pattern)],
+    )? {
+        CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(r))) => r,
+        other => {
+            return Err(ForgeError::runtime(
+                590,
+                format!("unexpected Directory.GetFiles outcome: {other:?}"),
+            ));
+        }
+    };
+    assert_eq!(ctx.heap.array_info(found_arr)?.1, 1);
+
+    // 5. Random.Shuffle<T> & Random.GetItems<T> validation
+    let rng = match dispatch_newobj(
+        &mut ctx,
+        "System",
+        "Random",
+        &sig(true, vec![ElementType::I4], ElementType::Void),
+        &[CoreValue::I32(42)],
+    )? {
+        CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(r))) => r,
+        other => {
+            return Err(ForgeError::runtime(
+                590,
+                format!("unexpected Random(42) outcome: {other:?}"),
+            ));
+        }
+    };
+    let empty_arr = ctx.heap.alloc_array(ArrayElementKind::I32, 0)?;
+    assert!(matches!(
+        crate::dispatch_random_generic_instance(
+            &mut ctx,
+            ArrayElementKind::I32,
+            "GetItems",
+            &sig(
+                true,
+                vec![
+                    ElementType::SzArray(Box::new(ElementType::I4)),
+                    ElementType::I4,
+                ],
+                ElementType::SzArray(Box::new(ElementType::I4)),
+            ),
+            CoreValue::ObjectRef(rng),
+            &[CoreValue::ObjectRef(empty_arr), CoreValue::I32(3)],
+        )?,
+        CoreLibOutcome::Thrown {
+            kind: BuiltInExceptionKind::ArgumentException,
+            ..
+        }
+    ));
+    let choices = ctx.heap.alloc_array_with_elements(
+        ArrayElementKind::I32,
+        vec![
+            ManagedValue::I32(10),
+            ManagedValue::I32(20),
+            ManagedValue::I32(30),
+            ManagedValue::I32(40),
+        ],
+    )?;
+    assert!(matches!(
+        crate::dispatch_random_generic_instance(
+            &mut ctx,
+            ArrayElementKind::I32,
+            "GetItems",
+            &sig(
+                true,
+                vec![
+                    ElementType::SzArray(Box::new(ElementType::I4)),
+                    ElementType::I4,
+                ],
+                ElementType::SzArray(Box::new(ElementType::I4)),
+            ),
+            CoreValue::ObjectRef(rng),
+            &[CoreValue::ObjectRef(choices), CoreValue::I32(-1)],
+        )?,
+        CoreLibOutcome::Thrown {
+            kind: BuiltInExceptionKind::ArgumentOutOfRangeException,
+            ..
+        }
+    ));
+    let sampled = match crate::dispatch_random_generic_instance(
+        &mut ctx,
+        ArrayElementKind::I32,
+        "GetItems",
+        &sig(
+            true,
+            vec![
+                ElementType::SzArray(Box::new(ElementType::I4)),
+                ElementType::I4,
+            ],
+            ElementType::SzArray(Box::new(ElementType::I4)),
+        ),
+        CoreValue::ObjectRef(rng),
+        &[CoreValue::ObjectRef(choices), CoreValue::I32(6)],
+    )? {
+        CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(r))) => r,
+        other => {
+            return Err(ForgeError::runtime(
+                590,
+                format!("unexpected Random.GetItems outcome: {other:?}"),
+            ));
+        }
+    };
+    assert_eq!(ctx.heap.array_info(sampled)?.1, 6);
+    Ok(())
+}
