@@ -687,6 +687,74 @@ impl Assembler {
         self.emit_shift_ri(true, 5, dst, imm);
     }
 
+    /// Emits `rol dst32, cl` (32-bit rotate left by `CL & 31`, `D3 /0`).
+    pub fn rol_cl32(&mut self, dst: Reg) {
+        self.emit_shift_cl(false, 0, dst);
+    }
+
+    /// Emits `rol dst64, cl` (64-bit rotate left by `CL & 63`, `REX.W D3 /0`).
+    pub fn rol_cl64(&mut self, dst: Reg) {
+        self.emit_shift_cl(true, 0, dst);
+    }
+
+    /// Emits `rol dst32, imm8` (32-bit rotate left, `imm8` masked to `0..32`, `D1 /0` or `C1 /0 ib`).
+    pub fn rol_ri32(&mut self, dst: Reg, imm: u8) {
+        self.emit_shift_ri(false, 0, dst, imm);
+    }
+
+    /// Emits `rol dst64, imm8` (64-bit rotate left, `imm8` masked to `0..64`, `REX.W D1 /0` or `REX.W C1 /0 ib`).
+    pub fn rol_ri64(&mut self, dst: Reg, imm: u8) {
+        self.emit_shift_ri(true, 0, dst, imm);
+    }
+
+    /// Emits `ror dst32, cl` (32-bit rotate right by `CL & 31`, `D3 /1`).
+    pub fn ror_cl32(&mut self, dst: Reg) {
+        self.emit_shift_cl(false, 1, dst);
+    }
+
+    /// Emits `ror dst64, cl` (64-bit rotate right by `CL & 63`, `REX.W D3 /1`).
+    pub fn ror_cl64(&mut self, dst: Reg) {
+        self.emit_shift_cl(true, 1, dst);
+    }
+
+    /// Emits `ror dst32, imm8` (32-bit rotate right, `imm8` masked to `0..32`, `D1 /1` or `C1 /1 ib`).
+    pub fn ror_ri32(&mut self, dst: Reg, imm: u8) {
+        self.emit_shift_ri(false, 1, dst, imm);
+    }
+
+    /// Emits `ror dst64, imm8` (64-bit rotate right, `imm8` masked to `0..64`, `REX.W D1 /1` or `REX.W C1 /1 ib`).
+    pub fn ror_ri64(&mut self, dst: Reg, imm: u8) {
+        self.emit_shift_ri(true, 1, dst, imm);
+    }
+
+    /// Emits `bsf dst32, src32` (bit scan forward, `0F BC /r`; sets `ZF=1` iff `src == 0`).
+    pub fn bsf32(&mut self, dst: Reg, src: Reg) {
+        self.emit_rex(false, dst.is_ext(), false, src.is_ext(), false);
+        self.buf.extend_from_slice(&[0x0F, 0xBC]);
+        self.buf.push(modrm(3, dst.low3(), src.low3()));
+    }
+
+    /// Emits `bsf dst64, src64` (bit scan forward, `REX.W 0F BC /r`; sets `ZF=1` iff `src == 0`).
+    pub fn bsf64(&mut self, dst: Reg, src: Reg) {
+        self.emit_rex(true, dst.is_ext(), false, src.is_ext(), false);
+        self.buf.extend_from_slice(&[0x0F, 0xBC]);
+        self.buf.push(modrm(3, dst.low3(), src.low3()));
+    }
+
+    /// Emits `bsr dst32, src32` (bit scan reverse, `0F BD /r`; sets `ZF=1` iff `src == 0`).
+    pub fn bsr32(&mut self, dst: Reg, src: Reg) {
+        self.emit_rex(false, dst.is_ext(), false, src.is_ext(), false);
+        self.buf.extend_from_slice(&[0x0F, 0xBD]);
+        self.buf.push(modrm(3, dst.low3(), src.low3()));
+    }
+
+    /// Emits `bsr dst64, src64` (bit scan reverse, `REX.W 0F BD /r`; sets `ZF=1` iff `src == 0`).
+    pub fn bsr64(&mut self, dst: Reg, src: Reg) {
+        self.emit_rex(true, dst.is_ext(), false, src.is_ext(), false);
+        self.buf.extend_from_slice(&[0x0F, 0xBD]);
+        self.buf.push(modrm(3, dst.low3(), src.low3()));
+    }
+
     /// Emits `cmp lhs32, rhs32` (sets flags for `lhs - rhs`).
     pub fn cmp_rr32(&mut self, lhs: Reg, rhs: Reg) {
         self.emit_alu_rr(false, 0x39, lhs, rhs);

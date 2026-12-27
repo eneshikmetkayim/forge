@@ -51,6 +51,10 @@ pub struct OptStats {
     /// GC-safe loop-invariant primitive array `(data_ptr, len)` views hoisted into loop
     /// preheaders for direct native bounds-checked x64/SSE2 array load/store.
     pub array_views_hoisted: usize,
+    /// Pure non-trapping duplicate instructions eliminated by dominator-scoped CSE.
+    pub cse_eliminated: usize,
+    /// Array element bounds checks proven redundant by sound inductive BCE.
+    pub bounds_checks_eliminated: usize,
     /// Redundant SSA copies, promoted locals, and forwarded local/arg loads eliminated.
     pub copies_propagated: usize,
     /// Dead pure instructions, dead scalar local stores, and unreachable blocks removed.
@@ -67,6 +71,8 @@ impl OptStats {
             + self.functions_inlined
             + self.loop_invariants_hoisted
             + self.array_views_hoisted
+            + self.cse_eliminated
+            + self.bounds_checks_eliminated
             + self.copies_propagated
             + self.dead_instructions_removed
     }
@@ -79,6 +85,8 @@ impl OptStats {
         self.functions_inlined += other.functions_inlined;
         self.loop_invariants_hoisted += other.loop_invariants_hoisted;
         self.array_views_hoisted += other.array_views_hoisted;
+        self.cse_eliminated += other.cse_eliminated;
+        self.bounds_checks_eliminated += other.bounds_checks_eliminated;
         self.copies_propagated += other.copies_propagated;
         self.dead_instructions_removed += other.dead_instructions_removed;
         self.passes_run += other.passes_run;
@@ -245,10 +253,14 @@ pub fn optimize_function(func: &mut IrFunction) -> Result<OptStats> {
         pass_promote_and_forward_locals(func, &mut stats);
         pass_fold_constants_and_algebraic(func, &mut stats)?;
         pass_prune_unreachable_blocks(func, &mut stats)?;
+        let cse = cse_pure_ops(func)?;
+        stats.cse_eliminated += cse;
         let hoisted = hoist_loop_invariants(func)?;
         stats.loop_invariants_hoisted += hoisted;
         let views_hoisted = hoist_array_views(func)?;
         stats.array_views_hoisted += views_hoisted;
+        let bce = eliminate_proven_bounds_checks(func)?;
+        stats.bounds_checks_eliminated += bce;
         pass_dead_code_elimination(func, &mut stats);
 
         if stats.total_optimizations() == before {
@@ -1083,11 +1095,15 @@ fn simplify_inst(
         }
         IrInst::Shl { dst, lhs, rhs, ty }
         | IrInst::Shr { dst, lhs, rhs, ty }
-        | IrInst::ShrUn { dst, lhs, rhs, ty } => {
+        | IrInst::ShrUn { dst, lhs, rhs, ty }
+        | IrInst::Rol { dst, lhs, rhs, ty }
+        | IrInst::Ror { dst, lhs, rhs, ty } => {
             let shift_op = match inst {
                 IrInst::Shl { .. } => ShiftOp::Shl,
                 IrInst::Shr { .. } => ShiftOp::Shr,
                 IrInst::ShrUn { .. } => ShiftOp::ShrUn,
+                IrInst::Rol { .. } => ShiftOp::Rol,
+                IrInst::Ror { .. } => ShiftOp::Ror,
                 _ => unreachable!(),
             };
             if let (Some(&lc), Some(&rc)) = (consts.get(&lhs), consts.get(&rhs))
@@ -1102,6 +1118,24 @@ fn simplify_inst(
                     src: lhs,
                     is_strength_reduction: true,
                 });
+            }
+            Ok(SimplifyAction::Keep)
+        }
+        IrInst::PopCount { dst, src, src_ty }
+        | IrInst::LeadingZeroCount { dst, src, src_ty }
+        | IrInst::TrailingZeroCount { dst, src, src_ty }
+        | IrInst::BitLog2 { dst, src, src_ty } => {
+            if let Some(&sc) = consts.get(&src) {
+                let op = match inst {
+                    IrInst::PopCount { .. } => BitUnaryOp::PopCount,
+                    IrInst::LeadingZeroCount { .. } => BitUnaryOp::LeadingZeroCount,
+                    IrInst::TrailingZeroCount { .. } => BitUnaryOp::TrailingZeroCount,
+                    IrInst::BitLog2 { .. } => BitUnaryOp::BitLog2,
+                    _ => unreachable!(),
+                };
+                if let Some(res) = eval_bit_unary(sc, src_ty, op) {
+                    return Ok(SimplifyAction::FoldConst { dst, val: res });
+                }
             }
             Ok(SimplifyAction::Keep)
         }
@@ -1669,6 +1703,8 @@ enum ShiftOp {
     Shl,
     Shr,
     ShrUn,
+    Rol,
+    Ror,
 }
 
 const fn eval_shift(lhs: ConstVal, rhs: ConstVal, ty: IrType, op: ShiftOp) -> Option<ConstVal> {
@@ -1679,6 +1715,8 @@ const fn eval_shift(lhs: ConstVal, rhs: ConstVal, ty: IrType, op: ShiftOp) -> Op
                 ShiftOp::Shl => a.wrapping_shl(amt),
                 ShiftOp::Shr => a.wrapping_shr(amt),
                 ShiftOp::ShrUn => a.cast_unsigned().wrapping_shr(amt).cast_signed(),
+                ShiftOp::Rol => a.cast_unsigned().rotate_left(amt).cast_signed(),
+                ShiftOp::Ror => a.cast_unsigned().rotate_right(amt).cast_signed(),
             };
             Some(ConstVal::I32(res))
         }
@@ -1688,8 +1726,56 @@ const fn eval_shift(lhs: ConstVal, rhs: ConstVal, ty: IrType, op: ShiftOp) -> Op
                 ShiftOp::Shl => a.wrapping_shl(amt),
                 ShiftOp::Shr => a.wrapping_shr(amt),
                 ShiftOp::ShrUn => a.cast_unsigned().wrapping_shr(amt).cast_signed(),
+                ShiftOp::Rol => a.cast_unsigned().rotate_left(amt).cast_signed(),
+                ShiftOp::Ror => a.cast_unsigned().rotate_right(amt).cast_signed(),
             };
             Some(ConstVal::I64(res))
+        }
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum BitUnaryOp {
+    PopCount,
+    LeadingZeroCount,
+    TrailingZeroCount,
+    BitLog2,
+}
+
+const fn eval_bit_unary(src: ConstVal, src_ty: IrType, op: BitUnaryOp) -> Option<ConstVal> {
+    match (src_ty, src) {
+        (IrType::I32, ConstVal::I32(v)) => {
+            let u = v.cast_unsigned();
+            let res = match op {
+                BitUnaryOp::PopCount => u.count_ones(),
+                BitUnaryOp::LeadingZeroCount => u.leading_zeros(),
+                BitUnaryOp::TrailingZeroCount => u.trailing_zeros(),
+                BitUnaryOp::BitLog2 => {
+                    if u == 0 {
+                        0
+                    } else {
+                        u.ilog2()
+                    }
+                }
+            };
+            Some(ConstVal::I32(res.cast_signed()))
+        }
+        (IrType::I64, ConstVal::I64(v)) => {
+            let u = v.cast_unsigned();
+            let res = match op {
+                BitUnaryOp::PopCount => u.count_ones(),
+                BitUnaryOp::LeadingZeroCount => u.leading_zeros(),
+                BitUnaryOp::TrailingZeroCount => u.trailing_zeros(),
+                BitUnaryOp::BitLog2 => {
+                    if u == 0 {
+                        0
+                    } else {
+                        u.ilog2()
+                    }
+                }
+            };
+            Some(ConstVal::I32(res.cast_signed()))
         }
         _ => None,
     }
@@ -2279,6 +2365,12 @@ const fn inst_dst(inst: &IrInst) -> Option<ValueId> {
         | IrInst::Shl { dst, .. }
         | IrInst::Shr { dst, .. }
         | IrInst::ShrUn { dst, .. }
+        | IrInst::Rol { dst, .. }
+        | IrInst::Ror { dst, .. }
+        | IrInst::PopCount { dst, .. }
+        | IrInst::LeadingZeroCount { dst, .. }
+        | IrInst::TrailingZeroCount { dst, .. }
+        | IrInst::BitLog2 { dst, .. }
         | IrInst::Ceq { dst, .. }
         | IrInst::Cgt { dst, .. }
         | IrInst::CgtUn { dst, .. }
@@ -2361,6 +2453,8 @@ fn visit_inst_uses(inst: &IrInst, mut f: impl FnMut(ValueId)) {
         | IrInst::Shl { lhs, rhs, .. }
         | IrInst::Shr { lhs, rhs, .. }
         | IrInst::ShrUn { lhs, rhs, .. }
+        | IrInst::Rol { lhs, rhs, .. }
+        | IrInst::Ror { lhs, rhs, .. }
         | IrInst::Ceq { lhs, rhs, .. }
         | IrInst::Cgt { lhs, rhs, .. }
         | IrInst::CgtUn { lhs, rhs, .. }
@@ -2375,6 +2469,10 @@ fn visit_inst_uses(inst: &IrInst, mut f: impl FnMut(ValueId)) {
         | IrInst::Sqrt { src, .. }
         | IrInst::FAbs { src, .. }
         | IrInst::Not { src, .. }
+        | IrInst::PopCount { src, .. }
+        | IrInst::LeadingZeroCount { src, .. }
+        | IrInst::TrailingZeroCount { src, .. }
+        | IrInst::BitLog2 { src, .. }
         | IrInst::ConvI1 { src, .. }
         | IrInst::ConvI2 { src, .. }
         | IrInst::ConvI4 { src, .. }
@@ -2439,6 +2537,7 @@ fn visit_inst_uses(inst: &IrInst, mut f: impl FnMut(ValueId)) {
             len,
             index,
             value,
+            ..
         }
         | IrInst::FastStoreArrayElemF32 {
             array,
@@ -2446,6 +2545,7 @@ fn visit_inst_uses(inst: &IrInst, mut f: impl FnMut(ValueId)) {
             len,
             index,
             value,
+            ..
         }
         | IrInst::FastStoreArrayElemF64 {
             array,
@@ -2453,6 +2553,7 @@ fn visit_inst_uses(inst: &IrInst, mut f: impl FnMut(ValueId)) {
             len,
             index,
             value,
+            ..
         } => {
             f(*array);
             f(*data_ptr);
@@ -2548,6 +2649,8 @@ fn rewrite_inst_uses(inst: &mut IrInst, map: &HashMap<ValueId, ValueId>) {
         | IrInst::Shl { lhs, rhs, .. }
         | IrInst::Shr { lhs, rhs, .. }
         | IrInst::ShrUn { lhs, rhs, .. }
+        | IrInst::Rol { lhs, rhs, .. }
+        | IrInst::Ror { lhs, rhs, .. }
         | IrInst::Ceq { lhs, rhs, .. }
         | IrInst::Cgt { lhs, rhs, .. }
         | IrInst::CgtUn { lhs, rhs, .. }
@@ -2562,6 +2665,10 @@ fn rewrite_inst_uses(inst: &mut IrInst, map: &HashMap<ValueId, ValueId>) {
         | IrInst::Sqrt { src, .. }
         | IrInst::FAbs { src, .. }
         | IrInst::Not { src, .. }
+        | IrInst::PopCount { src, .. }
+        | IrInst::LeadingZeroCount { src, .. }
+        | IrInst::TrailingZeroCount { src, .. }
+        | IrInst::BitLog2 { src, .. }
         | IrInst::ConvI1 { src, .. }
         | IrInst::ConvI2 { src, .. }
         | IrInst::ConvI4 { src, .. }
@@ -2626,6 +2733,7 @@ fn rewrite_inst_uses(inst: &mut IrInst, map: &HashMap<ValueId, ValueId>) {
             len,
             index,
             value,
+            ..
         }
         | IrInst::FastStoreArrayElemF32 {
             array,
@@ -2633,6 +2741,7 @@ fn rewrite_inst_uses(inst: &mut IrInst, map: &HashMap<ValueId, ValueId>) {
             len,
             index,
             value,
+            ..
         }
         | IrInst::FastStoreArrayElemF64 {
             array,
@@ -2640,6 +2749,7 @@ fn rewrite_inst_uses(inst: &mut IrInst, map: &HashMap<ValueId, ValueId>) {
             len,
             index,
             value,
+            ..
         } => {
             r(array);
             r(data_ptr);
@@ -2727,6 +2837,8 @@ fn remap_inst_values_single_hop(inst: &mut IrInst, map: &HashMap<ValueId, ValueI
         | IrInst::Shl { dst, lhs, rhs, .. }
         | IrInst::Shr { dst, lhs, rhs, .. }
         | IrInst::ShrUn { dst, lhs, rhs, .. }
+        | IrInst::Rol { dst, lhs, rhs, .. }
+        | IrInst::Ror { dst, lhs, rhs, .. }
         | IrInst::Ceq { dst, lhs, rhs, .. }
         | IrInst::Cgt { dst, lhs, rhs, .. }
         | IrInst::CgtUn { dst, lhs, rhs, .. }
@@ -2742,6 +2854,10 @@ fn remap_inst_values_single_hop(inst: &mut IrInst, map: &HashMap<ValueId, ValueI
         | IrInst::Sqrt { dst, src, .. }
         | IrInst::FAbs { dst, src, .. }
         | IrInst::Not { dst, src, .. }
+        | IrInst::PopCount { dst, src, .. }
+        | IrInst::LeadingZeroCount { dst, src, .. }
+        | IrInst::TrailingZeroCount { dst, src, .. }
+        | IrInst::BitLog2 { dst, src, .. }
         | IrInst::ConvI1 { dst, src, .. }
         | IrInst::ConvI2 { dst, src, .. }
         | IrInst::ConvI4 { dst, src, .. }
@@ -2793,6 +2909,7 @@ fn remap_inst_values_single_hop(inst: &mut IrInst, map: &HashMap<ValueId, ValueI
             data_ptr,
             len,
             index,
+            ..
         }
         | IrInst::FastLoadArrayElemF32 {
             dst,
@@ -2800,6 +2917,7 @@ fn remap_inst_values_single_hop(inst: &mut IrInst, map: &HashMap<ValueId, ValueI
             data_ptr,
             len,
             index,
+            ..
         }
         | IrInst::FastLoadArrayElemF64 {
             dst,
@@ -2807,6 +2925,7 @@ fn remap_inst_values_single_hop(inst: &mut IrInst, map: &HashMap<ValueId, ValueI
             data_ptr,
             len,
             index,
+            ..
         } => {
             r(dst);
             r(array);
@@ -2820,6 +2939,7 @@ fn remap_inst_values_single_hop(inst: &mut IrInst, map: &HashMap<ValueId, ValueI
             len,
             index,
             value,
+            ..
         }
         | IrInst::FastStoreArrayElemF32 {
             array,
@@ -2827,6 +2947,7 @@ fn remap_inst_values_single_hop(inst: &mut IrInst, map: &HashMap<ValueId, ValueI
             len,
             index,
             value,
+            ..
         }
         | IrInst::FastStoreArrayElemF64 {
             array,
@@ -2834,6 +2955,7 @@ fn remap_inst_values_single_hop(inst: &mut IrInst, map: &HashMap<ValueId, ValueI
             len,
             index,
             value,
+            ..
         } => {
             r(array);
             r(data_ptr);
@@ -3091,6 +3213,12 @@ const fn is_inlineable_leaf_inst(inst: &IrInst) -> bool {
         | IrInst::Shl { .. }
         | IrInst::Shr { .. }
         | IrInst::ShrUn { .. }
+        | IrInst::Rol { .. }
+        | IrInst::Ror { .. }
+        | IrInst::PopCount { .. }
+        | IrInst::LeadingZeroCount { .. }
+        | IrInst::TrailingZeroCount { .. }
+        | IrInst::BitLog2 { .. }
         | IrInst::Ceq { .. }
         | IrInst::Cgt { .. }
         | IrInst::CgtUn { .. }
@@ -3790,6 +3918,12 @@ fn is_licm_pure_inst(
         | IrInst::Shl { .. }
         | IrInst::Shr { .. }
         | IrInst::ShrUn { .. }
+        | IrInst::Rol { .. }
+        | IrInst::Ror { .. }
+        | IrInst::PopCount { .. }
+        | IrInst::LeadingZeroCount { .. }
+        | IrInst::TrailingZeroCount { .. }
+        | IrInst::BitLog2 { .. }
         | IrInst::ConvI1 { .. }
         | IrInst::ConvI2 { .. }
         | IrInst::ConvI4 { .. }
@@ -4176,6 +4310,7 @@ pub fn hoist_array_views(func: &mut IrFunction) -> Result<usize> {
                                 data_ptr,
                                 len,
                                 index,
+                                bounds_proven: false,
                             };
                         }
                     }
@@ -4193,6 +4328,7 @@ pub fn hoist_array_views(func: &mut IrFunction) -> Result<usize> {
                                 len,
                                 index,
                                 value,
+                                bounds_proven: false,
                             };
                         }
                     }
@@ -4206,6 +4342,7 @@ pub fn hoist_array_views(func: &mut IrFunction) -> Result<usize> {
                                 data_ptr,
                                 len,
                                 index,
+                                bounds_proven: false,
                             };
                         }
                     }
@@ -4223,6 +4360,7 @@ pub fn hoist_array_views(func: &mut IrFunction) -> Result<usize> {
                                 len,
                                 index,
                                 value,
+                                bounds_proven: false,
                             };
                         }
                     }
@@ -4236,6 +4374,7 @@ pub fn hoist_array_views(func: &mut IrFunction) -> Result<usize> {
                                 data_ptr,
                                 len,
                                 index,
+                                bounds_proven: false,
                             };
                         }
                     }
@@ -4253,6 +4392,7 @@ pub fn hoist_array_views(func: &mut IrFunction) -> Result<usize> {
                                 len,
                                 index,
                                 value,
+                                bounds_proven: false,
                             };
                         }
                     }
@@ -4278,4 +4418,1325 @@ pub fn hoist_array_views(func: &mut IrFunction) -> Result<usize> {
         func.validate()?;
     }
     Ok(total_views_hoisted)
+}
+
+/// Precomputed CFG adjacency, reachability, dominator matrix, and dominator tree children.
+struct CfgDomInfo {
+    succs: Vec<Vec<usize>>,
+    preds: Vec<Vec<usize>>,
+    reachable: Vec<bool>,
+    dom: Vec<Vec<bool>>,
+    dom_children: Vec<Vec<usize>>,
+}
+
+struct NaturalLoop {
+    header: usize,
+    preheader: usize,
+    blocks: HashSet<usize>,
+}
+
+fn compute_cfg_dominators(func: &IrFunction) -> CfgDomInfo {
+    let n = func.blocks.len();
+    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (b_idx, block) in func.blocks.iter().enumerate() {
+        for s in terminator_successors(&block.terminator) {
+            let s_idx = s.0 as usize;
+            if s_idx < n {
+                if !succs[b_idx].contains(&s_idx) {
+                    succs[b_idx].push(s_idx);
+                }
+                if !preds[s_idx].contains(&b_idx) {
+                    preds[s_idx].push(b_idx);
+                }
+            }
+        }
+    }
+
+    let mut reachable = vec![false; n];
+    if n > 0 {
+        let mut bfs = VecDeque::new();
+        reachable[0] = true;
+        bfs.push_back(0usize);
+        while let Some(u) = bfs.pop_front() {
+            for &v in &succs[u] {
+                if !reachable[v] {
+                    reachable[v] = true;
+                    bfs.push_back(v);
+                }
+            }
+        }
+    }
+
+    let mut dom = vec![vec![true; n]; n];
+    for (b_idx, is_reach) in reachable.iter().enumerate() {
+        if b_idx == 0 || !is_reach {
+            dom[b_idx].fill(false);
+            if *is_reach {
+                dom[b_idx][b_idx] = true;
+            }
+        }
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b_idx in 1..n {
+            if !reachable[b_idx] {
+                continue;
+            }
+            let mut new_dom = vec![true; n];
+            let mut any_pred = false;
+            for &p in &preds[b_idx] {
+                if !reachable[p] {
+                    continue;
+                }
+                any_pred = true;
+                for (i, d) in new_dom.iter_mut().enumerate() {
+                    *d &= dom[p][i];
+                }
+            }
+            if !any_pred {
+                new_dom.fill(false);
+            }
+            new_dom[b_idx] = true;
+            if new_dom != dom[b_idx] {
+                dom[b_idx] = new_dom;
+                changed = true;
+            }
+        }
+    }
+
+    // Build exact dominator tree: for each reachable b != 0, idom(b) is the unique strict
+    // dominator d of b with `dom_count[d] == dom_count[b] - 1`.
+    let dom_counts: Vec<usize> = dom
+        .iter()
+        .map(|row| row.iter().filter(|&&x| x).count())
+        .collect();
+    let mut dom_children: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for b_idx in 1..n {
+        if !reachable[b_idx] || dom_counts[b_idx] < 2 {
+            continue;
+        }
+        let target_depth = dom_counts[b_idx] - 1;
+        if let Some(idom) =
+            (0..n).find(|&d| d != b_idx && dom[b_idx][d] && dom_counts[d] == target_depth)
+        {
+            dom_children[idom].push(b_idx);
+        }
+    }
+
+    CfgDomInfo {
+        succs,
+        preds,
+        reachable,
+        dom,
+        dom_children,
+    }
+}
+
+fn find_single_entry_loops(cfg: &CfgDomInfo) -> Vec<NaturalLoop> {
+    let n = cfg.succs.len();
+    let mut header_latches: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for latch in 0..n {
+        if !cfg.reachable[latch] {
+            continue;
+        }
+        for &header in &cfg.succs[latch] {
+            if header != 0 && cfg.reachable[header] && cfg.dom[latch][header] {
+                header_latches.entry(header).or_default().push(latch);
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for (header, latches) in header_latches {
+        let mut loop_blocks: HashSet<usize> = HashSet::new();
+        loop_blocks.insert(header);
+        let mut work = VecDeque::new();
+        for latch in latches {
+            if loop_blocks.insert(latch) {
+                work.push_back(latch);
+            }
+        }
+        while let Some(u) = work.pop_front() {
+            for &p in &cfg.preds[u] {
+                if cfg.reachable[p] && loop_blocks.insert(p) && p != header {
+                    work.push_back(p);
+                }
+            }
+        }
+
+        let single_entry = loop_blocks.iter().all(|&b| {
+            b == header
+                || cfg.preds[b]
+                    .iter()
+                    .all(|&p| !cfg.reachable[p] || loop_blocks.contains(&p))
+        });
+        if !single_entry {
+            continue;
+        }
+
+        let ext_preds: Vec<usize> = cfg.preds[header]
+            .iter()
+            .copied()
+            .filter(|&p| cfg.reachable[p] && !loop_blocks.contains(&p))
+            .collect();
+        if ext_preds.len() != 1 {
+            continue;
+        }
+        let preheader = ext_preds[0];
+        if !cfg.dom[header][preheader] {
+            continue;
+        }
+        out.push(NaturalLoop {
+            header,
+            preheader,
+            blocks: loop_blocks,
+        });
+    }
+    out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum CseOperand {
+    Val(ValueId),
+    ConstI32(i32),
+    ConstI64(i64),
+    ConstF32(u32),
+    ConstF64(u64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum PureCseKey {
+    Add(IrType, CseOperand, CseOperand),
+    Sub(IrType, CseOperand, CseOperand),
+    Mul(IrType, CseOperand, CseOperand),
+    FDiv(IrType, CseOperand, CseOperand),
+    And(IrType, CseOperand, CseOperand),
+    Or(IrType, CseOperand, CseOperand),
+    Xor(IrType, CseOperand, CseOperand),
+    Shl(IrType, CseOperand, CseOperand),
+    Shr(IrType, CseOperand, CseOperand),
+    ShrUn(IrType, CseOperand, CseOperand),
+    Rol(IrType, CseOperand, CseOperand),
+    Ror(IrType, CseOperand, CseOperand),
+    Neg(IrType, CseOperand),
+    Not(IrType, CseOperand),
+    Sqrt(IrType, CseOperand),
+    FAbs(IrType, CseOperand),
+    FMin(IrType, CseOperand, CseOperand),
+    FMax(IrType, CseOperand, CseOperand),
+    PopCount(IrType, CseOperand),
+    LeadingZeroCount(IrType, CseOperand),
+    TrailingZeroCount(IrType, CseOperand),
+    BitLog2(IrType, CseOperand),
+    Ceq(IrType, CseOperand, CseOperand),
+    Cgt(IrType, CseOperand, CseOperand),
+    CgtUn(IrType, CseOperand, CseOperand),
+    Clt(IrType, CseOperand, CseOperand),
+    CltUn(IrType, CseOperand, CseOperand),
+    ConvI1(IrType, CseOperand),
+    ConvI2(IrType, CseOperand),
+    ConvI4(IrType, CseOperand),
+    ConvI8(IrType, CseOperand),
+    ConvU1(IrType, CseOperand),
+    ConvU2(IrType, CseOperand),
+    ConvU4(IrType, CseOperand),
+    ConvU8(IrType, CseOperand),
+    ConvR4(IrType, CseOperand),
+    ConvR8(IrType, CseOperand),
+    ConvRUn(IrType, CseOperand),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ArrayViewCseKey {
+    ResolveDataPtr(ValueId, FastArrayElemKind),
+    ResolveLen(ValueId, FastArrayElemKind),
+    FastLoadLen(ValueId, ValueId, ValueId),
+}
+
+const fn is_array_view_barrier(inst: &IrInst) -> bool {
+    matches!(
+        inst,
+        IrInst::AllocArrayI32 { .. }
+            | IrInst::AllocArrayF32 { .. }
+            | IrInst::AllocArrayF64 { .. }
+            | IrInst::AllocInstance { .. }
+            | IrInst::Call { .. }
+    )
+}
+
+fn canonical_pair(a: CseOperand, b: CseOperand) -> (CseOperand, CseOperand) {
+    if a <= b { (a, b) } else { (b, a) }
+}
+
+fn to_cse_operand(v: ValueId, consts: &HashMap<ValueId, ConstVal>) -> CseOperand {
+    match consts.get(&v).copied() {
+        Some(ConstVal::I32(c)) => CseOperand::ConstI32(c),
+        Some(ConstVal::I64(c)) => CseOperand::ConstI64(c),
+        Some(ConstVal::F32(b)) => CseOperand::ConstF32(b),
+        Some(ConstVal::F64(b)) => CseOperand::ConstF64(b),
+        None => CseOperand::Val(v),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn pure_cse_key(
+    inst: &IrInst,
+    consts: &HashMap<ValueId, ConstVal>,
+) -> Option<(ValueId, PureCseKey)> {
+    let op = |v: ValueId| to_cse_operand(v, consts);
+    match *inst {
+        IrInst::Add { dst, lhs, rhs, ty } => {
+            let (l, r) = (op(lhs), op(rhs));
+            let (a, b) = if ty.is_float() {
+                (l, r)
+            } else {
+                canonical_pair(l, r)
+            };
+            Some((dst, PureCseKey::Add(ty, a, b)))
+        }
+        IrInst::Sub { dst, lhs, rhs, ty } => Some((dst, PureCseKey::Sub(ty, op(lhs), op(rhs)))),
+        IrInst::Mul { dst, lhs, rhs, ty } => {
+            let (l, r) = (op(lhs), op(rhs));
+            let (a, b) = if ty.is_float() {
+                (l, r)
+            } else {
+                canonical_pair(l, r)
+            };
+            Some((dst, PureCseKey::Mul(ty, a, b)))
+        }
+        IrInst::Div { dst, lhs, rhs, ty } if ty.is_float() => {
+            Some((dst, PureCseKey::FDiv(ty, op(lhs), op(rhs))))
+        }
+        IrInst::And { dst, lhs, rhs, ty } => {
+            let (a, b) = canonical_pair(op(lhs), op(rhs));
+            Some((dst, PureCseKey::And(ty, a, b)))
+        }
+        IrInst::Or { dst, lhs, rhs, ty } => {
+            let (a, b) = canonical_pair(op(lhs), op(rhs));
+            Some((dst, PureCseKey::Or(ty, a, b)))
+        }
+        IrInst::Xor { dst, lhs, rhs, ty } => {
+            let (a, b) = canonical_pair(op(lhs), op(rhs));
+            Some((dst, PureCseKey::Xor(ty, a, b)))
+        }
+        IrInst::Shl { dst, lhs, rhs, ty } => Some((dst, PureCseKey::Shl(ty, op(lhs), op(rhs)))),
+        IrInst::Shr { dst, lhs, rhs, ty } => Some((dst, PureCseKey::Shr(ty, op(lhs), op(rhs)))),
+        IrInst::ShrUn { dst, lhs, rhs, ty } => Some((dst, PureCseKey::ShrUn(ty, op(lhs), op(rhs)))),
+        IrInst::Rol { dst, lhs, rhs, ty } => Some((dst, PureCseKey::Rol(ty, op(lhs), op(rhs)))),
+        IrInst::Ror { dst, lhs, rhs, ty } => Some((dst, PureCseKey::Ror(ty, op(lhs), op(rhs)))),
+        IrInst::Neg { dst, src, ty } => Some((dst, PureCseKey::Neg(ty, op(src)))),
+        IrInst::Not { dst, src, ty } => Some((dst, PureCseKey::Not(ty, op(src)))),
+        IrInst::Sqrt { dst, src, ty } => Some((dst, PureCseKey::Sqrt(ty, op(src)))),
+        IrInst::FAbs { dst, src, ty } => Some((dst, PureCseKey::FAbs(ty, op(src)))),
+        IrInst::FMin { dst, lhs, rhs, ty } => Some((dst, PureCseKey::FMin(ty, op(lhs), op(rhs)))),
+        IrInst::FMax { dst, lhs, rhs, ty } => Some((dst, PureCseKey::FMax(ty, op(lhs), op(rhs)))),
+        IrInst::PopCount { dst, src, src_ty } => Some((dst, PureCseKey::PopCount(src_ty, op(src)))),
+        IrInst::LeadingZeroCount { dst, src, src_ty } => {
+            Some((dst, PureCseKey::LeadingZeroCount(src_ty, op(src))))
+        }
+        IrInst::TrailingZeroCount { dst, src, src_ty } => {
+            Some((dst, PureCseKey::TrailingZeroCount(src_ty, op(src))))
+        }
+        IrInst::BitLog2 { dst, src, src_ty } => Some((dst, PureCseKey::BitLog2(src_ty, op(src)))),
+        IrInst::Ceq {
+            dst,
+            lhs,
+            rhs,
+            operand_ty,
+        } => {
+            let (l, r) = (op(lhs), op(rhs));
+            let (a, b) = if operand_ty.is_float() {
+                (l, r)
+            } else {
+                canonical_pair(l, r)
+            };
+            Some((dst, PureCseKey::Ceq(operand_ty, a, b)))
+        }
+        IrInst::Cgt {
+            dst,
+            lhs,
+            rhs,
+            operand_ty,
+        } => Some((dst, PureCseKey::Cgt(operand_ty, op(lhs), op(rhs)))),
+        IrInst::CgtUn {
+            dst,
+            lhs,
+            rhs,
+            operand_ty,
+        } => Some((dst, PureCseKey::CgtUn(operand_ty, op(lhs), op(rhs)))),
+        IrInst::Clt {
+            dst,
+            lhs,
+            rhs,
+            operand_ty,
+        } => Some((dst, PureCseKey::Clt(operand_ty, op(lhs), op(rhs)))),
+        IrInst::CltUn {
+            dst,
+            lhs,
+            rhs,
+            operand_ty,
+        } => Some((dst, PureCseKey::CltUn(operand_ty, op(lhs), op(rhs)))),
+        IrInst::ConvI1 { dst, src, src_ty } => Some((dst, PureCseKey::ConvI1(src_ty, op(src)))),
+        IrInst::ConvI2 { dst, src, src_ty } => Some((dst, PureCseKey::ConvI2(src_ty, op(src)))),
+        IrInst::ConvI4 { dst, src, src_ty } => Some((dst, PureCseKey::ConvI4(src_ty, op(src)))),
+        IrInst::ConvI8 { dst, src, src_ty } => Some((dst, PureCseKey::ConvI8(src_ty, op(src)))),
+        IrInst::ConvU1 { dst, src, src_ty } => Some((dst, PureCseKey::ConvU1(src_ty, op(src)))),
+        IrInst::ConvU2 { dst, src, src_ty } => Some((dst, PureCseKey::ConvU2(src_ty, op(src)))),
+        IrInst::ConvU4 { dst, src, src_ty } => Some((dst, PureCseKey::ConvU4(src_ty, op(src)))),
+        IrInst::ConvU8 { dst, src, src_ty } => Some((dst, PureCseKey::ConvU8(src_ty, op(src)))),
+        IrInst::ConvR4 { dst, src, src_ty } => Some((dst, PureCseKey::ConvR4(src_ty, op(src)))),
+        IrInst::ConvR8 { dst, src, src_ty } => Some((dst, PureCseKey::ConvR8(src_ty, op(src)))),
+        IrInst::ConvRUn { dst, src, src_ty } => Some((dst, PureCseKey::ConvRUn(src_ty, op(src)))),
+        _ => None,
+    }
+}
+
+fn array_view_cse_key(inst: &IrInst) -> Option<(ValueId, ArrayViewCseKey)> {
+    match *inst {
+        IrInst::ResolveArrayDataPtr {
+            dst,
+            array,
+            elem_kind,
+        } => Some((dst, ArrayViewCseKey::ResolveDataPtr(array, elem_kind))),
+        IrInst::ResolveArrayLen {
+            dst,
+            array,
+            elem_kind,
+        } => Some((dst, ArrayViewCseKey::ResolveLen(array, elem_kind))),
+        IrInst::FastLoadArrayLen {
+            dst,
+            array,
+            data_ptr,
+            len,
+        } => Some((dst, ArrayViewCseKey::FastLoadLen(array, data_ptr, len))),
+        _ => None,
+    }
+}
+
+fn has_intervening_barrier_between(
+    idom: usize,
+    child: usize,
+    cfg: &CfgDomInfo,
+    block_has_barrier: &[bool],
+) -> bool {
+    if cfg.preds[child].len() == 1 && cfg.preds[child][0] == idom {
+        return false;
+    }
+    let mut visited = vec![false; cfg.preds.len()];
+    let mut queue = VecDeque::new();
+    for &p in &cfg.preds[child] {
+        if p != idom && cfg.reachable[p] && !visited[p] {
+            visited[p] = true;
+            queue.push_back(p);
+        }
+    }
+    while let Some(u) = queue.pop_front() {
+        if block_has_barrier[u] {
+            return true;
+        }
+        for &p in &cfg.preds[u] {
+            if p != idom && cfg.reachable[p] && !visited[p] {
+                visited[p] = true;
+                queue.push_back(p);
+            }
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn dfs_cse(
+    b_idx: usize,
+    func: &mut IrFunction,
+    single_def: &HashSet<ValueId>,
+    consts: &HashMap<ValueId, ConstVal>,
+    cfg: &CfgDomInfo,
+    block_has_barrier: &[bool],
+    pure_avail: &mut HashMap<PureCseKey, ValueId>,
+    mut view_avail: HashMap<ArrayViewCseKey, ValueId>,
+    copy_map: &mut HashMap<ValueId, ValueId>,
+    eliminated: &mut usize,
+) {
+    let mut pure_undo: Vec<(PureCseKey, Option<ValueId>)> = Vec::new();
+    let old_insts = core::mem::take(&mut func.blocks[b_idx].instructions);
+    let mut new_insts = Vec::with_capacity(old_insts.len());
+
+    for mut inst in old_insts {
+        if !copy_map.is_empty() {
+            rewrite_inst_uses(&mut inst, copy_map);
+        }
+
+        if is_array_view_barrier(&inst) {
+            view_avail.clear();
+            new_insts.push(inst);
+            continue;
+        }
+
+        let mut all_uses_single_def = true;
+        visit_inst_uses(&inst, |u| {
+            if !single_def.contains(&u) {
+                all_uses_single_def = false;
+            }
+        });
+
+        if all_uses_single_def
+            && let Some((dst, key)) = pure_cse_key(&inst, consts)
+            && single_def.contains(&dst)
+        {
+            if let Some(&prev_dst) = pure_avail.get(&key)
+                && func.value_types.get(prev_dst.0 as usize) == func.value_types.get(dst.0 as usize)
+            {
+                copy_map.insert(dst, resolve_copy(prev_dst, copy_map));
+                *eliminated += 1;
+                continue;
+            }
+            let prev = pure_avail.insert(key, dst);
+            pure_undo.push((key, prev));
+            new_insts.push(inst);
+            continue;
+        }
+
+        if all_uses_single_def
+            && let Some((dst, key)) = array_view_cse_key(&inst)
+            && single_def.contains(&dst)
+        {
+            if let Some(&prev_dst) = view_avail.get(&key)
+                && func.value_types.get(prev_dst.0 as usize) == func.value_types.get(dst.0 as usize)
+            {
+                copy_map.insert(dst, resolve_copy(prev_dst, copy_map));
+                *eliminated += 1;
+                continue;
+            }
+            view_avail.insert(key, dst);
+            new_insts.push(inst);
+            continue;
+        }
+
+        new_insts.push(inst);
+    }
+
+    func.blocks[b_idx].instructions = new_insts;
+    if !copy_map.is_empty() {
+        rewrite_terminator_uses(&mut func.blocks[b_idx].terminator, copy_map);
+    }
+
+    for &child in &cfg.dom_children[b_idx] {
+        let child_view_avail =
+            if has_intervening_barrier_between(b_idx, child, cfg, block_has_barrier) {
+                HashMap::new()
+            } else {
+                view_avail.clone()
+            };
+        dfs_cse(
+            child,
+            func,
+            single_def,
+            consts,
+            cfg,
+            block_has_barrier,
+            pure_avail,
+            child_view_avail,
+            copy_map,
+            eliminated,
+        );
+    }
+
+    for (key, prev) in pure_undo.into_iter().rev() {
+        match prev {
+            Some(old_val) => {
+                pure_avail.insert(key, old_val);
+            }
+            None => {
+                pure_avail.remove(&key);
+            }
+        }
+    }
+}
+
+/// Dominator-scoped Common Subexpression Elimination (CSE) over pure, non-trapping SSA
+/// instructions (`Add`, `Sub`, `Mul`, float `Div`, `And`, `Or`, `Xor`, `Shl`, `Shr`, `ShrUn`,
+/// `Rol`, `Ror`, `Neg`, `Not`, `Sqrt`, `FAbs`, `FMin`, `FMax`, bit-counting ops, comparisons,
+/// conversions) as well as barrier-checked array view ops (`ResolveArrayDataPtr`,
+/// `ResolveArrayLen`, `FastLoadArrayLen`).
+///
+/// Strictly scoped along the dominator tree so non-dominating sibling branches are NEVER
+/// falsely merged, and array-view entries are invalidated whenever an intervening GC
+/// allocation or call barrier exists on any path.
+///
+/// Returns the number of duplicate instructions eliminated.
+///
+/// # Errors
+///
+/// Returns a [`ForgeError`] if `func` fails structural validation after CSE.
+#[allow(clippy::too_many_lines)]
+pub fn cse_pure_ops(func: &mut IrFunction) -> Result<usize> {
+    if func.blocks.is_empty() {
+        return Ok(0);
+    }
+
+    let single_def = compute_single_def_values(func);
+    let mut consts: HashMap<ValueId, ConstVal> = HashMap::new();
+    for block in &func.blocks {
+        for inst in &block.instructions {
+            match *inst {
+                IrInst::ConstI32 { dst, value } if single_def.contains(&dst) => {
+                    consts.insert(dst, ConstVal::I32(value));
+                }
+                IrInst::ConstI64 { dst, value } if single_def.contains(&dst) => {
+                    consts.insert(dst, ConstVal::I64(value));
+                }
+                IrInst::ConstF32 { dst, bits } if single_def.contains(&dst) => {
+                    consts.insert(dst, ConstVal::F32(bits));
+                }
+                IrInst::ConstF64 { dst, bits } if single_def.contains(&dst) => {
+                    consts.insert(dst, ConstVal::F64(bits));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let cfg = compute_cfg_dominators(func);
+    let block_has_barrier: Vec<bool> = func
+        .blocks
+        .iter()
+        .map(|b| b.instructions.iter().any(is_array_view_barrier))
+        .collect();
+
+    let mut pure_avail: HashMap<PureCseKey, ValueId> = HashMap::new();
+    let mut copy_map: HashMap<ValueId, ValueId> = HashMap::new();
+    let mut eliminated = 0usize;
+
+    dfs_cse(
+        0,
+        func,
+        &single_def,
+        &consts,
+        &cfg,
+        &block_has_barrier,
+        &mut pure_avail,
+        HashMap::new(),
+        &mut copy_map,
+        &mut eliminated,
+    );
+
+    if !copy_map.is_empty() {
+        apply_copy_map(func, &copy_map);
+    }
+
+    if eliminated > 0 {
+        func.validate()?;
+    }
+    Ok(eliminated)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ValOrigin {
+    ConstNonNeg(i32),
+    ImmArg(u16),
+    ImmLocal(u16),
+    SingleDefVal(ValueId),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ArrayCanon {
+    Local(u16),
+    Arg(u16),
+    Value(ValueId),
+}
+
+struct HeaderGuard {
+    iv_local: u16,
+    bound_val: ValueId,
+    body_entry: usize,
+}
+
+/// Sound inductive Bounds-Check Elimination (BCE) over canonical counted loops.
+///
+/// Proves `0 <= index < len` (and `data_ptr != 0` whenever the guarded loop body executes)
+/// for `FastLoadArrayElem{I32,F32,F64}` and `FastStoreArrayElem{I32,F32,F64}` when:
+/// 1. The loop is a single-entry natural loop with a unique dominating preheader.
+/// 2. Induction variable `iv` is a scalar `I32` local initialized to a provably non-negative
+///    constant (`>= 0`) before the loop.
+/// 3. `iv` has strictly ONE update inside the loop, of the exact form `iv = iv + 1` in a
+///    non-header loop block (`step_block`), guaranteeing no signed `i32` wraparound because
+///    `0 <= iv < bound <= i32::MAX` implies `1 <= iv + 1 <= bound <= i32::MAX`.
+/// 4. The loop header strictly guards entry into `body_entry` with `iv < bound` where
+///    `bound` is provably `<= array_len` of the accessed hoisted `(data_ptr, len)` view
+///    (and non-null whenever the body executes).
+/// 5. Every eliminated access uses `index = LoadLocal(iv)` dominated by `body_entry` and
+///    strictly preceding the `iv = iv + 1` store along every in-loop path from `body_entry`.
+///
+/// Never eliminates bounds checks for `i <= len`, `i - 1`, `i + 1`, negative starts,
+/// non-unit steps, or distinct arrays whose length is not proven `>= bound`.
+///
+/// Returns the number of array element bounds checks proven redundant.
+///
+/// # Errors
+///
+/// Returns a [`ForgeError`] if `func` fails structural validation after BCE.
+#[allow(clippy::too_many_lines)]
+pub fn eliminate_proven_bounds_checks(func: &mut IrFunction) -> Result<usize> {
+    if func.blocks.len() < 2 {
+        return Ok(0);
+    }
+
+    let cfg = compute_cfg_dominators(func);
+    let loops = find_single_entry_loops(&cfg);
+    if loops.is_empty() {
+        return Ok(0);
+    }
+
+    let single_def = compute_single_def_values(func);
+    let mut def_loc: HashMap<ValueId, (usize, usize)> = HashMap::new();
+    let mut const_i32: HashMap<ValueId, i32> = HashMap::new();
+    let mut local_stores: Vec<Vec<(usize, usize, ValueId)>> = vec![Vec::new(); func.locals.len()];
+    let mut arg_store_count: Vec<usize> = vec![0; func.params.len()];
+    let mut resolve_ptr_def: HashMap<ValueId, (ValueId, FastArrayElemKind)> = HashMap::new();
+    let mut resolve_len_def: HashMap<ValueId, (ValueId, FastArrayElemKind)> = HashMap::new();
+
+    for (b_idx, block) in func.blocks.iter().enumerate() {
+        for (i_idx, inst) in block.instructions.iter().enumerate() {
+            if let Some(dst) = inst_dst(inst)
+                && single_def.contains(&dst)
+            {
+                def_loc.insert(dst, (b_idx, i_idx));
+                match *inst {
+                    IrInst::ConstI32 { value, .. } => {
+                        const_i32.insert(dst, value);
+                    }
+                    IrInst::ResolveArrayDataPtr {
+                        array, elem_kind, ..
+                    } => {
+                        resolve_ptr_def.insert(dst, (array, elem_kind));
+                    }
+                    IrInst::ResolveArrayLen {
+                        array, elem_kind, ..
+                    } => {
+                        resolve_len_def.insert(dst, (array, elem_kind));
+                    }
+                    _ => {}
+                }
+            }
+            match *inst {
+                IrInst::StoreLocal { index, value, .. } => {
+                    local_stores[usize::from(index)].push((b_idx, i_idx, value));
+                }
+                IrInst::StoreArg { index, .. } => {
+                    arg_store_count[usize::from(index)] += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let val_origin = |v: ValueId, at_block: usize| -> Option<ValOrigin> {
+        if let Some(&c) = const_i32.get(&v) {
+            return (c >= 0).then_some(ValOrigin::ConstNonNeg(c));
+        }
+        let &(db, di) = def_loc.get(&v)?;
+        if !cfg.dom[at_block][db] {
+            return None;
+        }
+        match func.blocks[db].instructions[di] {
+            IrInst::LoadArg { index, .. } if arg_store_count[usize::from(index)] == 0 => {
+                Some(ValOrigin::ImmArg(index))
+            }
+            IrInst::LoadLocal { index, .. } if local_stores[usize::from(index)].len() == 1 => {
+                let (sb, _, _) = local_stores[usize::from(index)][0];
+                if cfg.dom[db][sb] {
+                    Some(ValOrigin::ImmLocal(index))
+                } else {
+                    None
+                }
+            }
+            _ => Some(ValOrigin::SingleDefVal(v)),
+        }
+    };
+
+    let array_alloc_origin = |arr: ValueId, at_block: usize| -> Option<ValOrigin> {
+        let mut cur = arr;
+        for _ in 0..4 {
+            let &(db, di) = def_loc.get(&cur)?;
+            if !cfg.dom[at_block][db] {
+                return None;
+            }
+            match func.blocks[db].instructions[di] {
+                IrInst::AllocArrayI32 { length, .. }
+                | IrInst::AllocArrayF32 { length, .. }
+                | IrInst::AllocArrayF64 { length, .. } => {
+                    return val_origin(length, db);
+                }
+                IrInst::LoadLocal { index, .. } if local_stores[usize::from(index)].len() == 1 => {
+                    let (sb, _, stored_val) = local_stores[usize::from(index)][0];
+                    if cfg.dom[db][sb] && (sb != db || local_stores[usize::from(index)][0].1 < di) {
+                        cur = stored_val;
+                    } else {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+        }
+        None
+    };
+
+    let array_canon = |arr: ValueId, loop_blocks: &HashSet<usize>| -> ArrayCanon {
+        if let Some(&(db, di)) = def_loc.get(&arr) {
+            match func.blocks[db].instructions[di] {
+                IrInst::LoadArg { index, .. } if arg_store_count[usize::from(index)] == 0 => {
+                    return ArrayCanon::Arg(index);
+                }
+                IrInst::LoadLocal { index, .. } => {
+                    let modified_in_loop = local_stores[usize::from(index)]
+                        .iter()
+                        .any(|&(sb, _, _)| loop_blocks.contains(&sb));
+                    if !modified_in_loop && local_stores[usize::from(index)].len() <= 1 {
+                        return ArrayCanon::Local(index);
+                    }
+                }
+                _ => {}
+            }
+        }
+        ArrayCanon::Value(arr)
+    };
+
+    let mut to_mark_proven: Vec<(usize, usize)> = Vec::new();
+
+    for lp in &loops {
+        // 1. Parse canonical strict `<` guard at loop header terminator.
+        let Some(guard) = extract_header_lt_guard(func, lp, &def_loc) else {
+            continue;
+        };
+        if func.locals.get(usize::from(guard.iv_local)) != Some(&IrType::I32) {
+            continue;
+        }
+
+        // 2. Verify initial value of `iv_local` before loop entry is provably `>= 0`.
+        let preheader_store = func.blocks[lp.preheader]
+            .instructions
+            .iter()
+            .rev()
+            .find_map(|inst| match *inst {
+                IrInst::StoreLocal { index, value, .. } if index == guard.iv_local => Some(value),
+                _ => None,
+            });
+        let init_non_negative = if let Some(init_val) = preheader_store {
+            const_i32.get(&init_val).is_some_and(|&k| k >= 0)
+        } else {
+            // If not stored in preheader, ALL stores outside the loop must be non-negative
+            // constants (zero stores -> ECMA-335 initlocals == 0 >= 0).
+            local_stores[usize::from(guard.iv_local)]
+                .iter()
+                .filter(|&&(sb, _, _)| !lp.blocks.contains(&sb))
+                .all(|&(_, _, val)| const_i32.get(&val).is_some_and(|&k| k >= 0))
+        };
+        if !init_non_negative {
+            continue;
+        }
+
+        // 3. Verify `iv_local` has strictly ONE update inside the loop, of form `iv = iv + 1`,
+        //    located in a non-header loop block `step_block`.
+        let in_loop_stores: Vec<(usize, usize, ValueId)> = local_stores
+            [usize::from(guard.iv_local)]
+        .iter()
+        .copied()
+        .filter(|&(sb, _, _)| lp.blocks.contains(&sb))
+        .collect();
+        if in_loop_stores.len() != 1 {
+            continue;
+        }
+        let (step_block, step_inst_idx, next_val) = in_loop_stores[0];
+        if step_block == lp.header {
+            continue;
+        }
+        let Some(&(add_block, add_idx)) = def_loc.get(&next_val) else {
+            continue;
+        };
+        if add_block != step_block || add_idx >= step_inst_idx {
+            continue;
+        }
+        let is_unit_add = match func.blocks[add_block].instructions[add_idx] {
+            IrInst::Add {
+                lhs,
+                rhs,
+                ty: IrType::I32,
+                ..
+            } => {
+                let is_iv_load_in_step = |v: ValueId| -> bool {
+                    def_loc.get(&v).is_some_and(|&(lb, li)| {
+                        lb == step_block
+                            && li < add_idx
+                            && matches!(
+                                func.blocks[lb].instructions[li],
+                                IrInst::LoadLocal {
+                                    index,
+                                    ty: IrType::I32,
+                                    ..
+                                } if index == guard.iv_local
+                            )
+                    })
+                };
+                (is_iv_load_in_step(lhs) && const_i32.get(&rhs) == Some(&1))
+                    || (is_iv_load_in_step(rhs) && const_i32.get(&lhs) == Some(&1))
+            }
+            _ => false,
+        };
+        if !is_unit_add {
+            continue;
+        }
+
+        // 4. Identify blocks reachable from `step_block` inside the loop without passing back
+        //    through `lp.header` — accesses there see `iv + 1`, NOT the guarded `iv`.
+        let mut after_step_blocks: HashSet<usize> = HashSet::new();
+        let mut work = VecDeque::new();
+        for &s in &cfg.succs[step_block] {
+            if s != lp.header && lp.blocks.contains(&s) && after_step_blocks.insert(s) {
+                work.push_back(s);
+            }
+        }
+        while let Some(u) = work.pop_front() {
+            for &s in &cfg.succs[u] {
+                if s != lp.header && lp.blocks.contains(&s) && after_step_blocks.insert(s) {
+                    work.push_back(s);
+                }
+            }
+        }
+
+        let is_before_step = |b: usize, pos: usize| -> bool {
+            !after_step_blocks.contains(&b) && (b != step_block || pos < step_inst_idx)
+        };
+
+        // 5. Resolve what upper bound `guard.bound_val` proves (must be <= arr_len and >= 0).
+        let mut resolved_bound = guard.bound_val;
+        for _ in 0..4 {
+            let Some(&(db, di)) = def_loc.get(&resolved_bound) else {
+                break;
+            };
+            match func.blocks[db].instructions[di] {
+                IrInst::ConvI4 {
+                    src,
+                    src_ty: IrType::I32,
+                    ..
+                } => {
+                    resolved_bound = src;
+                }
+                IrInst::LoadLocal { index, .. } => {
+                    let modified_in_loop = local_stores[usize::from(index)]
+                        .iter()
+                        .any(|&(sb, _, _)| lp.blocks.contains(&sb));
+                    if !modified_in_loop && local_stores[usize::from(index)].len() == 1 {
+                        let (sb, _, stored) = local_stores[usize::from(index)][0];
+                        if cfg.dom[lp.header][sb] {
+                            resolved_bound = stored;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                _ => break,
+            }
+        }
+
+        let mut proven_resolve_lens: HashSet<ValueId> = HashSet::new();
+        let mut proven_array_canons: HashSet<ArrayCanon> = HashSet::new();
+        let mut proven_alloc_origins: HashSet<ValOrigin> = HashSet::new();
+        let mut bound_const_non_neg: Option<i32> = None;
+
+        if let Some(&c) = const_i32.get(&resolved_bound)
+            && c >= 0
+        {
+            bound_const_non_neg = Some(c);
+            proven_alloc_origins.insert(ValOrigin::ConstNonNeg(c));
+        }
+
+        if let Some(&(db, di)) = def_loc.get(&resolved_bound)
+            && cfg.dom[lp.header][db]
+        {
+            match func.blocks[db].instructions[di] {
+                IrInst::FastLoadArrayLen { array, len, .. } => {
+                    proven_resolve_lens.insert(len);
+                    proven_array_canons.insert(array_canon(array, &lp.blocks));
+                    if let Some(orig) = array_alloc_origin(array, lp.header) {
+                        proven_alloc_origins.insert(orig);
+                    }
+                }
+                IrInst::ResolveArrayLen { dst, array, .. } => {
+                    proven_resolve_lens.insert(dst);
+                    proven_array_canons.insert(array_canon(array, &lp.blocks));
+                    if let Some(orig) = array_alloc_origin(array, lp.header) {
+                        proven_alloc_origins.insert(orig);
+                    }
+                }
+                IrInst::LoadArrayLen { array, .. } => {
+                    proven_array_canons.insert(array_canon(array, &lp.blocks));
+                    if let Some(orig) = array_alloc_origin(array, lp.header) {
+                        proven_alloc_origins.insert(orig);
+                    }
+                }
+                _ => {
+                    if let Some(orig) = val_origin(resolved_bound, lp.header) {
+                        proven_alloc_origins.insert(orig);
+                    }
+                }
+            }
+        }
+
+        if proven_resolve_lens.is_empty()
+            && proven_array_canons.is_empty()
+            && proven_alloc_origins.is_empty()
+        {
+            continue;
+        }
+
+        // 6. Mark provably in-bounds Fast*ArrayElem* operations inside `lp.blocks \ {header}`.
+        let mut sorted_body: Vec<usize> = lp
+            .blocks
+            .iter()
+            .copied()
+            .filter(|&b| b != lp.header)
+            .collect();
+        sorted_body.sort_unstable();
+
+        for b_idx in sorted_body {
+            if !cfg.dom[b_idx][guard.body_entry] {
+                continue;
+            }
+            let inst_len = func.blocks[b_idx].instructions.len();
+            for i_idx in 0..inst_len {
+                if !is_before_step(b_idx, i_idx) {
+                    continue;
+                }
+                let access_info = match func.blocks[b_idx].instructions[i_idx] {
+                    IrInst::FastLoadArrayElemI32 {
+                        array,
+                        data_ptr,
+                        len,
+                        index,
+                        bounds_proven: false,
+                        ..
+                    }
+                    | IrInst::FastStoreArrayElemI32 {
+                        array,
+                        data_ptr,
+                        len,
+                        index,
+                        bounds_proven: false,
+                        ..
+                    } => Some((array, data_ptr, len, index, FastArrayElemKind::I32)),
+                    IrInst::FastLoadArrayElemF32 {
+                        array,
+                        data_ptr,
+                        len,
+                        index,
+                        bounds_proven: false,
+                        ..
+                    }
+                    | IrInst::FastStoreArrayElemF32 {
+                        array,
+                        data_ptr,
+                        len,
+                        index,
+                        bounds_proven: false,
+                        ..
+                    } => Some((array, data_ptr, len, index, FastArrayElemKind::F32)),
+                    IrInst::FastLoadArrayElemF64 {
+                        array,
+                        data_ptr,
+                        len,
+                        index,
+                        bounds_proven: false,
+                        ..
+                    }
+                    | IrInst::FastStoreArrayElemF64 {
+                        array,
+                        data_ptr,
+                        len,
+                        index,
+                        bounds_proven: false,
+                        ..
+                    } => Some((array, data_ptr, len, index, FastArrayElemKind::F64)),
+                    _ => None,
+                };
+
+                let Some((array, data_ptr, len, index, expected_kind)) = access_info else {
+                    continue;
+                };
+
+                // Structural check: data_ptr & len must come from matching hoisted views.
+                if resolve_ptr_def.get(&data_ptr) != Some(&(array, expected_kind))
+                    || resolve_len_def.get(&len) != Some(&(array, expected_kind))
+                {
+                    continue;
+                }
+
+                // Index MUST be a direct `LoadLocal(iv_local)` from before the `+1` step!
+                let index_is_guarded_iv = def_loc.get(&index).is_some_and(|&(ib, ii)| {
+                    let valid_pos = (ib == lp.header)
+                        || (lp.blocks.contains(&ib)
+                            && cfg.dom[b_idx][ib]
+                            && is_before_step(ib, ii)
+                            && (ib != b_idx || ii < i_idx));
+                    valid_pos
+                        && matches!(
+                            func.blocks[ib].instructions[ii],
+                            IrInst::LoadLocal {
+                                index: loc,
+                                ty: IrType::I32,
+                                ..
+                            } if loc == guard.iv_local
+                        )
+                });
+                if !index_is_guarded_iv {
+                    continue;
+                }
+
+                // Prove `bound <= len` AND `array != null` on any path entering `body_entry`.
+                let direct_len_match = proven_resolve_lens.contains(&len)
+                    || proven_array_canons.contains(&array_canon(array, &lp.blocks));
+                let alloc_len_match = array_alloc_origin(array, lp.header).is_some_and(|orig| {
+                    proven_alloc_origins.contains(&orig)
+                        || matches!(
+                            (bound_const_non_neg, orig),
+                            (Some(bc), ValOrigin::ConstNonNeg(ac)) if bc <= ac
+                        )
+                });
+
+                if direct_len_match || alloc_len_match {
+                    to_mark_proven.push((b_idx, i_idx));
+                }
+            }
+        }
+    }
+
+    let mut eliminated = 0usize;
+    for (b_idx, i_idx) in to_mark_proven {
+        match &mut func.blocks[b_idx].instructions[i_idx] {
+            IrInst::FastLoadArrayElemI32 { bounds_proven, .. }
+            | IrInst::FastStoreArrayElemI32 { bounds_proven, .. }
+            | IrInst::FastLoadArrayElemF32 { bounds_proven, .. }
+            | IrInst::FastStoreArrayElemF32 { bounds_proven, .. }
+            | IrInst::FastLoadArrayElemF64 { bounds_proven, .. }
+            | IrInst::FastStoreArrayElemF64 { bounds_proven, .. }
+                if !*bounds_proven =>
+            {
+                *bounds_proven = true;
+                eliminated += 1;
+            }
+            _ => {}
+        }
+    }
+
+    if eliminated > 0 {
+        func.validate()?;
+    }
+    Ok(eliminated)
+}
+
+fn header_iv_local_load(
+    func: &IrFunction,
+    header: usize,
+    val: ValueId,
+    def_loc: &HashMap<ValueId, (usize, usize)>,
+) -> Option<u16> {
+    let &(db, di) = def_loc.get(&val)?;
+    if db != header {
+        return None;
+    }
+    match func.blocks[db].instructions[di] {
+        IrInst::LoadLocal {
+            index,
+            ty: IrType::I32,
+            ..
+        } => Some(index),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn extract_header_lt_guard(
+    func: &IrFunction,
+    lp: &NaturalLoop,
+    def_loc: &HashMap<ValueId, (usize, usize)>,
+) -> Option<HeaderGuard> {
+    let header = lp.header;
+    let is_body = |b: BlockId| -> Option<usize> {
+        let idx = b.0 as usize;
+        (idx != header && lp.blocks.contains(&idx)).then_some(idx)
+    };
+    let is_exit = |b: BlockId| -> bool { !lp.blocks.contains(&(b.0 as usize)) };
+
+    match func.blocks[header].terminator {
+        Terminator::CondBr {
+            kind,
+            lhs,
+            rhs,
+            operand_ty: IrType::I32,
+            target,
+            fallthrough,
+        } => {
+            if let Some(body) = is_body(target)
+                && is_exit(fallthrough)
+            {
+                match kind {
+                    CondBranchKind::Blt | CondBranchKind::BltUn => {
+                        let iv_local = header_iv_local_load(func, header, lhs, def_loc)?;
+                        Some(HeaderGuard {
+                            iv_local,
+                            bound_val: rhs,
+                            body_entry: body,
+                        })
+                    }
+                    CondBranchKind::Bgt | CondBranchKind::BgtUn => {
+                        let iv_local = header_iv_local_load(func, header, rhs, def_loc)?;
+                        Some(HeaderGuard {
+                            iv_local,
+                            bound_val: lhs,
+                            body_entry: body,
+                        })
+                    }
+                    _ => None,
+                }
+            } else if is_exit(target)
+                && let Some(body) = is_body(fallthrough)
+            {
+                match kind {
+                    CondBranchKind::Bge | CondBranchKind::BgeUn => {
+                        let iv_local = header_iv_local_load(func, header, lhs, def_loc)?;
+                        Some(HeaderGuard {
+                            iv_local,
+                            bound_val: rhs,
+                            body_entry: body,
+                        })
+                    }
+                    CondBranchKind::Ble | CondBranchKind::BleUn => {
+                        let iv_local = header_iv_local_load(func, header, rhs, def_loc)?;
+                        Some(HeaderGuard {
+                            iv_local,
+                            bound_val: lhs,
+                            body_entry: body,
+                        })
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        }
+        Terminator::BrTrue {
+            cond,
+            target,
+            fallthrough,
+            ..
+        } => {
+            let body = is_body(target)?;
+            if !is_exit(fallthrough) {
+                return None;
+            }
+            let &(db, di) = def_loc.get(&cond)?;
+            if db != header {
+                return None;
+            }
+            match func.blocks[db].instructions[di] {
+                IrInst::Clt {
+                    lhs,
+                    rhs,
+                    operand_ty: IrType::I32,
+                    ..
+                }
+                | IrInst::CltUn {
+                    lhs,
+                    rhs,
+                    operand_ty: IrType::I32,
+                    ..
+                } => {
+                    let iv_local = header_iv_local_load(func, header, lhs, def_loc)?;
+                    Some(HeaderGuard {
+                        iv_local,
+                        bound_val: rhs,
+                        body_entry: body,
+                    })
+                }
+                IrInst::Cgt {
+                    lhs,
+                    rhs,
+                    operand_ty: IrType::I32,
+                    ..
+                }
+                | IrInst::CgtUn {
+                    lhs,
+                    rhs,
+                    operand_ty: IrType::I32,
+                    ..
+                } => {
+                    let iv_local = header_iv_local_load(func, header, rhs, def_loc)?;
+                    Some(HeaderGuard {
+                        iv_local,
+                        bound_val: lhs,
+                        body_entry: body,
+                    })
+                }
+                _ => None,
+            }
+        }
+        Terminator::BrFalse {
+            cond,
+            target,
+            fallthrough,
+            ..
+        } => {
+            if !is_exit(target) {
+                return None;
+            }
+            let body = is_body(fallthrough)?;
+            let &(db, di) = def_loc.get(&cond)?;
+            if db != header {
+                return None;
+            }
+            match func.blocks[db].instructions[di] {
+                IrInst::Clt {
+                    lhs,
+                    rhs,
+                    operand_ty: IrType::I32,
+                    ..
+                }
+                | IrInst::CltUn {
+                    lhs,
+                    rhs,
+                    operand_ty: IrType::I32,
+                    ..
+                } => {
+                    let iv_local = header_iv_local_load(func, header, lhs, def_loc)?;
+                    Some(HeaderGuard {
+                        iv_local,
+                        bound_val: rhs,
+                        body_entry: body,
+                    })
+                }
+                IrInst::Cgt {
+                    lhs,
+                    rhs,
+                    operand_ty: IrType::I32,
+                    ..
+                }
+                | IrInst::CgtUn {
+                    lhs,
+                    rhs,
+                    operand_ty: IrType::I32,
+                    ..
+                } => {
+                    let iv_local = header_iv_local_load(func, header, rhs, def_loc)?;
+                    Some(HeaderGuard {
+                        iv_local,
+                        bound_val: lhs,
+                        body_entry: body,
+                    })
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
