@@ -1,25 +1,32 @@
 # FORGE Workspace Security & `unsafe` Code Audit
 
-> **Audit Date:** 2026-12-26 (Phase 12A)  
+> **Audit Date:** 2026-12-27 (Phase 12B — Post-Phases 7C, 7D, 11B & 11C)  
 > **Audit Method:** 100% programmatic Rust source scan via `forge-pack::audit::audit_workspace` (comment- and string-literal-aware tokenizer enforced in CI by `tools/forge-pack/tests/pack_integration.rs::workspace_unsafe_boundary_audit_passes`).  
-> **Scope:** All **43 workspace crates** (`187` `.rs` files) across `crates/`, `platforms/`, `runtime/`, `frameworks/`, `desktop/`, `tools/`, `benchmarks/`, `tests/`, and `examples/`.
+> **Scope:** All **44 workspace crates** (`201` `.rs` files) across `crates/`, `platforms/`, `runtime/`, `frameworks/`, `desktop/`, `tools/`, `benchmarks/`, `tests/`, and `examples/`.
 
 ## 1. Executive Summary
 
 | Metric | Verified Result |
 |---|---:|
-| **Total Workspace Crates Audited** | **43** |
-| **Crates Enforcing `#![forbid(unsafe_code)]`** | **40 / 43** (`93.0%`) |
-| **Crates Permitted Audited `unsafe` Boundaries** | **3 / 43** (`crates/forge-interop`, `platforms/forge-win32`, `runtime/forge-jit`) |
-| **Total `.rs` Source Files Scanned** | **187** |
+| **Total Workspace Crates Audited** | **44** |
+| **Crates Enforcing `#![forbid(unsafe_code)]`** | **41 / 44** (`93.2%`) |
+| **Crates Permitted Audited `unsafe` Boundaries** | **3 / 44** (`crates/forge-interop`, `platforms/forge-win32`, `runtime/forge-jit`) |
+| **Total `.rs` Source Files Scanned** | **201** |
 | **Unapproved `unsafe` Sites Outside Allowlist** | **0** |
-| **Audited Non-Test `src/` `unsafe` Sites (Allowlisted Crates)** | **224** (`88` in `forge-interop`, `105` in `forge-win32`, `31` in `forge-jit`) |
-| **Audited Sites With Documented `// SAFETY:` or `# Safety` Invariants** | **224 / 224** (`100%`) |
+| **Audited Non-Test `src/` `unsafe` Sites (Allowlisted Crates)** | **235** (`88` in `forge-interop`, `105` in `forge-win32`, `42` in `forge-jit`) |
+| **Audited Sites With Documented `// SAFETY:` or `# Safety` Invariants** | **235 / 235** (`100%`) |
 | **Workspace Policy Violations** | **0** |
 
-### Findings Fixed During This Audit
+### Delta Since Phase 12A (Phases 7C, 7D, 11B & 11C Verification)
 
-The programmatic scan flagged 3 `unsafe` items in `crates/forge-interop` that previously lacked an adjacent `// SAFETY:` or `# Safety` annotation, all remediated in Phase 12A:
+- **Phase 7C (`runtime/forge-jit/src/trampoline.rs`):** Added **`+11`** audited `unsafe` sites (`31 -> 42` in `forge-jit`), all strictly confined to `runtime/forge-jit/src/trampoline.rs` for the new `extern "win64"` JIT-to-GC allocation, array/instance field access, generational write-barrier, and caller shadow-root stack helpers (`helper_push_roots`, `helper_pop_roots`, `helper_alloc_array_i32`, `helper_array_len`, `helper_array_load_i32`, `helper_array_store_i32`, `helper_alloc_instance`, `helper_load_field_i32`, `helper_store_field_i32`, `helper_load_field_ref`, `helper_store_field_ref`). Every site carries an explicit `// SAFETY:` invariant comment and never unwinds across FFI.
+- **Phase 7D (Tier 2 Optimizing Windows x64 JIT):** Added **`0`** new `unsafe` sites — `runtime/forge-ir/src/opt.rs` inherits `#![forbid(unsafe_code)]`, and both `runtime/forge-jit/src/regalloc.rs` and `runtime/forge-jit/src/opt_compiler.rs` explicitly enforce `#![forbid(unsafe_code)]`.
+- **Phase 11B (`forge-reflection`, `System.Text.Json`, loopback `HttpClient`):** Added **`1`** new workspace crate (`runtime/forge-reflection`, enforcing `#![forbid(unsafe_code)]`, bringing safe crates to **`41 / 44`**) and **`0`** new `unsafe` sites across `forge-reflection`, `forge-corelib/src/json.rs`, `forge-corelib/src/reflection.rs`, and `forge-corelib/src/http.rs`.
+- **Phase 11C (Multi-Threaded OS Runtime):** Added **`0`** new `unsafe` sites across `runtime/forge-threading` (`interlocked.rs`, `monitor.rs`) and `runtime/forge-interpreter/src/threading.rs` — all OS thread execution (`std::thread::scope`), `MonitorTable` synchronization, and atomic `Interlocked` operations are implemented in 100% safe Rust.
+
+### Historical Findings Remediated in Phase 12A
+
+The programmatic scan originally flagged 3 `unsafe` items in `crates/forge-interop` that lacked an adjacent `// SAFETY:` or `# Safety` annotation, all remediated in Phase 12A and still verified clean in Phase 12B:
 1. `crates/forge-interop/src/boundary.rs:75` — Added `// SAFETY:` documenting unique exported C ABI symbol `forge_interop_store_create` above `#[unsafe(no_mangle)]`.
 2. `crates/forge-interop/src/pinvoke.rs:26` — Added `// SAFETY:` documenting Win64 `kernel32.dll` ABI signature parity above `unsafe extern "system"`.
 3. `crates/forge-interop/src/pinvoke.rs:564` — Added `// SAFETY:` documenting the non-Windows fallback `unsafe fn invoke_win64_raw` stub.
@@ -42,16 +49,17 @@ Every crate outside the 3-crate allowlist (`crates/forge-interop`, `platforms/fo
 | Layer 2 (`platforms/`) | `platforms/forge-windows` | Yes | No | `0` | Safe high-level Windows 11 window & W^X wrapper |
 | Layer 3 (`runtime/`) | `runtime/forge-cil` | Yes | No | `0` | Pure safe CIL instruction decoder |
 | Layer 3 (`runtime/`) | `runtime/forge-clr` | Yes | No | `0` | Safe `ForgeClrRuntime` execution facade |
-| Layer 3 (`runtime/`) | `runtime/forge-corelib` | Yes | No | `0` | Safe CoreLib / BCL intrinsics & `Task<T>` |
+| Layer 3 (`runtime/`) | `runtime/forge-corelib` | Yes | No | `0` | Safe CoreLib / BCL intrinsics (`JsonSerializer`, Reflection, loopback `HttpClient`, `Interlocked`, `Task<T>`) |
 | Layer 3 (`runtime/`) | `runtime/forge-cts` | Yes | No | `0` | Safe CTS loader, VTables, interfaces, generics |
 | Layer 3 (`runtime/`) | `runtime/forge-eh` | Yes | No | `0` | Safe two-pass managed EH state machine |
 | Layer 3 (`runtime/`) | `runtime/forge-gc` | Yes | No | `0` | Safe non-moving generational mark-sweep GC |
-| Layer 3 (`runtime/`) | `runtime/forge-interpreter` | Yes | No | `0` | Safe Tier 0 CIL interpreter & async state machines |
-| Layer 3 (`runtime/`) | `runtime/forge-ir` | Yes | No | `0` | Safe SSA/CFG IR and CIL-to-IR lowering |
-| Layer 3 (`runtime/`) | `runtime/forge-jit` | No | **Yes** | **`31`** | Isolated strictly in `src/trampoline.rs`; encoder (`x64.rs`), `unwind.rs`, `compiler.rs`, `engine.rs`, `tiered.rs` inherit `deny(unsafe_code)` |
+| Layer 3 (`runtime/`) | `runtime/forge-interpreter` | Yes | No | `0` | Safe Tier 0 CIL interpreter, multi-threaded lock-ordered runtime & async state machines |
+| Layer 3 (`runtime/`) | `runtime/forge-ir` | Yes | No | `0` | Safe SSA/CFG IR, CIL-to-IR lowering, multi-pass SSA optimizer (`opt.rs`) & GC/EH ops |
+| Layer 3 (`runtime/`) | `runtime/forge-jit` | No | **Yes** | **`42`** | Isolated strictly in `src/trampoline.rs`; `opt_compiler.rs` & `regalloc.rs` declare `#![forbid(unsafe_code)]`; `x64.rs`, `unwind.rs`, `compiler.rs`, `engine.rs`, `tiered.rs` inherit `deny(unsafe_code)` |
 | Layer 3 (`runtime/`) | `runtime/forge-metadata` | Yes | No | `0` | Safe `#~`/`#-` metadata tables & heaps |
 | Layer 3 (`runtime/`) | `runtime/forge-pe` | Yes | No | `0` | Safe PE32/PE32+ & `BSJB` parser |
-| Layer 3 (`runtime/`) | `runtime/forge-threading` | Yes | No | `0` | Safe re-entrant `MonitorTable` |
+| Layer 3 (`runtime/`) | `runtime/forge-reflection` | Yes | No | `0` | Safe runtime reflection registry (`ldtoken`, `Type`, `PropertyInfo`, `FieldInfo`, `MethodBase.Invoke`) |
+| Layer 3 (`runtime/`) | `runtime/forge-threading` | Yes | No | `0` | Safe multi-threaded re-entrant `MonitorTable`, `ThreadIdAllocator` & atomic `Interlocked` helpers |
 | Layer 4 (`frameworks/`) | `frameworks/forge-auth` | Yes | No | `0` | Safe HS256 JWT & RBAC middleware |
 | Layer 4 (`frameworks/`) | `frameworks/forge-cache` | Yes | No | `0` | Safe deterministic TTL/LRU `MemoryCache` |
 | Layer 4 (`frameworks/`) | `frameworks/forge-data` | Yes | No | `0` | Safe parameterized query builder, migrations & store |
@@ -69,8 +77,8 @@ Every crate outside the 3-crate allowlist (`crates/forge-interop`, `platforms/fo
 | Layer 6 (`tools/`) | `tools/forge-inspect` | Yes | No | `0` | Standalone PE/CIL inspector CLI |
 | Layer 6 (`tools/`) | `tools/forge-pack` | Yes | No | `0` | Deterministic ZIP bundler, MSIX manifest & `unsafe` auditor |
 | Layer 6 (`tools/`) | `tools/forge-run` | Yes | No | `0` | Standalone `ForgeCLR` runner CLI |
-| Layer 6 (`benchmarks/`) | `benchmarks/forge-bench` | Yes | No | `0` | Reproducible Tier 0 vs Tier 1 JIT benchmarks |
-| Layer 6 (`tests/`) | `tests/differential` | Yes | No | `0` | `.NET 10` differential & adversarial fuzz suite |
+| Layer 6 (`benchmarks/`) | `benchmarks/forge-bench` | Yes | No | `0` | Reproducible Tier 0 vs Tier 1 vs Tier 2 x64 JIT benchmarks |
+| Layer 6 (`tests/`) | `tests/differential` | Yes | No | `0` | `.NET 10` 2/3/4-way differential, BCL, multi-threading & adversarial fuzz suites |
 | Layer 6 (`examples/`) | `examples/fluent-gallery` | Yes | No | `0` | Fluent 2 interactive desktop gallery |
 | Layer 6 (`examples/`) | `examples/native-service` | Yes | No | `0` | Hosted background service example |
 | Layer 6 (`examples/`) | `examples/native-web` | Yes | No | `0` | Web + HS256 auth + OpenAPI 3.1.0 example |
@@ -78,7 +86,7 @@ Every crate outside the 3-crate allowlist (`crates/forge-interop`, `platforms/fo
 
 ---
 
-## 3. Complete Itemized Inventory of All 224 Audited `src/` `unsafe` Sites
+## 3. Complete Itemized Inventory of All 235 Audited `src/` `unsafe` Sites
 
 ### 3.1 `crates/forge-interop` (88 sites across 3 files)
 
@@ -302,49 +310,68 @@ Every crate outside the 3-crate allowlist (`crates/forge-interop`, `platforms/fo
 
 ---
 
-### 3.3 `runtime/forge-jit` (31 sites — isolated strictly in `src/trampoline.rs`)
+### 3.3 `runtime/forge-jit` (42 sites — isolated strictly in `src/trampoline.rs`)
 
-All other `forge-jit` modules (`x64.rs`, `unwind.rs`, `compiler.rs`, `engine.rs`, `tiered.rs`, `lib.rs`) inherit workspace `#![deny(unsafe_code)]`.
+`opt_compiler.rs` and `regalloc.rs` explicitly declare `#![forbid(unsafe_code)]`; all other `forge-jit` modules (`x64.rs`, `unwind.rs`, `compiler.rs`, `engine.rs`, `tiered.rs`, `lib.rs`) inherit workspace `#![deny(unsafe_code)]`.
 
-#### `runtime/forge-jit/src/trampoline.rs` (31 sites)
+#### `runtime/forge-jit/src/trampoline.rs` (42 sites)
 | File:Line | Construct | Purpose & `// SAFETY:` Invariant Summary |
 |---|---|---|
-| `runtime/forge-jit/src/trampoline.rs:95` | `unsafe block` | `helper_load_static_i64`: dereferences stack-pinned `ActiveHelperContext` under `invoke_lock` after null check |
-| `runtime/forge-jit/src/trampoline.rs:118` | `unsafe block` | `helper_store_static_i64`: dereferences stack-pinned `ActiveHelperContext` under `invoke_lock` after null check |
-| `runtime/forge-jit/src/trampoline.rs:144` | `unsafe block` | `helper_safepoint_poll`: dereferences stack-pinned `ActiveHelperContext` under `invoke_lock` after null check |
-| `runtime/forge-jit/src/trampoline.rs:167` | `unsafe block` | `core::slice::from_raw_parts(roots_ptr, len)` reading 8-byte-aligned spilled GC root slots from live JIT stack frame |
-| `runtime/forge-jit/src/trampoline.rs:236` | `unsafe fn` | `invoke_void`: `# Safety` requires live sealed `PAGE_EXECUTE_READ` Win64 entry matching arity |
-| `runtime/forge-jit/src/trampoline.rs:240, 246, 252, 258, 264, 270, 277` | `unsafe block` (×7) | `transmute(entry_addr)` to `extern "win64" fn(...)` for 0..=6 args returning `void` |
-| `runtime/forge-jit/src/trampoline.rs:298` | `unsafe fn` | `invoke_i32`: `# Safety` requires live sealed `PAGE_EXECUTE_READ` Win64 entry returning `i32` |
-| `runtime/forge-jit/src/trampoline.rs:302, 307, 312, 317, 322, 328, 334` | `unsafe block` (×7) | `transmute(entry_addr)` to `extern "win64" fn(...) -> i32` for 0..=6 args |
-| `runtime/forge-jit/src/trampoline.rs:354` | `unsafe fn` | `invoke_i64`: `# Safety` requires live sealed `PAGE_EXECUTE_READ` Win64 entry returning `i64` |
-| `runtime/forge-jit/src/trampoline.rs:358, 363, 368, 373, 378, 384, 390` | `unsafe block` (×7) | `transmute(entry_addr)` to `extern "win64" fn(...) -> i64` for 0..=6 args |
-| `runtime/forge-jit/src/trampoline.rs:414` | `unsafe block` | `invoke_sealed` calling `invoke_void` on validated live `ExecutableCodeBuffer` |
-| `runtime/forge-jit/src/trampoline.rs:419` | `unsafe block` | `invoke_sealed` calling `invoke_i32` on validated live `ExecutableCodeBuffer` |
-| `runtime/forge-jit/src/trampoline.rs:424` | `unsafe block` | `invoke_sealed` calling `invoke_i64` on validated live `ExecutableCodeBuffer` |
+| `runtime/forge-jit/src/trampoline.rs:164` | `unsafe block` | `decode_raw_roots`: `core::slice::from_raw_parts(roots_ptr, len)` reading 8-byte-aligned spilled GC root slots from live JIT stack frame |
+| `runtime/forge-jit/src/trampoline.rs:199` | `unsafe block` | `helper_load_static_i64`: dereferences stack-pinned `ActiveHelperContext` under `invoke_lock` after null check |
+| `runtime/forge-jit/src/trampoline.rs:221` | `unsafe block` | `helper_store_static_i64`: dereferences stack-pinned `ActiveHelperContext` under `invoke_lock` after null check |
+| `runtime/forge-jit/src/trampoline.rs:245` | `unsafe block` | `helper_safepoint_poll`: dereferences stack-pinned `ActiveHelperContext` under `invoke_lock` after null check |
+| `runtime/forge-jit/src/trampoline.rs:270` | `unsafe block` | `helper_push_roots`: dereferences stack-pinned `ActiveHelperContext` under `invoke_lock` after null check (Phase 7C shadow root push) |
+| `runtime/forge-jit/src/trampoline.rs:286` | `unsafe block` | `helper_pop_roots`: dereferences stack-pinned `ActiveHelperContext` under `invoke_lock` after null check (Phase 7C shadow root pop) |
+| `runtime/forge-jit/src/trampoline.rs:304` | `unsafe block` | `helper_alloc_array_i32`: dereferences stack-pinned `ActiveHelperContext` under `invoke_lock` after null check (Phase 7C JIT `int[]` allocation with GC root protection) |
+| `runtime/forge-jit/src/trampoline.rs:324` | `unsafe block` | `helper_array_len`: dereferences stack-pinned `ActiveHelperContext` under `invoke_lock` after null check (Phase 7C null-checked array length) |
+| `runtime/forge-jit/src/trampoline.rs:346` | `unsafe block` | `helper_array_load_i32`: dereferences stack-pinned `ActiveHelperContext` under `invoke_lock` after null check (Phase 7C null- & bounds-checked `int[]` load) |
+| `runtime/forge-jit/src/trampoline.rs:369` | `unsafe block` | `helper_array_store_i32`: dereferences stack-pinned `ActiveHelperContext` under `invoke_lock` after null check (Phase 7C null- & bounds-checked `int[]` store) |
+| `runtime/forge-jit/src/trampoline.rs:393` | `unsafe block` | `helper_alloc_instance`: dereferences stack-pinned `ActiveHelperContext` under `invoke_lock` after null check (Phase 7C JIT `HeapObject::Instance` allocation with GC root protection) |
+| `runtime/forge-jit/src/trampoline.rs:420` | `unsafe block` | `helper_load_field_i32`: dereferences stack-pinned `ActiveHelperContext` under `invoke_lock` after null check (Phase 7C null-checked `i32` instance field load) |
+| `runtime/forge-jit/src/trampoline.rs:442` | `unsafe block` | `helper_store_field_i32`: dereferences stack-pinned `ActiveHelperContext` under `invoke_lock` after null check (Phase 7C null-checked `i32` instance field store) |
+| `runtime/forge-jit/src/trampoline.rs:463` | `unsafe block` | `helper_load_field_ref`: dereferences stack-pinned `ActiveHelperContext` under `invoke_lock` after null check (Phase 7C null-checked managed reference field load) |
+| `runtime/forge-jit/src/trampoline.rs:486` | `unsafe block` | `helper_store_field_ref`: dereferences stack-pinned `ActiveHelperContext` under `invoke_lock` after null check (Phase 7C null-checked reference field store with generational write-barrier hook) |
+| `runtime/forge-jit/src/trampoline.rs:539` | `unsafe fn` | `invoke_void`: `# Safety` requires live sealed `PAGE_EXECUTE_READ` Win64 entry matching arity |
+| `runtime/forge-jit/src/trampoline.rs:543, 549, 555, 561, 567, 573, 580` | `unsafe block` (×7) | `transmute(entry_addr)` to `extern "win64" fn(...)` for 0..=6 args returning `void` |
+| `runtime/forge-jit/src/trampoline.rs:601` | `unsafe fn` | `invoke_i32`: `# Safety` requires live sealed `PAGE_EXECUTE_READ` Win64 entry returning `i32` |
+| `runtime/forge-jit/src/trampoline.rs:605, 610, 615, 620, 625, 631, 637` | `unsafe block` (×7) | `transmute(entry_addr)` to `extern "win64" fn(...) -> i32` for 0..=6 args |
+| `runtime/forge-jit/src/trampoline.rs:657` | `unsafe fn` | `invoke_i64`: `# Safety` requires live sealed `PAGE_EXECUTE_READ` Win64 entry returning `i64` |
+| `runtime/forge-jit/src/trampoline.rs:661, 666, 671, 676, 681, 687, 693` | `unsafe block` (×7) | `transmute(entry_addr)` to `extern "win64" fn(...) -> i64` for 0..=6 args |
+| `runtime/forge-jit/src/trampoline.rs:717` | `unsafe block` | `invoke_sealed` calling `invoke_void` on validated live `ExecutableCodeBuffer` |
+| `runtime/forge-jit/src/trampoline.rs:722` | `unsafe block` | `invoke_sealed` calling `invoke_i32` on validated live `ExecutableCodeBuffer` |
+| `runtime/forge-jit/src/trampoline.rs:727` | `unsafe block` | `invoke_sealed` calling `invoke_i64` on validated live `ExecutableCodeBuffer` |
 
 ---
 
 ## 4. Security Controls Verified by Automated Tests
 
-1. **Strict W^X Executable Memory Enforcement (Zero RWX):**
-   - `platforms/forge-win32/src/jit_mem.rs` allocates staging memory exclusively with `PAGE_READWRITE`, seals atomically to `PAGE_EXECUTE_READ` + `FlushInstructionCache`, and verifies live OS page protection via `VirtualQuery` (`strict_wx_seal_and_seh_lifecycle` and `benchmarks/forge-bench`).
-2. **Windows x64 SEH Unwind Lifecycle:**
-   - `RtlAddFunctionTable` registration is verified live via `RtlLookupFunctionEntry`, and `RawExecutableRegion::drop` unconditionally executes `RtlDeleteFunctionTable` strictly **before** `VirtualFree(..., MEM_RELEASE)` (verified by `strict_wx_seal_and_seh_lifecycle` and `runtime/forge-jit`).
-3. **Zero-Panic FFI Unwind Boundaries:**
-   - All `extern "C"` exports in `crates/forge-interop/src/boundary.rs` wrap bodies in `catch_ffi_unwind` / `catch_ffi_result`, `window_proc` in `platforms/forge-win32/src/window.rs` traps panics via `catch_unwind`, and `forge-jit` `extern "win64"` helpers record structured errors into trap slots without unwinding.
-4. **Audited RustCrypto & Dalek Primitives (`crates/forge-security`):**
+1. **Strict W^X Executable Memory Enforcement (Zero RWX) — Tier 1 & Tier 2 JIT:**
+   - `platforms/forge-win32/src/jit_mem.rs` allocates staging memory exclusively with `PAGE_READWRITE`, seals atomically to `PAGE_EXECUTE_READ` + `FlushInstructionCache`, and verifies live OS page protection via `VirtualQuery` across both Tier 1 baseline and Tier 2 optimizing native modules (`strict_wx_seal_and_seh_lifecycle`, `jit_tier2_suite`, and `benchmarks/forge-bench`).
+2. **Windows x64 SEH Unwind Lifecycle (Including Tier 2 `UWOP_PUSH_NONVOL`):**
+   - `RtlAddFunctionTable` registration—covering both Tier 1 baseline prologues and Tier 2 callee-saved register saves (`UWOP_PUSH_NONVOL` for `RBX`, `R12`–`R15`, `RSI`, `RDI`)—is verified live via `RtlLookupFunctionEntry`, and `RawExecutableRegion::drop` unconditionally executes `RtlDeleteFunctionTable` strictly **before** `VirtualFree(..., MEM_RELEASE)` (verified by `strict_wx_seal_and_seh_lifecycle`, `runtime/forge-jit`, `jit_tier2_suite`, and `benchmarks/forge-bench`).
+3. **Phase 7C JIT-GC Root Protection, Generational Write Barriers & Fault-to-EH Unwinding:**
+   - Native JIT heap allocations (`helper_alloc_array_i32`, `helper_alloc_instance`) and intra-module native calls protect all live caller/callee `GcRef` roots via spilled `[RBP - disp]` stack slots and the shadow root stack (`helper_push_roots`/`helper_pop_roots`); reference field writes route through generational write-barrier hooks (`helper_store_field_ref`); null/bounds/division/overflow traps record structured `JitFaultKind` codes without panicking across FFI and unwind cleanly into enclosing managed `try`/`catch`/`finally` handlers (`jit_diff_08..10`).
+   - In Phase 7D Tier 2 (`regalloc.rs`/`opt_compiler.rs`, both `#![forbid(unsafe_code)]`), GC-tracked references (`is_gc_ref() == true`) are strictly pinned in `[RBP - disp]` stack slots so `GcStackMap` remains 100% precise at every safepoint and helper call (`tier2_diff_04_arrays_and_guarded_faults`).
+4. **Zero-Panic FFI Unwind Boundaries:**
+   - All `extern "C"` exports in `crates/forge-interop/src/boundary.rs` wrap bodies in `catch_ffi_unwind` / `catch_ffi_result`, `window_proc` in `platforms/forge-win32/src/window.rs` traps panics via `catch_unwind`, and all 14 `forge-jit` `extern "win64"` helpers record structured errors into trap slots without unwinding.
+5. **Phase 11B Loopback-Only `HttpClient` & Zero-Unsafe Reflection / JSON:**
+   - `runtime/forge-corelib/src/http.rs` (`#![forbid(unsafe_code)]`) enforces `http://` loopback-only URLs (`127.0.0.1` / `localhost`), explicit connect/IO timeouts, and a 16 MiB response cap (`MAX_HTTP_RESPONSE_BYTES`), preventing arbitrary external network exfiltration or unbounded response OOMs.
+   - `runtime/forge-reflection` (`#![forbid(unsafe_code)]`) and `runtime/forge-corelib/src/json.rs` implement `ldtoken`/`Type`/`MethodBase.Invoke` and `System.Text.Json.JsonSerializer` with zero `unsafe` code (`bcl_phase11b_suite`).
+6. **Phase 11C Deadlock-Free Lock-Ordered Zero-Unsafe OS Multi-Threading:**
+   - `runtime/forge-threading` (`#![forbid(unsafe_code)]`) and `runtime/forge-interpreter/src/threading.rs` (`#![forbid(unsafe_code)]`) implement real OS `System.Threading.Thread` execution (`std::thread::scope`), re-entrant & cross-thread `MonitorTable` (`Mutex` + `Condvar`), atomic `Interlocked` operations, and `Task.Run`/`Task.WhenAll` under a strict 3-level lock ordering hierarchy (Level 1 `SharedRuntimeState` -> Level 2 `MonitorTable` -> Level 3 `ThreadRegistry`), verified deadlock-free under contention (`threading_phase11c_suite`).
+7. **Audited RustCrypto & Dalek Primitives (`crates/forge-security`):**
    - Uses audited `zeroize`, `subtle`, `sha2`, and `hmac` crates exclusively (zero hand-rolled cryptography). Verified against NIST FIPS 180-4 SHA-256 and RFC 4231 HMAC-SHA256 test vectors, redacted `SecretString`/`SecretBytes` formatting (`"[REDACTED]"`), and constant-time equality (`ct_eq_bytes`).
-5. **Strict JWT `alg=HS256` Algorithm Pinning & RBAC (`frameworks/forge-auth`):**
+8. **Strict JWT `alg=HS256` Algorithm Pinning & RBAC (`frameworks/forge-auth`):**
    - Rejects `alg=none`, RS256/asymmetric confusion, tampered signatures, expired (`exp`) / premature (`nbf`) tokens, and wrong `iss`/`aud` claims using constant-time HMAC verification and deterministic clock injection.
-6. **SQL Identifier Injection Rejection & Parameterized Queries (`frameworks/forge-data`):**
+9. **SQL Identifier Injection Rejection & Parameterized Queries (`frameworks/forge-data`):**
    - `Identifier` strictly enforces `[A-Za-z_][A-Za-z0-9_]*` (`1..=128`), rejecting quotes, semicolons, comments, and control characters; `QueryBuilder` binds all user values strictly as typed `ParamValue` parameters.
-7. **2,400+ Deterministic Adversarial PE / Metadata / CIL / Runtime Fuzz Cases (`tests/differential/tests/adversarial_fuzz_suite.rs`):**
-   - Verified zero panics, zero OOM crashes, and structured error returns across 600 mutated PE/CLI cases, 600 mutated metadata table/heap/signature cases, 600 mutated CIL decoder cases, 600 mutated runtime execution cases, plus targeted infinite-loop, deep-recursion, and integer-overflow bomb guardrails.
-8. **Deterministic Bundle Integrity & XML Injection Rejection (`tools/forge-pack`):**
-   - Deterministic Stored ZIP + IEEE CRC-32 + constant-time `SHA256SUMS.txt` verification rejects single-bit tampering; `AppxManifest.xml` generator/validator rejects path traversal, invalid versions/publishers, and raw XML injection.
-9. **Continuous CI Enforcement of `unsafe` Policy:**
-   - `tools/forge-pack/tests/pack_integration.rs::workspace_unsafe_boundary_audit_passes` runs on every `cargo test --workspace` invocation to block any new unapproved `unsafe` code or missing `// SAFETY:` comment.
+10. **2,400+ Deterministic Adversarial PE / Metadata / CIL / Runtime Fuzz Cases (`tests/differential/tests/adversarial_fuzz_suite.rs`):**
+    - Verified zero panics, zero OOM crashes, and structured error returns across 600 mutated PE/CLI cases, 600 mutated metadata table/heap/signature cases, 600 mutated CIL decoder cases, 600 mutated runtime execution cases, plus targeted infinite-loop, deep-recursion, and integer-overflow bomb guardrails.
+11. **Deterministic Bundle Integrity & XML Injection Rejection (`tools/forge-pack`):**
+    - Deterministic Stored ZIP + IEEE CRC-32 + constant-time `SHA256SUMS.txt` verification rejects single-bit tampering; `AppxManifest.xml` generator/validator rejects path traversal, invalid versions/publishers, and raw XML injection.
+12. **Continuous CI Enforcement of `unsafe` Policy:**
+    - `tools/forge-pack/tests/pack_integration.rs::workspace_unsafe_boundary_audit_passes` runs on every `cargo test --workspace` invocation across all **44 crates** to block any new unapproved `unsafe` code or missing `// SAFETY:` comment.
 
 ---
 
@@ -354,8 +381,8 @@ In accordance with FORGE's strict honesty policy, the following production-readi
 
 | Item | Status | Details |
 |---|---|---|
-| **External Third-Party Security Audit** | **`NOT VERIFIED / PENDING`** | No independent external security firm has audited `forge-win32`, `forge-interop`, `forge-jit`, `forge-security`, or `forge-auth` yet. |
+| **External Third-Party Security Audit** | **`NOT VERIFIED / PENDING`** | No independent external security firm has audited `forge-win32`, `forge-interop`, `forge-jit`, `forge-security`, `forge-auth`, `forge-reflection`, or `forge-threading` yet. |
 | **Authenticode Code-Signing & Signed `MakeAppx` MSIX Packaging** | **`NOT VERIFIED / PENDING`** | `tools/forge-pack` generates deterministic portable ZIP bundles, `SHA256SUMS.txt`, and validated `AppxManifest.xml`, but **no Authenticode signing certificate, `signtool.exe` signing pipeline, or signed `MakeAppx.exe` `.msix` binary packaging** has been executed or verified. |
-| **Windows ARM64 (`aarch64-pc-windows-msvc`) Support** | **`NOT VERIFIED / PENDING`** | All native JIT codegen, SEH unwind generation, Win64 P/Invoke dispatch, and CI runs target `x86_64-pc-windows-msvc` exclusively. |
-| **Full L3 / L4 `.NET 10 LTS` Compatibility Parity** | **`NOT VERIFIED / PENDING`** | Managed L3 framework parity (`System.Net`, `System.Text.Json`, full BCL, multi-threaded OS scheduler) and full L4 parity (JIT heap allocation/write barriers, JIT-to-managed EH unwinding, Tier 2 optimizing JIT, COM interop, Reflection Emit, SIMD) remain unimplemented. |
+| **Windows ARM64 (`aarch64-pc-windows-msvc`) Support** | **`NOT VERIFIED / PENDING`** | All native JIT codegen (Tier 1 & Tier 2), SEH unwind generation, Win64 P/Invoke dispatch, and CI runs target `x86_64-pc-windows-msvc` exclusively. |
+| **Full L3 / L4 `.NET 10 LTS` Compatibility Parity** | **`NOT VERIFIED / PENDING`** | While custom x64 Tier 1 + Tier 2 JIT, `System.Text.Json`, `forge-reflection`, loopback `HttpClient`, and multi-threaded `Thread`/`Monitor`/`Interlocked`/`Task.Run`/`Task.WhenAll` subsets are verified, full L3 framework parity (full `System.Net` TLS/HTTPS & sockets, LINQ, `Span<T>`, `ASP.NET Core`/`EF Core`) and full L4 parity (COM interop, `Reflection.Emit`, EventPipe diagnostics, hardware SIMD intrinsics, RyuJIT-class inlining) remain **`0%` / unimplemented**. |
 | **Continuous Coverage-Guided Native Fuzzing (e.g. `cargo-fuzz` / OSS-Fuzz)** | **`NOT VERIFIED / PENDING`** | Current fuzzing is a 2,400-case deterministic PRNG suite in CI; long-running coverage-guided fuzzing infrastructure is not yet deployed. |

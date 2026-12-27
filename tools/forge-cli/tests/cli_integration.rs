@@ -135,51 +135,50 @@ fn cli_doctor_and_compat_emit_honest_json_and_text() -> Result<(), Box<dyn Error
     assert_eq!(compat.reference_runtime, ".NET 10 LTS");
     assert_eq!(compat.tiers.len(), 4);
     assert_eq!(compat.tiers[0].level, CompatibilityLevel::L1Cli);
-    assert_eq!(compat.tiers[0].status, "Core Subset Verified");
+    assert!(compat.tiers[0].status.contains("Core Subset"));
+    assert!(compat.tiers[0].status.contains("Tier 1/2 JIT"));
     assert_eq!(compat.tiers[1].level, CompatibilityLevel::L2ModernDotNet);
-    assert_eq!(compat.tiers[1].status, "CoreLib & P/Invoke Subset Verified");
-    assert!(
-        compat.tiers[1]
-            .verified_capabilities
-            .iter()
-            .any(|cap| cap.contains("Dictionary<K,V>"))
-    );
-    assert!(
-        compat.tiers[1]
-            .verified_capabilities
-            .iter()
-            .any(|cap| cap.contains("System.IO.Path"))
-    );
-    assert!(
-        compat.tiers[1]
-            .verified_capabilities
-            .iter()
-            .any(|cap| cap.contains("[DllImport]"))
-    );
+    for token in ["CoreLib", "Reflection", "Multi-Threading", "Loopback HTTP"] {
+        assert!(compat.tiers[1].status.contains(token));
+    }
+    for cap in [
+        "Dictionary<K,V>",
+        "System.IO.Path",
+        "JsonSerializer",
+        "forge-reflection",
+        "HttpClient",
+        "System.Threading.Thread",
+        "Task.WhenAll",
+        "[DllImport]",
+    ] {
+        assert!(
+            compat.tiers[1]
+                .verified_capabilities
+                .iter()
+                .any(|c| c.contains(cap))
+        );
+    }
     assert_eq!(compat.tiers[2].level, CompatibilityLevel::L3Framework);
     assert_eq!(compat.tiers[2].verified_percent, Some(0));
     assert!(compat.tiers[2].status.contains("0%"));
     assert_eq!(compat.tiers[3].level, CompatibilityLevel::L4Advanced);
     assert_eq!(compat.tiers[3].verified_percent, Some(0));
     assert!(compat.tiers[3].status.contains("0%"));
-    assert!(
-        compat.tiers[3]
-            .verified_capabilities
-            .iter()
-            .any(|cap| cap.contains("RtlAddFunctionTable"))
-    );
-    assert!(
-        compat
-            .unsupported_areas
-            .iter()
-            .any(|area| area.contains("WinUI 3"))
-    );
-    assert!(
-        compat
-            .unsupported_areas
-            .iter()
-            .any(|area| area.contains("Cranelift"))
-    );
+    for cap in [
+        "Tier 2 optimizing JIT",
+        "RtlAddFunctionTable",
+        "write barriers",
+    ] {
+        assert!(
+            compat.tiers[3]
+                .verified_capabilities
+                .iter()
+                .any(|c| c.contains(cap))
+        );
+    }
+    for area in ["WinUI 3", "Cranelift", "Reflection.Emit", "SIMD"] {
+        assert!(compat.unsupported_areas.iter().any(|a| a.contains(area)));
+    }
 
     let compat_text_out = run_forge(&["compat"])?;
     assert_success("forge compat", &compat_text_out);
