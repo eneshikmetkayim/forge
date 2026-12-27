@@ -536,8 +536,36 @@ impl TypeId {
     pub const LAZY_OF_T: Self = Self(262);
     /// Built-in runtime type identifier for `System.Threading.LazyThreadSafetyMode`.
     pub const LAZY_THREAD_SAFETY_MODE: Self = Self(263);
+    /// Built-in runtime type identifier for `System.ArithmeticException`.
+    pub const ARITHMETIC_EXCEPTION: Self = Self(264);
+    /// Built-in runtime type identifier for `System.Numerics.Complex`.
+    pub const COMPLEX: Self = Self(265);
+    /// Built-in runtime type identifier for `System.Numerics.Vector2`.
+    pub const VECTOR2: Self = Self(266);
+    /// Built-in runtime type identifier for `System.Numerics.Vector3`.
+    pub const VECTOR3: Self = Self(267);
+    /// Built-in runtime type identifier for `System.Numerics.Vector4`.
+    pub const VECTOR4: Self = Self(268);
+    /// Built-in runtime type identifier for `System.Numerics.Matrix4x4`.
+    pub const MATRIX4X4: Self = Self(269);
+    /// Built-in runtime type identifier for `System.Numerics.Quaternion`.
+    pub const QUATERNION: Self = Self(270);
+    /// Built-in runtime type identifier for `System.Security.Cryptography.SHA384`.
+    pub const SHA384: Self = Self(271);
+    /// Built-in runtime type identifier for `System.Security.Cryptography.SHA512`.
+    pub const SHA512: Self = Self(272);
+    /// Built-in runtime type identifier for `System.Security.Cryptography.HMACSHA384`.
+    pub const HMAC_SHA384: Self = Self(273);
+    /// Built-in runtime type identifier for `System.Security.Cryptography.HMACSHA512`.
+    pub const HMAC_SHA512: Self = Self(274);
+    /// Built-in runtime type identifier for `System.Security.Cryptography.HashAlgorithmName`.
+    pub const HASH_ALGORITHM_NAME: Self = Self(275);
+    /// Built-in runtime type identifier for `System.Security.Cryptography.Rfc2898DeriveBytes`.
+    pub const RFC2898_DERIVE_BYTES: Self = Self(276);
+    /// Built-in runtime type identifier for `System.Security.Cryptography.HKDF`.
+    pub const HKDF: Self = Self(277);
     /// First runtime type identifier allocated for user-defined assembly `TypeDef` rows.
-    pub const FIRST_USER_TYPE_ID: u32 = 264;
+    pub const FIRST_USER_TYPE_ID: u32 = 278;
 
     /// Constructs a [`TypeId`] from a raw non-zero numeric identifier.
     pub const fn from_raw(raw: u32) -> Self {
@@ -2059,8 +2087,32 @@ pub enum HeapObject {
         /// Whether `Dispose()` has been called.
         disposed: bool,
     },
+    /// Managed `System.Security.Cryptography.SHA384` hasher instance.
+    Sha384 {
+        /// Whether `Dispose()` has been called.
+        disposed: bool,
+    },
+    /// Managed `System.Security.Cryptography.SHA512` hasher instance.
+    Sha512 {
+        /// Whether `Dispose()` has been called.
+        disposed: bool,
+    },
     /// Managed `System.Security.Cryptography.HMACSHA256` keyed hasher instance.
     HmacSha256 {
+        /// Raw HMAC key bytes.
+        key: Vec<u8>,
+        /// Whether `Dispose()` has been called.
+        disposed: bool,
+    },
+    /// Managed `System.Security.Cryptography.HMACSHA384` keyed hasher instance.
+    HmacSha384 {
+        /// Raw HMAC key bytes.
+        key: Vec<u8>,
+        /// Whether `Dispose()` has been called.
+        disposed: bool,
+    },
+    /// Managed `System.Security.Cryptography.HMACSHA512` keyed hasher instance.
+    HmacSha512 {
         /// Raw HMAC key bytes.
         key: Vec<u8>,
         /// Whether `Dispose()` has been called.
@@ -2663,7 +2715,11 @@ impl HeapObject {
             Self::JsonArrayEnumerator { .. } => TypeId::JSON_ARRAY_ENUMERATOR,
             Self::JsonObjectEnumerator { .. } => TypeId::JSON_OBJECT_ENUMERATOR,
             Self::Sha256 { .. } => TypeId::SHA256,
+            Self::Sha384 { .. } => TypeId::SHA384,
+            Self::Sha512 { .. } => TypeId::SHA512,
             Self::HmacSha256 { .. } => TypeId::HMAC_SHA256,
+            Self::HmacSha384 { .. } => TypeId::HMAC_SHA384,
+            Self::HmacSha512 { .. } => TypeId::HMAC_SHA512,
             Self::RandomNumberGenerator { .. } => TypeId::RANDOM_NUMBER_GENERATOR,
             Self::Random { .. } => TypeId::RANDOM,
             Self::CompressionStream { kind, .. } => match kind {

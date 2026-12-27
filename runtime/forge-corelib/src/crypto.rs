@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use forge_eh::BuiltInExceptionKind;
 use forge_foundation::{ForgeError, Result};
-use forge_gc::{GcRef, HeapObject, ManagedValue, RandomStateKind, SpanBacking};
+use forge_gc::{GcRef, HeapObject, ManagedValue, RandomStateKind, SpanBacking, TypeId};
 use forge_metadata::{ElementType, MethodSig};
 
 use crate::encoding::{alloc_byte_array, read_byte_array};
@@ -216,6 +216,410 @@ pub fn fixed_time_equals(left: &[u8], right: &[u8]) -> bool {
         diff |= a ^ b;
     }
     diff == 0
+}
+
+// ============================================================================
+// Pure-Safe FIPS 180-4 SHA-384 / SHA-512, RFC 2104 HMAC-SHA384/512,
+// RFC 2898 PBKDF2, and RFC 5869 HKDF
+// ============================================================================
+
+const SHA512_H0: [u64; 8] = [
+    0x6A09_E667_F3BC_C908,
+    0xBB67_AE85_84CA_A73B,
+    0x3C6E_F372_FE94_F82B,
+    0xA54F_F53A_5F1D_36F1,
+    0x510E_527F_ADE6_82D1,
+    0x9B05_688C_2B3E_6C1F,
+    0x1F83_D9AB_FB41_BD6B,
+    0x5BE0_CD19_137E_2179,
+];
+
+const SHA384_H0: [u64; 8] = [
+    0xCBBB_9D5D_C105_9ED8,
+    0x629A_292A_367C_D507,
+    0x9159_015A_3070_DD17,
+    0x152F_ECD8_F70E_5939,
+    0x6733_2667_FFC0_0B31,
+    0x8EB4_4A87_6858_1511,
+    0xDB0C_2E0D_64F9_8FA7,
+    0x47B5_481D_BEFA_4FA4,
+];
+
+const SHA512_K: [u64; 80] = [
+    0x428A_2F98_D728_AE22,
+    0x7137_4491_23EF_65CD,
+    0xB5C0_FBCF_EC4D_3B2F,
+    0xE9B5_DBA5_8189_DBBC,
+    0x3956_C25B_F348_B538,
+    0x59F1_11F1_B605_D019,
+    0x923F_82A4_AF19_4F9B,
+    0xAB1C_5ED5_DA6D_8118,
+    0xD807_AA98_A303_0242,
+    0x1283_5B01_4570_6FBE,
+    0x2431_85BE_4EE4_B28C,
+    0x550C_7DC3_D5FF_B4E2,
+    0x72BE_5D74_F27B_896F,
+    0x80DE_B1FE_3B16_96B1,
+    0x9BDC_06A7_25C7_1235,
+    0xC19B_F174_CF69_2694,
+    0xE49B_69C1_9EF1_4AD2,
+    0xEFBE_4786_384F_25E3,
+    0x0FC1_9DC6_8B8C_D5B5,
+    0x240C_A1CC_77AC_9C65,
+    0x2DE9_2C6F_592B_0275,
+    0x4A74_84AA_6EA6_E483,
+    0x5CB0_A9DC_BD41_FBD4,
+    0x76F9_88DA_8311_53B5,
+    0x983E_5152_EE66_DFAB,
+    0xA831_C66D_2DB4_3210,
+    0xB003_27C8_98FB_213F,
+    0xBF59_7FC7_BEEF_0EE4,
+    0xC6E0_0BF3_3DA8_8FC2,
+    0xD5A7_9147_930A_A725,
+    0x06CA_6351_E003_826F,
+    0x1429_2967_0A0E_6E70,
+    0x27B7_0A85_46D2_2FFC,
+    0x2E1B_2138_5C26_C926,
+    0x4D2C_6DFC_5AC4_2AED,
+    0x5338_0D13_9D95_B3DF,
+    0x650A_7354_8BAF_63DE,
+    0x766A_0ABB_3C77_B2A8,
+    0x81C2_C92E_47ED_AEE6,
+    0x9272_2C85_1482_353B,
+    0xA2BF_E8A1_4CF1_0364,
+    0xA81A_664B_BC42_3001,
+    0xC24B_8B70_D0F8_9791,
+    0xC76C_51A3_0654_BE30,
+    0xD192_E819_D6EF_5218,
+    0xD699_0624_5565_A910,
+    0xF40E_3585_5771_202A,
+    0x106A_A070_32BB_D1B8,
+    0x19A4_C116_B8D2_D0C8,
+    0x1E37_6C08_5141_AB53,
+    0x2748_774C_DF8E_EB99,
+    0x34B0_BCB5_E19B_48A8,
+    0x391C_0CB3_C5C9_5A63,
+    0x4ED8_AA4A_E341_8ACB,
+    0x5B9C_CA4F_7763_E373,
+    0x682E_6FF3_D6B2_B8A3,
+    0x748F_82EE_5DEF_B2FC,
+    0x78A5_636F_4317_2F60,
+    0x84C8_7814_A1F0_AB72,
+    0x8CC7_0208_1A64_39EC,
+    0x90BE_FFFA_2363_1E28,
+    0xA450_6CEB_DE82_BDE9,
+    0xBEF9_A3F7_B2C6_7915,
+    0xC671_78F2_E372_532B,
+    0xCA27_3ECE_EA26_619C,
+    0xD186_B8C7_21C0_C207,
+    0xEADA_7DD6_CDE0_EB1E,
+    0xF57D_4F7F_EE6E_D178,
+    0x06F0_67AA_7217_6FBA,
+    0x0A63_7DC5_A2C8_98A6,
+    0x113F_9804_BEF9_0DAE,
+    0x1B71_0B35_131C_471B,
+    0x28DB_77F5_2304_7D84,
+    0x32CA_AB7B_40C7_2493,
+    0x3C9E_BE0A_15C9_BEBC,
+    0x431D_67C4_9C10_0D4C,
+    0x4CC5_D4BE_CB3E_42B6,
+    0x597F_299C_FC65_7E2A,
+    0x5FCB_6FAB_3AD6_FAEC,
+    0x6C44_198C_4A47_5817,
+];
+
+#[allow(clippy::many_single_char_names)]
+fn sha512_compress(state: &mut [u64; 8], block: &[u8]) {
+    let mut w = [0u64; 80];
+    for (i, slot) in w.iter_mut().take(16).enumerate() {
+        let base = i * 8;
+        *slot = u64::from_be_bytes([
+            block[base],
+            block[base + 1],
+            block[base + 2],
+            block[base + 3],
+            block[base + 4],
+            block[base + 5],
+            block[base + 6],
+            block[base + 7],
+        ]);
+    }
+    for i in 16..80 {
+        let s0 = w[i - 15].rotate_right(1) ^ w[i - 15].rotate_right(8) ^ (w[i - 15] >> 7);
+        let s1 = w[i - 2].rotate_right(19) ^ w[i - 2].rotate_right(61) ^ (w[i - 2] >> 6);
+        w[i] = w[i - 16]
+            .wrapping_add(s0)
+            .wrapping_add(w[i - 7])
+            .wrapping_add(s1);
+    }
+
+    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+    for i in 0..80 {
+        let s1 = e.rotate_right(14) ^ e.rotate_right(18) ^ e.rotate_right(41);
+        let ch = (e & f) ^ ((!e) & g);
+        let temp1 = h
+            .wrapping_add(s1)
+            .wrapping_add(ch)
+            .wrapping_add(SHA512_K[i])
+            .wrapping_add(w[i]);
+        let s0 = a.rotate_right(28) ^ a.rotate_right(34) ^ a.rotate_right(39);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let temp2 = s0.wrapping_add(maj);
+
+        h = g;
+        g = f;
+        f = e;
+        e = d.wrapping_add(temp1);
+        d = c;
+        c = b;
+        b = a;
+        a = temp1.wrapping_add(temp2);
+    }
+
+    state[0] = state[0].wrapping_add(a);
+    state[1] = state[1].wrapping_add(b);
+    state[2] = state[2].wrapping_add(c);
+    state[3] = state[3].wrapping_add(d);
+    state[4] = state[4].wrapping_add(e);
+    state[5] = state[5].wrapping_add(f);
+    state[6] = state[6].wrapping_add(g);
+    state[7] = state[7].wrapping_add(h);
+}
+
+fn sha512_family(init: [u64; 8], data: &[u8]) -> [u64; 8] {
+    let mut state = init;
+    let full_blocks = data.len() / 128;
+    for b in 0..full_blocks {
+        sha512_compress(&mut state, &data[b * 128..(b + 1) * 128]);
+    }
+
+    let rem = &data[full_blocks * 128..];
+    let mut tail = [0u8; 256];
+    tail[..rem.len()].copy_from_slice(rem);
+    tail[rem.len()] = 0x80;
+    let total_len = if rem.len() < 112 { 128 } else { 256 };
+    let bit_len = u128::from(data.len() as u64).wrapping_mul(8);
+    tail[total_len - 16..total_len].copy_from_slice(&bit_len.to_be_bytes());
+
+    sha512_compress(&mut state, &tail[..128]);
+    if total_len == 256 {
+        sha512_compress(&mut state, &tail[128..256]);
+    }
+    state
+}
+
+/// Computes a FIPS 180-4 SHA-384 digest over `data` in pure safe Rust.
+pub fn sha384(data: &[u8]) -> [u8; 48] {
+    let state = sha512_family(SHA384_H0, data);
+    let mut digest = [0u8; 48];
+    for (i, &word) in state.iter().take(6).enumerate() {
+        digest[i * 8..(i + 1) * 8].copy_from_slice(&word.to_be_bytes());
+    }
+    digest
+}
+
+/// Computes a FIPS 180-4 SHA-512 digest over `data` in pure safe Rust.
+pub fn sha512(data: &[u8]) -> [u8; 64] {
+    let state = sha512_family(SHA512_H0, data);
+    let mut digest = [0u8; 64];
+    for (i, &word) in state.iter().enumerate() {
+        digest[i * 8..(i + 1) * 8].copy_from_slice(&word.to_be_bytes());
+    }
+    digest
+}
+
+/// Computes an RFC 2104 HMAC-SHA384 message authentication code in pure safe Rust.
+pub fn hmac_sha384(key: &[u8], data: &[u8]) -> [u8; 48] {
+    let mut k_block = [0u8; 128];
+    if key.len() > 128 {
+        let hashed = sha384(key);
+        k_block[..48].copy_from_slice(&hashed);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+
+    let mut inner_input = Vec::with_capacity(128 + data.len());
+    for &b in &k_block {
+        inner_input.push(b ^ 0x36);
+    }
+    inner_input.extend_from_slice(data);
+    let inner_hash = sha384(&inner_input);
+
+    let mut outer_input = [0u8; 176];
+    for i in 0..128 {
+        outer_input[i] = k_block[i] ^ 0x5C;
+    }
+    outer_input[128..176].copy_from_slice(&inner_hash);
+    sha384(&outer_input)
+}
+
+/// Computes an RFC 2104 HMAC-SHA512 message authentication code in pure safe Rust.
+pub fn hmac_sha512(key: &[u8], data: &[u8]) -> [u8; 64] {
+    let mut k_block = [0u8; 128];
+    if key.len() > 128 {
+        let hashed = sha512(key);
+        k_block[..64].copy_from_slice(&hashed);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+
+    let mut inner_input = Vec::with_capacity(128 + data.len());
+    for &b in &k_block {
+        inner_input.push(b ^ 0x36);
+    }
+    inner_input.extend_from_slice(data);
+    let inner_hash = sha512(&inner_input);
+
+    let mut outer_input = [0u8; 192];
+    for i in 0..128 {
+        outer_input[i] = k_block[i] ^ 0x5C;
+    }
+    outer_input[128..192].copy_from_slice(&inner_hash);
+    sha512(&outer_input)
+}
+
+/// Supported FIPS hash algorithms for PBKDF2 and HKDF key derivation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CryptoHashKind {
+    /// FIPS 180-4 SHA-256 (32-byte digest).
+    Sha256,
+    /// FIPS 180-4 SHA-384 (48-byte digest).
+    Sha384,
+    /// FIPS 180-4 SHA-512 (64-byte digest).
+    Sha512,
+}
+
+impl CryptoHashKind {
+    /// Parses a `.NET` `HashAlgorithmName.Name` string (`"SHA256"`, `"SHA384"`, `"SHA512"`).
+    pub fn from_name(name: &str) -> Option<Self> {
+        if name.eq_ignore_ascii_case("SHA256") {
+            Some(Self::Sha256)
+        } else if name.eq_ignore_ascii_case("SHA384") {
+            Some(Self::Sha384)
+        } else if name.eq_ignore_ascii_case("SHA512") {
+            Some(Self::Sha512)
+        } else {
+            None
+        }
+    }
+
+    /// Digest length in bytes (`HashLen`).
+    pub const fn hash_len(self) -> usize {
+        match self {
+            Self::Sha256 => 32,
+            Self::Sha384 => 48,
+            Self::Sha512 => 64,
+        }
+    }
+
+    /// Computes HMAC with this algorithm.
+    pub fn hmac(self, key: &[u8], data: &[u8]) -> Vec<u8> {
+        match self {
+            Self::Sha256 => hmac_sha256(key, data).to_vec(),
+            Self::Sha384 => hmac_sha384(key, data).to_vec(),
+            Self::Sha512 => hmac_sha512(key, data).to_vec(),
+        }
+    }
+}
+
+/// Derives a key using RFC 2898 PBKDF2-HMAC with `alg` (`SHA256`, `SHA384`, or `SHA512`).
+pub fn pbkdf2(
+    alg: CryptoHashKind,
+    password: &[u8],
+    salt: &[u8],
+    iterations: u32,
+    output_len: usize,
+) -> Vec<u8> {
+    if output_len == 0 {
+        return Vec::new();
+    }
+    let h_len = alg.hash_len();
+    let block_count = output_len.div_ceil(h_len);
+    let mut out = Vec::with_capacity(output_len);
+    let mut salt_block = Vec::with_capacity(salt.len() + 4);
+    salt_block.extend_from_slice(salt);
+    salt_block.extend_from_slice(&[0u8; 4]);
+
+    for block_idx in 1..=block_count {
+        #[allow(clippy::cast_possible_truncation)]
+        let be = (block_idx as u32).to_be_bytes();
+        let salt_len = salt.len();
+        salt_block[salt_len..salt_len + 4].copy_from_slice(&be);
+
+        let mut u = alg.hmac(password, &salt_block);
+        let mut t = u.clone();
+        for _ in 1..iterations {
+            u = alg.hmac(password, &u);
+            for (ti, &ui) in t.iter_mut().zip(u.iter()) {
+                *ti ^= ui;
+            }
+        }
+        let take = (output_len - out.len()).min(h_len);
+        out.extend_from_slice(&t[..take]);
+    }
+    out
+}
+
+/// RFC 5869 `HKDF-Extract(salt, ikm)` producing a pseudorandom key (`PRK`) of `alg.hash_len()` bytes.
+pub fn hkdf_extract(alg: CryptoHashKind, ikm: &[u8], salt: Option<&[u8]>) -> Vec<u8> {
+    let salt_bytes = salt.unwrap_or(&[]);
+    alg.hmac(salt_bytes, ikm)
+}
+
+/// RFC 5869 `HKDF-Expand(prk, info, L)` deriving `output_len` bytes from `prk`.
+///
+/// # Errors
+///
+/// Returns `Err(BuiltInExceptionKind)` matching `.NET 10` (`ArgumentException` when
+/// `prk.len() < hash_len`, `ArgumentOutOfRangeException` when `output_len == 0` or
+/// `output_len > 255 * hash_len`).
+pub fn hkdf_expand(
+    alg: CryptoHashKind,
+    prk: &[u8],
+    output_len: usize,
+    info: Option<&[u8]>,
+) -> core::result::Result<Vec<u8>, BuiltInExceptionKind> {
+    let h_len = alg.hash_len();
+    if prk.len() < h_len {
+        return Err(BuiltInExceptionKind::ArgumentException);
+    }
+    if output_len == 0 || output_len > 255 * h_len {
+        return Err(BuiltInExceptionKind::ArgumentOutOfRangeException);
+    }
+    let info_bytes = info.unwrap_or(&[]);
+    let n = output_len.div_ceil(h_len);
+    let mut okm = Vec::with_capacity(output_len);
+    let mut prev: Vec<u8> = Vec::new();
+    let mut buf = Vec::with_capacity(h_len + info_bytes.len() + 1);
+
+    for i in 1..=n {
+        buf.clear();
+        buf.extend_from_slice(&prev);
+        buf.extend_from_slice(info_bytes);
+        #[allow(clippy::cast_possible_truncation)]
+        buf.push(i as u8);
+        prev = alg.hmac(prk, &buf);
+        let take = (output_len - okm.len()).min(h_len);
+        okm.extend_from_slice(&prev[..take]);
+    }
+    Ok(okm)
+}
+
+/// RFC 5869 `HKDF.DeriveKey` (`Extract` followed by `Expand`).
+///
+/// # Errors
+///
+/// Returns `Err(BuiltInExceptionKind::ArgumentOutOfRangeException)` if `output_len == 0` or
+/// `output_len > 255 * alg.hash_len()`.
+pub fn hkdf_derive_key(
+    alg: CryptoHashKind,
+    ikm: &[u8],
+    output_len: usize,
+    salt: Option<&[u8]>,
+    info: Option<&[u8]>,
+) -> core::result::Result<Vec<u8>, BuiltInExceptionKind> {
+    let prk = hkdf_extract(alg, ikm, salt);
+    hkdf_expand(alg, &prk, output_len, info)
 }
 
 // ============================================================================
@@ -783,7 +1187,9 @@ pub(crate) fn dispatch_hash_algorithm_instance(
             compute_hash_bytes(ctx, hash_ref, &bytes, &roots)
         }
         ("get_Key", []) => match ctx.heap.get(hash_ref)? {
-            HeapObject::HmacSha256 { key, disposed } => {
+            HeapObject::HmacSha256 { key, disposed }
+            | HeapObject::HmacSha384 { key, disposed }
+            | HeapObject::HmacSha512 { key, disposed } => {
                 if *disposed {
                     return Ok(CoreLibOutcome::throw(
                         BuiltInExceptionKind::ObjectDisposedException,
@@ -797,10 +1203,23 @@ pub(crate) fn dispatch_hash_algorithm_instance(
             }
             other => Err(ForgeError::runtime(
                 506,
-                format!("expected HMACSHA256, found {}", other.runtime_type_id()),
+                format!("expected HMAC, found {}", other.runtime_type_id()),
             )),
         },
-        ("get_HashSize", []) => Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(256)))),
+        ("get_HashSize", []) => {
+            let bits = match ctx.heap.get(hash_ref)? {
+                HeapObject::Sha256 { .. } | HeapObject::HmacSha256 { .. } => 256,
+                HeapObject::Sha384 { .. } | HeapObject::HmacSha384 { .. } => 384,
+                HeapObject::Sha512 { .. } | HeapObject::HmacSha512 { .. } => 512,
+                other => {
+                    return Err(ForgeError::runtime(
+                        506,
+                        format!("expected HashAlgorithm, found {}", other.runtime_type_id()),
+                    ));
+                }
+            };
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(bits))))
+        }
         ("Dispose" | "Clear", []) => {
             dispose_crypto_object(ctx, hash_ref)?;
             Ok(CoreLibOutcome::Returned(None))
@@ -815,14 +1234,30 @@ fn compute_hash_bytes(
     data: &[u8],
     roots: &[GcRef],
 ) -> Result<CoreLibOutcome> {
-    let digest = match ctx.heap.get(hash_ref)? {
+    let digest: Vec<u8> = match ctx.heap.get(hash_ref)? {
         HeapObject::Sha256 { disposed } => {
             if *disposed {
                 return Ok(CoreLibOutcome::throw(
                     BuiltInExceptionKind::ObjectDisposedException,
                 ));
             }
-            sha256(data)
+            sha256(data).to_vec()
+        }
+        HeapObject::Sha384 { disposed } => {
+            if *disposed {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ObjectDisposedException,
+                ));
+            }
+            sha384(data).to_vec()
+        }
+        HeapObject::Sha512 { disposed } => {
+            if *disposed {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ObjectDisposedException,
+                ));
+            }
+            sha512(data).to_vec()
         }
         HeapObject::HmacSha256 { key, disposed } => {
             if *disposed {
@@ -830,7 +1265,23 @@ fn compute_hash_bytes(
                     BuiltInExceptionKind::ObjectDisposedException,
                 ));
             }
-            hmac_sha256(key, data)
+            hmac_sha256(key, data).to_vec()
+        }
+        HeapObject::HmacSha384 { key, disposed } => {
+            if *disposed {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ObjectDisposedException,
+                ));
+            }
+            hmac_sha384(key, data).to_vec()
+        }
+        HeapObject::HmacSha512 { key, disposed } => {
+            if *disposed {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ObjectDisposedException,
+                ));
+            }
+            hmac_sha512(key, data).to_vec()
         }
         other => {
             return Err(ForgeError::runtime(
@@ -845,13 +1296,19 @@ fn compute_hash_bytes(
     ))))
 }
 
-/// Disposes a managed `SHA256`, `HMACSHA256`, or `RandomNumberGenerator` object.
+/// Disposes a managed `SHA256`, `SHA384`, `SHA512`, `HMACSHA256`, `HMACSHA384`, `HMACSHA512`,
+/// or `RandomNumberGenerator` object.
 pub(crate) fn dispose_crypto_object(ctx: &mut CoreLibContext<'_>, obj_ref: GcRef) -> Result<()> {
     match ctx.heap.get_mut(obj_ref)? {
-        HeapObject::Sha256 { disposed } | HeapObject::RandomNumberGenerator { disposed } => {
+        HeapObject::Sha256 { disposed }
+        | HeapObject::Sha384 { disposed }
+        | HeapObject::Sha512 { disposed }
+        | HeapObject::RandomNumberGenerator { disposed } => {
             *disposed = true;
         }
-        HeapObject::HmacSha256 { key, disposed } => {
+        HeapObject::HmacSha256 { key, disposed }
+        | HeapObject::HmacSha384 { key, disposed }
+        | HeapObject::HmacSha512 { key, disposed } => {
             for b in key.iter_mut() {
                 *b = 0;
             }
@@ -860,6 +1317,967 @@ pub(crate) fn dispose_crypto_object(ctx: &mut CoreLibContext<'_>, obj_ref: GcRef
         _ => {}
     }
     Ok(())
+}
+
+// ============================================================================
+// CoreLib Dispatch: SHA384, SHA512, HMACSHA384, HMACSHA512, HashAlgorithmName,
+// Rfc2898DeriveBytes.Pbkdf2, and HKDF
+// ============================================================================
+
+pub(crate) fn dispatch_sha384_static(
+    ctx: &mut CoreLibContext<'_>,
+    method_name: &str,
+    sig: &MethodSig,
+    args: &[CoreValue],
+) -> Result<CoreLibOutcome> {
+    let roots = collect_roots(None, args);
+    match (method_name, sig.params.as_slice()) {
+        ("HashData", [ElementType::SzArray(_)]) => {
+            let arg = require_arg(args, 0)?;
+            let CoreValue::ObjectRef(arr_ref) = arg else {
+                if arg == CoreValue::Null {
+                    return Ok(CoreLibOutcome::throw_with_message(
+                        BuiltInExceptionKind::ArgumentNullException,
+                        "Value cannot be null. (Parameter 'source')",
+                    ));
+                }
+                return Err(ForgeError::runtime(
+                    509,
+                    format!("SHA384.HashData expected byte[], found {arg}"),
+                ));
+            };
+            let raw = read_byte_array(ctx, arr_ref)?;
+            let digest = sha384(&raw);
+            let out_ref = alloc_byte_array(ctx, &digest, &roots)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
+                out_ref,
+            ))))
+        }
+        ("HashData", [ElementType::GenericInst { .. }]) => {
+            let raw = read_span_bytes(ctx, require_arg(args, 0)?)?;
+            let digest = sha384(&raw);
+            let out_ref = alloc_byte_array(ctx, &digest, &roots)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
+                out_ref,
+            ))))
+        }
+        ("Create", []) => {
+            ctx.maybe_gc(&roots)?;
+            let h = ctx.heap.alloc_sha384()?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(h))))
+        }
+        _ => Ok(CoreLibOutcome::NotHandled),
+    }
+}
+
+pub(crate) fn dispatch_sha512_static(
+    ctx: &mut CoreLibContext<'_>,
+    method_name: &str,
+    sig: &MethodSig,
+    args: &[CoreValue],
+) -> Result<CoreLibOutcome> {
+    let roots = collect_roots(None, args);
+    match (method_name, sig.params.as_slice()) {
+        ("HashData", [ElementType::SzArray(_)]) => {
+            let arg = require_arg(args, 0)?;
+            let CoreValue::ObjectRef(arr_ref) = arg else {
+                if arg == CoreValue::Null {
+                    return Ok(CoreLibOutcome::throw_with_message(
+                        BuiltInExceptionKind::ArgumentNullException,
+                        "Value cannot be null. (Parameter 'source')",
+                    ));
+                }
+                return Err(ForgeError::runtime(
+                    509,
+                    format!("SHA512.HashData expected byte[], found {arg}"),
+                ));
+            };
+            let raw = read_byte_array(ctx, arr_ref)?;
+            let digest = sha512(&raw);
+            let out_ref = alloc_byte_array(ctx, &digest, &roots)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
+                out_ref,
+            ))))
+        }
+        ("HashData", [ElementType::GenericInst { .. }]) => {
+            let raw = read_span_bytes(ctx, require_arg(args, 0)?)?;
+            let digest = sha512(&raw);
+            let out_ref = alloc_byte_array(ctx, &digest, &roots)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
+                out_ref,
+            ))))
+        }
+        ("Create", []) => {
+            ctx.maybe_gc(&roots)?;
+            let h = ctx.heap.alloc_sha512()?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(h))))
+        }
+        _ => Ok(CoreLibOutcome::NotHandled),
+    }
+}
+
+pub(crate) fn dispatch_hmac_sha384_ctor(
+    ctx: &mut CoreLibContext<'_>,
+    sig: &MethodSig,
+    args: &[CoreValue],
+) -> Result<CoreLibOutcome> {
+    let roots = collect_roots(None, args);
+    match sig.params.as_slice() {
+        [] => {
+            let mut key = vec![0u8; 128];
+            fill_secure_random_bytes(&mut key);
+            ctx.maybe_gc(&roots)?;
+            let h = ctx.heap.alloc_hmac_sha384(key)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(h))))
+        }
+        [ElementType::SzArray(_)] => {
+            let arg = require_arg(args, 0)?;
+            let CoreValue::ObjectRef(arr_ref) = arg else {
+                if arg == CoreValue::Null {
+                    return Ok(CoreLibOutcome::throw_with_message(
+                        BuiltInExceptionKind::ArgumentNullException,
+                        "Value cannot be null. (Parameter 'key')",
+                    ));
+                }
+                return Err(ForgeError::runtime(
+                    509,
+                    format!("HMACSHA384..ctor(byte[]) expected byte[], found {arg}"),
+                ));
+            };
+            let key = read_byte_array(ctx, arr_ref)?;
+            ctx.maybe_gc(&roots)?;
+            let h = ctx.heap.alloc_hmac_sha384(key)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(h))))
+        }
+        _ => Ok(CoreLibOutcome::NotHandled),
+    }
+}
+
+pub(crate) fn dispatch_hmac_sha384_static(
+    ctx: &mut CoreLibContext<'_>,
+    method_name: &str,
+    sig: &MethodSig,
+    args: &[CoreValue],
+) -> Result<CoreLibOutcome> {
+    let roots = collect_roots(None, args);
+    match (method_name, sig.params.as_slice()) {
+        ("HashData", [ElementType::SzArray(_), ElementType::SzArray(_)]) => {
+            let CoreValue::ObjectRef(key_ref) = require_arg(args, 0)? else {
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::ArgumentNullException,
+                    "Value cannot be null. (Parameter 'key')",
+                ));
+            };
+            let CoreValue::ObjectRef(src_ref) = require_arg(args, 1)? else {
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::ArgumentNullException,
+                    "Value cannot be null. (Parameter 'source')",
+                ));
+            };
+            let key = read_byte_array(ctx, key_ref)?;
+            let src = read_byte_array(ctx, src_ref)?;
+            let mac = hmac_sha384(&key, &src);
+            let out_ref = alloc_byte_array(ctx, &mac, &roots)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
+                out_ref,
+            ))))
+        }
+        (
+            "HashData",
+            [
+                ElementType::GenericInst { .. },
+                ElementType::GenericInst { .. },
+            ],
+        ) => {
+            let key = read_span_bytes(ctx, require_arg(args, 0)?)?;
+            let src = read_span_bytes(ctx, require_arg(args, 1)?)?;
+            let mac = hmac_sha384(&key, &src);
+            let out_ref = alloc_byte_array(ctx, &mac, &roots)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
+                out_ref,
+            ))))
+        }
+        _ => Ok(CoreLibOutcome::NotHandled),
+    }
+}
+
+pub(crate) fn dispatch_hmac_sha512_ctor(
+    ctx: &mut CoreLibContext<'_>,
+    sig: &MethodSig,
+    args: &[CoreValue],
+) -> Result<CoreLibOutcome> {
+    let roots = collect_roots(None, args);
+    match sig.params.as_slice() {
+        [] => {
+            let mut key = vec![0u8; 128];
+            fill_secure_random_bytes(&mut key);
+            ctx.maybe_gc(&roots)?;
+            let h = ctx.heap.alloc_hmac_sha512(key)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(h))))
+        }
+        [ElementType::SzArray(_)] => {
+            let arg = require_arg(args, 0)?;
+            let CoreValue::ObjectRef(arr_ref) = arg else {
+                if arg == CoreValue::Null {
+                    return Ok(CoreLibOutcome::throw_with_message(
+                        BuiltInExceptionKind::ArgumentNullException,
+                        "Value cannot be null. (Parameter 'key')",
+                    ));
+                }
+                return Err(ForgeError::runtime(
+                    509,
+                    format!("HMACSHA512..ctor(byte[]) expected byte[], found {arg}"),
+                ));
+            };
+            let key = read_byte_array(ctx, arr_ref)?;
+            ctx.maybe_gc(&roots)?;
+            let h = ctx.heap.alloc_hmac_sha512(key)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(h))))
+        }
+        _ => Ok(CoreLibOutcome::NotHandled),
+    }
+}
+
+pub(crate) fn dispatch_hmac_sha512_static(
+    ctx: &mut CoreLibContext<'_>,
+    method_name: &str,
+    sig: &MethodSig,
+    args: &[CoreValue],
+) -> Result<CoreLibOutcome> {
+    let roots = collect_roots(None, args);
+    match (method_name, sig.params.as_slice()) {
+        ("HashData", [ElementType::SzArray(_), ElementType::SzArray(_)]) => {
+            let CoreValue::ObjectRef(key_ref) = require_arg(args, 0)? else {
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::ArgumentNullException,
+                    "Value cannot be null. (Parameter 'key')",
+                ));
+            };
+            let CoreValue::ObjectRef(src_ref) = require_arg(args, 1)? else {
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::ArgumentNullException,
+                    "Value cannot be null. (Parameter 'source')",
+                ));
+            };
+            let key = read_byte_array(ctx, key_ref)?;
+            let src = read_byte_array(ctx, src_ref)?;
+            let mac = hmac_sha512(&key, &src);
+            let out_ref = alloc_byte_array(ctx, &mac, &roots)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
+                out_ref,
+            ))))
+        }
+        (
+            "HashData",
+            [
+                ElementType::GenericInst { .. },
+                ElementType::GenericInst { .. },
+            ],
+        ) => {
+            let key = read_span_bytes(ctx, require_arg(args, 0)?)?;
+            let src = read_span_bytes(ctx, require_arg(args, 1)?)?;
+            let mac = hmac_sha512(&key, &src);
+            let out_ref = alloc_byte_array(ctx, &mac, &roots)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
+                out_ref,
+            ))))
+        }
+        _ => Ok(CoreLibOutcome::NotHandled),
+    }
+}
+
+fn alloc_hash_algorithm_name(
+    ctx: &mut CoreLibContext<'_>,
+    name: Option<&str>,
+    roots: &[GcRef],
+) -> Result<GcRef> {
+    ctx.maybe_gc(roots)?;
+    let name_val = match name {
+        Some(s) => {
+            let sr = ctx.heap.alloc_string(s)?;
+            ManagedValue::Object(sr)
+        }
+        None => ManagedValue::Null,
+    };
+    ctx.heap
+        .alloc_instance(TypeId::HASH_ALGORITHM_NAME, vec![name_val])
+}
+
+fn read_hash_algorithm_name(ctx: &CoreLibContext<'_>, val: CoreValue) -> Result<Option<String>> {
+    let resolved = match val {
+        CoreValue::ByRef(target) => ctx.load_byref(target)?,
+        other => other,
+    };
+    match resolved {
+        CoreValue::Null => Ok(None),
+        CoreValue::ObjectRef(r) => match ctx.heap.get_field(r, 0)? {
+            ManagedValue::Null => Ok(None),
+            ManagedValue::Object(sr) => Ok(Some(ctx.heap.get_string(sr)?.to_owned())),
+            other => Err(ForgeError::runtime(
+                509,
+                format!("HashAlgorithmName._name expected string/null, found {other}"),
+            )),
+        },
+        other => Err(ForgeError::runtime(
+            509,
+            format!("expected HashAlgorithmName, found {other}"),
+        )),
+    }
+}
+
+pub(crate) fn dispatch_hash_algorithm_name_ctor(
+    ctx: &mut CoreLibContext<'_>,
+    sig: &MethodSig,
+    args: &[CoreValue],
+) -> Result<CoreLibOutcome> {
+    let roots = collect_roots(None, args);
+    match sig.params.as_slice() {
+        [ElementType::String] => {
+            let name = match require_arg(args, 0)? {
+                CoreValue::Null => None,
+                CoreValue::ObjectRef(r) => Some(ctx.heap.get_string(r)?.to_owned()),
+                other => {
+                    return Err(ForgeError::runtime(
+                        509,
+                        format!("HashAlgorithmName..ctor(string) expected string, found {other}"),
+                    ));
+                }
+            };
+            let inst = alloc_hash_algorithm_name(ctx, name.as_deref(), &roots)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(inst))))
+        }
+        _ => Ok(CoreLibOutcome::NotHandled),
+    }
+}
+
+pub(crate) fn dispatch_hash_algorithm_name_static(
+    ctx: &mut CoreLibContext<'_>,
+    method_name: &str,
+    sig: &MethodSig,
+    args: &[CoreValue],
+) -> Result<CoreLibOutcome> {
+    let roots = collect_roots(None, args);
+    match (method_name, sig.params.as_slice()) {
+        ("get_SHA256", []) => Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
+            alloc_hash_algorithm_name(ctx, Some("SHA256"), &roots)?,
+        )))),
+        ("get_SHA384", []) => Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
+            alloc_hash_algorithm_name(ctx, Some("SHA384"), &roots)?,
+        )))),
+        ("get_SHA512", []) => Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
+            alloc_hash_algorithm_name(ctx, Some("SHA512"), &roots)?,
+        )))),
+        ("get_SHA1", []) => Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
+            alloc_hash_algorithm_name(ctx, Some("SHA1"), &roots)?,
+        )))),
+        ("get_MD5", []) => Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
+            alloc_hash_algorithm_name(ctx, Some("MD5"), &roots)?,
+        )))),
+        ("op_Equality", [_, _]) => {
+            let a = read_hash_algorithm_name(ctx, require_arg(args, 0)?)?;
+            let b = read_hash_algorithm_name(ctx, require_arg(args, 1)?)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(i32::from(
+                a == b,
+            )))))
+        }
+        ("op_Inequality", [_, _]) => {
+            let a = read_hash_algorithm_name(ctx, require_arg(args, 0)?)?;
+            let b = read_hash_algorithm_name(ctx, require_arg(args, 1)?)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(i32::from(
+                a != b,
+            )))))
+        }
+        _ => Ok(CoreLibOutcome::NotHandled),
+    }
+}
+
+pub(crate) fn dispatch_hash_algorithm_name_instance(
+    ctx: &mut CoreLibContext<'_>,
+    method_name: &str,
+    sig: &MethodSig,
+    receiver: CoreValue,
+    args: &[CoreValue],
+) -> Result<CoreLibOutcome> {
+    if method_name == ".ctor" {
+        let target = receiver.expect_byref("HashAlgorithmName..ctor")?;
+        let outcome = dispatch_hash_algorithm_name_ctor(ctx, sig, args)?;
+        return match outcome {
+            CoreLibOutcome::Returned(Some(val)) => {
+                ctx.store_byref(target, val)?;
+                Ok(CoreLibOutcome::Returned(None))
+            }
+            other => Ok(other),
+        };
+    }
+
+    let roots = collect_roots(Some(receiver), args);
+    let name = read_hash_algorithm_name(ctx, receiver)?;
+    match (method_name, sig.params.len()) {
+        ("get_Name", 0) => match name {
+            Some(s) => {
+                ctx.maybe_gc(&roots)?;
+                let sr = ctx.heap.alloc_string(s)?;
+                Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(sr))))
+            }
+            None => Ok(CoreLibOutcome::Returned(Some(CoreValue::Null))),
+        },
+        ("ToString", 0) => {
+            ctx.maybe_gc(&roots)?;
+            let sr = ctx.heap.alloc_string(name.unwrap_or_default())?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(sr))))
+        }
+        ("Equals", 1) => {
+            let arg = require_arg(args, 0)?;
+            let eq = if sig.params.first() == Some(&ElementType::Object) {
+                match arg {
+                    CoreValue::ObjectRef(r)
+                        if ctx.heap.object_type_id(r).ok() == Some(TypeId::HASH_ALGORITHM_NAME) =>
+                    {
+                        read_hash_algorithm_name(ctx, arg)? == name
+                    }
+                    _ => false,
+                }
+            } else {
+                read_hash_algorithm_name(ctx, arg)? == name
+            };
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(i32::from(
+                eq,
+            )))))
+        }
+        ("GetHashCode", 0) => {
+            let mut h = 0u32;
+            if let Some(ref s) = name {
+                for b in s.as_bytes() {
+                    h = h.wrapping_mul(31).wrapping_add(u32::from(*b));
+                }
+            }
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(
+                h.cast_signed(),
+            ))))
+        }
+        _ => Ok(CoreLibOutcome::NotHandled),
+    }
+}
+
+fn resolve_crypto_hash_arg(
+    ctx: &CoreLibContext<'_>,
+    val: CoreValue,
+) -> Result<core::result::Result<CryptoHashKind, CoreLibOutcome>> {
+    let name = read_hash_algorithm_name(ctx, val)?;
+    let Some(s) = name else {
+        return Ok(Err(CoreLibOutcome::throw_with_message(
+            BuiltInExceptionKind::ArgumentException,
+            "The hash algorithm name cannot be null or empty.",
+        )));
+    };
+    if s.is_empty() {
+        return Ok(Err(CoreLibOutcome::throw_with_message(
+            BuiltInExceptionKind::ArgumentException,
+            "The hash algorithm name cannot be null or empty.",
+        )));
+    }
+    match CryptoHashKind::from_name(&s) {
+        Some(kind) => Ok(Ok(kind)),
+        None => Ok(Err(CoreLibOutcome::throw_with_message(
+            BuiltInExceptionKind::ArgumentException,
+            format!("Unsupported hash algorithm '{s}'."),
+        ))),
+    }
+}
+
+fn read_span_chars_utf8(ctx: &CoreLibContext<'_>, val: CoreValue) -> Result<Vec<u8>> {
+    let resolved = match val {
+        CoreValue::ByRef(target) => ctx.load_byref(target)?,
+        other => other,
+    };
+    match resolved {
+        CoreValue::Null => Ok(Vec::new()),
+        CoreValue::ObjectRef(r) => {
+            let (_, _, _, backing, offset, length) = ctx.heap.span_info(r)?;
+            if length == 0 {
+                return Ok(Vec::new());
+            }
+            let units: Vec<u16> = match backing {
+                SpanBacking::Empty => Vec::new(),
+                SpanBacking::String(sr) => ctx
+                    .heap
+                    .get_string(sr)?
+                    .encode_utf16()
+                    .skip(offset)
+                    .take(length)
+                    .collect(),
+                SpanBacking::Array(arr_ref) => {
+                    let mut out = Vec::with_capacity(length);
+                    for i in 0..length {
+                        let (_, mv) = ctx.heap.get_array_element(arr_ref, offset + i)?;
+                        if let ManagedValue::I32(ch) = mv {
+                            #[allow(clippy::cast_possible_truncation)]
+                            out.push((ch.cast_unsigned() & 0xFFFF) as u16);
+                        }
+                    }
+                    out
+                }
+            };
+            Ok(String::from_utf16_lossy(&units).into_bytes())
+        }
+        other => Err(ForgeError::runtime(
+            509,
+            format!("expected ReadOnlySpan<char>, found {other}"),
+        )),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn dispatch_rfc2898_static(
+    ctx: &mut CoreLibContext<'_>,
+    method_name: &str,
+    sig: &MethodSig,
+    args: &[CoreValue],
+) -> Result<CoreLibOutcome> {
+    if method_name != "Pbkdf2" {
+        return Ok(CoreLibOutcome::NotHandled);
+    }
+    let roots = collect_roots(None, args);
+    match sig.params.as_slice() {
+        // Pbkdf2(byte[] password, byte[] salt, int iterations, HashAlgorithmName hashAlgorithm, int outputLength)
+        [
+            ElementType::SzArray(_),
+            ElementType::SzArray(_),
+            ElementType::I4,
+            ElementType::ValueType(_),
+            ElementType::I4,
+        ] => {
+            let CoreValue::ObjectRef(pw_ref) = require_arg(args, 0)? else {
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::ArgumentNullException,
+                    "Value cannot be null. (Parameter 'password')",
+                ));
+            };
+            let CoreValue::ObjectRef(salt_ref) = require_arg(args, 1)? else {
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::ArgumentNullException,
+                    "Value cannot be null. (Parameter 'salt')",
+                ));
+            };
+            let iterations = require_arg(args, 2)?.expect_i32("Pbkdf2 iterations")?;
+            let alg_val = require_arg(args, 3)?;
+            let output_len = require_arg(args, 4)?.expect_i32("Pbkdf2 outputLength")?;
+            if iterations <= 0 {
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::ArgumentOutOfRangeException,
+                    "Positive number required. (Parameter 'iterations')",
+                ));
+            }
+            if output_len < 0 {
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::ArgumentOutOfRangeException,
+                    "Non-negative number required. (Parameter 'outputLength')",
+                ));
+            }
+            let alg = match resolve_crypto_hash_arg(ctx, alg_val)? {
+                Ok(a) => a,
+                Err(outcome) => return Ok(outcome),
+            };
+            let pw = read_byte_array(ctx, pw_ref)?;
+            let salt = read_byte_array(ctx, salt_ref)?;
+            let derived = pbkdf2(
+                alg,
+                &pw,
+                &salt,
+                iterations.cast_unsigned(),
+                usize::try_from(output_len).unwrap_or(0),
+            );
+            let out_ref = alloc_byte_array(ctx, &derived, &roots)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
+                out_ref,
+            ))))
+        }
+        // Pbkdf2(string password, byte[] salt, int iterations, HashAlgorithmName hashAlgorithm, int outputLength)
+        [
+            ElementType::String,
+            ElementType::SzArray(_),
+            ElementType::I4,
+            ElementType::ValueType(_),
+            ElementType::I4,
+        ] => {
+            let CoreValue::ObjectRef(pw_ref) = require_arg(args, 0)? else {
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::ArgumentNullException,
+                    "Value cannot be null. (Parameter 'password')",
+                ));
+            };
+            let CoreValue::ObjectRef(salt_ref) = require_arg(args, 1)? else {
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::ArgumentNullException,
+                    "Value cannot be null. (Parameter 'salt')",
+                ));
+            };
+            let iterations = require_arg(args, 2)?.expect_i32("Pbkdf2 iterations")?;
+            let alg_val = require_arg(args, 3)?;
+            let output_len = require_arg(args, 4)?.expect_i32("Pbkdf2 outputLength")?;
+            if iterations <= 0 {
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::ArgumentOutOfRangeException,
+                    "Positive number required. (Parameter 'iterations')",
+                ));
+            }
+            if output_len < 0 {
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::ArgumentOutOfRangeException,
+                    "Non-negative number required. (Parameter 'outputLength')",
+                ));
+            }
+            let alg = match resolve_crypto_hash_arg(ctx, alg_val)? {
+                Ok(a) => a,
+                Err(outcome) => return Ok(outcome),
+            };
+            let pw = ctx.heap.get_string(pw_ref)?.as_bytes().to_vec();
+            let salt = read_byte_array(ctx, salt_ref)?;
+            let derived = pbkdf2(
+                alg,
+                &pw,
+                &salt,
+                iterations.cast_unsigned(),
+                usize::try_from(output_len).unwrap_or(0),
+            );
+            let out_ref = alloc_byte_array(ctx, &derived, &roots)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
+                out_ref,
+            ))))
+        }
+        // Pbkdf2(ReadOnlySpan<byte|char> password, ReadOnlySpan<byte> salt, int iterations, HashAlgorithmName, int outputLength)
+        [
+            ElementType::GenericInst {
+                type_args: pw_ta, ..
+            },
+            ElementType::GenericInst { .. },
+            ElementType::I4,
+            ElementType::ValueType(_),
+            ElementType::I4,
+        ] => {
+            let pw_arg = require_arg(args, 0)?;
+            let salt_arg = require_arg(args, 1)?;
+            let iterations = require_arg(args, 2)?.expect_i32("Pbkdf2 iterations")?;
+            let alg_val = require_arg(args, 3)?;
+            let output_len = require_arg(args, 4)?.expect_i32("Pbkdf2 outputLength")?;
+            if iterations <= 0 {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentOutOfRangeException,
+                ));
+            }
+            if output_len < 0 {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentOutOfRangeException,
+                ));
+            }
+            let alg = match resolve_crypto_hash_arg(ctx, alg_val)? {
+                Ok(a) => a,
+                Err(outcome) => return Ok(outcome),
+            };
+            let pw = if pw_ta.first() == Some(&ElementType::Char) {
+                read_span_chars_utf8(ctx, pw_arg)?
+            } else {
+                read_span_bytes(ctx, pw_arg)?
+            };
+            let salt = read_span_bytes(ctx, salt_arg)?;
+            let derived = pbkdf2(
+                alg,
+                &pw,
+                &salt,
+                iterations.cast_unsigned(),
+                usize::try_from(output_len).unwrap_or(0),
+            );
+            let out_ref = alloc_byte_array(ctx, &derived, &roots)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
+                out_ref,
+            ))))
+        }
+        // Pbkdf2(ReadOnlySpan<byte|char> password, ReadOnlySpan<byte> salt, Span<byte> destination, int iterations, HashAlgorithmName)
+        [
+            ElementType::GenericInst {
+                type_args: pw_ta, ..
+            },
+            ElementType::GenericInst { .. },
+            ElementType::GenericInst { .. },
+            ElementType::I4,
+            ElementType::ValueType(_),
+        ] => {
+            let pw_arg = require_arg(args, 0)?;
+            let salt_arg = require_arg(args, 1)?;
+            let dest_arg = require_arg(args, 2)?;
+            let iterations = require_arg(args, 3)?.expect_i32("Pbkdf2 iterations")?;
+            let alg_val = require_arg(args, 4)?;
+            if iterations <= 0 {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentOutOfRangeException,
+                ));
+            }
+            let alg = match resolve_crypto_hash_arg(ctx, alg_val)? {
+                Ok(a) => a,
+                Err(outcome) => return Ok(outcome),
+            };
+            let pw = if pw_ta.first() == Some(&ElementType::Char) {
+                read_span_chars_utf8(ctx, pw_arg)?
+            } else {
+                read_span_bytes(ctx, pw_arg)?
+            };
+            let salt = read_span_bytes(ctx, salt_arg)?;
+            let dest_len = span_length(ctx, dest_arg)?;
+            let derived = pbkdf2(alg, &pw, &salt, iterations.cast_unsigned(), dest_len);
+            write_span_bytes(ctx, dest_arg, &derived)?;
+            Ok(CoreLibOutcome::Returned(None))
+        }
+        _ => Ok(CoreLibOutcome::NotHandled),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn dispatch_hkdf_static(
+    ctx: &mut CoreLibContext<'_>,
+    method_name: &str,
+    sig: &MethodSig,
+    args: &[CoreValue],
+) -> Result<CoreLibOutcome> {
+    let roots = collect_roots(None, args);
+    match (method_name, sig.params.as_slice()) {
+        // Extract(HashAlgorithmName, byte[] ikm, byte[]? salt = null) -> byte[]
+        (
+            "Extract",
+            [
+                ElementType::ValueType(_),
+                ElementType::SzArray(_),
+                ElementType::SzArray(_),
+            ],
+        ) => {
+            let alg = match resolve_crypto_hash_arg(ctx, require_arg(args, 0)?)? {
+                Ok(a) => a,
+                Err(outcome) => return Ok(outcome),
+            };
+            let CoreValue::ObjectRef(ikm_ref) = require_arg(args, 1)? else {
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::ArgumentNullException,
+                    "Value cannot be null. (Parameter 'ikm')",
+                ));
+            };
+            let ikm = read_byte_array(ctx, ikm_ref)?;
+            let salt = match require_arg(args, 2)? {
+                CoreValue::Null => None,
+                CoreValue::ObjectRef(salt_ref) => Some(read_byte_array(ctx, salt_ref)?),
+                other => {
+                    return Err(ForgeError::runtime(
+                        509,
+                        format!("HKDF.Extract expected byte[] salt, found {other}"),
+                    ));
+                }
+            };
+            let prk = hkdf_extract(alg, &ikm, salt.as_deref());
+            let out_ref = alloc_byte_array(ctx, &prk, &roots)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
+                out_ref,
+            ))))
+        }
+        // Extract(HashAlgorithmName, ReadOnlySpan<byte> ikm, ReadOnlySpan<byte> salt, Span<byte> prk) -> int
+        (
+            "Extract",
+            [
+                ElementType::ValueType(_),
+                ElementType::GenericInst { .. },
+                ElementType::GenericInst { .. },
+                ElementType::GenericInst { .. },
+            ],
+        ) => {
+            let alg = match resolve_crypto_hash_arg(ctx, require_arg(args, 0)?)? {
+                Ok(a) => a,
+                Err(outcome) => return Ok(outcome),
+            };
+            let ikm = read_span_bytes(ctx, require_arg(args, 1)?)?;
+            let salt = read_span_bytes(ctx, require_arg(args, 2)?)?;
+            let dest_arg = require_arg(args, 3)?;
+            let dest_len = span_length(ctx, dest_arg)?;
+            if dest_len < alg.hash_len() {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentException,
+                ));
+            }
+            let prk = hkdf_extract(alg, &ikm, Some(&salt));
+            write_span_bytes(ctx, dest_arg, &prk)?;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(
+                prk.len() as i32
+            ))))
+        }
+        // Expand(HashAlgorithmName, byte[] prk, int outputLength, byte[]? info = null) -> byte[]
+        (
+            "Expand",
+            [
+                ElementType::ValueType(_),
+                ElementType::SzArray(_),
+                ElementType::I4,
+                ElementType::SzArray(_),
+            ],
+        ) => {
+            let alg = match resolve_crypto_hash_arg(ctx, require_arg(args, 0)?)? {
+                Ok(a) => a,
+                Err(outcome) => return Ok(outcome),
+            };
+            let CoreValue::ObjectRef(prk_ref) = require_arg(args, 1)? else {
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::ArgumentNullException,
+                    "Value cannot be null. (Parameter 'prk')",
+                ));
+            };
+            let output_len = require_arg(args, 2)?.expect_i32("HKDF.Expand outputLength")?;
+            if output_len <= 0 {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentOutOfRangeException,
+                ));
+            }
+            let prk = read_byte_array(ctx, prk_ref)?;
+            let info = match require_arg(args, 3)? {
+                CoreValue::Null => None,
+                CoreValue::ObjectRef(info_ref) => Some(read_byte_array(ctx, info_ref)?),
+                other => {
+                    return Err(ForgeError::runtime(
+                        509,
+                        format!("HKDF.Expand expected byte[] info, found {other}"),
+                    ));
+                }
+            };
+            match hkdf_expand(
+                alg,
+                &prk,
+                usize::try_from(output_len).unwrap_or(0),
+                info.as_deref(),
+            ) {
+                Ok(okm) => {
+                    let out_ref = alloc_byte_array(ctx, &okm, &roots)?;
+                    Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
+                        out_ref,
+                    ))))
+                }
+                Err(kind) => Ok(CoreLibOutcome::throw(kind)),
+            }
+        }
+        // Expand(HashAlgorithmName, ReadOnlySpan<byte> prk, Span<byte> output, ReadOnlySpan<byte> info) -> void
+        (
+            "Expand",
+            [
+                ElementType::ValueType(_),
+                ElementType::GenericInst { .. },
+                ElementType::GenericInst { .. },
+                ElementType::GenericInst { .. },
+            ],
+        ) => {
+            let alg = match resolve_crypto_hash_arg(ctx, require_arg(args, 0)?)? {
+                Ok(a) => a,
+                Err(outcome) => return Ok(outcome),
+            };
+            let prk = read_span_bytes(ctx, require_arg(args, 1)?)?;
+            let out_arg = require_arg(args, 2)?;
+            let out_len = span_length(ctx, out_arg)?;
+            let info = read_span_bytes(ctx, require_arg(args, 3)?)?;
+            match hkdf_expand(alg, &prk, out_len, Some(&info)) {
+                Ok(okm) => {
+                    write_span_bytes(ctx, out_arg, &okm)?;
+                    Ok(CoreLibOutcome::Returned(None))
+                }
+                Err(kind) => Ok(CoreLibOutcome::throw(kind)),
+            }
+        }
+        // DeriveKey(HashAlgorithmName, byte[] ikm, int outputLength, byte[]? salt = null, byte[]? info = null) -> byte[]
+        (
+            "DeriveKey",
+            [
+                ElementType::ValueType(_),
+                ElementType::SzArray(_),
+                ElementType::I4,
+                ElementType::SzArray(_),
+                ElementType::SzArray(_),
+            ],
+        ) => {
+            let alg = match resolve_crypto_hash_arg(ctx, require_arg(args, 0)?)? {
+                Ok(a) => a,
+                Err(outcome) => return Ok(outcome),
+            };
+            let CoreValue::ObjectRef(ikm_ref) = require_arg(args, 1)? else {
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::ArgumentNullException,
+                    "Value cannot be null. (Parameter 'ikm')",
+                ));
+            };
+            let output_len = require_arg(args, 2)?.expect_i32("HKDF.DeriveKey outputLength")?;
+            if output_len <= 0 {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentOutOfRangeException,
+                ));
+            }
+            let ikm = read_byte_array(ctx, ikm_ref)?;
+            let salt = match require_arg(args, 3)? {
+                CoreValue::Null => None,
+                CoreValue::ObjectRef(r) => Some(read_byte_array(ctx, r)?),
+                other => {
+                    return Err(ForgeError::runtime(
+                        509,
+                        format!("HKDF.DeriveKey expected byte[] salt, found {other}"),
+                    ));
+                }
+            };
+            let info = match require_arg(args, 4)? {
+                CoreValue::Null => None,
+                CoreValue::ObjectRef(r) => Some(read_byte_array(ctx, r)?),
+                other => {
+                    return Err(ForgeError::runtime(
+                        509,
+                        format!("HKDF.DeriveKey expected byte[] info, found {other}"),
+                    ));
+                }
+            };
+            match hkdf_derive_key(
+                alg,
+                &ikm,
+                usize::try_from(output_len).unwrap_or(0),
+                salt.as_deref(),
+                info.as_deref(),
+            ) {
+                Ok(okm) => {
+                    let out_ref = alloc_byte_array(ctx, &okm, &roots)?;
+                    Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
+                        out_ref,
+                    ))))
+                }
+                Err(kind) => Ok(CoreLibOutcome::throw(kind)),
+            }
+        }
+        // DeriveKey(HashAlgorithmName, ReadOnlySpan<byte> ikm, Span<byte> output, ReadOnlySpan<byte> salt, ReadOnlySpan<byte> info) -> void
+        (
+            "DeriveKey",
+            [
+                ElementType::ValueType(_),
+                ElementType::GenericInst { .. },
+                ElementType::GenericInst { .. },
+                ElementType::GenericInst { .. },
+                ElementType::GenericInst { .. },
+            ],
+        ) => {
+            let alg = match resolve_crypto_hash_arg(ctx, require_arg(args, 0)?)? {
+                Ok(a) => a,
+                Err(outcome) => return Ok(outcome),
+            };
+            let ikm = read_span_bytes(ctx, require_arg(args, 1)?)?;
+            let out_arg = require_arg(args, 2)?;
+            let out_len = span_length(ctx, out_arg)?;
+            let salt = read_span_bytes(ctx, require_arg(args, 3)?)?;
+            let info = read_span_bytes(ctx, require_arg(args, 4)?)?;
+            match hkdf_derive_key(alg, &ikm, out_len, Some(&salt), Some(&info)) {
+                Ok(okm) => {
+                    write_span_bytes(ctx, out_arg, &okm)?;
+                    Ok(CoreLibOutcome::Returned(None))
+                }
+                Err(kind) => Ok(CoreLibOutcome::throw(kind)),
+            }
+        }
+        _ => Ok(CoreLibOutcome::NotHandled),
+    }
 }
 
 pub(crate) fn dispatch_crypto_ops_static(

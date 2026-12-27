@@ -35,17 +35,17 @@ use forge_corelib::{
     dispatch_kvp_instance, dispatch_kvp_newobj, dispatch_linked_list_get_enumerator,
     dispatch_linked_list_method, dispatch_linked_list_newobj, dispatch_linked_list_node_method,
     dispatch_linked_list_node_newobj, dispatch_list_method, dispatch_list_newobj,
-    dispatch_memory_extensions_generic, dispatch_memory_extensions_static,
-    dispatch_memory_instance, dispatch_memory_newobj, dispatch_memory_static, dispatch_newobj,
-    dispatch_nullable_helper_generic, dispatch_nullable_instance, dispatch_nullable_newobj,
-    dispatch_nullable_static, dispatch_priority_queue_method, dispatch_priority_queue_newobj,
-    dispatch_queue_method, dispatch_queue_newobj, dispatch_range_instance,
-    dispatch_reflection_instance, dispatch_reflection_static,
-    dispatch_runtime_helpers_get_sub_array, dispatch_sorted_dict_method,
-    dispatch_sorted_dict_newobj, dispatch_sorted_set_method, dispatch_sorted_set_newobj,
-    dispatch_span_enumerator_instance, dispatch_span_instance, dispatch_span_newobj,
-    dispatch_span_static, dispatch_stack_method, dispatch_stack_newobj, dispatch_static_method,
-    dispatch_string_comparer_instance, dispatch_task_awaiter_instance,
+    dispatch_math_divrem_tuple, dispatch_memory_extensions_generic,
+    dispatch_memory_extensions_static, dispatch_memory_instance, dispatch_memory_newobj,
+    dispatch_memory_static, dispatch_newobj, dispatch_nullable_helper_generic,
+    dispatch_nullable_instance, dispatch_nullable_newobj, dispatch_nullable_static,
+    dispatch_priority_queue_method, dispatch_priority_queue_newobj, dispatch_queue_method,
+    dispatch_queue_newobj, dispatch_range_instance, dispatch_reflection_instance,
+    dispatch_reflection_static, dispatch_runtime_helpers_get_sub_array,
+    dispatch_sorted_dict_method, dispatch_sorted_dict_newobj, dispatch_sorted_set_method,
+    dispatch_sorted_set_newobj, dispatch_span_enumerator_instance, dispatch_span_instance,
+    dispatch_span_newobj, dispatch_span_static, dispatch_stack_method, dispatch_stack_newobj,
+    dispatch_static_method, dispatch_string_comparer_instance, dispatch_task_awaiter_instance,
     dispatch_task_generic_static, dispatch_task_of_t_instance, dispatch_value_task_of_t_ctor,
     dispatch_value_tuple2_instance, dispatch_value_tuple2_newobj, dispose_managed_stream_object,
     dispose_utf8_json_writer, dispose_zip_archive, find_concurrent_dict_key, format_boxed_value,
@@ -4655,6 +4655,25 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 let r = self.state.heap.alloc_guid([0u8; 16])?;
                 Ok(Some(Value::ObjectRef(r)))
             }
+            (
+                "System.Numerics",
+                "Complex",
+                "Zero" | "One" | "ImaginaryOne" | "NaN" | "Infinity",
+            ) => {
+                let (re, im) = match mr.name {
+                    "Zero" => (0.0_f64, 0.0_f64),
+                    "One" => (1.0_f64, 0.0_f64),
+                    "ImaginaryOne" => (0.0_f64, 1.0_f64),
+                    "NaN" => (f64::NAN, f64::NAN),
+                    _ => (f64::INFINITY, f64::INFINITY),
+                };
+                self.maybe_collect_garbage(call_stack, &[])?;
+                let r = self.state.heap.alloc_instance(
+                    TypeId::COMPLEX,
+                    vec![ManagedValue::from_f64(re), ManagedValue::from_f64(im)],
+                )?;
+                Ok(Some(Value::ObjectRef(r)))
+            }
             ("System.Diagnostics", "Stopwatch", "Frequency") => {
                 Ok(Some(Value::I64(STOPWATCH_FREQUENCY)))
             }
@@ -6439,6 +6458,12 @@ impl<'a, 'b> StepExec<'a, 'b> {
                             return self.throw_builtin(
                                 call_stack,
                                 BuiltInExceptionKind::IndexOutOfRangeException,
+                            );
+                        }
+                        Err(err) if err.code().number() == 548 => {
+                            return self.throw_builtin(
+                                call_stack,
+                                BuiltInExceptionKind::ArgumentException,
                             );
                         }
                         Err(err) => return Err(err),
@@ -10624,6 +10649,36 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 return Ok(());
             }
 
+            if type_ref.type_namespace == "System"
+                && type_ref.type_name == "Math"
+                && member_ref.name == "DivRem"
+                && sig.params.len() == 2
+                && matches!(
+                    sig.params.as_slice(),
+                    [ElementType::I4, ElementType::I4]
+                        | [ElementType::I8, ElementType::I8]
+                        | [ElementType::U4, ElementType::U4]
+                        | [ElementType::U8, ElementType::U8]
+                )
+            {
+                let elem_ty = sig.params[0].clone();
+                let vt_type_id = self
+                    .state
+                    .types
+                    .instantiate_generic_type_by_id_in_assemblies(
+                        TypeId::VALUE_TUPLE_2,
+                        vec![elem_ty.clone(), elem_ty],
+                        self.metadatas,
+                    )?;
+                let core_args = try_pop_core_args(call_stack, sig.params.len())?;
+                let outcome = self.run_corelib(call_stack, |ctx| {
+                    dispatch_math_divrem_tuple(ctx, vt_type_id, &sig, &core_args)
+                })?;
+                if self.apply_corelib_outcome(call_stack, outcome)? {
+                    return Ok(());
+                }
+            }
+
             let core_args = try_pop_core_args(call_stack, sig.params.len())?;
             let outcome = self.run_corelib(call_stack, |ctx| {
                 dispatch_static_method(
@@ -11986,6 +12041,17 @@ impl<'a, 'b> StepExec<'a, 'b> {
                         TypeId::BIG_INTEGER => {
                             let r = self.state.heap.alloc_bigint(0, Vec::new())?;
                             return Ok(Value::ObjectRef(r));
+                        }
+                        TypeId::COMPLEX
+                        | TypeId::VECTOR2
+                        | TypeId::VECTOR3
+                        | TypeId::VECTOR4
+                        | TypeId::MATRIX4X4
+                        | TypeId::QUATERNION
+                        | TypeId::HASH_ALGORITHM_NAME => {
+                            let fields = self.alloc_default_fields_for_type(type_id, depth + 1)?;
+                            let obj_ref = self.state.heap.alloc_instance(type_id, fields)?;
+                            return Ok(Value::ObjectRef(obj_ref));
                         }
                         TypeId::JSON_ELEMENT => {
                             let r = self.state.heap.alloc_json_element(None, 0)?;
@@ -15552,20 +15618,32 @@ impl<'a, 'b> StepExec<'a, 'b> {
                     let _ = self.apply_corelib_outcome(call_stack, outcome)?;
                     Ok(true)
                 }
-                HeapObject::Sha256 { .. } => {
-                    if let HeapObject::Sha256 { disposed } = self.state.heap.get_mut(recv_ref)? {
-                        *disposed = true;
+                HeapObject::Sha256 { .. }
+                | HeapObject::Sha384 { .. }
+                | HeapObject::Sha512 { .. } => {
+                    match self.state.heap.get_mut(recv_ref)? {
+                        HeapObject::Sha256 { disposed }
+                        | HeapObject::Sha384 { disposed }
+                        | HeapObject::Sha512 { disposed } => {
+                            *disposed = true;
+                        }
+                        _ => {}
                     }
                     Ok(true)
                 }
-                HeapObject::HmacSha256 { .. } => {
-                    if let HeapObject::HmacSha256 { key, disposed } =
-                        self.state.heap.get_mut(recv_ref)?
-                    {
-                        for b in key.iter_mut() {
-                            *b = 0;
+                HeapObject::HmacSha256 { .. }
+                | HeapObject::HmacSha384 { .. }
+                | HeapObject::HmacSha512 { .. } => {
+                    match self.state.heap.get_mut(recv_ref)? {
+                        HeapObject::HmacSha256 { key, disposed }
+                        | HeapObject::HmacSha384 { key, disposed }
+                        | HeapObject::HmacSha512 { key, disposed } => {
+                            for b in key.iter_mut() {
+                                *b = 0;
+                            }
+                            *disposed = true;
                         }
-                        *disposed = true;
+                        _ => {}
                     }
                     Ok(true)
                 }

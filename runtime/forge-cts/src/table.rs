@@ -1971,7 +1971,11 @@ impl TypeTable {
             | TypeId::KEYED_HASH_ALGORITHM
             | TypeId::HMAC
             | TypeId::SHA256
+            | TypeId::SHA384
+            | TypeId::SHA512
             | TypeId::HMAC_SHA256
+            | TypeId::HMAC_SHA384
+            | TypeId::HMAC_SHA512
             | TypeId::RANDOM_NUMBER_GENERATOR => target_def == TypeId::IDISPOSABLE,
             TypeId::JSON_ARRAY_ENUMERATOR | TypeId::JSON_OBJECT_ENUMERATOR => matches!(
                 target_def,
@@ -4437,6 +4441,226 @@ impl TypeTable {
                 Some(TypeId::ENUM),
                 FieldLayout::new(),
             ),
+            make_builtin(
+                TypeId::ARITHMETIC_EXCEPTION,
+                "System",
+                "ArithmeticException",
+                0x0000_0001,
+                Some(TypeId::SYSTEM_EXCEPTION),
+                exception_fields.clone(),
+            ),
+            make_builtin(
+                TypeId::COMPLEX,
+                "System.Numerics",
+                "Complex",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::from_fields(vec![
+                    FieldDescriptor {
+                        token: MetadataToken::NULL,
+                        owner_type_id: TypeId::COMPLEX,
+                        name: String::from("m_real"),
+                        flags: 0,
+                        is_static: false,
+                        slot_index: 0,
+                        field_type: ElementType::R8,
+                        default_value: ManagedValue::F64(0),
+                    },
+                    FieldDescriptor {
+                        token: MetadataToken::NULL,
+                        owner_type_id: TypeId::COMPLEX,
+                        name: String::from("m_imaginary"),
+                        flags: 0,
+                        is_static: false,
+                        slot_index: 1,
+                        field_type: ElementType::R8,
+                        default_value: ManagedValue::F64(0),
+                    },
+                ]),
+            ),
+            make_builtin(
+                TypeId::VECTOR2,
+                "System.Numerics",
+                "Vector2",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::from_fields(
+                    ["X", "Y"]
+                        .iter()
+                        .enumerate()
+                        .map(|(slot_index, name)| FieldDescriptor {
+                            token: MetadataToken::NULL,
+                            owner_type_id: TypeId::VECTOR2,
+                            name: (*name).to_owned(),
+                            flags: 0,
+                            is_static: false,
+                            slot_index,
+                            field_type: ElementType::R4,
+                            default_value: ManagedValue::F32(0),
+                        })
+                        .collect(),
+                ),
+            ),
+            make_builtin(
+                TypeId::VECTOR3,
+                "System.Numerics",
+                "Vector3",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::from_fields(
+                    ["X", "Y", "Z"]
+                        .iter()
+                        .enumerate()
+                        .map(|(slot_index, name)| FieldDescriptor {
+                            token: MetadataToken::NULL,
+                            owner_type_id: TypeId::VECTOR3,
+                            name: (*name).to_owned(),
+                            flags: 0,
+                            is_static: false,
+                            slot_index,
+                            field_type: ElementType::R4,
+                            default_value: ManagedValue::F32(0),
+                        })
+                        .collect(),
+                ),
+            ),
+            make_builtin(
+                TypeId::VECTOR4,
+                "System.Numerics",
+                "Vector4",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::from_fields(
+                    ["X", "Y", "Z", "W"]
+                        .iter()
+                        .enumerate()
+                        .map(|(slot_index, name)| FieldDescriptor {
+                            token: MetadataToken::NULL,
+                            owner_type_id: TypeId::VECTOR4,
+                            name: (*name).to_owned(),
+                            flags: 0,
+                            is_static: false,
+                            slot_index,
+                            field_type: ElementType::R4,
+                            default_value: ManagedValue::F32(0),
+                        })
+                        .collect(),
+                ),
+            ),
+            make_builtin(
+                TypeId::MATRIX4X4,
+                "System.Numerics",
+                "Matrix4x4",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::from_fields(
+                    [
+                        "M11", "M12", "M13", "M14", "M21", "M22", "M23", "M24", "M31", "M32",
+                        "M33", "M34", "M41", "M42", "M43", "M44",
+                    ]
+                    .iter()
+                    .enumerate()
+                    .map(|(slot_index, name)| FieldDescriptor {
+                        token: MetadataToken::NULL,
+                        owner_type_id: TypeId::MATRIX4X4,
+                        name: (*name).to_owned(),
+                        flags: 0,
+                        is_static: false,
+                        slot_index,
+                        field_type: ElementType::R4,
+                        default_value: ManagedValue::F32(0),
+                    })
+                    .collect(),
+                ),
+            ),
+            make_builtin(
+                TypeId::QUATERNION,
+                "System.Numerics",
+                "Quaternion",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::from_fields(
+                    ["X", "Y", "Z", "W"]
+                        .iter()
+                        .enumerate()
+                        .map(|(slot_index, name)| FieldDescriptor {
+                            token: MetadataToken::NULL,
+                            owner_type_id: TypeId::QUATERNION,
+                            name: (*name).to_owned(),
+                            flags: 0,
+                            is_static: false,
+                            slot_index,
+                            field_type: ElementType::R4,
+                            default_value: ManagedValue::F32(0),
+                        })
+                        .collect(),
+                ),
+            ),
+            make_builtin(
+                TypeId::SHA384,
+                "System.Security.Cryptography",
+                "SHA384",
+                0x0000_0081,
+                Some(TypeId::HASH_ALGORITHM),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::SHA512,
+                "System.Security.Cryptography",
+                "SHA512",
+                0x0000_0081,
+                Some(TypeId::HASH_ALGORITHM),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::HMAC_SHA384,
+                "System.Security.Cryptography",
+                "HMACSHA384",
+                0x0000_0001,
+                Some(TypeId::HMAC),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::HMAC_SHA512,
+                "System.Security.Cryptography",
+                "HMACSHA512",
+                0x0000_0001,
+                Some(TypeId::HMAC),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::HASH_ALGORITHM_NAME,
+                "System.Security.Cryptography",
+                "HashAlgorithmName",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::from_fields(vec![FieldDescriptor {
+                    token: MetadataToken::NULL,
+                    owner_type_id: TypeId::HASH_ALGORITHM_NAME,
+                    name: String::from("_name"),
+                    flags: 0,
+                    is_static: false,
+                    slot_index: 0,
+                    field_type: ElementType::String,
+                    default_value: ManagedValue::Null,
+                }]),
+            ),
+            make_builtin(
+                TypeId::RFC2898_DERIVE_BYTES,
+                "System.Security.Cryptography",
+                "Rfc2898DeriveBytes",
+                0x0000_0001,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::HKDF,
+                "System.Security.Cryptography",
+                "HKDF",
+                0x0000_0181,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
         ];
 
         for mut desc in builtins {
@@ -4813,6 +5037,22 @@ fn builtin_type_id_by_name(namespace: &str, name: &str) -> Option<TypeId> {
         }
         ("System", "Lazy`1") => Some(TypeId::LAZY_OF_T),
         ("System.Threading", "LazyThreadSafetyMode") => Some(TypeId::LAZY_THREAD_SAFETY_MODE),
+        ("System", "ArithmeticException") => Some(TypeId::ARITHMETIC_EXCEPTION),
+        ("System.Numerics", "Complex") => Some(TypeId::COMPLEX),
+        ("System.Numerics", "Vector2") => Some(TypeId::VECTOR2),
+        ("System.Numerics", "Vector3") => Some(TypeId::VECTOR3),
+        ("System.Numerics", "Vector4") => Some(TypeId::VECTOR4),
+        ("System.Numerics", "Matrix4x4") => Some(TypeId::MATRIX4X4),
+        ("System.Numerics", "Quaternion") => Some(TypeId::QUATERNION),
+        ("System.Security.Cryptography", "SHA384") => Some(TypeId::SHA384),
+        ("System.Security.Cryptography", "SHA512") => Some(TypeId::SHA512),
+        ("System.Security.Cryptography", "HMACSHA384") => Some(TypeId::HMAC_SHA384),
+        ("System.Security.Cryptography", "HMACSHA512") => Some(TypeId::HMAC_SHA512),
+        ("System.Security.Cryptography", "HashAlgorithmName") => Some(TypeId::HASH_ALGORITHM_NAME),
+        ("System.Security.Cryptography", "Rfc2898DeriveBytes") => {
+            Some(TypeId::RFC2898_DERIVE_BYTES)
+        }
+        ("System.Security.Cryptography", "HKDF") => Some(TypeId::HKDF),
         _ => None,
     }
 }

@@ -2745,6 +2745,24 @@ impl GcHeap {
         self.alloc(HeapObject::Sha256 { disposed: false })
     }
 
+    /// Allocates a managed `System.Security.Cryptography.SHA384` instance.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_sha384(&mut self) -> Result<GcRef> {
+        self.alloc(HeapObject::Sha384 { disposed: false })
+    }
+
+    /// Allocates a managed `System.Security.Cryptography.SHA512` instance.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_sha512(&mut self) -> Result<GcRef> {
+        self.alloc(HeapObject::Sha512 { disposed: false })
+    }
+
     /// Allocates a managed `System.Security.Cryptography.HMACSHA256` instance.
     ///
     /// # Errors
@@ -2752,6 +2770,30 @@ impl GcHeap {
     /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
     pub fn alloc_hmac_sha256(&mut self, key: Vec<u8>) -> Result<GcRef> {
         self.alloc(HeapObject::HmacSha256 {
+            key,
+            disposed: false,
+        })
+    }
+
+    /// Allocates a managed `System.Security.Cryptography.HMACSHA384` instance.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_hmac_sha384(&mut self, key: Vec<u8>) -> Result<GcRef> {
+        self.alloc(HeapObject::HmacSha384 {
+            key,
+            disposed: false,
+        })
+    }
+
+    /// Allocates a managed `System.Security.Cryptography.HMACSHA512` instance.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_hmac_sha512(&mut self, key: Vec<u8>) -> Result<GcRef> {
+        self.alloc(HeapObject::HmacSha512 {
             key,
             disposed: false,
         })
@@ -3935,7 +3977,11 @@ impl GcHeap {
             | HeapObject::BigInteger { .. }
             | HeapObject::JsonDocument { .. }
             | HeapObject::Sha256 { .. }
+            | HeapObject::Sha384 { .. }
+            | HeapObject::Sha512 { .. }
             | HeapObject::HmacSha256 { .. }
+            | HeapObject::HmacSha384 { .. }
+            | HeapObject::HmacSha512 { .. }
             | HeapObject::RandomNumberGenerator { .. }
             | HeapObject::Random { .. }
             | HeapObject::Uri { .. }

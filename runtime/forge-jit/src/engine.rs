@@ -1005,6 +1005,7 @@ impl CompiledModule {
         Ok((entry_addr, thunk_addr, raw_args))
     }
 
+    #[allow(clippy::too_many_lines)]
     fn finish_invocation(
         &self,
         raw_ret: Option<i64>,
@@ -1063,6 +1064,10 @@ impl CompiledModule {
                 JitFaultKind::IndexOutOfRange => Err(ForgeError::runtime(
                     542,
                     "System.IndexOutOfRangeException: array index out of bounds in JIT-compiled method",
+                )),
+                JitFaultKind::Argument => Err(ForgeError::runtime(
+                    548,
+                    "System.ArgumentException: invalid argument in JIT-compiled method",
                 )),
                 JitFaultKind::RuntimeError => {
                     if let Some(ctx_ref) = ctx

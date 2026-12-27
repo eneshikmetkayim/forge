@@ -5,8 +5,8 @@ use core::mem::offset_of;
 
 use forge_foundation::{ForgeError, Result};
 use forge_ir::{
-    BasicBlock, CondBranchKind, IrFunction, IrInst, IrModule, IrType, JitFaultKind, OptStats,
-    SafepointId, Terminator, ValueId,
+    BasicBlock, CondBranchKind, FloatRoundMode, IrFunction, IrInst, IrModule, IrType, JitFaultKind,
+    OptStats, SafepointId, Terminator, ValueId,
 };
 use forge_windows::{UnwindFunctionEntry, UnwindRegionSpec};
 
@@ -23,6 +23,8 @@ pub(crate) const TRAP_ARITHMETIC_OVERFLOW: u32 = JitFaultKind::ArithmeticOverflo
 pub(crate) const TRAP_NULL_REFERENCE: u32 = JitFaultKind::NullReference.as_u32();
 /// Runtime trap code stored into the module's trap slot on inline array bounds trap.
 pub(crate) const TRAP_INDEX_OUT_OF_RANGE: u32 = JitFaultKind::IndexOutOfRange.as_u32();
+/// Runtime trap code stored into the module's trap slot on invalid argument (`Math.Clamp` `min > max`).
+pub(crate) const TRAP_ARGUMENT: u32 = JitFaultKind::Argument.as_u32();
 /// Runtime trap code stored into the module's trap slot when a JIT runtime helper fails.
 pub(crate) const TRAP_HELPER_ERROR: u32 = JitFaultKind::RuntimeError.as_u32();
 
@@ -669,12 +671,14 @@ fn emit_function(
     let trap_overflow_label = asm.create_label();
     let trap_null_ref_label = asm.create_label();
     let trap_index_oob_label = asm.create_label();
+    let trap_argument_label = asm.create_label();
     let trap_null_or_oob_rdx_label = asm.create_label();
     let trap_helper_fault_label = asm.create_label();
     let mut needs_div_zero_stub = false;
     let mut needs_overflow_stub = false;
     let mut needs_null_ref_stub = false;
     let mut needs_index_oob_stub = false;
+    let mut needs_argument_stub = false;
     let mut needs_null_or_oob_rdx_stub = false;
     let mut needs_helper_fault_stub = false;
     let mut safepoint_entries = Vec::new();
@@ -957,6 +961,46 @@ fn emit_function(
                         Xmm::Xmm1,
                     )?;
                     emit_store_xmm_slot(asm, layout.value_disp(*dst)?, Xmm::Xmm0, *ty);
+                }
+                IrInst::FRound { dst, src, ty, mode } => {
+                    emit_load_xmm_slot(asm, Xmm::Xmm0, layout.value_disp(*src)?, *ty);
+                    emit_float_round(asm, *ty == IrType::F64, *mode, Xmm::Xmm0, Xmm::Xmm0)?;
+                    emit_store_xmm_slot(asm, layout.value_disp(*dst)?, Xmm::Xmm0, *ty);
+                }
+                IrInst::Clamp {
+                    dst,
+                    value,
+                    min,
+                    max,
+                    ty,
+                } => {
+                    needs_argument_stub = true;
+                    if ty.is_float() {
+                        let is_f64 = *ty == IrType::F64;
+                        let val_disp = layout.value_disp(*value)?;
+                        let min_disp = layout.value_disp(*min)?;
+                        let max_disp = layout.value_disp(*max)?;
+                        emit_clamp_float_with_loaders(
+                            asm,
+                            is_f64,
+                            trap_argument_label,
+                            |a, r| emit_load_xmm_slot(a, r, val_disp, *ty),
+                            |a, r| emit_load_xmm_slot(a, r, min_disp, *ty),
+                            |a, r| emit_load_xmm_slot(a, r, max_disp, *ty),
+                        )?;
+                        emit_store_xmm_slot(asm, layout.value_disp(*dst)?, Xmm::Xmm0, *ty);
+                    } else {
+                        emit_load_slot(asm, Reg::Rax, layout.value_disp(*value)?, *ty);
+                        emit_load_slot(asm, Reg::Rcx, layout.value_disp(*min)?, *ty);
+                        emit_load_slot(asm, Reg::Rdx, layout.value_disp(*max)?, *ty);
+                        emit_clamp_int_regs(asm, ty.is_64_bit(), Reg::Rax, trap_argument_label)?;
+                        asm.mov_mr64(Reg::Rbp, layout.value_disp(*dst)?, Reg::Rax);
+                    }
+                }
+                IrInst::Sign { dst, src, src_ty } => {
+                    emit_load_slot(asm, Reg::Rdx, layout.value_disp(*src)?, *src_ty);
+                    emit_int_sign(asm, Reg::Rax, Reg::Rdx, src_ty.is_64_bit());
+                    asm.mov_mr64(Reg::Rbp, layout.value_disp(*dst)?, Reg::Rax);
                 }
                 IrInst::Not { dst, src, ty } => {
                     emit_load_slot(asm, Reg::Rax, layout.value_disp(*src)?, *ty);
@@ -2104,6 +2148,15 @@ fn emit_function(
         asm.xor_rr32(Reg::Rax, Reg::Rax);
         asm.jmp(epilogue_label);
     }
+    if needs_argument_stub {
+        asm.bind_label(trap_argument_label)?;
+        if trap_slot_addr != 0 {
+            asm.mov_ri64(Reg::Rcx, (trap_slot_addr as u64).cast_signed());
+            asm.mov_mi32(Reg::Rcx, 0, TRAP_ARGUMENT.cast_signed());
+        }
+        asm.xor_rr32(Reg::Rax, Reg::Rax);
+        asm.jmp(epilogue_label);
+    }
     if needs_div_zero_stub {
         asm.bind_label(trap_div_zero_label)?;
         if trap_slot_addr != 0 {
@@ -2296,6 +2349,9 @@ const fn inst_dst(inst: &IrInst) -> Option<ValueId> {
         | IrInst::FAbs { dst, .. }
         | IrInst::FMin { dst, .. }
         | IrInst::FMax { dst, .. }
+        | IrInst::FRound { dst, .. }
+        | IrInst::Clamp { dst, .. }
+        | IrInst::Sign { dst, .. }
         | IrInst::And { dst, .. }
         | IrInst::Or { dst, .. }
         | IrInst::Xor { dst, .. }
@@ -2408,9 +2464,18 @@ fn visit_inst_uses(inst: &IrInst, mut f: impl FnMut(ValueId)) {
             f(*lhs);
             f(*rhs);
         }
+        IrInst::Clamp {
+            value, min, max, ..
+        } => {
+            f(*value);
+            f(*min);
+            f(*max);
+        }
         IrInst::Neg { src, .. }
         | IrInst::Sqrt { src, .. }
         | IrInst::FAbs { src, .. }
+        | IrInst::FRound { src, .. }
+        | IrInst::Sign { src, .. }
         | IrInst::Not { src, .. }
         | IrInst::PopCount { src, .. }
         | IrInst::LeadingZeroCount { src, .. }
@@ -2874,6 +2939,272 @@ pub(crate) fn emit_float_minmax(
 
     asm.bind_label(done)?;
     Ok(())
+}
+
+/// Emits pure-SSE2 bit-exact IEEE-754 `Math.Floor` / `Math.Ceiling` / `Math.Truncate`
+/// (`double` and `MathF` `float`), preserving exact `-0.0`, `±Infinity`, `NaN` bit patterns,
+/// and exact integer values (`|x| >= 2^52` for `f64`, `|x| >= 2^23` for `f32`) without
+/// requiring SSE4.1 `roundsd`/`roundss`.
+///
+/// Uses only reserved scratch registers (`RAX`, `RCX`, `RDX`, `Xmm0`, `Xmm1`).
+#[allow(clippy::too_many_lines)]
+pub(crate) fn emit_float_round(
+    asm: &mut Assembler,
+    is_f64: bool,
+    mode: FloatRoundMode,
+    dst: Xmm,
+    src: Xmm,
+) -> Result<()> {
+    let done = asm.create_label();
+    if is_f64 {
+        if src != Xmm::Xmm0 {
+            asm.movsd_rr(Xmm::Xmm0, src);
+        }
+        asm.movq_gpr_xmm(Reg::Rax, Xmm::Xmm0);
+        asm.mov_ri64(Reg::Rcx, 0x7FFF_FFFF_FFFF_FFFF_u64.cast_signed());
+        asm.mov_rr64(Reg::Rdx, Reg::Rax);
+        asm.and_rr64(Reg::Rdx, Reg::Rcx);
+        asm.test_rr64(Reg::Rdx, Reg::Rdx);
+        asm.jcc(Cond::E, done);
+        asm.mov_ri64(Reg::Rcx, 0x4330_0000_0000_0000_u64.cast_signed());
+        asm.cmp_rr64(Reg::Rdx, Reg::Rcx);
+        asm.jcc(Cond::Ae, done);
+
+        asm.cvttsd2si_64(Reg::Rdx, Xmm::Xmm0);
+        asm.cvtsi2sd_64(Xmm::Xmm1, Reg::Rdx);
+        match mode {
+            FloatRoundMode::Truncate => {
+                asm.movsd_rr(Xmm::Xmm0, Xmm::Xmm1);
+                asm.test_rr64(Reg::Rdx, Reg::Rdx);
+                asm.jcc(Cond::Ne, done);
+                asm.test_rr64(Reg::Rax, Reg::Rax);
+                asm.jcc(Cond::Ge, done);
+                asm.mov_ri64(Reg::Rcx, i64::MIN);
+                asm.movq_xmm_gpr(Xmm::Xmm0, Reg::Rcx);
+            }
+            FloatRoundMode::Floor => {
+                let store = asm.create_label();
+                asm.ucomisd(Xmm::Xmm1, Xmm::Xmm0);
+                asm.jcc(Cond::Be, store);
+                asm.sub_ri64(Reg::Rdx, 1);
+                asm.cvtsi2sd_64(Xmm::Xmm1, Reg::Rdx);
+                asm.bind_label(store)?;
+                asm.movsd_rr(Xmm::Xmm0, Xmm::Xmm1);
+            }
+            FloatRoundMode::Ceiling => {
+                let check_neg_zero = asm.create_label();
+                asm.ucomisd(Xmm::Xmm1, Xmm::Xmm0);
+                asm.jcc(Cond::Ae, check_neg_zero);
+                asm.add_ri64(Reg::Rdx, 1);
+                asm.cvtsi2sd_64(Xmm::Xmm1, Reg::Rdx);
+                asm.movsd_rr(Xmm::Xmm0, Xmm::Xmm1);
+                asm.jmp(done);
+
+                asm.bind_label(check_neg_zero)?;
+                asm.movsd_rr(Xmm::Xmm0, Xmm::Xmm1);
+                asm.test_rr64(Reg::Rdx, Reg::Rdx);
+                asm.jcc(Cond::Ne, done);
+                asm.test_rr64(Reg::Rax, Reg::Rax);
+                asm.jcc(Cond::Ge, done);
+                asm.mov_ri64(Reg::Rcx, i64::MIN);
+                asm.movq_xmm_gpr(Xmm::Xmm0, Reg::Rcx);
+            }
+        }
+        asm.bind_label(done)?;
+        if dst != Xmm::Xmm0 {
+            asm.movsd_rr(dst, Xmm::Xmm0);
+        }
+    } else {
+        if src != Xmm::Xmm0 {
+            asm.movss_rr(Xmm::Xmm0, src);
+        }
+        asm.movd_gpr_xmm(Reg::Rax, Xmm::Xmm0);
+        asm.mov_rr32(Reg::Rdx, Reg::Rax);
+        asm.and_ri32(Reg::Rdx, i32::MAX);
+        asm.test_rr32(Reg::Rdx, Reg::Rdx);
+        asm.jcc(Cond::E, done);
+        asm.cmp_ri32(Reg::Rdx, 0x4B00_0000);
+        asm.jcc(Cond::Ae, done);
+
+        asm.cvttss2si_32(Reg::Rdx, Xmm::Xmm0);
+        asm.cvtsi2ss_32(Xmm::Xmm1, Reg::Rdx);
+        match mode {
+            FloatRoundMode::Truncate => {
+                asm.movss_rr(Xmm::Xmm0, Xmm::Xmm1);
+                asm.test_rr32(Reg::Rdx, Reg::Rdx);
+                asm.jcc(Cond::Ne, done);
+                asm.test_rr32(Reg::Rax, Reg::Rax);
+                asm.jcc(Cond::Ge, done);
+                asm.mov_ri32(Reg::Rcx, i32::MIN);
+                asm.movd_xmm_gpr(Xmm::Xmm0, Reg::Rcx);
+            }
+            FloatRoundMode::Floor => {
+                let store = asm.create_label();
+                asm.ucomiss(Xmm::Xmm1, Xmm::Xmm0);
+                asm.jcc(Cond::Be, store);
+                asm.sub_ri32(Reg::Rdx, 1);
+                asm.cvtsi2ss_32(Xmm::Xmm1, Reg::Rdx);
+                asm.bind_label(store)?;
+                asm.movss_rr(Xmm::Xmm0, Xmm::Xmm1);
+            }
+            FloatRoundMode::Ceiling => {
+                let check_neg_zero = asm.create_label();
+                asm.ucomiss(Xmm::Xmm1, Xmm::Xmm0);
+                asm.jcc(Cond::Ae, check_neg_zero);
+                asm.add_ri32(Reg::Rdx, 1);
+                asm.cvtsi2ss_32(Xmm::Xmm1, Reg::Rdx);
+                asm.movss_rr(Xmm::Xmm0, Xmm::Xmm1);
+                asm.jmp(done);
+
+                asm.bind_label(check_neg_zero)?;
+                asm.movss_rr(Xmm::Xmm0, Xmm::Xmm1);
+                asm.test_rr32(Reg::Rdx, Reg::Rdx);
+                asm.jcc(Cond::Ne, done);
+                asm.test_rr32(Reg::Rax, Reg::Rax);
+                asm.jcc(Cond::Ge, done);
+                asm.mov_ri32(Reg::Rcx, i32::MIN);
+                asm.movd_xmm_gpr(Xmm::Xmm0, Reg::Rcx);
+            }
+        }
+        asm.bind_label(done)?;
+        if dst != Xmm::Xmm0 {
+            asm.movss_rr(dst, Xmm::Xmm0);
+        }
+    }
+    Ok(())
+}
+
+/// Emits signed integer `Math.Clamp(value, min, max)` assuming `RAX = value`, `RCX = min`,
+/// `RDX = max`, trapping to `trap_argument_label` (`ArgumentException`) if `min > max`,
+/// and writing the clamped result into `dst`.
+pub(crate) fn emit_clamp_int_regs(
+    asm: &mut Assembler,
+    is_i64: bool,
+    dst: Reg,
+    trap_argument_label: Label,
+) -> Result<()> {
+    let check_max = asm.create_label();
+    let done = asm.create_label();
+    if is_i64 {
+        asm.cmp_rr64(Reg::Rcx, Reg::Rdx);
+    } else {
+        asm.cmp_rr32(Reg::Rcx, Reg::Rdx);
+    }
+    asm.jcc(Cond::G, trap_argument_label);
+
+    if is_i64 {
+        asm.cmp_rr64(Reg::Rax, Reg::Rcx);
+    } else {
+        asm.cmp_rr32(Reg::Rax, Reg::Rcx);
+    }
+    asm.jcc(Cond::Ge, check_max);
+    if is_i64 {
+        asm.mov_rr64(Reg::Rax, Reg::Rcx);
+    } else {
+        asm.mov_rr32(Reg::Rax, Reg::Rcx);
+    }
+    asm.jmp(done);
+
+    asm.bind_label(check_max)?;
+    if is_i64 {
+        asm.cmp_rr64(Reg::Rax, Reg::Rdx);
+    } else {
+        asm.cmp_rr32(Reg::Rax, Reg::Rdx);
+    }
+    asm.jcc(Cond::Le, done);
+    if is_i64 {
+        asm.mov_rr64(Reg::Rax, Reg::Rdx);
+    } else {
+        asm.mov_rr32(Reg::Rax, Reg::Rdx);
+    }
+
+    asm.bind_label(done)?;
+    if dst != Reg::Rax {
+        if is_i64 {
+            asm.mov_rr64(dst, Reg::Rax);
+        } else {
+            asm.mov_rr32(dst, Reg::Rax);
+        }
+    }
+    Ok(())
+}
+
+/// Emits IEEE-754 `Math.Clamp(value, min, max)` (`float` / `double`) using only reserved
+/// scratch XMM registers `Xmm0` and `Xmm1`, writing the result into `Xmm0` and trapping to
+/// `trap_argument_label` (`ArgumentException`) if `min > max`.
+///
+/// Matches `.NET 10` bit-for-bit on `NaN`, `-0.0`, `+0.0`, and `±Infinity`.
+pub(crate) fn emit_clamp_float_with_loaders(
+    asm: &mut Assembler,
+    is_f64: bool,
+    trap_argument_label: Label,
+    mut load_value: impl FnMut(&mut Assembler, Xmm),
+    mut load_min: impl FnMut(&mut Assembler, Xmm),
+    mut load_max: impl FnMut(&mut Assembler, Xmm),
+) -> Result<()> {
+    let use_max = asm.create_label();
+    let done = asm.create_label();
+
+    // 1. Validate !(min > max)
+    load_min(asm, Xmm::Xmm0);
+    load_max(asm, Xmm::Xmm1);
+    if is_f64 {
+        asm.ucomisd(Xmm::Xmm0, Xmm::Xmm1);
+    } else {
+        asm.ucomiss(Xmm::Xmm0, Xmm::Xmm1);
+    }
+    asm.jcc(Cond::A, trap_argument_label);
+
+    // 2. If value < min (i.e. min > value and neither is NaN), Xmm0 already holds min!
+    load_value(asm, Xmm::Xmm1);
+    if is_f64 {
+        asm.ucomisd(Xmm::Xmm0, Xmm::Xmm1);
+    } else {
+        asm.ucomiss(Xmm::Xmm0, Xmm::Xmm1);
+    }
+    asm.jcc(Cond::A, done);
+
+    // Otherwise Xmm0 = value
+    if is_f64 {
+        asm.movsd_rr(Xmm::Xmm0, Xmm::Xmm1);
+    } else {
+        asm.movss_rr(Xmm::Xmm0, Xmm::Xmm1);
+    }
+
+    // 3. If value > max (and neither is NaN), Xmm0 = max
+    load_max(asm, Xmm::Xmm1);
+    if is_f64 {
+        asm.ucomisd(Xmm::Xmm0, Xmm::Xmm1);
+    } else {
+        asm.ucomiss(Xmm::Xmm0, Xmm::Xmm1);
+    }
+    asm.jcc(Cond::A, use_max);
+    asm.jmp(done);
+
+    asm.bind_label(use_max)?;
+    if is_f64 {
+        asm.movsd_rr(Xmm::Xmm0, Xmm::Xmm1);
+    } else {
+        asm.movss_rr(Xmm::Xmm0, Xmm::Xmm1);
+    }
+
+    asm.bind_label(done)?;
+    Ok(())
+}
+
+/// Emits branchless signed integer `Math.Sign` (`int` or `long`), producing `-1`, `0`, or
+/// `+1` in `dst` using reserved scratch `RAX` and `RCX`.
+pub(crate) fn emit_int_sign(asm: &mut Assembler, dst: Reg, src: Reg, is_i64: bool) {
+    if is_i64 {
+        asm.test_rr64(src, src);
+    } else {
+        asm.test_rr32(src, src);
+    }
+    asm.setcc(Cond::G, Reg::Rax);
+    asm.setcc(Cond::L, Reg::Rcx);
+    asm.movzx_r32_r8(dst, Reg::Rax);
+    asm.movzx_r32_r8(Reg::Rcx, Reg::Rcx);
+    asm.sub_rr32(dst, Reg::Rcx);
 }
 
 pub(crate) fn emit_float_to_i32(asm: &mut Assembler, dst: Reg, src: Xmm, is_f64: bool) {

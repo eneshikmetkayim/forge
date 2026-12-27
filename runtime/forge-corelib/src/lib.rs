@@ -70,6 +70,7 @@ mod memory;
 mod monitor;
 mod net;
 mod nullable;
+mod numerics;
 mod object;
 mod reflection;
 mod regex;
@@ -116,7 +117,10 @@ pub use compression::{
     crc32, deflate_raw, dispatch_compression_stream_newobj, gzip_compress, gzip_decompress,
     inflate_raw,
 };
-pub use crypto::{fixed_time_equals, hmac_sha256, sha256};
+pub use crypto::{
+    CryptoHashKind, fixed_time_equals, hkdf_derive_key, hkdf_expand, hkdf_extract, hmac_sha256,
+    hmac_sha384, hmac_sha512, pbkdf2, sha256, sha384, sha512,
+};
 pub use datetime::{
     MAX_DATETIME_TICKS, MIN_DATETIME_TICKS, UNIX_EPOCH_TICKS, format_datetime, format_timespan,
 };
@@ -147,6 +151,7 @@ pub use interpolated::{
     apply_alignment, dispatch_interpolated_append_generic, format_value_with_spec,
 };
 pub use json::{dispatch_json_deserialize, dispatch_json_serialize, dispose_utf8_json_writer};
+pub use math::dispatch_math_divrem_tuple;
 pub use memory::{
     dispatch_array_pool_instance, dispatch_array_segment_instance, dispatch_array_segment_newobj,
     dispatch_array_segment_static, dispatch_memory_instance, dispatch_memory_newobj,
@@ -156,6 +161,7 @@ pub use nullable::{
     dispatch_equality_comparer, dispatch_nullable_helper_generic, dispatch_nullable_instance,
     dispatch_nullable_newobj, dispatch_nullable_static, is_null_nullable,
 };
+pub use numerics::{ForgeComplex, ForgeMat4, ForgeQuat, ForgeVec2, ForgeVec3, ForgeVec4};
 pub use object::{
     default_object_to_string, format_boxed_value, managed_value_hash_code, managed_values_equal,
     managed_values_equal_with_types,
@@ -850,8 +856,23 @@ pub fn dispatch_newobj(
             task::dispatch_parallel_options_ctor(ctx, sig, args)
         }
         ("System.Numerics", "BigInteger") => bigint::dispatch_ctor(ctx, sig, args),
+        ("System.Numerics", "Complex") => numerics::dispatch_complex_ctor(ctx, sig, args),
+        ("System.Numerics", "Vector2") => numerics::dispatch_vec2_ctor(ctx, sig, args),
+        ("System.Numerics", "Vector3") => numerics::dispatch_vec3_ctor(ctx, sig, args),
+        ("System.Numerics", "Vector4") => numerics::dispatch_vec4_ctor(ctx, sig, args),
+        ("System.Numerics", "Matrix4x4") => numerics::dispatch_mat4_ctor(ctx, sig, args),
+        ("System.Numerics", "Quaternion") => numerics::dispatch_quat_ctor(ctx, sig, args),
         ("System.Security.Cryptography", "HMACSHA256") => {
             crypto::dispatch_hmac_sha256_ctor(ctx, sig, args)
+        }
+        ("System.Security.Cryptography", "HMACSHA384") => {
+            crypto::dispatch_hmac_sha384_ctor(ctx, sig, args)
+        }
+        ("System.Security.Cryptography", "HMACSHA512") => {
+            crypto::dispatch_hmac_sha512_ctor(ctx, sig, args)
+        }
+        ("System.Security.Cryptography", "HashAlgorithmName") => {
+            crypto::dispatch_hash_algorithm_name_ctor(ctx, sig, args)
         }
         ("System", "Random") => crypto::dispatch_random_ctor(ctx, sig, args),
         ("System.IO.Compression", "GZipStream") => dispatch_compression_stream_newobj(
@@ -1051,7 +1072,11 @@ pub fn dispatch_instance_method(
                     if matches!(
                         ctx.heap.get(r)?,
                         forge_gc::HeapObject::Sha256 { .. }
+                            | forge_gc::HeapObject::Sha384 { .. }
+                            | forge_gc::HeapObject::Sha512 { .. }
                             | forge_gc::HeapObject::HmacSha256 { .. }
+                            | forge_gc::HeapObject::HmacSha384 { .. }
+                            | forge_gc::HeapObject::HmacSha512 { .. }
                             | forge_gc::HeapObject::RandomNumberGenerator { .. }
                     ) =>
                 {
@@ -1135,6 +1160,24 @@ pub fn dispatch_instance_method(
         ("System.Numerics", "BigInteger") => {
             bigint::dispatch_instance(ctx, method_name, sig, receiver, args)
         }
+        ("System.Numerics", "Complex") => {
+            numerics::dispatch_complex_instance(ctx, method_name, sig, receiver, args)
+        }
+        ("System.Numerics", "Vector2") => {
+            numerics::dispatch_vec2_instance(ctx, method_name, sig, receiver, args)
+        }
+        ("System.Numerics", "Vector3") => {
+            numerics::dispatch_vec3_instance(ctx, method_name, sig, receiver, args)
+        }
+        ("System.Numerics", "Vector4") => {
+            numerics::dispatch_vec4_instance(ctx, method_name, sig, receiver, args)
+        }
+        ("System.Numerics", "Matrix4x4") => {
+            numerics::dispatch_mat4_instance(ctx, method_name, sig, receiver, args)
+        }
+        ("System.Numerics", "Quaternion") => {
+            numerics::dispatch_quat_instance(ctx, method_name, sig, receiver, args)
+        }
         ("System.Text.Json", "JsonDocument") => {
             json::dispatch_json_document_instance(ctx, method_name, sig, receiver, args)
         }
@@ -1173,8 +1216,12 @@ pub fn dispatch_instance_method(
         }
         (
             "System.Security.Cryptography",
-            "SHA256" | "HMACSHA256" | "HMAC" | "KeyedHashAlgorithm" | "HashAlgorithm",
+            "SHA256" | "SHA384" | "SHA512" | "HMACSHA256" | "HMACSHA384" | "HMACSHA512" | "HMAC"
+            | "KeyedHashAlgorithm" | "HashAlgorithm",
         ) => crypto::dispatch_hash_algorithm_instance(ctx, method_name, sig, receiver, args),
+        ("System.Security.Cryptography", "HashAlgorithmName") => {
+            crypto::dispatch_hash_algorithm_name_instance(ctx, method_name, sig, receiver, args)
+        }
         ("System.Security.Cryptography", "RandomNumberGenerator") => {
             crypto::dispatch_rng_instance(ctx, method_name, sig, receiver, args)
         }
@@ -1399,6 +1446,24 @@ pub fn dispatch_static_method(
             regex::dispatch_match_static(ctx, method_name, sig)
         }
         ("System.Numerics", "BigInteger") => bigint::dispatch_static(ctx, method_name, sig, args),
+        ("System.Numerics", "Complex") => {
+            numerics::dispatch_complex_static(ctx, method_name, sig, args)
+        }
+        ("System.Numerics", "Vector2") => {
+            numerics::dispatch_vec2_static(ctx, method_name, sig, args)
+        }
+        ("System.Numerics", "Vector3") => {
+            numerics::dispatch_vec3_static(ctx, method_name, sig, args)
+        }
+        ("System.Numerics", "Vector4") => {
+            numerics::dispatch_vec4_static(ctx, method_name, sig, args)
+        }
+        ("System.Numerics", "Matrix4x4") => {
+            numerics::dispatch_mat4_static(ctx, method_name, sig, args)
+        }
+        ("System.Numerics", "Quaternion") => {
+            numerics::dispatch_quat_static(ctx, method_name, sig, args)
+        }
         ("System.Numerics", "BitOperations") => bitops::dispatch_static(method_name, sig, args),
         ("System.Text.Json", "JsonDocument") => {
             json::dispatch_json_document_static(ctx, method_name, sig, args)
@@ -1419,8 +1484,29 @@ pub fn dispatch_static_method(
         ("System.Security.Cryptography", "SHA256") => {
             crypto::dispatch_sha256_static(ctx, method_name, sig, args)
         }
+        ("System.Security.Cryptography", "SHA384") => {
+            crypto::dispatch_sha384_static(ctx, method_name, sig, args)
+        }
+        ("System.Security.Cryptography", "SHA512") => {
+            crypto::dispatch_sha512_static(ctx, method_name, sig, args)
+        }
         ("System.Security.Cryptography", "HMACSHA256") => {
             crypto::dispatch_hmac_sha256_static(ctx, method_name, sig, args)
+        }
+        ("System.Security.Cryptography", "HMACSHA384") => {
+            crypto::dispatch_hmac_sha384_static(ctx, method_name, sig, args)
+        }
+        ("System.Security.Cryptography", "HMACSHA512") => {
+            crypto::dispatch_hmac_sha512_static(ctx, method_name, sig, args)
+        }
+        ("System.Security.Cryptography", "HashAlgorithmName") => {
+            crypto::dispatch_hash_algorithm_name_static(ctx, method_name, sig, args)
+        }
+        ("System.Security.Cryptography", "Rfc2898DeriveBytes") => {
+            crypto::dispatch_rfc2898_static(ctx, method_name, sig, args)
+        }
+        ("System.Security.Cryptography", "HKDF") => {
+            crypto::dispatch_hkdf_static(ctx, method_name, sig, args)
         }
         ("System.Security.Cryptography", "CryptographicOperations") => {
             crypto::dispatch_crypto_ops_static(ctx, method_name, sig, args)

@@ -1,9 +1,33 @@
 //! Typed SSA/CFG intermediate representation data structures and structural validator.
 
+use core::fmt;
+
 use forge_foundation::{ForgeError, Result};
 use forge_metadata::MetadataToken;
 
 use crate::types::{BlockId, IrType, SafepointId, SafepointMetadata, ValueId};
+
+/// Rounding direction for IEEE-754 floating-point rounding intrinsics (`Math.Floor`,
+/// `Math.Ceiling`, `Math.Truncate`, and `MathF.*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FloatRoundMode {
+    /// Round toward negative infinity (`Math.Floor` / `MathF.Floor`).
+    Floor,
+    /// Round toward positive infinity (`Math.Ceiling` / `MathF.Ceiling`).
+    Ceiling,
+    /// Round toward zero (`Math.Truncate` / `MathF.Truncate`).
+    Truncate,
+}
+
+impl fmt::Display for FloatRoundMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Floor => f.write_str("floor"),
+            Self::Ceiling => f.write_str("ceil"),
+            Self::Truncate => f.write_str("trunc"),
+        }
+    }
+}
 
 /// Element classification for fast-path inline bounds-checked native array access
 /// (`ResolveArrayDataPtr` / `ResolveArrayLen` / `FastLoadArrayElem*` / `FastStoreArrayElem*`).
@@ -276,6 +300,43 @@ pub enum IrInst {
         rhs: ValueId,
         /// Floating-point operand and result type (`F32` or `F64`).
         ty: IrType,
+    },
+    /// IEEE-754 scalar rounding (`System.Math::Floor`/`Ceiling`/`Truncate`,
+    /// `System.MathF::Floor`/`Ceiling`/`Truncate`) lowered via bit-exact pure SSE2 x64 code.
+    FRound {
+        /// Destination `F32` or `F64` SSA value.
+        dst: ValueId,
+        /// Source operand.
+        src: ValueId,
+        /// Floating-point operand and result type (`F32` or `F64`).
+        ty: IrType,
+        /// Rounding mode (`Floor`, `Ceiling`, or `Truncate`).
+        mode: FloatRoundMode,
+    },
+    /// Clamps `value` to `[min, max]` (`System.Math::Clamp` for `int`, `long`, `float`, `double`),
+    /// trapping [`JitFaultKind::Argument`](crate::JitFaultKind::Argument) (`System.ArgumentException`)
+    /// when `min > max`.
+    Clamp {
+        /// Destination SSA value (`ty`).
+        dst: ValueId,
+        /// Input value to clamp.
+        value: ValueId,
+        /// Lower inclusive bound.
+        min: ValueId,
+        /// Upper inclusive bound.
+        max: ValueId,
+        /// Operand and result type (`I32`, `I64`, `F32`, or `F64`).
+        ty: IrType,
+    },
+    /// Integer signum (`System.Math::Sign(int)` / `System.Math::Sign(long)`), producing
+    /// `-1`, `0`, or `+1` as `I32`.
+    Sign {
+        /// Destination `I32` SSA value (`-1`, `0`, or `1`).
+        dst: ValueId,
+        /// Source integer operand (`src_ty`).
+        src: ValueId,
+        /// Source operand width (`I32` or `I64`).
+        src_ty: IrType,
     },
     /// Bitwise AND (`and`).
     And {
@@ -1450,7 +1511,8 @@ impl IrFunction {
                     IrInst::PopCount { dst, src, src_ty }
                     | IrInst::LeadingZeroCount { dst, src, src_ty }
                     | IrInst::TrailingZeroCount { dst, src, src_ty }
-                    | IrInst::BitLog2 { dst, src, src_ty } => {
+                    | IrInst::BitLog2 { dst, src, src_ty }
+                    | IrInst::Sign { dst, src, src_ty } => {
                         check_val(*dst, "bitop_dst")?;
                         check_val(*src, "bitop_src")?;
                         if !src_ty.is_int()
@@ -1556,7 +1618,9 @@ impl IrFunction {
                             ));
                         }
                     }
-                    IrInst::Sqrt { dst, src, ty } | IrInst::FAbs { dst, src, ty } => {
+                    IrInst::Sqrt { dst, src, ty }
+                    | IrInst::FAbs { dst, src, ty }
+                    | IrInst::FRound { dst, src, ty, .. } => {
                         check_val(*dst, "float_unary_dst")?;
                         check_val(*src, "float_unary_src")?;
                         if !ty.is_float()
@@ -1585,6 +1649,32 @@ impl IrFunction {
                                 701,
                                 format!(
                                     "IR function `{}` float min/max op requires matching F32/F64 types",
+                                    self.name
+                                ),
+                            ));
+                        }
+                    }
+                    IrInst::Clamp {
+                        dst,
+                        value,
+                        min,
+                        max,
+                        ty,
+                    } => {
+                        check_val(*dst, "clamp_dst")?;
+                        check_val(*value, "clamp_value")?;
+                        check_val(*min, "clamp_min")?;
+                        check_val(*max, "clamp_max")?;
+                        if ty.is_gc_ref()
+                            || self.value_types[dst.0 as usize] != *ty
+                            || self.value_types[value.0 as usize] != *ty
+                            || self.value_types[min.0 as usize] != *ty
+                            || self.value_types[max.0 as usize] != *ty
+                        {
+                            return Err(ForgeError::runtime(
+                                701,
+                                format!(
+                                    "IR function `{}` clamp op requires matching numeric types",
                                     self.name
                                 ),
                             ));

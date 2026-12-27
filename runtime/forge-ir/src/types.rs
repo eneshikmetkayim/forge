@@ -207,6 +207,8 @@ pub enum JitFaultKind {
     NegativeArrayLength = 5,
     /// Unrecoverable runtime helper error (e.g., OOM, missing context, invalid handle).
     RuntimeError = 6,
+    /// Guarded invalid argument trap (e.g., `Math.Clamp` with `min > max`, `System.ArgumentException`).
+    Argument = 7,
 }
 
 impl JitFaultKind {
@@ -224,6 +226,7 @@ impl JitFaultKind {
             3 => Self::NullReference,
             4 => Self::IndexOutOfRange,
             5 => Self::NegativeArrayLength,
+            7 => Self::Argument,
             _ => Self::RuntimeError,
         }
     }
@@ -242,6 +245,7 @@ impl JitFaultKind {
                 | Self::NullReference
                 | Self::IndexOutOfRange
                 | Self::NegativeArrayLength
+                | Self::Argument
         )
     }
 
@@ -254,6 +258,7 @@ impl JitFaultKind {
             Self::ArithmeticOverflow | Self::NegativeArrayLength => Some(523),
             Self::NullReference => Some(540),
             Self::IndexOutOfRange => Some(542),
+            Self::Argument => Some(548),
             Self::RuntimeError => Some(787),
         }
     }
@@ -268,6 +273,7 @@ impl fmt::Display for JitFaultKind {
             Self::NullReference => f.write_str("NullReference"),
             Self::IndexOutOfRange => f.write_str("IndexOutOfRange"),
             Self::NegativeArrayLength => f.write_str("NegativeArrayLength"),
+            Self::Argument => f.write_str("Argument"),
             Self::RuntimeError => f.write_str("RuntimeError"),
         }
     }

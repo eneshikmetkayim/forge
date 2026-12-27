@@ -10,7 +10,8 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use forge_foundation::{ForgeError, Result};
 
 use crate::ir::{
-    BasicBlock, CondBranchKind, FastArrayElemKind, IrFunction, IrInst, IrModule, Terminator,
+    BasicBlock, CondBranchKind, FastArrayElemKind, FloatRoundMode, IrFunction, IrInst, IrModule,
+    Terminator,
 };
 use crate::types::{BlockId, IrType, SafepointId, SafepointMetadata, ValueId};
 
@@ -982,6 +983,120 @@ fn simplify_inst(
                 && let Some(res) = eval_float_minmax(lc, rc, ty, is_max)
             {
                 return Ok(SimplifyAction::FoldConst { dst, val: res });
+            }
+            Ok(SimplifyAction::Keep)
+        }
+        IrInst::FRound { dst, src, ty, mode } => {
+            if let Some(&sc) = consts.get(&src) {
+                let folded = match (sc, ty) {
+                    (ConstVal::F64(bits), IrType::F64) => {
+                        let v = f64::from_bits(bits);
+                        let r = match mode {
+                            FloatRoundMode::Floor => v.floor(),
+                            FloatRoundMode::Ceiling => v.ceil(),
+                            FloatRoundMode::Truncate => v.trunc(),
+                        };
+                        Some(ConstVal::F64(r.to_bits()))
+                    }
+                    (ConstVal::F32(bits), IrType::F32) => {
+                        let v = f32::from_bits(bits);
+                        let r = match mode {
+                            FloatRoundMode::Floor => v.floor(),
+                            FloatRoundMode::Ceiling => v.ceil(),
+                            FloatRoundMode::Truncate => v.trunc(),
+                        };
+                        Some(ConstVal::F32(r.to_bits()))
+                    }
+                    _ => None,
+                };
+                if let Some(val) = folded {
+                    return Ok(SimplifyAction::FoldConst { dst, val });
+                }
+            }
+            Ok(SimplifyAction::Keep)
+        }
+        IrInst::Clamp {
+            dst,
+            value,
+            min,
+            max,
+            ty,
+        } => {
+            if let (Some(&vc), Some(&minc), Some(&maxc)) =
+                (consts.get(&value), consts.get(&min), consts.get(&max))
+            {
+                let folded = match (vc, minc, maxc, ty) {
+                    (ConstVal::I32(v), ConstVal::I32(lo), ConstVal::I32(hi), IrType::I32)
+                        if lo <= hi =>
+                    {
+                        Some(ConstVal::I32(v.clamp(lo, hi)))
+                    }
+                    (ConstVal::I64(v), ConstVal::I64(lo), ConstVal::I64(hi), IrType::I64)
+                        if lo <= hi =>
+                    {
+                        Some(ConstVal::I64(v.clamp(lo, hi)))
+                    }
+                    (ConstVal::F32(vb), ConstVal::F32(lob), ConstVal::F32(hib), IrType::F32) => {
+                        let (v, lo, hi) =
+                            (f32::from_bits(vb), f32::from_bits(lob), f32::from_bits(hib));
+                        if lo > hi {
+                            None
+                        } else {
+                            let r = if v < lo {
+                                lo
+                            } else if v > hi {
+                                hi
+                            } else {
+                                v
+                            };
+                            Some(ConstVal::F32(r.to_bits()))
+                        }
+                    }
+                    (ConstVal::F64(vb), ConstVal::F64(lob), ConstVal::F64(hib), IrType::F64) => {
+                        let (v, lo, hi) =
+                            (f64::from_bits(vb), f64::from_bits(lob), f64::from_bits(hib));
+                        if lo > hi {
+                            None
+                        } else {
+                            let r = if v < lo {
+                                lo
+                            } else if v > hi {
+                                hi
+                            } else {
+                                v
+                            };
+                            Some(ConstVal::F64(r.to_bits()))
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(val) = folded {
+                    return Ok(SimplifyAction::FoldConst { dst, val });
+                }
+            }
+            Ok(SimplifyAction::Keep)
+        }
+        IrInst::Sign { dst, src, src_ty } => {
+            if let Some(&sc) = consts.get(&src) {
+                let s = match (sc, src_ty) {
+                    (ConstVal::I32(v), IrType::I32) => match v.cmp(&0) {
+                        core::cmp::Ordering::Less => Some(-1),
+                        core::cmp::Ordering::Equal => Some(0),
+                        core::cmp::Ordering::Greater => Some(1),
+                    },
+                    (ConstVal::I64(v), IrType::I64) => match v.cmp(&0) {
+                        core::cmp::Ordering::Less => Some(-1),
+                        core::cmp::Ordering::Equal => Some(0),
+                        core::cmp::Ordering::Greater => Some(1),
+                    },
+                    _ => None,
+                };
+                if let Some(val) = s {
+                    return Ok(SimplifyAction::FoldConst {
+                        dst,
+                        val: ConstVal::I32(val),
+                    });
+                }
             }
             Ok(SimplifyAction::Keep)
         }
@@ -2177,6 +2292,22 @@ fn is_side_effecting(inst: &IrInst, consts: &HashMap<ValueId, ConstVal>) -> bool
         IrInst::DivUn { rhs, .. } | IrInst::RemUn { rhs, .. } => {
             consts.get(&rhs).is_none_or(|c| c.is_zero())
         }
+        IrInst::Clamp { min, max, ty, .. } => {
+            let known_valid = match (consts.get(&min), consts.get(&max), ty) {
+                (Some(&ConstVal::I32(lo)), Some(&ConstVal::I32(hi)), IrType::I32) => lo <= hi,
+                (Some(&ConstVal::I64(lo)), Some(&ConstVal::I64(hi)), IrType::I64) => lo <= hi,
+                (Some(&ConstVal::F32(lob)), Some(&ConstVal::F32(hib)), IrType::F32) => {
+                    f32::from_bits(lob).partial_cmp(&f32::from_bits(hib))
+                        != Some(core::cmp::Ordering::Greater)
+                }
+                (Some(&ConstVal::F64(lob)), Some(&ConstVal::F64(hib)), IrType::F64) => {
+                    f64::from_bits(lob).partial_cmp(&f64::from_bits(hib))
+                        != Some(core::cmp::Ordering::Greater)
+                }
+                _ => false,
+            };
+            !known_valid
+        }
         _ => false,
     }
 }
@@ -2363,6 +2494,9 @@ const fn inst_dst(inst: &IrInst) -> Option<ValueId> {
         | IrInst::FAbs { dst, .. }
         | IrInst::FMin { dst, .. }
         | IrInst::FMax { dst, .. }
+        | IrInst::FRound { dst, .. }
+        | IrInst::Clamp { dst, .. }
+        | IrInst::Sign { dst, .. }
         | IrInst::And { dst, .. }
         | IrInst::Or { dst, .. }
         | IrInst::Xor { dst, .. }
@@ -2475,9 +2609,18 @@ fn visit_inst_uses(inst: &IrInst, mut f: impl FnMut(ValueId)) {
             f(*lhs);
             f(*rhs);
         }
+        IrInst::Clamp {
+            value, min, max, ..
+        } => {
+            f(*value);
+            f(*min);
+            f(*max);
+        }
         IrInst::Neg { src, .. }
         | IrInst::Sqrt { src, .. }
         | IrInst::FAbs { src, .. }
+        | IrInst::FRound { src, .. }
+        | IrInst::Sign { src, .. }
         | IrInst::Not { src, .. }
         | IrInst::PopCount { src, .. }
         | IrInst::LeadingZeroCount { src, .. }
@@ -2693,9 +2836,18 @@ fn rewrite_inst_uses(inst: &mut IrInst, map: &HashMap<ValueId, ValueId>) {
             r(lhs);
             r(rhs);
         }
+        IrInst::Clamp {
+            value, min, max, ..
+        } => {
+            r(value);
+            r(min);
+            r(max);
+        }
         IrInst::Neg { src, .. }
         | IrInst::Sqrt { src, .. }
         | IrInst::FAbs { src, .. }
+        | IrInst::FRound { src, .. }
+        | IrInst::Sign { src, .. }
         | IrInst::Not { src, .. }
         | IrInst::PopCount { src, .. }
         | IrInst::LeadingZeroCount { src, .. }
@@ -2904,9 +3056,23 @@ fn remap_inst_values_single_hop(inst: &mut IrInst, map: &HashMap<ValueId, ValueI
             r(lhs);
             r(rhs);
         }
+        IrInst::Clamp {
+            dst,
+            value,
+            min,
+            max,
+            ..
+        } => {
+            r(dst);
+            r(value);
+            r(min);
+            r(max);
+        }
         IrInst::Neg { dst, src, .. }
         | IrInst::Sqrt { dst, src, .. }
         | IrInst::FAbs { dst, src, .. }
+        | IrInst::FRound { dst, src, .. }
+        | IrInst::Sign { dst, src, .. }
         | IrInst::Not { dst, src, .. }
         | IrInst::PopCount { dst, src, .. }
         | IrInst::LeadingZeroCount { dst, src, .. }
@@ -3283,6 +3449,9 @@ const fn is_inlineable_leaf_inst(inst: &IrInst) -> bool {
         | IrInst::FAbs { .. }
         | IrInst::FMin { .. }
         | IrInst::FMax { .. }
+        | IrInst::FRound { .. }
+        | IrInst::Clamp { .. }
+        | IrInst::Sign { .. }
         | IrInst::And { .. }
         | IrInst::Or { .. }
         | IrInst::Xor { .. }
@@ -3994,6 +4163,8 @@ fn is_licm_pure_inst(
         | IrInst::FAbs { .. }
         | IrInst::FMin { .. }
         | IrInst::FMax { .. }
+        | IrInst::FRound { .. }
+        | IrInst::Sign { .. }
         | IrInst::And { .. }
         | IrInst::Or { .. }
         | IrInst::Xor { .. }
@@ -4749,6 +4920,8 @@ enum PureCseKey {
     LeadingZeroCount(IrType, CseOperand),
     TrailingZeroCount(IrType, CseOperand),
     BitLog2(IrType, CseOperand),
+    FRound(IrType, FloatRoundMode, CseOperand),
+    Sign(IrType, CseOperand),
     Ceq(IrType, CseOperand, CseOperand),
     Cgt(IrType, CseOperand, CseOperand),
     CgtUn(IrType, CseOperand, CseOperand),
@@ -4851,6 +5024,8 @@ fn pure_cse_key(
         IrInst::FAbs { dst, src, ty } => Some((dst, PureCseKey::FAbs(ty, op(src)))),
         IrInst::FMin { dst, lhs, rhs, ty } => Some((dst, PureCseKey::FMin(ty, op(lhs), op(rhs)))),
         IrInst::FMax { dst, lhs, rhs, ty } => Some((dst, PureCseKey::FMax(ty, op(lhs), op(rhs)))),
+        IrInst::FRound { dst, src, ty, mode } => Some((dst, PureCseKey::FRound(ty, mode, op(src)))),
+        IrInst::Sign { dst, src, src_ty } => Some((dst, PureCseKey::Sign(src_ty, op(src)))),
         IrInst::PopCount { dst, src, src_ty } => Some((dst, PureCseKey::PopCount(src_ty, op(src)))),
         IrInst::LeadingZeroCount { dst, src, src_ty } => {
             Some((dst, PureCseKey::LeadingZeroCount(src_ty, op(src))))

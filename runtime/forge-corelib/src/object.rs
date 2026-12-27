@@ -16,6 +16,7 @@ use crate::json::format_json_element_to_string;
 use crate::memory::{format_memory_to_string, hash_memory_view};
 use crate::net::{format_ip_address, format_ip_endpoint, ip_addresses_equal, ip_endpoints_equal};
 use crate::nullable::format_nullable_inner;
+use crate::numerics::format_numerics_instance;
 use crate::span::format_span_to_string;
 use crate::uri::uris_equal;
 use crate::xml::{format_xml_object_to_string, xml_names_equal};
@@ -83,6 +84,13 @@ pub fn default_object_to_string(ctx: &mut CoreLibContext<'_>, receiver: GcRef) -
                 let s1 = format_core_value_to_string(ctx, CoreValue::from_managed(a))?;
                 let s2 = format_core_value_to_string(ctx, CoreValue::from_managed(b))?;
                 format!("({s1}, {s2})")
+            } else if let Some(formatted) = format_numerics_instance(*type_id, fields) {
+                formatted
+            } else if *type_id == TypeId::HASH_ALGORITHM_NAME && fields.len() == 1 {
+                match fields[0] {
+                    ManagedValue::Object(sr) => ctx.heap.get_string(sr)?.to_owned(),
+                    _ => String::new(),
+                }
             } else {
                 desc.full_name.clone()
             }
@@ -244,7 +252,11 @@ pub fn default_object_to_string(ctx: &mut CoreLibContext<'_>, receiver: GcRef) -
             String::from("System.Text.Json.JsonElement+ObjectEnumerator")
         }
         HeapObject::Sha256 { .. } => String::from("System.Security.Cryptography.SHA256"),
+        HeapObject::Sha384 { .. } => String::from("System.Security.Cryptography.SHA384"),
+        HeapObject::Sha512 { .. } => String::from("System.Security.Cryptography.SHA512"),
         HeapObject::HmacSha256 { .. } => String::from("System.Security.Cryptography.HMACSHA256"),
+        HeapObject::HmacSha384 { .. } => String::from("System.Security.Cryptography.HMACSHA384"),
+        HeapObject::HmacSha512 { .. } => String::from("System.Security.Cryptography.HMACSHA512"),
         HeapObject::RandomNumberGenerator { .. } => {
             String::from("System.Security.Cryptography.RandomNumberGenerator")
         }
