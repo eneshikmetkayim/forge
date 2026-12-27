@@ -12,6 +12,9 @@ use forge_ui_core::{
 
 use crate::data_grid::DataGridSort;
 use crate::nav_view::NavigationPaneMode;
+use crate::scene_pickers::{
+    AutoSuggestBoxMetrics, CalendarDatePickerMetrics, ColorPickerMetrics, DataChartMetrics,
+};
 use crate::scene_productivity::{
     CommandBarMetrics, MenuFlyoutMetrics, TabViewMetrics, TooltipMetrics, TreeViewMetrics,
 };
@@ -278,6 +281,14 @@ pub struct BuiltScene {
     pub sliders: Vec<SliderMetrics>,
     /// Numeric spin boxes compiled in this frame (paint order).
     pub number_boxes: Vec<NumberBoxMetrics>,
+    /// Calendar date pickers compiled in this frame (paint order).
+    pub date_pickers: Vec<CalendarDatePickerMetrics>,
+    /// Auto-suggest search boxes compiled in this frame (paint order).
+    pub auto_suggest_boxes: Vec<AutoSuggestBoxMetrics>,
+    /// Color pickers compiled in this frame (paint order).
+    pub color_pickers: Vec<ColorPickerMetrics>,
+    /// Vector data charts compiled in this frame (paint order).
+    pub data_charts: Vec<DataChartMetrics>,
     key_to_node: HashMap<String, NodeId>,
     node_to_key: HashMap<NodeId, String>,
     extra_rects: HashMap<NodeId, Rect>,
@@ -414,6 +425,26 @@ impl BuiltScene {
     pub fn number_box_by_key(&self, key: &str) -> Option<&NumberBoxMetrics> {
         self.number_boxes.iter().find(|nb| nb.key == key)
     }
+
+    /// Looks up compiled [`CalendarDatePickerMetrics`] by `key`.
+    pub fn date_picker_by_key(&self, key: &str) -> Option<&CalendarDatePickerMetrics> {
+        self.date_pickers.iter().find(|dp| dp.key == key)
+    }
+
+    /// Looks up compiled [`AutoSuggestBoxMetrics`] by `key`.
+    pub fn auto_suggest_box_by_key(&self, key: &str) -> Option<&AutoSuggestBoxMetrics> {
+        self.auto_suggest_boxes.iter().find(|ab| ab.key == key)
+    }
+
+    /// Looks up compiled [`ColorPickerMetrics`] by `key`.
+    pub fn color_picker_by_key(&self, key: &str) -> Option<&ColorPickerMetrics> {
+        self.color_pickers.iter().find(|cp| cp.key == key)
+    }
+
+    /// Looks up compiled [`DataChartMetrics`] by `key`.
+    pub fn data_chart_by_key(&self, key: &str) -> Option<&DataChartMetrics> {
+        self.data_charts.iter().find(|dc| dc.key == key)
+    }
 }
 
 /// Compiles `root_widget` into a [`BuiltScene`] for the given `viewport`, `theme`,
@@ -474,6 +505,10 @@ pub fn build_scene(
         settings_expanders: Vec::new(),
         sliders: Vec::new(),
         number_boxes: Vec::new(),
+        date_pickers: Vec::new(),
+        auto_suggest_boxes: Vec::new(),
+        color_pickers: Vec::new(),
+        data_charts: Vec::new(),
         pending_help_text: Vec::new(),
         a11y_nodes: Vec::new(),
     };
@@ -531,6 +566,10 @@ pub fn build_scene(
     let settings_expanders = emitter.settings_expanders;
     let sliders = emitter.sliders;
     let number_boxes = emitter.number_boxes;
+    let date_pickers = emitter.date_pickers;
+    let auto_suggest_boxes = emitter.auto_suggest_boxes;
+    let color_pickers = emitter.color_pickers;
+    let data_charts = emitter.data_charts;
     let extra_rects = emitter.extra_rects;
 
     BuiltScene {
@@ -553,6 +592,10 @@ pub fn build_scene(
         settings_expanders,
         sliders,
         number_boxes,
+        date_pickers,
+        auto_suggest_boxes,
+        color_pickers,
+        data_charts,
         key_to_node,
         node_to_key,
         extra_rects,
@@ -1097,6 +1140,27 @@ impl<'a> LowerContext<'a> {
             Widget::InfoBadge { badge, key } => {
                 (self.info_badge_layout_style(badge), key.as_deref())
             }
+            Widget::CalendarDatePicker { state, width, key } => (
+                Self::calendar_date_picker_layout_style(state.enabled, *width),
+                key.as_deref(),
+            ),
+            Widget::AutoSuggestBox { state, width, key } => (
+                Self::auto_suggest_box_layout_style(state.enabled, *width),
+                key.as_deref(),
+            ),
+            Widget::ColorPicker { state, width, key } => (
+                Self::color_picker_layout_style(state, *width),
+                key.as_deref(),
+            ),
+            Widget::DataChart {
+                chart,
+                width,
+                height,
+                key,
+            } => (
+                Self::data_chart_layout_style(chart, *width, *height),
+                key.as_deref(),
+            ),
             Widget::Spacer { width, height } => (
                 LayoutStyle::spacer()
                     .with_width(*width)
@@ -1224,6 +1288,10 @@ pub(crate) struct EmitContext<'a> {
     pub(crate) settings_expanders: Vec<SettingsExpanderMetrics>,
     pub(crate) sliders: Vec<SliderMetrics>,
     pub(crate) number_boxes: Vec<NumberBoxMetrics>,
+    pub(crate) date_pickers: Vec<CalendarDatePickerMetrics>,
+    pub(crate) auto_suggest_boxes: Vec<AutoSuggestBoxMetrics>,
+    pub(crate) color_pickers: Vec<ColorPickerMetrics>,
+    pub(crate) data_charts: Vec<DataChartMetrics>,
     pub(crate) pending_help_text: Vec<(String, String)>,
     pub(crate) a11y_nodes: Vec<AccessibleNode>,
 }
@@ -1507,6 +1575,18 @@ impl EmitContext<'_> {
                 self.emit_number_box(node_id, rect, state, key.as_deref())
             }
             Widget::InfoBadge { badge, .. } => self.emit_info_badge(node_id, rect, badge),
+            Widget::CalendarDatePicker { state, key, .. } => {
+                self.emit_calendar_date_picker(node_id, rect, state, key.as_deref())
+            }
+            Widget::AutoSuggestBox { state, key, .. } => {
+                self.emit_auto_suggest_box(node_id, rect, state, key.as_deref())
+            }
+            Widget::ColorPicker { state, key, .. } => {
+                self.emit_color_picker(node_id, rect, state, key.as_deref())
+            }
+            Widget::DataChart { chart, key, .. } => {
+                self.emit_data_chart(node_id, rect, chart, key.as_deref())
+            }
             Widget::Spacer { .. } => Vec::new(),
         }
     }

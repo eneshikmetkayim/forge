@@ -9,8 +9,11 @@ use forge_ui_core::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::auto_suggest::AutoSuggestBox;
 use crate::badge::InfoBadge;
 use crate::breadcrumb::BreadcrumbBar;
+use crate::chart::DataChart;
+use crate::color_picker::ColorPicker;
 use crate::combo_box::ComboBoxState;
 use crate::command_bar::{CommandBarState, MenuFlyoutItem, MenuFlyoutState};
 use crate::content_dialog::{ContentDialogDefaultButton, ContentDialogState};
@@ -18,6 +21,7 @@ use crate::data_grid::{
     DATA_GRID_HEADER_HEIGHT, DataGridColumn, DataGridRow, DataGridRowProvider, DataGridSort,
     DataGridState,
 };
+use crate::date_picker::CalendarDatePicker;
 use crate::info_bar::{InfoBarAction, InfoBarSeverity, ToastEntry, ToastHostState};
 use crate::nav_view::{NavigationItem, NavigationViewState};
 use crate::numeric::{NumberBox, Slider};
@@ -825,6 +829,44 @@ pub enum Widget {
         /// Optional stable key.
         key: Option<String>,
     },
+    /// Fluent 2 interactive Gregorian [`CalendarDatePicker`].
+    CalendarDatePicker {
+        /// Date picker controller state.
+        state: CalendarDatePicker,
+        /// Width sizing behavior.
+        width: Length,
+        /// Optional stable key.
+        key: Option<String>,
+    },
+    /// Fluent 2 search and autocomplete [`AutoSuggestBox`].
+    AutoSuggestBox {
+        /// Auto-suggest controller state.
+        state: AutoSuggestBox,
+        /// Width sizing behavior.
+        width: Length,
+        /// Optional stable key.
+        key: Option<String>,
+    },
+    /// Fluent 2 HSV/RGB/Hex [`ColorPicker`] with live WCAG 2.1 contrast reporting.
+    ColorPicker {
+        /// Color picker controller state.
+        state: ColorPicker,
+        /// Width sizing behavior.
+        width: Length,
+        /// Optional stable key.
+        key: Option<String>,
+    },
+    /// Deterministic vector [`DataChart`] (`Line`, `Bar`, or `Sparkline`).
+    DataChart {
+        /// Chart configuration and data series.
+        chart: DataChart,
+        /// Width sizing behavior.
+        width: Length,
+        /// Height sizing behavior.
+        height: Length,
+        /// Optional stable key.
+        key: Option<String>,
+    },
     /// Flexible empty spacer consuming remaining axis space.
     Spacer {
         /// Width sizing behavior.
@@ -1330,6 +1372,43 @@ impl Widget {
         }
     }
 
+    /// Creates a Fluent 2 [`Widget::CalendarDatePicker`] from a [`CalendarDatePicker`] state.
+    pub fn calendar_date_picker(state: &CalendarDatePicker) -> Self {
+        Self::CalendarDatePicker {
+            state: state.clone(),
+            width: Length::Fixed(240.0),
+            key: None,
+        }
+    }
+
+    /// Creates a Fluent 2 [`Widget::AutoSuggestBox`] from an [`AutoSuggestBox`] state.
+    pub fn auto_suggest_box(state: &AutoSuggestBox) -> Self {
+        Self::AutoSuggestBox {
+            state: state.clone(),
+            width: Length::Fixed(280.0),
+            key: None,
+        }
+    }
+
+    /// Creates a Fluent 2 [`Widget::ColorPicker`] from a [`ColorPicker`] state.
+    pub fn color_picker(state: &ColorPicker) -> Self {
+        Self::ColorPicker {
+            state: state.clone(),
+            width: Length::Fixed(280.0),
+            key: None,
+        }
+    }
+
+    /// Creates a Fluent 2 vector [`Widget::DataChart`] from a [`DataChart`] configuration.
+    pub fn data_chart(chart: &DataChart) -> Self {
+        Self::DataChart {
+            chart: chart.clone(),
+            width: Length::Fill,
+            height: Length::Auto,
+            key: None,
+        }
+    }
+
     /// Creates a flexible [`Widget::Spacer`].
     pub const fn spacer() -> Self {
         Self::Spacer {
@@ -1404,6 +1483,10 @@ impl Widget {
             | Self::SettingsExpander { width, .. }
             | Self::Slider { width, .. }
             | Self::NumberBox { width, .. }
+            | Self::CalendarDatePicker { width, .. }
+            | Self::AutoSuggestBox { width, .. }
+            | Self::ColorPicker { width, .. }
+            | Self::DataChart { width, .. }
             | Self::Spacer { width, .. } => {
                 *width = value;
             }
@@ -1424,6 +1507,7 @@ impl Widget {
             | Self::TreeView { height, .. }
             | Self::DataGrid { height, .. }
             | Self::SplitPane { height, .. }
+            | Self::DataChart { height, .. }
             | Self::Spacer { height, .. } => {
                 *height = value;
             }
@@ -1672,7 +1756,11 @@ impl Widget {
             | Self::SettingsExpander { key, .. }
             | Self::Slider { key, .. }
             | Self::NumberBox { key, .. }
-            | Self::InfoBadge { key, .. } => {
+            | Self::InfoBadge { key, .. }
+            | Self::CalendarDatePicker { key, .. }
+            | Self::AutoSuggestBox { key, .. }
+            | Self::ColorPicker { key, .. }
+            | Self::DataChart { key, .. } => {
                 *key = Some(value.into());
             }
             _ => {}
