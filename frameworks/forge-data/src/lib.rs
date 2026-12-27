@@ -23,18 +23,23 @@
 //! - **Transactional In-Memory Store:** [`InMemoryDataStore`] implements [`DataStore`]
 //!   with [`InMemoryTx`] (implementing [`Transaction`]), providing atomic commits and
 //!   automatic rollback on explicit [`Transaction::rollback`] or on `Drop`.
-//! - **Idempotent Schema Migration Runner:** [`MigrationRunner`] tracks versions and
-//!   `forge_security::sha256_hex` checksums in `_forge_migrations`, skips applied
-//!   versions idempotently, rejects checksum tampering, and rolls back atomically on
-//!   mid-sequence failure.
-//! - **Crash-Safe Durable WAL Storage & Relational Query Engine:** [`wal`] provides
-//!   a pure-safe, IEEE `CRC32`-checksummed Write-Ahead Log (`FGWL`) with torn-tail
-//!   recovery, mid-log corruption detection, and atomic snapshot compaction;
-//!   [`EmbeddedDatabase`] executes DDL constraints (`PRIMARY KEY`, `UNIQUE`, `NOT NULL`,
-//!   `DEFAULT`, `FOREIGN KEY`), ACID transactions with [`RowVersion`] optimistic
-//!   concurrency, and [`SelectBuilder`]/[`QueryPlan`] relational queries (`WHERE`,
-//!   `INNER JOIN`/`LEFT JOIN`, `GROUP BY`, aggregates, `HAVING`, `ORDER BY`,
-//!   `LIMIT`/`OFFSET`).
+//! - **Idempotent Schema Migration Runner:** [`MigrationRunner`] supports both
+//!   WAL-durable [`EmbeddedDatabase`] schema migrations persisted in
+//!   [`SCHEMA_MIGRATIONS_TABLE`] (`_forge_schema_migrations`, with deterministic
+//!   IEEE CRC32 checksums, declarative [`MigrationAction`]s or transactional
+//!   [`EmbeddedTx`] closures, drift detection, and [`MigrationRunner::status`]) and
+//!   [`InMemoryDataStore`] migrations in [`MIGRATIONS_TABLE`] (`_forge_migrations`).
+//! - **Crash-Safe Durable WAL Storage, Secondary B-Tree Indexes & Query Planner:**
+//!   [`wal`] provides a pure-safe, IEEE `CRC32`-checksummed Write-Ahead Log
+//!   (`FGWL`) with torn-tail recovery, mid-log corruption detection, and atomic
+//!   snapshot compaction; [`EmbeddedDatabase`] executes DDL constraints (`PRIMARY
+//!   KEY`, `UNIQUE`, `NOT NULL`, `DEFAULT`, `FOREIGN KEY`), WAL-persisted &
+//!   checkpointed single/composite secondary B-Tree indexes ([`CreateIndexSpec`]),
+//!   ACID transactions with [`RowVersion`] optimistic concurrency, an index-aware
+//!   query planner with [`EmbeddedDatabase::explain_select`] ([`QueryExplainPlan`],
+//!   [`AccessPath`]), and [`SelectBuilder`]/[`QueryPlan`] relational queries
+//!   (`WHERE`, `INNER JOIN`/`LEFT JOIN`, `GROUP BY`, aggregates, `HAVING`,
+//!   `ORDER BY`, `LIMIT`/`OFFSET`).
 //!
 //! # Examples
 //!
@@ -67,6 +72,7 @@ pub mod ddl;
 pub mod embedded;
 pub mod health;
 pub mod identifier;
+pub mod index;
 pub mod migration;
 pub mod pagination;
 pub mod query;
@@ -85,11 +91,16 @@ pub use ddl::{
     IntoIdentifier, MAX_DECIMAL_PRECISION, ReferentialAction,
 };
 pub use embedded::{
-    CheckpointStats, CreateTableSpec, EmbeddedDatabase, EmbeddedTx, QueryPlan, StoredRow,
+    AccessPath, CheckpointStats, CreateTableSpec, EmbeddedDatabase, EmbeddedTx, JoinExplainStep,
+    QueryExecutionStats, QueryExplainPlan, QueryPlan, StoredRow,
 };
 pub use health::{DatabaseHealthProbe, DatabaseHealthReport, DatabaseHealthStatus};
 pub use identifier::{Identifier, MAX_IDENTIFIER_LEN};
-pub use migration::{MIGRATIONS_TABLE, Migration, MigrationReport, MigrationRunner};
+pub use index::{CreateIndexSpec, IndexKey, OrderedSqlValue};
+pub use migration::{
+    AppliedMigration, MIGRATIONS_TABLE, Migration, MigrationAction, MigrationReport,
+    MigrationRunner, MigrationStatus, PendingMigration, SCHEMA_MIGRATIONS_TABLE,
+};
 pub use pagination::{
     DEFAULT_MAX_PAGE_SIZE, KeysetCursor, PageRequest, PageResponse, paginate_rows,
 };
@@ -153,3 +164,9 @@ pub const ERR_DATA_WAL_IO: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 1
 
 /// Error code when WAL or snapshot format validation or IEEE CRC32 checksum verification fails.
 pub const ERR_DATA_WAL_CORRUPTION: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 1114);
+
+/// Error code when creating a secondary index whose name already exists.
+pub const ERR_DATA_INDEX_EXISTS: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 1115);
+
+/// Error code when dropping or referencing a secondary index that does not exist.
+pub const ERR_DATA_INDEX_NOT_FOUND: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 1116);

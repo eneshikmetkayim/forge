@@ -137,6 +137,10 @@ pub enum WalRecordTag {
     RollbackTx = 8,
     /// Record a completed snapshot checkpoint marker.
     Checkpoint = 9,
+    /// Create a secondary B-Tree index with its full specification.
+    CreateIndex = 10,
+    /// Drop an existing secondary B-Tree index.
+    DropIndex = 11,
 }
 
 impl WalRecordTag {
@@ -152,6 +156,8 @@ impl WalRecordTag {
             7 => Some(Self::CommitTx),
             8 => Some(Self::RollbackTx),
             9 => Some(Self::Checkpoint),
+            10 => Some(Self::CreateIndex),
+            11 => Some(Self::DropIndex),
             _ => None,
         }
     }
@@ -944,7 +950,9 @@ fn group_wal_records(
             | WalRecordTag::DropTable
             | WalRecordTag::InsertRow
             | WalRecordTag::UpdateRow
-            | WalRecordTag::DeleteRow => {
+            | WalRecordTag::DeleteRow
+            | WalRecordTag::CreateIndex
+            | WalRecordTag::DropIndex => {
                 if !rolled_back.contains(&record.tx_id) {
                     pending.entry(record.tx_id).or_default().push(record);
                 }
@@ -1202,6 +1210,10 @@ pub(crate) struct BinaryDecoder<'a> {
 impl<'a> BinaryDecoder<'a> {
     pub(crate) const fn new(data: &'a [u8]) -> Self {
         Self { data, pos: 0 }
+    }
+
+    pub(crate) const fn is_eof(&self) -> bool {
+        self.pos == self.data.len()
     }
 
     pub(crate) fn ensure_eof(&self) -> Result<()> {

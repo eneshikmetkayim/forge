@@ -16,6 +16,7 @@
 //!   (`NULL` sorts before non-`NULL` in `ASC`, and after non-`NULL` in `DESC`)
 //! - `LIMIT` and `OFFSET` pagination
 
+use core::fmt;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -34,6 +35,7 @@ use crate::ddl::{
 };
 use crate::health::{DatabaseHealthReport, DatabaseHealthStatus};
 use crate::identifier::Identifier;
+use crate::index::{CreateIndexSpec, SecondaryIndex, ValueRangeBound};
 use crate::query::{
     AggregateFunction, ColumnRef, ComparisonOp, HavingClause, HavingExpr, JoinClause, JoinType,
     ParamValue, SelectBuilder, SelectProjection, SortDirection, WherePredicate,
@@ -44,9 +46,9 @@ use crate::wal::{
     WalRecordTag, WalWriter, read_snapshot, write_snapshot_atomic,
 };
 use crate::{
-    ERR_DATA_CONCURRENCY_CONFLICT, ERR_DATA_INVALID_DDL, ERR_DATA_INVALID_QUERY,
-    ERR_DATA_SCHEMA_VIOLATION, ERR_DATA_TABLE_EXISTS, ERR_DATA_TABLE_NOT_FOUND,
-    ERR_DATA_TX_CONFLICT, ERR_DATA_WAL_CORRUPTION, ERR_DATA_WAL_IO,
+    ERR_DATA_CONCURRENCY_CONFLICT, ERR_DATA_INDEX_EXISTS, ERR_DATA_INDEX_NOT_FOUND,
+    ERR_DATA_INVALID_DDL, ERR_DATA_INVALID_QUERY, ERR_DATA_SCHEMA_VIOLATION, ERR_DATA_TABLE_EXISTS,
+    ERR_DATA_TABLE_NOT_FOUND, ERR_DATA_TX_CONFLICT, ERR_DATA_WAL_CORRUPTION, ERR_DATA_WAL_IO,
 };
 
 const WAL_FILENAME: &str = "db.wal";
@@ -329,7 +331,7 @@ impl CreateTableSpec {
         Ok(())
     }
 
-    fn encode(&self, enc: &mut BinaryEncoder) -> Result<()> {
+    pub(crate) fn encode(&self, enc: &mut BinaryEncoder) -> Result<()> {
         enc.write_identifier(&self.table)?;
         enc.write_bool(self.if_not_exists);
         let col_len = u32::try_from(self.columns.len())
@@ -519,6 +521,164 @@ impl TryFrom<&SelectBuilder> for QueryPlan {
     }
 }
 
+/// Access strategy chosen by the [`EmbeddedDatabase`] query planner for a table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AccessPath {
+    /// Full sequential scan over every row in `table`.
+    TableScan {
+        /// Scanned table identifier.
+        table: Identifier,
+    },
+    /// Point (`=`) or multi-point (`IN`) lookup via the table's `PRIMARY KEY`.
+    PrimaryKeySeek {
+        /// Target table identifier.
+        table: Identifier,
+    },
+    /// Point (`=`) or multi-point (`IN`) lookup via a secondary B-Tree index.
+    IndexSeek {
+        /// Target table identifier.
+        table: Identifier,
+        /// Selected secondary index name.
+        index_name: Identifier,
+        /// Leading index columns bound by the seek.
+        columns: Vec<Identifier>,
+    },
+    /// Ordered range scan (`<`, `<=`, `>`, `>=`) via a secondary B-Tree index.
+    IndexRangeScan {
+        /// Target table identifier.
+        table: Identifier,
+        /// Selected secondary index name.
+        index_name: Identifier,
+        /// Index columns covered by the range scan (optional equality prefix + range column).
+        columns: Vec<Identifier>,
+    },
+}
+
+impl fmt::Display for AccessPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TableScan { table } => write!(f, "TableScan({table})"),
+            Self::PrimaryKeySeek { table } => write!(f, "PrimaryKeySeek({table})"),
+            Self::IndexSeek {
+                table,
+                index_name,
+                columns,
+            } => {
+                let cols = join_identifiers(columns);
+                write!(f, "IndexSeek({table} USING {index_name}({cols}))")
+            }
+            Self::IndexRangeScan {
+                table,
+                index_name,
+                columns,
+            } => {
+                let cols = join_identifiers(columns);
+                write!(f, "IndexRangeScan({table} USING {index_name}({cols}))")
+            }
+        }
+    }
+}
+
+/// Join step detail reported inside [`QueryExplainPlan`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoinExplainStep {
+    /// `INNER JOIN` or `LEFT JOIN`.
+    pub kind: JoinType,
+    /// Joined right-hand table name.
+    pub table: Identifier,
+    /// Optional joined table alias.
+    pub alias: Option<Identifier>,
+    /// Access path used to probe the joined table.
+    pub access_path: AccessPath,
+    /// Human-readable `ON` predicate summary.
+    pub condition: String,
+}
+
+/// Structured query execution plan produced by [`EmbeddedDatabase::explain_select`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueryExplainPlan {
+    /// Access path chosen for the primary (`FROM`) driving table.
+    pub access_path: AccessPath,
+    /// Predicates pushed into the primary key or secondary B-Tree index lookup.
+    pub pushed_predicates: Vec<String>,
+    /// Remaining `WHERE` predicates evaluated as post-scan/post-join filters.
+    pub residual_filters: Vec<String>,
+    /// Ordered join steps (`INNER JOIN` / `LEFT JOIN`).
+    pub joins: Vec<JoinExplainStep>,
+    /// `GROUP BY` columns, if any.
+    pub group_by: Vec<String>,
+    /// `HAVING` predicates, if any.
+    pub having: Vec<String>,
+    /// `ORDER BY` sort keys, if any.
+    pub order_by: Vec<String>,
+    /// Configured `LIMIT`, if any.
+    pub limit: Option<u64>,
+    /// Configured `OFFSET`, if any.
+    pub offset: Option<u64>,
+}
+
+impl fmt::Display for QueryExplainPlan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(f, "AccessPath: {}", self.access_path)?;
+        if !self.pushed_predicates.is_empty() {
+            writeln!(f, "IndexPushdown: {}", self.pushed_predicates.join(" AND "))?;
+        }
+        if !self.residual_filters.is_empty() {
+            writeln!(f, "Filter: {}", self.residual_filters.join(" AND "))?;
+        }
+        for join in &self.joins {
+            let kind = match join.kind {
+                JoinType::Inner => "INNER JOIN",
+                JoinType::Left => "LEFT JOIN",
+            };
+            let alias = join
+                .alias
+                .as_ref()
+                .map_or_else(String::new, |a| format!(" AS {a}"));
+            writeln!(
+                f,
+                "Join: {kind} {}{alias} ON {} [{}]",
+                join.table, join.condition, join.access_path
+            )?;
+        }
+        if !self.group_by.is_empty() {
+            writeln!(f, "GroupBy: {}", self.group_by.join(", "))?;
+        }
+        if !self.having.is_empty() {
+            writeln!(f, "Having: {}", self.having.join(" AND "))?;
+        }
+        if !self.order_by.is_empty() {
+            writeln!(f, "Sort: {}", self.order_by.join(", "))?;
+        }
+        if let Some(lim) = self.limit {
+            writeln!(f, "Limit: {lim}")?;
+        }
+        if let Some(off) = self.offset {
+            writeln!(f, "Offset: {off}")?;
+        }
+        Ok(())
+    }
+}
+
+/// Execution metrics returned by [`EmbeddedDatabase::execute_select_with_stats`]
+/// and [`EmbeddedDatabase::execute_plan_with_stats`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueryExecutionStats {
+    /// Structured query plan executed.
+    pub explain: QueryExplainPlan,
+    /// Number of driving-table rows examined (index candidates or full table rows).
+    pub rows_scanned: usize,
+    /// Number of rows returned after filtering, grouping, sorting, and pagination.
+    pub rows_returned: usize,
+}
+
+fn join_identifiers(cols: &[Identifier]) -> String {
+    cols.iter()
+        .map(Identifier::as_str)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 // ============================================================================
 // Internal database state & WAL op encoding
 // ============================================================================
@@ -528,22 +688,59 @@ struct EmbeddedTable {
     spec: CreateTableSpec,
     next_row_id: u64,
     rows: Vec<StoredRow>,
+    pk_index: Option<SecondaryIndex>,
 }
 
 impl EmbeddedTable {
-    const fn new(spec: CreateTableSpec) -> Self {
+    fn new(spec: CreateTableSpec) -> Self {
+        let pk_index = build_pk_index_for_spec(&spec);
         Self {
             spec,
             next_row_id: 1,
             rows: Vec::new(),
+            pk_index,
         }
     }
+
+    fn row_by_id(&self, row_id: u64) -> Option<&StoredRow> {
+        self.rows
+            .binary_search_by_key(&row_id, |r| r.row_id)
+            .ok()
+            .and_then(|idx| self.rows.get(idx))
+    }
+
+    fn column_types_for(&self, columns: &[Identifier]) -> Vec<DdlColumnType> {
+        columns
+            .iter()
+            .map(|c| {
+                self.spec
+                    .column(c)
+                    .map_or(DdlColumnType::Text, |def| def.col_type)
+            })
+            .collect()
+    }
+}
+
+fn build_pk_index_for_spec(spec: &CreateTableSpec) -> Option<SecondaryIndex> {
+    if spec.primary_key.is_empty() {
+        return None;
+    }
+    let idx_name = Identifier::new("_forge_pk").ok()?;
+    let idx_spec = CreateIndexSpec {
+        name: idx_name,
+        table: spec.table.clone(),
+        columns: spec.primary_key.clone(),
+        unique: true,
+        if_not_exists: true,
+    };
+    Some(SecondaryIndex::new(idx_spec))
 }
 
 #[derive(Debug, Clone, Default)]
 struct DbState {
     version: u64,
     tables: BTreeMap<Identifier, EmbeddedTable>,
+    indexes: BTreeMap<Identifier, SecondaryIndex>,
 }
 
 #[derive(Debug, Clone)]
@@ -564,6 +761,11 @@ enum WalOp {
     DeleteRow {
         table: Identifier,
         row_id: u64,
+    },
+    CreateIndex(CreateIndexSpec),
+    DropIndex {
+        name: Identifier,
+        if_exists: bool,
     },
 }
 
@@ -598,6 +800,15 @@ impl WalOp {
                 enc.write_identifier(table)?;
                 enc.write_u64(*row_id);
                 WalRecordTag::DeleteRow
+            }
+            Self::CreateIndex(spec) => {
+                spec.encode(&mut enc)?;
+                WalRecordTag::CreateIndex
+            }
+            Self::DropIndex { name, if_exists } => {
+                enc.write_identifier(name)?;
+                enc.write_bool(*if_exists);
+                WalRecordTag::DropIndex
             }
         };
         Ok((tag, enc.into_bytes()))
@@ -653,6 +864,17 @@ impl WalOp {
                 dec.ensure_eof()?;
                 Some(Self::DeleteRow { table, row_id })
             }
+            WalRecordTag::CreateIndex => {
+                let spec = CreateIndexSpec::decode(&mut dec)?;
+                dec.ensure_eof()?;
+                Some(Self::CreateIndex(spec))
+            }
+            WalRecordTag::DropIndex => {
+                let name = dec.read_identifier()?;
+                let if_exists = dec.read_bool()?;
+                dec.ensure_eof()?;
+                Some(Self::DropIndex { name, if_exists })
+            }
             WalRecordTag::BeginTx
             | WalRecordTag::CommitTx
             | WalRecordTag::RollbackTx
@@ -680,6 +902,12 @@ impl DbState {
                 enc.write_row(&stored.row)?;
             }
         }
+        let index_count = u32::try_from(self.indexes.len())
+            .map_err(|_| wal_corrupt("index count exceeds u32"))?;
+        enc.write_u32(index_count);
+        for idx in self.indexes.values() {
+            idx.spec().encode(&mut enc)?;
+        }
         Ok(enc.into_bytes())
     }
 
@@ -704,17 +932,53 @@ impl DbState {
                     row,
                 });
             }
+            rows.sort_by_key(|r| r.row_id);
+            let mut pk_index = build_pk_index_for_spec(&spec);
+            if let Some(pk) = pk_index.as_mut() {
+                pk.rebuild(&rows).map_err(|err| {
+                    wal_corrupt("snapshot primary key index rebuild failed").with_source(err)
+                })?;
+            }
             tables.insert(
                 spec.table.clone(),
                 EmbeddedTable {
                     spec,
                     next_row_id,
                     rows,
+                    pk_index,
                 },
             );
         }
+
+        let mut indexes = BTreeMap::new();
+        if !dec.is_eof() {
+            let index_count = usize::try_from(dec.read_u32()?)
+                .map_err(|_| wal_corrupt("index count exceeds usize"))?;
+            for _ in 0..index_count {
+                let spec = CreateIndexSpec::decode(&mut dec)?;
+                let tbl = tables.get(&spec.table).ok_or_else(|| {
+                    wal_corrupt(format!(
+                        "snapshot index '{}' references missing table '{}'",
+                        spec.name, spec.table
+                    ))
+                })?;
+                let mut idx = SecondaryIndex::new(spec.clone());
+                idx.rebuild(&tbl.rows).map_err(|err| {
+                    wal_corrupt(format!(
+                        "snapshot secondary index '{}' rebuild failed",
+                        spec.name
+                    ))
+                    .with_source(err)
+                })?;
+                indexes.insert(spec.name, idx);
+            }
+        }
         dec.ensure_eof()?;
-        Ok(Self { version: 0, tables })
+        Ok(Self {
+            version: 0,
+            tables,
+            indexes,
+        })
     }
 
     fn apply_replayed_op(&mut self, op: WalOp) -> Result<()> {
@@ -727,38 +991,128 @@ impl DbState {
             }
             WalOp::DropTable { table, .. } => {
                 self.tables.remove(&table);
+                self.indexes.retain(|_, idx| idx.spec().table != table);
             }
-            WalOp::InsertRow { table, stored } => {
-                let tbl = self.tables.get_mut(&table).ok_or_else(|| {
-                    wal_corrupt(format!("WAL replay references missing table '{table}'"))
-                })?;
-                if stored.row_id >= tbl.next_row_id {
-                    tbl.next_row_id = stored.row_id.saturating_add(1);
-                }
-                tbl.rows.push(stored);
+            WalOp::CreateIndex(spec) => self.replay_create_index(spec)?,
+            WalOp::DropIndex { name, .. } => {
+                self.indexes.remove(&name);
             }
-            WalOp::UpdateRow { table, stored } => {
-                let tbl = self.tables.get_mut(&table).ok_or_else(|| {
+            WalOp::InsertRow { table, stored } => self.replay_insert_row(&table, stored)?,
+            WalOp::UpdateRow { table, stored } => self.replay_update_row(&table, &stored)?,
+            WalOp::DeleteRow { table, row_id } => self.replay_delete_row(&table, row_id)?,
+        }
+        Ok(())
+    }
+
+    fn replay_create_index(&mut self, spec: CreateIndexSpec) -> Result<()> {
+        if self.indexes.contains_key(&spec.name) {
+            return Ok(());
+        }
+        let tbl = self.tables.get(&spec.table).ok_or_else(|| {
+            wal_corrupt(format!(
+                "WAL replay create_index '{}' references missing table '{}'",
+                spec.name, spec.table
+            ))
+        })?;
+        let mut idx = SecondaryIndex::new(spec.clone());
+        idx.rebuild(&tbl.rows).map_err(|err| {
+            wal_corrupt(format!(
+                "WAL replay rebuild failed for index '{}'",
+                spec.name
+            ))
+            .with_source(err)
+        })?;
+        self.indexes.insert(spec.name, idx);
+        Ok(())
+    }
+
+    fn replay_insert_row(&mut self, table: &Identifier, stored: StoredRow) -> Result<()> {
+        let tbl = self
+            .tables
+            .get_mut(table)
+            .ok_or_else(|| wal_corrupt(format!("WAL replay references missing table '{table}'")))?;
+        if stored.row_id >= tbl.next_row_id {
+            tbl.next_row_id = stored.row_id.saturating_add(1);
+        }
+        if let Some(pk) = tbl.pk_index.as_mut() {
+            pk.insert_row(stored.row_id, &stored.row).map_err(|err| {
+                wal_corrupt(format!("WAL replay PK index insert failed on '{table}'"))
+                    .with_source(err)
+            })?;
+        }
+        for idx in self.indexes.values_mut() {
+            if &idx.spec().table == table {
+                idx.insert_row(stored.row_id, &stored.row).map_err(|err| {
                     wal_corrupt(format!(
-                        "WAL replay update references missing table '{table}'"
+                        "WAL replay index '{}' insert failed",
+                        idx.spec().name
                     ))
+                    .with_source(err)
                 })?;
-                if let Some(existing) = tbl.rows.iter_mut().find(|r| r.row_id == stored.row_id) {
-                    *existing = stored;
-                } else {
-                    return Err(wal_corrupt(format!(
-                        "WAL replay update references missing row_id {} in table '{table}'",
-                        stored.row_id
-                    )));
-                }
             }
-            WalOp::DeleteRow { table, row_id } => {
-                let tbl = self.tables.get_mut(&table).ok_or_else(|| {
-                    wal_corrupt(format!(
-                        "WAL replay delete references missing table '{table}'"
-                    ))
+        }
+        if tbl.rows.last().is_some_and(|r| r.row_id >= stored.row_id) {
+            let pos = tbl.rows.partition_point(|r| r.row_id < stored.row_id);
+            tbl.rows.insert(pos, stored);
+        } else {
+            tbl.rows.push(stored);
+        }
+        Ok(())
+    }
+
+    fn replay_update_row(&mut self, table: &Identifier, stored: &StoredRow) -> Result<()> {
+        let tbl = self.tables.get_mut(table).ok_or_else(|| {
+            wal_corrupt(format!(
+                "WAL replay update references missing table '{table}'"
+            ))
+        })?;
+        let old_row = if let Ok(pos) = tbl.rows.binary_search_by_key(&stored.row_id, |r| r.row_id) {
+            let prev = tbl.rows[pos].row.clone();
+            tbl.rows[pos] = stored.clone();
+            prev
+        } else {
+            return Err(wal_corrupt(format!(
+                "WAL replay update references missing row_id {} in table '{table}'",
+                stored.row_id
+            )));
+        };
+        if let Some(pk) = tbl.pk_index.as_mut() {
+            pk.update_row(stored.row_id, &old_row, &stored.row)
+                .map_err(|err| {
+                    wal_corrupt(format!("WAL replay PK index update failed on '{table}'"))
+                        .with_source(err)
                 })?;
-                tbl.rows.retain(|r| r.row_id != row_id);
+        }
+        for idx in self.indexes.values_mut() {
+            if &idx.spec().table == table {
+                idx.update_row(stored.row_id, &old_row, &stored.row)
+                    .map_err(|err| {
+                        wal_corrupt(format!(
+                            "WAL replay index '{}' update failed",
+                            idx.spec().name
+                        ))
+                        .with_source(err)
+                    })?;
+            }
+        }
+        Ok(())
+    }
+
+    fn replay_delete_row(&mut self, table: &Identifier, row_id: u64) -> Result<()> {
+        let tbl = self.tables.get_mut(table).ok_or_else(|| {
+            wal_corrupt(format!(
+                "WAL replay delete references missing table '{table}'"
+            ))
+        })?;
+        if let Ok(pos) = tbl.rows.binary_search_by_key(&row_id, |r| r.row_id) {
+            let removed = tbl.rows.remove(pos);
+            if let Some(pk) = tbl.pk_index.as_mut() {
+                pk.remove_row(row_id, &removed.row);
+            }
+            for idx in self.indexes.values_mut() {
+                if &idx.spec().table == table {
+                    idx.remove_row(row_id, &removed.row);
+                }
             }
         }
         Ok(())
@@ -861,8 +1215,74 @@ impl DbState {
         }
 
         self.tables.remove(table);
+        self.indexes.retain(|_, idx| &idx.spec().table != table);
         ops.push(WalOp::DropTable {
             table: table.clone(),
+            if_exists,
+        });
+        Ok(true)
+    }
+
+    fn create_index(&mut self, spec: &CreateIndexSpec, ops: &mut Vec<WalOp>) -> Result<()> {
+        spec.validate()?;
+        if self.indexes.contains_key(&spec.name) {
+            if spec.if_not_exists {
+                return Ok(());
+            }
+            return Err(ForgeError::new(
+                ERR_DATA_INDEX_EXISTS,
+                format!("index '{}' already exists", spec.name),
+            )
+            .with_context(spec.name.as_str()));
+        }
+
+        let tbl = self.tables.get(&spec.table).ok_or_else(|| {
+            ForgeError::new(
+                ERR_DATA_TABLE_NOT_FOUND,
+                format!("table '{}' not found for index '{}'", spec.table, spec.name),
+            )
+            .with_context(spec.table.as_str())
+        })?;
+
+        for col in &spec.columns {
+            if tbl.spec.column(col).is_none() {
+                return Err(ForgeError::new(
+                    ERR_DATA_SCHEMA_VIOLATION,
+                    format!(
+                        "index '{}' references non-existent column '{}.{}'",
+                        spec.name, spec.table, col
+                    ),
+                )
+                .with_context(format!("{}.{col}", spec.table)));
+            }
+        }
+
+        let mut idx = SecondaryIndex::new(spec.clone());
+        idx.rebuild(&tbl.rows)?;
+        self.indexes.insert(spec.name.clone(), idx);
+        ops.push(WalOp::CreateIndex(spec.clone()));
+        Ok(())
+    }
+
+    fn drop_index(
+        &mut self,
+        name: &Identifier,
+        if_exists: bool,
+        ops: &mut Vec<WalOp>,
+    ) -> Result<bool> {
+        if !self.indexes.contains_key(name) {
+            if if_exists {
+                return Ok(false);
+            }
+            return Err(ForgeError::new(
+                ERR_DATA_INDEX_NOT_FOUND,
+                format!("index '{name}' not found"),
+            )
+            .with_context(name.as_str()));
+        }
+        self.indexes.remove(name);
+        ops.push(WalOp::DropIndex {
+            name: name.clone(),
             if_exists,
         });
         Ok(true)
@@ -884,6 +1304,11 @@ impl DbState {
 
         let normalized = validate_and_normalize_row(&tbl.spec, row)?;
         check_uniqueness_constraints(&tbl.spec, &tbl.rows, &normalized, None)?;
+        for idx in self.indexes.values() {
+            if &idx.spec().table == table {
+                idx.check_unique(&normalized, None)?;
+            }
+        }
         check_child_foreign_keys(&self.tables, &tbl.spec, &normalized)?;
 
         let tbl_mut = self.tables.get_mut(table).ok_or_else(|| {
@@ -904,6 +1329,14 @@ impl DbState {
             version: RowVersion::INITIAL,
             row: normalized,
         };
+        if let Some(pk) = tbl_mut.pk_index.as_mut() {
+            pk.insert_row(row_id, &stored.row)?;
+        }
+        for idx in self.indexes.values_mut() {
+            if &idx.spec().table == table {
+                idx.insert_row(row_id, &stored.row)?;
+            }
+        }
         tbl_mut.rows.push(stored.clone());
         ops.push(WalOp::InsertRow {
             table: table.clone(),
@@ -1046,6 +1479,11 @@ impl DbState {
                     &normalized,
                     Some(old_stored.row_id),
                 )?;
+                for index in candidate.indexes.values() {
+                    if &index.spec().table == table {
+                        index.check_unique(&normalized, Some(old_stored.row_id))?;
+                    }
+                }
             }
             check_child_foreign_keys(&candidate.tables, &spec, &normalized)?;
 
@@ -1055,7 +1493,15 @@ impl DbState {
                 row: normalized,
             };
             if let Some(tbl_mut) = candidate.tables.get_mut(table) {
+                if let Some(pk) = tbl_mut.pk_index.as_mut() {
+                    pk.update_row(old_stored.row_id, &old_stored.row, &updated_stored.row)?;
+                }
                 tbl_mut.rows[idx] = updated_stored.clone();
+            }
+            for index in candidate.indexes.values_mut() {
+                if &index.spec().table == table {
+                    index.update_row(old_stored.row_id, &old_stored.row, &updated_stored.row)?;
+                }
             }
             staged_ops.push(WalOp::UpdateRow {
                 table: table.clone(),
@@ -1066,6 +1512,7 @@ impl DbState {
             // Enforce parent-side referential integrity if referenced columns changed.
             enforce_parent_fk_on_update(
                 &mut candidate.tables,
+                &mut candidate.indexes,
                 table,
                 &old_stored.row,
                 &updated_stored.row,
@@ -1124,7 +1571,19 @@ impl DbState {
         let delete_ids: BTreeSet<u64> = matched_rows.iter().map(|r| r.row_id).collect();
 
         if let Some(tbl_mut) = candidate.tables.get_mut(table) {
+            if let Some(pk) = tbl_mut.pk_index.as_mut() {
+                for deleted in &matched_rows {
+                    pk.remove_row(deleted.row_id, &deleted.row);
+                }
+            }
             tbl_mut.rows.retain(|r| !delete_ids.contains(&r.row_id));
+        }
+        for index in candidate.indexes.values_mut() {
+            if &index.spec().table == table {
+                for deleted in &matched_rows {
+                    index.remove_row(deleted.row_id, &deleted.row);
+                }
+            }
         }
         for stored in &matched_rows {
             staged_ops.push(WalOp::DeleteRow {
@@ -1137,6 +1596,7 @@ impl DbState {
         for deleted in &matched_rows {
             enforce_parent_fk_on_delete(
                 &mut candidate.tables,
+                &mut candidate.indexes,
                 table,
                 &deleted.row,
                 &mut staged_ops,
@@ -1469,6 +1929,7 @@ fn check_child_foreign_keys(
 
 fn enforce_parent_fk_on_delete(
     tables: &mut BTreeMap<Identifier, EmbeddedTable>,
+    indexes: &mut BTreeMap<Identifier, SecondaryIndex>,
     parent_table: &Identifier,
     deleted_parent_row: &Row,
     ops: &mut Vec<WalOp>,
@@ -1528,51 +1989,42 @@ fn enforce_parent_fk_on_delete(
             ReferentialAction::Cascade => {
                 let ids: BTreeSet<u64> = matching_child_rows.iter().map(|r| r.row_id).collect();
                 if let Some(child_tbl) = tables.get_mut(&child_name) {
+                    if let Some(pk) = child_tbl.pk_index.as_mut() {
+                        for child_row in &matching_child_rows {
+                            pk.remove_row(child_row.row_id, &child_row.row);
+                        }
+                    }
                     child_tbl.rows.retain(|r| !ids.contains(&r.row_id));
+                }
+                for index in indexes.values_mut() {
+                    if index.spec().table == child_name {
+                        for child_row in &matching_child_rows {
+                            index.remove_row(child_row.row_id, &child_row.row);
+                        }
+                    }
                 }
                 for child_row in &matching_child_rows {
                     ops.push(WalOp::DeleteRow {
                         table: child_name.clone(),
                         row_id: child_row.row_id,
                     });
-                    enforce_parent_fk_on_delete(tables, &child_name, &child_row.row, ops)?;
+                    enforce_parent_fk_on_delete(tables, indexes, &child_name, &child_row.row, ops)?;
                 }
             }
             ReferentialAction::SetNull => {
-                let child_spec =
-                    tables
-                        .get(&child_name)
-                        .map(|t| t.spec.clone())
-                        .ok_or_else(|| {
-                            ForgeError::new(
-                                ERR_DATA_TABLE_NOT_FOUND,
-                                format!("table '{child_name}' missing"),
-                            )
-                        })?;
                 for child_row in &matching_child_rows {
                     let mut updated_row = child_row.row.clone();
                     for col in &fk.columns {
                         updated_row.insert(col.clone(), ParamValue::Null);
                     }
-                    let normalized = validate_and_normalize_row(&child_spec, updated_row)?;
-                    let next_ver = child_row.version.next()?;
-                    let stored = StoredRow {
-                        row_id: child_row.row_id,
-                        version: next_ver,
-                        row: normalized,
-                    };
-                    if let Some(child_tbl) = tables.get_mut(&child_name)
-                        && let Some(slot) = child_tbl
-                            .rows
-                            .iter_mut()
-                            .find(|r| r.row_id == child_row.row_id)
-                    {
-                        *slot = stored.clone();
-                    }
-                    ops.push(WalOp::UpdateRow {
-                        table: child_name.clone(),
-                        stored,
-                    });
+                    apply_fk_child_row_update(
+                        tables,
+                        indexes,
+                        &child_name,
+                        child_row,
+                        updated_row,
+                        ops,
+                    )?;
                 }
             }
         }
@@ -1582,6 +2034,7 @@ fn enforce_parent_fk_on_delete(
 
 fn enforce_parent_fk_on_update(
     tables: &mut BTreeMap<Identifier, EmbeddedTable>,
+    indexes: &mut BTreeMap<Identifier, SecondaryIndex>,
     parent_table: &Identifier,
     old_parent_row: &Row,
     new_parent_row: &Row,
@@ -1641,16 +2094,6 @@ fn enforce_parent_fk_on_update(
             }
             ReferentialAction::Cascade | ReferentialAction::SetNull => {
                 let is_cascade = matches!(fk.on_update, Some(ReferentialAction::Cascade));
-                let child_spec =
-                    tables
-                        .get(&child_name)
-                        .map(|t| t.spec.clone())
-                        .ok_or_else(|| {
-                            ForgeError::new(
-                                ERR_DATA_TABLE_NOT_FOUND,
-                                format!("table '{child_name}' missing"),
-                            )
-                        })?;
                 for child_row in &matching_child_rows {
                     let mut updated_row = child_row.row.clone();
                     for (idx, col) in fk.columns.iter().enumerate() {
@@ -1661,29 +2104,71 @@ fn enforce_parent_fk_on_update(
                         };
                         updated_row.insert(col.clone(), next_val);
                     }
-                    let normalized = validate_and_normalize_row(&child_spec, updated_row)?;
-                    let next_ver = child_row.version.next()?;
-                    let stored = StoredRow {
-                        row_id: child_row.row_id,
-                        version: next_ver,
-                        row: normalized,
-                    };
-                    if let Some(child_tbl) = tables.get_mut(&child_name)
-                        && let Some(slot) = child_tbl
-                            .rows
-                            .iter_mut()
-                            .find(|r| r.row_id == child_row.row_id)
-                    {
-                        *slot = stored.clone();
-                    }
-                    ops.push(WalOp::UpdateRow {
-                        table: child_name.clone(),
-                        stored,
-                    });
+                    apply_fk_child_row_update(
+                        tables,
+                        indexes,
+                        &child_name,
+                        child_row,
+                        updated_row,
+                        ops,
+                    )?;
                 }
             }
         }
     }
+    Ok(())
+}
+
+fn apply_fk_child_row_update(
+    tables: &mut BTreeMap<Identifier, EmbeddedTable>,
+    indexes: &mut BTreeMap<Identifier, SecondaryIndex>,
+    child_name: &Identifier,
+    child_row: &StoredRow,
+    updated_row: Row,
+    ops: &mut Vec<WalOp>,
+) -> Result<()> {
+    let child_spec = tables
+        .get(child_name)
+        .map(|t| t.spec.clone())
+        .ok_or_else(|| {
+            ForgeError::new(
+                ERR_DATA_TABLE_NOT_FOUND,
+                format!("table '{child_name}' missing"),
+            )
+        })?;
+    let normalized = validate_and_normalize_row(&child_spec, updated_row)?;
+    for index in indexes.values() {
+        if &index.spec().table == child_name {
+            index.check_unique(&normalized, Some(child_row.row_id))?;
+        }
+    }
+    let next_ver = child_row.version.next()?;
+    let stored = StoredRow {
+        row_id: child_row.row_id,
+        version: next_ver,
+        row: normalized,
+    };
+    if let Some(child_tbl) = tables.get_mut(child_name) {
+        if let Some(pk) = child_tbl.pk_index.as_mut() {
+            pk.update_row(child_row.row_id, &child_row.row, &stored.row)?;
+        }
+        if let Some(slot) = child_tbl
+            .rows
+            .iter_mut()
+            .find(|r| r.row_id == child_row.row_id)
+        {
+            *slot = stored.clone();
+        }
+    }
+    for index in indexes.values_mut() {
+        if &index.spec().table == child_name {
+            index.update_row(child_row.row_id, &child_row.row, &stored.row)?;
+        }
+    }
+    ops.push(WalOp::UpdateRow {
+        table: child_name.clone(),
+        stored,
+    });
     Ok(())
 }
 
@@ -1938,8 +2423,9 @@ impl EmbeddedDatabase {
         self.execute_serialized_write(|state, ops| state.create_table(spec, ops))
     }
 
-    /// Drops `table` atomically. Returns `Ok(true)` if dropped, or `Ok(false)`
-    /// when `if_exists` is `true` and the table did not exist.
+    /// Drops `table` atomically (along with any dependent secondary indexes).
+    /// Returns `Ok(true)` if dropped, or `Ok(false)` when `if_exists` is `true`
+    /// and the table did not exist.
     ///
     /// # Errors
     ///
@@ -1947,6 +2433,95 @@ impl EmbeddedDatabase {
     /// [`ERR_DATA_WAL_IO`].
     pub fn drop_table(&self, table: &Identifier, if_exists: bool) -> Result<bool> {
         self.execute_serialized_write(|state, ops| state.drop_table(table, if_exists, ops))
+    }
+
+    /// Creates a secondary B-Tree index atomically using `spec` and persists it
+    /// to the WAL.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ERR_DATA_INDEX_EXISTS`], [`ERR_DATA_TABLE_NOT_FOUND`],
+    /// [`ERR_DATA_INVALID_DDL`], [`ERR_DATA_SCHEMA_VIOLATION`] (including
+    /// duplicate non-`NULL` keys on a `UNIQUE` index), or [`ERR_DATA_WAL_IO`].
+    pub fn create_index(&self, spec: &CreateIndexSpec) -> Result<()> {
+        self.execute_serialized_write(|state, ops| state.create_index(spec, ops))
+    }
+
+    /// Drops the secondary index named `name` atomically. Returns `Ok(true)` if
+    /// dropped, or `Ok(false)` when `if_exists` is `true` and the index did not
+    /// exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ERR_DATA_INDEX_NOT_FOUND`] or [`ERR_DATA_WAL_IO`].
+    pub fn drop_index(&self, name: &Identifier, if_exists: bool) -> Result<bool> {
+        self.execute_serialized_write(|state, ops| state.drop_index(name, if_exists, ops))
+    }
+
+    /// Returns `true` if a secondary index named `name` exists.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ERR_DATA_TX_CONFLICT`] if the internal lock is poisoned.
+    pub fn has_index(&self, name: &Identifier) -> Result<bool> {
+        let guard = self.state.read().map_err(|_| {
+            ForgeError::new(
+                ERR_DATA_TX_CONFLICT,
+                "embedded database state lock is poisoned",
+            )
+        })?;
+        Ok(guard.indexes.contains_key(name))
+    }
+
+    /// Returns the sorted list of existing secondary index identifiers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ERR_DATA_TX_CONFLICT`] if the internal lock is poisoned.
+    pub fn index_names(&self) -> Result<Vec<Identifier>> {
+        let guard = self.state.read().map_err(|_| {
+            ForgeError::new(
+                ERR_DATA_TX_CONFLICT,
+                "embedded database state lock is poisoned",
+            )
+        })?;
+        Ok(guard.indexes.keys().cloned().collect())
+    }
+
+    /// Returns the [`CreateIndexSpec`] of secondary index `name`, if it exists.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ERR_DATA_TX_CONFLICT`] if the internal lock is poisoned.
+    pub fn index_spec(&self, name: &Identifier) -> Result<Option<CreateIndexSpec>> {
+        let guard = self.state.read().map_err(|_| {
+            ForgeError::new(
+                ERR_DATA_TX_CONFLICT,
+                "embedded database state lock is poisoned",
+            )
+        })?;
+        Ok(guard.indexes.get(name).map(|i| i.spec().clone()))
+    }
+
+    /// Returns all secondary index specifications attached to `table`, sorted by
+    /// index name.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ERR_DATA_TX_CONFLICT`] if the internal lock is poisoned.
+    pub fn table_indexes(&self, table: &Identifier) -> Result<Vec<CreateIndexSpec>> {
+        let guard = self.state.read().map_err(|_| {
+            ForgeError::new(
+                ERR_DATA_TX_CONFLICT,
+                "embedded database state lock is poisoned",
+            )
+        })?;
+        Ok(guard
+            .indexes
+            .values()
+            .filter(|i| &i.spec().table == table)
+            .map(|i| i.spec().clone())
+            .collect())
     }
 
     /// Returns `true` if `table` currently exists in the committed database.
@@ -2132,7 +2707,8 @@ impl EmbeddedDatabase {
     }
 
     /// Executes a [`SelectBuilder`] query against a consistent snapshot of the
-    /// committed database state.
+    /// committed database state, using secondary B-Tree indexes or primary-key
+    /// lookups automatically when applicable.
     ///
     /// # Errors
     ///
@@ -2143,6 +2719,22 @@ impl EmbeddedDatabase {
         self.execute_plan(&plan)
     }
 
+    /// Executes a [`SelectBuilder`] query and returns both the resulting rows
+    /// and [`QueryExecutionStats`] (including the [`QueryExplainPlan`] and rows
+    /// scanned).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ERR_DATA_TABLE_NOT_FOUND`], [`ERR_DATA_SCHEMA_VIOLATION`],
+    /// [`ERR_DATA_INVALID_QUERY`], or [`ERR_DATA_TX_CONFLICT`].
+    pub fn execute_select_with_stats(
+        &self,
+        builder: &SelectBuilder,
+    ) -> Result<(Vec<Row>, QueryExecutionStats)> {
+        let plan = QueryPlan::from_select(builder)?;
+        self.execute_plan_with_stats(&plan)
+    }
+
     /// Executes a compiled [`QueryPlan`] against a consistent snapshot of the
     /// committed database state.
     ///
@@ -2151,13 +2743,57 @@ impl EmbeddedDatabase {
     /// Returns [`ERR_DATA_TABLE_NOT_FOUND`], [`ERR_DATA_SCHEMA_VIOLATION`],
     /// [`ERR_DATA_INVALID_QUERY`], or [`ERR_DATA_TX_CONFLICT`].
     pub fn execute_plan(&self, plan: &QueryPlan) -> Result<Vec<Row>> {
+        let (rows, _) = self.execute_plan_with_stats(plan)?;
+        Ok(rows)
+    }
+
+    /// Executes a compiled [`QueryPlan`] and returns both the resulting rows
+    /// and [`QueryExecutionStats`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ERR_DATA_TABLE_NOT_FOUND`], [`ERR_DATA_SCHEMA_VIOLATION`],
+    /// [`ERR_DATA_INVALID_QUERY`], or [`ERR_DATA_TX_CONFLICT`].
+    pub fn execute_plan_with_stats(
+        &self,
+        plan: &QueryPlan,
+    ) -> Result<(Vec<Row>, QueryExecutionStats)> {
         let guard = self.state.read().map_err(|_| {
             ForgeError::new(
                 ERR_DATA_TX_CONFLICT,
                 "embedded database state lock is poisoned",
             )
         })?;
-        execute_query_plan(&guard, plan)
+        execute_query_plan_with_stats(&guard, plan)
+    }
+
+    /// Plans `plan` against the current committed tables and secondary indexes
+    /// without executing it, returning a structured [`QueryExplainPlan`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ERR_DATA_TABLE_NOT_FOUND`], [`ERR_DATA_SCHEMA_VIOLATION`],
+    /// [`ERR_DATA_INVALID_QUERY`], or [`ERR_DATA_TX_CONFLICT`].
+    pub fn explain_select(&self, plan: &QueryPlan) -> Result<QueryExplainPlan> {
+        let guard = self.state.read().map_err(|_| {
+            ForgeError::new(
+                ERR_DATA_TX_CONFLICT,
+                "embedded database state lock is poisoned",
+            )
+        })?;
+        explain_query_plan(&guard, plan)
+    }
+
+    /// Convenience wrapper over [`Self::explain_select`] accepting a
+    /// [`SelectBuilder`] directly.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ERR_DATA_TABLE_NOT_FOUND`], [`ERR_DATA_SCHEMA_VIOLATION`],
+    /// [`ERR_DATA_INVALID_QUERY`], or [`ERR_DATA_TX_CONFLICT`].
+    pub fn explain_select_builder(&self, builder: &SelectBuilder) -> Result<QueryExplainPlan> {
+        let plan = QueryPlan::from_select(builder)?;
+        self.explain_select(&plan)
     }
 
     /// Performs an atomic snapshot checkpoint and WAL compaction.
@@ -2320,13 +2956,42 @@ impl EmbeddedTx<'_> {
         self.staged.create_table(spec, &mut self.ops)
     }
 
-    /// Drops a table inside this transaction.
+    /// Drops a table inside this transaction (along with dependent indexes).
     ///
     /// # Errors
     ///
     /// Returns [`ERR_DATA_TABLE_NOT_FOUND`] or [`ERR_DATA_SCHEMA_VIOLATION`].
     pub fn drop_table(&mut self, table: &Identifier, if_exists: bool) -> Result<bool> {
         self.staged.drop_table(table, if_exists, &mut self.ops)
+    }
+
+    /// Creates a secondary B-Tree index inside this transaction using `spec`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ERR_DATA_INDEX_EXISTS`], [`ERR_DATA_TABLE_NOT_FOUND`],
+    /// [`ERR_DATA_INVALID_DDL`], or [`ERR_DATA_SCHEMA_VIOLATION`].
+    pub fn create_index(&mut self, spec: &CreateIndexSpec) -> Result<()> {
+        self.staged.create_index(spec, &mut self.ops)
+    }
+
+    /// Drops a secondary index inside this transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ERR_DATA_INDEX_NOT_FOUND`].
+    pub fn drop_index(&mut self, name: &Identifier, if_exists: bool) -> Result<bool> {
+        self.staged.drop_index(name, if_exists, &mut self.ops)
+    }
+
+    /// Returns `true` if `name` exists as a secondary index in this transaction's view.
+    pub fn has_index(&self, name: &Identifier) -> bool {
+        self.staged.indexes.contains_key(name)
+    }
+
+    /// Returns the [`CreateIndexSpec`] of `name` in this transaction's view, if present.
+    pub fn index_spec(&self, name: &Identifier) -> Option<CreateIndexSpec> {
+        self.staged.indexes.get(name).map(|i| i.spec().clone())
     }
 
     /// Returns `true` if `table` exists in this transaction's view.
@@ -2491,7 +3156,31 @@ impl EmbeddedTx<'_> {
     /// Returns [`ERR_DATA_TABLE_NOT_FOUND`], [`ERR_DATA_SCHEMA_VIOLATION`], or
     /// [`ERR_DATA_INVALID_QUERY`].
     pub fn execute_plan(&self, plan: &QueryPlan) -> Result<Vec<Row>> {
-        execute_query_plan(&self.staged, plan)
+        let (rows, _) = execute_query_plan_with_stats(&self.staged, plan)?;
+        Ok(rows)
+    }
+
+    /// Plans `plan` against this transaction's staged tables and indexes,
+    /// returning a structured [`QueryExplainPlan`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ERR_DATA_TABLE_NOT_FOUND`], [`ERR_DATA_SCHEMA_VIOLATION`], or
+    /// [`ERR_DATA_INVALID_QUERY`].
+    pub fn explain_select(&self, plan: &QueryPlan) -> Result<QueryExplainPlan> {
+        explain_query_plan(&self.staged, plan)
+    }
+
+    /// Convenience wrapper over [`Self::explain_select`] accepting a
+    /// [`SelectBuilder`] directly.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ERR_DATA_TABLE_NOT_FOUND`], [`ERR_DATA_SCHEMA_VIOLATION`], or
+    /// [`ERR_DATA_INVALID_QUERY`].
+    pub fn explain_select_builder(&self, builder: &SelectBuilder) -> Result<QueryExplainPlan> {
+        let plan = QueryPlan::from_select(builder)?;
+        self.explain_select(&plan)
     }
 
     /// Atomically persists all staged mutations to the WAL (`sync_data`) and
@@ -2887,14 +3576,601 @@ struct ProjectedEntry {
     source_rows: Vec<EvalRow>,
 }
 
-fn execute_query_plan(state: &DbState, plan: &QueryPlan) -> Result<Vec<Row>> {
-    // 1. Load primary FROM table and execute JOINs.
-    let (scope, current_rows) = load_from_and_joins(state, plan)?;
+#[derive(Debug, Clone)]
+enum DriverStrategy {
+    TableScan,
+    PrimaryKeySeek {
+        prefix: Vec<ParamValue>,
+        in_values: Option<Vec<ParamValue>>,
+        matched_pred_indices: BTreeSet<usize>,
+    },
+    IndexSeek {
+        index_name: Identifier,
+        prefix: Vec<ParamValue>,
+        in_values: Option<Vec<ParamValue>>,
+        matched_pred_indices: BTreeSet<usize>,
+    },
+    IndexRangeScan {
+        index_name: Identifier,
+        prefix: Vec<ParamValue>,
+        bound: ValueRangeBound,
+        matched_pred_indices: BTreeSet<usize>,
+    },
+}
 
-    // 2. Validate WHERE / GROUP BY / HAVING / SELECT column references upfront.
+#[derive(Debug, Clone)]
+enum JoinProbeStrategy {
+    TableScan,
+    PrimaryKey {
+        outer_col: ColumnRef,
+    },
+    SecondaryIndex {
+        outer_col: ColumnRef,
+        index_name: Identifier,
+    },
+}
+
+struct PlannedQuery {
+    driver: DriverStrategy,
+    join_strategies: Vec<JoinProbeStrategy>,
+    explain: QueryExplainPlan,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum RangeOp {
+    Gt,
+    Gte,
+    Lt,
+    Lte,
+}
+
+#[derive(Default)]
+struct DrivingPredicates {
+    equalities: BTreeMap<Identifier, Vec<(usize, ParamValue)>>,
+    in_lists: BTreeMap<Identifier, Vec<(usize, Vec<ParamValue>)>>,
+    ranges: BTreeMap<Identifier, Vec<(usize, RangeOp, ParamValue)>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct CandidateScore {
+    tier: u8,
+    matched_cols: usize,
+    tightness: u8,
+    is_unique: bool,
+    inv_in_len: usize,
+    inv_total_cols: usize,
+}
+
+fn explain_query_plan(state: &DbState, plan: &QueryPlan) -> Result<QueryExplainPlan> {
+    Ok(plan_query(state, plan)?.explain)
+}
+
+fn plan_query(state: &DbState, plan: &QueryPlan) -> Result<PlannedQuery> {
+    let base_tbl = state.tables.get(&plan.table).ok_or_else(|| {
+        ForgeError::new(
+            ERR_DATA_TABLE_NOT_FOUND,
+            format!("table '{}' not found", plan.table),
+        )
+        .with_context(plan.table.as_str())
+    })?;
+
+    let mut scope = ScopeSchema::from_table(&plan.table, plan.table_alias.as_ref(), &base_tbl.spec);
+    let mut join_strategies = Vec::with_capacity(plan.joins.len());
+    let mut join_steps = Vec::with_capacity(plan.joins.len());
+
+    for join in &plan.joins {
+        let right_tbl = state.tables.get(&join.table).ok_or_else(|| {
+            ForgeError::new(
+                ERR_DATA_TABLE_NOT_FOUND,
+                format!("joined table '{}' not found", join.table),
+            )
+            .with_context(join.table.as_str())
+        })?;
+        let prev_scope = scope.clone();
+        let right_scope =
+            ScopeSchema::from_table(&join.table, join.alias.as_ref(), &right_tbl.spec);
+        scope.extend_table(&join.table, join.alias.as_ref(), &right_tbl.spec);
+        scope.validate_col_ref(&join.left_col)?;
+        scope.validate_col_ref(&join.right_col)?;
+
+        let (strategy, access_path) =
+            plan_join_probe(state, join, &prev_scope, &right_scope, right_tbl);
+        join_strategies.push(strategy);
+        join_steps.push(JoinExplainStep {
+            kind: join.kind,
+            table: join.table.clone(),
+            alias: join.alias.clone(),
+            access_path,
+            condition: format!(
+                "{} = {}",
+                format_col_ref(&join.left_col),
+                format_col_ref(&join.right_col)
+            ),
+        });
+    }
+
     validate_plan_references(&scope, plan)?;
 
-    // 3. Apply WHERE predicates (compound AND).
+    let driving = collect_driving_predicates(plan, &base_tbl.spec);
+    let (driver, access_path) = select_driver_strategy(state, plan, base_tbl, &driving);
+    let matched_indices = match &driver {
+        DriverStrategy::TableScan => BTreeSet::new(),
+        DriverStrategy::PrimaryKeySeek {
+            matched_pred_indices,
+            ..
+        }
+        | DriverStrategy::IndexSeek {
+            matched_pred_indices,
+            ..
+        }
+        | DriverStrategy::IndexRangeScan {
+            matched_pred_indices,
+            ..
+        } => matched_pred_indices.clone(),
+    };
+
+    let mut pushed_predicates = Vec::new();
+    let mut residual_filters = Vec::new();
+    for (idx, pred) in plan.predicates.iter().enumerate() {
+        let formatted = format_where_predicate(pred);
+        if matched_indices.contains(&idx) {
+            pushed_predicates.push(formatted);
+        } else {
+            residual_filters.push(formatted);
+        }
+    }
+
+    let explain = QueryExplainPlan {
+        access_path,
+        pushed_predicates,
+        residual_filters,
+        joins: join_steps,
+        group_by: plan.group_by.iter().map(format_col_ref).collect(),
+        having: plan.having.iter().map(format_having_clause).collect(),
+        order_by: plan
+            .order_by
+            .iter()
+            .map(|(c, d)| {
+                let dir = match d {
+                    SortDirection::Asc => "ASC",
+                    SortDirection::Desc => "DESC",
+                };
+                format!("{} {dir}", format_col_ref(c))
+            })
+            .collect(),
+        limit: plan.limit,
+        offset: plan.offset,
+    };
+
+    Ok(PlannedQuery {
+        driver,
+        join_strategies,
+        explain,
+    })
+}
+
+fn plan_join_probe(
+    state: &DbState,
+    join: &JoinClause,
+    prev_scope: &ScopeSchema,
+    right_scope: &ScopeSchema,
+    right_tbl: &EmbeddedTable,
+) -> (JoinProbeStrategy, AccessPath) {
+    let probe_pair = if prev_scope.validate_col_ref(&join.left_col).is_ok()
+        && right_scope.validate_col_ref(&join.right_col).is_ok()
+    {
+        Some((join.left_col.clone(), join.right_col.column().clone()))
+    } else if prev_scope.validate_col_ref(&join.right_col).is_ok()
+        && right_scope.validate_col_ref(&join.left_col).is_ok()
+    {
+        Some((join.right_col.clone(), join.left_col.column().clone()))
+    } else {
+        None
+    };
+
+    let Some((outer_col, inner_col)) = probe_pair else {
+        return (
+            JoinProbeStrategy::TableScan,
+            AccessPath::TableScan {
+                table: join.table.clone(),
+            },
+        );
+    };
+
+    if right_tbl.spec.primary_key.len() == 1
+        && right_tbl.spec.primary_key[0] == inner_col
+        && right_tbl.pk_index.is_some()
+    {
+        return (
+            JoinProbeStrategy::PrimaryKey { outer_col },
+            AccessPath::PrimaryKeySeek {
+                table: join.table.clone(),
+            },
+        );
+    }
+
+    let mut best_idx: Option<&SecondaryIndex> = None;
+    for idx in state.indexes.values() {
+        let spec = idx.spec();
+        if spec.table != join.table || spec.columns.first() != Some(&inner_col) {
+            continue;
+        }
+        let replace = match best_idx {
+            None => true,
+            Some(curr) => {
+                let curr_key = (
+                    !curr.spec().unique,
+                    curr.spec().columns.len(),
+                    curr.spec().name.as_str(),
+                );
+                let cand_key = (!spec.unique, spec.columns.len(), spec.name.as_str());
+                cand_key < curr_key
+            }
+        };
+        if replace {
+            best_idx = Some(idx);
+        }
+    }
+
+    if let Some(idx) = best_idx {
+        let idx_name = idx.spec().name.clone();
+        return (
+            JoinProbeStrategy::SecondaryIndex {
+                outer_col,
+                index_name: idx_name.clone(),
+            },
+            AccessPath::IndexSeek {
+                table: join.table.clone(),
+                index_name: idx_name,
+                columns: vec![inner_col],
+            },
+        );
+    }
+
+    (
+        JoinProbeStrategy::TableScan,
+        AccessPath::TableScan {
+            table: join.table.clone(),
+        },
+    )
+}
+
+fn collect_driving_predicates(plan: &QueryPlan, base_spec: &CreateTableSpec) -> DrivingPredicates {
+    let mut out = DrivingPredicates::default();
+    for (idx, pred) in plan.predicates.iter().enumerate() {
+        match pred {
+            WherePredicate::Eq(col, val) if targets_driving_table(col, plan, base_spec) => {
+                out.equalities
+                    .entry(col.column().clone())
+                    .or_default()
+                    .push((idx, val.clone()));
+            }
+            WherePredicate::In(col, vals) if targets_driving_table(col, plan, base_spec) => {
+                out.in_lists
+                    .entry(col.column().clone())
+                    .or_default()
+                    .push((idx, vals.clone()));
+            }
+            WherePredicate::Gt(col, val) if targets_driving_table(col, plan, base_spec) => {
+                out.ranges.entry(col.column().clone()).or_default().push((
+                    idx,
+                    RangeOp::Gt,
+                    val.clone(),
+                ));
+            }
+            WherePredicate::Gte(col, val) if targets_driving_table(col, plan, base_spec) => {
+                out.ranges.entry(col.column().clone()).or_default().push((
+                    idx,
+                    RangeOp::Gte,
+                    val.clone(),
+                ));
+            }
+            WherePredicate::Lt(col, val) if targets_driving_table(col, plan, base_spec) => {
+                out.ranges.entry(col.column().clone()).or_default().push((
+                    idx,
+                    RangeOp::Lt,
+                    val.clone(),
+                ));
+            }
+            WherePredicate::Lte(col, val) if targets_driving_table(col, plan, base_spec) => {
+                out.ranges.entry(col.column().clone()).or_default().push((
+                    idx,
+                    RangeOp::Lte,
+                    val.clone(),
+                ));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn targets_driving_table(
+    col_ref: &ColumnRef,
+    plan: &QueryPlan,
+    base_spec: &CreateTableSpec,
+) -> bool {
+    if base_spec.column(col_ref.column()).is_none() {
+        return false;
+    }
+    match col_ref.qualifier() {
+        None => true,
+        Some(q) => plan.table_alias.as_ref() == Some(q) || &plan.table == q,
+    }
+}
+
+fn select_driver_strategy(
+    state: &DbState,
+    plan: &QueryPlan,
+    base_tbl: &EmbeddedTable,
+    driving: &DrivingPredicates,
+) -> (DriverStrategy, AccessPath) {
+    let mut best: Option<(CandidateScore, DriverStrategy, AccessPath)> = None;
+
+    // 1. Evaluate Primary Key seek candidate.
+    if let Some((score, strat, path)) = evaluate_pk_candidate(plan, base_tbl, driving) {
+        best = Some((score, strat, path));
+    }
+
+    // 2. Evaluate all secondary indexes on the driving table in deterministic name order.
+    for idx in state.indexes.values() {
+        if idx.spec().table != plan.table {
+            continue;
+        }
+        if let Some((score, strat, path)) = evaluate_index_candidate(plan, idx.spec(), driving) {
+            let take = match &best {
+                None => true,
+                Some((curr_score, _, _)) => score > *curr_score,
+            };
+            if take {
+                best = Some((score, strat, path));
+            }
+        }
+    }
+
+    match best {
+        Some((_, strat, path)) => (strat, path),
+        None => (
+            DriverStrategy::TableScan,
+            AccessPath::TableScan {
+                table: plan.table.clone(),
+            },
+        ),
+    }
+}
+
+fn evaluate_pk_candidate(
+    plan: &QueryPlan,
+    base_tbl: &EmbeddedTable,
+    driving: &DrivingPredicates,
+) -> Option<(CandidateScore, DriverStrategy, AccessPath)> {
+    if base_tbl.spec.primary_key.is_empty() || base_tbl.pk_index.is_none() {
+        return None;
+    }
+    let pk_cols = &base_tbl.spec.primary_key;
+
+    let mut prefix = Vec::with_capacity(pk_cols.len());
+    let mut matched = BTreeSet::new();
+    for col in pk_cols {
+        if let Some(eqs) = driving.equalities.get(col)
+            && let Some((pred_idx, val)) = eqs.first()
+        {
+            prefix.push(val.clone());
+            matched.insert(*pred_idx);
+        } else {
+            break;
+        }
+    }
+
+    if prefix.len() == pk_cols.len() {
+        let score = CandidateScore {
+            tier: 5,
+            matched_cols: pk_cols.len(),
+            tightness: 2,
+            is_unique: true,
+            inv_in_len: usize::MAX,
+            inv_total_cols: usize::MAX - pk_cols.len(),
+        };
+        return Some((
+            score,
+            DriverStrategy::PrimaryKeySeek {
+                prefix,
+                in_values: None,
+                matched_pred_indices: matched,
+            },
+            AccessPath::PrimaryKeySeek {
+                table: plan.table.clone(),
+            },
+        ));
+    }
+
+    if pk_cols.len() == 1
+        && let Some(ins) = driving.in_lists.get(&pk_cols[0])
+        && let Some((pred_idx, vals)) = ins.iter().min_by_key(|(_, v)| v.len())
+    {
+        matched.insert(*pred_idx);
+        let score = CandidateScore {
+            tier: 3,
+            matched_cols: 1,
+            tightness: 1,
+            is_unique: true,
+            inv_in_len: usize::MAX.saturating_sub(vals.len()),
+            inv_total_cols: usize::MAX - 1,
+        };
+        return Some((
+            score,
+            DriverStrategy::PrimaryKeySeek {
+                prefix: Vec::new(),
+                in_values: Some(vals.clone()),
+                matched_pred_indices: matched,
+            },
+            AccessPath::PrimaryKeySeek {
+                table: plan.table.clone(),
+            },
+        ));
+    }
+
+    None
+}
+
+fn evaluate_index_candidate(
+    plan: &QueryPlan,
+    spec: &CreateIndexSpec,
+    driving: &DrivingPredicates,
+) -> Option<(CandidateScore, DriverStrategy, AccessPath)> {
+    let mut prefix = Vec::new();
+    let mut matched_cols = Vec::new();
+    let mut matched_preds = BTreeSet::new();
+
+    for col in &spec.columns {
+        if let Some(eqs) = driving.equalities.get(col)
+            && let Some((pred_idx, val)) = eqs.first()
+        {
+            prefix.push(val.clone());
+            matched_cols.push(col.clone());
+            matched_preds.insert(*pred_idx);
+        } else {
+            break;
+        }
+    }
+
+    let total_cols = spec.columns.len();
+    if prefix.len() < total_cols {
+        let next_col = &spec.columns[prefix.len()];
+
+        // Check IN (...) on the next column after equality prefix.
+        if let Some(ins) = driving.in_lists.get(next_col)
+            && let Some((pred_idx, vals)) = ins.iter().min_by_key(|(_, v)| v.len())
+        {
+            matched_cols.push(next_col.clone());
+            matched_preds.insert(*pred_idx);
+            let score = CandidateScore {
+                tier: if prefix.is_empty() { 3 } else { 4 },
+                matched_cols: matched_cols.len(),
+                tightness: 1,
+                is_unique: spec.unique && matched_cols.len() == total_cols,
+                inv_in_len: usize::MAX.saturating_sub(vals.len()),
+                inv_total_cols: usize::MAX.saturating_sub(total_cols),
+            };
+            let path = AccessPath::IndexSeek {
+                table: plan.table.clone(),
+                index_name: spec.name.clone(),
+                columns: matched_cols,
+            };
+            let strat = DriverStrategy::IndexSeek {
+                index_name: spec.name.clone(),
+                prefix,
+                in_values: Some(vals.clone()),
+                matched_pred_indices: matched_preds,
+            };
+            return Some((score, strat, path));
+        }
+
+        // Check range bounds (<, <=, >, >=) on the next column after equality prefix.
+        if let Some(ranges) = driving.ranges.get(next_col) {
+            let (bound, range_preds) = build_tight_range_bound(ranges);
+            matched_cols.push(next_col.clone());
+            matched_preds.extend(range_preds);
+            let tightness = u8::from(bound.lower.is_some()) + u8::from(bound.upper.is_some());
+            let score = CandidateScore {
+                tier: if prefix.is_empty() { 2 } else { 4 },
+                matched_cols: matched_cols.len(),
+                tightness,
+                is_unique: spec.unique,
+                inv_in_len: 0,
+                inv_total_cols: usize::MAX.saturating_sub(total_cols),
+            };
+            let path = AccessPath::IndexRangeScan {
+                table: plan.table.clone(),
+                index_name: spec.name.clone(),
+                columns: matched_cols,
+            };
+            let strat = DriverStrategy::IndexRangeScan {
+                index_name: spec.name.clone(),
+                prefix,
+                bound,
+                matched_pred_indices: matched_preds,
+            };
+            return Some((score, strat, path));
+        }
+    }
+
+    if !prefix.is_empty() {
+        let is_full_unique = spec.unique && prefix.len() == total_cols;
+        let score = CandidateScore {
+            tier: if is_full_unique { 5 } else { 4 },
+            matched_cols: matched_cols.len(),
+            tightness: 2,
+            is_unique: spec.unique,
+            inv_in_len: usize::MAX,
+            inv_total_cols: usize::MAX.saturating_sub(total_cols),
+        };
+        let path = AccessPath::IndexSeek {
+            table: plan.table.clone(),
+            index_name: spec.name.clone(),
+            columns: matched_cols,
+        };
+        let strat = DriverStrategy::IndexSeek {
+            index_name: spec.name.clone(),
+            prefix,
+            in_values: None,
+            matched_pred_indices: matched_preds,
+        };
+        return Some((score, strat, path));
+    }
+
+    None
+}
+
+fn build_tight_range_bound(
+    ranges: &[(usize, RangeOp, ParamValue)],
+) -> (ValueRangeBound, Vec<usize>) {
+    let mut lower: Option<(ParamValue, bool)> = None;
+    let mut upper: Option<(ParamValue, bool)> = None;
+    let mut matched = Vec::with_capacity(ranges.len());
+
+    for (pred_idx, op, val) in ranges {
+        matched.push(*pred_idx);
+        match op {
+            RangeOp::Gt | RangeOp::Gte => {
+                let inc = matches!(op, RangeOp::Gte);
+                lower = match lower {
+                    None => Some((val.clone(), inc)),
+                    Some((cur_v, cur_inc)) => match compare_sql(val, &cur_v) {
+                        Some(Ordering::Equal) => Some((cur_v, cur_inc && inc)),
+                        Some(Ordering::Less) => Some((cur_v, cur_inc)),
+                        Some(Ordering::Greater) | None => Some((val.clone(), inc)),
+                    },
+                };
+            }
+            RangeOp::Lt | RangeOp::Lte => {
+                let inc = matches!(op, RangeOp::Lte);
+                upper = match upper {
+                    None => Some((val.clone(), inc)),
+                    Some((cur_v, cur_inc)) => match compare_sql(val, &cur_v) {
+                        Some(Ordering::Equal) => Some((cur_v, cur_inc && inc)),
+                        Some(Ordering::Greater) => Some((cur_v, cur_inc)),
+                        Some(Ordering::Less) | None => Some((val.clone(), inc)),
+                    },
+                };
+            }
+        }
+    }
+
+    (ValueRangeBound { lower, upper }, matched)
+}
+
+fn execute_query_plan_with_stats(
+    state: &DbState,
+    plan: &QueryPlan,
+) -> Result<(Vec<Row>, QueryExecutionStats)> {
+    // 1. Plan query (validates tables, joins, column scopes, and selects optimal access paths).
+    let planned = plan_query(state, plan)?;
+
+    // 2. Load driving table rows via chosen access path and execute JOINs.
+    let (current_rows, rows_scanned) = load_from_and_joins(state, plan, &planned)?;
+
+    // 3. Apply WHERE predicates (compound AND) — always verifies full SQL semantics.
     let mut filtered = Vec::with_capacity(current_rows.len());
     for row in current_rows {
         if eval_where_all(&row, &plan.predicates)? {
@@ -2936,10 +4212,92 @@ fn execute_query_plan(state: &DbState, plan: &QueryPlan) -> Result<Vec<Row>> {
         None => iter.map(|e| e.output).collect(),
     };
 
-    Ok(rows)
+    let exec_stats = QueryExecutionStats {
+        explain: planned.explain,
+        rows_scanned,
+        rows_returned: rows.len(),
+    };
+    Ok((rows, exec_stats))
 }
 
-fn load_from_and_joins(state: &DbState, plan: &QueryPlan) -> Result<(ScopeSchema, Vec<EvalRow>)> {
+fn load_driving_rows(
+    state: &DbState,
+    plan: &QueryPlan,
+    base_tbl: &EmbeddedTable,
+    driver: &DriverStrategy,
+) -> (Vec<EvalRow>, usize) {
+    let candidate_ids: Option<BTreeSet<u64>> = match driver {
+        DriverStrategy::TableScan => None,
+        DriverStrategy::PrimaryKeySeek {
+            prefix, in_values, ..
+        } => base_tbl.pk_index.as_ref().map(|pk| {
+            let col_types = base_tbl.column_types_for(&pk.spec().columns);
+            match in_values {
+                Some(vals) => pk.seek_in(prefix, vals, &col_types),
+                None => pk.seek_prefix(prefix, &col_types),
+            }
+        }),
+        DriverStrategy::IndexSeek {
+            index_name,
+            prefix,
+            in_values,
+            ..
+        } => state.indexes.get(index_name).map(|idx| {
+            let col_types = base_tbl.column_types_for(&idx.spec().columns);
+            match in_values {
+                Some(vals) => idx.seek_in(prefix, vals, &col_types),
+                None => idx.seek_prefix(prefix, &col_types),
+            }
+        }),
+        DriverStrategy::IndexRangeScan {
+            index_name,
+            prefix,
+            bound,
+            ..
+        } => state.indexes.get(index_name).map(|idx| {
+            let col_types = base_tbl.column_types_for(&idx.spec().columns);
+            idx.range_scan(prefix, bound, &col_types)
+        }),
+    };
+
+    if let Some(ids) = candidate_ids {
+        // BTreeSet iteration yields ascending row_id order — identical to TableScan!
+        let mut rows = Vec::with_capacity(ids.len());
+        for rid in ids {
+            if let Some(stored) = base_tbl.row_by_id(rid) {
+                rows.push(EvalRow::from_table_row(
+                    &plan.table,
+                    plan.table_alias.as_ref(),
+                    &base_tbl.spec,
+                    &stored.row,
+                ));
+            }
+        }
+        let scanned = rows.len();
+        (rows, scanned)
+    } else {
+        let rows: Vec<EvalRow> = base_tbl
+            .rows
+            .iter()
+            .map(|s| {
+                EvalRow::from_table_row(
+                    &plan.table,
+                    plan.table_alias.as_ref(),
+                    &base_tbl.spec,
+                    &s.row,
+                )
+            })
+            .collect();
+        let scanned = rows.len();
+        (rows, scanned)
+    }
+}
+
+fn load_from_and_joins(
+    state: &DbState,
+    plan: &QueryPlan,
+    planned: &PlannedQuery,
+) -> Result<(Vec<EvalRow>, usize)> {
     let base_tbl = state.tables.get(&plan.table).ok_or_else(|| {
         ForgeError::new(
             ERR_DATA_TABLE_NOT_FOUND,
@@ -2948,21 +4306,10 @@ fn load_from_and_joins(state: &DbState, plan: &QueryPlan) -> Result<(ScopeSchema
         .with_context(plan.table.as_str())
     })?;
 
-    let mut scope = ScopeSchema::from_table(&plan.table, plan.table_alias.as_ref(), &base_tbl.spec);
-    let mut current_rows: Vec<EvalRow> = base_tbl
-        .rows
-        .iter()
-        .map(|s| {
-            EvalRow::from_table_row(
-                &plan.table,
-                plan.table_alias.as_ref(),
-                &base_tbl.spec,
-                &s.row,
-            )
-        })
-        .collect();
+    let (mut current_rows, rows_scanned) =
+        load_driving_rows(state, plan, base_tbl, &planned.driver);
 
-    for join in &plan.joins {
+    for (join, strategy) in plan.joins.iter().zip(&planned.join_strategies) {
         let right_tbl = state.tables.get(&join.table).ok_or_else(|| {
             ForgeError::new(
                 ERR_DATA_TABLE_NOT_FOUND,
@@ -2970,42 +4317,199 @@ fn load_from_and_joins(state: &DbState, plan: &QueryPlan) -> Result<(ScopeSchema
             )
             .with_context(join.table.as_str())
         })?;
-        scope.extend_table(&join.table, join.alias.as_ref(), &right_tbl.spec);
-        scope.validate_col_ref(&join.left_col)?;
-        scope.validate_col_ref(&join.right_col)?;
-
-        let right_eval_rows: Vec<EvalRow> = right_tbl
-            .rows
-            .iter()
-            .map(|s| {
-                EvalRow::from_table_row(&join.table, join.alias.as_ref(), &right_tbl.spec, &s.row)
-            })
-            .collect();
-        let right_null = EvalRow::null_padded(&join.table, join.alias.as_ref(), &right_tbl.spec);
-
-        let mut joined = Vec::new();
-        for left_row in &current_rows {
-            let mut matched = false;
-            for right_row in &right_eval_rows {
-                let combined = left_row.combined(right_row);
-                let lv = combined.resolve(&join.left_col)?;
-                let rv = combined.resolve(&join.right_col)?;
-                if !matches!(lv, ParamValue::Null)
-                    && !matches!(rv, ParamValue::Null)
-                    && compare_sql(lv, rv) == Some(Ordering::Equal)
-                {
-                    joined.push(combined);
-                    matched = true;
-                }
-            }
-            if !matched && join.kind == JoinType::Left {
-                joined.push(left_row.combined(&right_null));
-            }
-        }
-        current_rows = joined;
+        current_rows = execute_join_step(state, &current_rows, join, strategy, right_tbl)?;
     }
 
-    Ok((scope, current_rows))
+    Ok((current_rows, rows_scanned))
+}
+
+fn execute_join_step(
+    state: &DbState,
+    current_rows: &[EvalRow],
+    join: &JoinClause,
+    strategy: &JoinProbeStrategy,
+    right_tbl: &EmbeddedTable,
+) -> Result<Vec<EvalRow>> {
+    let right_null = EvalRow::null_padded(&join.table, join.alias.as_ref(), &right_tbl.spec);
+    let mut joined = Vec::new();
+
+    match strategy {
+        JoinProbeStrategy::PrimaryKey { outer_col } => {
+            if let Some(pk) = right_tbl.pk_index.as_ref() {
+                execute_indexed_join_probe(
+                    current_rows,
+                    join,
+                    outer_col,
+                    pk,
+                    right_tbl,
+                    &right_null,
+                    &mut joined,
+                )?;
+            } else {
+                execute_table_scan_join(current_rows, join, right_tbl, &right_null, &mut joined)?;
+            }
+        }
+        JoinProbeStrategy::SecondaryIndex {
+            outer_col,
+            index_name,
+        } => {
+            if let Some(idx) = state.indexes.get(index_name) {
+                execute_indexed_join_probe(
+                    current_rows,
+                    join,
+                    outer_col,
+                    idx,
+                    right_tbl,
+                    &right_null,
+                    &mut joined,
+                )?;
+            } else {
+                execute_table_scan_join(current_rows, join, right_tbl, &right_null, &mut joined)?;
+            }
+        }
+        JoinProbeStrategy::TableScan => {
+            execute_table_scan_join(current_rows, join, right_tbl, &right_null, &mut joined)?;
+        }
+    }
+
+    Ok(joined)
+}
+
+fn execute_indexed_join_probe(
+    current_rows: &[EvalRow],
+    join: &JoinClause,
+    outer_col: &ColumnRef,
+    index: &SecondaryIndex,
+    right_tbl: &EmbeddedTable,
+    right_null: &EvalRow,
+    joined: &mut Vec<EvalRow>,
+) -> Result<()> {
+    let col_types = right_tbl.column_types_for(&index.spec().columns);
+    for left_row in current_rows {
+        let mut matched = false;
+        let outer_val = left_row.resolve(outer_col)?;
+        if !matches!(outer_val, ParamValue::Null) {
+            for rid in index.seek_prefix(core::slice::from_ref(outer_val), &col_types) {
+                if let Some(stored) = right_tbl.row_by_id(rid) {
+                    let right_row = EvalRow::from_table_row(
+                        &join.table,
+                        join.alias.as_ref(),
+                        &right_tbl.spec,
+                        &stored.row,
+                    );
+                    let combined = left_row.combined(&right_row);
+                    let lv = combined.resolve(&join.left_col)?;
+                    let rv = combined.resolve(&join.right_col)?;
+                    if !matches!(lv, ParamValue::Null)
+                        && !matches!(rv, ParamValue::Null)
+                        && compare_sql(lv, rv) == Some(Ordering::Equal)
+                    {
+                        joined.push(combined);
+                        matched = true;
+                    }
+                }
+            }
+        }
+        if !matched && join.kind == JoinType::Left {
+            joined.push(left_row.combined(right_null));
+        }
+    }
+    Ok(())
+}
+
+fn execute_table_scan_join(
+    current_rows: &[EvalRow],
+    join: &JoinClause,
+    right_tbl: &EmbeddedTable,
+    right_null: &EvalRow,
+    joined: &mut Vec<EvalRow>,
+) -> Result<()> {
+    let right_eval_rows: Vec<EvalRow> = right_tbl
+        .rows
+        .iter()
+        .map(|s| EvalRow::from_table_row(&join.table, join.alias.as_ref(), &right_tbl.spec, &s.row))
+        .collect();
+
+    for left_row in current_rows {
+        let mut matched = false;
+        for right_row in &right_eval_rows {
+            let combined = left_row.combined(right_row);
+            let lv = combined.resolve(&join.left_col)?;
+            let rv = combined.resolve(&join.right_col)?;
+            if !matches!(lv, ParamValue::Null)
+                && !matches!(rv, ParamValue::Null)
+                && compare_sql(lv, rv) == Some(Ordering::Equal)
+            {
+                joined.push(combined);
+                matched = true;
+            }
+        }
+        if !matched && join.kind == JoinType::Left {
+            joined.push(left_row.combined(right_null));
+        }
+    }
+    Ok(())
+}
+
+fn format_col_ref(col: &ColumnRef) -> String {
+    match col.qualifier() {
+        Some(q) => format!("{q}.{}", col.column()),
+        None => col.column().as_str().to_owned(),
+    }
+}
+
+fn format_param_value(val: &ParamValue) -> String {
+    match val {
+        ParamValue::Null => String::from("NULL"),
+        ParamValue::Bool(b) => b.to_string(),
+        ParamValue::I64(i) => i.to_string(),
+        ParamValue::F64(f) => f.to_string(),
+        ParamValue::Text(s) => format!("'{s}'"),
+        ParamValue::Bytes(b) => format!("BLOB({} bytes)", b.len()),
+    }
+}
+
+fn format_where_predicate(pred: &WherePredicate) -> String {
+    match pred {
+        WherePredicate::Eq(c, v) => format!("{} = {}", format_col_ref(c), format_param_value(v)),
+        WherePredicate::Ne(c, v) => format!("{} <> {}", format_col_ref(c), format_param_value(v)),
+        WherePredicate::Gt(c, v) => format!("{} > {}", format_col_ref(c), format_param_value(v)),
+        WherePredicate::Gte(c, v) => format!("{} >= {}", format_col_ref(c), format_param_value(v)),
+        WherePredicate::Lt(c, v) => format!("{} < {}", format_col_ref(c), format_param_value(v)),
+        WherePredicate::Lte(c, v) => format!("{} <= {}", format_col_ref(c), format_param_value(v)),
+        WherePredicate::In(c, vals) => {
+            let items: Vec<String> = vals.iter().map(format_param_value).collect();
+            format!("{} IN ({})", format_col_ref(c), items.join(", "))
+        }
+        WherePredicate::IsNull(c) => format!("{} IS NULL", format_col_ref(c)),
+        WherePredicate::IsNotNull(c) => format!("{} IS NOT NULL", format_col_ref(c)),
+    }
+}
+
+fn format_having_clause(clause: &HavingClause) -> String {
+    let lhs = match &clause.expr {
+        HavingExpr::Column(c) => format_col_ref(c),
+        HavingExpr::CountAll => String::from("COUNT(*)"),
+        HavingExpr::Aggregate { func, column } => {
+            let f_name = match func {
+                AggregateFunction::Count => "COUNT",
+                AggregateFunction::Sum => "SUM",
+                AggregateFunction::Avg => "AVG",
+                AggregateFunction::Min => "MIN",
+                AggregateFunction::Max => "MAX",
+            };
+            format!("{f_name}({})", format_col_ref(column))
+        }
+    };
+    let op = match clause.op {
+        ComparisonOp::Eq => "=",
+        ComparisonOp::Ne => "<>",
+        ComparisonOp::Gt => ">",
+        ComparisonOp::Gte => ">=",
+        ComparisonOp::Lt => "<",
+        ComparisonOp::Lte => "<=",
+    };
+    format!("{lhs} {op} {}", format_param_value(&clause.value))
 }
 
 fn apply_order_by(
