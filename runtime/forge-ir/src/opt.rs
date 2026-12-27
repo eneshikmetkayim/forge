@@ -9,7 +9,9 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use forge_foundation::{ForgeError, Result};
 
-use crate::ir::{BasicBlock, CondBranchKind, IrFunction, IrInst, IrModule, Terminator};
+use crate::ir::{
+    BasicBlock, CondBranchKind, FastArrayElemKind, IrFunction, IrInst, IrModule, Terminator,
+};
 use crate::types::{BlockId, IrType, SafepointId, SafepointMetadata, ValueId};
 
 /// Maximum fixpoint iterations executed by [`optimize_function`] to guarantee fast,
@@ -46,6 +48,9 @@ pub struct OptStats {
     pub functions_inlined: usize,
     /// Pure non-trapping loop-invariant computations hoisted into loop preheaders.
     pub loop_invariants_hoisted: usize,
+    /// GC-safe loop-invariant primitive array `(data_ptr, len)` views hoisted into loop
+    /// preheaders for direct native bounds-checked x64/SSE2 array load/store.
+    pub array_views_hoisted: usize,
     /// Redundant SSA copies, promoted locals, and forwarded local/arg loads eliminated.
     pub copies_propagated: usize,
     /// Dead pure instructions, dead scalar local stores, and unreachable blocks removed.
@@ -61,6 +66,7 @@ impl OptStats {
             + self.algebraic_simplifications
             + self.functions_inlined
             + self.loop_invariants_hoisted
+            + self.array_views_hoisted
             + self.copies_propagated
             + self.dead_instructions_removed
     }
@@ -72,6 +78,7 @@ impl OptStats {
         self.strength_reductions += other.strength_reductions;
         self.functions_inlined += other.functions_inlined;
         self.loop_invariants_hoisted += other.loop_invariants_hoisted;
+        self.array_views_hoisted += other.array_views_hoisted;
         self.copies_propagated += other.copies_propagated;
         self.dead_instructions_removed += other.dead_instructions_removed;
         self.passes_run += other.passes_run;
@@ -240,6 +247,8 @@ pub fn optimize_function(func: &mut IrFunction) -> Result<OptStats> {
         pass_prune_unreachable_blocks(func, &mut stats)?;
         let hoisted = hoist_loop_invariants(func)?;
         stats.loop_invariants_hoisted += hoisted;
+        let views_hoisted = hoist_array_views(func)?;
+        stats.array_views_hoisted += views_hoisted;
         pass_dead_code_elimination(func, &mut stats);
 
         if stats.total_optimizations() == before {
@@ -2045,6 +2054,13 @@ fn is_side_effecting(inst: &IrInst, consts: &HashMap<ValueId, ConstVal>) -> bool
         | IrInst::StoreArrayElemF32 { .. }
         | IrInst::LoadArrayElemF64 { .. }
         | IrInst::StoreArrayElemF64 { .. }
+        | IrInst::FastLoadArrayLen { .. }
+        | IrInst::FastLoadArrayElemI32 { .. }
+        | IrInst::FastStoreArrayElemI32 { .. }
+        | IrInst::FastLoadArrayElemF32 { .. }
+        | IrInst::FastStoreArrayElemF32 { .. }
+        | IrInst::FastLoadArrayElemF64 { .. }
+        | IrInst::FastStoreArrayElemF64 { .. }
         | IrInst::AllocInstance { .. }
         | IrInst::LoadFieldI32 { .. }
         | IrInst::StoreFieldI32 { .. }
@@ -2290,6 +2306,12 @@ const fn inst_dst(inst: &IrInst) -> Option<ValueId> {
         | IrInst::LoadArrayElemI32 { dst, .. }
         | IrInst::LoadArrayElemF32 { dst, .. }
         | IrInst::LoadArrayElemF64 { dst, .. }
+        | IrInst::ResolveArrayDataPtr { dst, .. }
+        | IrInst::ResolveArrayLen { dst, .. }
+        | IrInst::FastLoadArrayLen { dst, .. }
+        | IrInst::FastLoadArrayElemI32 { dst, .. }
+        | IrInst::FastLoadArrayElemF32 { dst, .. }
+        | IrInst::FastLoadArrayElemF64 { dst, .. }
         | IrInst::AllocInstance { dst, .. }
         | IrInst::LoadFieldI32 { dst, .. }
         | IrInst::LoadFieldF32 { dst, .. }
@@ -2305,6 +2327,9 @@ const fn inst_dst(inst: &IrInst) -> Option<ValueId> {
         | IrInst::StoreArrayElemI32 { .. }
         | IrInst::StoreArrayElemF32 { .. }
         | IrInst::StoreArrayElemF64 { .. }
+        | IrInst::FastStoreArrayElemI32 { .. }
+        | IrInst::FastStoreArrayElemF32 { .. }
+        | IrInst::FastStoreArrayElemF64 { .. }
         | IrInst::StoreFieldI32 { .. }
         | IrInst::StoreFieldF32 { .. }
         | IrInst::StoreFieldF64 { .. }
@@ -2369,7 +2394,72 @@ fn visit_inst_uses(inst: &IrInst, mut f: impl FnMut(ValueId)) {
         IrInst::AllocArrayI32 { length, .. }
         | IrInst::AllocArrayF32 { length, .. }
         | IrInst::AllocArrayF64 { length, .. } => f(*length),
-        IrInst::LoadArrayLen { array, .. } => f(*array),
+        IrInst::LoadArrayLen { array, .. }
+        | IrInst::ResolveArrayDataPtr { array, .. }
+        | IrInst::ResolveArrayLen { array, .. } => f(*array),
+        IrInst::FastLoadArrayLen {
+            array,
+            data_ptr,
+            len,
+            ..
+        } => {
+            f(*array);
+            f(*data_ptr);
+            f(*len);
+        }
+        IrInst::FastLoadArrayElemI32 {
+            array,
+            data_ptr,
+            len,
+            index,
+            ..
+        }
+        | IrInst::FastLoadArrayElemF32 {
+            array,
+            data_ptr,
+            len,
+            index,
+            ..
+        }
+        | IrInst::FastLoadArrayElemF64 {
+            array,
+            data_ptr,
+            len,
+            index,
+            ..
+        } => {
+            f(*array);
+            f(*data_ptr);
+            f(*len);
+            f(*index);
+        }
+        IrInst::FastStoreArrayElemI32 {
+            array,
+            data_ptr,
+            len,
+            index,
+            value,
+        }
+        | IrInst::FastStoreArrayElemF32 {
+            array,
+            data_ptr,
+            len,
+            index,
+            value,
+        }
+        | IrInst::FastStoreArrayElemF64 {
+            array,
+            data_ptr,
+            len,
+            index,
+            value,
+        } => {
+            f(*array);
+            f(*data_ptr);
+            f(*len);
+            f(*index);
+            f(*value);
+        }
         IrInst::LoadArrayElemI32 { array, index, .. }
         | IrInst::LoadArrayElemF32 { array, index, .. }
         | IrInst::LoadArrayElemF64 { array, index, .. } => {
@@ -2491,7 +2581,72 @@ fn rewrite_inst_uses(inst: &mut IrInst, map: &HashMap<ValueId, ValueId>) {
         IrInst::AllocArrayI32 { length, .. }
         | IrInst::AllocArrayF32 { length, .. }
         | IrInst::AllocArrayF64 { length, .. } => r(length),
-        IrInst::LoadArrayLen { array, .. } => r(array),
+        IrInst::LoadArrayLen { array, .. }
+        | IrInst::ResolveArrayDataPtr { array, .. }
+        | IrInst::ResolveArrayLen { array, .. } => r(array),
+        IrInst::FastLoadArrayLen {
+            array,
+            data_ptr,
+            len,
+            ..
+        } => {
+            r(array);
+            r(data_ptr);
+            r(len);
+        }
+        IrInst::FastLoadArrayElemI32 {
+            array,
+            data_ptr,
+            len,
+            index,
+            ..
+        }
+        | IrInst::FastLoadArrayElemF32 {
+            array,
+            data_ptr,
+            len,
+            index,
+            ..
+        }
+        | IrInst::FastLoadArrayElemF64 {
+            array,
+            data_ptr,
+            len,
+            index,
+            ..
+        } => {
+            r(array);
+            r(data_ptr);
+            r(len);
+            r(index);
+        }
+        IrInst::FastStoreArrayElemI32 {
+            array,
+            data_ptr,
+            len,
+            index,
+            value,
+        }
+        | IrInst::FastStoreArrayElemF32 {
+            array,
+            data_ptr,
+            len,
+            index,
+            value,
+        }
+        | IrInst::FastStoreArrayElemF64 {
+            array,
+            data_ptr,
+            len,
+            index,
+            value,
+        } => {
+            r(array);
+            r(data_ptr);
+            r(len);
+            r(index);
+            r(value);
+        }
         IrInst::LoadArrayElemI32 { array, index, .. }
         | IrInst::LoadArrayElemF32 { array, index, .. }
         | IrInst::LoadArrayElemF64 { array, index, .. } => {
@@ -2615,9 +2770,76 @@ fn remap_inst_values_single_hop(inst: &mut IrInst, map: &HashMap<ValueId, ValueI
             r(dst);
             r(length);
         }
-        IrInst::LoadArrayLen { dst, array } => {
+        IrInst::LoadArrayLen { dst, array }
+        | IrInst::ResolveArrayDataPtr { dst, array, .. }
+        | IrInst::ResolveArrayLen { dst, array, .. } => {
             r(dst);
             r(array);
+        }
+        IrInst::FastLoadArrayLen {
+            dst,
+            array,
+            data_ptr,
+            len,
+        } => {
+            r(dst);
+            r(array);
+            r(data_ptr);
+            r(len);
+        }
+        IrInst::FastLoadArrayElemI32 {
+            dst,
+            array,
+            data_ptr,
+            len,
+            index,
+        }
+        | IrInst::FastLoadArrayElemF32 {
+            dst,
+            array,
+            data_ptr,
+            len,
+            index,
+        }
+        | IrInst::FastLoadArrayElemF64 {
+            dst,
+            array,
+            data_ptr,
+            len,
+            index,
+        } => {
+            r(dst);
+            r(array);
+            r(data_ptr);
+            r(len);
+            r(index);
+        }
+        IrInst::FastStoreArrayElemI32 {
+            array,
+            data_ptr,
+            len,
+            index,
+            value,
+        }
+        | IrInst::FastStoreArrayElemF32 {
+            array,
+            data_ptr,
+            len,
+            index,
+            value,
+        }
+        | IrInst::FastStoreArrayElemF64 {
+            array,
+            data_ptr,
+            len,
+            index,
+            value,
+        } => {
+            r(array);
+            r(data_ptr);
+            r(len);
+            r(index);
+            r(value);
         }
         IrInst::LoadArrayElemI32 { dst, array, index }
         | IrInst::LoadArrayElemF32 { dst, array, index }
@@ -2905,6 +3127,15 @@ const fn is_inlineable_leaf_inst(inst: &IrInst) -> bool {
         | IrInst::StoreArrayElemF32 { .. }
         | IrInst::LoadArrayElemF64 { .. }
         | IrInst::StoreArrayElemF64 { .. }
+        | IrInst::ResolveArrayDataPtr { .. }
+        | IrInst::ResolveArrayLen { .. }
+        | IrInst::FastLoadArrayLen { .. }
+        | IrInst::FastLoadArrayElemI32 { .. }
+        | IrInst::FastStoreArrayElemI32 { .. }
+        | IrInst::FastLoadArrayElemF32 { .. }
+        | IrInst::FastStoreArrayElemF32 { .. }
+        | IrInst::FastLoadArrayElemF64 { .. }
+        | IrInst::FastStoreArrayElemF64 { .. }
         | IrInst::AllocInstance { .. }
         | IrInst::LoadFieldI32 { .. }
         | IrInst::StoreFieldI32 { .. }
@@ -3593,4 +3824,458 @@ const fn is_licm_computation(inst: &IrInst) -> bool {
             | IrInst::LoadArg { .. }
             | IrInst::LoadLocal { .. }
     )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum ArraySourceKey {
+    Local(u16),
+    Arg(u16),
+    Value(ValueId),
+}
+
+/// Identifies single-entry natural loops that contain NO GC-allocating instructions or calls
+/// (`AllocArray*`, `AllocInstance`, `Call`) and hoists non-throwing `(data_ptr, len)` backing
+/// buffer view resolutions (`ResolveArrayDataPtr` + `ResolveArrayLen`) for loop-invariant
+/// `int[]`, `float[]`, and `double[]` arrays into the loop preheader.
+///
+/// Rewrites all matching `LoadArrayElem{I32,F32,F64}`, `StoreArrayElem{I32,F32,F64}`, and
+/// `LoadArrayLen` instructions inside the loop to their inline bounds-checked `Fast*`
+/// equivalents while preserving the rooted `GC_REF` array operand so GC safepoints keep
+/// every hoisted array live across the entire loop.
+///
+/// Loops containing any `AllocArray*`, `AllocInstance`, or `Call` are skipped so fast-path
+/// pointers can NEVER become stale across GC allocations or collections.
+///
+/// Returns the number of array `(data_ptr, len)` views hoisted.
+///
+/// # Errors
+///
+/// Returns a [`ForgeError`] if `func` fails structural validation after hoisting.
+#[allow(clippy::too_many_lines)]
+pub fn hoist_array_views(func: &mut IrFunction) -> Result<usize> {
+    let n = func.blocks.len();
+    if n < 2 {
+        return Ok(0);
+    }
+
+    // 1. Build predecessors, successors, reachability, and dominators.
+    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (b_idx, block) in func.blocks.iter().enumerate() {
+        for s in terminator_successors(&block.terminator) {
+            let s_idx = s.0 as usize;
+            if s_idx < n {
+                if !succs[b_idx].contains(&s_idx) {
+                    succs[b_idx].push(s_idx);
+                }
+                if !preds[s_idx].contains(&b_idx) {
+                    preds[s_idx].push(b_idx);
+                }
+            }
+        }
+    }
+
+    let mut reachable = vec![false; n];
+    let mut bfs = VecDeque::new();
+    reachable[0] = true;
+    bfs.push_back(0usize);
+    while let Some(u) = bfs.pop_front() {
+        for &v in &succs[u] {
+            if !reachable[v] {
+                reachable[v] = true;
+                bfs.push_back(v);
+            }
+        }
+    }
+
+    let mut dom = vec![vec![true; n]; n];
+    for (b_idx, is_reach) in reachable.iter().enumerate() {
+        if b_idx == 0 || !is_reach {
+            dom[b_idx].fill(false);
+            if *is_reach {
+                dom[b_idx][b_idx] = true;
+            }
+        }
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b_idx in 1..n {
+            if !reachable[b_idx] {
+                continue;
+            }
+            let mut new_dom = vec![true; n];
+            let mut any_pred = false;
+            for &p in &preds[b_idx] {
+                if !reachable[p] {
+                    continue;
+                }
+                any_pred = true;
+                for (i, d) in new_dom.iter_mut().enumerate() {
+                    *d &= dom[p][i];
+                }
+            }
+            if !any_pred {
+                new_dom.fill(false);
+            }
+            new_dom[b_idx] = true;
+            if new_dom != dom[b_idx] {
+                dom[b_idx] = new_dom;
+                changed = true;
+            }
+        }
+    }
+
+    // 2. Discover single-entry natural loops with a unique dominating preheader.
+    let mut header_latches: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for latch in 0..n {
+        if !reachable[latch] {
+            continue;
+        }
+        for &header in &succs[latch] {
+            if header != 0 && reachable[header] && dom[latch][header] {
+                header_latches.entry(header).or_default().push(latch);
+            }
+        }
+    }
+    if header_latches.is_empty() {
+        return Ok(0);
+    }
+
+    let mut natural_loops: Vec<(usize, usize, HashSet<usize>)> = Vec::new();
+    for (header, latches) in header_latches {
+        let mut loop_blocks: HashSet<usize> = HashSet::new();
+        loop_blocks.insert(header);
+        let mut work = VecDeque::new();
+        for latch in latches {
+            if loop_blocks.insert(latch) {
+                work.push_back(latch);
+            }
+        }
+        while let Some(u) = work.pop_front() {
+            for &p in &preds[u] {
+                if reachable[p] && loop_blocks.insert(p) && p != header {
+                    work.push_back(p);
+                }
+            }
+        }
+
+        let single_entry = loop_blocks.iter().all(|&b| {
+            b == header
+                || preds[b]
+                    .iter()
+                    .all(|&p| !reachable[p] || loop_blocks.contains(&p))
+        });
+        if !single_entry {
+            continue;
+        }
+
+        let ext_preds: Vec<usize> = preds[header]
+            .iter()
+            .copied()
+            .filter(|&p| reachable[p] && !loop_blocks.contains(&p))
+            .collect();
+        if ext_preds.len() != 1 {
+            continue;
+        }
+        let preheader = ext_preds[0];
+        if !dom[header][preheader] {
+            continue;
+        }
+        natural_loops.push((header, preheader, loop_blocks));
+    }
+
+    // Process OUTERMOST loops first so nested allocation-free loops hoist array views all
+    // the way out of the outer loop in one pass, while outer loops that allocate are skipped
+    // so inner allocation-free loops still hoist into their own post-allocation preheader.
+    natural_loops.sort_by(|a, b| b.2.len().cmp(&a.2.len()).then_with(|| a.0.cmp(&b.0)));
+
+    let mut total_views_hoisted = 0usize;
+
+    for (header, preheader, loop_blocks) in natural_loops {
+        // Strict GC safety barrier: NEVER hoist raw array pointers across a loop that can
+        // allocate objects/arrays or invoke arbitrary callees.
+        let mut has_gc_alloc_or_call = false;
+        let mut modified_locals: HashSet<u16> = HashSet::new();
+        let mut modified_args: HashSet<u16> = HashSet::new();
+        for &b_idx in &loop_blocks {
+            for inst in &func.blocks[b_idx].instructions {
+                match *inst {
+                    IrInst::AllocArrayI32 { .. }
+                    | IrInst::AllocArrayF32 { .. }
+                    | IrInst::AllocArrayF64 { .. }
+                    | IrInst::AllocInstance { .. }
+                    | IrInst::Call { .. } => {
+                        has_gc_alloc_or_call = true;
+                        break;
+                    }
+                    IrInst::StoreLocal { index, .. } => {
+                        modified_locals.insert(index);
+                    }
+                    IrInst::StoreArg { index, .. } => {
+                        modified_args.insert(index);
+                    }
+                    _ => {}
+                }
+            }
+            if has_gc_alloc_or_call {
+                break;
+            }
+        }
+        if has_gc_alloc_or_call {
+            continue;
+        }
+
+        let single_def = compute_single_def_values(func);
+        let mut def_block: HashMap<ValueId, usize> = HashMap::new();
+        let mut in_loop_local_load: HashMap<ValueId, u16> = HashMap::new();
+        let mut in_loop_arg_load: HashMap<ValueId, u16> = HashMap::new();
+        for (b_idx, block) in func.blocks.iter().enumerate() {
+            for inst in &block.instructions {
+                if let Some(dst) = inst_dst(inst)
+                    && single_def.contains(&dst)
+                {
+                    def_block.insert(dst, b_idx);
+                    if loop_blocks.contains(&b_idx) {
+                        match *inst {
+                            IrInst::LoadLocal { index, ty, .. } if ty.is_gc_ref() => {
+                                in_loop_local_load.insert(dst, index);
+                            }
+                            IrInst::LoadArg { index, ty, .. } if ty.is_gc_ref() => {
+                                in_loop_arg_load.insert(dst, index);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+
+        let resolve_source = |arr_val: ValueId| -> Option<ArraySourceKey> {
+            if let Some(&loc) = in_loop_local_load.get(&arr_val)
+                && !modified_locals.contains(&loc)
+            {
+                return Some(ArraySourceKey::Local(loc));
+            }
+            if let Some(&arg) = in_loop_arg_load.get(&arr_val)
+                && !modified_args.contains(&arg)
+            {
+                return Some(ArraySourceKey::Arg(arg));
+            }
+            if single_def.contains(&arr_val)
+                && def_block
+                    .get(&arr_val)
+                    .is_some_and(|&db| !loop_blocks.contains(&db) && dom[preheader][db])
+            {
+                return Some(ArraySourceKey::Value(arr_val));
+            }
+            None
+        };
+
+        // Discover loop-invariant primitive array sources and verify consistent element kind.
+        let mut source_kinds: BTreeMap<ArraySourceKey, Option<FastArrayElemKind>> = BTreeMap::new();
+        let mut sorted_blocks: Vec<usize> = loop_blocks.iter().copied().collect();
+        sorted_blocks.sort_unstable_by_key(|&b| (usize::from(b != header), b));
+
+        for &b_idx in &sorted_blocks {
+            for inst in &func.blocks[b_idx].instructions {
+                let access = match *inst {
+                    IrInst::LoadArrayElemI32 { array, .. }
+                    | IrInst::StoreArrayElemI32 { array, .. } => {
+                        Some((array, FastArrayElemKind::I32))
+                    }
+                    IrInst::LoadArrayElemF32 { array, .. }
+                    | IrInst::StoreArrayElemF32 { array, .. } => {
+                        Some((array, FastArrayElemKind::F32))
+                    }
+                    IrInst::LoadArrayElemF64 { array, .. }
+                    | IrInst::StoreArrayElemF64 { array, .. } => {
+                        Some((array, FastArrayElemKind::F64))
+                    }
+                    _ => None,
+                };
+                if let Some((arr_val, kind)) = access
+                    && let Some(key) = resolve_source(arr_val)
+                {
+                    source_kinds
+                        .entry(key)
+                        .and_modify(|slot| {
+                            if *slot != Some(kind) {
+                                *slot = None;
+                            }
+                        })
+                        .or_insert(Some(kind));
+                }
+            }
+        }
+
+        let eligible_sources: Vec<(ArraySourceKey, FastArrayElemKind)> = source_kinds
+            .into_iter()
+            .filter_map(|(k, opt)| opt.map(|kind| (k, kind)))
+            .collect();
+        if eligible_sources.is_empty() {
+            continue;
+        }
+
+        // Hoist non-throwing `(data_ptr, len)` view resolution into the loop preheader.
+        let mut hoisted_views: HashMap<ArraySourceKey, (ValueId, ValueId, ValueId)> =
+            HashMap::with_capacity(eligible_sources.len());
+        let mut preheader_insts = Vec::with_capacity(eligible_sources.len() * 3);
+
+        for (key, elem_kind) in eligible_sources {
+            let arr_root_val = match key {
+                ArraySourceKey::Local(index) => {
+                    let v = alloc_value(&mut func.value_types, IrType::GC_REF)?;
+                    preheader_insts.push(IrInst::LoadLocal {
+                        dst: v,
+                        index,
+                        ty: IrType::GC_REF,
+                    });
+                    v
+                }
+                ArraySourceKey::Arg(index) => {
+                    let v = alloc_value(&mut func.value_types, IrType::GC_REF)?;
+                    preheader_insts.push(IrInst::LoadArg {
+                        dst: v,
+                        index,
+                        ty: IrType::GC_REF,
+                    });
+                    v
+                }
+                ArraySourceKey::Value(v) => v,
+            };
+            let ptr_val = alloc_value(&mut func.value_types, IrType::RAW_PTR)?;
+            let len_val = alloc_value(&mut func.value_types, IrType::I32)?;
+            preheader_insts.push(IrInst::ResolveArrayDataPtr {
+                dst: ptr_val,
+                array: arr_root_val,
+                elem_kind,
+            });
+            preheader_insts.push(IrInst::ResolveArrayLen {
+                dst: len_val,
+                array: arr_root_val,
+                elem_kind,
+            });
+            hoisted_views.insert(key, (arr_root_val, ptr_val, len_val));
+            total_views_hoisted += 1;
+        }
+
+        func.blocks[preheader].instructions.extend(preheader_insts);
+
+        // Rewrite all matching array loads/stores/lengths inside the loop to inline Fast* ops.
+        for &b_idx in &sorted_blocks {
+            for inst in &mut func.blocks[b_idx].instructions {
+                match *inst {
+                    IrInst::LoadArrayElemI32 { dst, array, index } => {
+                        if let Some(key) = resolve_source(array)
+                            && let Some(&(root_arr, data_ptr, len)) = hoisted_views.get(&key)
+                        {
+                            *inst = IrInst::FastLoadArrayElemI32 {
+                                dst,
+                                array: root_arr,
+                                data_ptr,
+                                len,
+                                index,
+                            };
+                        }
+                    }
+                    IrInst::StoreArrayElemI32 {
+                        array,
+                        index,
+                        value,
+                    } => {
+                        if let Some(key) = resolve_source(array)
+                            && let Some(&(root_arr, data_ptr, len)) = hoisted_views.get(&key)
+                        {
+                            *inst = IrInst::FastStoreArrayElemI32 {
+                                array: root_arr,
+                                data_ptr,
+                                len,
+                                index,
+                                value,
+                            };
+                        }
+                    }
+                    IrInst::LoadArrayElemF32 { dst, array, index } => {
+                        if let Some(key) = resolve_source(array)
+                            && let Some(&(root_arr, data_ptr, len)) = hoisted_views.get(&key)
+                        {
+                            *inst = IrInst::FastLoadArrayElemF32 {
+                                dst,
+                                array: root_arr,
+                                data_ptr,
+                                len,
+                                index,
+                            };
+                        }
+                    }
+                    IrInst::StoreArrayElemF32 {
+                        array,
+                        index,
+                        value,
+                    } => {
+                        if let Some(key) = resolve_source(array)
+                            && let Some(&(root_arr, data_ptr, len)) = hoisted_views.get(&key)
+                        {
+                            *inst = IrInst::FastStoreArrayElemF32 {
+                                array: root_arr,
+                                data_ptr,
+                                len,
+                                index,
+                                value,
+                            };
+                        }
+                    }
+                    IrInst::LoadArrayElemF64 { dst, array, index } => {
+                        if let Some(key) = resolve_source(array)
+                            && let Some(&(root_arr, data_ptr, len)) = hoisted_views.get(&key)
+                        {
+                            *inst = IrInst::FastLoadArrayElemF64 {
+                                dst,
+                                array: root_arr,
+                                data_ptr,
+                                len,
+                                index,
+                            };
+                        }
+                    }
+                    IrInst::StoreArrayElemF64 {
+                        array,
+                        index,
+                        value,
+                    } => {
+                        if let Some(key) = resolve_source(array)
+                            && let Some(&(root_arr, data_ptr, len)) = hoisted_views.get(&key)
+                        {
+                            *inst = IrInst::FastStoreArrayElemF64 {
+                                array: root_arr,
+                                data_ptr,
+                                len,
+                                index,
+                                value,
+                            };
+                        }
+                    }
+                    IrInst::LoadArrayLen { dst, array } => {
+                        if let Some(key) = resolve_source(array)
+                            && let Some(&(root_arr, data_ptr, len)) = hoisted_views.get(&key)
+                        {
+                            *inst = IrInst::FastLoadArrayLen {
+                                dst,
+                                array: root_arr,
+                                data_ptr,
+                                len,
+                            };
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    if total_views_hoisted > 0 {
+        func.validate()?;
+    }
+    Ok(total_views_hoisted)
 }

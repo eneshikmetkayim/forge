@@ -349,6 +349,46 @@ impl Assembler {
         self.emit_mem(src.low3(), base, disp);
     }
 
+    /// Emits `mov dst32, [base + index*scale]` (scale must be `1`, `2`, `4`, or `8`;
+    /// `index` must not be `Reg::Rsp`; zero-extends 32-bit result into 64-bit `dst`).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `index == Reg::Rsp` or `scale` is not in `{1, 2, 4, 8}`.
+    pub fn mov_rm32_indexed(&mut self, dst: Reg, base: Reg, index: Reg, scale: u8) -> Result<()> {
+        let ss = sib_scale_bits(scale)?;
+        if index == Reg::Rsp {
+            return Err(ForgeError::runtime(
+                745,
+                "x64 SIB index register cannot be RSP",
+            ));
+        }
+        self.emit_rex(false, dst.is_ext(), index.is_ext(), base.is_ext(), false);
+        self.buf.push(0x8B);
+        self.emit_sib_mem(dst.low3(), base, index, ss);
+        Ok(())
+    }
+
+    /// Emits `mov [base + index*scale], src32` (scale must be `1`, `2`, `4`, or `8`;
+    /// `index` must not be `Reg::Rsp`).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `index == Reg::Rsp` or `scale` is not in `{1, 2, 4, 8}`.
+    pub fn mov_mr32_indexed(&mut self, base: Reg, index: Reg, scale: u8, src: Reg) -> Result<()> {
+        let ss = sib_scale_bits(scale)?;
+        if index == Reg::Rsp {
+            return Err(ForgeError::runtime(
+                745,
+                "x64 SIB index register cannot be RSP",
+            ));
+        }
+        self.emit_rex(false, src.is_ext(), index.is_ext(), base.is_ext(), false);
+        self.buf.push(0x89);
+        self.emit_sib_mem(src.low3(), base, index, ss);
+        Ok(())
+    }
+
     /// Emits `mov dword ptr [base + disp], imm32`.
     pub fn mov_mi32(&mut self, base: Reg, disp: i32, imm: i32) {
         if base.is_ext() {
@@ -743,6 +783,42 @@ impl Assembler {
         self.emit_sse_rm(Some(0xF3), 0x11, src, base, disp);
     }
 
+    /// Emits `movsd dst, [base + index*scale]` (load 64-bit float via SIB: `F2 0F 10 /r`).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `index == Reg::Rsp` or `scale` is not in `{1, 2, 4, 8}`.
+    pub fn movsd_rm_indexed(&mut self, dst: Xmm, base: Reg, index: Reg, scale: u8) -> Result<()> {
+        self.emit_sse_rm_indexed(Some(0xF2), 0x10, dst, base, index, scale)
+    }
+
+    /// Emits `movsd [base + index*scale], src` (store 64-bit float via SIB: `F2 0F 11 /r`).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `index == Reg::Rsp` or `scale` is not in `{1, 2, 4, 8}`.
+    pub fn movsd_mr_indexed(&mut self, base: Reg, index: Reg, scale: u8, src: Xmm) -> Result<()> {
+        self.emit_sse_rm_indexed(Some(0xF2), 0x11, src, base, index, scale)
+    }
+
+    /// Emits `movss dst, [base + index*scale]` (load 32-bit float via SIB: `F3 0F 10 /r`).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `index == Reg::Rsp` or `scale` is not in `{1, 2, 4, 8}`.
+    pub fn movss_rm_indexed(&mut self, dst: Xmm, base: Reg, index: Reg, scale: u8) -> Result<()> {
+        self.emit_sse_rm_indexed(Some(0xF3), 0x10, dst, base, index, scale)
+    }
+
+    /// Emits `movss [base + index*scale], src` (store 32-bit float via SIB: `F3 0F 11 /r`).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `index == Reg::Rsp` or `scale` is not in `{1, 2, 4, 8}`.
+    pub fn movss_mr_indexed(&mut self, base: Reg, index: Reg, scale: u8, src: Xmm) -> Result<()> {
+        self.emit_sse_rm_indexed(Some(0xF3), 0x11, src, base, index, scale)
+    }
+
     /// Emits `movaps dst, [base + disp]` (aligned 128-bit XMM load: `0F 28 /r`).
     pub fn movaps_rm(&mut self, dst: Xmm, base: Reg, disp: i32) {
         self.emit_sse_rm(None, 0x28, dst, base, disp);
@@ -992,6 +1068,46 @@ impl Assembler {
         self.emit_mem(xmm.low3(), base, disp);
     }
 
+    fn emit_sse_rm_indexed(
+        &mut self,
+        prefix: Option<u8>,
+        opcode: u8,
+        xmm: Xmm,
+        base: Reg,
+        index: Reg,
+        scale: u8,
+    ) -> Result<()> {
+        let ss = sib_scale_bits(scale)?;
+        if index == Reg::Rsp {
+            return Err(ForgeError::runtime(
+                745,
+                "x64 SIB index register cannot be RSP",
+            ));
+        }
+        if let Some(p) = prefix {
+            self.buf.push(p);
+        }
+        self.emit_rex(false, xmm.is_ext(), index.is_ext(), base.is_ext(), false);
+        self.buf.extend_from_slice(&[0x0F, opcode]);
+        self.emit_sib_mem(xmm.low3(), base, index, ss);
+        Ok(())
+    }
+
+    fn emit_sib_mem(&mut self, reg_field: u8, base: Reg, index: Reg, scale_bits: u8) {
+        let base_low3 = base.low3();
+        let index_low3 = index.low3();
+        if base_low3 == 5 {
+            // RBP (5) or R13 (13) with mod=00 means [disp32 + idx*scale] (no base);
+            // encode mod=01 with disp8=0 instead.
+            self.buf.push(modrm(1, reg_field, 4));
+            self.buf.push(sib(scale_bits, index_low3, base_low3));
+            self.buf.push(0x00);
+        } else {
+            self.buf.push(modrm(0, reg_field, 4));
+            self.buf.push(sib(scale_bits, index_low3, base_low3));
+        }
+    }
+
     #[allow(clippy::fn_params_excessive_bools)]
     fn emit_rex(&mut self, w: bool, r: bool, x: bool, b: bool, force: bool) {
         if w || r || x || b || force {
@@ -1093,4 +1209,21 @@ impl Assembler {
 
 const fn modrm(md: u8, reg: u8, rm: u8) -> u8 {
     ((md & 0x03) << 6) | ((reg & 0x07) << 3) | (rm & 0x07)
+}
+
+const fn sib(scale_bits: u8, index_low3: u8, base_low3: u8) -> u8 {
+    ((scale_bits & 0x03) << 6) | ((index_low3 & 0x07) << 3) | (base_low3 & 0x07)
+}
+
+fn sib_scale_bits(scale: u8) -> Result<u8> {
+    match scale {
+        1 => Ok(0),
+        2 => Ok(1),
+        4 => Ok(2),
+        8 => Ok(3),
+        other => Err(ForgeError::runtime(
+            745,
+            format!("invalid x64 SIB scale factor {other} (expected 1, 2, 4, or 8)"),
+        )),
+    }
 }

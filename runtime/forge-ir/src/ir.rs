@@ -5,6 +5,41 @@ use forge_metadata::MetadataToken;
 
 use crate::types::{BlockId, IrType, SafepointId, SafepointMetadata, ValueId};
 
+/// Element classification for fast-path inline bounds-checked native array access
+/// (`ResolveArrayDataPtr` / `ResolveArrayLen` / `FastLoadArrayElem*` / `FastStoreArrayElem*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u32)]
+pub enum FastArrayElemKind {
+    /// 32-bit signed/unsigned integer array (`int[]`, 4-byte elements).
+    I32 = 0,
+    /// 32-bit IEEE-754 single-precision float array (`float[]`, 4-byte elements).
+    F32 = 1,
+    /// 64-bit IEEE-754 double-precision float array (`double[]`, 8-byte elements).
+    F64 = 2,
+}
+
+impl FastArrayElemKind {
+    /// Returns the element byte stride (`4` for `I32`/`F32`, `8` for `F64`).
+    pub const fn stride_bytes(self) -> u8 {
+        match self {
+            Self::I32 | Self::F32 => 4,
+            Self::F64 => 8,
+        }
+    }
+
+    /// Returns the query code used by the JIT `resolve_array_view` helper for data pointers
+    /// (`0 = I32`, `1 = F32`, `2 = F64`).
+    pub const fn data_ptr_query_code(self) -> u32 {
+        self as u32
+    }
+
+    /// Returns the query code used by the JIT `resolve_array_view` helper for lengths
+    /// (`3 = I32`, `4 = F32`, `5 = F64`).
+    pub const fn len_query_code(self) -> u32 {
+        (self as u32) + 3
+    }
+}
+
 /// Two-operand conditional branch predicate matching `ECMA-335` Partition III branch opcodes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CondBranchKind {
@@ -608,6 +643,121 @@ pub enum IrInst {
     StoreArrayElemF64 {
         /// Managed `double[]` array reference (`IrType::GC_REF`).
         array: ValueId,
+        /// Zero-based element index (`IrType::I32`).
+        index: ValueId,
+        /// Value to store (`IrType::F64`).
+        value: ValueId,
+    },
+    /// Non-throwing fast-path helper resolving the contiguous backing buffer pointer
+    /// (`IrType::RAW_PTR`) of a live packed 1D primitive array (`0` if `array` is null or
+    /// unavailable). Safe to hoist into loop preheaders even for zero-trip loops.
+    ResolveArrayDataPtr {
+        /// Destination raw buffer pointer (`IrType::RAW_PTR`).
+        dst: ValueId,
+        /// Managed array reference (`IrType::GC_REF`).
+        array: ValueId,
+        /// Expected packed primitive element kind (`I32`, `F32`, or `F64`).
+        elem_kind: FastArrayElemKind,
+    },
+    /// Non-throwing fast-path helper resolving the element length (`IrType::I32`) of a live
+    /// packed 1D primitive array (`0` if `array` is null or unavailable). Safe to hoist into
+    /// loop preheaders even for zero-trip loops.
+    ResolveArrayLen {
+        /// Destination element length (`IrType::I32`).
+        dst: ValueId,
+        /// Managed array reference (`IrType::GC_REF`).
+        array: ValueId,
+        /// Expected packed primitive element kind (`I32`, `F32`, or `F64`).
+        elem_kind: FastArrayElemKind,
+    },
+    /// Inline null-checked array length load using a hoisted `(data_ptr, len)` view.
+    /// Keeps `array` live for precise GC stack-map rooting and traps with
+    /// [`crate::JitFaultKind::NullReference`] when `data_ptr == 0`.
+    FastLoadArrayLen {
+        /// Destination `I32` SSA value.
+        dst: ValueId,
+        /// Rooted managed array reference (`IrType::GC_REF`, keeps array live across safepoints).
+        array: ValueId,
+        /// Hoisted raw data pointer (`IrType::RAW_PTR`, `0` when null).
+        data_ptr: ValueId,
+        /// Hoisted element length (`IrType::I32`).
+        len: ValueId,
+    },
+    /// Inline bounds-checked native `int[]` element load (`mov r32, [data_ptr + index*4]`).
+    /// Traps with `NullReference` when `data_ptr == 0` or `IndexOutOfRange` when
+    /// `(index as u32) >= (len as u32)`.
+    FastLoadArrayElemI32 {
+        /// Destination `I32` SSA value.
+        dst: ValueId,
+        /// Rooted managed `int[]` reference (`IrType::GC_REF`).
+        array: ValueId,
+        /// Hoisted raw data pointer (`IrType::RAW_PTR`).
+        data_ptr: ValueId,
+        /// Hoisted element length (`IrType::I32`).
+        len: ValueId,
+        /// Zero-based element index (`IrType::I32`).
+        index: ValueId,
+    },
+    /// Inline bounds-checked native `int[]` element store (`mov [data_ptr + index*4], r32`).
+    FastStoreArrayElemI32 {
+        /// Rooted managed `int[]` reference (`IrType::GC_REF`).
+        array: ValueId,
+        /// Hoisted raw data pointer (`IrType::RAW_PTR`).
+        data_ptr: ValueId,
+        /// Hoisted element length (`IrType::I32`).
+        len: ValueId,
+        /// Zero-based element index (`IrType::I32`).
+        index: ValueId,
+        /// Value to store (`IrType::I32`).
+        value: ValueId,
+    },
+    /// Inline bounds-checked native `float[]` element load (`movss xmm, [data_ptr + index*4]`).
+    FastLoadArrayElemF32 {
+        /// Destination `F32` SSA value.
+        dst: ValueId,
+        /// Rooted managed `float[]` reference (`IrType::GC_REF`).
+        array: ValueId,
+        /// Hoisted raw data pointer (`IrType::RAW_PTR`).
+        data_ptr: ValueId,
+        /// Hoisted element length (`IrType::I32`).
+        len: ValueId,
+        /// Zero-based element index (`IrType::I32`).
+        index: ValueId,
+    },
+    /// Inline bounds-checked native `float[]` element store (`movss [data_ptr + index*4], xmm`).
+    FastStoreArrayElemF32 {
+        /// Rooted managed `float[]` reference (`IrType::GC_REF`).
+        array: ValueId,
+        /// Hoisted raw data pointer (`IrType::RAW_PTR`).
+        data_ptr: ValueId,
+        /// Hoisted element length (`IrType::I32`).
+        len: ValueId,
+        /// Zero-based element index (`IrType::I32`).
+        index: ValueId,
+        /// Value to store (`IrType::F32`).
+        value: ValueId,
+    },
+    /// Inline bounds-checked native `double[]` element load (`movsd xmm, [data_ptr + index*8]`).
+    FastLoadArrayElemF64 {
+        /// Destination `F64` SSA value.
+        dst: ValueId,
+        /// Rooted managed `double[]` reference (`IrType::GC_REF`).
+        array: ValueId,
+        /// Hoisted raw data pointer (`IrType::RAW_PTR`).
+        data_ptr: ValueId,
+        /// Hoisted element length (`IrType::I32`).
+        len: ValueId,
+        /// Zero-based element index (`IrType::I32`).
+        index: ValueId,
+    },
+    /// Inline bounds-checked native `double[]` element store (`movsd [data_ptr + index*8], xmm`).
+    FastStoreArrayElemF64 {
+        /// Rooted managed `double[]` reference (`IrType::GC_REF`).
+        array: ValueId,
+        /// Hoisted raw data pointer (`IrType::RAW_PTR`).
+        data_ptr: ValueId,
+        /// Hoisted element length (`IrType::I32`).
+        len: ValueId,
         /// Zero-based element index (`IrType::I32`).
         index: ValueId,
         /// Value to store (`IrType::F64`).
@@ -1479,6 +1629,222 @@ impl IrFunction {
                                 701,
                                 format!(
                                     "IR function `{}` StoreArrayElemF64 requires GC_REF array, int index, and f64 value",
+                                    self.name
+                                ),
+                            ));
+                        }
+                    }
+                    IrInst::ResolveArrayDataPtr { dst, array, .. } => {
+                        check_val(*dst, "resolve_array_data_ptr_dst")?;
+                        check_val(*array, "resolve_array_data_ptr_arr")?;
+                        if !self.value_types[array.0 as usize].is_gc_ref()
+                            || self.value_types[dst.0 as usize] != IrType::RAW_PTR
+                        {
+                            return Err(ForgeError::runtime(
+                                701,
+                                format!(
+                                    "IR function `{}` ResolveArrayDataPtr requires GC_REF array and RAW_PTR dst",
+                                    self.name
+                                ),
+                            ));
+                        }
+                    }
+                    IrInst::ResolveArrayLen { dst, array, .. } => {
+                        check_val(*dst, "resolve_array_len_dst")?;
+                        check_val(*array, "resolve_array_len_arr")?;
+                        if !self.value_types[array.0 as usize].is_gc_ref()
+                            || self.value_types[dst.0 as usize] != IrType::I32
+                        {
+                            return Err(ForgeError::runtime(
+                                701,
+                                format!(
+                                    "IR function `{}` ResolveArrayLen requires GC_REF array and I32 dst",
+                                    self.name
+                                ),
+                            ));
+                        }
+                    }
+                    IrInst::FastLoadArrayLen {
+                        dst,
+                        array,
+                        data_ptr,
+                        len,
+                    } => {
+                        check_val(*dst, "fast_load_array_len_dst")?;
+                        check_val(*array, "fast_load_array_len_arr")?;
+                        check_val(*data_ptr, "fast_load_array_len_ptr")?;
+                        check_val(*len, "fast_load_array_len_len")?;
+                        if !self.value_types[array.0 as usize].is_gc_ref()
+                            || self.value_types[data_ptr.0 as usize] != IrType::RAW_PTR
+                            || !self.value_types[len.0 as usize].is_int()
+                            || !self.value_types[dst.0 as usize].is_int()
+                        {
+                            return Err(ForgeError::runtime(
+                                701,
+                                format!(
+                                    "IR function `{}` FastLoadArrayLen requires GC_REF array, RAW_PTR data_ptr, and int len/dst",
+                                    self.name
+                                ),
+                            ));
+                        }
+                    }
+                    IrInst::FastLoadArrayElemI32 {
+                        dst,
+                        array,
+                        data_ptr,
+                        len,
+                        index,
+                    } => {
+                        check_val(*dst, "fast_load_array_i32_dst")?;
+                        check_val(*array, "fast_load_array_i32_arr")?;
+                        check_val(*data_ptr, "fast_load_array_i32_ptr")?;
+                        check_val(*len, "fast_load_array_i32_len")?;
+                        check_val(*index, "fast_load_array_i32_idx")?;
+                        if !self.value_types[array.0 as usize].is_gc_ref()
+                            || self.value_types[data_ptr.0 as usize] != IrType::RAW_PTR
+                            || !self.value_types[len.0 as usize].is_int()
+                            || !self.value_types[index.0 as usize].is_int()
+                            || !self.value_types[dst.0 as usize].is_int()
+                        {
+                            return Err(ForgeError::runtime(
+                                701,
+                                format!(
+                                    "IR function `{}` FastLoadArrayElemI32 requires GC_REF array, RAW_PTR data_ptr, and int len/index/dst",
+                                    self.name
+                                ),
+                            ));
+                        }
+                    }
+                    IrInst::FastStoreArrayElemI32 {
+                        array,
+                        data_ptr,
+                        len,
+                        index,
+                        value,
+                    } => {
+                        check_val(*array, "fast_store_array_i32_arr")?;
+                        check_val(*data_ptr, "fast_store_array_i32_ptr")?;
+                        check_val(*len, "fast_store_array_i32_len")?;
+                        check_val(*index, "fast_store_array_i32_idx")?;
+                        check_val(*value, "fast_store_array_i32_val")?;
+                        if !self.value_types[array.0 as usize].is_gc_ref()
+                            || self.value_types[data_ptr.0 as usize] != IrType::RAW_PTR
+                            || !self.value_types[len.0 as usize].is_int()
+                            || !self.value_types[index.0 as usize].is_int()
+                            || !self.value_types[value.0 as usize].is_int()
+                        {
+                            return Err(ForgeError::runtime(
+                                701,
+                                format!(
+                                    "IR function `{}` FastStoreArrayElemI32 requires GC_REF array, RAW_PTR data_ptr, and int len/index/value",
+                                    self.name
+                                ),
+                            ));
+                        }
+                    }
+                    IrInst::FastLoadArrayElemF32 {
+                        dst,
+                        array,
+                        data_ptr,
+                        len,
+                        index,
+                    } => {
+                        check_val(*dst, "fast_load_array_f32_dst")?;
+                        check_val(*array, "fast_load_array_f32_arr")?;
+                        check_val(*data_ptr, "fast_load_array_f32_ptr")?;
+                        check_val(*len, "fast_load_array_f32_len")?;
+                        check_val(*index, "fast_load_array_f32_idx")?;
+                        if !self.value_types[array.0 as usize].is_gc_ref()
+                            || self.value_types[data_ptr.0 as usize] != IrType::RAW_PTR
+                            || !self.value_types[len.0 as usize].is_int()
+                            || !self.value_types[index.0 as usize].is_int()
+                            || self.value_types[dst.0 as usize] != IrType::F32
+                        {
+                            return Err(ForgeError::runtime(
+                                701,
+                                format!(
+                                    "IR function `{}` FastLoadArrayElemF32 requires GC_REF array, RAW_PTR data_ptr, int len/index, and f32 dst",
+                                    self.name
+                                ),
+                            ));
+                        }
+                    }
+                    IrInst::FastStoreArrayElemF32 {
+                        array,
+                        data_ptr,
+                        len,
+                        index,
+                        value,
+                    } => {
+                        check_val(*array, "fast_store_array_f32_arr")?;
+                        check_val(*data_ptr, "fast_store_array_f32_ptr")?;
+                        check_val(*len, "fast_store_array_f32_len")?;
+                        check_val(*index, "fast_store_array_f32_idx")?;
+                        check_val(*value, "fast_store_array_f32_val")?;
+                        if !self.value_types[array.0 as usize].is_gc_ref()
+                            || self.value_types[data_ptr.0 as usize] != IrType::RAW_PTR
+                            || !self.value_types[len.0 as usize].is_int()
+                            || !self.value_types[index.0 as usize].is_int()
+                            || self.value_types[value.0 as usize] != IrType::F32
+                        {
+                            return Err(ForgeError::runtime(
+                                701,
+                                format!(
+                                    "IR function `{}` FastStoreArrayElemF32 requires GC_REF array, RAW_PTR data_ptr, int len/index, and f32 value",
+                                    self.name
+                                ),
+                            ));
+                        }
+                    }
+                    IrInst::FastLoadArrayElemF64 {
+                        dst,
+                        array,
+                        data_ptr,
+                        len,
+                        index,
+                    } => {
+                        check_val(*dst, "fast_load_array_f64_dst")?;
+                        check_val(*array, "fast_load_array_f64_arr")?;
+                        check_val(*data_ptr, "fast_load_array_f64_ptr")?;
+                        check_val(*len, "fast_load_array_f64_len")?;
+                        check_val(*index, "fast_load_array_f64_idx")?;
+                        if !self.value_types[array.0 as usize].is_gc_ref()
+                            || self.value_types[data_ptr.0 as usize] != IrType::RAW_PTR
+                            || !self.value_types[len.0 as usize].is_int()
+                            || !self.value_types[index.0 as usize].is_int()
+                            || self.value_types[dst.0 as usize] != IrType::F64
+                        {
+                            return Err(ForgeError::runtime(
+                                701,
+                                format!(
+                                    "IR function `{}` FastLoadArrayElemF64 requires GC_REF array, RAW_PTR data_ptr, int len/index, and f64 dst",
+                                    self.name
+                                ),
+                            ));
+                        }
+                    }
+                    IrInst::FastStoreArrayElemF64 {
+                        array,
+                        data_ptr,
+                        len,
+                        index,
+                        value,
+                    } => {
+                        check_val(*array, "fast_store_array_f64_arr")?;
+                        check_val(*data_ptr, "fast_store_array_f64_ptr")?;
+                        check_val(*len, "fast_store_array_f64_len")?;
+                        check_val(*index, "fast_store_array_f64_idx")?;
+                        check_val(*value, "fast_store_array_f64_val")?;
+                        if !self.value_types[array.0 as usize].is_gc_ref()
+                            || self.value_types[data_ptr.0 as usize] != IrType::RAW_PTR
+                            || !self.value_types[len.0 as usize].is_int()
+                            || !self.value_types[index.0 as usize].is_int()
+                            || self.value_types[value.0 as usize] != IrType::F64
+                        {
+                            return Err(ForgeError::runtime(
+                                701,
+                                format!(
+                                    "IR function `{}` FastStoreArrayElemF64 requires GC_REF array, RAW_PTR data_ptr, int len/index, and f64 value",
                                     self.name
                                 ),
                             ));

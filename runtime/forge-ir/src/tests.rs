@@ -1892,3 +1892,372 @@ fn opt_phase16d_inlining_licm_strength_reduction_and_trapping_div_safety() -> Re
     );
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn opt_phase18d_hoist_array_views_and_gc_allocation_barrier() -> Result<()> {
+    use crate::FastArrayElemKind;
+
+    // 1. Allocation-free loop reading & writing a loop-invariant double[] local MUST hoist
+    //    ResolveArrayDataPtr + ResolveArrayLen into the preheader and rewrite array ops to Fast*.
+    let mut fast_loop = IrFunction {
+        name: String::from("FastDoubleLoop"),
+        params: vec![IrType::GC_REF],
+        return_type: Some(IrType::F64),
+        locals: vec![IrType::I32, IrType::F64],
+        value_types: vec![
+            IrType::I32,    // v0: 0
+            IrType::F64,    // v1: 0.0
+            IrType::I32,    // v2: i
+            IrType::GC_REF, // v3: arr (for len)
+            IrType::I32,    // v4: arr.Length
+            IrType::GC_REF, // v5: arr (for elem)
+            IrType::I32,    // v6: i
+            IrType::F64,    // v7: arr[i]
+            IrType::F64,    // v8: acc
+            IrType::F64,    // v9: acc + arr[i]
+            IrType::I32,    // v10: 1
+            IrType::I32,    // v11: i + 1
+            IrType::F64,    // v12: ret acc
+        ],
+        blocks: vec![
+            BasicBlock {
+                id: BlockId(0),
+                il_start_offset: 0,
+                instructions: vec![
+                    IrInst::ConstI32 {
+                        dst: ValueId(0),
+                        value: 0,
+                    },
+                    IrInst::StoreLocal {
+                        index: 0,
+                        value: ValueId(0),
+                        ty: IrType::I32,
+                    },
+                    IrInst::ConstF64 {
+                        dst: ValueId(1),
+                        bits: 0.0f64.to_bits(),
+                    },
+                    IrInst::StoreLocal {
+                        index: 1,
+                        value: ValueId(1),
+                        ty: IrType::F64,
+                    },
+                ],
+                terminator: Terminator::Br { target: BlockId(1) },
+            },
+            BasicBlock {
+                id: BlockId(1),
+                il_start_offset: 4,
+                instructions: vec![
+                    IrInst::LoadLocal {
+                        dst: ValueId(2),
+                        index: 0,
+                        ty: IrType::I32,
+                    },
+                    IrInst::LoadArg {
+                        dst: ValueId(3),
+                        index: 0,
+                        ty: IrType::GC_REF,
+                    },
+                    IrInst::LoadArrayLen {
+                        dst: ValueId(4),
+                        array: ValueId(3),
+                    },
+                ],
+                terminator: Terminator::CondBr {
+                    kind: CondBranchKind::Blt,
+                    lhs: ValueId(2),
+                    rhs: ValueId(4),
+                    operand_ty: IrType::I32,
+                    target: BlockId(2),
+                    fallthrough: BlockId(3),
+                },
+            },
+            BasicBlock {
+                id: BlockId(2),
+                il_start_offset: 12,
+                instructions: vec![
+                    IrInst::LoadArg {
+                        dst: ValueId(5),
+                        index: 0,
+                        ty: IrType::GC_REF,
+                    },
+                    IrInst::LoadLocal {
+                        dst: ValueId(6),
+                        index: 0,
+                        ty: IrType::I32,
+                    },
+                    IrInst::LoadArrayElemF64 {
+                        dst: ValueId(7),
+                        array: ValueId(5),
+                        index: ValueId(6),
+                    },
+                    IrInst::LoadLocal {
+                        dst: ValueId(8),
+                        index: 1,
+                        ty: IrType::F64,
+                    },
+                    IrInst::Add {
+                        dst: ValueId(9),
+                        lhs: ValueId(8),
+                        rhs: ValueId(7),
+                        ty: IrType::F64,
+                    },
+                    IrInst::StoreLocal {
+                        index: 1,
+                        value: ValueId(9),
+                        ty: IrType::F64,
+                    },
+                    IrInst::ConstI32 {
+                        dst: ValueId(10),
+                        value: 1,
+                    },
+                    IrInst::Add {
+                        dst: ValueId(11),
+                        lhs: ValueId(6),
+                        rhs: ValueId(10),
+                        ty: IrType::I32,
+                    },
+                    IrInst::StoreLocal {
+                        index: 0,
+                        value: ValueId(11),
+                        ty: IrType::I32,
+                    },
+                ],
+                terminator: Terminator::Br { target: BlockId(1) },
+            },
+            BasicBlock {
+                id: BlockId(3),
+                il_start_offset: 24,
+                instructions: vec![IrInst::LoadLocal {
+                    dst: ValueId(12),
+                    index: 1,
+                    ty: IrType::F64,
+                }],
+                terminator: Terminator::Ret(Some((ValueId(12), IrType::F64))),
+            },
+        ],
+        safepoints: Vec::new(),
+    };
+
+    let stats = crate::optimize_function(&mut fast_loop)?;
+    assert_eq!(stats.array_views_hoisted, 1);
+    assert!(fast_loop.blocks[0].instructions.iter().any(|i| matches!(
+        i,
+        IrInst::ResolveArrayDataPtr {
+            elem_kind: FastArrayElemKind::F64,
+            ..
+        }
+    )));
+    assert!(fast_loop.blocks[0].instructions.iter().any(|i| matches!(
+        i,
+        IrInst::ResolveArrayLen {
+            elem_kind: FastArrayElemKind::F64,
+            ..
+        }
+    )));
+    assert!(
+        fast_loop.blocks[1]
+            .instructions
+            .iter()
+            .any(|i| matches!(i, IrInst::FastLoadArrayLen { .. })),
+        "expected LoadArrayLen in header rewritten to FastLoadArrayLen"
+    );
+    assert!(
+        fast_loop.blocks[2]
+            .instructions
+            .iter()
+            .any(|i| matches!(i, IrInst::FastLoadArrayElemF64 { .. })),
+        "expected LoadArrayElemF64 in body rewritten to FastLoadArrayElemF64"
+    );
+
+    // 2. Loop containing `AllocArrayF64` (newarr) MUST NOT hoist array views across the
+    //    GC allocation barrier!
+    let mut alloc_loop = IrFunction {
+        name: String::from("AllocInsideLoop"),
+        params: vec![IrType::GC_REF, IrType::I32],
+        return_type: Some(IrType::F64),
+        locals: vec![IrType::I32, IrType::F64, IrType::GC_REF],
+        value_types: vec![
+            IrType::I32,    // v0: 0
+            IrType::F64,    // v1: 0.0
+            IrType::I32,    // v2: i
+            IrType::I32,    // v3: count
+            IrType::I32,    // v4: alloc len 4
+            IrType::GC_REF, // v5: temp array
+            IrType::GC_REF, // v6: arg arr
+            IrType::F64,    // v7: arr[0]
+            IrType::F64,    // v8: acc
+            IrType::F64,    // v9: acc + arr[0]
+            IrType::I32,    // v10: 1
+            IrType::I32,    // v11: i + 1
+            IrType::F64,    // v12: ret acc
+        ],
+        blocks: vec![
+            BasicBlock {
+                id: BlockId(0),
+                il_start_offset: 0,
+                instructions: vec![
+                    IrInst::ConstI32 {
+                        dst: ValueId(0),
+                        value: 0,
+                    },
+                    IrInst::StoreLocal {
+                        index: 0,
+                        value: ValueId(0),
+                        ty: IrType::I32,
+                    },
+                    IrInst::ConstF64 {
+                        dst: ValueId(1),
+                        bits: 0.0f64.to_bits(),
+                    },
+                    IrInst::StoreLocal {
+                        index: 1,
+                        value: ValueId(1),
+                        ty: IrType::F64,
+                    },
+                ],
+                terminator: Terminator::Br { target: BlockId(1) },
+            },
+            BasicBlock {
+                id: BlockId(1),
+                il_start_offset: 4,
+                instructions: vec![
+                    IrInst::LoadLocal {
+                        dst: ValueId(2),
+                        index: 0,
+                        ty: IrType::I32,
+                    },
+                    IrInst::LoadArg {
+                        dst: ValueId(3),
+                        index: 1,
+                        ty: IrType::I32,
+                    },
+                ],
+                terminator: Terminator::CondBr {
+                    kind: CondBranchKind::Blt,
+                    lhs: ValueId(2),
+                    rhs: ValueId(3),
+                    operand_ty: IrType::I32,
+                    target: BlockId(2),
+                    fallthrough: BlockId(3),
+                },
+            },
+            BasicBlock {
+                id: BlockId(2),
+                il_start_offset: 12,
+                instructions: vec![
+                    IrInst::ConstI32 {
+                        dst: ValueId(4),
+                        value: 4,
+                    },
+                    IrInst::AllocArrayF64 {
+                        dst: ValueId(5),
+                        length: ValueId(4),
+                    },
+                    IrInst::StoreLocal {
+                        index: 2,
+                        value: ValueId(5),
+                        ty: IrType::GC_REF,
+                    },
+                    IrInst::LoadArg {
+                        dst: ValueId(6),
+                        index: 0,
+                        ty: IrType::GC_REF,
+                    },
+                    IrInst::LoadArrayElemF64 {
+                        dst: ValueId(7),
+                        array: ValueId(6),
+                        index: ValueId(0),
+                    },
+                    IrInst::LoadLocal {
+                        dst: ValueId(8),
+                        index: 1,
+                        ty: IrType::F64,
+                    },
+                    IrInst::Add {
+                        dst: ValueId(9),
+                        lhs: ValueId(8),
+                        rhs: ValueId(7),
+                        ty: IrType::F64,
+                    },
+                    IrInst::StoreLocal {
+                        index: 1,
+                        value: ValueId(9),
+                        ty: IrType::F64,
+                    },
+                    IrInst::ConstI32 {
+                        dst: ValueId(10),
+                        value: 1,
+                    },
+                    IrInst::Add {
+                        dst: ValueId(11),
+                        lhs: ValueId(2),
+                        rhs: ValueId(10),
+                        ty: IrType::I32,
+                    },
+                    IrInst::StoreLocal {
+                        index: 0,
+                        value: ValueId(11),
+                        ty: IrType::I32,
+                    },
+                ],
+                terminator: Terminator::Br { target: BlockId(1) },
+            },
+            BasicBlock {
+                id: BlockId(3),
+                il_start_offset: 28,
+                instructions: vec![IrInst::LoadLocal {
+                    dst: ValueId(12),
+                    index: 1,
+                    ty: IrType::F64,
+                }],
+                terminator: Terminator::Ret(Some((ValueId(12), IrType::F64))),
+            },
+        ],
+        safepoints: Vec::new(),
+    };
+
+    let alloc_stats = crate::optimize_function(&mut alloc_loop)?;
+    assert_eq!(
+        alloc_stats.array_views_hoisted, 0,
+        "loop containing AllocArrayF64 must NOT hoist raw array views"
+    );
+    assert!(
+        alloc_loop.blocks[2]
+            .instructions
+            .iter()
+            .any(|i| matches!(i, IrInst::LoadArrayElemF64 { .. })),
+        "allocating loop must retain safe helper-backed LoadArrayElemF64"
+    );
+
+    // 3. Structural validation rejects non-RAW_PTR data_ptr on ResolveArrayDataPtr / FastLoad.
+    let bad_view = IrFunction {
+        name: String::from("BadFastView"),
+        params: vec![IrType::GC_REF],
+        return_type: None,
+        locals: Vec::new(),
+        value_types: vec![IrType::GC_REF, IrType::I64],
+        blocks: vec![BasicBlock {
+            id: BlockId(0),
+            il_start_offset: 0,
+            instructions: vec![
+                IrInst::LoadArg {
+                    dst: ValueId(0),
+                    index: 0,
+                    ty: IrType::GC_REF,
+                },
+                IrInst::ResolveArrayDataPtr {
+                    dst: ValueId(1),
+                    array: ValueId(0),
+                    elem_kind: FastArrayElemKind::F64,
+                },
+            ],
+            terminator: Terminator::Ret(None),
+        }],
+        safepoints: Vec::new(),
+    };
+    assert!(bad_view.validate().is_err());
+    Ok(())
+}

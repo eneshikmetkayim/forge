@@ -9589,14 +9589,16 @@ impl<'a, 'b> StepExec<'a, 'b> {
                     HeapObject::Array { .. } => {
                         let needle = core_args[0].into_managed(elem_ty)?;
                         let found = match self.state.heap.get(obj_ref)? {
-                            HeapObject::Array { elements, .. } => elements.iter().any(|&it| {
-                                managed_values_equal_with_types(
-                                    &self.state.heap,
-                                    &self.state.types,
-                                    it,
-                                    needle,
-                                )
-                            }),
+                            HeapObject::Array { elements, .. } => {
+                                elements.iter_managed().any(|it| {
+                                    managed_values_equal_with_types(
+                                        &self.state.heap,
+                                        &self.state.types,
+                                        it,
+                                        needle,
+                                    )
+                                })
+                            }
                             _ => false,
                         };
                         CoreLibOutcome::Returned(Some(CoreValue::I32(i32::from(found))))
@@ -10384,7 +10386,7 @@ impl<'a, 'b> StepExec<'a, 'b> {
         };
 
         let raw_items: Vec<ManagedValue> = match self.state.heap.get(tasks_ref)? {
-            HeapObject::Array { elements, .. } => elements.clone(),
+            HeapObject::Array { elements, .. } => elements.to_managed_vec(),
             HeapObject::List { items, .. } => items.clone(),
             HeapObject::Span {
                 backing,
@@ -10396,7 +10398,7 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 forge_gc::SpanBacking::Array(arr_ref) => match self.state.heap.get(arr_ref)? {
                     HeapObject::Array { elements, .. } => {
                         let end = sp_off.saturating_add(*length).min(elements.len());
-                        elements[*sp_off..end].to_vec()
+                        elements.slice_to_managed_vec(*sp_off, end)
                     }
                     other => {
                         return Err(ForgeError::runtime(

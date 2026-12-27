@@ -673,7 +673,7 @@ pub fn dispatch_reflection_instance(
                 ));
             };
             let raw_elems = match ctx.heap.get(types_arr_ref)? {
-                HeapObject::Array { elements, .. } => elements.clone(),
+                HeapObject::Array { elements, .. } => elements.to_managed_vec(),
                 other => {
                     return Err(ForgeError::runtime(
                         506,
@@ -995,7 +995,7 @@ fn extract_object_array_elements(
     match params_arr {
         CoreValue::Null => Ok(Vec::new()),
         CoreValue::ObjectRef(arr_ref) => match ctx.heap.get(arr_ref)? {
-            HeapObject::Array { elements, .. } => Ok(elements.clone()),
+            HeapObject::Array { elements, .. } => Ok(elements.to_managed_vec()),
             other => Err(ForgeError::runtime(
                 506,
                 format!(
