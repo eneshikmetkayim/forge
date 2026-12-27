@@ -58,7 +58,7 @@ fn populate_sample_payload(dir: &Path) -> std::io::Result<()> {
         dir.join("docs").join("README.txt"),
         b"FORGE Portable Release Bundle\n",
     )?;
-    fs::write(dir.join("LICENSE.txt"), b"Dual MIT / Apache-2.0\n")?;
+    fs::write(dir.join("LICENSE.txt"), b"PolyForm Noncommercial License 1.0.0\nRequired Notice: Copyright (c) 2026 Enes Hikmet Kayim\n")?;
     Ok(())
 }
 
