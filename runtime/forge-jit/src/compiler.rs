@@ -5,11 +5,12 @@ use core::mem::offset_of;
 
 use forge_foundation::{ForgeError, Result};
 use forge_ir::{
-    BasicBlock, CondBranchKind, IrFunction, IrInst, IrModule, IrType, JitFaultKind, SafepointId,
-    Terminator, ValueId,
+    BasicBlock, CondBranchKind, IrFunction, IrInst, IrModule, IrType, JitFaultKind, OptStats,
+    SafepointId, Terminator, ValueId,
 };
 use forge_windows::{UnwindFunctionEntry, UnwindRegionSpec};
 
+use crate::opt_compiler::compile_module_tier2;
 use crate::trampoline::JitHelperTable;
 use crate::unwind::{UnwindInfoBuilder, UnwindOp};
 use crate::x64::{Assembler, Cond, Label, Reg};
@@ -55,6 +56,61 @@ pub struct GcStackMap {
     pub entries: Vec<GcStackMapEntry>,
 }
 
+/// Compilation optimization tier for FORGE's custom Windows x64 JIT backend (ADR-005).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum OptLevel {
+    /// Fast Tier 1 baseline stack-slot x64 compiler (zero IR optimization passes).
+    #[default]
+    Tier1Baseline,
+    /// Tier 2 optimizing x64 compiler (multi-pass SSA IR optimizer + linear-scan &
+    /// loop-weighted register allocator + direct register-to-register x64 codegen).
+    Tier2Optimizing,
+}
+
+/// Structured compilation telemetry produced when compiling a module at a chosen [`OptLevel`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CompileReport {
+    /// Optimization tier used for compilation.
+    pub opt_level: OptLevel,
+    /// Aggregated SSA optimization statistics from `forge-ir` (all zeroes for Tier 1).
+    pub opt_stats: OptStats,
+    /// Total hardware register assignments allocated across compiled functions (`0` for Tier 1).
+    pub registers_allocated: usize,
+    /// Emitted x86-64 machine code payload size in bytes.
+    pub code_size_bytes: usize,
+    /// Whether `RtlLookupFunctionEntry` verified every compiled function's PE32+ SEH entry.
+    pub unwind_entry_verified: bool,
+}
+
+/// Facade exposing explicit tiered compilation (`Tier1Baseline` / `Tier2Optimizing`) of
+/// validated [`IrModule`]s into raw Windows x64 machine code artifacts.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct JitCompiler;
+
+impl JitCompiler {
+    /// Compiles `module` at `opt_level` into a raw [`CompiledCodeArtifact`] (unsealed).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if IR validation, optimization, register allocation, unwind
+    /// encoding, or `rel32` relocation fails.
+    pub fn compile_with_level(
+        module: &IrModule,
+        trap_slot_addr: usize,
+        opt_level: OptLevel,
+    ) -> Result<CompiledCodeArtifact> {
+        compile_module_with_bindings_and_level(
+            module,
+            RuntimeCodegenBindings {
+                trap_slot: trap_slot_addr,
+                ctx_slot: 0,
+                helper_table: 0,
+            },
+            opt_level,
+        )
+    }
+}
+
 /// Raw unsealed output of compiling an [`IrModule`] before sealing into W^X memory.
 #[derive(Debug, Clone)]
 pub struct CompiledCodeArtifact {
@@ -66,10 +122,16 @@ pub struct CompiledCodeArtifact {
     pub unwind_spec: UnwindRegionSpec,
     /// Precise GC stack maps for every compiled function.
     pub stack_maps: Vec<GcStackMap>,
+    /// Optimization tier that generated this artifact.
+    pub opt_level: OptLevel,
+    /// SSA optimization statistics gathered before codegen (zeroed for Tier 1).
+    pub opt_stats: OptStats,
+    /// Total register assignments allocated across compiled functions (`0` for Tier 1).
+    pub registers_allocated: usize,
 }
 
-/// Compiles a validated [`IrModule`] into Windows x64 machine code, PE32+ `UNWIND_INFO`
-/// descriptors, and [`GcStackMap`] tables.
+/// Compiles a validated [`IrModule`] at [`OptLevel::Tier1Baseline`] into Windows x64 machine
+/// code, PE32+ `UNWIND_INFO` descriptors, and [`GcStackMap`] tables.
 ///
 /// `trap_slot_addr` is the pinned memory address of the module's `AtomicU32` trap status
 /// word written by divide-by-zero / signed-division-overflow guards before branching to the
@@ -80,14 +142,18 @@ pub struct CompiledCodeArtifact {
 /// Returns a [`ForgeError`] in [`forge_foundation::ErrorDomain::Runtime`] if IR validation,
 /// frame layout calculation, unwind encoding, or `rel32` relocation fails.
 pub fn compile_module(module: &IrModule, trap_slot_addr: usize) -> Result<CompiledCodeArtifact> {
-    compile_module_with_bindings(
-        module,
-        RuntimeCodegenBindings {
-            trap_slot: trap_slot_addr,
-            ctx_slot: 0,
-            helper_table: 0,
-        },
-    )
+    JitCompiler::compile_with_level(module, trap_slot_addr, OptLevel::Tier1Baseline)
+}
+
+pub(crate) fn compile_module_with_bindings_and_level(
+    module: &IrModule,
+    bindings: RuntimeCodegenBindings,
+    opt_level: OptLevel,
+) -> Result<CompiledCodeArtifact> {
+    match opt_level {
+        OptLevel::Tier1Baseline => compile_module_with_bindings(module, bindings),
+        OptLevel::Tier2Optimizing => compile_module_tier2(module, bindings),
+    }
 }
 
 pub(crate) fn compile_module_with_bindings(
@@ -142,6 +208,9 @@ pub(crate) fn compile_module_with_bindings(
         function_offsets,
         unwind_spec: UnwindRegionSpec::new(unwind_entries),
         stack_maps,
+        opt_level: OptLevel::Tier1Baseline,
+        opt_stats: OptStats::default(),
+        registers_allocated: 0,
     })
 }
 

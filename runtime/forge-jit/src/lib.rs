@@ -55,6 +55,8 @@
 
 pub mod compiler;
 pub mod engine;
+pub mod opt_compiler;
+pub mod regalloc;
 pub mod tiered;
 mod trampoline;
 pub mod unwind;
@@ -63,11 +65,16 @@ pub mod x64;
 #[cfg(test)]
 mod tests;
 
-pub use compiler::{CompiledCodeArtifact, GcStackMap, GcStackMapEntry, compile_module};
-pub use engine::{
-    CompiledModule, JitCompileOutcome, JitExecutionEngine, JitRuntimeContext, JitStats, JitValue,
+pub use compiler::{
+    CompileReport, CompiledCodeArtifact, GcStackMap, GcStackMapEntry, JitCompiler, OptLevel,
+    compile_module,
 };
-pub use forge_ir::JitFaultKind;
+pub use engine::{
+    CompiledModule, JitCompileOutcome, JitEngine, JitExecutionEngine, JitRuntimeContext, JitStats,
+    JitValue,
+};
+pub use forge_ir::{JitFaultKind, OptStats};
+pub use regalloc::{LiveInterval, RegAllocPlan, SlotLocation, ValueLocation, allocate_registers};
 pub use tiered::{
     DEFAULT_HOT_CALL_THRESHOLD, JitCodeCache, MethodCacheKey, MethodTierState, TierDecision,
     TieredConfig, TieredStats, assembly_fingerprint,

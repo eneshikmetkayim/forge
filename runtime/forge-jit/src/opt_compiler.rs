@@ -1,0 +1,1997 @@
+//! Tier 2 optimizing Windows x64 compiler translating `forge-ir` modules through
+//! [`forge_ir::optimize_module`] and [`crate::regalloc::allocate_registers`] into direct
+//! register-to-register x86-64 machine code, PE32+ `UNWIND_INFO` descriptors, and precise
+//! GC stack maps.
+//!
+//! Strictly `#![forbid(unsafe_code)]` and `#![deny(missing_docs)]`.
+
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+
+use core::mem::offset_of;
+
+use forge_foundation::{ForgeError, Result};
+use forge_ir::{
+    BasicBlock, CondBranchKind, IrFunction, IrInst, IrModule, IrType, OptStats, Terminator,
+    ValueId, optimize_module,
+};
+use forge_windows::{UnwindFunctionEntry, UnwindRegionSpec};
+
+use crate::compiler::{
+    CompiledCodeArtifact, GcStackMap, GcStackMapEntry, OptLevel, RuntimeCodegenBindings,
+    TRAP_ARITHMETIC_OVERFLOW, TRAP_DIVIDE_BY_ZERO, TRAP_HELPER_ERROR,
+};
+use crate::regalloc::{
+    RegAllocPlan, SlotLocation, ValueLocation, allocate_registers, inst_dst, visit_inst_uses,
+    visit_terminator_uses,
+};
+use crate::trampoline::JitHelperTable;
+use crate::unwind::{UnwindInfoBuilder, UnwindOp};
+use crate::x64::{Assembler, Cond, Label, Reg};
+
+/// Compiles `module` at [`OptLevel::Tier2Optimizing`]: runs multi-pass SSA IR optimization,
+/// performs linear-scan & loop-weighted register allocation, and emits direct
+/// register-to-register x86-64 machine code with exact PE32+ `UNWIND_INFO` entries.
+pub(crate) fn compile_module_tier2(
+    module: &IrModule,
+    bindings: RuntimeCodegenBindings,
+) -> Result<CompiledCodeArtifact> {
+    let mut optimized = module.clone();
+    let opt_stats: OptStats = optimize_module(&mut optimized)?;
+
+    let mut asm = Assembler::new();
+    let fn_labels: Vec<Label> = (0..optimized.functions.len())
+        .map(|_| asm.create_label())
+        .collect();
+
+    let mut function_offsets = Vec::with_capacity(optimized.functions.len());
+    let mut unwind_entries = Vec::with_capacity(optimized.functions.len());
+    let mut stack_maps = Vec::with_capacity(optimized.functions.len());
+    let mut total_registers_allocated = 0usize;
+
+    for (fn_idx, func) in optimized.functions.iter().enumerate() {
+        while !asm.offset().is_multiple_of(16) {
+            asm.nop();
+        }
+        let begin_offset = asm.offset();
+        function_offsets.push(begin_offset);
+        asm.bind_label(fn_labels[fn_idx])?;
+
+        let (unwind_info, entries, regs_used) =
+            emit_function_tier2(&mut asm, func, &fn_labels, bindings, begin_offset)?;
+        total_registers_allocated += regs_used;
+        let end_offset = asm.offset();
+
+        let begin_u32 = u32::try_from(begin_offset)
+            .map_err(|_| ForgeError::runtime(770, "function begin_offset exceeds u32::MAX"))?;
+        let end_u32 = u32::try_from(end_offset)
+            .map_err(|_| ForgeError::runtime(770, "function end_offset exceeds u32::MAX"))?;
+
+        unwind_entries.push(UnwindFunctionEntry {
+            begin_offset: begin_u32,
+            end_offset: end_u32,
+            unwind_info,
+        });
+        stack_maps.push(GcStackMap {
+            function_name: func.name.clone(),
+            begin_offset,
+            end_offset,
+            entries,
+        });
+    }
+
+    let machine_code = asm.finish()?;
+    Ok(CompiledCodeArtifact {
+        machine_code,
+        function_offsets,
+        unwind_spec: UnwindRegionSpec::new(unwind_entries),
+        stack_maps,
+        opt_level: OptLevel::Tier2Optimizing,
+        opt_stats,
+        registers_allocated: total_registers_allocated,
+    })
+}
+
+/// Compact Tier 2 stack frame layout allocating `[RBP - disp]` slots only for spilled
+/// scalars, GC references, optional spilled `ctx_ptr`, and safepoint root buffers.
+struct Tier2FrameLayout {
+    param_disps: Vec<Option<i32>>,
+    local_disps: Vec<Option<i32>>,
+    value_disps: Vec<Option<i32>>,
+    ctx_disp: Option<i32>,
+    roots_buf_base_disp: Option<i32>,
+    frame_size: u32,
+}
+
+impl Tier2FrameLayout {
+    #[allow(clippy::too_many_lines)]
+    fn compute(
+        func: &IrFunction,
+        plan: &RegAllocPlan,
+        needs_runtime_ctx: bool,
+        has_ctx_slot: bool,
+    ) -> Result<Self> {
+        let gc_param_count = func.params.iter().filter(|t| t.is_gc_ref()).count();
+        let gc_local_count = func.locals.iter().filter(|t| t.is_gc_ref()).count();
+        let gc_value_count = func.value_types.iter().filter(|t| t.is_gc_ref()).count();
+        let total_gc_slots = gc_param_count
+            .saturating_add(gc_local_count)
+            .saturating_add(gc_value_count);
+
+        let mut max_call_args: usize = 0;
+        let mut has_call = false;
+        let mut has_helper_call = false;
+        let mut max_safepoint_roots: usize = 0;
+        for block in &func.blocks {
+            for inst in &block.instructions {
+                match inst {
+                    IrInst::Call { args, .. } => {
+                        has_call = true;
+                        max_call_args = max_call_args.max(args.len());
+                        if total_gc_slots > 0 {
+                            has_helper_call = true;
+                            max_safepoint_roots = max_safepoint_roots.max(total_gc_slots);
+                        }
+                    }
+                    IrInst::LoadStaticI32 { .. }
+                    | IrInst::StoreStaticI32 { .. }
+                    | IrInst::LoadStaticI64 { .. }
+                    | IrInst::StoreStaticI64 { .. }
+                    | IrInst::LoadArrayLen { .. }
+                    | IrInst::LoadArrayElemI32 { .. }
+                    | IrInst::StoreArrayElemI32 { .. }
+                    | IrInst::LoadFieldI32 { .. }
+                    | IrInst::StoreFieldI32 { .. }
+                    | IrInst::LoadFieldRef { .. }
+                    | IrInst::StoreFieldRef { .. } => {
+                        has_helper_call = true;
+                    }
+                    IrInst::AllocArrayI32 { .. } => {
+                        has_helper_call = true;
+                        max_safepoint_roots = max_safepoint_roots.max(total_gc_slots);
+                    }
+                    IrInst::AllocInstance { .. } => {
+                        has_helper_call = true;
+                        max_call_args = max_call_args.max(5);
+                        max_safepoint_roots = max_safepoint_roots.max(total_gc_slots);
+                    }
+                    IrInst::SafepointPoll { live_gc_slots, .. } => {
+                        has_helper_call = true;
+                        max_safepoint_roots =
+                            max_safepoint_roots.max(live_gc_slots.len().max(total_gc_slots));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Track which params/locals are actually referenced (plus all GC_REF slots).
+        let mut param_used = vec![false; func.params.len()];
+        let mut local_used = vec![false; func.locals.len()];
+        for (i, ty) in func.params.iter().enumerate() {
+            if ty.is_gc_ref() {
+                param_used[i] = true;
+            }
+        }
+        for (i, ty) in func.locals.iter().enumerate() {
+            if ty.is_gc_ref() {
+                local_used[i] = true;
+            }
+        }
+        for block in &func.blocks {
+            for inst in &block.instructions {
+                match *inst {
+                    IrInst::LoadArg { index, .. } | IrInst::StoreArg { index, .. } => {
+                        param_used[usize::from(index)] = true;
+                    }
+                    IrInst::LoadLocal { index, .. } | IrInst::StoreLocal { index, .. } => {
+                        local_used[usize::from(index)] = true;
+                    }
+                    IrInst::Safepoint {
+                        ref live_gc_slots, ..
+                    }
+                    | IrInst::SafepointPoll {
+                        ref live_gc_slots, ..
+                    } => {
+                        for &s in live_gc_slots {
+                            local_used[usize::from(s)] = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let mut next_slot = 0usize;
+        let mut alloc_slot = || -> Result<i32> {
+            let disp = slot_disp(next_slot)?;
+            next_slot = next_slot
+                .checked_add(1)
+                .ok_or_else(|| ForgeError::runtime(771, "JIT stack frame slot count overflow"))?;
+            Ok(disp)
+        };
+
+        let mut param_disps = vec![None; func.params.len()];
+        for (idx, &loc) in plan.param_locs.iter().enumerate() {
+            if matches!(loc, SlotLocation::Stack) && param_used[idx] {
+                param_disps[idx] = Some(alloc_slot()?);
+            }
+        }
+
+        let mut local_disps = vec![None; func.locals.len()];
+        for (idx, &loc) in plan.local_locs.iter().enumerate() {
+            if matches!(loc, SlotLocation::Stack) && local_used[idx] {
+                local_disps[idx] = Some(alloc_slot()?);
+            }
+        }
+
+        let mut value_disps = vec![None; func.value_types.len()];
+        for (idx, &loc) in plan.value_locs.iter().enumerate() {
+            if matches!(loc, ValueLocation::Stack) {
+                value_disps[idx] = Some(alloc_slot()?);
+            }
+        }
+
+        let ctx_disp = if needs_runtime_ctx && plan.ctx_reg.is_none() && has_ctx_slot {
+            Some(alloc_slot()?)
+        } else {
+            None
+        };
+
+        let roots_buf_base_disp = if max_safepoint_roots > 0 {
+            let lowest_slot = next_slot
+                .checked_add(max_safepoint_roots)
+                .and_then(|n| n.checked_sub(1))
+                .ok_or_else(|| ForgeError::runtime(771, "JIT safepoint roots slot overflow"))?;
+            next_slot = next_slot
+                .checked_add(max_safepoint_roots)
+                .ok_or_else(|| ForgeError::runtime(771, "JIT stack frame slot count overflow"))?;
+            Some(slot_disp(lowest_slot)?)
+        } else {
+            None
+        };
+
+        let slot_bytes = next_slot
+            .checked_mul(8)
+            .ok_or_else(|| ForgeError::runtime(771, "JIT stack frame byte size overflow"))?;
+
+        let outgoing_bytes = if has_call || has_helper_call {
+            let extra_stack_args = max_call_args.saturating_sub(4);
+            32usize.saturating_add(extra_stack_args.saturating_mul(8))
+        } else {
+            0
+        };
+
+        let raw_size = slot_bytes.saturating_add(outgoing_bytes);
+
+        // Compute exact 16-byte aligned frame size given `num_pushed = used_nonvolatile.len() + 1`
+        // (including `push rbp`). Entry RSP ≡ 8 (mod 16).
+        let num_pushed = plan.used_nonvolatile.len() + 1;
+        let aligned = if num_pushed % 2 == 1 {
+            // After odd number of pushes, RSP ≡ 0 (mod 16); frame_size must be a multiple of 16.
+            raw_size.saturating_add(15) & !15
+        } else {
+            // After even number of pushes, RSP ≡ 8 (mod 16); frame_size must be 16k + 8 (>= 8).
+            (raw_size.saturating_add(7) & !15).saturating_add(8)
+        };
+
+        let frame_size = u32::try_from(aligned)
+            .map_err(|_| ForgeError::runtime(772, "JIT stack frame size exceeds u32::MAX"))?;
+
+        Ok(Self {
+            param_disps,
+            local_disps,
+            value_disps,
+            ctx_disp,
+            roots_buf_base_disp,
+            frame_size,
+        })
+    }
+
+    fn param_disp(&self, index: u16) -> Result<i32> {
+        self.param_disps
+            .get(usize::from(index))
+            .copied()
+            .flatten()
+            .ok_or_else(|| {
+                ForgeError::runtime(773, format!("missing stack slot for param {index}"))
+            })
+    }
+
+    fn local_disp(&self, index: u16) -> Result<i32> {
+        self.local_disps
+            .get(usize::from(index))
+            .copied()
+            .flatten()
+            .ok_or_else(|| {
+                ForgeError::runtime(773, format!("missing stack slot for local {index}"))
+            })
+    }
+
+    fn value_disp(&self, val: ValueId) -> Result<i32> {
+        self.value_disps
+            .get(val.0 as usize)
+            .copied()
+            .flatten()
+            .ok_or_else(|| ForgeError::runtime(773, format!("missing stack slot for value {val}")))
+    }
+
+    fn roots_buf_base(&self) -> Result<i32> {
+        self.roots_buf_base_disp.ok_or_else(|| {
+            ForgeError::runtime(773, "safepoint roots buffer requested with zero capacity")
+        })
+    }
+
+    fn roots_buf_elem_disp(&self, elem_idx: usize) -> Result<i32> {
+        let base = self.roots_buf_base()?;
+        let byte_off = elem_idx
+            .checked_mul(8)
+            .and_then(|b| i32::try_from(b).ok())
+            .ok_or_else(|| ForgeError::runtime(773, "safepoint root buffer offset overflow"))?;
+        base.checked_add(byte_off)
+            .ok_or_else(|| ForgeError::runtime(773, "safepoint root buffer displacement overflow"))
+    }
+}
+
+fn slot_disp(zero_based_slot: usize) -> Result<i32> {
+    let bytes = zero_based_slot
+        .checked_add(1)
+        .and_then(|n| n.checked_mul(8))
+        .ok_or_else(|| ForgeError::runtime(773, "stack slot displacement overflow"))?;
+    let disp = i32::try_from(bytes)
+        .map_err(|_| ForgeError::runtime(773, "stack slot displacement exceeds i32::MAX"))?;
+    Ok(-disp)
+}
+
+fn function_needs_runtime_ctx(func: &IrFunction) -> bool {
+    let has_gc = func.params.iter().any(|t| t.is_gc_ref())
+        || func.locals.iter().any(|t| t.is_gc_ref())
+        || func.value_types.iter().any(|t| t.is_gc_ref());
+    for block in &func.blocks {
+        for inst in &block.instructions {
+            match inst {
+                IrInst::LoadStaticI32 { .. }
+                | IrInst::StoreStaticI32 { .. }
+                | IrInst::LoadStaticI64 { .. }
+                | IrInst::StoreStaticI64 { .. }
+                | IrInst::AllocArrayI32 { .. }
+                | IrInst::LoadArrayLen { .. }
+                | IrInst::LoadArrayElemI32 { .. }
+                | IrInst::StoreArrayElemI32 { .. }
+                | IrInst::AllocInstance { .. }
+                | IrInst::LoadFieldI32 { .. }
+                | IrInst::StoreFieldI32 { .. }
+                | IrInst::LoadFieldRef { .. }
+                | IrInst::StoreFieldRef { .. }
+                | IrInst::SafepointPoll { .. } => return true,
+                IrInst::Call { .. } if has_gc => return true,
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+fn compute_value_use_counts(func: &IrFunction) -> Vec<usize> {
+    let mut counts = vec![0usize; func.value_types.len()];
+    for block in &func.blocks {
+        for inst in &block.instructions {
+            visit_inst_uses(inst, |v| {
+                if let Some(c) = counts.get_mut(v.0 as usize) {
+                    *c += 1;
+                }
+            });
+        }
+        visit_terminator_uses(&block.terminator, |v| {
+            if let Some(c) = counts.get_mut(v.0 as usize) {
+                *c += 1;
+            }
+        });
+    }
+    counts
+}
+
+struct OptEmitter<'a> {
+    asm: &'a mut Assembler,
+    plan: &'a RegAllocPlan,
+    layout: &'a Tier2FrameLayout,
+    bindings: RuntimeCodegenBindings,
+}
+
+impl OptEmitter<'_> {
+    fn const_i32_imm(&self, val: ValueId) -> Option<i32> {
+        match self.plan.value_locs[val.0 as usize] {
+            ValueLocation::InlineConstI32(c) => Some(c),
+            ValueLocation::InlineConstI64(c) => i32::try_from(c).ok(),
+            _ => None,
+        }
+    }
+
+    fn const_shift_imm(&self, val: ValueId) -> Option<u8> {
+        match self.plan.value_locs[val.0 as usize] {
+            ValueLocation::InlineConstI32(c) => Some(c.to_le_bytes()[0]),
+            ValueLocation::InlineConstI64(c) => Some(c.to_le_bytes()[0]),
+            _ => None,
+        }
+    }
+
+    fn load_val(&mut self, dst: Reg, val: ValueId, ty: IrType) -> Result<()> {
+        match self.plan.value_locs[val.0 as usize] {
+            ValueLocation::Reg(r) | ValueLocation::Alias(r) => {
+                if r != dst {
+                    emit_mov_rr(self.asm, dst, r, ty);
+                }
+            }
+            ValueLocation::InlineConstI32(c) => {
+                if c == 0 {
+                    self.asm.xor_rr32(dst, dst);
+                } else {
+                    self.asm.mov_ri32(dst, c);
+                }
+            }
+            ValueLocation::InlineConstI64(c) => {
+                if c == 0 {
+                    self.asm.xor_rr32(dst, dst);
+                } else if let Ok(u32_val) = u32::try_from(c) {
+                    self.asm.mov_ri32(dst, u32_val.cast_signed());
+                } else {
+                    self.asm.mov_ri64(dst, c);
+                }
+            }
+            ValueLocation::Stack => {
+                let disp = self.layout.value_disp(val)?;
+                emit_load_slot(self.asm, dst, disp, ty);
+            }
+        }
+        Ok(())
+    }
+
+    fn store_val(&mut self, val: ValueId, src: Reg, ty: IrType) -> Result<()> {
+        match self.plan.value_locs[val.0 as usize] {
+            ValueLocation::Reg(r) => {
+                if r != src {
+                    emit_mov_rr(self.asm, r, src, ty);
+                }
+            }
+            ValueLocation::Stack => {
+                let disp = self.layout.value_disp(val)?;
+                self.asm.mov_mr64(Reg::Rbp, disp, src);
+            }
+            ValueLocation::Alias(_)
+            | ValueLocation::InlineConstI32(_)
+            | ValueLocation::InlineConstI64(_) => {}
+        }
+        Ok(())
+    }
+
+    /// Loads the active `JitRuntimeContext` pointer into `dst` (or zeroes `dst` if unbound).
+    fn load_ctx_ptr(&mut self, dst: Reg) {
+        if let Some(ctx_r) = self.plan.ctx_reg {
+            if dst != ctx_r {
+                self.asm.mov_rr64(dst, ctx_r);
+            }
+        } else if let Some(disp) = self.layout.ctx_disp {
+            self.asm.mov_rm64(dst, Reg::Rbp, disp);
+        } else {
+            self.asm.xor_rr32(dst, dst);
+        }
+    }
+
+    /// Guards that both `JitRuntimeContext` and `JitHelperTable` are bound before calling a
+    /// required runtime helper, branching to `trap_label` otherwise.
+    fn emit_guard_runtime_context(&mut self, trap_label: Label) {
+        if self.bindings.helper_table == 0 {
+            self.asm.jmp(trap_label);
+            return;
+        }
+        if let Some(ctx_r) = self.plan.ctx_reg {
+            self.asm.test_rr64(ctx_r, ctx_r);
+            self.asm.jcc(Cond::E, trap_label);
+        } else if let Some(disp) = self.layout.ctx_disp {
+            self.asm.mov_rm64(Reg::Rax, Reg::Rbp, disp);
+            self.asm.test_rr64(Reg::Rax, Reg::Rax);
+            self.asm.jcc(Cond::E, trap_label);
+        } else {
+            self.asm.jmp(trap_label);
+        }
+    }
+
+    /// Loads helper function pointer at `field_offset` in `JitHelperTable` into `RAX` and
+    /// invokes `call rax`.
+    fn call_helper(&mut self, field_offset: i32) {
+        self.asm
+            .mov_ri64(Reg::Rax, (self.bindings.helper_table as u64).cast_signed());
+        self.asm.mov_rm64(Reg::Rax, Reg::Rax, field_offset);
+        self.asm.call_reg(Reg::Rax);
+    }
+
+    /// Emits a binary ALU op (`Add`, `Sub`, `Mul`, `And`, `Or`, `Xor`) directly in registers
+    /// with immediate folding and optional destination fusion (`fused_target`).
+    #[allow(clippy::too_many_lines)]
+    fn emit_binary_alu(
+        &mut self,
+        dst: ValueId,
+        lhs: ValueId,
+        rhs: ValueId,
+        ty: IrType,
+        op: BinAluOp,
+        fused_target: Option<Reg>,
+    ) -> Result<()> {
+        let wide = ty.is_64_bit();
+        let target = fused_target
+            .or_else(|| self.plan.value_reg(dst))
+            .unwrap_or(Reg::Rax);
+        let lhs_reg = self.plan.value_reg(lhs);
+        let rhs_reg = self.plan.value_reg(rhs);
+        let lhs_imm = self.const_i32_imm(lhs);
+        let rhs_imm = self.const_i32_imm(rhs);
+
+        // Special compact 3-operand `imul target, src, imm32` when multiplying by imm32!
+        if matches!(op, BinAluOp::Mul) {
+            if let (Some(src_r), Some(imm)) = (lhs_reg, rhs_imm) {
+                if wide {
+                    self.asm.imul_rri64(target, src_r, imm);
+                } else {
+                    self.asm.imul_rri32(target, src_r, imm);
+                }
+                if fused_target.is_none() && self.plan.value_reg(dst).is_none() {
+                    self.store_val(dst, target, ty)?;
+                }
+                return Ok(());
+            }
+            if let (Some(imm), Some(src_r)) = (lhs_imm, rhs_reg) {
+                if wide {
+                    self.asm.imul_rri64(target, src_r, imm);
+                } else {
+                    self.asm.imul_rri32(target, src_r, imm);
+                }
+                if fused_target.is_none() && self.plan.value_reg(dst).is_none() {
+                    self.store_val(dst, target, ty)?;
+                }
+                return Ok(());
+            }
+        }
+
+        // Immediate RHS folding for Add, Sub, And, Or, Xor.
+        if !matches!(op, BinAluOp::Mul)
+            && let Some(imm) = rhs_imm
+        {
+            self.load_val(target, lhs, ty)?;
+            emit_alu_ri(self.asm, op, wide, target, imm);
+            if fused_target.is_none() && self.plan.value_reg(dst).is_none() {
+                self.store_val(dst, target, ty)?;
+            }
+            return Ok(());
+        }
+
+        // Commutative immediate LHS folding for Add, And, Or, Xor.
+        if op.is_commutative()
+            && !matches!(op, BinAluOp::Mul)
+            && let Some(imm) = lhs_imm
+        {
+            self.load_val(target, rhs, ty)?;
+            emit_alu_ri(self.asm, op, wide, target, imm);
+            if fused_target.is_none() && self.plan.value_reg(dst).is_none() {
+                self.store_val(dst, target, ty)?;
+            }
+            return Ok(());
+        }
+
+        // Register-to-register path with careful anti-clobbering when `rhs` is in `target`.
+        if lhs_reg == Some(target) {
+            if let Some(r) = rhs_reg {
+                emit_alu_rr(self.asm, op, wide, target, r);
+            } else {
+                self.load_val(Reg::Rcx, rhs, ty)?;
+                emit_alu_rr(self.asm, op, wide, target, Reg::Rcx);
+            }
+        } else if op.is_commutative() && rhs_reg == Some(target) {
+            if let Some(l) = lhs_reg {
+                emit_alu_rr(self.asm, op, wide, target, l);
+            } else {
+                self.load_val(Reg::Rcx, lhs, ty)?;
+                emit_alu_rr(self.asm, op, wide, target, Reg::Rcx);
+            }
+        } else if !op.is_commutative() && rhs_reg == Some(target) {
+            // Non-commutative (Sub) where rhs currently occupies target: compute via RAX.
+            self.load_val(Reg::Rax, lhs, ty)?;
+            emit_alu_rr(self.asm, op, wide, Reg::Rax, target);
+            emit_mov_rr(self.asm, target, Reg::Rax, ty);
+        } else {
+            self.load_val(target, lhs, ty)?;
+            if let Some(r) = rhs_reg {
+                emit_alu_rr(self.asm, op, wide, target, r);
+            } else {
+                self.load_val(Reg::Rcx, rhs, ty)?;
+                emit_alu_rr(self.asm, op, wide, target, Reg::Rcx);
+            }
+        }
+
+        if fused_target.is_none() && self.plan.value_reg(dst).is_none() {
+            self.store_val(dst, target, ty)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum BinAluOp {
+    Add,
+    Sub,
+    Mul,
+    And,
+    Or,
+    Xor,
+}
+
+impl BinAluOp {
+    const fn is_commutative(self) -> bool {
+        matches!(
+            self,
+            Self::Add | Self::Mul | Self::And | Self::Or | Self::Xor
+        )
+    }
+}
+
+fn emit_mov_rr(asm: &mut Assembler, dst: Reg, src: Reg, ty: IrType) {
+    if ty.is_64_bit() {
+        asm.mov_rr64(dst, src);
+    } else {
+        asm.mov_rr32(dst, src);
+    }
+}
+
+fn emit_alu_rr(asm: &mut Assembler, op: BinAluOp, wide: bool, dst: Reg, src: Reg) {
+    match (op, wide) {
+        (BinAluOp::Add, false) => asm.add_rr32(dst, src),
+        (BinAluOp::Add, true) => asm.add_rr64(dst, src),
+        (BinAluOp::Sub, false) => asm.sub_rr32(dst, src),
+        (BinAluOp::Sub, true) => asm.sub_rr64(dst, src),
+        (BinAluOp::Mul, false) => asm.imul_rr32(dst, src),
+        (BinAluOp::Mul, true) => asm.imul_rr64(dst, src),
+        (BinAluOp::And, false) => asm.and_rr32(dst, src),
+        (BinAluOp::And, true) => asm.and_rr64(dst, src),
+        (BinAluOp::Or, false) => asm.or_rr32(dst, src),
+        (BinAluOp::Or, true) => asm.or_rr64(dst, src),
+        (BinAluOp::Xor, false) => asm.xor_rr32(dst, src),
+        (BinAluOp::Xor, true) => asm.xor_rr64(dst, src),
+    }
+}
+
+fn emit_alu_ri(asm: &mut Assembler, op: BinAluOp, wide: bool, dst: Reg, imm: i32) {
+    match (op, wide) {
+        (BinAluOp::Add, false) => asm.add_ri32(dst, imm),
+        (BinAluOp::Add, true) => asm.add_ri64(dst, imm),
+        (BinAluOp::Sub, false) => asm.sub_ri32(dst, imm),
+        (BinAluOp::Sub, true) => asm.sub_ri64(dst, imm),
+        (BinAluOp::And, false) => asm.and_ri32(dst, imm),
+        (BinAluOp::And, true) => asm.and_ri64(dst, imm),
+        (BinAluOp::Or, false) => asm.or_ri32(dst, imm),
+        (BinAluOp::Or, true) => asm.or_ri64(dst, imm),
+        (BinAluOp::Xor, false) => asm.xor_ri32(dst, imm),
+        (BinAluOp::Xor, true) => asm.xor_ri64(dst, imm),
+        (BinAluOp::Mul, _) => unreachable!("Mul imm handled via imul_rri"),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn emit_function_tier2(
+    asm: &mut Assembler,
+    func: &IrFunction,
+    fn_labels: &[Label],
+    bindings: RuntimeCodegenBindings,
+    fn_begin_offset: usize,
+) -> Result<(Vec<u8>, Vec<GcStackMapEntry>, usize)> {
+    let needs_runtime_ctx = function_needs_runtime_ctx(func);
+    let plan = allocate_registers(func, needs_runtime_ctx);
+    let layout = Tier2FrameLayout::compute(func, &plan, needs_runtime_ctx, bindings.ctx_slot != 0)?;
+    let use_counts = compute_value_use_counts(func);
+    let trap_slot_addr = bindings.trap_slot;
+
+    // --- Windows x64 SEH-compliant Prologue ---
+    let mut unwind = UnwindInfoBuilder::new().with_frame_register(Reg::Rbp, 0)?;
+
+    for &reg in &plan.used_nonvolatile {
+        asm.push(reg);
+        let off = prolog_rel_u8(asm.offset() - fn_begin_offset)?;
+        unwind.push_op(UnwindOp::PushNonVol {
+            prolog_offset: off,
+            reg,
+        });
+    }
+
+    asm.push(Reg::Rbp);
+    let off_push_rbp = prolog_rel_u8(asm.offset() - fn_begin_offset)?;
+    unwind.push_op(UnwindOp::PushNonVol {
+        prolog_offset: off_push_rbp,
+        reg: Reg::Rbp,
+    });
+
+    asm.mov_rr64(Reg::Rbp, Reg::Rsp);
+    let off_set_fp = prolog_rel_u8(asm.offset() - fn_begin_offset)?;
+    unwind.push_op(UnwindOp::SetFpReg {
+        prolog_offset: off_set_fp,
+    });
+
+    if layout.frame_size > 0 {
+        let frame_i32 = i32::try_from(layout.frame_size)
+            .map_err(|_| ForgeError::runtime(774, "frame size exceeds i32::MAX"))?;
+        asm.sub_ri64(Reg::Rsp, frame_i32);
+        let off_alloc = prolog_rel_u8(asm.offset() - fn_begin_offset)?;
+        unwind.push_op(UnwindOp::AllocStack {
+            prolog_offset: off_alloc,
+            size: layout.frame_size,
+        });
+    }
+
+    let prolog_size = prolog_rel_u8(asm.offset() - fn_begin_offset)?;
+    let unwind_info = unwind.build(prolog_size)?;
+
+    // --- Home Win64 ABI incoming parameters directly into callee-saved registers or stack slots ---
+    let win64_arg_regs = [Reg::Rcx, Reg::Rdx, Reg::R8, Reg::R9];
+    let stack_arg_base = 8usize * (plan.used_nonvolatile.len() + 1) + 40;
+    for (idx, &ty) in func.params.iter().enumerate() {
+        match plan.param_locs[idx] {
+            SlotLocation::Reg(dst_reg) => {
+                if let Some(&src_reg) = win64_arg_regs.get(idx) {
+                    emit_mov_rr(asm, dst_reg, src_reg, ty);
+                } else {
+                    let stack_off = i32::try_from(stack_arg_base + (idx - 4) * 8)
+                        .map_err(|_| ForgeError::runtime(775, "stack arg offset overflow"))?;
+                    emit_load_slot(asm, dst_reg, stack_off, ty);
+                }
+            }
+            SlotLocation::Stack => {
+                if let Some(dst_disp) = layout.param_disps[idx] {
+                    if let Some(&src_reg) = win64_arg_regs.get(idx) {
+                        asm.mov_mr64(Reg::Rbp, dst_disp, src_reg);
+                    } else {
+                        let stack_off = i32::try_from(stack_arg_base + (idx - 4) * 8)
+                            .map_err(|_| ForgeError::runtime(775, "stack arg offset overflow"))?;
+                        asm.mov_rm64(Reg::Rax, Reg::Rbp, stack_off);
+                        asm.mov_mr64(Reg::Rbp, dst_disp, Reg::Rax);
+                    }
+                }
+            }
+        }
+    }
+
+    // --- Load active JitRuntimeContext pointer once if this function uses helpers/safepoints ---
+    if needs_runtime_ctx {
+        if bindings.ctx_slot != 0 {
+            if let Some(ctx_r) = plan.ctx_reg {
+                asm.mov_ri64(ctx_r, (bindings.ctx_slot as u64).cast_signed());
+                asm.mov_rm64(ctx_r, ctx_r, 0);
+            } else if let Some(disp) = layout.ctx_disp {
+                asm.mov_ri64(Reg::Rax, (bindings.ctx_slot as u64).cast_signed());
+                asm.mov_rm64(Reg::Rax, Reg::Rax, 0);
+                asm.mov_mr64(Reg::Rbp, disp, Reg::Rax);
+            }
+        } else if let Some(ctx_r) = plan.ctx_reg {
+            asm.xor_rr32(ctx_r, ctx_r);
+        }
+    }
+
+    // --- Zero-initialize locals (ECMA-335 initlocals) and GC-tracked SSA value slots ---
+    let mut needs_zero_rax = false;
+    for (idx, &loc) in plan.local_locs.iter().enumerate() {
+        match loc {
+            SlotLocation::Reg(r) => asm.xor_rr32(r, r),
+            SlotLocation::Stack => {
+                if layout.local_disps[idx].is_some() {
+                    needs_zero_rax = true;
+                }
+            }
+        }
+    }
+    if func.value_types.iter().any(|ty| ty.is_gc_ref()) {
+        needs_zero_rax = true;
+    }
+    if needs_zero_rax {
+        asm.xor_rr32(Reg::Rax, Reg::Rax);
+        for (idx, &loc) in plan.local_locs.iter().enumerate() {
+            if matches!(loc, SlotLocation::Stack)
+                && let Some(disp) = layout.local_disps[idx]
+            {
+                asm.mov_mr64(Reg::Rbp, disp, Reg::Rax);
+            }
+        }
+        for (v_idx, ty) in func.value_types.iter().enumerate() {
+            if ty.is_gc_ref()
+                && let Some(disp) = layout.value_disps[v_idx]
+            {
+                asm.mov_mr64(Reg::Rbp, disp, Reg::Rax);
+            }
+        }
+    }
+
+    // --- Labels and helper offsets ---
+    let block_labels: Vec<Label> = (0..func.blocks.len()).map(|_| asm.create_label()).collect();
+    let epilogue_label = asm.create_label();
+    let trap_div_zero_label = asm.create_label();
+    let trap_overflow_label = asm.create_label();
+    let trap_helper_fault_label = asm.create_label();
+    let mut needs_div_zero_stub = false;
+    let mut needs_overflow_stub = false;
+    let mut needs_helper_fault_stub = false;
+    let mut safepoint_entries = Vec::new();
+
+    let helper_load_static_off = helper_offset(offset_of!(JitHelperTable, load_static_i64))?;
+    let helper_store_static_off = helper_offset(offset_of!(JitHelperTable, store_static_i64))?;
+    let helper_safepoint_off = helper_offset(offset_of!(JitHelperTable, safepoint_poll))?;
+    let helper_push_roots_off = helper_offset(offset_of!(JitHelperTable, push_roots))?;
+    let helper_pop_roots_off = helper_offset(offset_of!(JitHelperTable, pop_roots))?;
+    let helper_alloc_array_off = helper_offset(offset_of!(JitHelperTable, alloc_array_i32))?;
+    let helper_array_len_off = helper_offset(offset_of!(JitHelperTable, array_len))?;
+    let helper_array_load_off = helper_offset(offset_of!(JitHelperTable, array_load_i32))?;
+    let helper_array_store_off = helper_offset(offset_of!(JitHelperTable, array_store_i32))?;
+    let helper_alloc_instance_off = helper_offset(offset_of!(JitHelperTable, alloc_instance))?;
+    let helper_load_field_i32_off = helper_offset(offset_of!(JitHelperTable, load_field_i32))?;
+    let helper_store_field_i32_off = helper_offset(offset_of!(JitHelperTable, store_field_i32))?;
+    let helper_load_field_ref_off = helper_offset(offset_of!(JitHelperTable, load_field_ref))?;
+    let helper_store_field_ref_off = helper_offset(offset_of!(JitHelperTable, store_field_ref))?;
+
+    let mut emitter = OptEmitter {
+        asm,
+        plan: &plan,
+        layout: &layout,
+        bindings,
+    };
+
+    for (b_idx, block) in func.blocks.iter().enumerate() {
+        emitter.asm.bind_label(block_labels[b_idx])?;
+
+        let mut inst_idx = 0usize;
+        while inst_idx < block.instructions.len() {
+            let inst = &block.instructions[inst_idx];
+
+            // Peephole fusion: if this pure op defines a single-use scalar SSA value whose
+            // sole consumer is the immediately following `StoreLocal`/`StoreArg` into a
+            // register-allocated slot, target that slot's register directly!
+            let fused_target = detect_fused_store_target(
+                inst,
+                block.instructions.get(inst_idx + 1),
+                &use_counts,
+                &plan,
+            );
+            let mut consumed_next = false;
+
+            match *inst {
+                IrInst::ConstI32 { dst, value } => {
+                    if !matches!(
+                        plan.value_locs[dst.0 as usize],
+                        ValueLocation::InlineConstI32(_)
+                    ) {
+                        let target = plan.value_reg(dst).unwrap_or(Reg::Rax);
+                        if value == 0 {
+                            emitter.asm.xor_rr32(target, target);
+                        } else {
+                            emitter.asm.mov_ri32(target, value);
+                        }
+                        if plan.value_reg(dst).is_none() {
+                            emitter.store_val(dst, target, IrType::I32)?;
+                        }
+                    }
+                }
+                IrInst::ConstI64 { dst, value } => {
+                    if !matches!(
+                        plan.value_locs[dst.0 as usize],
+                        ValueLocation::InlineConstI64(_)
+                    ) {
+                        let target = plan.value_reg(dst).unwrap_or(Reg::Rax);
+                        if value == 0 {
+                            emitter.asm.xor_rr32(target, target);
+                        } else {
+                            emitter.asm.mov_ri64(target, value);
+                        }
+                        if plan.value_reg(dst).is_none() {
+                            emitter.store_val(dst, target, IrType::I64)?;
+                        }
+                    }
+                }
+                IrInst::ConstNull { dst } => {
+                    emitter.asm.xor_rr32(Reg::Rax, Reg::Rax);
+                    emitter.store_val(dst, Reg::Rax, IrType::GC_REF)?;
+                }
+                IrInst::LoadArg { dst, index, ty } => {
+                    if !matches!(plan.value_locs[dst.0 as usize], ValueLocation::Alias(_)) {
+                        let target = fused_target
+                            .or_else(|| plan.value_reg(dst))
+                            .unwrap_or(Reg::Rax);
+                        if let Some(src_r) = plan.param_reg(index) {
+                            if src_r != target {
+                                emit_mov_rr(emitter.asm, target, src_r, ty);
+                            }
+                        } else {
+                            emit_load_slot(emitter.asm, target, layout.param_disp(index)?, ty);
+                        }
+                        if fused_target.is_some() {
+                            consumed_next = true;
+                        } else if plan.value_reg(dst).is_none() {
+                            emitter.store_val(dst, target, ty)?;
+                        }
+                    }
+                }
+                IrInst::StoreArg { index, value, ty } => {
+                    if let Some(dst_r) = plan.param_reg(index) {
+                        emitter.load_val(dst_r, value, ty)?;
+                    } else {
+                        emitter.load_val(Reg::Rax, value, ty)?;
+                        emitter
+                            .asm
+                            .mov_mr64(Reg::Rbp, layout.param_disp(index)?, Reg::Rax);
+                    }
+                }
+                IrInst::LoadLocal { dst, index, ty } => {
+                    if !matches!(plan.value_locs[dst.0 as usize], ValueLocation::Alias(_)) {
+                        let target = fused_target
+                            .or_else(|| plan.value_reg(dst))
+                            .unwrap_or(Reg::Rax);
+                        if let Some(src_r) = plan.local_reg(index) {
+                            if src_r != target {
+                                emit_mov_rr(emitter.asm, target, src_r, ty);
+                            }
+                        } else {
+                            emit_load_slot(emitter.asm, target, layout.local_disp(index)?, ty);
+                        }
+                        if fused_target.is_some() {
+                            consumed_next = true;
+                        } else if plan.value_reg(dst).is_none() {
+                            emitter.store_val(dst, target, ty)?;
+                        }
+                    }
+                }
+                IrInst::StoreLocal { index, value, ty } => {
+                    if let Some(dst_r) = plan.local_reg(index) {
+                        emitter.load_val(dst_r, value, ty)?;
+                    } else {
+                        emitter.load_val(Reg::Rax, value, ty)?;
+                        emitter
+                            .asm
+                            .mov_mr64(Reg::Rbp, layout.local_disp(index)?, Reg::Rax);
+                    }
+                }
+                IrInst::Add { dst, lhs, rhs, ty } => {
+                    emitter.emit_binary_alu(dst, lhs, rhs, ty, BinAluOp::Add, fused_target)?;
+                    consumed_next = fused_target.is_some();
+                }
+                IrInst::Sub { dst, lhs, rhs, ty } => {
+                    emitter.emit_binary_alu(dst, lhs, rhs, ty, BinAluOp::Sub, fused_target)?;
+                    consumed_next = fused_target.is_some();
+                }
+                IrInst::Mul { dst, lhs, rhs, ty } => {
+                    emitter.emit_binary_alu(dst, lhs, rhs, ty, BinAluOp::Mul, fused_target)?;
+                    consumed_next = fused_target.is_some();
+                }
+                IrInst::And { dst, lhs, rhs, ty } => {
+                    emitter.emit_binary_alu(dst, lhs, rhs, ty, BinAluOp::And, fused_target)?;
+                    consumed_next = fused_target.is_some();
+                }
+                IrInst::Or { dst, lhs, rhs, ty } => {
+                    emitter.emit_binary_alu(dst, lhs, rhs, ty, BinAluOp::Or, fused_target)?;
+                    consumed_next = fused_target.is_some();
+                }
+                IrInst::Xor { dst, lhs, rhs, ty } => {
+                    emitter.emit_binary_alu(dst, lhs, rhs, ty, BinAluOp::Xor, fused_target)?;
+                    consumed_next = fused_target.is_some();
+                }
+                IrInst::Div { dst, lhs, rhs, ty } | IrInst::Rem { dst, lhs, rhs, ty } => {
+                    needs_div_zero_stub = true;
+                    needs_overflow_stub = true;
+                    let is_rem = matches!(inst, IrInst::Rem { .. });
+                    emitter.load_val(Reg::Rax, lhs, ty)?;
+                    emitter.load_val(Reg::Rcx, rhs, ty)?;
+
+                    if ty.is_64_bit() {
+                        emitter.asm.test_rr64(Reg::Rcx, Reg::Rcx);
+                    } else {
+                        emitter.asm.test_rr32(Reg::Rcx, Reg::Rcx);
+                    }
+                    emitter.asm.jcc(Cond::E, trap_div_zero_label);
+
+                    let do_div = emitter.asm.create_label();
+                    if ty.is_64_bit() {
+                        emitter.asm.cmp_ri64(Reg::Rcx, -1);
+                        emitter.asm.jcc(Cond::Ne, do_div);
+                        // Use RDX (ISA scratch, overwritten by cqo) so volatile R10 is untouched.
+                        emitter.asm.mov_ri64(Reg::Rdx, i64::MIN);
+                        emitter.asm.cmp_rr64(Reg::Rax, Reg::Rdx);
+                        emitter.asm.jcc(Cond::E, trap_overflow_label);
+                    } else {
+                        emitter.asm.cmp_ri32(Reg::Rcx, -1);
+                        emitter.asm.jcc(Cond::Ne, do_div);
+                        emitter.asm.cmp_ri32(Reg::Rax, i32::MIN);
+                        emitter.asm.jcc(Cond::E, trap_overflow_label);
+                    }
+
+                    emitter.asm.bind_label(do_div)?;
+                    if ty.is_64_bit() {
+                        emitter.asm.cqo();
+                        emitter.asm.idiv64(Reg::Rcx);
+                    } else {
+                        emitter.asm.cdq();
+                        emitter.asm.idiv32(Reg::Rcx);
+                    }
+                    let result_reg = if is_rem { Reg::Rdx } else { Reg::Rax };
+                    if let Some(ft) = fused_target {
+                        emit_mov_rr(emitter.asm, ft, result_reg, ty);
+                        consumed_next = true;
+                    } else {
+                        emitter.store_val(dst, result_reg, ty)?;
+                    }
+                }
+                IrInst::DivUn { dst, lhs, rhs, ty } | IrInst::RemUn { dst, lhs, rhs, ty } => {
+                    needs_div_zero_stub = true;
+                    let is_rem = matches!(inst, IrInst::RemUn { .. });
+                    emitter.load_val(Reg::Rax, lhs, ty)?;
+                    emitter.load_val(Reg::Rcx, rhs, ty)?;
+
+                    if ty.is_64_bit() {
+                        emitter.asm.test_rr64(Reg::Rcx, Reg::Rcx);
+                    } else {
+                        emitter.asm.test_rr32(Reg::Rcx, Reg::Rcx);
+                    }
+                    emitter.asm.jcc(Cond::E, trap_div_zero_label);
+
+                    emitter.asm.xor_rr32(Reg::Rdx, Reg::Rdx);
+                    if ty.is_64_bit() {
+                        emitter.asm.div64(Reg::Rcx);
+                    } else {
+                        emitter.asm.div32(Reg::Rcx);
+                    }
+                    let result_reg = if is_rem { Reg::Rdx } else { Reg::Rax };
+                    if let Some(ft) = fused_target {
+                        emit_mov_rr(emitter.asm, ft, result_reg, ty);
+                        consumed_next = true;
+                    } else {
+                        emitter.store_val(dst, result_reg, ty)?;
+                    }
+                }
+                IrInst::Neg { dst, src, ty } => {
+                    let target = fused_target
+                        .or_else(|| plan.value_reg(dst))
+                        .unwrap_or(Reg::Rax);
+                    emitter.load_val(target, src, ty)?;
+                    if ty.is_64_bit() {
+                        emitter.asm.neg64(target);
+                    } else {
+                        emitter.asm.neg32(target);
+                    }
+                    if fused_target.is_some() {
+                        consumed_next = true;
+                    } else if plan.value_reg(dst).is_none() {
+                        emitter.store_val(dst, target, ty)?;
+                    }
+                }
+                IrInst::Not { dst, src, ty } => {
+                    let target = fused_target
+                        .or_else(|| plan.value_reg(dst))
+                        .unwrap_or(Reg::Rax);
+                    emitter.load_val(target, src, ty)?;
+                    if ty.is_64_bit() {
+                        emitter.asm.not64(target);
+                    } else {
+                        emitter.asm.not32(target);
+                    }
+                    if fused_target.is_some() {
+                        consumed_next = true;
+                    } else if plan.value_reg(dst).is_none() {
+                        emitter.store_val(dst, target, ty)?;
+                    }
+                }
+                IrInst::Shl { dst, lhs, rhs, ty }
+                | IrInst::Shr { dst, lhs, rhs, ty }
+                | IrInst::ShrUn { dst, lhs, rhs, ty } => {
+                    let target = fused_target
+                        .or_else(|| plan.value_reg(dst))
+                        .unwrap_or(Reg::Rax);
+                    emitter.load_val(target, lhs, ty)?;
+                    if let Some(shift_imm) = emitter.const_shift_imm(rhs) {
+                        match (inst, ty.is_64_bit()) {
+                            (IrInst::Shl { .. }, false) => emitter.asm.shl_ri32(target, shift_imm),
+                            (IrInst::Shl { .. }, true) => emitter.asm.shl_ri64(target, shift_imm),
+                            (IrInst::Shr { .. }, false) => emitter.asm.sar_ri32(target, shift_imm),
+                            (IrInst::Shr { .. }, true) => emitter.asm.sar_ri64(target, shift_imm),
+                            (IrInst::ShrUn { .. }, false) => {
+                                emitter.asm.shr_ri32(target, shift_imm);
+                            }
+                            (IrInst::ShrUn { .. }, true) => emitter.asm.shr_ri64(target, shift_imm),
+                            _ => unreachable!(),
+                        }
+                    } else {
+                        // RCX is reserved scratch, so `target` never aliases `RCX`!
+                        emitter.load_val(Reg::Rcx, rhs, IrType::I32)?;
+                        match (inst, ty.is_64_bit()) {
+                            (IrInst::Shl { .. }, false) => emitter.asm.shl_cl32(target),
+                            (IrInst::Shl { .. }, true) => emitter.asm.shl_cl64(target),
+                            (IrInst::Shr { .. }, false) => emitter.asm.sar_cl32(target),
+                            (IrInst::Shr { .. }, true) => emitter.asm.sar_cl64(target),
+                            (IrInst::ShrUn { .. }, false) => emitter.asm.shr_cl32(target),
+                            (IrInst::ShrUn { .. }, true) => emitter.asm.shr_cl64(target),
+                            _ => unreachable!(),
+                        }
+                    }
+                    if fused_target.is_some() {
+                        consumed_next = true;
+                    } else if plan.value_reg(dst).is_none() {
+                        emitter.store_val(dst, target, ty)?;
+                    }
+                }
+                IrInst::Ceq {
+                    dst,
+                    lhs,
+                    rhs,
+                    operand_ty,
+                }
+                | IrInst::Cgt {
+                    dst,
+                    lhs,
+                    rhs,
+                    operand_ty,
+                }
+                | IrInst::CgtUn {
+                    dst,
+                    lhs,
+                    rhs,
+                    operand_ty,
+                }
+                | IrInst::Clt {
+                    dst,
+                    lhs,
+                    rhs,
+                    operand_ty,
+                }
+                | IrInst::CltUn {
+                    dst,
+                    lhs,
+                    rhs,
+                    operand_ty,
+                } => {
+                    emit_compare_values(&mut emitter, lhs, rhs, operand_ty)?;
+                    let cond = match inst {
+                        IrInst::Ceq { .. } => Cond::E,
+                        IrInst::Cgt { .. } => Cond::G,
+                        IrInst::CgtUn { .. } => Cond::A,
+                        IrInst::Clt { .. } => Cond::L,
+                        IrInst::CltUn { .. } => Cond::B,
+                        _ => unreachable!(),
+                    };
+                    let target = fused_target
+                        .or_else(|| plan.value_reg(dst))
+                        .unwrap_or(Reg::Rax);
+                    emitter.asm.setcc(cond, target);
+                    emitter.asm.movzx_r32_r8(target, target);
+                    if fused_target.is_some() {
+                        consumed_next = true;
+                    } else if plan.value_reg(dst).is_none() {
+                        emitter.store_val(dst, target, IrType::I32)?;
+                    }
+                }
+                IrInst::ConvI1 { dst, src, src_ty } => {
+                    let target = fused_target
+                        .or_else(|| plan.value_reg(dst))
+                        .unwrap_or(Reg::Rax);
+                    if let Some(src_r) = plan.value_reg(src) {
+                        emitter.asm.movsx_r32_r8(target, src_r);
+                    } else {
+                        emitter.load_val(target, src, src_ty)?;
+                        emitter.asm.movsx_r32_r8(target, target);
+                    }
+                    if fused_target.is_some() {
+                        consumed_next = true;
+                    } else if plan.value_reg(dst).is_none() {
+                        emitter.store_val(dst, target, IrType::I32)?;
+                    }
+                }
+                IrInst::ConvI2 { dst, src, src_ty } => {
+                    let target = fused_target
+                        .or_else(|| plan.value_reg(dst))
+                        .unwrap_or(Reg::Rax);
+                    if let Some(src_r) = plan.value_reg(src) {
+                        emitter.asm.movsx_r32_r16(target, src_r);
+                    } else {
+                        emitter.load_val(target, src, src_ty)?;
+                        emitter.asm.movsx_r32_r16(target, target);
+                    }
+                    if fused_target.is_some() {
+                        consumed_next = true;
+                    } else if plan.value_reg(dst).is_none() {
+                        emitter.store_val(dst, target, IrType::I32)?;
+                    }
+                }
+                IrInst::ConvI4 { dst, src, .. } | IrInst::ConvU4 { dst, src, .. } => {
+                    let target = fused_target
+                        .or_else(|| plan.value_reg(dst))
+                        .unwrap_or(Reg::Rax);
+                    if let Some(src_r) = plan.value_reg(src) {
+                        emitter.asm.mov_rr32(target, src_r);
+                    } else {
+                        emitter.load_val(target, src, IrType::I32)?;
+                        emitter.asm.mov_rr32(target, target);
+                    }
+                    if fused_target.is_some() {
+                        consumed_next = true;
+                    } else if plan.value_reg(dst).is_none() {
+                        emitter.store_val(dst, target, IrType::I32)?;
+                    }
+                }
+                IrInst::ConvU1 { dst, src, src_ty } => {
+                    let target = fused_target
+                        .or_else(|| plan.value_reg(dst))
+                        .unwrap_or(Reg::Rax);
+                    if let Some(src_r) = plan.value_reg(src) {
+                        emitter.asm.movzx_r32_r8(target, src_r);
+                    } else {
+                        emitter.load_val(target, src, src_ty)?;
+                        emitter.asm.movzx_r32_r8(target, target);
+                    }
+                    if fused_target.is_some() {
+                        consumed_next = true;
+                    } else if plan.value_reg(dst).is_none() {
+                        emitter.store_val(dst, target, IrType::I32)?;
+                    }
+                }
+                IrInst::ConvU2 { dst, src, src_ty } => {
+                    let target = fused_target
+                        .or_else(|| plan.value_reg(dst))
+                        .unwrap_or(Reg::Rax);
+                    if let Some(src_r) = plan.value_reg(src) {
+                        emitter.asm.movzx_r32_r16(target, src_r);
+                    } else {
+                        emitter.load_val(target, src, src_ty)?;
+                        emitter.asm.movzx_r32_r16(target, target);
+                    }
+                    if fused_target.is_some() {
+                        consumed_next = true;
+                    } else if plan.value_reg(dst).is_none() {
+                        emitter.store_val(dst, target, IrType::I32)?;
+                    }
+                }
+                IrInst::ConvI8 { dst, src, src_ty } => {
+                    let target = fused_target
+                        .or_else(|| plan.value_reg(dst))
+                        .unwrap_or(Reg::Rax);
+                    if src_ty.is_64_bit() {
+                        emitter.load_val(target, src, IrType::I64)?;
+                    } else if let Some(src_r) = plan.value_reg(src) {
+                        emitter.asm.movsxd(target, src_r);
+                    } else {
+                        emitter.load_val(target, src, IrType::I32)?;
+                        emitter.asm.movsxd(target, target);
+                    }
+                    if fused_target.is_some() {
+                        consumed_next = true;
+                    } else if plan.value_reg(dst).is_none() {
+                        emitter.store_val(dst, target, IrType::I64)?;
+                    }
+                }
+                IrInst::ConvU8 { dst, src, src_ty } => {
+                    let target = fused_target
+                        .or_else(|| plan.value_reg(dst))
+                        .unwrap_or(Reg::Rax);
+                    if src_ty.is_64_bit() {
+                        emitter.load_val(target, src, IrType::I64)?;
+                    } else if let Some(src_r) = plan.value_reg(src) {
+                        // 32-bit mov zero-extends into 64-bit target!
+                        emitter.asm.mov_rr32(target, src_r);
+                    } else {
+                        emitter.load_val(target, src, IrType::I32)?;
+                    }
+                    if fused_target.is_some() {
+                        consumed_next = true;
+                    } else if plan.value_reg(dst).is_none() {
+                        emitter.store_val(dst, target, IrType::I64)?;
+                    }
+                }
+                IrInst::Call {
+                    dst,
+                    callee_index,
+                    ref args,
+                    return_type,
+                } => {
+                    let caller_roots = collect_live_gc_disps(func, &layout, block, inst_idx, None)?;
+                    let pushed_roots = if !caller_roots.is_empty()
+                        && bindings.ctx_slot != 0
+                        && bindings.helper_table != 0
+                    {
+                        let count = emit_copy_roots_to_buf(emitter.asm, &layout, &caller_roots)?;
+                        let skip_push = emitter.asm.create_label();
+                        emitter.load_ctx_ptr(Reg::Rcx);
+                        emitter.asm.test_rr64(Reg::Rcx, Reg::Rcx);
+                        emitter.asm.jcc(Cond::E, skip_push);
+                        emitter
+                            .asm
+                            .lea_rm64(Reg::Rdx, Reg::Rbp, layout.roots_buf_base()?);
+                        emitter.asm.mov_ri32(Reg::R8, count.cast_signed());
+                        emitter.call_helper(helper_push_roots_off);
+                        emitter.asm.test_rr32(Reg::Rax, Reg::Rax);
+                        emitter.asm.jcc(Cond::Ne, epilogue_label);
+                        emitter.asm.bind_label(skip_push)?;
+                        count
+                    } else {
+                        0
+                    };
+
+                    // Place stack arguments (arg 4+) at [RSP + 32 + 8*(i-4)].
+                    for (i, &arg_val) in args.iter().enumerate().skip(4) {
+                        let arg_ty = func.value_types[arg_val.0 as usize];
+                        emitter.load_val(Reg::Rax, arg_val, arg_ty)?;
+                        let out_off = i32::try_from(32usize + (i - 4) * 8)
+                            .map_err(|_| ForgeError::runtime(777, "outgoing stack arg overflow"))?;
+                        emitter.asm.mov_mr64(Reg::Rsp, out_off, Reg::Rax);
+                    }
+                    // Load register arguments 0..4 into Win64 ABI RCX, RDX, R8, R9.
+                    // Because call arguments are never allocated in volatile R8..R11 (nor
+                    // reserved RAX/RCX/RDX), loading them in order never clobbers another arg!
+                    for (i, &arg_val) in args.iter().take(4).enumerate() {
+                        let arg_ty = func.value_types[arg_val.0 as usize];
+                        emitter.load_val(win64_arg_regs[i], arg_val, arg_ty)?;
+                    }
+
+                    let callee_label = *fn_labels.get(callee_index).ok_or_else(|| {
+                        ForgeError::runtime(
+                            778,
+                            format!("missing callee label for index {callee_index}"),
+                        )
+                    })?;
+                    emitter.asm.call(callee_label);
+
+                    if let (Some(dst_val), Some(ret_ty)) = (dst, return_type) {
+                        if !ret_ty.is_64_bit() {
+                            emitter.asm.mov_rr32(Reg::Rax, Reg::Rax);
+                        }
+                        if let Some(ft) = fused_target {
+                            emit_mov_rr(emitter.asm, ft, Reg::Rax, ret_ty);
+                            consumed_next = true;
+                        } else {
+                            emitter.store_val(dst_val, Reg::Rax, ret_ty)?;
+                        }
+                    }
+
+                    if pushed_roots > 0 {
+                        let skip_pop = emitter.asm.create_label();
+                        emitter.load_ctx_ptr(Reg::Rcx);
+                        emitter.asm.test_rr64(Reg::Rcx, Reg::Rcx);
+                        emitter.asm.jcc(Cond::E, skip_pop);
+                        emitter.asm.mov_ri32(Reg::Rdx, pushed_roots.cast_signed());
+                        emitter.call_helper(helper_pop_roots_off);
+                        emitter.asm.bind_label(skip_pop)?;
+                    }
+
+                    emit_check_trap_slot(emitter.asm, trap_slot_addr, epilogue_label);
+                }
+                IrInst::LoadStaticI32 { dst, field_slot }
+                | IrInst::LoadStaticI64 { dst, field_slot } => {
+                    needs_helper_fault_stub = true;
+                    let is_i64 = matches!(inst, IrInst::LoadStaticI64 { .. });
+                    let ret_ty = if is_i64 { IrType::I64 } else { IrType::I32 };
+
+                    emitter.emit_guard_runtime_context(trap_helper_fault_label);
+                    emitter.load_ctx_ptr(Reg::Rcx);
+                    emitter.asm.mov_ri32(Reg::Rdx, field_slot.cast_signed());
+                    emitter.call_helper(helper_load_static_off);
+                    emit_check_trap_slot(emitter.asm, trap_slot_addr, epilogue_label);
+
+                    if !is_i64 {
+                        emitter.asm.mov_rr32(Reg::Rax, Reg::Rax);
+                    }
+                    emitter.store_val(dst, Reg::Rax, ret_ty)?;
+                }
+                IrInst::StoreStaticI32 { field_slot, value }
+                | IrInst::StoreStaticI64 { field_slot, value } => {
+                    needs_helper_fault_stub = true;
+                    let is_i64 = matches!(inst, IrInst::StoreStaticI64 { .. });
+
+                    emitter.emit_guard_runtime_context(trap_helper_fault_label);
+                    emitter.load_ctx_ptr(Reg::Rcx);
+                    emitter.asm.mov_ri32(Reg::Rdx, field_slot.cast_signed());
+                    if is_i64 {
+                        emitter.load_val(Reg::R8, value, IrType::I64)?;
+                    } else {
+                        emitter.load_val(Reg::R8, value, IrType::I32)?;
+                        emitter.asm.movsxd(Reg::R8, Reg::R8);
+                    }
+                    emitter.call_helper(helper_store_static_off);
+                    emitter.asm.test_rr32(Reg::Rax, Reg::Rax);
+                    emitter.asm.jcc(Cond::Ne, epilogue_label);
+                }
+                IrInst::AllocArrayI32 { dst, length } => {
+                    needs_helper_fault_stub = true;
+                    emitter.emit_guard_runtime_context(trap_helper_fault_label);
+
+                    let live_roots = collect_live_gc_disps(func, &layout, block, inst_idx, None)?;
+                    let root_count = emit_copy_roots_to_buf(emitter.asm, &layout, &live_roots)?;
+
+                    emitter.load_ctx_ptr(Reg::Rcx);
+                    emitter.load_val(Reg::Rdx, length, IrType::I32)?;
+                    if root_count > 0 {
+                        emitter
+                            .asm
+                            .lea_rm64(Reg::R8, Reg::Rbp, layout.roots_buf_base()?);
+                        emitter.asm.mov_ri32(Reg::R9, root_count.cast_signed());
+                    } else {
+                        emitter.asm.xor_rr32(Reg::R8, Reg::R8);
+                        emitter.asm.xor_rr32(Reg::R9, Reg::R9);
+                    }
+                    emitter.call_helper(helper_alloc_array_off);
+                    emit_check_trap_slot(emitter.asm, trap_slot_addr, epilogue_label);
+                    emitter.store_val(dst, Reg::Rax, IrType::GC_REF)?;
+                }
+                IrInst::LoadArrayLen { dst, array } => {
+                    needs_helper_fault_stub = true;
+                    emitter.emit_guard_runtime_context(trap_helper_fault_label);
+
+                    emitter.load_ctx_ptr(Reg::Rcx);
+                    emitter.load_val(Reg::Rdx, array, IrType::GC_REF)?;
+                    emitter.call_helper(helper_array_len_off);
+                    emit_check_trap_slot(emitter.asm, trap_slot_addr, epilogue_label);
+                    emitter.asm.mov_rr32(Reg::Rax, Reg::Rax);
+                    emitter.store_val(dst, Reg::Rax, IrType::I32)?;
+                }
+                IrInst::LoadArrayElemI32 { dst, array, index } => {
+                    needs_helper_fault_stub = true;
+                    emitter.emit_guard_runtime_context(trap_helper_fault_label);
+
+                    emitter.load_ctx_ptr(Reg::Rcx);
+                    emitter.load_val(Reg::Rdx, array, IrType::GC_REF)?;
+                    emitter.load_val(Reg::R8, index, IrType::I32)?;
+                    emitter.call_helper(helper_array_load_off);
+                    emit_check_trap_slot(emitter.asm, trap_slot_addr, epilogue_label);
+                    emitter.asm.mov_rr32(Reg::Rax, Reg::Rax);
+                    emitter.store_val(dst, Reg::Rax, IrType::I32)?;
+                }
+                IrInst::StoreArrayElemI32 {
+                    array,
+                    index,
+                    value,
+                } => {
+                    needs_helper_fault_stub = true;
+                    emitter.emit_guard_runtime_context(trap_helper_fault_label);
+
+                    emitter.load_ctx_ptr(Reg::Rcx);
+                    emitter.load_val(Reg::Rdx, array, IrType::GC_REF)?;
+                    emitter.load_val(Reg::R8, index, IrType::I32)?;
+                    emitter.load_val(Reg::R9, value, IrType::I32)?;
+                    emitter.call_helper(helper_array_store_off);
+                    emitter.asm.test_rr32(Reg::Rax, Reg::Rax);
+                    emitter.asm.jcc(Cond::Ne, epilogue_label);
+                }
+                IrInst::AllocInstance {
+                    dst,
+                    type_id,
+                    field_count,
+                } => {
+                    needs_helper_fault_stub = true;
+                    emitter.emit_guard_runtime_context(trap_helper_fault_label);
+
+                    let live_roots = collect_live_gc_disps(func, &layout, block, inst_idx, None)?;
+                    let root_count = emit_copy_roots_to_buf(emitter.asm, &layout, &live_roots)?;
+
+                    emitter.load_ctx_ptr(Reg::Rcx);
+                    emitter.asm.mov_ri32(Reg::Rdx, type_id.cast_signed());
+                    emitter.asm.mov_ri32(Reg::R8, field_count.cast_signed());
+                    if root_count > 0 {
+                        emitter
+                            .asm
+                            .lea_rm64(Reg::R9, Reg::Rbp, layout.roots_buf_base()?);
+                        emitter.asm.mov_ri32(Reg::Rax, root_count.cast_signed());
+                    } else {
+                        emitter.asm.xor_rr32(Reg::R9, Reg::R9);
+                        emitter.asm.xor_rr32(Reg::Rax, Reg::Rax);
+                    }
+                    emitter.asm.mov_mr64(Reg::Rsp, 32, Reg::Rax);
+                    emitter.call_helper(helper_alloc_instance_off);
+                    emit_check_trap_slot(emitter.asm, trap_slot_addr, epilogue_label);
+                    emitter.store_val(dst, Reg::Rax, IrType::GC_REF)?;
+                }
+                IrInst::LoadFieldI32 {
+                    dst,
+                    object,
+                    field_slot,
+                } => {
+                    needs_helper_fault_stub = true;
+                    emitter.emit_guard_runtime_context(trap_helper_fault_label);
+
+                    emitter.load_ctx_ptr(Reg::Rcx);
+                    emitter.load_val(Reg::Rdx, object, IrType::GC_REF)?;
+                    emitter.asm.mov_ri32(Reg::R8, field_slot.cast_signed());
+                    emitter.call_helper(helper_load_field_i32_off);
+                    emit_check_trap_slot(emitter.asm, trap_slot_addr, epilogue_label);
+                    emitter.asm.mov_rr32(Reg::Rax, Reg::Rax);
+                    emitter.store_val(dst, Reg::Rax, IrType::I32)?;
+                }
+                IrInst::StoreFieldI32 {
+                    object,
+                    field_slot,
+                    value,
+                } => {
+                    needs_helper_fault_stub = true;
+                    emitter.emit_guard_runtime_context(trap_helper_fault_label);
+
+                    emitter.load_ctx_ptr(Reg::Rcx);
+                    emitter.load_val(Reg::Rdx, object, IrType::GC_REF)?;
+                    emitter.asm.mov_ri32(Reg::R8, field_slot.cast_signed());
+                    emitter.load_val(Reg::R9, value, IrType::I32)?;
+                    emitter.call_helper(helper_store_field_i32_off);
+                    emitter.asm.test_rr32(Reg::Rax, Reg::Rax);
+                    emitter.asm.jcc(Cond::Ne, epilogue_label);
+                }
+                IrInst::LoadFieldRef {
+                    dst,
+                    object,
+                    field_slot,
+                } => {
+                    needs_helper_fault_stub = true;
+                    emitter.emit_guard_runtime_context(trap_helper_fault_label);
+
+                    emitter.load_ctx_ptr(Reg::Rcx);
+                    emitter.load_val(Reg::Rdx, object, IrType::GC_REF)?;
+                    emitter.asm.mov_ri32(Reg::R8, field_slot.cast_signed());
+                    emitter.call_helper(helper_load_field_ref_off);
+                    emit_check_trap_slot(emitter.asm, trap_slot_addr, epilogue_label);
+                    emitter.store_val(dst, Reg::Rax, IrType::GC_REF)?;
+                }
+                IrInst::StoreFieldRef {
+                    object,
+                    field_slot,
+                    value,
+                } => {
+                    needs_helper_fault_stub = true;
+                    emitter.emit_guard_runtime_context(trap_helper_fault_label);
+
+                    emitter.load_ctx_ptr(Reg::Rcx);
+                    emitter.load_val(Reg::Rdx, object, IrType::GC_REF)?;
+                    emitter.asm.mov_ri32(Reg::R8, field_slot.cast_signed());
+                    emitter.load_val(Reg::R9, value, IrType::GC_REF)?;
+                    emitter.call_helper(helper_store_field_ref_off);
+                    emitter.asm.test_rr32(Reg::Rax, Reg::Rax);
+                    emitter.asm.jcc(Cond::Ne, epilogue_label);
+                }
+                IrInst::Safepoint {
+                    id,
+                    ref live_gc_slots,
+                } => {
+                    let mut rbp_offsets = Vec::with_capacity(live_gc_slots.len());
+                    for &slot in live_gc_slots {
+                        rbp_offsets.push(layout.local_disp(slot)?);
+                    }
+                    safepoint_entries.push(GcStackMapEntry {
+                        code_offset: emitter.asm.offset(),
+                        safepoint_id: id,
+                        rbp_offsets,
+                    });
+                }
+                IrInst::SafepointPoll {
+                    id,
+                    ref live_gc_slots,
+                } => {
+                    let mut rbp_offsets = Vec::with_capacity(live_gc_slots.len());
+                    for &slot in live_gc_slots {
+                        rbp_offsets.push(layout.local_disp(slot)?);
+                    }
+                    safepoint_entries.push(GcStackMapEntry {
+                        code_offset: emitter.asm.offset(),
+                        safepoint_id: id,
+                        rbp_offsets,
+                    });
+
+                    if bindings.ctx_slot != 0 && bindings.helper_table != 0 {
+                        let all_live_roots = collect_live_gc_disps(
+                            func,
+                            &layout,
+                            block,
+                            inst_idx,
+                            Some(live_gc_slots.as_slice()),
+                        )?;
+
+                        let skip_poll = emitter.asm.create_label();
+                        if let Some(ctx_r) = plan.ctx_reg {
+                            // Fast path: 2 instructions, ZERO memory reads!
+                            emitter.asm.test_rr64(ctx_r, ctx_r);
+                            emitter.asm.jcc(Cond::E, skip_poll);
+                        } else if let Some(disp) = layout.ctx_disp {
+                            emitter.asm.mov_rm64(Reg::Rax, Reg::Rbp, disp);
+                            emitter.asm.test_rr64(Reg::Rax, Reg::Rax);
+                            emitter.asm.jcc(Cond::E, skip_poll);
+                        }
+
+                        if all_live_roots.is_empty() {
+                            emitter.load_ctx_ptr(Reg::Rcx);
+                            emitter.asm.xor_rr32(Reg::Rdx, Reg::Rdx);
+                            emitter.asm.xor_rr32(Reg::R8, Reg::R8);
+                        } else {
+                            let root_count =
+                                emit_copy_roots_to_buf(emitter.asm, &layout, &all_live_roots)?;
+                            emitter.load_ctx_ptr(Reg::Rcx);
+                            emitter
+                                .asm
+                                .lea_rm64(Reg::Rdx, Reg::Rbp, layout.roots_buf_base()?);
+                            emitter.asm.mov_ri32(Reg::R8, root_count.cast_signed());
+                        }
+                        emitter.call_helper(helper_safepoint_off);
+                        emitter.asm.test_rr32(Reg::Rax, Reg::Rax);
+                        emitter.asm.jcc(Cond::Ne, epilogue_label);
+                        emitter.asm.bind_label(skip_poll)?;
+                    }
+                }
+            }
+
+            inst_idx += if consumed_next { 2 } else { 1 };
+        }
+
+        // --- Block Terminator (direct register cmp/test + immediate folding) ---
+        let next_block_id = b_idx + 1;
+        match block.terminator {
+            Terminator::Br { target } => {
+                if usize::try_from(target.0).unwrap_or(usize::MAX) != next_block_id {
+                    emitter.asm.jmp(block_labels[target.0 as usize]);
+                }
+            }
+            Terminator::BrFalse {
+                cond,
+                cond_ty,
+                target,
+                fallthrough,
+            } => {
+                emit_test_value(&mut emitter, cond, cond_ty)?;
+                emitter.asm.jcc(Cond::E, block_labels[target.0 as usize]);
+                if usize::try_from(fallthrough.0).unwrap_or(usize::MAX) != next_block_id {
+                    emitter.asm.jmp(block_labels[fallthrough.0 as usize]);
+                }
+            }
+            Terminator::BrTrue {
+                cond,
+                cond_ty,
+                target,
+                fallthrough,
+            } => {
+                emit_test_value(&mut emitter, cond, cond_ty)?;
+                emitter.asm.jcc(Cond::Ne, block_labels[target.0 as usize]);
+                if usize::try_from(fallthrough.0).unwrap_or(usize::MAX) != next_block_id {
+                    emitter.asm.jmp(block_labels[fallthrough.0 as usize]);
+                }
+            }
+            Terminator::CondBr {
+                kind,
+                lhs,
+                rhs,
+                operand_ty,
+                target,
+                fallthrough,
+            } => {
+                emit_compare_values(&mut emitter, lhs, rhs, operand_ty)?;
+                emitter
+                    .asm
+                    .jcc(cond_from_branch_kind(kind), block_labels[target.0 as usize]);
+                if usize::try_from(fallthrough.0).unwrap_or(usize::MAX) != next_block_id {
+                    emitter.asm.jmp(block_labels[fallthrough.0 as usize]);
+                }
+            }
+            Terminator::Ret(ret_val) => {
+                if let Some((val, ty)) = ret_val {
+                    emitter.load_val(Reg::Rax, val, ty)?;
+                }
+                if b_idx + 1 < func.blocks.len() {
+                    emitter.asm.jmp(epilogue_label);
+                }
+            }
+        }
+    }
+
+    // --- Shared Epilogue (PE32+ SEH compliant) ---
+    emitter.asm.bind_label(epilogue_label)?;
+    emitter.asm.mov_rr64(Reg::Rsp, Reg::Rbp);
+    emitter.asm.pop(Reg::Rbp);
+    for &reg in plan.used_nonvolatile.iter().rev() {
+        emitter.asm.pop(reg);
+    }
+    emitter.asm.ret();
+
+    // --- Runtime Trap Stubs ---
+    if needs_div_zero_stub {
+        emitter.asm.bind_label(trap_div_zero_label)?;
+        if trap_slot_addr != 0 {
+            emitter
+                .asm
+                .mov_ri64(Reg::Rcx, (trap_slot_addr as u64).cast_signed());
+            emitter
+                .asm
+                .mov_mi32(Reg::Rcx, 0, TRAP_DIVIDE_BY_ZERO.cast_signed());
+        }
+        emitter.asm.xor_rr32(Reg::Rax, Reg::Rax);
+        emitter.asm.jmp(epilogue_label);
+    }
+    if needs_overflow_stub {
+        emitter.asm.bind_label(trap_overflow_label)?;
+        if trap_slot_addr != 0 {
+            emitter
+                .asm
+                .mov_ri64(Reg::Rcx, (trap_slot_addr as u64).cast_signed());
+            emitter
+                .asm
+                .mov_mi32(Reg::Rcx, 0, TRAP_ARITHMETIC_OVERFLOW.cast_signed());
+        }
+        emitter.asm.xor_rr32(Reg::Rax, Reg::Rax);
+        emitter.asm.jmp(epilogue_label);
+    }
+    if needs_helper_fault_stub {
+        emitter.asm.bind_label(trap_helper_fault_label)?;
+        if trap_slot_addr != 0 {
+            emitter
+                .asm
+                .mov_ri64(Reg::Rcx, (trap_slot_addr as u64).cast_signed());
+            emitter
+                .asm
+                .mov_mi32(Reg::Rcx, 0, TRAP_HELPER_ERROR.cast_signed());
+        }
+        emitter.asm.xor_rr32(Reg::Rax, Reg::Rax);
+        emitter.asm.jmp(epilogue_label);
+    }
+
+    Ok((unwind_info, safepoint_entries, plan.registers_allocated))
+}
+
+fn detect_fused_store_target(
+    inst: &IrInst,
+    next_inst: Option<&IrInst>,
+    use_counts: &[usize],
+    plan: &RegAllocPlan,
+) -> Option<Reg> {
+    let dst = inst_dst(inst)?;
+    if use_counts.get(dst.0 as usize).copied() != Some(1) {
+        return None;
+    }
+    // Only fuse instructions whose emitter explicitly handles `fused_target`.
+    let fusable = matches!(
+        inst,
+        IrInst::LoadArg { .. }
+            | IrInst::LoadLocal { .. }
+            | IrInst::Add { .. }
+            | IrInst::Sub { .. }
+            | IrInst::Mul { .. }
+            | IrInst::And { .. }
+            | IrInst::Or { .. }
+            | IrInst::Xor { .. }
+            | IrInst::Div { .. }
+            | IrInst::Rem { .. }
+            | IrInst::DivUn { .. }
+            | IrInst::RemUn { .. }
+            | IrInst::Neg { .. }
+            | IrInst::Not { .. }
+            | IrInst::Shl { .. }
+            | IrInst::Shr { .. }
+            | IrInst::ShrUn { .. }
+            | IrInst::Ceq { .. }
+            | IrInst::Cgt { .. }
+            | IrInst::CgtUn { .. }
+            | IrInst::Clt { .. }
+            | IrInst::CltUn { .. }
+            | IrInst::ConvI1 { .. }
+            | IrInst::ConvI2 { .. }
+            | IrInst::ConvI4 { .. }
+            | IrInst::ConvI8 { .. }
+            | IrInst::ConvU1 { .. }
+            | IrInst::ConvU2 { .. }
+            | IrInst::ConvU4 { .. }
+            | IrInst::ConvU8 { .. }
+            | IrInst::Call { .. }
+    );
+    if !fusable {
+        return None;
+    }
+
+    match next_inst? {
+        IrInst::StoreLocal { index, value, ty } if *value == dst && !ty.is_gc_ref() => {
+            plan.local_reg(*index)
+        }
+        IrInst::StoreArg { index, value, ty } if *value == dst && !ty.is_gc_ref() => {
+            plan.param_reg(*index)
+        }
+        _ => None,
+    }
+}
+
+fn emit_test_value(emitter: &mut OptEmitter<'_>, cond: ValueId, ty: IrType) -> Result<()> {
+    let reg = if let Some(r) = emitter.plan.value_reg(cond) {
+        r
+    } else {
+        emitter.load_val(Reg::Rax, cond, ty)?;
+        Reg::Rax
+    };
+    if ty.is_64_bit() {
+        emitter.asm.test_rr64(reg, reg);
+    } else {
+        emitter.asm.test_rr32(reg, reg);
+    }
+    Ok(())
+}
+
+fn emit_compare_values(
+    emitter: &mut OptEmitter<'_>,
+    lhs: ValueId,
+    rhs: ValueId,
+    ty: IrType,
+) -> Result<()> {
+    let lhs_reg = if let Some(r) = emitter.plan.value_reg(lhs) {
+        r
+    } else {
+        emitter.load_val(Reg::Rax, lhs, ty)?;
+        Reg::Rax
+    };
+
+    if let Some(imm) = emitter.const_i32_imm(rhs) {
+        if ty.is_64_bit() {
+            emitter.asm.cmp_ri64(lhs_reg, imm);
+        } else {
+            emitter.asm.cmp_ri32(lhs_reg, imm);
+        }
+        return Ok(());
+    }
+
+    let rhs_reg = if let Some(r) = emitter.plan.value_reg(rhs) {
+        r
+    } else {
+        emitter.load_val(Reg::Rcx, rhs, ty)?;
+        Reg::Rcx
+    };
+
+    if ty.is_64_bit() {
+        emitter.asm.cmp_rr64(lhs_reg, rhs_reg);
+    } else {
+        emitter.asm.cmp_rr32(lhs_reg, rhs_reg);
+    }
+    Ok(())
+}
+
+fn emit_check_trap_slot(asm: &mut Assembler, trap_slot_addr: usize, epilogue_label: Label) {
+    if trap_slot_addr != 0 {
+        asm.mov_ri64(Reg::Rdx, (trap_slot_addr as u64).cast_signed());
+        asm.mov_rm32(Reg::Rcx, Reg::Rdx, 0);
+        asm.test_rr32(Reg::Rcx, Reg::Rcx);
+        asm.jcc(Cond::Ne, epilogue_label);
+    }
+}
+
+fn emit_copy_roots_to_buf(
+    asm: &mut Assembler,
+    layout: &Tier2FrameLayout,
+    root_disps: &[i32],
+) -> Result<u32> {
+    for (idx, &disp) in root_disps.iter().enumerate() {
+        asm.mov_rm64(Reg::Rax, Reg::Rbp, disp);
+        asm.mov_mr64(Reg::Rbp, layout.roots_buf_elem_disp(idx)?, Reg::Rax);
+    }
+    u32::try_from(root_disps.len())
+        .map_err(|_| ForgeError::runtime(778, "safepoint live GC roots exceed u32::MAX"))
+}
+
+fn collect_live_gc_disps(
+    func: &IrFunction,
+    layout: &Tier2FrameLayout,
+    block: &BasicBlock,
+    inst_idx: usize,
+    explicit_local_slots: Option<&[u16]>,
+) -> Result<Vec<i32>> {
+    let mut disps = Vec::new();
+    let push_unique = |out: &mut Vec<i32>, disp: i32| {
+        if !out.contains(&disp) {
+            out.push(disp);
+        }
+    };
+
+    for (idx, ty) in func.params.iter().enumerate() {
+        if ty.is_gc_ref() {
+            let p = u16::try_from(idx)
+                .map_err(|_| ForgeError::runtime(775, "parameter index exceeds u16::MAX"))?;
+            push_unique(&mut disps, layout.param_disp(p)?);
+        }
+    }
+
+    if let Some(slots) = explicit_local_slots {
+        for &slot in slots {
+            push_unique(&mut disps, layout.local_disp(slot)?);
+        }
+    } else {
+        for (idx, ty) in func.locals.iter().enumerate() {
+            if ty.is_gc_ref() {
+                let l = u16::try_from(idx)
+                    .map_err(|_| ForgeError::runtime(776, "local index exceeds u16::MAX"))?;
+                push_unique(&mut disps, layout.local_disp(l)?);
+            }
+        }
+    }
+
+    let current_dst = inst_dst(&block.instructions[inst_idx]);
+    let mut live_values = Vec::new();
+    for inst in &block.instructions[inst_idx..] {
+        visit_inst_uses(inst, |v| {
+            if Some(v) != current_dst
+                && func
+                    .value_types
+                    .get(v.0 as usize)
+                    .is_some_and(|t| t.is_gc_ref())
+                && !live_values.contains(&v)
+            {
+                live_values.push(v);
+            }
+        });
+    }
+    visit_terminator_uses(&block.terminator, |v| {
+        if Some(v) != current_dst
+            && func
+                .value_types
+                .get(v.0 as usize)
+                .is_some_and(|t| t.is_gc_ref())
+            && !live_values.contains(&v)
+        {
+            live_values.push(v);
+        }
+    });
+    for other in &func.blocks {
+        if other.id == block.id {
+            continue;
+        }
+        for inst in &other.instructions {
+            visit_inst_uses(inst, |v| {
+                if Some(v) != current_dst
+                    && func
+                        .value_types
+                        .get(v.0 as usize)
+                        .is_some_and(|t| t.is_gc_ref())
+                    && !live_values.contains(&v)
+                {
+                    live_values.push(v);
+                }
+            });
+        }
+        visit_terminator_uses(&other.terminator, |v| {
+            if Some(v) != current_dst
+                && func
+                    .value_types
+                    .get(v.0 as usize)
+                    .is_some_and(|t| t.is_gc_ref())
+                && !live_values.contains(&v)
+            {
+                live_values.push(v);
+            }
+        });
+    }
+
+    for v in live_values {
+        push_unique(&mut disps, layout.value_disp(v)?);
+    }
+
+    Ok(disps)
+}
+
+fn emit_load_slot(asm: &mut Assembler, dst: Reg, rbp_disp: i32, ty: IrType) {
+    if ty.is_64_bit() {
+        asm.mov_rm64(dst, Reg::Rbp, rbp_disp);
+    } else {
+        asm.mov_rm32(dst, Reg::Rbp, rbp_disp);
+    }
+}
+
+fn helper_offset(offset: usize) -> Result<i32> {
+    i32::try_from(offset).map_err(|_| ForgeError::runtime(777, "JitHelperTable offset overflow"))
+}
+
+const fn cond_from_branch_kind(kind: CondBranchKind) -> Cond {
+    match kind {
+        CondBranchKind::Beq => Cond::E,
+        CondBranchKind::Bge => Cond::Ge,
+        CondBranchKind::BgeUn => Cond::Ae,
+        CondBranchKind::Bgt => Cond::G,
+        CondBranchKind::BgtUn => Cond::A,
+        CondBranchKind::Ble => Cond::Le,
+        CondBranchKind::BleUn => Cond::Be,
+        CondBranchKind::Blt => Cond::L,
+        CondBranchKind::BltUn => Cond::B,
+        CondBranchKind::BneUn => Cond::Ne,
+    }
+}
+
+fn prolog_rel_u8(offset: usize) -> Result<u8> {
+    u8::try_from(offset)
+        .map_err(|_| ForgeError::runtime(779, "x64 function prologue exceeds 255 bytes"))
+}

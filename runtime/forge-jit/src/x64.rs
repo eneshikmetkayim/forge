@@ -363,6 +363,11 @@ impl Assembler {
         self.emit_alu_ri(true, 0, dst, imm);
     }
 
+    /// Emits `add dst32, imm32` (uses compact `imm8` encoding when in `i8` range).
+    pub fn add_ri32(&mut self, dst: Reg, imm: i32) {
+        self.emit_alu_ri(false, 0, dst, imm);
+    }
+
     /// Emits `sub dst32, src32`.
     pub fn sub_rr32(&mut self, dst: Reg, src: Reg) {
         self.emit_alu_rr(false, 0x29, dst, src);
@@ -378,6 +383,11 @@ impl Assembler {
         self.emit_alu_ri(true, 5, dst, imm);
     }
 
+    /// Emits `sub dst32, imm32` (uses compact `imm8` encoding when in `i8` range).
+    pub fn sub_ri32(&mut self, dst: Reg, imm: i32) {
+        self.emit_alu_ri(false, 5, dst, imm);
+    }
+
     /// Emits `imul dst32, src32`.
     pub fn imul_rr32(&mut self, dst: Reg, src: Reg) {
         self.emit_rex(false, dst.is_ext(), false, src.is_ext(), false);
@@ -390,6 +400,16 @@ impl Assembler {
         self.emit_rex(true, dst.is_ext(), false, src.is_ext(), false);
         self.buf.extend_from_slice(&[0x0F, 0xAF]);
         self.buf.push(modrm(3, dst.low3(), src.low3()));
+    }
+
+    /// Emits `imul dst32, src32, imm32` (uses compact `imm8` `6B` when in `i8` range).
+    pub fn imul_rri32(&mut self, dst: Reg, src: Reg, imm: i32) {
+        self.emit_imul_rri(false, dst, src, imm);
+    }
+
+    /// Emits `imul dst64, src64, imm32` (sign-extended `imm32`, compact `6B` in `i8` range).
+    pub fn imul_rri64(&mut self, dst: Reg, src: Reg, imm: i32) {
+        self.emit_imul_rri(true, dst, src, imm);
     }
 
     /// Emits `cdq` (sign-extend `EAX` into `EDX:EAX`).
@@ -452,6 +472,16 @@ impl Assembler {
         self.emit_alu_rr(true, 0x21, dst, src);
     }
 
+    /// Emits `and dst32, imm32`.
+    pub fn and_ri32(&mut self, dst: Reg, imm: i32) {
+        self.emit_alu_ri(false, 4, dst, imm);
+    }
+
+    /// Emits `and dst64, imm32` (sign-extended `imm32`).
+    pub fn and_ri64(&mut self, dst: Reg, imm: i32) {
+        self.emit_alu_ri(true, 4, dst, imm);
+    }
+
     /// Emits `or dst32, src32`.
     pub fn or_rr32(&mut self, dst: Reg, src: Reg) {
         self.emit_alu_rr(false, 0x09, dst, src);
@@ -460,6 +490,16 @@ impl Assembler {
     /// Emits `or dst64, src64`.
     pub fn or_rr64(&mut self, dst: Reg, src: Reg) {
         self.emit_alu_rr(true, 0x09, dst, src);
+    }
+
+    /// Emits `or dst32, imm32`.
+    pub fn or_ri32(&mut self, dst: Reg, imm: i32) {
+        self.emit_alu_ri(false, 1, dst, imm);
+    }
+
+    /// Emits `or dst64, imm32` (sign-extended `imm32`).
+    pub fn or_ri64(&mut self, dst: Reg, imm: i32) {
+        self.emit_alu_ri(true, 1, dst, imm);
     }
 
     /// Emits `xor dst32, src32`.
@@ -472,6 +512,16 @@ impl Assembler {
         self.emit_alu_rr(true, 0x31, dst, src);
     }
 
+    /// Emits `xor dst32, imm32`.
+    pub fn xor_ri32(&mut self, dst: Reg, imm: i32) {
+        self.emit_alu_ri(false, 6, dst, imm);
+    }
+
+    /// Emits `xor dst64, imm32` (sign-extended `imm32`).
+    pub fn xor_ri64(&mut self, dst: Reg, imm: i32) {
+        self.emit_alu_ri(true, 6, dst, imm);
+    }
+
     /// Emits `shl dst32, cl`.
     pub fn shl_cl32(&mut self, dst: Reg) {
         self.emit_shift_cl(false, 4, dst);
@@ -480,6 +530,16 @@ impl Assembler {
     /// Emits `shl dst64, cl`.
     pub fn shl_cl64(&mut self, dst: Reg) {
         self.emit_shift_cl(true, 4, dst);
+    }
+
+    /// Emits `shl dst32, imm8` (`imm8` masked to `0..32`).
+    pub fn shl_ri32(&mut self, dst: Reg, imm: u8) {
+        self.emit_shift_ri(false, 4, dst, imm);
+    }
+
+    /// Emits `shl dst64, imm8` (`imm8` masked to `0..64`).
+    pub fn shl_ri64(&mut self, dst: Reg, imm: u8) {
+        self.emit_shift_ri(true, 4, dst, imm);
     }
 
     /// Emits `sar dst32, cl` (arithmetic right shift).
@@ -492,6 +552,16 @@ impl Assembler {
         self.emit_shift_cl(true, 7, dst);
     }
 
+    /// Emits `sar dst32, imm8` (arithmetic right shift, `imm8` masked to `0..32`).
+    pub fn sar_ri32(&mut self, dst: Reg, imm: u8) {
+        self.emit_shift_ri(false, 7, dst, imm);
+    }
+
+    /// Emits `sar dst64, imm8` (arithmetic right shift, `imm8` masked to `0..64`).
+    pub fn sar_ri64(&mut self, dst: Reg, imm: u8) {
+        self.emit_shift_ri(true, 7, dst, imm);
+    }
+
     /// Emits `shr dst32, cl` (logical right shift).
     pub fn shr_cl32(&mut self, dst: Reg) {
         self.emit_shift_cl(false, 5, dst);
@@ -500,6 +570,16 @@ impl Assembler {
     /// Emits `shr dst64, cl` (logical right shift).
     pub fn shr_cl64(&mut self, dst: Reg) {
         self.emit_shift_cl(true, 5, dst);
+    }
+
+    /// Emits `shr dst32, imm8` (logical right shift, `imm8` masked to `0..32`).
+    pub fn shr_ri32(&mut self, dst: Reg, imm: u8) {
+        self.emit_shift_ri(false, 5, dst, imm);
+    }
+
+    /// Emits `shr dst64, imm8` (logical right shift, `imm8` masked to `0..64`).
+    pub fn shr_ri64(&mut self, dst: Reg, imm: u8) {
+        self.emit_shift_ri(true, 5, dst, imm);
     }
 
     /// Emits `cmp lhs32, rhs32` (sets flags for `lhs - rhs`).
@@ -604,6 +684,32 @@ impl Assembler {
         self.emit_rex(wide, false, false, dst.is_ext(), false);
         self.buf.push(0xD3);
         self.buf.push(modrm(3, ext_op, dst.low3()));
+    }
+
+    fn emit_shift_ri(&mut self, wide: bool, ext_op: u8, dst: Reg, imm: u8) {
+        let amt = imm & if wide { 63 } else { 31 };
+        self.emit_rex(wide, false, false, dst.is_ext(), false);
+        if amt == 1 {
+            self.buf.push(0xD1);
+            self.buf.push(modrm(3, ext_op, dst.low3()));
+        } else {
+            self.buf.push(0xC1);
+            self.buf.push(modrm(3, ext_op, dst.low3()));
+            self.buf.push(amt);
+        }
+    }
+
+    fn emit_imul_rri(&mut self, wide: bool, dst: Reg, src: Reg, imm: i32) {
+        self.emit_rex(wide, dst.is_ext(), false, src.is_ext(), false);
+        if let Ok(imm8) = i8::try_from(imm) {
+            self.buf.push(0x6B);
+            self.buf.push(modrm(3, dst.low3(), src.low3()));
+            self.buf.push(imm8.cast_unsigned());
+        } else {
+            self.buf.push(0x69);
+            self.buf.push(modrm(3, dst.low3(), src.low3()));
+            self.buf.extend_from_slice(&imm.to_le_bytes());
+        }
     }
 
     fn emit_mem(&mut self, reg_field: u8, base: Reg, disp: i32) {

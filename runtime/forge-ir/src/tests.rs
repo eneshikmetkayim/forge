@@ -665,3 +665,463 @@ fn validates_phase7c_array_object_field_ir_and_fault_kinds() -> Result<()> {
     assert!(bad.validate().is_err());
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn opt_constant_folding_handles_ops_and_preserves_trapping_divisions() -> Result<()> {
+    // Computes: ((10 + 20) * 3 - 5) / 5 + (1 << 4) + (0xFF & 0x0F) + (100 > 50 ? 1 : 0)
+    // = (90 - 5) / 5 + 16 + 15 + 1 = 17 + 16 + 15 + 1 = 49
+    // Also includes a guarded div-by-zero and MIN / -1 that MUST NOT be folded!
+    let mut func = IrFunction {
+        name: String::from("ConstFoldExpr"),
+        params: Vec::new(),
+        return_type: Some(IrType::I32),
+        locals: Vec::new(),
+        value_types: vec![
+            IrType::I32, // v0: 10
+            IrType::I32, // v1: 20
+            IrType::I32, // v2: 10 + 20 = 30
+            IrType::I32, // v3: 3
+            IrType::I32, // v4: 30 * 3 = 90
+            IrType::I32, // v5: 5
+            IrType::I32, // v6: 90 - 5 = 85
+            IrType::I32, // v7: 85 / 5 = 17
+            IrType::I32, // v8: 1
+            IrType::I32, // v9: 4
+            IrType::I32, // v10: 1 << 4 = 16
+            IrType::I32, // v11: 17 + 16 = 33
+            IrType::I32, // v12: 0xFF
+            IrType::I32, // v13: 0x0F
+            IrType::I32, // v14: 0xFF & 0x0F = 15
+            IrType::I32, // v15: 33 + 15 = 48
+            IrType::I32, // v16: 100
+            IrType::I32, // v17: 50
+            IrType::I32, // v18: 100 > 50 = 1
+            IrType::I32, // v19: 48 + 1 = 49
+        ],
+        blocks: vec![BasicBlock {
+            id: BlockId(0),
+            il_start_offset: 0,
+            instructions: vec![
+                IrInst::ConstI32 {
+                    dst: ValueId(0),
+                    value: 10,
+                },
+                IrInst::ConstI32 {
+                    dst: ValueId(1),
+                    value: 20,
+                },
+                IrInst::Add {
+                    dst: ValueId(2),
+                    lhs: ValueId(0),
+                    rhs: ValueId(1),
+                    ty: IrType::I32,
+                },
+                IrInst::ConstI32 {
+                    dst: ValueId(3),
+                    value: 3,
+                },
+                IrInst::Mul {
+                    dst: ValueId(4),
+                    lhs: ValueId(2),
+                    rhs: ValueId(3),
+                    ty: IrType::I32,
+                },
+                IrInst::ConstI32 {
+                    dst: ValueId(5),
+                    value: 5,
+                },
+                IrInst::Sub {
+                    dst: ValueId(6),
+                    lhs: ValueId(4),
+                    rhs: ValueId(5),
+                    ty: IrType::I32,
+                },
+                IrInst::Div {
+                    dst: ValueId(7),
+                    lhs: ValueId(6),
+                    rhs: ValueId(5),
+                    ty: IrType::I32,
+                },
+                IrInst::ConstI32 {
+                    dst: ValueId(8),
+                    value: 1,
+                },
+                IrInst::ConstI32 {
+                    dst: ValueId(9),
+                    value: 4,
+                },
+                IrInst::Shl {
+                    dst: ValueId(10),
+                    lhs: ValueId(8),
+                    rhs: ValueId(9),
+                    ty: IrType::I32,
+                },
+                IrInst::Add {
+                    dst: ValueId(11),
+                    lhs: ValueId(7),
+                    rhs: ValueId(10),
+                    ty: IrType::I32,
+                },
+                IrInst::ConstI32 {
+                    dst: ValueId(12),
+                    value: 0xFF,
+                },
+                IrInst::ConstI32 {
+                    dst: ValueId(13),
+                    value: 0x0F,
+                },
+                IrInst::And {
+                    dst: ValueId(14),
+                    lhs: ValueId(12),
+                    rhs: ValueId(13),
+                    ty: IrType::I32,
+                },
+                IrInst::Add {
+                    dst: ValueId(15),
+                    lhs: ValueId(11),
+                    rhs: ValueId(14),
+                    ty: IrType::I32,
+                },
+                IrInst::ConstI32 {
+                    dst: ValueId(16),
+                    value: 100,
+                },
+                IrInst::ConstI32 {
+                    dst: ValueId(17),
+                    value: 50,
+                },
+                IrInst::Cgt {
+                    dst: ValueId(18),
+                    lhs: ValueId(16),
+                    rhs: ValueId(17),
+                    operand_ty: IrType::I32,
+                },
+                IrInst::Add {
+                    dst: ValueId(19),
+                    lhs: ValueId(15),
+                    rhs: ValueId(18),
+                    ty: IrType::I32,
+                },
+            ],
+            terminator: Terminator::Ret(Some((ValueId(19), IrType::I32))),
+        }],
+        safepoints: Vec::new(),
+    };
+
+    let stats = crate::optimize_function(&mut func)?;
+    assert!(stats.constants_folded >= 10);
+    assert!(stats.dead_instructions_removed >= 10);
+    assert_eq!(func.blocks[0].instructions.len(), 1);
+    assert_eq!(
+        func.blocks[0].instructions[0],
+        IrInst::ConstI32 {
+            dst: ValueId(0),
+            value: 49
+        }
+    );
+
+    // Guarded divide-by-zero and MIN / -1 MUST remain un-folded and un-eliminated!
+    let mut div_trap = IrFunction {
+        name: String::from("TrapDiv"),
+        params: Vec::new(),
+        return_type: Some(IrType::I32),
+        locals: Vec::new(),
+        value_types: vec![
+            IrType::I32, // v0: i32::MIN
+            IrType::I32, // v1: -1
+            IrType::I32, // v2: MIN / -1 (unused, still side-effecting!)
+            IrType::I32, // v3: 0
+            IrType::I32, // v4: 1 / 0 (returned)
+        ],
+        blocks: vec![BasicBlock {
+            id: BlockId(0),
+            il_start_offset: 0,
+            instructions: vec![
+                IrInst::ConstI32 {
+                    dst: ValueId(0),
+                    value: i32::MIN,
+                },
+                IrInst::ConstI32 {
+                    dst: ValueId(1),
+                    value: -1,
+                },
+                IrInst::Div {
+                    dst: ValueId(2),
+                    lhs: ValueId(0),
+                    rhs: ValueId(1),
+                    ty: IrType::I32,
+                },
+                IrInst::ConstI32 {
+                    dst: ValueId(3),
+                    value: 0,
+                },
+                IrInst::Div {
+                    dst: ValueId(4),
+                    lhs: ValueId(1),
+                    rhs: ValueId(3),
+                    ty: IrType::I32,
+                },
+            ],
+            terminator: Terminator::Ret(Some((ValueId(4), IrType::I32))),
+        }],
+        safepoints: Vec::new(),
+    };
+    let trap_stats = crate::optimize_function(&mut div_trap)?;
+    assert_eq!(trap_stats.constants_folded, 0);
+    let div_count = div_trap.blocks[0]
+        .instructions
+        .iter()
+        .filter(|i| matches!(i, IrInst::Div { .. }))
+        .count();
+    assert_eq!(
+        div_count, 2,
+        "trapping divisions must never be folded or eliminated"
+    );
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn opt_algebraic_identities_strength_reduction_and_branch_pruning() -> Result<()> {
+    // f(x):
+    //   a = ((x + 0) - 0) * 1
+    //   b = (a | 0) ^ 0
+    //   c = (b & -1) / 1
+    //   d = c * 8          --> c << 3
+    //   e = (x - x) + (x ^ x) + (x * 0)  --> 0
+    //   if (1 != 0) goto bb1 else goto bb2 (unreachable!)
+    //   bb1: return d + e  --> d
+    //   bb2: return 999
+    let mut func = IrFunction {
+        name: String::from("AlgebraicAndPrune"),
+        params: vec![IrType::I32],
+        return_type: Some(IrType::I32),
+        locals: Vec::new(),
+        value_types: vec![IrType::I32; 19],
+        blocks: vec![
+            BasicBlock {
+                id: BlockId(0),
+                il_start_offset: 0,
+                instructions: vec![
+                    IrInst::LoadArg {
+                        dst: ValueId(0),
+                        index: 0,
+                        ty: IrType::I32,
+                    },
+                    IrInst::ConstI32 {
+                        dst: ValueId(1),
+                        value: 0,
+                    },
+                    IrInst::ConstI32 {
+                        dst: ValueId(2),
+                        value: 1,
+                    },
+                    IrInst::ConstI32 {
+                        dst: ValueId(3),
+                        value: -1,
+                    },
+                    IrInst::ConstI32 {
+                        dst: ValueId(4),
+                        value: 8,
+                    },
+                    IrInst::Add {
+                        dst: ValueId(5),
+                        lhs: ValueId(0),
+                        rhs: ValueId(1),
+                        ty: IrType::I32,
+                    },
+                    IrInst::Sub {
+                        dst: ValueId(6),
+                        lhs: ValueId(5),
+                        rhs: ValueId(1),
+                        ty: IrType::I32,
+                    },
+                    IrInst::Mul {
+                        dst: ValueId(7),
+                        lhs: ValueId(6),
+                        rhs: ValueId(2),
+                        ty: IrType::I32,
+                    },
+                    IrInst::Or {
+                        dst: ValueId(8),
+                        lhs: ValueId(7),
+                        rhs: ValueId(1),
+                        ty: IrType::I32,
+                    },
+                    IrInst::Xor {
+                        dst: ValueId(9),
+                        lhs: ValueId(8),
+                        rhs: ValueId(1),
+                        ty: IrType::I32,
+                    },
+                    IrInst::And {
+                        dst: ValueId(10),
+                        lhs: ValueId(9),
+                        rhs: ValueId(3),
+                        ty: IrType::I32,
+                    },
+                    IrInst::Div {
+                        dst: ValueId(11),
+                        lhs: ValueId(10),
+                        rhs: ValueId(2),
+                        ty: IrType::I32,
+                    },
+                    IrInst::Mul {
+                        dst: ValueId(12),
+                        lhs: ValueId(11),
+                        rhs: ValueId(4),
+                        ty: IrType::I32,
+                    },
+                    IrInst::Sub {
+                        dst: ValueId(13),
+                        lhs: ValueId(0),
+                        rhs: ValueId(0),
+                        ty: IrType::I32,
+                    },
+                    IrInst::Xor {
+                        dst: ValueId(14),
+                        lhs: ValueId(0),
+                        rhs: ValueId(0),
+                        ty: IrType::I32,
+                    },
+                    IrInst::Mul {
+                        dst: ValueId(15),
+                        lhs: ValueId(0),
+                        rhs: ValueId(1),
+                        ty: IrType::I32,
+                    },
+                    IrInst::Add {
+                        dst: ValueId(16),
+                        lhs: ValueId(13),
+                        rhs: ValueId(14),
+                        ty: IrType::I32,
+                    },
+                    IrInst::Add {
+                        dst: ValueId(17),
+                        lhs: ValueId(16),
+                        rhs: ValueId(15),
+                        ty: IrType::I32,
+                    },
+                ],
+                terminator: Terminator::BrTrue {
+                    cond: ValueId(2),
+                    cond_ty: IrType::I32,
+                    target: BlockId(1),
+                    fallthrough: BlockId(2),
+                },
+            },
+            BasicBlock {
+                id: BlockId(1),
+                il_start_offset: 32,
+                instructions: vec![IrInst::Add {
+                    dst: ValueId(18),
+                    lhs: ValueId(12),
+                    rhs: ValueId(17),
+                    ty: IrType::I32,
+                }],
+                terminator: Terminator::Ret(Some((ValueId(18), IrType::I32))),
+            },
+            BasicBlock {
+                id: BlockId(2),
+                il_start_offset: 48,
+                instructions: vec![IrInst::ConstI32 {
+                    dst: ValueId(18),
+                    value: 999,
+                }],
+                terminator: Terminator::Ret(Some((ValueId(18), IrType::I32))),
+            },
+        ],
+        safepoints: Vec::new(),
+    };
+
+    let stats = crate::optimize_function(&mut func)?;
+    assert!(stats.algebraic_simplifications >= 10);
+    assert!(stats.constants_folded >= 1);
+    assert!(stats.dead_instructions_removed >= 2);
+    // Unreachable bb2 must be pruned cleanly!
+    assert_eq!(func.blocks.len(), 2);
+    assert_eq!(
+        func.blocks[0].terminator,
+        Terminator::Br { target: BlockId(1) }
+    );
+    // x * 8 must be strength-reduced to Shl by 3!
+    assert!(
+        func.blocks[0]
+            .instructions
+            .iter()
+            .any(|inst| matches!(inst, IrInst::Shl { .. })),
+        "expected Mul by 8 to be strength-reduced to Shl"
+    );
+    assert!(
+        !func.blocks[0]
+            .instructions
+            .iter()
+            .any(|inst| matches!(inst, IrInst::Mul { .. })),
+        "expected all Mul instructions eliminated"
+    );
+    Ok(())
+}
+
+#[test]
+fn opt_local_promotion_copy_propagation_and_cil_lowering() -> Result<()> {
+    use std::collections::HashMap;
+
+    use forge_cil::CilDecoder;
+
+    // CIL:
+    //   loc0 = arg0 + 0;
+    //   loc1 = loc0 * 4;
+    //   return loc1 + loc0;
+    // 00: ldarg.0    (0x02)
+    // 01: ldc.i4.0   (0x16)
+    // 02: add        (0x58)
+    // 03: stloc.0    (0x0A)
+    // 04: ldloc.0    (0x06)
+    // 05: ldc.i4.4   (0x1A)
+    // 06: mul        (0x5A)
+    // 07: stloc.1    (0x0B)
+    // 08: ldloc.1    (0x07)
+    // 09: ldloc.0    (0x06)
+    // 0A: add        (0x58)
+    // 0B: ret        (0x2A)
+    let cil: &[u8] = &[
+        0x02, 0x16, 0x58, 0x0A, 0x06, 0x1A, 0x5A, 0x0B, 0x07, 0x06, 0x58, 0x2A,
+    ];
+    let decoded = CilDecoder::decode_all(cil)?;
+    let mut ir_fn = crate::lower_cil_instructions(
+        "LocalCopyProp",
+        vec![IrType::I32],
+        Some(IrType::I32),
+        vec![IrType::I32, IrType::I32],
+        &decoded,
+        &HashMap::new(),
+    )?
+    .as_lowered()
+    .cloned()
+    .ok_or_else(|| forge_foundation::ForgeError::runtime(799, "expected eligible IR"))?;
+
+    let stats = crate::optimize_function(&mut ir_fn)?;
+    assert!(stats.copies_propagated >= 3);
+    assert!(stats.algebraic_simplifications >= 2);
+    assert!(stats.dead_instructions_removed >= 2);
+    assert!(stats.passes_run >= 1);
+
+    // All redundant LoadLocal / StoreLocal pairs should be eliminated!
+    assert!(
+        !ir_fn.blocks[0]
+            .instructions
+            .iter()
+            .any(|i| matches!(i, IrInst::LoadLocal { .. } | IrInst::StoreLocal { .. })),
+        "expected all single-block scalar locals promoted to SSA: {:?}",
+        ir_fn.blocks[0].instructions
+    );
+    assert!(
+        ir_fn.blocks[0]
+            .instructions
+            .iter()
+            .any(|i| matches!(i, IrInst::Shl { .. })),
+        "expected * 4 strength-reduced to Shl"
+    );
+    Ok(())
+}
