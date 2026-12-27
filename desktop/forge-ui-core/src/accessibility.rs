@@ -82,6 +82,16 @@ pub enum AccessibleRole {
     MenuItem,
     /// Floating tooltip surface (`Tooltip`).
     Tooltip,
+    /// Interactive continuous or quantized range slider (`Slider`).
+    Slider,
+    /// Formatted numeric spin input (`NumberBox`).
+    SpinButton,
+    /// Draggable resizable split-pane divider thumb (`SplitPane`).
+    Splitter,
+    /// Collapsible disclosure container (`Expander` / `SettingsExpander`).
+    Expander,
+    /// Non-critical live-region status or counter badge (`InfoBadge`).
+    Status,
 }
 
 /// A single node in an OS-independent [`AccessibilityTree`].
@@ -132,15 +142,20 @@ pub struct AccessibleNode {
     /// Optional 1-based hierarchical depth/level for [`AccessibleRole::TreeItem`] (`UIA Level`).
     #[serde(default)]
     pub tree_level: Option<usize>,
-    /// Optional minimum range value for [`AccessibleRole::ProgressBar`] (`UIA RangeValue::Minimum`).
+    /// Optional minimum range value for [`AccessibleRole::ProgressBar`],
+    /// [`AccessibleRole::Slider`], [`AccessibleRole::SpinButton`], or
+    /// [`AccessibleRole::Splitter`] (`UIA RangeValue::Minimum`).
     #[serde(default)]
     pub range_min: Option<f64>,
-    /// Optional maximum range value for [`AccessibleRole::ProgressBar`] (`UIA RangeValue::Maximum`).
+    /// Optional maximum range value (`UIA RangeValue::Maximum`).
     #[serde(default)]
     pub range_max: Option<f64>,
-    /// Optional current range value for [`AccessibleRole::ProgressBar`] (`UIA RangeValue::Value`).
+    /// Optional current range value (`UIA RangeValue::Value`).
     #[serde(default)]
     pub range_value: Option<f64>,
+    /// Optional small range step increment (`UIA RangeValue::SmallChange`).
+    #[serde(default)]
+    pub range_step: Option<f64>,
     /// Optional assistive help text / tooltip description (`UIA HelpText`).
     #[serde(default)]
     pub help_text: Option<String>,
@@ -174,6 +189,7 @@ impl AccessibleNode {
             range_min: None,
             range_max: None,
             range_value: None,
+            range_step: None,
             help_text: None,
             children: Vec::new(),
         }
@@ -352,10 +368,27 @@ impl AccessibilityTree {
                     format!("duplicate accessibility node id {}", node.id),
                 ));
             }
-            if node.bounds.width < 0.0 || node.bounds.height < 0.0 {
+            if !node.bounds.x.is_finite()
+                || !node.bounds.y.is_finite()
+                || !node.bounds.width.is_finite()
+                || !node.bounds.height.is_finite()
+                || node.bounds.width < 0.0
+                || node.bounds.height < 0.0
+            {
                 return Err(ForgeError::new(
                     ErrorCode::INTERNAL_INVARIANT,
-                    format!("accessibility node {} has negative bounds", node.id),
+                    format!("accessibility node {} has invalid bounds", node.id),
+                ));
+            }
+            if let (Some(min), Some(max)) = (node.range_min, node.range_max)
+                && (!min.is_finite() || !max.is_finite() || min > max)
+            {
+                return Err(ForgeError::new(
+                    ErrorCode::INTERNAL_INVARIANT,
+                    format!(
+                        "accessibility node {} has invalid range [{min}, {max}]",
+                        node.id
+                    ),
                 ));
             }
             if let (Some(pos), Some(size)) = (node.position_in_set, node.size_of_set)

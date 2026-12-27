@@ -21,11 +21,12 @@ pub struct UiaRangeMetadata {
 }
 
 impl UiaRangeMetadata {
-    /// Applies `min`, `max`, and `current` range metadata onto an [`AccessibleNode`].
+    /// Applies `min`, `max`, `current`, and `small_change` range metadata onto an [`AccessibleNode`].
     pub const fn apply_to_node(self, node: &mut AccessibleNode) {
         node.range_min = Some(self.min);
         node.range_max = Some(self.max);
         node.range_value = Some(self.current);
+        node.range_step = Some(self.small_change);
     }
 }
 

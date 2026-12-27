@@ -16,9 +16,31 @@ use forge_windows::{
 /// Vertical scroll distance in DIPs applied per standard Win32 mouse wheel notch (`WHEEL_DELTA = 120`).
 pub const WHEEL_SCROLL_STEP_DIP: f32 = 48.0;
 
-/// Converts a `forge-ui-core` [`Color`] to a `forge-windows` [`ColorRgba`].
+/// Converts a `forge-ui-core` [`Color`] to a `forge-windows` [`ColorRgba`] with finite,
+/// clamped `[0.0, 1.0]` channels.
 pub const fn to_color_rgba(color: Color) -> ColorRgba {
-    ColorRgba::new(color.r, color.g, color.b, color.a)
+    ColorRgba::new(
+        sanitize_channel(color.r),
+        sanitize_channel(color.g),
+        sanitize_channel(color.b),
+        sanitize_channel(color.a),
+    )
+}
+
+const fn sanitize_channel(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+const fn sanitize_coord(v: f32) -> f32 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
+const fn sanitize_extent(v: f32) -> f32 {
+    if v.is_finite() && v > 0.0 { v } else { 0.0 }
 }
 
 /// Converts a `forge-ui-core` [`TextAlign`] to a `DirectWrite` [`TextAlignment`].
@@ -175,7 +197,9 @@ fn i32_to_f32(value: i32) -> f32 {
 }
 
 /// Translates a slice of `forge-ui-core` [`DrawCommand`]s into `forge-windows`
-/// [`DrawPrimitive`]s ready for `Direct2D` submission.
+/// [`DrawPrimitive`]s ready for `Direct2D` submission, sanitizing any non-finite
+/// coordinates, negative extents/radii, or negative stroke widths while preserving
+/// exact `PushClip`/`PopClip` balance.
 pub fn commands_to_primitives(commands: &[DrawCommand]) -> Vec<DrawPrimitive> {
     commands
         .iter()
@@ -186,12 +210,12 @@ pub fn commands_to_primitives(commands: &[DrawCommand]) -> Vec<DrawPrimitive> {
                 radius,
                 color,
             } => DrawPrimitive::FillRoundedRect {
-                x: rect.x,
-                y: rect.y,
-                width: rect.width,
-                height: rect.height,
-                radius_x: radius.x,
-                radius_y: radius.y,
+                x: sanitize_coord(rect.x),
+                y: sanitize_coord(rect.y),
+                width: sanitize_extent(rect.width),
+                height: sanitize_extent(rect.height),
+                radius_x: sanitize_extent(radius.x),
+                radius_y: sanitize_extent(radius.y),
                 color: to_color_rgba(*color),
             },
             DrawCommand::StrokeRoundedRect {
@@ -200,14 +224,14 @@ pub fn commands_to_primitives(commands: &[DrawCommand]) -> Vec<DrawPrimitive> {
                 color,
                 stroke_width,
             } => DrawPrimitive::StrokeRoundedRect {
-                x: rect.x,
-                y: rect.y,
-                width: rect.width,
-                height: rect.height,
-                radius_x: radius.x,
-                radius_y: radius.y,
+                x: sanitize_coord(rect.x),
+                y: sanitize_coord(rect.y),
+                width: sanitize_extent(rect.width),
+                height: sanitize_extent(rect.height),
+                radius_x: sanitize_extent(radius.x),
+                radius_y: sanitize_extent(radius.y),
                 color: to_color_rgba(*color),
-                stroke_width: *stroke_width,
+                stroke_width: sanitize_extent(*stroke_width),
             },
             DrawCommand::DrawText {
                 rect,
@@ -216,10 +240,10 @@ pub fn commands_to_primitives(commands: &[DrawCommand]) -> Vec<DrawPrimitive> {
                 color,
                 align,
             } => DrawPrimitive::DrawText {
-                x: rect.x,
-                y: rect.y,
-                width: rect.width,
-                height: rect.height,
+                x: sanitize_coord(rect.x),
+                y: sanitize_coord(rect.y),
+                width: sanitize_extent(rect.width),
+                height: sanitize_extent(rect.height),
                 text: text.clone(),
                 style: to_text_style_kind(*style_id),
                 color: to_color_rgba(*color),
@@ -231,22 +255,136 @@ pub fn commands_to_primitives(commands: &[DrawCommand]) -> Vec<DrawPrimitive> {
                 color,
                 stroke_width,
             } => DrawPrimitive::DrawLine {
-                x1: from.x,
-                y1: from.y,
-                x2: to.x,
-                y2: to.y,
+                x1: sanitize_coord(from.x),
+                y1: sanitize_coord(from.y),
+                x2: sanitize_coord(to.x),
+                y2: sanitize_coord(to.y),
                 color: to_color_rgba(*color),
-                stroke_width: *stroke_width,
+                stroke_width: sanitize_extent(*stroke_width),
             },
             DrawCommand::PushClip(rect) => DrawPrimitive::PushClip {
-                x: rect.x,
-                y: rect.y,
-                width: rect.width,
-                height: rect.height,
+                x: sanitize_coord(rect.x),
+                y: sanitize_coord(rect.y),
+                width: sanitize_extent(rect.width),
+                height: sanitize_extent(rect.height),
             },
             DrawCommand::PopClip => DrawPrimitive::PopClip,
         })
         .collect()
+}
+
+/// Validates that every translated [`DrawPrimitive`] has finite coordinates, non-negative
+/// extents/radii/stroke widths, valid RGBA channels, and strictly balanced `PushClip`/`PopClip`
+/// nesting depth.
+pub fn primitives_are_well_formed(primitives: &[DrawPrimitive]) -> bool {
+    let mut clip_depth = 0_usize;
+    for primitive in primitives {
+        match primitive {
+            DrawPrimitive::Clear(c) => {
+                if !color_is_valid(*c) {
+                    return false;
+                }
+            }
+            DrawPrimitive::FillRoundedRect {
+                x,
+                y,
+                width,
+                height,
+                radius_x,
+                radius_y,
+                color,
+            } => {
+                if !rect_is_valid(*x, *y, *width, *height)
+                    || !non_negative_finite(*radius_x)
+                    || !non_negative_finite(*radius_y)
+                    || !color_is_valid(*color)
+                {
+                    return false;
+                }
+            }
+            DrawPrimitive::StrokeRoundedRect {
+                x,
+                y,
+                width,
+                height,
+                radius_x,
+                radius_y,
+                color,
+                stroke_width,
+            } => {
+                if !rect_is_valid(*x, *y, *width, *height)
+                    || !non_negative_finite(*radius_x)
+                    || !non_negative_finite(*radius_y)
+                    || !non_negative_finite(*stroke_width)
+                    || !color_is_valid(*color)
+                {
+                    return false;
+                }
+            }
+            DrawPrimitive::DrawText {
+                x,
+                y,
+                width,
+                height,
+                color,
+                ..
+            } => {
+                if !rect_is_valid(*x, *y, *width, *height) || !color_is_valid(*color) {
+                    return false;
+                }
+            }
+            DrawPrimitive::DrawLine {
+                x1,
+                y1,
+                x2,
+                y2,
+                color,
+                stroke_width,
+            } => {
+                if !x1.is_finite()
+                    || !y1.is_finite()
+                    || !x2.is_finite()
+                    || !y2.is_finite()
+                    || !non_negative_finite(*stroke_width)
+                    || !color_is_valid(*color)
+                {
+                    return false;
+                }
+            }
+            DrawPrimitive::PushClip {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                if !rect_is_valid(*x, *y, *width, *height) {
+                    return false;
+                }
+                clip_depth = clip_depth.saturating_add(1);
+            }
+            DrawPrimitive::PopClip => {
+                if clip_depth == 0 {
+                    return false;
+                }
+                clip_depth -= 1;
+            }
+        }
+    }
+    clip_depth == 0
+}
+
+fn non_negative_finite(v: f32) -> bool {
+    v.is_finite() && v >= 0.0
+}
+
+fn rect_is_valid(x: f32, y: f32, width: f32, height: f32) -> bool {
+    x.is_finite() && y.is_finite() && non_negative_finite(width) && non_negative_finite(height)
+}
+
+fn color_is_valid(color: ColorRgba) -> bool {
+    [color.r, color.g, color.b, color.a]
+        .into_iter()
+        .all(|c| c.is_finite() && (0.0..=1.0).contains(&c))
 }
 
 /// Real Windows clipboard adapter implementing [`forge_ui_core::Clipboard`] via
@@ -397,5 +535,30 @@ mod tests {
         assert_eq!(core_dpi.dpi(), 144);
         assert_eq!(dpi_info_to_scale(core_dpi_to_info(core_dpi)), core_dpi);
         Ok(())
+    }
+
+    #[test]
+    fn commands_to_primitives_sanitizes_nan_and_negative_extents_cleanly() {
+        use forge_ui_core::{CornerRadius, Rect};
+
+        let cmds = vec![
+            DrawCommand::Clear(Color::new(f32::NAN, -0.5, 1.5, 1.0)),
+            DrawCommand::PushClip(Rect::new(f32::NAN, 10.0, -5.0, f32::INFINITY)),
+            DrawCommand::FillRoundedRect {
+                rect: Rect::new(f32::INFINITY, f32::NEG_INFINITY, -10.0, f32::NAN),
+                radius: CornerRadius::new(-2.0, f32::NAN),
+                color: Color::WHITE,
+            },
+            DrawCommand::DrawLine {
+                from: Point::new(f32::NAN, 1.0),
+                to: Point::new(2.0, f32::INFINITY),
+                color: Color::BLACK,
+                stroke_width: -3.0,
+            },
+            DrawCommand::PopClip,
+        ];
+        let prims = commands_to_primitives(&cmds);
+        assert_eq!(prims.len(), 5);
+        assert!(primitives_are_well_formed(&prims));
     }
 }

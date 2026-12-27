@@ -42,6 +42,7 @@ pub mod progress;
 pub mod scene;
 mod scene_controls;
 pub mod scene_productivity;
+pub mod scene_settings;
 pub mod settings;
 pub mod split_pane;
 pub mod tab_view;
@@ -86,6 +87,15 @@ pub use scene::{
 };
 pub use scene_productivity::{
     CommandBarMetrics, MenuFlyoutMetrics, TabViewMetrics, TooltipMetrics, TreeViewMetrics,
+};
+pub use scene_settings::{
+    BreadcrumbBarMetrics, KEY_SETTINGS_BREADCRUMB, KEY_SETTINGS_DISPLAY_EXPANDER,
+    KEY_SETTINGS_FONT_NUMBER_BOX, KEY_SETTINGS_FONT_SLIDER, KEY_SETTINGS_INSPECTOR_EXPANDER,
+    KEY_SETTINGS_LOCKED_TARGET, KEY_SETTINGS_PINNED_PREFIX, KEY_SETTINGS_PROFILE_CARD,
+    KEY_SETTINGS_REDO_BTN, KEY_SETTINGS_SCALE_NUMBER_BOX, KEY_SETTINGS_SCALE_SLIDER,
+    KEY_SETTINGS_SPLIT, KEY_SETTINGS_STATUS_BADGE, KEY_SETTINGS_UNDO_BADGE, KEY_SETTINGS_UNDO_BTN,
+    NumberBoxMetrics, PinnedSettingItem, SettingsExpanderMetrics, SettingsInspectorState,
+    SettingsSnapshot, SliderMetrics, SplitPaneMetrics,
 };
 pub use settings::{
     EXPANDER_DEFAULT_ANIMATION_MS, ExpandDirection, Expander, SettingsActionSlot, SettingsCard,

@@ -114,6 +114,30 @@ fn fluent_gallery_smoke_test_exits_zero_and_verifies_phase_9c_mica_animation_and
         "stdout:\n{stdout}"
     );
     assert!(
+        stdout.contains("FORGE Phase 22A Settings & Inspector Smoke Test: PASS"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("p22a_page_selected=settings"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("p22a_expander_toggled=true"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("p22a_scale_synced=105"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("p22a_undo_redo_ok=true"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("p22a_uia_roles_ok=true"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
         stdout.contains("resized_client=1040x740"),
         "stdout:\n{stdout}"
     );

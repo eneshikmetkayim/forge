@@ -29,16 +29,19 @@ use forge_foundation::{ErrorCode, ForgeError, Result};
 use forge_ui_accessibility::AccessibilityEvent;
 use forge_ui_core::{
     AccessibleRole, Clipboard, CrossAlign, Easing, Edges, KeyChord, KeyCode, KeyEvent, Length,
-    LiveRegion, Modifiers, Point, ScrollState, ShortcutRegistry, TextAlign, TextEditState, UiEvent,
+    LiveRegion, Modifiers, Point, PointerEvent, ScrollState, ShortcutRegistry, TextAlign,
+    TextEditState, UiEvent,
 };
 use forge_ui_d2d::{AppContext, FluentApp, FluentWindow, FluentWindowConfig, ViewContext};
 use forge_ui_fluent::{
-    BadgeTone, ButtonVariant, ComboBoxState, CommandBarItem, CommandBarState,
+    BadgeTone, BuiltScene, ButtonVariant, ComboBoxState, CommandBarItem, CommandBarState,
     ContentDialogDefaultButton, ContentDialogResult, ContentDialogState, DataGridColumn,
-    DataGridRow, DataGridState, FluentSpacing, InfoBarAction, InfoBarSeverity, ListViewState,
-    MenuFlyoutItem, MenuFlyoutOutcome, MenuFlyoutState, NavigationItem, NavigationViewState,
-    ProgressState, ProgressStatus, SortDirection, TabItem, TabViewState, TextStyle, TextTone,
-    ThemeMode, ToastHostState, TooltipState, TreeViewState, VirtualItem, Widget,
+    DataGridRow, DataGridState, FluentSpacing, InfoBarAction, InfoBarSeverity,
+    KEY_SETTINGS_BREADCRUMB, KEY_SETTINGS_DISPLAY_EXPANDER, KEY_SETTINGS_SCALE_NUMBER_BOX,
+    ListViewState, MenuFlyoutItem, MenuFlyoutOutcome, MenuFlyoutState, NavigationItem,
+    NavigationViewState, ProgressState, ProgressStatus, SettingsInspectorState, SortDirection,
+    TabItem, TabViewState, TextStyle, TextTone, ThemeMode, ToastHostState, TooltipState,
+    TreeViewState, VirtualItem, Widget,
 };
 use forge_windows::{BackdropMaterial, UiaControlKind, WindowVisibility};
 
@@ -133,6 +136,7 @@ struct FluentGalleryApp {
     progress_error: ProgressState,
     tooltip: TooltipState,
     next_tab_seq: u32,
+    settings_inspector: SettingsInspectorState,
 }
 
 impl FluentGalleryApp {
@@ -144,6 +148,7 @@ impl FluentGalleryApp {
             NavigationItem::new("overlays", "Overlays & Alerts", "◫"),
             NavigationItem::new("theme", "Theme & Mica", "◐"),
             NavigationItem::new("productivity", "Productivity", "⌘").badge("16C"),
+            NavigationItem::new("settings", "Settings & Inspector", "⚙").badge("22A"),
         ]);
 
         let mut list = ListViewState::new(
@@ -286,6 +291,7 @@ impl FluentGalleryApp {
                 .with_label("Upload Error"),
             tooltip: TooltipState::default(),
             next_tab_seq: 1,
+            settings_inspector: SettingsInspectorState::new(),
         }
     }
 
@@ -814,12 +820,27 @@ impl FluentGalleryApp {
         .key(KEY_SCROLL)
     }
 
+    fn build_settings_page(&self, ctx: &ViewContext<'_>) -> Widget {
+        Widget::scroll_view(
+            self.scroll,
+            vec![
+                Self::build_header(ctx),
+                Widget::divider(),
+                self.settings_inspector.build_widget(),
+            ],
+        )
+        .padding(Edges::all(FluentSpacing::XL))
+        .gap(FluentSpacing::MD)
+        .key(KEY_SCROLL)
+    }
+
     fn active_page_widget(&self, ctx: &ViewContext<'_>) -> Widget {
         match self.nav.selected_id().unwrap_or("controls") {
             "datagrid" => self.build_data_grid_page(ctx),
             "overlays" => self.build_overlays_page(ctx),
             "theme" => self.build_theme_page(ctx),
             "productivity" => self.build_productivity_page(ctx),
+            "settings" => self.build_settings_page(ctx),
             _ => self.build_controls_page(ctx),
         }
     }
@@ -883,6 +904,9 @@ impl FluentApp for FluentGalleryApp {
             return;
         }
         if self.toasts.handle_dismiss_action(KEY_TOAST_HOST, action) {
+            return;
+        }
+        if self.settings_inspector.handle_action(action) {
             return;
         }
         if action == format!("{KEY_TAB_VIEW}::add") {
@@ -1143,6 +1167,20 @@ impl FluentApp for FluentGalleryApp {
         } else if key.starts_with(KEY_NAV) {
             self.nav.handle_key(event)
         } else {
+            self.settings_inspector
+                .handle_navigation_key(key, event, None)
+        }
+    }
+
+    fn on_pointer_event(
+        &mut self,
+        event: PointerEvent,
+        scene: &BuiltScene,
+        _ctx: &mut AppContext,
+    ) -> bool {
+        if self.nav.selected_id() == Some("settings") {
+            self.settings_inspector.handle_pointer(event, scene)
+        } else {
             false
         }
     }
@@ -1160,6 +1198,11 @@ impl FluentApp for FluentGalleryApp {
                     .handle_overflow_key(event, self.last_viewport_width),
                 MenuFlyoutOutcome::Ignored
             );
+        }
+        if self.nav.selected_id() == Some("settings")
+            && self.settings_inspector.handle_global_key(event)
+        {
+            return true;
         }
         if let Some(binding) = self.shortcuts.match_key_event(event, &["productivity"]) {
             let cmd = binding.id.as_str().to_owned();
@@ -1197,6 +1240,9 @@ impl FluentApp for FluentGalleryApp {
         if self.tooltip.is_visible() {
             self.tooltip.hide_immediate();
         }
+        if self.settings_inspector.drag_drop.cancel() {
+            return true;
+        }
         if self.content_dialog.handle_escape().is_some() {
             return true;
         }
@@ -1231,6 +1277,9 @@ impl FluentApp for FluentGalleryApp {
         }
         self.combo.tick(dt_ms);
         if !self.toasts.advance(dt_ms).is_empty() {
+            changed = true;
+        }
+        if self.settings_inspector.advance(dt_ms) {
             changed = true;
         }
         changed
@@ -1876,6 +1925,116 @@ fn verify_phase_16c_productivity_shell(
     })
 }
 
+struct Phase22aCheckReport {
+    page_selected: String,
+    expander_toggled: bool,
+    scale_synced: f64,
+    undo_redo_ok: bool,
+    uia_roles_ok: bool,
+}
+
+#[allow(clippy::too_many_lines)]
+fn verify_phase_22a_settings_inspector(
+    window: &mut FluentWindow<FluentGalleryApp>,
+) -> Result<Phase22aCheckReport> {
+    // Switch to the 6th page: Settings & Inspector (item::5).
+    let nav_settings_rect = require_rect(window, &format!("{KEY_NAV}::item::5"))?;
+    let _ = window.simulate_pointer_click(nav_settings_rect.center())?;
+    let page_selected = window.app().nav.selected_id().unwrap_or("").to_owned();
+    if page_selected != "settings" {
+        return Err(ForgeError::new(
+            ErrorCode::INTERNAL_INVARIANT,
+            format!("expected NavigationView 'settings' page, got '{page_selected}'"),
+        ));
+    }
+    window.accessibility().verify_tree_integrity()?;
+    let report = window.accessibility().inspect();
+    let required_roles = [
+        AccessibleRole::Navigation,
+        AccessibleRole::NavigationItem,
+        AccessibleRole::Expander,
+        AccessibleRole::Slider,
+        AccessibleRole::SpinButton,
+        AccessibleRole::Splitter,
+        AccessibleRole::Status,
+    ];
+    let mut uia_roles_ok = report.valid;
+    for role in required_roles {
+        if !report.has_role(role) {
+            uia_roles_ok = false;
+        }
+    }
+    if !uia_roles_ok {
+        return Err(ForgeError::new(
+            ErrorCode::INTERNAL_INVARIANT,
+            format!("Phase 22A Settings & Inspector page failed UIA role check: {report:?}"),
+        ));
+    }
+
+    // Toggle Display & Visuals SettingsExpander via click.
+    let exp_header_rect =
+        require_rect(window, &format!("{KEY_SETTINGS_DISPLAY_EXPANDER}::header"))?;
+    let _ = window.simulate_pointer_click(exp_header_rect.center())?;
+    let expander_toggled = window
+        .app()
+        .settings_inspector
+        .display_expander
+        .is_expanded();
+    if !expander_toggled {
+        return Err(ForgeError::new(
+            ErrorCode::INTERNAL_INVARIANT,
+            "SettingsExpander header click did not expand Display & Visuals",
+        ));
+    }
+
+    // Increment UI Scale via NumberBox '+' button and verify Slider stays synchronized.
+    let inc_rect = require_rect(window, &format!("{KEY_SETTINGS_SCALE_NUMBER_BOX}::inc"))?;
+    let _ = window.simulate_pointer_click(inc_rect.center())?;
+    let scale_synced = window.app().settings_inspector.ui_scale_slider.value();
+    let box_val = window.app().settings_inspector.ui_scale_box.value();
+    if (scale_synced - 105.0).abs() > 1e-6 || (box_val - 105.0).abs() > 1e-6 {
+        return Err(ForgeError::new(
+            ErrorCode::INTERNAL_INVARIANT,
+            format!(
+                "expected synchronized UI Scale 105.0, got slider={scale_synced}, box={box_val}"
+            ),
+        ));
+    }
+
+    // Navigate BreadcrumbBar to 'Display' (index 1), then verify Ctrl+Z / Ctrl+Y round-trip.
+    let crumb_rect = require_rect(window, &format!("{KEY_SETTINGS_BREADCRUMB}::item::1"))?;
+    let _ = window.simulate_pointer_click(crumb_rect.center())?;
+    if window.app().settings_inspector.breadcrumb.items().len() != 2 {
+        return Err(ForgeError::new(
+            ErrorCode::INTERNAL_INVARIANT,
+            "BreadcrumbBar click did not navigate to 'Display'",
+        ));
+    }
+    let _ = window.simulate_key(KeyEvent::Shortcut(KeyChord::ctrl(KeyCode::char('z'))))?;
+    let restored_after_undo = window.app().settings_inspector.breadcrumb.items().len() == 3;
+    let _ = window.simulate_key(KeyEvent::Shortcut(KeyChord::ctrl(KeyCode::char('y'))))?;
+    let reapplied_after_redo = window.app().settings_inspector.breadcrumb.items().len() == 2;
+    let undo_redo_ok = restored_after_undo && reapplied_after_redo;
+    if !undo_redo_ok {
+        return Err(ForgeError::new(
+            ErrorCode::INTERNAL_INVARIANT,
+            "Ctrl+Z / Ctrl+Y did not round-trip Settings & Inspector breadcrumb state",
+        ));
+    }
+    window.accessibility().verify_tree_integrity()?;
+
+    // Navigate back cleanly to controls.
+    let _ = window.simulate_key(KeyEvent::Left(Modifiers::ALT))?;
+
+    Ok(Phase22aCheckReport {
+        page_selected,
+        expander_toggled,
+        scale_synced,
+        undo_redo_ok,
+        uia_roles_ok,
+    })
+}
+
 fn verify_toggle_and_thumb_animation(
     window: &mut FluentWindow<FluentGalleryApp>,
     initial_theme: ThemeMode,
@@ -1929,6 +2088,7 @@ struct SmokeReport<'a> {
     list_report: &'a VirtualListCheckReport,
     p14b_report: &'a Phase14bCheckReport,
     p16c_report: &'a Phase16cCheckReport,
+    p22a_report: &'a Phase22aCheckReport,
 }
 
 fn print_smoke_report(r: &SmokeReport<'_>) {
@@ -1939,6 +2099,7 @@ fn print_smoke_report(r: &SmokeReport<'_>) {
     println!("FORGE Phase 9C Fluent Gallery Smoke Test: PASS");
     println!("FORGE Phase 14B Advanced Fluent Controls Smoke Test: PASS");
     println!("FORGE Phase 16C Productivity Shell Smoke Test: PASS");
+    println!("FORGE Phase 22A Settings & Inspector Smoke Test: PASS");
     println!("os_version={}", env.version());
     println!("windows_11={}", env.is_windows_11());
     println!("window_dpi={}", r.dpi.dpi());
@@ -2025,6 +2186,11 @@ fn print_smoke_report(r: &SmokeReport<'_>) {
         "p16c_tooltip_clamped_visible={}",
         r.p16c_report.tooltip_clamped_visible
     );
+    println!("p22a_page_selected={}", r.p22a_report.page_selected);
+    println!("p22a_expander_toggled={}", r.p22a_report.expander_toggled);
+    println!("p22a_scale_synced={:.0}", r.p22a_report.scale_synced);
+    println!("p22a_undo_redo_ok={}", r.p22a_report.undo_redo_ok);
+    println!("p22a_uia_roles_ok={}", r.p22a_report.uia_roles_ok);
     println!("resized_client={}x{}", r.resized.width, r.resized.height);
     println!("frames_rendered={}", r.final_frame.frames_rendered);
 }
@@ -2071,6 +2237,7 @@ fn run_smoke_test(mut window: FluentWindow<FluentGalleryApp>) -> Result<()> {
     let list_report = verify_virtualized_list_10k(&mut window)?;
     let p14b_report = verify_phase_14b_advanced_controls(&mut window)?;
     let productivity_report = verify_phase_16c_productivity_shell(&mut window)?;
+    let settings_report = verify_phase_22a_settings_inspector(&mut window)?;
 
     let checked_announcements = window
         .accessibility()
@@ -2103,6 +2270,7 @@ fn run_smoke_test(mut window: FluentWindow<FluentGalleryApp>) -> Result<()> {
         list_report: &list_report,
         p14b_report: &p14b_report,
         p16c_report: &productivity_report,
+        p22a_report: &settings_report,
     });
 
     drop(window);
@@ -2217,7 +2385,14 @@ mod tests {
         };
         let mut app = FluentGalleryApp::new(true);
 
-        let page_ids = ["controls", "datagrid", "overlays", "theme", "productivity"];
+        let page_ids = [
+            "controls",
+            "datagrid",
+            "overlays",
+            "theme",
+            "productivity",
+            "settings",
+        ];
         for (idx, page_id) in page_ids.iter().enumerate() {
             let _ = app.nav.select_index(idx);
             assert_eq!(app.nav.selected_id(), Some(*page_id));
@@ -2256,6 +2431,15 @@ mod tests {
                 assert!(scene.accessibility.has_role(AccessibleRole::TreeItem));
                 assert!(scene.accessibility.has_role(AccessibleRole::MenuBar));
                 assert!(scene.accessibility.has_role(AccessibleRole::ProgressBar));
+            }
+            if *page_id == "settings" {
+                assert!(scene.accessibility.has_role(AccessibleRole::Navigation));
+                assert!(scene.accessibility.has_role(AccessibleRole::NavigationItem));
+                assert!(scene.accessibility.has_role(AccessibleRole::Expander));
+                assert!(scene.accessibility.has_role(AccessibleRole::Slider));
+                assert!(scene.accessibility.has_role(AccessibleRole::SpinButton));
+                assert!(scene.accessibility.has_role(AccessibleRole::Splitter));
+                assert!(scene.accessibility.has_role(AccessibleRole::Status));
             }
             if let Some(m) = scene.navigation_view_by_key(KEY_NAV) {
                 assert_eq!(m.mode, NavigationPaneMode::Expanded);
