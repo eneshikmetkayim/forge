@@ -389,6 +389,46 @@ impl Assembler {
         Ok(())
     }
 
+    /// Emits `mov dst64, [base + index*scale]` (scale must be `1`, `2`, `4`, or `8`;
+    /// `index` must not be `Reg::Rsp`).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `index == Reg::Rsp` or `scale` is not in `{1, 2, 4, 8}`.
+    pub fn mov_rm64_indexed(&mut self, dst: Reg, base: Reg, index: Reg, scale: u8) -> Result<()> {
+        let ss = sib_scale_bits(scale)?;
+        if index == Reg::Rsp {
+            return Err(ForgeError::runtime(
+                745,
+                "x64 SIB index register cannot be RSP",
+            ));
+        }
+        self.emit_rex(true, dst.is_ext(), index.is_ext(), base.is_ext(), false);
+        self.buf.push(0x8B);
+        self.emit_sib_mem(dst.low3(), base, index, ss);
+        Ok(())
+    }
+
+    /// Emits `mov [base + index*scale], src64` (scale must be `1`, `2`, `4`, or `8`;
+    /// `index` must not be `Reg::Rsp`).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `index == Reg::Rsp` or `scale` is not in `{1, 2, 4, 8}`.
+    pub fn mov_mr64_indexed(&mut self, base: Reg, index: Reg, scale: u8, src: Reg) -> Result<()> {
+        let ss = sib_scale_bits(scale)?;
+        if index == Reg::Rsp {
+            return Err(ForgeError::runtime(
+                745,
+                "x64 SIB index register cannot be RSP",
+            ));
+        }
+        self.emit_rex(true, src.is_ext(), index.is_ext(), base.is_ext(), false);
+        self.buf.push(0x89);
+        self.emit_sib_mem(src.low3(), base, index, ss);
+        Ok(())
+    }
+
     /// Emits `mov dword ptr [base + disp], imm32`.
     pub fn mov_mi32(&mut self, base: Reg, disp: i32, imm: i32) {
         if base.is_ext() {

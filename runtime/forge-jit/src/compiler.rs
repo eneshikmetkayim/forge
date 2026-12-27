@@ -414,6 +414,8 @@ impl FrameLayout {
                     | IrInst::LoadArrayLen { .. }
                     | IrInst::LoadArrayElemI32 { .. }
                     | IrInst::StoreArrayElemI32 { .. }
+                    | IrInst::LoadArrayElemI64 { .. }
+                    | IrInst::StoreArrayElemI64 { .. }
                     | IrInst::LoadArrayElemF32 { .. }
                     | IrInst::StoreArrayElemF32 { .. }
                     | IrInst::LoadArrayElemF64 { .. }
@@ -439,7 +441,7 @@ impl FrameLayout {
                         has_helper_call = true;
                         max_safepoint_roots = max_safepoint_roots.max(total_gc_slots);
                     }
-                    IrInst::AllocInstance { .. } => {
+                    IrInst::AllocArrayI64 { .. } | IrInst::AllocInstance { .. } => {
                         has_helper_call = true;
                         // `helper_alloc_instance` takes 5 args (`RCX`, `EDX`, `R8D`, `R9`, `[RSP+32]`).
                         max_call_args = max_call_args.max(5);
@@ -1453,6 +1455,32 @@ fn emit_function(
                     emit_check_trap_slot(asm, trap_slot_addr, epilogue_label);
                     asm.mov_mr64(Reg::Rbp, layout.value_disp(*dst)?, Reg::Rax);
                 }
+                IrInst::AllocArrayI64 { dst, length } => {
+                    needs_helper_fault_stub = true;
+                    emit_guard_runtime_context(asm, trap_helper_fault_label);
+
+                    let live_roots = collect_live_gc_disps(func, &layout, block, inst_idx, None)?;
+                    let root_count = emit_copy_roots_to_buf(asm, &layout, &live_roots)?;
+
+                    // Win64 ABI: RCX = ctx, EDX = TypeId::INT64, R8D = length,
+                    // R9 = roots_ptr, [RSP+32] = roots_len.
+                    asm.mov_rr64(Reg::Rcx, Reg::R12);
+                    asm.mov_ri32(Reg::Rdx, forge_gc::TypeId::INT64.raw().cast_signed());
+                    asm.mov_rm32(Reg::R8, Reg::Rbp, layout.value_disp(*length)?);
+                    if root_count > 0 {
+                        asm.lea_rm64(Reg::R9, Reg::Rbp, layout.roots_buf_base_disp()?);
+                        asm.mov_ri32(Reg::Rax, root_count.cast_signed());
+                    } else {
+                        asm.xor_rr32(Reg::R9, Reg::R9);
+                        asm.xor_rr32(Reg::Rax, Reg::Rax);
+                    }
+                    asm.mov_mr64(Reg::Rsp, 32, Reg::Rax);
+                    asm.mov_rm64(Reg::Rax, Reg::R13, helper_alloc_instance_off);
+                    asm.call_reg(Reg::Rax);
+
+                    emit_check_trap_slot(asm, trap_slot_addr, epilogue_label);
+                    asm.mov_mr64(Reg::Rbp, layout.value_disp(*dst)?, Reg::Rax);
+                }
                 IrInst::LoadArrayLen { dst, array } => {
                     needs_helper_fault_stub = true;
                     emit_guard_runtime_context(asm, trap_helper_fault_label);
@@ -1468,6 +1496,7 @@ fn emit_function(
                     asm.mov_mr64(Reg::Rbp, layout.value_disp(*dst)?, Reg::Rax);
                 }
                 IrInst::LoadArrayElemI32 { dst, array, index }
+                | IrInst::LoadArrayElemI64 { dst, array, index }
                 | IrInst::LoadArrayElemF32 { dst, array, index }
                 | IrInst::LoadArrayElemF64 { dst, array, index } => {
                     needs_helper_fault_stub = true;
@@ -1480,7 +1509,9 @@ fn emit_function(
                     let (helper_off, is_64) = match inst {
                         IrInst::LoadArrayElemI32 { .. } => (helper_array_load_off, false),
                         IrInst::LoadArrayElemF32 { .. } => (helper_array_load_f32_off, false),
-                        IrInst::LoadArrayElemF64 { .. } => (helper_array_load_f64_off, true),
+                        IrInst::LoadArrayElemI64 { .. } | IrInst::LoadArrayElemF64 { .. } => {
+                            (helper_array_load_f64_off, true)
+                        }
                         _ => unreachable!(),
                     };
                     asm.mov_rm64(Reg::Rax, Reg::R13, helper_off);
@@ -1493,6 +1524,11 @@ fn emit_function(
                     asm.mov_mr64(Reg::Rbp, layout.value_disp(*dst)?, Reg::Rax);
                 }
                 IrInst::StoreArrayElemI32 {
+                    array,
+                    index,
+                    value,
+                }
+                | IrInst::StoreArrayElemI64 {
                     array,
                     index,
                     value,
@@ -1523,7 +1559,7 @@ fn emit_function(
                             asm.mov_rm32(Reg::R9, Reg::Rbp, layout.value_disp(*value)?);
                             helper_array_store_f32_off
                         }
-                        IrInst::StoreArrayElemF64 { .. } => {
+                        IrInst::StoreArrayElemI64 { .. } | IrInst::StoreArrayElemF64 { .. } => {
                             asm.mov_rm64(Reg::R9, Reg::Rbp, layout.value_disp(*value)?);
                             helper_array_store_f64_off
                         }
@@ -1699,6 +1735,48 @@ fn emit_function(
                         asm.jcc(Cond::Ae, trap_null_or_oob_rdx_label);
                     }
                     asm.movsd_mr_indexed(Reg::Rdx, Reg::Rax, 8, Xmm::Xmm0)?;
+                }
+                IrInst::FastLoadArrayElemI64 {
+                    dst,
+                    data_ptr,
+                    len,
+                    index,
+                    bounds_proven,
+                    ..
+                } => {
+                    asm.mov_rm64(Reg::Rdx, Reg::Rbp, layout.value_disp(*data_ptr)?);
+                    asm.mov_rm32(Reg::Rax, Reg::Rbp, layout.value_disp(*index)?);
+                    if !*bounds_proven {
+                        needs_null_ref_stub = true;
+                        needs_index_oob_stub = true;
+                        needs_null_or_oob_rdx_stub = true;
+                        asm.mov_rm32(Reg::Rcx, Reg::Rbp, layout.value_disp(*len)?);
+                        asm.cmp_rr32(Reg::Rax, Reg::Rcx);
+                        asm.jcc(Cond::Ae, trap_null_or_oob_rdx_label);
+                    }
+                    asm.mov_rm64_indexed(Reg::Rcx, Reg::Rdx, Reg::Rax, 8)?;
+                    asm.mov_mr64(Reg::Rbp, layout.value_disp(*dst)?, Reg::Rcx);
+                }
+                IrInst::FastStoreArrayElemI64 {
+                    data_ptr,
+                    len,
+                    index,
+                    value,
+                    bounds_proven,
+                    ..
+                } => {
+                    asm.mov_rm64(Reg::Rdx, Reg::Rbp, layout.value_disp(*data_ptr)?);
+                    asm.mov_rm32(Reg::Rax, Reg::Rbp, layout.value_disp(*index)?);
+                    if !*bounds_proven {
+                        needs_null_ref_stub = true;
+                        needs_index_oob_stub = true;
+                        needs_null_or_oob_rdx_stub = true;
+                        asm.mov_rm32(Reg::Rcx, Reg::Rbp, layout.value_disp(*len)?);
+                        asm.cmp_rr32(Reg::Rax, Reg::Rcx);
+                        asm.jcc(Cond::Ae, trap_null_or_oob_rdx_label);
+                    }
+                    asm.mov_rm64(Reg::Rcx, Reg::Rbp, layout.value_disp(*value)?);
+                    asm.mov_mr64_indexed(Reg::Rdx, Reg::Rax, 8, Reg::Rcx)?;
                 }
                 IrInst::AllocInstance {
                     dst,
@@ -2252,16 +2330,19 @@ const fn inst_dst(inst: &IrInst) -> Option<ValueId> {
         | IrInst::LoadStaticF32 { dst, .. }
         | IrInst::LoadStaticF64 { dst, .. }
         | IrInst::AllocArrayI32 { dst, .. }
+        | IrInst::AllocArrayI64 { dst, .. }
         | IrInst::AllocArrayF32 { dst, .. }
         | IrInst::AllocArrayF64 { dst, .. }
         | IrInst::LoadArrayLen { dst, .. }
         | IrInst::LoadArrayElemI32 { dst, .. }
+        | IrInst::LoadArrayElemI64 { dst, .. }
         | IrInst::LoadArrayElemF32 { dst, .. }
         | IrInst::LoadArrayElemF64 { dst, .. }
         | IrInst::ResolveArrayDataPtr { dst, .. }
         | IrInst::ResolveArrayLen { dst, .. }
         | IrInst::FastLoadArrayLen { dst, .. }
         | IrInst::FastLoadArrayElemI32 { dst, .. }
+        | IrInst::FastLoadArrayElemI64 { dst, .. }
         | IrInst::FastLoadArrayElemF32 { dst, .. }
         | IrInst::FastLoadArrayElemF64 { dst, .. }
         | IrInst::AllocInstance { dst, .. }
@@ -2277,9 +2358,11 @@ const fn inst_dst(inst: &IrInst) -> Option<ValueId> {
         | IrInst::StoreStaticF32 { .. }
         | IrInst::StoreStaticF64 { .. }
         | IrInst::StoreArrayElemI32 { .. }
+        | IrInst::StoreArrayElemI64 { .. }
         | IrInst::StoreArrayElemF32 { .. }
         | IrInst::StoreArrayElemF64 { .. }
         | IrInst::FastStoreArrayElemI32 { .. }
+        | IrInst::FastStoreArrayElemI64 { .. }
         | IrInst::FastStoreArrayElemF32 { .. }
         | IrInst::FastStoreArrayElemF64 { .. }
         | IrInst::StoreFieldI32 { .. }
@@ -2350,6 +2433,7 @@ fn visit_inst_uses(inst: &IrInst, mut f: impl FnMut(ValueId)) {
             }
         }
         IrInst::AllocArrayI32 { length, .. }
+        | IrInst::AllocArrayI64 { length, .. }
         | IrInst::AllocArrayF32 { length, .. }
         | IrInst::AllocArrayF64 { length, .. } => f(*length),
         IrInst::LoadArrayLen { array, .. }
@@ -2366,6 +2450,13 @@ fn visit_inst_uses(inst: &IrInst, mut f: impl FnMut(ValueId)) {
             f(*len);
         }
         IrInst::FastLoadArrayElemI32 {
+            array,
+            data_ptr,
+            len,
+            index,
+            ..
+        }
+        | IrInst::FastLoadArrayElemI64 {
             array,
             data_ptr,
             len,
@@ -2399,6 +2490,14 @@ fn visit_inst_uses(inst: &IrInst, mut f: impl FnMut(ValueId)) {
             value,
             ..
         }
+        | IrInst::FastStoreArrayElemI64 {
+            array,
+            data_ptr,
+            len,
+            index,
+            value,
+            ..
+        }
         | IrInst::FastStoreArrayElemF32 {
             array,
             data_ptr,
@@ -2422,12 +2521,18 @@ fn visit_inst_uses(inst: &IrInst, mut f: impl FnMut(ValueId)) {
             f(*value);
         }
         IrInst::LoadArrayElemI32 { array, index, .. }
+        | IrInst::LoadArrayElemI64 { array, index, .. }
         | IrInst::LoadArrayElemF32 { array, index, .. }
         | IrInst::LoadArrayElemF64 { array, index, .. } => {
             f(*array);
             f(*index);
         }
         IrInst::StoreArrayElemI32 {
+            array,
+            index,
+            value,
+        }
+        | IrInst::StoreArrayElemI64 {
             array,
             index,
             value,

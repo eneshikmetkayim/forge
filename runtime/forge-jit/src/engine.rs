@@ -352,8 +352,8 @@ impl<'a> JitRuntimeContext<'a> {
 
     /// Non-throwing primitive array view resolver for Tier 2 hoisted loops.
     ///
-    /// - `query_kind` `0` / `1` / `2`: returns backing buffer address for `I32` / `F32` / `F64`
-    /// - `query_kind` `3` / `4` / `5`: returns element count (`u32`) for `I32` / `F32` / `F64`
+    /// - `query_kind` `0` / `1` / `2` / `6`: returns backing buffer address for `I32` / `F32` / `F64` / `I64`
+    /// - `query_kind` `3` / `4` / `5` / `7`: returns element count (`u32`) for `I32` / `F32` / `F64` / `I64`
     ///
     /// Returns `0` when `array_handle == 0` (null), stale, or not a packed primitive array of
     /// the expected kind.
@@ -368,6 +368,8 @@ impl<'a> JitRuntimeContext<'a> {
             3 => (ArrayElementKind::I32, true),
             4 => (ArrayElementKind::F32, true),
             5 => (ArrayElementKind::F64, true),
+            6 => (ArrayElementKind::I64, false),
+            7 => (ArrayElementKind::I64, true),
             _ => return 0,
         };
         let Some((addr, len)) = self.heap.array_primitive_raw_view(arr_ref, expected_kind) else {
@@ -480,14 +482,15 @@ impl<'a> JitRuntimeContext<'a> {
     }
 
     pub(crate) fn array_load_f64(&mut self, array_handle: u64, index: i32) -> Result<u64> {
-        let arr_ref = self.decode_non_null_ref(array_handle, "ldelem.r8")?;
+        let arr_ref = self.decode_non_null_ref(array_handle, "ldelem.r8/i8")?;
         let idx = self.check_array_bounds(arr_ref, index)?;
         let (_, val) = self.heap.get_array_element(arr_ref, idx)?;
         match val {
             ManagedValue::F64(bits) => Ok(bits),
+            ManagedValue::I64(v) => Ok(v.cast_unsigned()),
             other => Err(ForgeError::runtime(
                 787,
-                format!("JIT array_load_f64 encountered non-f64 element {other}"),
+                format!("JIT array_load_64 encountered non-64-bit element {other}"),
             )),
         }
     }
@@ -498,10 +501,14 @@ impl<'a> JitRuntimeContext<'a> {
         index: i32,
         bits: u64,
     ) -> Result<()> {
-        let arr_ref = self.decode_non_null_ref(array_handle, "stelem.r8")?;
+        let arr_ref = self.decode_non_null_ref(array_handle, "stelem.r8/i8")?;
         let idx = self.check_array_bounds(arr_ref, index)?;
-        self.heap
-            .set_array_element(arr_ref, idx, ManagedValue::F64(bits))
+        let (elem_kind, _) = self.heap.array_info(arr_ref)?;
+        let val = match elem_kind {
+            ArrayElementKind::I64 => ManagedValue::I64(bits.cast_signed()),
+            _ => ManagedValue::F64(bits),
+        };
+        self.heap.set_array_element(arr_ref, idx, val)
     }
 
     pub(crate) fn load_field_f32(&mut self, object_handle: u64, field_slot: u32) -> Result<u32> {
@@ -562,6 +569,13 @@ impl<'a> JitRuntimeContext<'a> {
         field_count: u32,
         jit_frame_roots: &[GcRef],
     ) -> Result<u64> {
+        if type_id == TypeId::INT64.raw() {
+            return self.alloc_array_kind(
+                ArrayElementKind::I64,
+                field_count.cast_signed(),
+                jit_frame_roots,
+            );
+        }
         self.maybe_collect_with_frame_roots(jit_frame_roots)?;
         let tid = TypeId::from_raw(type_id);
         let expected_fields = usize::try_from(field_count)

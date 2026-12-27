@@ -868,3 +868,140 @@ pub fn dispatch_builder_of_t_instance(
         _ => Ok(CoreLibOutcome::NotHandled),
     }
 }
+
+/// Dispatches `new System.Threading.Tasks.ParallelOptions()`.
+pub(crate) fn dispatch_parallel_options_ctor(
+    ctx: &mut CoreLibContext<'_>,
+    sig: &MethodSig,
+    args: &[CoreValue],
+) -> Result<CoreLibOutcome> {
+    if !sig.params.is_empty() {
+        return Ok(CoreLibOutcome::NotHandled);
+    }
+    let roots = collect_roots(None, args);
+    ctx.maybe_gc(&roots)?;
+    let r = ctx.heap.alloc_parallel_options(-1, None)?;
+    Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(r))))
+}
+
+/// Dispatches instance members on `System.Threading.Tasks.ParallelOptions`.
+pub(crate) fn dispatch_parallel_options_instance(
+    ctx: &mut CoreLibContext<'_>,
+    method_name: &str,
+    sig: &MethodSig,
+    receiver: CoreValue,
+    args: &[CoreValue],
+) -> Result<CoreLibOutcome> {
+    let CoreValue::ObjectRef(opts_ref) = receiver else {
+        return Ok(CoreLibOutcome::throw(
+            BuiltInExceptionKind::NullReferenceException,
+        ));
+    };
+    let roots = collect_roots(Some(receiver), args);
+    match (method_name, sig.params.as_slice()) {
+        ("get_MaxDegreeOfParallelism", []) => {
+            let (dop, _) = ctx.heap.get_parallel_options(opts_ref)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(dop))))
+        }
+        ("set_MaxDegreeOfParallelism", [ElementType::I4]) => {
+            let value =
+                require_arg(args, 0)?.expect_i32("ParallelOptions.set_MaxDegreeOfParallelism")?;
+            if value == 0 || value < -1 {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentOutOfRangeException,
+                ));
+            }
+            if let HeapObject::ParallelOptions {
+                max_degree_of_parallelism,
+                ..
+            } = ctx.heap.get_mut(opts_ref)?
+            {
+                *max_degree_of_parallelism = value;
+            }
+            Ok(CoreLibOutcome::Returned(None))
+        }
+        ("get_CancellationToken", []) => {
+            let (_, ct) = ctx.heap.get_parallel_options(opts_ref)?;
+            if let Some(ct_ref) = ct {
+                Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(ct_ref))))
+            } else {
+                ctx.maybe_gc(&roots)?;
+                let none_ct = ctx.heap.alloc_cancellation_token(None, false)?;
+                Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
+                    none_ct,
+                ))))
+            }
+        }
+        ("set_CancellationToken", [ElementType::ValueType(_)]) => {
+            let raw = match require_arg(args, 0)? {
+                CoreValue::ByRef(target) => ctx.load_byref(target)?,
+                other => other,
+            };
+            let ct_ref = match raw {
+                CoreValue::Null => None,
+                CoreValue::ObjectRef(r) => Some(r),
+                other => {
+                    return Err(ForgeError::runtime(
+                        509,
+                        format!(
+                            "ParallelOptions.set_CancellationToken expected CancellationToken, found {other}"
+                        ),
+                    ));
+                }
+            };
+            if let HeapObject::ParallelOptions {
+                cancellation_token, ..
+            } = ctx.heap.get_mut(opts_ref)?
+            {
+                *cancellation_token = ct_ref;
+            }
+            Ok(CoreLibOutcome::Returned(None))
+        }
+        _ => Ok(CoreLibOutcome::NotHandled),
+    }
+}
+
+/// Dispatches instance members on `System.Threading.Tasks.ParallelLoopResult`.
+pub(crate) fn dispatch_parallel_loop_result_instance(
+    ctx: &mut CoreLibContext<'_>,
+    method_name: &str,
+    sig: &MethodSig,
+    receiver: CoreValue,
+    args: &[CoreValue],
+) -> Result<CoreLibOutcome> {
+    let raw = match receiver {
+        CoreValue::ByRef(target) => ctx.load_byref(target)?,
+        other => other,
+    };
+    let (is_completed, lowest_break) = match raw {
+        CoreValue::Null => (false, None),
+        CoreValue::ObjectRef(r) => ctx.heap.get_parallel_loop_result(r)?,
+        other => {
+            return Err(ForgeError::runtime(
+                509,
+                format!("expected ParallelLoopResult receiver, found {other}"),
+            ));
+        }
+    };
+    let roots = collect_roots(Some(receiver), args);
+    match (method_name, sig.params.as_slice()) {
+        ("get_IsCompleted", []) => Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(i32::from(
+            is_completed,
+        ))))),
+        ("get_LowestBreakIteration", []) => {
+            ctx.maybe_gc(&roots)?;
+            let r = match lowest_break {
+                Some(v) => {
+                    ctx.heap
+                        .alloc_nullable(TypeId::NULLABLE_OF_T, true, ManagedValue::I64(v))?
+                }
+                None => {
+                    ctx.heap
+                        .alloc_nullable(TypeId::NULLABLE_OF_T, false, ManagedValue::I64(0))?
+                }
+            };
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(r))))
+        }
+        _ => Ok(CoreLibOutcome::NotHandled),
+    }
+}

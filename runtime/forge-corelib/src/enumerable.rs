@@ -72,6 +72,17 @@ pub fn compare_managed_values(
             if let (Ok(t1), Ok(t2)) = (heap.get_timespan(a), heap.get_timespan(b)) {
                 return Ok(t1.cmp(&t2));
             }
+            if let (Ok(d1), Ok(d2)) = (heap.get_dateonly(a), heap.get_dateonly(b)) {
+                return Ok(d1.cmp(&d2));
+            }
+            if let (Ok(t1), Ok(t2)) = (heap.get_timeonly(a), heap.get_timeonly(b)) {
+                return Ok(t1.cmp(&t2));
+            }
+            if let (Ok((u1, _)), Ok((u2, _))) =
+                (heap.get_datetime_offset(a), heap.get_datetime_offset(b))
+            {
+                return Ok(u1.cmp(&u2));
+            }
             if let (Ok(g1), Ok(g2)) = (heap.get_guid(a), heap.get_guid(b)) {
                 return Ok(crate::guid::compare_guid(g1, g2));
             }

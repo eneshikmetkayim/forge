@@ -81,7 +81,14 @@ impl IrType {
             ElementType::R8 => Some(Self::F64),
             ElementType::Object | ElementType::Class(_) => Some(Self::GC_REF),
             ElementType::SzArray(inner)
-                if matches!(**inner, ElementType::I4 | ElementType::R4 | ElementType::R8) =>
+                if matches!(
+                    **inner,
+                    ElementType::I4
+                        | ElementType::I8
+                        | ElementType::U8
+                        | ElementType::R4
+                        | ElementType::R8
+                ) =>
             {
                 Some(Self::GC_REF)
             }

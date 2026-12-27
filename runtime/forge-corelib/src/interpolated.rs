@@ -261,6 +261,16 @@ pub fn format_value_with_spec(
             }
             HeapObject::DateTime { ticks, kind } => Ok(format_datetime(ticks, kind, format)),
             HeapObject::TimeSpan { ticks } => Ok(format_timespan(ticks)),
+            HeapObject::DateOnly { day_number } => Ok(crate::format_dateonly(day_number, format)),
+            HeapObject::TimeOnly { ticks } => Ok(crate::format_timeonly(ticks, format)),
+            HeapObject::DateTimeOffset {
+                utc_ticks,
+                offset_minutes,
+            } => Ok(crate::format_datetime_offset(
+                utc_ticks,
+                offset_minutes,
+                format,
+            )),
             HeapObject::Guid { bytes } => Ok(format_guid(bytes, format).unwrap_or_default()),
             HeapObject::Nullable {
                 type_id,

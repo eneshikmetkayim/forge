@@ -43,6 +43,7 @@
 
 mod bigint;
 mod bitops;
+mod calendar;
 mod collections;
 mod compression;
 mod console;
@@ -95,6 +96,13 @@ use forge_metadata::{ElementType, MetadataToken, MethodSig};
 use forge_threading::{ManagedThreadId, MonitorTable};
 
 pub use bigint::ForgeBigInt;
+pub use calendar::{
+    MAX_DATEONLY_DAY_NUMBER, MAX_TIMEONLY_TICKS, MIN_DATEONLY_DAY_NUMBER, MIN_TIMEONLY_TICKS,
+    date_to_day_number, dateonly_add_months, datetime_offset_from_local, datetime_offset_from_utc,
+    datetime_offset_local_ticks, decompose_day_number, decompose_timeonly_ticks, format_dateonly,
+    format_datetime_offset, format_timeonly, parse_dateonly, parse_datetime_offset, parse_timeonly,
+    time_to_ticks, timeonly_add_ticks, timeonly_is_between, validate_offset_ticks,
+};
 pub use collections::{
     HashSetBulkOp, apply_hash_set_bulk_op, dispatch_concurrent_dict_get_enumerator,
     dispatch_concurrent_dict_keys_or_values, dispatch_concurrent_dict_method,
@@ -802,6 +810,9 @@ pub fn dispatch_newobj(
         ("System", "Range") => index_range::dispatch_range_newobj(ctx, sig, args),
         ("System", "TimeSpan") => datetime::dispatch_timespan_ctor(ctx, sig, args),
         ("System", "DateTime") => datetime::dispatch_datetime_ctor(ctx, sig, args),
+        ("System", "DateOnly") => calendar::dispatch_dateonly_ctor(ctx, sig, args),
+        ("System", "TimeOnly") => calendar::dispatch_timeonly_ctor(ctx, sig, args),
+        ("System", "DateTimeOffset") => calendar::dispatch_datetime_offset_ctor(ctx, sig, args),
         ("System", "Guid") => guid::dispatch_ctor(ctx, sig, args),
         ("System.Runtime.CompilerServices", "DefaultInterpolatedStringHandler") => {
             interpolated::dispatch_ctor(ctx, sig, args)
@@ -821,6 +832,9 @@ pub fn dispatch_newobj(
             task::dispatch_cancellation_token_ctor(ctx, sig, args)
         }
         ("System.Threading.Tasks", "ValueTask") => task::dispatch_value_task_ctor(ctx, sig, args),
+        ("System.Threading.Tasks", "ParallelOptions") => {
+            task::dispatch_parallel_options_ctor(ctx, sig, args)
+        }
         ("System.Numerics", "BigInteger") => bigint::dispatch_ctor(ctx, sig, args),
         ("System.Security.Cryptography", "HMACSHA256") => {
             crypto::dispatch_hmac_sha256_ctor(ctx, sig, args)
@@ -950,6 +964,12 @@ pub fn dispatch_instance_method(
         ("System.Threading.Tasks", "ValueTask") => {
             task::dispatch_value_task_instance(ctx, method_name, sig, receiver)
         }
+        ("System.Threading.Tasks", "ParallelOptions") => {
+            task::dispatch_parallel_options_instance(ctx, method_name, sig, receiver, args)
+        }
+        ("System.Threading.Tasks", "ParallelLoopResult") => {
+            task::dispatch_parallel_loop_result_instance(ctx, method_name, sig, receiver, args)
+        }
         ("System.Runtime.CompilerServices", "TaskAwaiter" | "ValueTaskAwaiter") => {
             dispatch_task_awaiter_instance(ctx, method_name, false, sig, receiver)
         }
@@ -1047,6 +1067,15 @@ pub fn dispatch_instance_method(
         }
         ("System", "DateTime") => {
             datetime::dispatch_datetime_instance(ctx, method_name, sig, receiver, args)
+        }
+        ("System", "DateOnly") => {
+            calendar::dispatch_dateonly_instance(ctx, method_name, sig, receiver, args)
+        }
+        ("System", "TimeOnly") => {
+            calendar::dispatch_timeonly_instance(ctx, method_name, sig, receiver, args)
+        }
+        ("System", "DateTimeOffset") => {
+            calendar::dispatch_datetime_offset_instance(ctx, method_name, sig, receiver, args)
         }
         ("System", "Guid") => guid::dispatch_instance(ctx, method_name, sig, receiver, args),
         ("System.Runtime.CompilerServices", "DefaultInterpolatedStringHandler") => {
@@ -1259,6 +1288,11 @@ pub fn dispatch_static_method(
         ("System", "Range") => index_range::dispatch_range_static(ctx, method_name, sig, args),
         ("System", "TimeSpan") => datetime::dispatch_timespan_static(ctx, method_name, sig, args),
         ("System", "DateTime") => datetime::dispatch_datetime_static(ctx, method_name, sig, args),
+        ("System", "DateOnly") => calendar::dispatch_dateonly_static(ctx, method_name, sig, args),
+        ("System", "TimeOnly") => calendar::dispatch_timeonly_static(ctx, method_name, sig, args),
+        ("System", "DateTimeOffset") => {
+            calendar::dispatch_datetime_offset_static(ctx, method_name, sig, args)
+        }
         ("System", "Guid") => guid::dispatch_static(ctx, method_name, sig, args),
         ("System.Globalization", "CultureInfo")
             if method_name == "get_InvariantCulture" && sig.params.is_empty() =>

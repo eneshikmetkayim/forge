@@ -232,6 +232,12 @@ pub fn default_object_to_string(ctx: &mut CoreLibContext<'_>, receiver: GcRef) -
         },
         HeapObject::DateTime { ticks, kind } => format_datetime(*ticks, *kind, None),
         HeapObject::TimeSpan { ticks } => format_timespan(*ticks),
+        HeapObject::DateOnly { day_number } => crate::format_dateonly(*day_number, None),
+        HeapObject::TimeOnly { ticks } => crate::format_timeonly(*ticks, None),
+        HeapObject::DateTimeOffset {
+            utc_ticks,
+            offset_minutes,
+        } => crate::format_datetime_offset(*utc_ticks, *offset_minutes, None),
         HeapObject::Guid { bytes } => format_guid(*bytes, None).unwrap_or_default(),
         HeapObject::Nullable {
             type_id,
@@ -301,6 +307,12 @@ pub fn default_object_to_string(ctx: &mut CoreLibContext<'_>, receiver: GcRef) -
             .get(*type_id)
             .map_or("System.Object", |d| d.full_name.as_str())
             .to_owned(),
+        HeapObject::ParallelOptions { .. } => {
+            String::from("System.Threading.Tasks.ParallelOptions")
+        }
+        HeapObject::ParallelLoopResult { .. } => {
+            String::from("System.Threading.Tasks.ParallelLoopResult")
+        }
         HeapObject::Array { element_kind, .. } => match element_kind {
             ArrayElementKind::Bool => String::from("System.Boolean[]"),
             ArrayElementKind::I32 => String::from("System.Int32[]"),
@@ -439,7 +451,19 @@ fn managed_values_equal_impl(
                 | (
                     Ok(HeapObject::TimeSpan { ticks: t1 }),
                     Ok(HeapObject::TimeSpan { ticks: t2 }),
+                )
+                | (
+                    Ok(HeapObject::TimeOnly { ticks: t1 }),
+                    Ok(HeapObject::TimeOnly { ticks: t2 }),
+                )
+                | (
+                    Ok(HeapObject::DateTimeOffset { utc_ticks: t1, .. }),
+                    Ok(HeapObject::DateTimeOffset { utc_ticks: t2, .. }),
                 ) => t1 == t2,
+                (
+                    Ok(HeapObject::DateOnly { day_number: d1 }),
+                    Ok(HeapObject::DateOnly { day_number: d2 }),
+                ) => d1 == d2,
                 (Ok(HeapObject::Guid { bytes: b1 }), Ok(HeapObject::Guid { bytes: b2 })) => {
                     b1 == b2
                 }
@@ -616,9 +640,15 @@ fn managed_value_hash_code_depth(
             Ok(HeapObject::BigInteger { sign, limbs }) => {
                 ForgeBigInt::from_parts(*sign, limbs.clone()).hash_code()
             }
-            Ok(HeapObject::DateTime { ticks, .. } | HeapObject::TimeSpan { ticks }) => {
-                (*ticks as i32) ^ ((*ticks >> 32) as i32)
-            }
+            Ok(
+                HeapObject::DateTime { ticks, .. }
+                | HeapObject::TimeSpan { ticks }
+                | HeapObject::TimeOnly { ticks }
+                | HeapObject::DateTimeOffset {
+                    utc_ticks: ticks, ..
+                },
+            ) => (*ticks as i32) ^ ((*ticks >> 32) as i32),
+            Ok(HeapObject::DateOnly { day_number }) => *day_number,
             Ok(HeapObject::Guid { bytes }) => hash_guid(*bytes),
             Ok(HeapObject::Index { value, from_end }) => index_raw_value(*value, *from_end),
             Ok(HeapObject::Range {

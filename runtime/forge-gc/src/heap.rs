@@ -1372,6 +1372,157 @@ impl GcHeap {
         }
     }
 
+    /// Allocates a `System.DateOnly` value on the heap.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_dateonly(&mut self, day_number: i32) -> Result<GcRef> {
+        self.alloc(HeapObject::DateOnly { day_number })
+    }
+
+    /// Reads `day_number` from the `System.DateOnly` referenced by `r`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or not a [`HeapObject::DateOnly`].
+    pub fn get_dateonly(&self, r: GcRef) -> Result<i32> {
+        match self.get(r)? {
+            HeapObject::DateOnly { day_number } => Ok(*day_number),
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a System.DateOnly"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Allocates a `System.TimeOnly` value on the heap.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_timeonly(&mut self, ticks: i64) -> Result<GcRef> {
+        self.alloc(HeapObject::TimeOnly { ticks })
+    }
+
+    /// Reads `ticks` from the `System.TimeOnly` referenced by `r`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or not a [`HeapObject::TimeOnly`].
+    pub fn get_timeonly(&self, r: GcRef) -> Result<i64> {
+        match self.get(r)? {
+            HeapObject::TimeOnly { ticks } => Ok(*ticks),
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a System.TimeOnly"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Allocates a `System.DateTimeOffset` value on the heap.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_datetime_offset(&mut self, utc_ticks: i64, offset_minutes: i16) -> Result<GcRef> {
+        self.alloc(HeapObject::DateTimeOffset {
+            utc_ticks,
+            offset_minutes,
+        })
+    }
+
+    /// Reads `(utc_ticks, offset_minutes)` from the `System.DateTimeOffset` referenced by `r`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or not a [`HeapObject::DateTimeOffset`].
+    pub fn get_datetime_offset(&self, r: GcRef) -> Result<(i64, i16)> {
+        match self.get(r)? {
+            HeapObject::DateTimeOffset {
+                utc_ticks,
+                offset_minutes,
+            } => Ok((*utc_ticks, *offset_minutes)),
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a System.DateTimeOffset"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Allocates a `System.Threading.Tasks.ParallelOptions` instance on the heap.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_parallel_options(
+        &mut self,
+        max_degree_of_parallelism: i32,
+        cancellation_token: Option<GcRef>,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::ParallelOptions {
+            max_degree_of_parallelism,
+            cancellation_token,
+        })
+    }
+
+    /// Reads `(max_degree_of_parallelism, cancellation_token)` from `ParallelOptions`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or not a [`HeapObject::ParallelOptions`].
+    pub fn get_parallel_options(&self, r: GcRef) -> Result<(i32, Option<GcRef>)> {
+        match self.get(r)? {
+            HeapObject::ParallelOptions {
+                max_degree_of_parallelism,
+                cancellation_token,
+            } => Ok((*max_degree_of_parallelism, *cancellation_token)),
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a System.Threading.Tasks.ParallelOptions"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Allocates a `System.Threading.Tasks.ParallelLoopResult` struct value on the heap.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_parallel_loop_result(
+        &mut self,
+        is_completed: bool,
+        lowest_break_iteration: Option<i64>,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::ParallelLoopResult {
+            is_completed,
+            lowest_break_iteration,
+        })
+    }
+
+    /// Reads `(is_completed, lowest_break_iteration)` from `ParallelLoopResult`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or not a [`HeapObject::ParallelLoopResult`].
+    pub fn get_parallel_loop_result(&self, r: GcRef) -> Result<(bool, Option<i64>)> {
+        match self.get(r)? {
+            HeapObject::ParallelLoopResult {
+                is_completed,
+                lowest_break_iteration,
+            } => Ok((*is_completed, *lowest_break_iteration)),
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a System.Threading.Tasks.ParallelLoopResult"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
     /// Allocates a `System.Guid` value on the heap.
     ///
     /// # Errors
@@ -3221,6 +3372,19 @@ impl GcHeap {
     }
 
     /// Returns a safe mutable backing-buffer pointer and element count `(ptr, len)` for a
+    /// live packed `long[]` array (`ArrayElementKind::I64` with [`ArrayStorage::I64`]), or
+    /// `None` if `r` is stale, not an array, or has a different element kind/storage.
+    pub fn array_i64_mut_view(&mut self, r: GcRef) -> Option<(*mut i64, usize)> {
+        match self.get_mut(r).ok()? {
+            HeapObject::Array {
+                element_kind: ArrayElementKind::I64,
+                elements: ArrayStorage::I64(buf),
+            } => Some((buf.as_mut_ptr(), buf.len())),
+            _ => None,
+        }
+    }
+
+    /// Returns a safe mutable backing-buffer pointer and element count `(ptr, len)` for a
     /// live packed `float[]` array (`ArrayElementKind::F32` with [`ArrayStorage::F32`]), or
     /// `None` if `r` is stale, not an array, or has a different element kind/storage.
     pub fn array_f32_bits_mut_view(&mut self, r: GcRef) -> Option<(*mut u32, usize)> {
@@ -3247,8 +3411,8 @@ impl GcHeap {
     }
 
     /// Returns the raw backing-buffer base address and element count `(addr, len)` for a
-    /// live packed primitive array (`I32`, `F32`, or `F64`) matching `expected_kind`, or
-    /// `None` if `r` is stale, not an array, or does not match `expected_kind`.
+    /// live packed primitive array (`I32`, `I64`, `F32`, or `F64`) matching `expected_kind`,
+    /// or `None` if `r` is stale, not an array, or does not match `expected_kind`.
     ///
     /// Because [`GcHeap`] is non-moving mark-sweep and managed arrays have fixed length
     /// (their backing `Vec` buffers are never reallocated or resized), the returned address
@@ -3261,6 +3425,9 @@ impl GcHeap {
         match expected_kind {
             ArrayElementKind::I32 => self
                 .array_i32_mut_view(r)
+                .map(|(ptr, len)| (ptr.addr(), len)),
+            ArrayElementKind::I64 => self
+                .array_i64_mut_view(r)
                 .map(|(ptr, len)| (ptr.addr(), len)),
             ArrayElementKind::F32 => self
                 .array_f32_bits_mut_view(r)
@@ -3467,7 +3634,18 @@ impl GcHeap {
             | HeapObject::JsonNamingPolicy { .. }
             | HeapObject::JsonWriterOptions { .. }
             | HeapObject::Index { .. }
-            | HeapObject::Range { .. } => {}
+            | HeapObject::Range { .. }
+            | HeapObject::DateOnly { .. }
+            | HeapObject::TimeOnly { .. }
+            | HeapObject::DateTimeOffset { .. }
+            | HeapObject::ParallelLoopResult { .. } => {}
+            HeapObject::ParallelOptions {
+                cancellation_token, ..
+            } => {
+                if let Some(ct) = cancellation_token {
+                    out.push(*ct);
+                }
+            }
             HeapObject::Memory { backing, .. } => match backing {
                 SpanBacking::Empty => {}
                 SpanBacking::Array(r) | SpanBacking::String(r) => out.push(*r),
@@ -5036,6 +5214,68 @@ mod tests {
         // Dropping all roots reclaims the entire graph cleanly.
         let final_report = heap.collect(&[])?;
         assert_eq!(final_report.live_after, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn packed_i64_array_storage_and_parallel_options_gc_tracing() -> Result<()> {
+        let mut heap = GcHeap::new(GcPolicy::new().with_collection_threshold(None));
+
+        // 1. Packed ArrayStorage::I64 allocation, mutation, slice views, and raw view stability
+        let arr = heap.alloc_array(ArrayElementKind::I64, 4)?;
+        let expected_vals = [
+            i64::MIN,
+            -0x0123_4567_89AB_CDEF_i64,
+            0x0123_4567_89AB_CDEF_i64,
+            i64::MAX,
+        ];
+        for (i, &v) in expected_vals.iter().enumerate() {
+            heap.set_array_element(arr, i, ManagedValue::I64(v))?;
+        }
+        let packed_match = matches!(
+            heap.get(arr)?,
+            HeapObject::Array {
+                element_kind: ArrayElementKind::I64,
+                elements: ArrayStorage::I64(buf),
+            } if buf.as_slice() == expected_vals
+        );
+        assert!(packed_match, "expected packed ArrayStorage::I64");
+        let (addr_before, len_before) = heap
+            .array_primitive_raw_view(arr, ArrayElementKind::I64)
+            .ok_or_else(|| {
+            ForgeError::runtime(590, "expected raw view for ArrayElementKind::I64")
+        })?;
+        assert_ne!(addr_before, 0);
+        assert_eq!(len_before, 4);
+        assert!(
+            heap.array_primitive_raw_view(arr, ArrayElementKind::F64)
+                .is_none(),
+            "I64 array must not resolve as F64 view"
+        );
+
+        // 2. ParallelOptions traces its CancellationToken -> CancellationTokenSource graph
+        let cts = heap.alloc_cancellation_token_source(false)?;
+        let ct = heap.alloc_cancellation_token(Some(cts), false)?;
+        let opts = heap.alloc_parallel_options(4, Some(ct))?;
+        let dead_date = heap.alloc_dateonly(738_944)?;
+        let dead_time = heap.alloc_timeonly(36_000_000_000)?;
+        let dead_dto = heap.alloc_datetime_offset(0, 180)?;
+        let dead_res = heap.alloc_parallel_loop_result(true, None)?;
+
+        let report = heap.collect(&[arr, opts])?;
+        assert_eq!(report.reclaimed_objects, 4);
+        assert!(heap.get(dead_date).is_err());
+        assert!(heap.get(dead_time).is_err());
+        assert!(heap.get(dead_dto).is_err());
+        assert!(heap.get(dead_res).is_err());
+        assert!(heap.is_live(ct));
+        assert!(heap.is_live(cts));
+
+        // Non-moving GC keeps packed I64 buffer address stable across collection.
+        assert_eq!(
+            heap.array_primitive_raw_view(arr, ArrayElementKind::I64),
+            Some((addr_before, 4))
+        );
         Ok(())
     }
 }
