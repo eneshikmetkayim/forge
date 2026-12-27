@@ -12,7 +12,12 @@
 //!   Windows DWM titlebar appearance.
 //! - [`WindowBuilder`] & [`AppWindow`]: Safe native Windows 11 window backed by our
 //!   custom `Direct2D` + `DirectWrite` renderer (ADR-004).
-//! - [`SystemClipboard`]: Safe Win32 Unicode clipboard helper.
+//! - [`ClipboardService`], [`InMemoryClipboard`], [`WindowsClipboard`], & [`SystemClipboard`]:
+//!   Safe Win32 Unicode clipboard service and deterministic in-memory test double.
+//! - [`MonitorWorkArea`], [`WindowPlacement`], & [`clamp_placement_to_monitors`]:
+//!   Multi-monitor window placement persistence and offscreen clamping.
+//! - [`TrayIconSpec`], [`ToastNotificationSpec`], & [`ShellNotificationService`]:
+//!   Strongly-typed Windows 11 system tray and toast notification contracts.
 //! - [`UiaSnapshot`] & [`UiaControlKind`]: Safe Windows UI Automation snapshot bridge.
 //!
 //! # Examples
@@ -41,7 +46,9 @@ pub mod dpi;
 pub mod file_dialog;
 pub mod jit_mem;
 pub mod paths;
+pub mod placement;
 pub mod probe;
+pub mod shell;
 pub mod surface;
 pub mod theme;
 pub mod window;
@@ -49,7 +56,10 @@ pub mod window;
 pub use accessibility::{
     UiaControlKind, UiaFragmentRecord, UiaSnapshot, uia_clients_are_listening, uia_control_type_id,
 };
-pub use clipboard::SystemClipboard;
+pub use clipboard::{
+    ClipboardService, DEFAULT_MAX_CLIPBOARD_BYTES, InMemoryClipboard, SystemClipboard,
+    WindowsClipboard,
+};
 pub use dpi::{DpiScale, MAX_VALID_DPI, MIN_CLAMPED_DPI, query_system_dpi, try_query_system_dpi};
 pub use file_dialog::{
     FileDialogFilter, FileDialogKind, FileDialogResult, FileDialogService, FileDialogSpec,
@@ -66,7 +76,16 @@ pub use jit_mem::{
     verify_unwind_entry_registered,
 };
 pub use paths::{AppPaths, KnownFolder, PLATFORM_CODE_PATHS};
+pub use placement::{
+    FALLBACK_WORK_AREA_HEIGHT, FALLBACK_WORK_AREA_WIDTH, MonitorWorkArea, PLACEMENT_WIRE_VERSION,
+    PLATFORM_CODE_PLACEMENT, WindowPlacement, clamp_placement_to_monitors,
+};
 pub use probe::{PlatformProbe, WindowsEnvironment, query_system_theme};
+pub use shell::{
+    DismissedToast, InMemoryShellNotificationService, MAX_TOAST_ACTIONS, MAX_TRAY_TOOLTIP_UTF16,
+    PLATFORM_CODE_SHELL, ShellNotificationService, ToastAction, ToastDismissReason,
+    ToastNotificationSpec, ToastScenario, TrayIconSpec, TrayMenuItem,
+};
 pub use surface::{Direct2DSurface, DirectWriteMeasurer, SurfaceBuilder, SurfaceLoopContext};
 pub use theme::SurfaceTheme;
 pub use window::{AppWindow, WindowBuilder};
