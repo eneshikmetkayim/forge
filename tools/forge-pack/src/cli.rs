@@ -7,7 +7,9 @@ use std::path::PathBuf;
 use forge_foundation::{ForgeError, Result};
 use serde::Serialize;
 
-use crate::bundle::{PortableBundleSpec, create_portable_bundle, verify_portable_bundle};
+use crate::bundle::{
+    PortableBundleSpec, create_portable_bundle, extract_portable_bundle, verify_portable_bundle,
+};
 use crate::manifest::{
     DEFAULT_MIN_WINDOWS_11_VERSION, MsixManifestSpec, generate_appx_manifest,
     validate_appx_manifest,
@@ -36,6 +38,19 @@ pub struct VerifyArgs {
     pub bundle: PathBuf,
     /// Path to `SHA256SUMS.txt`.
     pub checksums: PathBuf,
+    /// Emit machine-readable JSON output.
+    pub json: bool,
+}
+
+/// Parsed arguments for `forge-pack extract`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractArgs {
+    /// Path to the portable `.zip` bundle.
+    pub bundle: PathBuf,
+    /// Path to `SHA256SUMS.txt`.
+    pub checksums: PathBuf,
+    /// Destination directory where verified payload files are unpacked.
+    pub output: PathBuf,
     /// Emit machine-readable JSON output.
     pub json: bool,
 }
@@ -74,6 +89,8 @@ pub enum CliCommand {
     Bundle(BundleArgs),
     /// Verify a portable ZIP bundle against `SHA256SUMS.txt`.
     Verify(VerifyArgs),
+    /// Verify and extract a portable ZIP bundle into a target directory.
+    Extract(ExtractArgs),
     /// Generate and validate a Windows 11 `AppxManifest.xml`.
     Manifest(ManifestArgs),
 }
@@ -94,8 +111,11 @@ struct ManifestCliReport {
     publisher: String,
     version: String,
     processor_architecture: String,
+    target_device_family: String,
     min_version: String,
     executable: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    entry_point: Option<String>,
     run_full_trust: bool,
     valid: bool,
 }
@@ -121,10 +141,13 @@ where
         "-V" | "--version" | "version" => Ok(CliCommand::Version),
         "bundle" => parse_bundle_args(&items[1..]),
         "verify" => parse_verify_args(&items[1..]),
+        "extract" => parse_extract_args(&items[1..]),
         "manifest" => parse_manifest_args(&items[1..]),
         other => Err(ForgeError::new(
             ERR_PACK_INVALID_ARGUMENT,
-            format!("unknown subcommand `{other}` (expected `bundle`, `verify`, or `manifest`)"),
+            format!(
+                "unknown subcommand `{other}` (expected `bundle`, `verify`, `extract`, or `manifest`)"
+            ),
         )),
     }
 }
@@ -146,6 +169,7 @@ pub fn execute_command(command: CliCommand) -> Result<CliOutput> {
         }),
         CliCommand::Bundle(args) => execute_bundle(args),
         CliCommand::Verify(args) => execute_verify(&args),
+        CliCommand::Extract(args) => execute_extract(&args),
         CliCommand::Manifest(args) => execute_manifest(args),
     }
 }
@@ -183,6 +207,24 @@ fn execute_verify(args: &VerifyArgs) -> Result<CliOutput> {
         let _ = writeln!(out, "Verified bundle:  {}", report.bundle_path);
         let _ = writeln!(out, "Archive SHA-256:  {}", report.bundle_sha256);
         let _ = writeln!(out, "Entries verified: {}", report.verified_entry_count);
+        out
+    };
+    Ok(CliOutput {
+        stdout,
+        exit_code: 0,
+    })
+}
+
+fn execute_extract(args: &ExtractArgs) -> Result<CliOutput> {
+    let report = extract_portable_bundle(&args.bundle, &args.checksums, &args.output)?;
+    let stdout = if args.json {
+        serialize_json(&report)?
+    } else {
+        let mut out = String::new();
+        let _ = writeln!(out, "Extracted bundle: {}", report.bundle_path);
+        let _ = writeln!(out, "Output directory: {}", report.output_dir);
+        let _ = writeln!(out, "Archive SHA-256:  {}", report.bundle_sha256);
+        let _ = writeln!(out, "Files extracted:  {}", report.extracted_files.len());
         out
     };
     Ok(CliOutput {
@@ -230,8 +272,10 @@ fn execute_manifest(args: ManifestArgs) -> Result<CliOutput> {
         publisher: validated.publisher,
         version: validated.version,
         processor_architecture: validated.processor_architecture,
+        target_device_family: validated.target_device_family,
         min_version: validated.min_version,
         executable: validated.executable,
+        entry_point: validated.entry_point,
         run_full_trust: validated.run_full_trust,
         valid: validated.valid,
     };
@@ -324,6 +368,40 @@ fn parse_verify_args(args: &[String]) -> Result<CliCommand> {
     }))
 }
 
+fn parse_extract_args(args: &[String]) -> Result<CliCommand> {
+    let mut bundle: Option<PathBuf> = None;
+    let mut checksums: Option<PathBuf> = None;
+    let mut output: Option<PathBuf> = None;
+    let mut json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => return Ok(CliCommand::Help),
+            "--bundle" => bundle = Some(PathBuf::from(take_value(args, &mut i, "--bundle")?)),
+            "--checksums" => {
+                checksums = Some(PathBuf::from(take_value(args, &mut i, "--checksums")?));
+            }
+            "--output" => output = Some(PathBuf::from(take_value(args, &mut i, "--output")?)),
+            "--json" => json = true,
+            other => {
+                return Err(ForgeError::new(
+                    ERR_PACK_INVALID_ARGUMENT,
+                    format!("unrecognized flag `{other}` for `forge-pack extract`"),
+                ));
+            }
+        }
+        i += 1;
+    }
+
+    Ok(CliCommand::Extract(ExtractArgs {
+        bundle: require_flag(bundle, "--bundle", "extract")?,
+        checksums: require_flag(checksums, "--checksums", "extract")?,
+        output: require_flag(output, "--output", "extract")?,
+        json,
+    }))
+}
+
 fn parse_manifest_args(args: &[String]) -> Result<CliCommand> {
     let mut name: Option<String> = None;
     let mut publisher: Option<String> = None;
@@ -405,6 +483,7 @@ fn help_text() -> String {
 USAGE:\n\
   forge-pack bundle   --input <dir> --output <dir> --name <pkg> --version <semver> [--json]\n\
   forge-pack verify   --bundle <zip> --checksums <SHA256SUMS.txt> [--json]\n\
+  forge-pack extract  --bundle <zip> --checksums <SHA256SUMS.txt> --output <dir> [--json]\n\
   forge-pack manifest --name <id> --publisher <CN=...> --version <4-part> \\\n\
                       --executable <exe> --display-name <title> --output <AppxManifest.xml> [--json]\n",
     )

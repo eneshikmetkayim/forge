@@ -11,9 +11,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use forge_pack::{
     APPROVED_UNSAFE_CRATES, ERR_PACK_INVALID_MANIFEST, ERR_PACK_VERIFICATION_FAILED,
-    MsixManifestSpec, PortableBundleReport, PortableBundleSpec, VerifyBundleReport,
-    audit_workspace, create_portable_bundle, generate_appx_manifest, validate_appx_manifest,
-    verify_portable_bundle,
+    ExtractBundleReport, MsixManifestSpec, PortableBundleReport, PortableBundleSpec,
+    VerifyBundleReport, audit_workspace, create_portable_bundle, extract_portable_bundle,
+    generate_appx_manifest, parse_sha256sums, validate_appx_manifest, verify_portable_bundle,
 };
 
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(1);
@@ -367,6 +367,357 @@ fn workspace_unsafe_boundary_audit_passes() -> Result<(), Box<dyn std::error::Er
             count > 0,
             "expected audited unsafe sites inside allowlisted crate `{allowed}`"
         );
+    }
+
+    Ok(())
+}
+
+/// Discovers `makeappx.exe` from the standard Windows 11 Kits installation path
+/// (`C:\Program Files (x86)\Windows Kits\10\bin\<version>\x64\makeappx.exe`), preferring
+/// Windows 11 SDK `10.0.26100.0` or the highest installed SDK version.
+fn discover_windows_sdk_makeappx() -> Option<PathBuf> {
+    if !cfg!(windows) {
+        return None;
+    }
+    let preferred =
+        PathBuf::from(r"C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\makeappx.exe");
+    if preferred.is_file() {
+        return Some(preferred);
+    }
+    let kits_bin = Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
+    if let Ok(entries) = fs::read_dir(kits_bin) {
+        let mut candidates: Vec<PathBuf> = entries
+            .filter_map(Result::ok)
+            .map(|entry| entry.path().join("x64").join("makeappx.exe"))
+            .filter(|path| path.is_file())
+            .collect();
+        candidates.sort();
+        if let Some(latest) = candidates.pop() {
+            return Some(latest);
+        }
+    }
+    None
+}
+
+/// Minimal valid 1x1 transparent PNG bytes used for temporary MSIX staging tests.
+const MINIMAL_1X1_PNG: &[u8] = &[
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
+    0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x64, 0xF8, 0xCF, 0xC0,
+    0x0F, 0x00, 0x03, 0x86, 0x01, 0x80, 0x5A, 0x34, 0x7D, 0x6B, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45,
+    0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+];
+
+fn stage_real_binary_payload(
+    staging_dir: &Path,
+    bin_name: &str,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    fs::create_dir_all(staging_dir.join("bin"))?;
+    let original_bin_bytes = fs::read(forge_pack_bin())?;
+    assert!(
+        !original_bin_bytes.is_empty(),
+        "compiled forge-pack executable must be non-empty"
+    );
+    fs::write(staging_dir.join("bin").join(bin_name), &original_bin_bytes)?;
+    fs::write(
+        staging_dir.join("README.txt"),
+        b"FORGE Windows 11 x64 Portable Release Bundle\n",
+    )?;
+    fs::write(
+        staging_dir.join("LICENSE.txt"),
+        b"Dual MIT / Apache-2.0 License\n",
+    )?;
+    let manifest_xml = generate_appx_manifest(&MsixManifestSpec::new_windows11_x64(
+        "Forge.Pack.Portable",
+        "CN=FORGE Project",
+        "0.1.0.0",
+        "bin\\forge-pack.exe",
+        "FORGE Packager",
+    ))?;
+    fs::write(
+        staging_dir.join("AppxManifest.xml"),
+        manifest_xml.as_bytes(),
+    )?;
+    Ok(original_bin_bytes)
+}
+
+fn assert_single_byte_tamper_blocks_verify_and_extract(
+    bundle_report: &PortableBundleReport,
+    dist_dir: &Path,
+    tampered_extract_dir: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut tampered_bytes = fs::read(&bundle_report.bundle_path)?;
+    let flip_index = tampered_bytes.len() / 3;
+    tampered_bytes[flip_index] ^= 0x01;
+    let tampered_zip_path = dist_dir.join("forge-win11-x64-0.1.0-tampered.zip");
+    fs::write(&tampered_zip_path, &tampered_bytes)?;
+
+    let checksums_path = Path::new(&bundle_report.checksums_path);
+    let verify_err = verify_portable_bundle(&tampered_zip_path, checksums_path).err();
+    assert!(verify_err.is_some());
+    if let Some(err) = verify_err {
+        assert_eq!(err.code(), ERR_PACK_VERIFICATION_FAILED);
+    }
+
+    let extract_err =
+        extract_portable_bundle(&tampered_zip_path, checksums_path, tampered_extract_dir).err();
+    assert!(extract_err.is_some());
+    if let Some(err) = extract_err {
+        assert_eq!(err.code(), ERR_PACK_VERIFICATION_FAILED);
+    }
+    assert!(
+        !tampered_extract_dir.exists(),
+        "failed verification must not create or populate extraction directory"
+    );
+    Ok(())
+}
+
+fn assert_unpacked_binary_executes_cleanly(
+    installed_bin: &Path,
+    install_dir: &Path,
+    bundle_report: &PortableBundleReport,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let version_out = Command::new(installed_bin)
+        .current_dir(install_dir)
+        .arg("--version")
+        .output()?;
+    assert!(
+        version_out.status.success(),
+        "unpacked binary --version failed: {}",
+        String::from_utf8_lossy(&version_out.stderr)
+    );
+    let version_stdout = String::from_utf8_lossy(&version_out.stdout);
+    assert!(
+        version_stdout.contains("forge-pack"),
+        "unexpected unpacked --version stdout: {version_stdout}"
+    );
+
+    let self_verify_out = Command::new(installed_bin)
+        .current_dir(install_dir)
+        .args([
+            "verify",
+            "--bundle",
+            &bundle_report.bundle_path,
+            "--checksums",
+            &bundle_report.checksums_path,
+            "--json",
+        ])
+        .output()?;
+    assert!(
+        self_verify_out.status.success(),
+        "unpacked binary verify failed: {}",
+        String::from_utf8_lossy(&self_verify_out.stderr)
+    );
+    let self_verify_report: VerifyBundleReport = serde_json::from_slice(&self_verify_out.stdout)?;
+    assert!(self_verify_report.verified);
+    assert_eq!(self_verify_report.verified_entry_count, 4);
+    assert_eq!(
+        self_verify_report.bundle_sha256,
+        bundle_report.bundle_sha256
+    );
+    Ok(())
+}
+
+#[test]
+fn e2e_portable_bundle_real_binary_install_and_execute_outside_target()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp = TempDirGuard::new("e2e-real-bin")?;
+    let staging_dir = temp.path().join("staging");
+    let dist_dir = temp.path().join("dist");
+    let install_dir = temp.path().join("installed");
+    let tampered_extract_dir = temp.path().join("tampered-extract");
+
+    let bin_name = if cfg!(windows) {
+        "forge-pack.exe"
+    } else {
+        "forge-pack"
+    };
+    let original_bin_bytes = stage_real_binary_payload(&staging_dir, bin_name)?;
+
+    let bundle_cmd = Command::new(forge_pack_bin())
+        .args([
+            "bundle",
+            "--input",
+            &staging_dir.display().to_string(),
+            "--output",
+            &dist_dir.display().to_string(),
+            "--name",
+            "forge-win11-x64",
+            "--version",
+            "0.1.0",
+            "--json",
+        ])
+        .output()?;
+    assert!(
+        bundle_cmd.status.success(),
+        "bundle failed: {}",
+        String::from_utf8_lossy(&bundle_cmd.stderr)
+    );
+    let bundle_report: PortableBundleReport = serde_json::from_slice(&bundle_cmd.stdout)?;
+    assert_eq!(bundle_report.bundle_filename, "forge-win11-x64-0.1.0.zip");
+    assert_eq!(bundle_report.entries.len(), 4);
+
+    let sums_text = fs::read_to_string(&bundle_report.checksums_path)?;
+    let parsed_sums = parse_sha256sums(&sums_text)?;
+    assert_eq!(parsed_sums.archive_filename, "forge-win11-x64-0.1.0.zip");
+    assert_eq!(parsed_sums.archive_sha256, bundle_report.bundle_sha256);
+    let expected_rel_bin = format!("bin/{bin_name}");
+    for expected_path in [
+        "AppxManifest.xml",
+        "LICENSE.txt",
+        "README.txt",
+        expected_rel_bin.as_str(),
+    ] {
+        assert!(
+            parsed_sums.entries.contains_key(expected_path),
+            "SHA256SUMS.txt missing expected payload entry `{expected_path}`"
+        );
+    }
+
+    assert_single_byte_tamper_blocks_verify_and_extract(
+        &bundle_report,
+        &dist_dir,
+        &tampered_extract_dir,
+    )?;
+
+    let extract_cmd = Command::new(forge_pack_bin())
+        .args([
+            "extract",
+            "--bundle",
+            &bundle_report.bundle_path,
+            "--checksums",
+            &bundle_report.checksums_path,
+            "--output",
+            &install_dir.display().to_string(),
+            "--json",
+        ])
+        .output()?;
+    assert!(
+        extract_cmd.status.success(),
+        "extract failed: {}",
+        String::from_utf8_lossy(&extract_cmd.stderr)
+    );
+    let extract_report: ExtractBundleReport = serde_json::from_slice(&extract_cmd.stdout)?;
+    assert!(extract_report.verified);
+    assert_eq!(extract_report.extracted_files.len(), 4);
+    assert_eq!(extract_report.bundle_sha256, bundle_report.bundle_sha256);
+
+    let installed_bin = install_dir.join("bin").join(bin_name);
+    assert!(installed_bin.is_file());
+    assert_eq!(fs::read(&installed_bin)?, original_bin_bytes);
+
+    assert_unpacked_binary_executes_cleanly(&installed_bin, &install_dir, &bundle_report)?;
+    Ok(())
+}
+
+fn verify_makeappx_pack_round_trip(
+    makeappx_path: &Path,
+    manifest_xml: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let temp = TempDirGuard::new("makeappx-pack")?;
+    let msix_staging = temp.path().join("msix-staging");
+    fs::create_dir_all(msix_staging.join("Assets"))?;
+    fs::create_dir_all(msix_staging.join("bin"))?;
+
+    fs::write(
+        msix_staging.join("AppxManifest.xml"),
+        manifest_xml.as_bytes(),
+    )?;
+    for asset in [
+        "StoreLogo.png",
+        "Square150x150Logo.png",
+        "Square44x44Logo.png",
+    ] {
+        fs::write(msix_staging.join("Assets").join(asset), MINIMAL_1X1_PNG)?;
+    }
+    fs::copy(
+        forge_pack_bin(),
+        msix_staging.join("bin").join("forge-pack.exe"),
+    )?;
+
+    let out_msix = temp.path().join("forge-runtime-win11.msix");
+    let pack_out = Command::new(makeappx_path)
+        .args([
+            "pack",
+            "/d",
+            &msix_staging.display().to_string(),
+            "/p",
+            &out_msix.display().to_string(),
+            "/o",
+        ])
+        .output()?;
+    assert!(
+        pack_out.status.success(),
+        "MakeAppx.exe ({}) pack failed:\nstdout: {}\nstderr: {}",
+        makeappx_path.display(),
+        String::from_utf8_lossy(&pack_out.stdout),
+        String::from_utf8_lossy(&pack_out.stderr),
+    );
+
+    let msix_bytes = fs::read(&out_msix)?;
+    assert!(
+        msix_bytes.len() > 1024,
+        "generated .msix must contain packed executable and manifest"
+    );
+    assert_eq!(
+        &msix_bytes[..4],
+        b"PK\x03\x04",
+        "generated .msix must begin with PKZIP local file header magic"
+    );
+    Ok(())
+}
+
+#[test]
+fn e2e_appx_manifest_schema_well_formedness_and_optional_makeappx_pack()
+-> Result<(), Box<dyn std::error::Error>> {
+    let spec = MsixManifestSpec::new_windows11_x64(
+        "Forge.Runtime.Win11",
+        "CN=FORGE Project, O=FORGE Contributors",
+        "0.1.0.0",
+        "bin\\forge-pack.exe",
+        "FORGE Windows 11 SDK",
+    );
+    let xml = generate_appx_manifest(&spec)?;
+
+    assert!(xml.contains("\n  <Identity "));
+    assert!(xml.contains("\n  <Properties>\n    <DisplayName>"));
+    assert!(xml.contains("\n  <Dependencies>\n    <TargetDeviceFamily "));
+    assert!(xml.contains("\n  <Applications>\n    <Application "));
+    assert!(xml.contains("EntryPoint=\"Windows.FullTrustApplication\""));
+
+    let report = validate_appx_manifest(&xml)?;
+    assert!(report.valid);
+    assert_eq!(report.name, "Forge.Runtime.Win11");
+    assert_eq!(report.publisher, "CN=FORGE Project, O=FORGE Contributors");
+    assert_eq!(report.version, "0.1.0.0");
+    assert_eq!(report.processor_architecture, "x64");
+    assert_eq!(report.target_device_family, "Windows.Desktop");
+    assert_eq!(report.min_version, "10.0.22000.0");
+    assert_eq!(report.executable, "bin\\forge-pack.exe");
+    assert_eq!(
+        report.entry_point.as_deref(),
+        Some("Windows.FullTrustApplication")
+    );
+    assert!(report.run_full_trust);
+
+    for invalid_xml in [
+        xml.replace(" EntryPoint=\"Windows.FullTrustApplication\"", ""),
+        xml.replace("Name=\"Windows.Desktop\"", "Name=\"Windows.Universal\""),
+        xml.replace("</Properties>", "</Dependencies>"),
+        xml.replacen("</Applications>", "", 1),
+    ] {
+        let err = validate_appx_manifest(&invalid_xml).err();
+        assert!(
+            err.is_some(),
+            "expected invalid manifest XML to be rejected"
+        );
+        if let Some(e) = err {
+            assert_eq!(e.code(), ERR_PACK_INVALID_MANIFEST);
+        }
+    }
+
+    if let Some(makeappx_path) = discover_windows_sdk_makeappx() {
+        verify_makeappx_pack_round_trip(&makeappx_path, &xml)?;
     }
 
     Ok(())
