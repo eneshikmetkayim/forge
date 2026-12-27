@@ -144,9 +144,36 @@ pub fn default_object_to_string(ctx: &mut CoreLibContext<'_>, receiver: GcRef) -
         | HeapObject::ImmutableListBuilder { type_id, .. }
         | HeapObject::ImmutableDictionary { type_id, .. }
         | HeapObject::ImmutableDictionaryBuilder { type_id, .. }
+        | HeapObject::Comparer { type_id, .. }
+        | HeapObject::SortedDictionary { type_id, .. }
+        | HeapObject::SortedSet { type_id, .. }
+        | HeapObject::LinkedList { type_id, .. }
+        | HeapObject::LinkedListNode { type_id, .. }
         | HeapObject::Task { type_id, .. }
         | HeapObject::Enumerator { type_id, .. }
         | HeapObject::LinqSequence { type_id, .. } => ctx.types.get(*type_id)?.full_name.clone(),
+        HeapObject::ZipArchive { .. } => String::from("System.IO.Compression.ZipArchive"),
+        HeapObject::ZipEntryStream { .. } => String::from("System.IO.Compression.ZipEntryStream"),
+        HeapObject::Lazy {
+            type_id,
+            state,
+            value,
+            ..
+        } => {
+            if *state == forge_gc::LazyState::Created {
+                let val = *value;
+                let elem_ty = ctx
+                    .types
+                    .get(*type_id)?
+                    .generic_type_args
+                    .first()
+                    .cloned()
+                    .unwrap_or(ElementType::Object);
+                format_nullable_inner(ctx, &elem_ty, val)?
+            } else {
+                String::from("Value is not created.")
+            }
+        }
         HeapObject::Encoding { kind } => match kind {
             forge_gc::EncodingKind::Utf8 => String::from("System.Text.UTF8Encoding"),
             forge_gc::EncodingKind::Ascii => String::from("System.Text.ASCIIEncoding"),
@@ -258,7 +285,8 @@ pub fn default_object_to_string(ctx: &mut CoreLibContext<'_>, receiver: GcRef) -
                 String::new()
             }
         }
-        HeapObject::RuntimeType { full_name, .. } => full_name.clone(),
+        HeapObject::RuntimeType { full_name, .. }
+        | HeapObject::ZipArchiveEntry { full_name, .. } => full_name.clone(),
         HeapObject::RuntimeAssembly { name, .. } | HeapObject::AssemblyName { name } => {
             name.clone()
         }

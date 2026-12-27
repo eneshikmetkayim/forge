@@ -10,8 +10,9 @@
 use core::cmp::Ordering;
 
 use forge_corelib::{
-    ForgeDecimal, HashSetBulkOp, apply_hash_set_bulk_op, compare_managed_values,
-    managed_values_equal, managed_values_equal_with_comparer,
+    ForgeDecimal, HashSetBulkOp, SortedSetBulkOp, apply_hash_set_bulk_op, apply_sorted_set_bulk_op,
+    compare_managed_values, linked_list_append_value, managed_values_equal,
+    managed_values_equal_with_comparer, populate_sorted_set_builtin,
 };
 use forge_eh::BuiltInExceptionKind;
 use forge_foundation::{ForgeError, Result};
@@ -107,6 +108,43 @@ pub enum TerminalState {
         /// Element type `T`.
         elem_type: ElementType,
         /// Materialized items from `other`.
+        items: Vec<ManagedValue>,
+    },
+    /// `new SortedSet<T>(IEnumerable<T>[, IComparer<T>])`.
+    ToSortedSet {
+        /// Closed `SortedSet<T>` runtime [`TypeId`].
+        set_type_id: TypeId,
+        /// Element type `T`.
+        elem_type: ElementType,
+        /// Element kind for `HeapObject::SortedSet`.
+        elem_kind: ArrayElementKind,
+        /// Optional `IComparer<T>` handle.
+        comparer: Option<GcRef>,
+        /// Accumulated items.
+        items: Vec<ManagedValue>,
+    },
+    /// `SortedSet<T>.UnionWith` / `IntersectWith` / `ExceptWith` / `IsSubsetOf` / `SetEquals` / etc.
+    SortedSetOp {
+        /// Target `SortedSet<T>` receiver handle.
+        set_ref: GcRef,
+        /// Bulk set-algebra operation.
+        op: SortedSetBulkOp,
+        /// Element type `T`.
+        elem_type: ElementType,
+        /// Materialized items from `other`.
+        items: Vec<ManagedValue>,
+    },
+    /// `new LinkedList<T>(IEnumerable<T>)`.
+    ToLinkedList {
+        /// Closed `LinkedList<T>` runtime [`TypeId`].
+        list_type_id: TypeId,
+        /// Closed `LinkedListNode<T>` runtime [`TypeId`].
+        node_type_id: TypeId,
+        /// Element type `T`.
+        elem_type: ElementType,
+        /// Element kind for `HeapObject::LinkedList`.
+        elem_kind: ArrayElementKind,
+        /// Accumulated items.
         items: Vec<ManagedValue>,
     },
     /// `string.Join<T>(separator, IEnumerable<T>)`.
@@ -311,6 +349,7 @@ impl TerminalState {
             | Self::ToImmutableList { items, .. }
             | Self::ToQueue { items, .. }
             | Self::ToStack { items, .. }
+            | Self::ToLinkedList { items, .. }
             | Self::StringJoin { items, .. } => {
                 for v in items {
                     if let ManagedValue::Object(r) = v {
@@ -355,6 +394,9 @@ impl TerminalState {
             }
             Self::ToHashSet {
                 comparer, items, ..
+            }
+            | Self::ToSortedSet {
+                comparer, items, ..
             } => {
                 if let Some(cmp) = comparer {
                     out.push(*cmp);
@@ -365,7 +407,7 @@ impl TerminalState {
                     }
                 }
             }
-            Self::HashSetOp { set_ref, items, .. } => {
+            Self::HashSetOp { set_ref, items, .. } | Self::SortedSetOp { set_ref, items, .. } => {
                 out.push(*set_ref);
                 for v in items {
                     if let ManagedValue::Object(r) = v {
@@ -1125,6 +1167,7 @@ fn start_get_enumerator_step(
         HeapObject::Array { .. }
         | HeapObject::List { .. }
         | HeapObject::HashSet { .. }
+        | HeapObject::SortedSet { .. }
         | HeapObject::Queue { .. }
         | HeapObject::Stack { .. }
         | HeapObject::ImmutableArray { .. }
@@ -1145,7 +1188,21 @@ fn start_get_enumerator_step(
                 Value::ObjectRef(enum_ref),
             ))));
         }
+        HeapObject::LinkedList { head, .. } => {
+            let first_node = *head;
+            let enum_ref = host.heap_mut().alloc_enumerator(
+                TypeId::LINQ_ENUMERATOR,
+                EnumeratorKind::LinkedList {
+                    next_node: first_node,
+                    current: ManagedValue::Null,
+                },
+            )?;
+            return Ok(StepProgress::Signal(LinqSignal::CallReturn(Some(
+                Value::ObjectRef(enum_ref),
+            ))));
+        }
         HeapObject::Dictionary { type_id, .. }
+        | HeapObject::SortedDictionary { type_id, .. }
         | HeapObject::ImmutableDictionary { type_id, .. }
         | HeapObject::ImmutableDictionaryBuilder { type_id, .. } => {
             let dict_ty = *type_id;
@@ -1416,6 +1473,7 @@ fn start_pull_next_step(
             let next_item = match host.heap().get(source)? {
                 HeapObject::List { items, .. }
                 | HeapObject::HashSet { items, .. }
+                | HeapObject::SortedSet { items, .. }
                 | HeapObject::ImmutableArrayBuilder { items, .. }
                 | HeapObject::ImmutableList { items, .. }
                 | HeapObject::ImmutableListBuilder { items, .. } => items.get(index).copied(),
@@ -1489,6 +1547,7 @@ fn start_pull_next_step(
         } => {
             let entry = match host.heap().get(dict)? {
                 HeapObject::Dictionary { entries, .. }
+                | HeapObject::SortedDictionary { entries, .. }
                 | HeapObject::ImmutableDictionary { entries, .. }
                 | HeapObject::ImmutableDictionaryBuilder { entries, .. } => {
                     entries.get(index).copied()
@@ -1520,6 +1579,7 @@ fn start_pull_next_step(
         } => {
             let entry = match host.heap().get(dict)? {
                 HeapObject::Dictionary { entries, .. }
+                | HeapObject::SortedDictionary { entries, .. }
                 | HeapObject::ImmutableDictionary { entries, .. }
                 | HeapObject::ImmutableDictionaryBuilder { entries, .. } => {
                     entries.get(index).copied()
@@ -1644,6 +1704,33 @@ fn start_pull_next_step(
                     *current = mv;
                 }
                 Ok(StepProgress::Signal(LinqSignal::NextItem(Some(mv))))
+            } else {
+                Ok(StepProgress::Signal(LinqSignal::NextItem(None)))
+            }
+        }
+        EnumeratorKind::LinkedList { next_node, .. } => {
+            if let Some(node_ref) = next_node {
+                let (val, next_after) = match host.heap().get(node_ref)? {
+                    HeapObject::LinkedListNode { value, next, .. } => (*value, *next),
+                    other => {
+                        return Err(ForgeError::runtime(
+                            506,
+                            format!(
+                                "LinkedList enumerator expected LinkedListNode, found {}",
+                                other.runtime_type_id()
+                            ),
+                        ));
+                    }
+                };
+                if let EnumeratorKind::LinkedList {
+                    next_node: cur_next,
+                    current,
+                } = host.heap_mut().enumerator_mut(enum_ref)?.1
+                {
+                    *cur_next = next_after;
+                    *current = val;
+                }
+                Ok(StepProgress::Signal(LinqSignal::NextItem(Some(val))))
             } else {
                 Ok(StepProgress::Signal(LinqSignal::NextItem(None)))
             }
@@ -3195,6 +3282,15 @@ fn handle_terminal_item(
         | TerminalState::HashSetOp {
             elem_type, items, ..
         }
+        | TerminalState::ToSortedSet {
+            elem_type, items, ..
+        }
+        | TerminalState::SortedSetOp {
+            elem_type, items, ..
+        }
+        | TerminalState::ToLinkedList {
+            elem_type, items, ..
+        }
         | TerminalState::StringJoin {
             elem_type, items, ..
         } => {
@@ -3817,6 +3913,49 @@ fn finish_terminal_on_end(
             let res = apply_hash_set_bulk_op(heap, types, set_ref, op, &items)?;
             let ret = res.map(|b| Value::I32(i32::from(b)));
             Ok(dispose_and_return(task, enum_ref, ret))
+        }
+        TerminalState::ToSortedSet {
+            set_type_id,
+            elem_kind,
+            comparer,
+            items,
+            ..
+        } => {
+            let set_ref = host
+                .heap_mut()
+                .alloc_sorted_set(set_type_id, elem_kind, comparer)?;
+            populate_sorted_set_builtin(host.heap_mut(), set_ref, &items)?;
+            Ok(dispose_and_return(
+                task,
+                enum_ref,
+                Some(Value::ObjectRef(set_ref)),
+            ))
+        }
+        TerminalState::SortedSetOp {
+            set_ref, op, items, ..
+        } => {
+            let res = apply_sorted_set_bulk_op(host.heap_mut(), set_ref, op, &items)?;
+            let ret = res.map(|b| Value::I32(i32::from(b)));
+            Ok(dispose_and_return(task, enum_ref, ret))
+        }
+        TerminalState::ToLinkedList {
+            list_type_id,
+            node_type_id,
+            elem_kind,
+            items,
+            ..
+        } => {
+            let list_ref =
+                host.heap_mut()
+                    .alloc_linked_list(list_type_id, node_type_id, elem_kind)?;
+            for item in items {
+                let _ = linked_list_append_value(host.heap_mut(), list_ref, item)?;
+            }
+            Ok(dispose_and_return(
+                task,
+                enum_ref,
+                Some(Value::ObjectRef(list_ref)),
+            ))
         }
         TerminalState::StringJoin {
             separator,

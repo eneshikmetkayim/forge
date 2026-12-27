@@ -73,6 +73,7 @@ mod nullable;
 mod object;
 mod reflection;
 mod regex;
+mod sorted_collections;
 mod span;
 mod stopwatch;
 mod streams;
@@ -82,6 +83,7 @@ mod string_comparer;
 mod task;
 mod uri;
 mod xml;
+mod zip;
 
 #[cfg(test)]
 mod tests;
@@ -161,6 +163,14 @@ pub use object::{
 pub use reflection::{
     dispatch_reflection_instance, dispatch_reflection_static, runtime_type_for_id,
 };
+pub use sorted_collections::{
+    SortedSetBulkOp, apply_sorted_set_bulk_op, compare_managed_values_with_comparer,
+    dispatch_comparer_instance, dispatch_comparer_static, dispatch_linked_list_get_enumerator,
+    dispatch_linked_list_method, dispatch_linked_list_newobj, dispatch_linked_list_node_method,
+    dispatch_linked_list_node_newobj, dispatch_sorted_dict_method, dispatch_sorted_dict_newobj,
+    dispatch_sorted_set_method, dispatch_sorted_set_newobj, is_builtin_comparer,
+    linked_list_append_value, populate_sorted_set_builtin,
+};
 pub use span::{
     dispatch_memory_extensions_generic, dispatch_memory_extensions_static,
     dispatch_span_enumerator_instance, dispatch_span_instance, dispatch_span_newobj,
@@ -181,6 +191,10 @@ pub use task::{
     inspect_cancellation_token,
 };
 pub use uri::{ParsedUri, escape_data_string, parse_uri, unescape_data_string};
+pub use zip::{
+    ParsedZipEntry, ZipWriteEntry, decompress_zip_entry, dispose_zip_archive,
+    encode_zip_entry_payload, parse_zip_archive, serialize_zip_archive,
+};
 
 /// Platform-native line terminator matching `.NET 10 LTS` (`System.Environment.NewLine`):
 /// `"\r\n"` on Windows and `"\n"` on Unix-like platforms.
@@ -854,6 +868,7 @@ pub fn dispatch_newobj(
             sig,
             args,
         ),
+        ("System.IO.Compression", "ZipArchive") => zip::dispatch_zip_archive_ctor(ctx, sig, args),
         ("System.Xml.Linq", "XAttribute") => xml::dispatch_xattribute_ctor(ctx, sig, args),
         ("System.Xml.Linq", "XElement") => xml::dispatch_xelement_ctor(ctx, sig, args),
         ("System.Xml.Linq", "XDocument") => xml::dispatch_xdocument_ctor(ctx, sig, args),
@@ -1000,6 +1015,7 @@ pub fn dispatch_instance_method(
                             | forge_gc::HeapObject::FileStream { .. }
                             | forge_gc::HeapObject::NetworkStream { .. }
                             | forge_gc::HeapObject::CompressionStream { .. }
+                            | forge_gc::HeapObject::ZipEntryStream { .. }
                             | forge_gc::HeapObject::BinaryWriter { .. }
                             | forge_gc::HeapObject::BinaryReader { .. }
                             | forge_gc::HeapObject::StreamWriter { .. }
@@ -1007,6 +1023,11 @@ pub fn dispatch_instance_method(
                     ) =>
                 {
                     dispose_managed_stream_object(ctx, r)
+                }
+                CoreValue::ObjectRef(r)
+                    if matches!(ctx.heap.get(r)?, forge_gc::HeapObject::ZipArchive { .. }) =>
+                {
+                    dispose_zip_archive(ctx, r)
                 }
                 CoreValue::ObjectRef(r)
                     if matches!(ctx.heap.get(r)?, forge_gc::HeapObject::JsonDocument { .. }) =>
@@ -1086,8 +1107,14 @@ pub fn dispatch_instance_method(
         }
         ("System.IO", "MemoryStream" | "FileStream" | "Stream")
         | ("System.Net.Sockets", "NetworkStream")
-        | ("System.IO.Compression", "GZipStream" | "DeflateStream") => {
+        | ("System.IO.Compression", "GZipStream" | "DeflateStream" | "ZipEntryStream") => {
             streams::dispatch_memory_stream_instance(ctx, method_name, sig, receiver, args)
+        }
+        ("System.IO.Compression", "ZipArchive") => {
+            zip::dispatch_zip_archive_instance(ctx, method_name, sig, receiver, args)
+        }
+        ("System.IO.Compression", "ZipArchiveEntry") => {
+            zip::dispatch_zip_archive_entry_instance(ctx, method_name, sig, receiver, args)
         }
         ("System.IO", "BinaryWriter") => {
             streams::dispatch_binary_writer_instance(ctx, method_name, sig, receiver, args)
@@ -1311,6 +1338,9 @@ pub fn dispatch_static_method(
         ("System.IO", "Path") => io::dispatch_path_static(ctx, method_name, sig, args),
         ("System.IO", "File") => io::dispatch_file_static(ctx, method_name, sig, args),
         ("System.IO", "Directory") => io::dispatch_directory_static(ctx, method_name, sig, args),
+        ("System.IO.Compression", "ZipFile") => {
+            zip::dispatch_zip_file_static(ctx, method_name, sig, args)
+        }
         ("System.Threading.Tasks", "Task" | "ValueTask") => {
             task::dispatch_task_static(ctx, method_name, sig, args)
         }

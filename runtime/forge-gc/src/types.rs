@@ -496,8 +496,48 @@ impl TypeId {
     pub const PARALLEL_OPTIONS: Self = Self(242);
     /// Built-in runtime type identifier for `System.Threading.Tasks.ParallelLoopResult`.
     pub const PARALLEL_LOOP_RESULT: Self = Self(243);
+    /// Built-in runtime type identifier for `System.IO.Compression.ZipArchive`.
+    pub const ZIP_ARCHIVE: Self = Self(244);
+    /// Built-in runtime type identifier for `System.IO.Compression.ZipArchiveEntry`.
+    pub const ZIP_ARCHIVE_ENTRY: Self = Self(245);
+    /// Built-in runtime type identifier for `System.IO.Compression.ZipArchiveMode`.
+    pub const ZIP_ARCHIVE_MODE: Self = Self(246);
+    /// Built-in runtime type identifier for static class `System.IO.Compression.ZipFile`.
+    pub const ZIP_FILE: Self = Self(247);
+    /// Built-in runtime type identifier for internal `System.IO.Stream` returned by `ZipArchiveEntry.Open()`.
+    pub const ZIP_ENTRY_STREAM: Self = Self(248);
+    /// Built-in runtime type identifier for open generic `System.Collections.Generic.IComparer<T>`.
+    pub const ICOMPARER_OF_T: Self = Self(249);
+    /// Built-in runtime type identifier for open generic `System.Collections.Generic.Comparer<T>`.
+    pub const COMPARER_OF_T: Self = Self(250);
+    /// Built-in runtime type identifier for open generic `System.Collections.Generic.SortedDictionary<TKey, TValue>`.
+    pub const SORTED_DICTIONARY: Self = Self(251);
+    /// Built-in runtime type identifier for open generic `System.Collections.Generic.SortedDictionary<K, V>.Enumerator`.
+    pub const SORTED_DICTIONARY_ENUMERATOR: Self = Self(252);
+    /// Built-in runtime type identifier for open generic `System.Collections.Generic.SortedDictionary<K, V>.KeyCollection`.
+    pub const SORTED_DICTIONARY_KEY_COLLECTION: Self = Self(253);
+    /// Built-in runtime type identifier for open generic `System.Collections.Generic.SortedDictionary<K, V>.KeyCollection.Enumerator`.
+    pub const SORTED_DICTIONARY_KEY_COLLECTION_ENUMERATOR: Self = Self(254);
+    /// Built-in runtime type identifier for open generic `System.Collections.Generic.SortedDictionary<K, V>.ValueCollection`.
+    pub const SORTED_DICTIONARY_VALUE_COLLECTION: Self = Self(255);
+    /// Built-in runtime type identifier for open generic `System.Collections.Generic.SortedDictionary<K, V>.ValueCollection.Enumerator`.
+    pub const SORTED_DICTIONARY_VALUE_COLLECTION_ENUMERATOR: Self = Self(256);
+    /// Built-in runtime type identifier for open generic `System.Collections.Generic.SortedSet<T>`.
+    pub const SORTED_SET: Self = Self(257);
+    /// Built-in runtime type identifier for open generic `System.Collections.Generic.SortedSet<T>.Enumerator`.
+    pub const SORTED_SET_ENUMERATOR: Self = Self(258);
+    /// Built-in runtime type identifier for open generic `System.Collections.Generic.LinkedList<T>`.
+    pub const LINKED_LIST: Self = Self(259);
+    /// Built-in runtime type identifier for open generic `System.Collections.Generic.LinkedListNode<T>`.
+    pub const LINKED_LIST_NODE: Self = Self(260);
+    /// Built-in runtime type identifier for open generic `System.Collections.Generic.LinkedList<T>.Enumerator`.
+    pub const LINKED_LIST_ENUMERATOR: Self = Self(261);
+    /// Built-in runtime type identifier for open generic `System.Lazy<T>`.
+    pub const LAZY_OF_T: Self = Self(262);
+    /// Built-in runtime type identifier for `System.Threading.LazyThreadSafetyMode`.
+    pub const LAZY_THREAD_SAFETY_MODE: Self = Self(263);
     /// First runtime type identifier allocated for user-defined assembly `TypeDef` rows.
-    pub const FIRST_USER_TYPE_ID: u32 = 244;
+    pub const FIRST_USER_TYPE_ID: u32 = 264;
 
     /// Constructs a [`TypeId`] from a raw non-zero numeric identifier.
     pub const fn from_raw(raw: u32) -> Self {
@@ -870,6 +910,30 @@ pub enum CompressionModeKind {
     Compress,
 }
 
+/// Access mode for `System.IO.Compression.ZipArchive` (`System.IO.Compression.ZipArchiveMode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ZipArchiveModeKind {
+    /// `ZipArchiveMode.Read` (`0`).
+    Read,
+    /// `ZipArchiveMode.Create` (`1`).
+    Create,
+    /// `ZipArchiveMode.Update` (`2`).
+    Update,
+}
+
+/// Lifecycle state of a managed `System.Lazy<T>` instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LazyState {
+    /// Value has not been created yet.
+    Uninitialized,
+    /// A thread is currently executing the value factory or default constructor.
+    Initializing,
+    /// Value has been successfully created and published.
+    Created,
+    /// Value factory threw an exception that is cached under `ExecutionAndPublication` / `None`.
+    Faulted,
+}
+
 /// Internal PRNG engine backing a managed `System.Random` instance.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RandomStateKind {
@@ -1234,6 +1298,13 @@ pub enum EnumeratorKind {
         /// Next entry index to read.
         index: usize,
         /// Most recently allocated `KeyValuePair<K, V>` instance.
+        current: ManagedValue,
+    },
+    /// Enumerator over a doubly-linked `HeapObject::LinkedList`.
+    LinkedList {
+        /// Next `HeapObject::LinkedListNode` handle to visit (`None` at end).
+        next_node: Option<GcRef>,
+        /// Most recently read node value.
         current: ManagedValue,
     },
     /// Deferred `System.Linq.Enumerable` operator enumerator.
@@ -2387,6 +2458,135 @@ pub enum HeapObject {
         /// Lowest iteration index from which `Break` was called, if any.
         lowest_break_iteration: Option<i64>,
     },
+    /// Managed `System.IO.Compression.ZipArchive` instance whose backing stream and entries
+    /// are precisely traced by [`crate::GcHeap`].
+    ZipArchive {
+        /// Underlying managed `System.IO.Stream` (`MemoryStream` or `FileStream`), traced by GC.
+        stream: GcRef,
+        /// Active archive access mode (`Read`, `Create`, or `Update`).
+        mode: ZipArchiveModeKind,
+        /// Whether `Dispose()` leaves `stream` open.
+        leave_open: bool,
+        /// Ordered live `HeapObject::ZipArchiveEntry` handles traced by GC.
+        entries: Vec<GcRef>,
+        /// Whether `Dispose()` has been invoked.
+        disposed: bool,
+    },
+    /// Managed `System.IO.Compression.ZipArchiveEntry` representing a single entry in a
+    /// [`HeapObject::ZipArchive`].
+    ZipArchiveEntry {
+        /// Owning [`HeapObject::ZipArchive`] handle traced by GC.
+        archive: GcRef,
+        /// Full entry path within the archive (e.g. `"dir/file.txt"`).
+        full_name: String,
+        /// PKWARE compression method (`0` = Stored, `8` = Deflate).
+        compression_method: u16,
+        /// IEEE 802.3 CRC-32 checksum of the uncompressed payload.
+        crc32: u32,
+        /// Uncompressed payload size in bytes.
+        uncompressed_length: u64,
+        /// Compressed payload size in bytes.
+        compressed_length: u64,
+        /// Compressed (or stored) entry bytes.
+        compressed_data: Vec<u8>,
+        /// Whether `Delete()` has been invoked on this entry.
+        deleted: bool,
+    },
+    /// Managed `System.IO.Stream` returned by `ZipArchiveEntry.Open()` for reading or writing
+    /// an entry's payload.
+    ZipEntryStream {
+        /// Owning [`HeapObject::ZipArchiveEntry`] handle traced by GC.
+        entry: GcRef,
+        /// Owning [`HeapObject::ZipArchive`] handle traced by GC.
+        archive: GcRef,
+        /// Whether reads are permitted.
+        can_read: bool,
+        /// Whether writes are permitted.
+        can_write: bool,
+        /// Whether seeking is permitted (`Update` mode).
+        can_seek: bool,
+        /// In-memory uncompressed entry buffer.
+        buffer: Vec<u8>,
+        /// Current stream read/write cursor.
+        position: usize,
+        /// `true` if the buffer was modified and must be re-encoded into `entry` on flush/dispose.
+        dirty: bool,
+        /// Whether `Dispose()` / `Close()` has been invoked.
+        closed: bool,
+    },
+    /// Managed `System.Collections.Generic.Comparer<T>` default or delegate-backed comparer.
+    Comparer {
+        /// Closed `Comparer<T>` runtime [`TypeId`].
+        type_id: TypeId,
+        /// Optional `Comparison<T>` delegate handle (traced by GC; `None` for `Comparer<T>.Default`).
+        comparison: Option<GcRef>,
+    },
+    /// Managed GC-traced `System.Collections.Generic.SortedDictionary<TKey, TValue>` whose
+    /// comparer, keys, and values are maintained in strictly ascending key order.
+    SortedDictionary {
+        /// Closed `SortedDictionary<TKey, TValue>` runtime [`TypeId`].
+        type_id: TypeId,
+        /// Optional `IComparer<TKey>` handle (`StringComparer`, `Comparer<T>`, or custom instance).
+        comparer: Option<GcRef>,
+        /// Strictly ascending key-ordered `(key, value)` pairs traced by GC.
+        entries: Vec<(ManagedValue, ManagedValue)>,
+    },
+    /// Managed GC-traced `System.Collections.Generic.SortedSet<T>` whose comparer and elements
+    /// are maintained in strictly ascending order without duplicates.
+    SortedSet {
+        /// Closed `SortedSet<T>` runtime [`TypeId`].
+        type_id: TypeId,
+        /// Element classification of items stored in this sorted set.
+        element_kind: ArrayElementKind,
+        /// Optional `IComparer<T>` handle (`StringComparer`, `Comparer<T>`, or custom instance).
+        comparer: Option<GcRef>,
+        /// Strictly ascending deduplicated items traced by GC.
+        items: Vec<ManagedValue>,
+    },
+    /// Managed GC-traced doubly-linked `System.Collections.Generic.LinkedList<T>`.
+    LinkedList {
+        /// Closed `LinkedList<T>` runtime [`TypeId`].
+        type_id: TypeId,
+        /// Closed `LinkedListNode<T>` runtime [`TypeId`] used when allocating nodes.
+        node_type_id: TypeId,
+        /// Element classification of node values.
+        element_kind: ArrayElementKind,
+        /// First node handle (`None` when empty), traced by GC.
+        head: Option<GcRef>,
+        /// Last node handle (`None` when empty), traced by GC.
+        tail: Option<GcRef>,
+        /// Number of linked nodes currently owned by this list.
+        count: usize,
+    },
+    /// Managed GC-traced node `System.Collections.Generic.LinkedListNode<T>` belonging to an
+    /// optional [`HeapObject::LinkedList`].
+    LinkedListNode {
+        /// Closed `LinkedListNode<T>` runtime [`TypeId`].
+        type_id: TypeId,
+        /// Owning `LinkedList<T>` handle (`None` when detached), traced by GC.
+        list: Option<GcRef>,
+        /// Previous node handle (`None` at head or when detached), traced by GC.
+        prev: Option<GcRef>,
+        /// Next node handle (`None` at tail or when detached), traced by GC.
+        next: Option<GcRef>,
+        /// Node payload value traced by GC.
+        value: ManagedValue,
+    },
+    /// Managed GC-traced thread-safe `System.Lazy<T>` wrapper.
+    Lazy {
+        /// Closed `System.Lazy<T>` runtime [`TypeId`].
+        type_id: TypeId,
+        /// Current initialization lifecycle state.
+        state: LazyState,
+        /// `LazyThreadSafetyMode`: `0 = None`, `1 = PublicationOnly`, `2 = ExecutionAndPublication`.
+        thread_safety_mode: u8,
+        /// Optional `Func<T>` value factory delegate (traced by GC; cleared once published/faulted).
+        value_factory: Option<GcRef>,
+        /// Published value once `state == LazyState::Created` (traced by GC).
+        value: ManagedValue,
+        /// Cached exception object when `state == LazyState::Faulted` (traced by GC).
+        cached_exception: Option<GcRef>,
+    },
 }
 
 impl HeapObject {
@@ -2422,7 +2622,13 @@ impl HeapObject {
             | Self::TaskCompletionSource { type_id, .. }
             | Self::Channel { type_id, .. }
             | Self::ChannelReader { type_id, .. }
-            | Self::ChannelWriter { type_id, .. } => *type_id,
+            | Self::ChannelWriter { type_id, .. }
+            | Self::Comparer { type_id, .. }
+            | Self::SortedDictionary { type_id, .. }
+            | Self::SortedSet { type_id, .. }
+            | Self::LinkedList { type_id, .. }
+            | Self::LinkedListNode { type_id, .. }
+            | Self::Lazy { type_id, .. } => *type_id,
             Self::Array { .. } => TypeId::ARRAY,
             Self::StringBuilder { .. } => TypeId::STRING_BUILDER,
             Self::RuntimeType { .. } => TypeId::TYPE,
@@ -2493,6 +2699,9 @@ impl HeapObject {
             Self::DateTimeOffset { .. } => TypeId::DATE_TIME_OFFSET,
             Self::ParallelOptions { .. } => TypeId::PARALLEL_OPTIONS,
             Self::ParallelLoopResult { .. } => TypeId::PARALLEL_LOOP_RESULT,
+            Self::ZipArchive { .. } => TypeId::ZIP_ARCHIVE,
+            Self::ZipArchiveEntry { .. } => TypeId::ZIP_ARCHIVE_ENTRY,
+            Self::ZipEntryStream { .. } => TypeId::ZIP_ENTRY_STREAM,
         }
     }
 }

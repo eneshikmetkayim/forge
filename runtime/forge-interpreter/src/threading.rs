@@ -162,6 +162,8 @@ pub(crate) enum BlockingAction {
     },
     /// Waiting for another OS thread to finish executing `type_id`'s `.cctor`.
     WaitCctor { type_id: TypeId, rewind_pc: usize },
+    /// Waiting for another OS thread to finish initializing a `System.Lazy<T>` instance.
+    WaitLazy { lazy_ref: GcRef, rewind_pc: usize },
     /// Cooperative sleep (`Thread.Sleep(int)`).
     Sleep { millis: u64 },
     /// Blocking `SemaphoreSlim.Wait(...)` with optional timeout and cancellation token.
@@ -350,6 +352,7 @@ pub(crate) struct ThreadRegistry {
     threads: Mutex<HashMap<ManagedThreadId, Arc<ThreadSlot>>>,
     tasks: Mutex<HashMap<GcRef, Arc<TaskLatch>>>,
     cctors: Mutex<HashMap<TypeId, Arc<CctorLatch>>>,
+    lazy_latches: Mutex<HashMap<GcRef, Arc<CctorLatch>>>,
     semaphore_epochs: Mutex<HashMap<GcRef, Arc<SignalEpoch>>>,
     cts_linked_epochs: Mutex<HashMap<GcRef, Vec<Arc<SignalEpoch>>>>,
     active_timer_epochs: Mutex<HashMap<u64, Arc<SignalEpoch>>>,
@@ -622,6 +625,34 @@ impl ThreadRegistry {
         let latch = {
             let map = lock_unpoisoned(&self.cctors);
             map.get(&type_id).cloned()
+        };
+        if let Some(l) = latch {
+            l.wait();
+        }
+    }
+
+    pub(crate) fn register_lazy(&self, lazy_ref: GcRef) {
+        let mut map = lock_unpoisoned(&self.lazy_latches);
+        map.entry(lazy_ref)
+            .or_insert_with(|| Arc::new(CctorLatch::new()));
+    }
+
+    pub(crate) fn complete_lazy(&self, lazy_ref: GcRef) {
+        let latch = {
+            let mut map = lock_unpoisoned(&self.lazy_latches);
+            map.remove(&lazy_ref)
+        };
+        if let Some(l) = latch {
+            l.mark_initialized();
+        }
+    }
+
+    /// Blocks until `lazy_ref` finishes initializing on another thread. MUST NOT be called
+    /// while holding Level 1 lock.
+    pub(crate) fn wait_lazy(&self, lazy_ref: GcRef) {
+        let latch = {
+            let map = lock_unpoisoned(&self.lazy_latches);
+            map.get(&lazy_ref).cloned()
         };
         if let Some(l) = latch {
             l.wait();

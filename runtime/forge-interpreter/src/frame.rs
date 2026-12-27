@@ -231,6 +231,20 @@ pub enum FrameCompletion {
     LinqTask(Box<LinqTask>),
     /// Resume a `ConcurrentDictionary<K, V>` factory delegate operation (`GetOrAdd` / `AddOrUpdate`).
     ConcurrentDictOp(Box<ConcurrentDictTask>),
+    /// Publish the return value of a `System.Lazy<T>` value factory delegate and wake waiters.
+    LazyInit {
+        /// Target `System.Lazy<T>` handle.
+        lazy_ref: GcRef,
+        /// Concrete `T` element type of this `Lazy<T>`.
+        elem_type: ElementType,
+    },
+    /// Publish a default-constructed `T` instance for `new Lazy<T>()` and wake waiters.
+    LazyDefaultCtor {
+        /// Target `System.Lazy<T>` handle.
+        lazy_ref: GcRef,
+        /// Newly allocated instance whose parameterless `.ctor` is executing.
+        instance_ref: GcRef,
+    },
 }
 
 /// Active activation record for a single managed method invocation.
@@ -449,6 +463,16 @@ impl CallFrame {
             FrameCompletion::ReturnConstructedObject(obj) => out.push(*obj),
             FrameCompletion::AppendToInterpolatedHandler { handler_ref, .. } => {
                 out.push(*handler_ref);
+            }
+            FrameCompletion::LazyInit { lazy_ref, .. } => {
+                out.push(*lazy_ref);
+            }
+            FrameCompletion::LazyDefaultCtor {
+                lazy_ref,
+                instance_ref,
+            } => {
+                out.push(*lazy_ref);
+                out.push(*instance_ref);
             }
             _ => {}
         }

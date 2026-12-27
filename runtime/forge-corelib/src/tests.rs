@@ -3152,3 +3152,148 @@ fn phase23c_dateonly_timeonly_datetimeoffset_edge_cases() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn phase25a_zip_pkware_roundtrip_and_invalid_data_rejection() -> Result<()> {
+    // 1. Round-trip Deflate, Stored, empty, UTF-8 filename, and binary payloads.
+    let text_payload = "FORGE Phase 25A PKWARE ZIP — Türkçe UTF-8: şğiüöç ŞĞİÜÖÇ!\n".repeat(16);
+    let binary_payload: Vec<u8> = (0u8..=255u8).collect();
+    let (crc_def, len_def, comp_def) = crate::encode_zip_entry_payload(8, text_payload.as_bytes());
+    let (crc_sto, len_sto, comp_sto) = crate::encode_zip_entry_payload(0, &binary_payload);
+    let (crc_emp, len_emp, comp_emp) = crate::encode_zip_entry_payload(8, &[]);
+
+    assert!(
+        comp_def.len() < text_payload.len(),
+        "Deflate entry should compress repetitive text"
+    );
+    assert_eq!(comp_sto, binary_payload);
+
+    let archive_bytes = crate::serialize_zip_archive(&[
+        crate::ZipWriteEntry {
+            full_name: "docs/türkçe.txt",
+            compression_method: 8,
+            crc32: crc_def,
+            uncompressed_length: len_def,
+            compressed_data: &comp_def,
+        },
+        crate::ZipWriteEntry {
+            full_name: "bin/raw.dat",
+            compression_method: 0,
+            crc32: crc_sto,
+            uncompressed_length: len_sto,
+            compressed_data: &comp_sto,
+        },
+        crate::ZipWriteEntry {
+            full_name: "empty.txt",
+            compression_method: 8,
+            crc32: crc_emp,
+            uncompressed_length: len_emp,
+            compressed_data: &comp_emp,
+        },
+    ])
+    .map_err(|e| ForgeError::runtime(590, e))?;
+
+    let parsed =
+        crate::parse_zip_archive(&archive_bytes).map_err(|e| ForgeError::runtime(590, e))?;
+    assert_eq!(parsed.len(), 3);
+    assert_eq!(parsed[0].full_name, "docs/türkçe.txt");
+    assert_eq!(parsed[0].crc32, crc_def);
+    assert_eq!(parsed[1].full_name, "bin/raw.dat");
+    assert_eq!(parsed[1].compression_method, 0);
+    assert_eq!(parsed[2].full_name, "empty.txt");
+    assert_eq!(parsed[2].uncompressed_length, 0);
+
+    let out0 = crate::decompress_zip_entry(
+        parsed[0].compression_method,
+        &parsed[0].compressed_data,
+        parsed[0].uncompressed_length,
+        parsed[0].crc32,
+    )
+    .map_err(|e| ForgeError::runtime(590, e))?;
+    assert_eq!(out0, text_payload.as_bytes());
+
+    let out1 = crate::decompress_zip_entry(
+        parsed[1].compression_method,
+        &parsed[1].compressed_data,
+        parsed[1].uncompressed_length,
+        parsed[1].crc32,
+    )
+    .map_err(|e| ForgeError::runtime(590, e))?;
+    assert_eq!(out1, binary_payload);
+
+    let out2 = crate::decompress_zip_entry(
+        parsed[2].compression_method,
+        &parsed[2].compressed_data,
+        parsed[2].uncompressed_length,
+        parsed[2].crc32,
+    )
+    .map_err(|e| ForgeError::runtime(590, e))?;
+    assert_eq!(out2, Vec::<u8>::new());
+
+    // 2. Reject invalid ZIP inputs and CRC/DEFLATE corruption cleanly.
+    assert!(crate::parse_zip_archive(b"not-a-zip").is_err());
+    assert!(crate::parse_zip_archive(&archive_bytes[..archive_bytes.len() - 4]).is_err());
+    assert!(
+        crate::decompress_zip_entry(
+            parsed[0].compression_method,
+            &parsed[0].compressed_data,
+            parsed[0].uncompressed_length,
+            parsed[0].crc32 ^ 0xFFFF_FFFF,
+        )
+        .is_err()
+    );
+    assert!(
+        crate::decompress_zip_entry(
+            99,
+            &parsed[0].compressed_data,
+            parsed[0].uncompressed_length,
+            parsed[0].crc32,
+        )
+        .is_err()
+    );
+    assert!(
+        crate::decompress_zip_entry(
+            8,
+            &[0xFF, 0xFF, 0xFF, 0xFF],
+            parsed[0].uncompressed_length,
+            parsed[0].crc32,
+        )
+        .is_err()
+    );
+
+    // 3. CoreLib ZipArchive constructor rejects corrupt bytes with InvalidDataException.
+    let mut heap = GcHeap::new(GcPolicy::default());
+    let types = TypeTable::builtin_only();
+    let monitors = MonitorTable::new();
+    let mut host = TestHost::new(2);
+    let mut ctx = CoreLibContext {
+        heap: &mut heap,
+        types: &types,
+        monitors: &monitors,
+        thread_id: ManagedThreadId::MAIN,
+        host: &mut host,
+    };
+    let bad_ms = ctx
+        .heap
+        .alloc_memory_stream(b"corrupt-zip-data-0123456789".to_vec(), false)?;
+    let res = dispatch_newobj(
+        &mut ctx,
+        "System.IO.Compression",
+        "ZipArchive",
+        &sig(
+            true,
+            vec![ElementType::Class(MetadataToken::NULL)],
+            ElementType::Void,
+        ),
+        &[CoreValue::ObjectRef(bad_ms)],
+    )?;
+    assert!(matches!(
+        res,
+        CoreLibOutcome::Thrown {
+            kind: BuiltInExceptionKind::InvalidDataException,
+            ..
+        }
+    ));
+    Ok(())
+}
