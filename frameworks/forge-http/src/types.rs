@@ -2,6 +2,7 @@
 //! abstractions for `forge-http`.
 
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
 
 use bytes::Bytes;
 use forge_foundation::{ErrorCode, ForgeError, Result};
@@ -13,9 +14,10 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ERR_HTTP_BAD_REQUEST, ERR_HTTP_BODY_PARSE, ERR_HTTP_INVALID_HEADER,
-    ERR_HTTP_METHOD_NOT_ALLOWED, ERR_HTTP_NOT_FOUND, ERR_HTTP_RESPONSE_BUILD,
-    middleware::REQUEST_ID_HEADER,
+    ERR_HTTP_BAD_REQUEST, ERR_HTTP_BODY_PARSE, ERR_HTTP_INVALID_CORS_POLICY,
+    ERR_HTTP_INVALID_HEADER, ERR_HTTP_INVALID_RATE_LIMIT, ERR_HTTP_INVALID_SSE,
+    ERR_HTTP_METHOD_NOT_ALLOWED, ERR_HTTP_NOT_FOUND, ERR_HTTP_PAYLOAD_TOO_LARGE,
+    ERR_HTTP_RATE_LIMITED, ERR_HTTP_RESPONSE_BUILD, middleware::REQUEST_ID_HEADER,
 };
 
 const CONTENT_TYPE_JSON: &str = "application/json";
@@ -67,6 +69,9 @@ pub fn status_for_error(error: &ForgeError) -> StatusCode {
     if code == ERR_HTTP_BAD_REQUEST
         || code == ERR_HTTP_BODY_PARSE
         || code == ERR_HTTP_INVALID_HEADER
+        || code == ERR_HTTP_INVALID_CORS_POLICY
+        || code == ERR_HTTP_INVALID_RATE_LIMIT
+        || code == ERR_HTTP_INVALID_SSE
         || code == ErrorCode::INVALID_CONTRACT
     {
         StatusCode::BAD_REQUEST
@@ -74,6 +79,10 @@ pub fn status_for_error(error: &ForgeError) -> StatusCode {
         StatusCode::NOT_FOUND
     } else if code == ERR_HTTP_METHOD_NOT_ALLOWED {
         StatusCode::METHOD_NOT_ALLOWED
+    } else if code == ERR_HTTP_PAYLOAD_TOO_LARGE {
+        StatusCode::PAYLOAD_TOO_LARGE
+    } else if code == ERR_HTTP_RATE_LIMITED {
+        StatusCode::TOO_MANY_REQUESTS
     } else if code == ErrorCode::UNSUPPORTED_OPERATION {
         StatusCode::NOT_IMPLEMENTED
     } else {
@@ -82,7 +91,7 @@ pub fn status_for_error(error: &ForgeError) -> StatusCode {
 }
 
 /// Typed incoming HTTP request wrapper carrying headers, query parameters,
-/// matched route parameters, and buffered body bytes.
+/// matched route parameters, peer address, and buffered body bytes.
 #[derive(Debug, Clone)]
 pub struct HttpRequest {
     method: Method,
@@ -92,6 +101,7 @@ pub struct HttpRequest {
     path_params: BTreeMap<String, String>,
     query_params: BTreeMap<String, String>,
     route_pattern: Option<String>,
+    peer_addr: Option<SocketAddr>,
 }
 
 impl HttpRequest {
@@ -107,6 +117,7 @@ impl HttpRequest {
             path_params: BTreeMap::new(),
             query_params,
             route_pattern: None,
+            peer_addr: None,
         }
     }
 
@@ -319,6 +330,23 @@ impl HttpRequest {
     pub fn set_route_pattern(&mut self, pattern: impl Into<String>) {
         self.route_pattern = Some(pattern.into());
     }
+
+    /// Returns the remote TCP peer [`SocketAddr`], if known.
+    pub const fn peer_addr(&self) -> Option<SocketAddr> {
+        self.peer_addr
+    }
+
+    /// Sets the remote TCP peer [`SocketAddr`] on this request.
+    pub const fn set_peer_addr(&mut self, addr: SocketAddr) {
+        self.peer_addr = Some(addr);
+    }
+
+    /// Builder-style helper setting the remote TCP peer [`SocketAddr`].
+    #[must_use]
+    pub const fn with_peer_addr(mut self, addr: SocketAddr) -> Self {
+        self.peer_addr = Some(addr);
+        self
+    }
 }
 
 /// Typed outgoing HTTP response wrapper with JSON, plain-text, and RFC 7807
@@ -464,6 +492,18 @@ impl HttpResponse {
     /// Returns the raw response body bytes.
     pub const fn body(&self) -> &Bytes {
         &self.body
+    }
+
+    /// Replaces the raw response body bytes in place.
+    pub fn set_body(&mut self, body: impl Into<Bytes>) {
+        self.body = body.into();
+    }
+
+    /// Builder-style helper replacing the raw response body bytes.
+    #[must_use]
+    pub fn with_body(mut self, body: impl Into<Bytes>) -> Self {
+        self.body = body.into();
+        self
     }
 
     /// Decodes the response body as UTF-8 text.

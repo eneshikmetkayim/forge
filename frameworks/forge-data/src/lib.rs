@@ -47,15 +47,23 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod batch;
+pub mod health;
 pub mod identifier;
 pub mod migration;
+pub mod pagination;
 pub mod query;
 pub mod store;
 
 use forge_foundation::{ErrorCode, ErrorDomain};
 
+pub use batch::{BatchExecutor, BatchOperation, BatchReport, execute_batch_in_tx};
+pub use health::{DatabaseHealthProbe, DatabaseHealthReport, DatabaseHealthStatus};
 pub use identifier::{Identifier, MAX_IDENTIFIER_LEN};
 pub use migration::{MIGRATIONS_TABLE, Migration, MigrationReport, MigrationRunner};
+pub use pagination::{
+    DEFAULT_MAX_PAGE_SIZE, KeysetCursor, PageRequest, PageResponse, paginate_rows,
+};
 pub use query::{
     BuiltQuery, DeleteBuilder, InsertBuilder, ParamValue, QueryBuilder, SelectBuilder,
     SortDirection, SqlDialect, UpdateBuilder,
@@ -88,3 +96,12 @@ pub const ERR_DATA_MIGRATION_INVALID: ErrorCode = ErrorCode::new(ErrorDomain::Fo
 /// Error code when an already-applied migration's checksum does not match.
 pub const ERR_DATA_MIGRATION_CHECKSUM_MISMATCH: ErrorCode =
     ErrorCode::new(ErrorDomain::Foundation, 1107);
+
+/// Error code for invalid pagination parameters (e.g., `limit == 0` or exceeding max page size).
+pub const ERR_DATA_INVALID_PAGE: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 1108);
+
+/// Error code for an atomic batch execution failure.
+pub const ERR_DATA_BATCH_FAILED: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 1109);
+
+/// Error code when a [`DatabaseHealthProbe`] reports an unhealthy store state.
+pub const ERR_DATA_HEALTH_CHECK_FAILED: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 1110);

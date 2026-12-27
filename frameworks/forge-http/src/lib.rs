@@ -31,20 +31,32 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod body_limit;
 pub mod client;
+pub mod cors;
 pub mod middleware;
+pub mod rate_limit;
 pub mod server;
+pub mod sse;
 pub mod types;
 
 use forge_foundation::{ErrorCode, ErrorDomain};
 
+pub use body_limit::{BodyLimitMiddleware, BodyLimitService};
 pub use bytes::Bytes;
+pub use cors::{CorsMiddleware, CorsPolicy, CorsPolicyBuilder, CorsService};
 pub use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header};
 pub use middleware::{
     BoxHttpFuture, REQUEST_ID_HEADER, RequestIdLayer, RequestIdService, TelemetryLayer,
     TelemetryService,
 };
+pub use rate_limit::{
+    ClientKeyExtractor, ManualRateLimitClock, RATE_LIMIT_LIMIT_HEADER, RATE_LIMIT_REMAINING_HEADER,
+    RETRY_AFTER_HEADER, RateLimitClock, RateLimitDecision, RateLimitPolicy, RateLimiterMiddleware,
+    RateLimiterService, SystemRateLimitClock,
+};
 pub use server::{HttpServer, HttpServerHandle};
+pub use sse::{CONTENT_TYPE_EVENT_STREAM, SseEvent, SseResponse};
 pub use types::{HttpRequest, HttpResponse, ProblemDetails, status_for_error};
 
 /// Error code for malformed client HTTP requests.
@@ -65,3 +77,13 @@ pub const ERR_HTTP_NOT_FOUND: ErrorCode = ErrorCode::new(ErrorDomain::Foundation
 pub const ERR_HTTP_METHOD_NOT_ALLOWED: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 607);
 /// Error code for HTTP client connection or request failures.
 pub const ERR_HTTP_CLIENT: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 608);
+/// Error code for invalid CORS policy configurations or rejected CORS preflight requests.
+pub const ERR_HTTP_INVALID_CORS_POLICY: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 609);
+/// Error code for HTTP 429 Too Many Requests rate-limit exhaustion.
+pub const ERR_HTTP_RATE_LIMITED: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 610);
+/// Error code for invalid rate-limit policy configuration.
+pub const ERR_HTTP_INVALID_RATE_LIMIT: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 611);
+/// Error code for HTTP 413 Payload Too Large body-limit rejections.
+pub const ERR_HTTP_PAYLOAD_TOO_LARGE: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 612);
+/// Error code for invalid or newline-injected Server-Sent Events (SSE) fields.
+pub const ERR_HTTP_INVALID_SSE: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 613);

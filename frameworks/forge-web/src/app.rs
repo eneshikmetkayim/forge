@@ -14,7 +14,8 @@ use forge_di::{ServiceCollection, ServiceProvider};
 use forge_foundation::{ForgeError, Result};
 use forge_hosting::{ShutdownToken, ctrl_c_trigger};
 use forge_http::{
-    BoxHttpFuture, HttpRequest, HttpResponse, HttpServer, HttpServerHandle, Method, RequestIdLayer,
+    BodyLimitMiddleware, BoxHttpFuture, CorsMiddleware, CorsPolicy, HttpRequest, HttpResponse,
+    HttpServer, HttpServerHandle, Method, RateLimitPolicy, RateLimiterMiddleware, RequestIdLayer,
     TelemetryLayer,
 };
 use forge_logging::LogConfig;
@@ -22,7 +23,9 @@ use forge_telemetry::{TelemetryConfig, TelemetryProvider};
 use tower::{Layer, Service, ServiceBuilder};
 
 use crate::context::RequestContext;
-use crate::health::{HealthCheck, evaluate_health_report};
+use crate::health::{
+    HEALTH_LIVE_PATH, HEALTH_READY_PATH, HealthCheck, HealthRegistry, evaluate_health_report,
+};
 use crate::router::{
     CompiledRouter, RouteMatch, Router, method_not_allowed_response, not_found_response,
 };
@@ -41,7 +44,14 @@ pub struct WebAppBuilder {
     service_callbacks: Vec<ServiceCallback>,
     router: Router,
     health_checks: Vec<Arc<dyn HealthCheck>>,
+    liveness_checks: Vec<Arc<dyn HealthCheck>>,
     health_endpoint: Option<String>,
+    liveness_endpoint: Option<String>,
+    readiness_endpoint: Option<String>,
+    health_service_name_override: Option<String>,
+    cors_middleware: Option<CorsMiddleware>,
+    body_limit_middleware: Option<BodyLimitMiddleware>,
+    rate_limiter_middleware: Option<RateLimiterMiddleware>,
     request_id_prefix: Option<String>,
     drain_timeout: Option<Duration>,
 }
@@ -176,10 +186,37 @@ impl WebAppBuilder {
     }
 
     /// Registers a [`HealthCheck`] implementation evaluated by the health
-    /// endpoint configured via [`Self::add_health_endpoint`].
+    /// endpoint configured via [`Self::add_health_endpoint`] and readiness
+    /// probes configured via [`Self::add_health_probes`] / [`Self::add_readiness_endpoint`].
     #[must_use]
     pub fn add_health_check<C: HealthCheck>(mut self, check: C) -> Self {
         self.health_checks.push(Arc::new(check));
+        self
+    }
+
+    /// Registers a dependency readiness [`HealthCheck`] evaluated by `/health/ready`.
+    #[must_use]
+    pub fn add_readiness_check<C: HealthCheck>(mut self, check: C) -> Self {
+        self.health_checks.push(Arc::new(check));
+        self
+    }
+
+    /// Registers an explicit process liveness [`HealthCheck`] evaluated by `/health/live`.
+    #[must_use]
+    pub fn add_liveness_check<C: HealthCheck>(mut self, check: C) -> Self {
+        self.liveness_checks.push(Arc::new(check));
+        self
+    }
+
+    /// Merges checks from a pre-configured [`HealthRegistry`] into this builder.
+    #[must_use]
+    pub fn with_health_registry(mut self, registry: HealthRegistry) -> Self {
+        let (service_name, live, ready) = registry.into_parts();
+        if !service_name.is_empty() {
+            self.health_service_name_override = Some(service_name);
+        }
+        self.liveness_checks.extend(live);
+        self.health_checks.extend(ready);
         self
     }
 
@@ -187,6 +224,70 @@ impl WebAppBuilder {
     #[must_use]
     pub fn add_health_endpoint(mut self, path: impl Into<String>) -> Self {
         self.health_endpoint = Some(path.into());
+        self
+    }
+
+    /// Enables a built-in `GET` liveness probe endpoint at `path`.
+    #[must_use]
+    pub fn add_liveness_endpoint(mut self, path: impl Into<String>) -> Self {
+        self.liveness_endpoint = Some(path.into());
+        self
+    }
+
+    /// Enables a built-in `GET` readiness probe endpoint at `path`.
+    #[must_use]
+    pub fn add_readiness_endpoint(mut self, path: impl Into<String>) -> Self {
+        self.readiness_endpoint = Some(path.into());
+        self
+    }
+
+    /// Enables the standard `GET /health/live` and `GET /health/ready` probe endpoints.
+    #[must_use]
+    pub fn add_health_probes(self) -> Self {
+        self.add_liveness_endpoint(HEALTH_LIVE_PATH)
+            .add_readiness_endpoint(HEALTH_READY_PATH)
+    }
+
+    /// Attaches a strict [`CorsMiddleware`] built from a validated [`CorsPolicy`].
+    #[must_use]
+    pub fn with_cors(mut self, policy: CorsPolicy) -> Self {
+        self.cors_middleware = Some(CorsMiddleware::new(policy));
+        self
+    }
+
+    /// Attaches a pre-constructed [`CorsMiddleware`].
+    #[must_use]
+    pub fn with_cors_middleware(mut self, middleware: CorsMiddleware) -> Self {
+        self.cors_middleware = Some(middleware);
+        self
+    }
+
+    /// Attaches a [`BodyLimitMiddleware`] rejecting payloads larger than `max_bytes`.
+    #[must_use]
+    pub const fn with_body_limit(mut self, max_bytes: usize) -> Self {
+        self.body_limit_middleware = Some(BodyLimitMiddleware::new(max_bytes));
+        self
+    }
+
+    /// Attaches a pre-constructed [`BodyLimitMiddleware`].
+    #[must_use]
+    pub const fn with_body_limit_middleware(mut self, middleware: BodyLimitMiddleware) -> Self {
+        self.body_limit_middleware = Some(middleware);
+        self
+    }
+
+    /// Attaches a [`RateLimiterMiddleware`] using the default system clock.
+    #[must_use]
+    pub fn with_rate_limit_policy(mut self, policy: RateLimitPolicy) -> Self {
+        self.rate_limiter_middleware = Some(RateLimiterMiddleware::new(policy));
+        self
+    }
+
+    /// Attaches a pre-constructed [`RateLimiterMiddleware`] (for example with
+    /// an injectable [`forge_http::ManualRateLimitClock`]).
+    #[must_use]
+    pub fn with_rate_limiter(mut self, middleware: RateLimiterMiddleware) -> Self {
+        self.rate_limiter_middleware = Some(middleware);
         self
     }
 
@@ -257,10 +358,43 @@ impl WebAppBuilder {
         }
         let services = service_collection.build();
 
+        let health_service_name = self
+            .health_service_name_override
+            .unwrap_or_else(|| telemetry.config().service_name.clone());
+        let readiness_checks = Arc::new(self.health_checks);
+        let liveness_checks = Arc::new(self.liveness_checks);
+
         if let Some(health_path) = self.health_endpoint {
-            let checks = Arc::new(self.health_checks);
-            let service_name = telemetry.config().service_name.clone();
+            let checks = Arc::clone(&readiness_checks);
+            let service_name = health_service_name.clone();
             self.router = self.router.get(health_path, move |_ctx| {
+                let checks = Arc::clone(&checks);
+                let service_name = service_name.clone();
+                async move { evaluate_health_report(&service_name, &checks).await }
+            });
+        }
+
+        if let Some(live_path) = self.liveness_endpoint {
+            let checks = Arc::clone(&liveness_checks);
+            let service_name = health_service_name.clone();
+            self.router = self.router.get(live_path, move |_ctx| {
+                let checks = Arc::clone(&checks);
+                let service_name = service_name.clone();
+                async move {
+                    if checks.is_empty() {
+                        let registry = HealthRegistry::new(service_name);
+                        registry.liveness_response().await
+                    } else {
+                        evaluate_health_report(&service_name, &checks).await
+                    }
+                }
+            });
+        }
+
+        if let Some(ready_path) = self.readiness_endpoint {
+            let checks = Arc::clone(&readiness_checks);
+            let service_name = health_service_name;
+            self.router = self.router.get(ready_path, move |_ctx| {
                 let checks = Arc::clone(&checks);
                 let service_name = service_name.clone();
                 async move { evaluate_health_report(&service_name, &checks).await }
@@ -275,6 +409,9 @@ impl WebAppBuilder {
             telemetry,
             shutdown_token,
             router: compiled_router,
+            cors_middleware: self.cors_middleware,
+            body_limit_middleware: self.body_limit_middleware,
+            rate_limiter_middleware: self.rate_limiter_middleware,
             request_id_prefix: self.request_id_prefix,
             drain_timeout: self.drain_timeout,
         })
@@ -302,6 +439,9 @@ pub struct WebApp {
     telemetry: TelemetryProvider,
     shutdown_token: ShutdownToken,
     router: CompiledRouter,
+    cors_middleware: Option<CorsMiddleware>,
+    body_limit_middleware: Option<BodyLimitMiddleware>,
+    rate_limiter_middleware: Option<RateLimiterMiddleware>,
     request_id_prefix: Option<String>,
     drain_timeout: Option<Duration>,
 }
@@ -358,6 +498,9 @@ impl WebApp {
                 router: self.router,
             })
             .layer(TelemetryLayer::new(self.telemetry.clone()))
+            .layer(OptionalLayer::new(self.cors_middleware))
+            .layer(OptionalLayer::new(self.body_limit_middleware))
+            .layer(OptionalLayer::new(self.rate_limiter_middleware))
             .service(router_service);
 
         let handle = server.spawn(service, self.shutdown_token.clone());
@@ -448,6 +591,63 @@ impl RunningWebApp {
     pub async fn shutdown(self) -> Result<()> {
         self.shutdown.cancel();
         self.handle.shutdown().await
+    }
+}
+
+#[derive(Clone)]
+struct OptionalLayer<L> {
+    inner: Option<L>,
+}
+
+impl<L> OptionalLayer<L> {
+    const fn new(inner: Option<L>) -> Self {
+        Self { inner }
+    }
+}
+
+impl<L, S> Layer<S> for OptionalLayer<L>
+where
+    L: Layer<S>,
+{
+    type Service = OptionalService<L::Service, S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        match &self.inner {
+            Some(layer) => OptionalService::Enabled(layer.layer(inner)),
+            None => OptionalService::Passthrough(inner),
+        }
+    }
+}
+
+#[derive(Clone)]
+enum OptionalService<A, B> {
+    Enabled(A),
+    Passthrough(B),
+}
+
+impl<A, B> Service<HttpRequest> for OptionalService<A, B>
+where
+    A: Service<HttpRequest, Response = HttpResponse, Error = ForgeError> + Clone + Send + 'static,
+    A::Future: Send + 'static,
+    B: Service<HttpRequest, Response = HttpResponse, Error = ForgeError> + Clone + Send + 'static,
+    B::Future: Send + 'static,
+{
+    type Response = HttpResponse;
+    type Error = ForgeError;
+    type Future = BoxHttpFuture;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<()>> {
+        match self {
+            Self::Enabled(svc) => svc.poll_ready(cx),
+            Self::Passthrough(svc) => svc.poll_ready(cx),
+        }
+    }
+
+    fn call(&mut self, req: HttpRequest) -> Self::Future {
+        match self {
+            Self::Enabled(svc) => Box::pin(svc.call(req)),
+            Self::Passthrough(svc) => Box::pin(svc.call(req)),
+        }
     }
 }
 
