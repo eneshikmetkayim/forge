@@ -23,6 +23,7 @@ fn main() {
         process::exit(0);
     }
 
+    let json_output = options.json;
     let report = match run_benchmarks(options) {
         Ok(report) => report,
         Err(err) => {
@@ -31,7 +32,7 @@ fn main() {
         }
     };
 
-    if options.json {
+    if json_output {
         match serde_json::to_string_pretty(&report) {
             Ok(json) => {
                 println!("{json}");

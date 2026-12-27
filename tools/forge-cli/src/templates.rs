@@ -85,7 +85,7 @@ impl TemplateKind {
                 "Rust-native service using forge-config, forge-logging, forge-di, and forge-hosting"
             }
             Self::NativeWeb => {
-                "Rust-native HTTP web service using forge-web, forge-http, forge-telemetry, forge-di, and forge-hosting"
+                "Rust-native HTTP web service with /health/live, /health/ready, CorsPolicy, forge-web, forge-http, and forge-telemetry"
             }
             Self::NativeDesktop => {
                 "Windows 11 Direct2D/DirectWrite Fluent 2 desktop app using forge-ui-core, forge-ui-fluent, and forge-ui-d2d"
@@ -796,11 +796,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use forge_di::ServiceProvider;
 use forge_foundation::Result;
 use forge_hosting::ctrl_c_trigger;
-use forge_http::{HttpResponse, StatusCode};
+use forge_http::{CorsPolicy, HttpResponse, Method, StatusCode};
 use forge_logging::{LogConfig, LogFormat, LogLevel};
 use forge_telemetry::TelemetryConfig;
 use forge_web::{
-    HealthCheck, HealthCheckFuture, HealthCheckResult, RequestContext, WebAppBuilder,
+    HEALTH_LIVE_PATH, HEALTH_READY_PATH, HealthCheck, HealthCheckFuture, HealthCheckResult,
+    HealthRegistry, RequestContext, WebAppBuilder,
 };
 use serde::Serialize;
 
@@ -822,9 +823,9 @@ impl AppState {
     }
 }
 
-struct ServiceHealthCheck;
+struct ServiceReadinessCheck;
 
-impl HealthCheck for ServiceHealthCheck {
+impl HealthCheck for ServiceReadinessCheck {
     fn name(&self) -> &'static str {
         "service"
     }
@@ -862,6 +863,17 @@ async fn run_server() -> Result<()> {
         .with_environment("development");
     telemetry_cfg.validate()?;
 
+    let health_registry =
+        HealthRegistry::new("__PKG_NAME__").with_readiness_check(ServiceReadinessCheck);
+
+    let cors_policy = CorsPolicy::builder()
+        .allow_origin("http://localhost:3000")
+        .allow_methods([Method::GET, Method::POST])
+        .allow_headers(["content-type", "x-request-id"])
+        .expose_header("x-request-id")
+        .max_age_secs(300)
+        .build()?;
+
     let app = WebAppBuilder::new()
         .configure_logging(
             LogConfig::new()
@@ -873,8 +885,9 @@ async fn run_server() -> Result<()> {
             services.add_singleton_instance(Arc::new(telemetry_cfg.clone()));
             Ok(())
         })
-        .add_health_check(ServiceHealthCheck)
-        .add_health_endpoint("/health")
+        .with_health_registry(health_registry)
+        .add_health_probes()
+        .with_cors(cors_policy)
         .get("/api/info", handle_info)
         .build()?;
 
@@ -885,7 +898,9 @@ async fn run_server() -> Result<()> {
     tracing::info!(
         service = %service_name,
         addr = %running.addr(),
-        "listening on ephemeral loopback address (GET /health, GET /api/info); press Ctrl+C to stop"
+        live_probe = HEALTH_LIVE_PATH,
+        ready_probe = HEALTH_READY_PATH,
+        "listening on ephemeral loopback address (GET /health/live, GET /health/ready, GET /api/info); press Ctrl+C to stop"
     );
 
     ctrl_c_trigger().await;
@@ -1144,5 +1159,35 @@ mod tests {
         let decoded: TemplateListReport = serde_json::from_str(&json)?;
         assert_eq!(decoded, list);
         Ok(())
+    }
+
+    #[test]
+    fn all_templates_are_free_of_stale_license_claims_and_native_web_wires_probes_and_cors() {
+        let all_files = [
+            generate_managed_console("DemoConsole"),
+            generate_native_service("demo-service", "C:/forge"),
+            generate_native_web("demo-web", "C:/forge"),
+            generate_native_desktop("demo-desktop", "C:/forge"),
+        ];
+
+        for files in &all_files {
+            for (rel_path, content) in files {
+                let lower = content.to_ascii_lowercase();
+                for forbidden in ["mit", "apache", "open-source", "open source"] {
+                    assert!(
+                        !lower.contains(forbidden),
+                        "template file `{rel_path}` contained stale claim `{forbidden}`"
+                    );
+                }
+            }
+        }
+
+        let web_main = &all_files[2][1].1;
+        assert!(web_main.contains("HealthRegistry"));
+        assert!(web_main.contains("add_health_probes"));
+        assert!(web_main.contains("HEALTH_LIVE_PATH"));
+        assert!(web_main.contains("HEALTH_READY_PATH"));
+        assert!(web_main.contains("CorsPolicy"));
+        assert!(web_main.contains("with_cors"));
     }
 }

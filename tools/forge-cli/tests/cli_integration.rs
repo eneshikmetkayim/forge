@@ -10,7 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use forge_cli::{
-    CompatReport, DoctorReport, InspectReport, RunReport, ScaffoldReport, TemplateListReport,
+    BuildReport, CompatReport, DoctorReport, InspectReport, ProjectKind, RunReport, ScaffoldReport,
+    TemplateListReport, TestReport,
 };
 use forge_foundation::{CompatibilityLevel, ExecutionPlane};
 
@@ -359,6 +360,14 @@ fn cli_native_service_and_native_web_compile_offline() -> Result<(), Box<dyn Err
     assert_eq!(web_report.template, "native-web");
     assert_eq!(web_report.execution_plane, ExecutionPlane::RustNative);
     assert_eq!(web_report.project_name, "demo-web");
+
+    let web_main_rs = fs::read_to_string(web_dir.join("src").join("main.rs"))?;
+    assert!(web_main_rs.contains("HealthRegistry"));
+    assert!(web_main_rs.contains("add_health_probes"));
+    assert!(web_main_rs.contains("HEALTH_LIVE_PATH"));
+    assert!(web_main_rs.contains("HEALTH_READY_PATH"));
+    assert!(web_main_rs.contains("CorsPolicy"));
+    assert!(web_main_rs.contains("with_cors"));
     verify_offline_cargo_check(&web_dir, &repo_root, &shared_target)?;
 
     Ok(())
@@ -574,6 +583,131 @@ fn cli_run_tier2_jit_promotes_hot_methods_in_json_and_text_modes() -> Result<(),
         tier2_stderr.contains("tier2=1"),
         "expected tier2=1 promoted method in stderr summary, got: {tier2_stderr}"
     );
+
+    Ok(())
+}
+
+#[test]
+fn cli_help_and_unknown_project_errors_for_build_and_test() -> Result<(), Box<dyn Error>> {
+    // 1. Verify `forge --help` lists all unified subcommands.
+    let help_out = run_forge(&["--help"])?;
+    assert_success("forge --help", &help_out);
+    let help_text = String::from_utf8_lossy(&help_out.stdout);
+    for cmd in ["doctor", "compat", "new", "build", "test", "inspect", "run"] {
+        assert!(
+            help_text.contains(cmd),
+            "expected `{cmd}` in `forge --help` output:\n{help_text}"
+        );
+    }
+
+    // 2. Unknown project directory fails cleanly with structured ForgeError.
+    let tmp = TempDir::new("workflows_unknown")?;
+    let empty_dir = tmp.path().join("empty-project");
+    fs::create_dir_all(&empty_dir)?;
+    let empty_str = empty_dir.to_string_lossy().into_owned();
+    let unknown_build = run_forge(&["build", "--path", &empty_str])?;
+    assert!(!unknown_build.status.success());
+    assert!(String::from_utf8_lossy(&unknown_build.stderr).contains("FORGE-TOOL-"));
+
+    let unknown_test = run_forge(&["test", "--path", &empty_str, "--json"])?;
+    assert!(!unknown_test.status.success());
+    assert!(String::from_utf8_lossy(&unknown_test.stderr).contains("FORGE-TOOL-"));
+    Ok(())
+}
+
+#[test]
+fn cli_build_and_test_workflows_managed_and_native_end_to_end() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new("workflows")?;
+
+    // 1. Managed .NET project: `forge new managed-console` + `forge build --release --json`.
+    let managed_dir = tmp.path().join("workflow-managed");
+    let managed_str = managed_dir.to_string_lossy().into_owned();
+    let scaffold_out = run_forge(&[
+        "new",
+        "managed-console",
+        &managed_str,
+        "--name",
+        "WorkflowManaged",
+    ])?;
+    assert_success("forge new managed-console", &scaffold_out);
+
+    let managed_build_out = run_forge(&["build", "--path", &managed_str, "--release", "--json"])?;
+    assert_success("forge build managed --release --json", &managed_build_out);
+    let managed_build: BuildReport = serde_json::from_slice(&managed_build_out.stdout)?;
+    assert_eq!(managed_build.project_kind, ProjectKind::ManagedDotnet);
+    assert_eq!(managed_build.execution_plane, ExecutionPlane::ForgeClr);
+    assert_eq!(managed_build.project_name, "WorkflowManaged");
+    assert_eq!(managed_build.profile, "release");
+    assert!(managed_build.success);
+    assert_eq!(managed_build.exit_code, 0);
+    assert!(
+        managed_build
+            .artifacts
+            .iter()
+            .any(|a| a.ends_with("WorkflowManaged.dll")),
+        "expected WorkflowManaged.dll in artifacts: {:?}",
+        managed_build.artifacts
+    );
+
+    // 2. Rust-native project (zero external deps, 100% offline): `forge build` and `forge test`.
+    let rust_dir = tmp.path().join("workflow-native");
+    fs::create_dir_all(rust_dir.join("src"))?;
+    fs::write(
+        rust_dir.join("Cargo.toml"),
+        "[workspace]\n\n[package]\nname = \"workflow-native\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )?;
+    fs::write(
+        rust_dir.join("src").join("main.rs"),
+        "fn add(a: i32, b: i32) -> i32 { a + b }\nfn main() { let _ = add(20, 22); }\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn adds_numbers() { assert_eq!(add(20, 22), 42); }\n}\n",
+    )?;
+    let rust_str = rust_dir.to_string_lossy().into_owned();
+
+    let rust_build_out = Command::new(forge_bin())
+        .args(["build", "--path", &rust_str, "--json"])
+        .env("CARGO_NET_OFFLINE", "true")
+        .env_remove("CARGO_TARGET_DIR")
+        .output()?;
+    assert_success("forge build rust-native --json", &rust_build_out);
+    let rust_build: BuildReport = serde_json::from_slice(&rust_build_out.stdout)?;
+    assert_eq!(rust_build.project_kind, ProjectKind::RustNative);
+    assert_eq!(rust_build.execution_plane, ExecutionPlane::RustNative);
+    assert_eq!(rust_build.project_name, "workflow-native");
+    assert_eq!(rust_build.profile, "debug");
+    assert!(rust_build.success);
+    assert_eq!(rust_build.exit_code, 0);
+    assert!(
+        !rust_build.artifacts.is_empty(),
+        "expected discovered native build artifact: {rust_build:?}"
+    );
+
+    let rust_test_out = Command::new(forge_bin())
+        .args(["test", "--path", &rust_str, "--json"])
+        .env("CARGO_NET_OFFLINE", "true")
+        .env_remove("CARGO_TARGET_DIR")
+        .output()?;
+    assert_success("forge test rust-native --json", &rust_test_out);
+    let rust_test: TestReport = serde_json::from_slice(&rust_test_out.stdout)?;
+    assert_eq!(rust_test.project_kind, ProjectKind::RustNative);
+    assert_eq!(rust_test.execution_plane, ExecutionPlane::RustNative);
+    assert_eq!(rust_test.project_name, "workflow-native");
+    assert!(rust_test.success);
+    assert_eq!(rust_test.exit_code, 0);
+    assert!(
+        rust_test.summary.contains("1 passed"),
+        "expected summary with 1 passed, got: {}",
+        rust_test.summary
+    );
+
+    // 3. Text mode smoke check for `forge test`.
+    let text_test_out = Command::new(forge_bin())
+        .args(["test", "--path", &rust_str])
+        .env("CARGO_NET_OFFLINE", "true")
+        .env_remove("CARGO_TARGET_DIR")
+        .output()?;
+    assert_success("forge test rust-native text", &text_test_out);
+    let text_out_str = String::from_utf8_lossy(&text_test_out.stdout);
+    assert!(text_out_str.contains("=== FORGE Test ==="));
+    assert!(text_out_str.contains("PASSED"));
 
     Ok(())
 }
