@@ -29,6 +29,8 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod badge;
+pub mod breadcrumb;
 pub mod combo_box;
 pub mod command_bar;
 pub mod content_dialog;
@@ -40,6 +42,7 @@ pub mod progress;
 pub mod scene;
 mod scene_controls;
 pub mod scene_productivity;
+pub mod settings;
 pub mod split_pane;
 pub mod tab_view;
 pub mod theme;
@@ -47,6 +50,11 @@ pub mod tooltip;
 pub mod tree_view;
 pub mod widget;
 
+pub use badge::{DEFAULT_INFO_BADGE_MAX_DISPLAY, InfoBadge, InfoBadgeSeverity, InfoBadgeVariant};
+pub use breadcrumb::{
+    BreadcrumbBar, BreadcrumbEntry, BreadcrumbItem, BreadcrumbNavigation, UiaBreadcrumbLink,
+    UiaBreadcrumbMetadata,
+};
 pub use combo_box::{COMBO_TYPE_AHEAD_RESET_MS, ComboBoxState};
 pub use command_bar::{
     COMMAND_BAR_HEIGHT, COMMAND_BAR_OVERFLOW_BUTTON_WIDTH, COMMAND_BAR_SEPARATOR_WIDTH,
@@ -78,6 +86,10 @@ pub use scene::{
 };
 pub use scene_productivity::{
     CommandBarMetrics, MenuFlyoutMetrics, TabViewMetrics, TooltipMetrics, TreeViewMetrics,
+};
+pub use settings::{
+    EXPANDER_DEFAULT_ANIMATION_MS, ExpandDirection, Expander, SettingsActionSlot, SettingsCard,
+    SettingsExpander, UiaExpandCollapseMetadata,
 };
 pub use split_pane::{
     SPLIT_PANE_DEFAULT_DIVIDER_THICKNESS, SPLIT_PANE_DEFAULT_KEYBOARD_STEP,
