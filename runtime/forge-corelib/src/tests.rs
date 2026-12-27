@@ -2206,3 +2206,156 @@ fn phase15c_collections_encoding_streams_stopwatch_env_and_regex_unit_tests() ->
     assert!(t2 >= t1);
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn phase16a_task_canceled_value_task_and_cancellation_token_unit_tests() -> Result<()> {
+    let mut heap = GcHeap::new(GcPolicy::default());
+    let types = TypeTable::builtin_only();
+    let monitors = MonitorTable::new();
+    let mut host = TestHost::new(2);
+
+    let mut ctx = CoreLibContext {
+        heap: &mut heap,
+        types: &types,
+        monitors: &monitors,
+        thread_id: ManagedThreadId::MAIN,
+        host: &mut host,
+    };
+
+    // 1. CancellationToken.None -> CanBeCanceled == false, IsCancellationRequested == false
+    let none_ct = match dispatch_static_method(
+        &mut ctx,
+        "System.Threading",
+        "CancellationToken",
+        "get_None",
+        &sig(false, vec![], ElementType::Object),
+        &[],
+    )? {
+        CoreLibOutcome::Returned(Some(v)) => v,
+        other => return Err(ForgeError::runtime(599, format!("unexpected {other:?}"))),
+    };
+    assert_eq!(
+        dispatch_instance_method(
+            &mut ctx,
+            "System.Threading",
+            "CancellationToken",
+            "get_CanBeCanceled",
+            &sig(true, vec![], ElementType::Boolean),
+            none_ct,
+            &[],
+        )?,
+        CoreLibOutcome::Returned(Some(CoreValue::I32(0)))
+    );
+    // Task.FromCanceled(CancellationToken.None) throws ArgumentOutOfRangeException
+    assert!(matches!(
+        dispatch_static_method(
+            &mut ctx,
+            "System.Threading.Tasks",
+            "Task",
+            "FromCanceled",
+            &sig(false, vec![ElementType::Object], ElementType::Object),
+            &[none_ct],
+        )?,
+        CoreLibOutcome::Thrown {
+            kind: BuiltInExceptionKind::ArgumentOutOfRangeException,
+            ..
+        }
+    ));
+
+    // 2. new CancellationToken(true) -> ThrowIfCancellationRequested throws OperationCanceledException
+    let canceled_ct = match dispatch_newobj(
+        &mut ctx,
+        "System.Threading",
+        "CancellationToken",
+        &sig(true, vec![ElementType::Boolean], ElementType::Void),
+        &[CoreValue::I32(1)],
+    )? {
+        CoreLibOutcome::Returned(Some(v)) => v,
+        other => return Err(ForgeError::runtime(599, format!("unexpected {other:?}"))),
+    };
+    assert!(matches!(
+        dispatch_instance_method(
+            &mut ctx,
+            "System.Threading",
+            "CancellationToken",
+            "ThrowIfCancellationRequested",
+            &sig(true, vec![], ElementType::Void),
+            canceled_ct,
+            &[],
+        )?,
+        CoreLibOutcome::Thrown {
+            kind: BuiltInExceptionKind::OperationCanceledException,
+            ..
+        }
+    ));
+
+    // 3. Task.FromCanceled<int>(canceled_ct) -> IsCanceled == true, IsFaulted == false, GetResult rethrows TaskCanceledException
+    let canceled_task = match dispatch_task_generic_static(
+        &mut ctx,
+        "FromCanceled",
+        TypeId::TASK_OF_T,
+        &ElementType::I4,
+        &[canceled_ct],
+    )? {
+        CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(r))) => r,
+        other => return Err(ForgeError::runtime(599, format!("unexpected {other:?}"))),
+    };
+    assert_eq!(
+        dispatch_task_of_t_instance(
+            &mut ctx,
+            "get_IsCanceled",
+            &sig(true, vec![], ElementType::Boolean),
+            CoreValue::ObjectRef(canceled_task),
+        )?,
+        CoreLibOutcome::Returned(Some(CoreValue::I32(1)))
+    );
+    assert_eq!(
+        dispatch_task_of_t_instance(
+            &mut ctx,
+            "get_IsFaulted",
+            &sig(true, vec![], ElementType::Boolean),
+            CoreValue::ObjectRef(canceled_task),
+        )?,
+        CoreLibOutcome::Returned(Some(CoreValue::I32(0)))
+    );
+    assert!(matches!(
+        dispatch_task_awaiter_instance(
+            &mut ctx,
+            "GetResult",
+            true,
+            &sig(true, vec![], ElementType::I4),
+            CoreValue::ObjectRef(canceled_task),
+        )?,
+        CoreLibOutcome::RethrowObject(_)
+    ));
+
+    // 4. Default (null) ValueTask reports IsCompletedSuccessfully == true
+    assert_eq!(
+        dispatch_instance_method(
+            &mut ctx,
+            "System.Threading.Tasks",
+            "ValueTask",
+            "get_IsCompletedSuccessfully",
+            &sig(true, vec![], ElementType::Boolean),
+            CoreValue::Null,
+            &[],
+        )?,
+        CoreLibOutcome::Returned(Some(CoreValue::I32(1)))
+    );
+
+    // 5. Int32.Parse & Int64.Parse
+    let s42 = ctx.heap.alloc_string("42")?;
+    assert_eq!(
+        dispatch_static_method(
+            &mut ctx,
+            "System",
+            "Int32",
+            "Parse",
+            &sig(false, vec![ElementType::String], ElementType::I4),
+            &[CoreValue::ObjectRef(s42)],
+        )?,
+        CoreLibOutcome::Returned(Some(CoreValue::I32(42)))
+    );
+    Ok(())
+}

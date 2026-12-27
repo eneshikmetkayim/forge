@@ -453,3 +453,46 @@ fn phase11b_json_http_and_reflection_exceptions_catch_properly() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn phase16a_cancellation_semaphore_and_channel_exception_hierarchy() -> Result<()> {
+    let types = TypeTable::builtin_only();
+    let mut heap = GcHeap::new(GcPolicy::default());
+
+    assert!(types.is_subtype_of(
+        TypeId::OPERATION_CANCELED_EXCEPTION,
+        TypeId::SYSTEM_EXCEPTION
+    ));
+    assert!(types.is_subtype_of(
+        TypeId::TASK_CANCELED_EXCEPTION,
+        TypeId::OPERATION_CANCELED_EXCEPTION
+    ));
+    assert!(types.is_subtype_of(TypeId::SEMAPHORE_FULL_EXCEPTION, TypeId::SYSTEM_EXCEPTION));
+    assert!(types.is_subtype_of(
+        TypeId::CHANNEL_CLOSED_EXCEPTION,
+        TypeId::INVALID_OPERATION_EXCEPTION
+    ));
+
+    // Throwing TaskCanceledException must be caught by `catch (OperationCanceledException)`.
+    let tce = allocate_exception(&mut heap, &types, TypeId::TASK_CANCELED_EXCEPTION, None)?;
+    assert_eq!(
+        exception_message(&heap, &types, tce)?,
+        BuiltInExceptionKind::TaskCanceledException.default_message()
+    );
+    let clauses = [ResolvedClause {
+        kind: ResolvedClauseKind::Catch(TypeId::OPERATION_CANCELED_EXCEPTION),
+        try_offset: 0,
+        try_length: 10,
+        handler_offset: 10,
+        handler_length: 5,
+    }];
+    let frames = [EhFrameView {
+        frame_index: 0,
+        fault_offset: 4,
+        clauses: &clauses,
+    }];
+    let res =
+        ExceptionDispatcher::plan_throw(&frames, TypeId::TASK_CANCELED_EXCEPTION, tce, &types);
+    assert!(matches!(res, ThrowResolution::Handled(plan) if plan.catch_handler_offset == 10));
+    Ok(())
+}

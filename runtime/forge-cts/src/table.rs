@@ -1638,6 +1638,38 @@ impl TypeTable {
                 "ObjectDisposedException",
                 0x0000_0001,
                 Some(TypeId::INVALID_OPERATION_EXCEPTION),
+                exception_fields.clone(),
+            ),
+            make_builtin(
+                TypeId::OPERATION_CANCELED_EXCEPTION,
+                "System",
+                "OperationCanceledException",
+                0x0000_0001,
+                Some(TypeId::SYSTEM_EXCEPTION),
+                exception_fields.clone(),
+            ),
+            make_builtin(
+                TypeId::TASK_CANCELED_EXCEPTION,
+                "System.Threading.Tasks",
+                "TaskCanceledException",
+                0x0000_0001,
+                Some(TypeId::OPERATION_CANCELED_EXCEPTION),
+                exception_fields.clone(),
+            ),
+            make_builtin(
+                TypeId::SEMAPHORE_FULL_EXCEPTION,
+                "System.Threading",
+                "SemaphoreFullException",
+                0x0000_0001,
+                Some(TypeId::SYSTEM_EXCEPTION),
+                exception_fields.clone(),
+            ),
+            make_builtin(
+                TypeId::CHANNEL_CLOSED_EXCEPTION,
+                "System.Threading.Channels",
+                "ChannelClosedException",
+                0x0000_0001,
+                Some(TypeId::INVALID_OPERATION_EXCEPTION),
                 exception_fields,
             ),
             make_builtin(
@@ -2483,6 +2515,174 @@ impl TypeTable {
                 Some(TypeId::OBJECT),
                 FieldLayout::new(),
             ),
+            make_builtin(
+                TypeId::CANCELLATION_TOKEN_SOURCE,
+                "System.Threading",
+                "CancellationTokenSource",
+                0x0000_0001,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::CANCELLATION_TOKEN,
+                "System.Threading",
+                "CancellationToken",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::CANCELLATION_TOKEN_REGISTRATION,
+                "System.Threading",
+                "CancellationTokenRegistration",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::TASK_COMPLETION_SOURCE,
+                "System.Threading.Tasks",
+                "TaskCompletionSource",
+                0x0000_0001,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::TASK_COMPLETION_SOURCE_OF_T,
+                "System.Threading.Tasks",
+                "TaskCompletionSource`1",
+                0x0000_0001,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::SEMAPHORE_SLIM,
+                "System.Threading",
+                "SemaphoreSlim",
+                0x0000_0001,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::CHANNEL,
+                "System.Threading.Channels",
+                "Channel",
+                0x0000_0181,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::CHANNEL_OF_TW_TR,
+                "System.Threading.Channels",
+                "Channel`2",
+                0x0000_0081,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::CHANNEL_OF_T,
+                "System.Threading.Channels",
+                "Channel`1",
+                0x0000_0081,
+                Some(TypeId::CHANNEL_OF_TW_TR),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::CHANNEL_READER_OF_T,
+                "System.Threading.Channels",
+                "ChannelReader`1",
+                0x0000_0081,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::CHANNEL_WRITER_OF_T,
+                "System.Threading.Channels",
+                "ChannelWriter`1",
+                0x0000_0081,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::VALUE_TASK,
+                "System.Threading.Tasks",
+                "ValueTask",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::VALUE_TASK_OF_T,
+                "System.Threading.Tasks",
+                "ValueTask`1",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::VALUE_TASK_AWAITER,
+                "System.Runtime.CompilerServices",
+                "ValueTaskAwaiter",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::VALUE_TASK_AWAITER_OF_T,
+                "System.Runtime.CompilerServices",
+                "ValueTaskAwaiter`1",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::ASYNC_VALUE_TASK_METHOD_BUILDER,
+                "System.Runtime.CompilerServices",
+                "AsyncValueTaskMethodBuilder",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::ASYNC_VALUE_TASK_METHOD_BUILDER_OF_T,
+                "System.Runtime.CompilerServices",
+                "AsyncValueTaskMethodBuilder`1",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::BOUNDED_CHANNEL_OPTIONS,
+                "System.Threading.Channels",
+                "BoundedChannelOptions",
+                0x0000_0101,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::UNBOUNDED_CHANNEL_OPTIONS,
+                "System.Threading.Channels",
+                "UnboundedChannelOptions",
+                0x0000_0101,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::BOUNDED_CHANNEL_FULL_MODE,
+                "System.Threading.Channels",
+                "BoundedChannelFullMode",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::TASK_CREATION_OPTIONS,
+                "System.Threading.Tasks",
+                "TaskCreationOptions",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
         ];
 
         for desc in builtins {
@@ -2659,6 +2859,51 @@ fn builtin_type_id_by_name(namespace: &str, name: &str) -> Option<TypeId> {
             Some(TypeId::REGEX_PARSE_EXCEPTION)
         }
         ("System", "ObjectDisposedException") => Some(TypeId::OBJECT_DISPOSED_EXCEPTION),
+        ("System", "OperationCanceledException") => Some(TypeId::OPERATION_CANCELED_EXCEPTION),
+        ("System.Threading.Tasks", "TaskCanceledException") => {
+            Some(TypeId::TASK_CANCELED_EXCEPTION)
+        }
+        ("System.Threading", "SemaphoreFullException") => Some(TypeId::SEMAPHORE_FULL_EXCEPTION),
+        ("System.Threading.Channels", "ChannelClosedException") => {
+            Some(TypeId::CHANNEL_CLOSED_EXCEPTION)
+        }
+        ("System.Threading", "CancellationTokenSource") => Some(TypeId::CANCELLATION_TOKEN_SOURCE),
+        ("System.Threading", "CancellationToken") => Some(TypeId::CANCELLATION_TOKEN),
+        ("System.Threading", "CancellationTokenRegistration") => {
+            Some(TypeId::CANCELLATION_TOKEN_REGISTRATION)
+        }
+        ("System.Threading.Tasks", "TaskCompletionSource") => Some(TypeId::TASK_COMPLETION_SOURCE),
+        ("System.Threading.Tasks", "TaskCompletionSource`1") => {
+            Some(TypeId::TASK_COMPLETION_SOURCE_OF_T)
+        }
+        ("System.Threading", "SemaphoreSlim") => Some(TypeId::SEMAPHORE_SLIM),
+        ("System.Threading.Channels", "Channel") => Some(TypeId::CHANNEL),
+        ("System.Threading.Channels", "Channel`1") => Some(TypeId::CHANNEL_OF_T),
+        ("System.Threading.Channels", "Channel`2") => Some(TypeId::CHANNEL_OF_TW_TR),
+        ("System.Threading.Channels", "ChannelReader`1") => Some(TypeId::CHANNEL_READER_OF_T),
+        ("System.Threading.Channels", "ChannelWriter`1") => Some(TypeId::CHANNEL_WRITER_OF_T),
+        ("System.Threading.Tasks", "ValueTask") => Some(TypeId::VALUE_TASK),
+        ("System.Threading.Tasks", "ValueTask`1") => Some(TypeId::VALUE_TASK_OF_T),
+        ("System.Runtime.CompilerServices", "ValueTaskAwaiter") => Some(TypeId::VALUE_TASK_AWAITER),
+        ("System.Runtime.CompilerServices", "ValueTaskAwaiter`1") => {
+            Some(TypeId::VALUE_TASK_AWAITER_OF_T)
+        }
+        ("System.Runtime.CompilerServices", "AsyncValueTaskMethodBuilder") => {
+            Some(TypeId::ASYNC_VALUE_TASK_METHOD_BUILDER)
+        }
+        ("System.Runtime.CompilerServices", "AsyncValueTaskMethodBuilder`1") => {
+            Some(TypeId::ASYNC_VALUE_TASK_METHOD_BUILDER_OF_T)
+        }
+        ("System.Threading.Channels", "BoundedChannelOptions") => {
+            Some(TypeId::BOUNDED_CHANNEL_OPTIONS)
+        }
+        ("System.Threading.Channels", "UnboundedChannelOptions") => {
+            Some(TypeId::UNBOUNDED_CHANNEL_OPTIONS)
+        }
+        ("System.Threading.Channels", "BoundedChannelFullMode") => {
+            Some(TypeId::BOUNDED_CHANNEL_FULL_MODE)
+        }
+        ("System.Threading.Tasks", "TaskCreationOptions") => Some(TypeId::TASK_CREATION_OPTIONS),
         _ => None,
     }
 }
