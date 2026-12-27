@@ -42,6 +42,7 @@
 #![deny(missing_docs)]
 
 mod bigint;
+mod bitops;
 mod collections;
 mod compression;
 mod console;
@@ -1308,6 +1309,7 @@ pub fn dispatch_static_method(
             regex::dispatch_match_static(ctx, method_name, sig)
         }
         ("System.Numerics", "BigInteger") => bigint::dispatch_static(ctx, method_name, sig, args),
+        ("System.Numerics", "BitOperations") => bitops::dispatch_static(method_name, sig, args),
         ("System.Text.Json", "JsonDocument") => {
             json::dispatch_json_document_static(ctx, method_name, sig, args)
         }

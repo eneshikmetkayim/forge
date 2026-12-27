@@ -949,6 +949,12 @@ pub(crate) const fn inst_dst(inst: &IrInst) -> Option<ValueId> {
         | IrInst::Shl { dst, .. }
         | IrInst::Shr { dst, .. }
         | IrInst::ShrUn { dst, .. }
+        | IrInst::Rol { dst, .. }
+        | IrInst::Ror { dst, .. }
+        | IrInst::PopCount { dst, .. }
+        | IrInst::LeadingZeroCount { dst, .. }
+        | IrInst::TrailingZeroCount { dst, .. }
+        | IrInst::BitLog2 { dst, .. }
         | IrInst::Ceq { dst, .. }
         | IrInst::Cgt { dst, .. }
         | IrInst::CgtUn { dst, .. }
@@ -1031,6 +1037,8 @@ pub(crate) fn visit_inst_uses(inst: &IrInst, mut f: impl FnMut(ValueId)) {
         | IrInst::Shl { lhs, rhs, .. }
         | IrInst::Shr { lhs, rhs, .. }
         | IrInst::ShrUn { lhs, rhs, .. }
+        | IrInst::Rol { lhs, rhs, .. }
+        | IrInst::Ror { lhs, rhs, .. }
         | IrInst::Ceq { lhs, rhs, .. }
         | IrInst::Cgt { lhs, rhs, .. }
         | IrInst::CgtUn { lhs, rhs, .. }
@@ -1045,6 +1053,10 @@ pub(crate) fn visit_inst_uses(inst: &IrInst, mut f: impl FnMut(ValueId)) {
         | IrInst::Sqrt { src, .. }
         | IrInst::FAbs { src, .. }
         | IrInst::Not { src, .. }
+        | IrInst::PopCount { src, .. }
+        | IrInst::LeadingZeroCount { src, .. }
+        | IrInst::TrailingZeroCount { src, .. }
+        | IrInst::BitLog2 { src, .. }
         | IrInst::ConvI1 { src, .. }
         | IrInst::ConvI2 { src, .. }
         | IrInst::ConvI4 { src, .. }
@@ -1082,6 +1094,7 @@ pub(crate) fn visit_inst_uses(inst: &IrInst, mut f: impl FnMut(ValueId)) {
             data_ptr,
             len,
             index,
+            bounds_proven,
             ..
         }
         | IrInst::FastLoadArrayElemF32 {
@@ -1089,6 +1102,7 @@ pub(crate) fn visit_inst_uses(inst: &IrInst, mut f: impl FnMut(ValueId)) {
             data_ptr,
             len,
             index,
+            bounds_proven,
             ..
         }
         | IrInst::FastLoadArrayElemF64 {
@@ -1096,11 +1110,14 @@ pub(crate) fn visit_inst_uses(inst: &IrInst, mut f: impl FnMut(ValueId)) {
             data_ptr,
             len,
             index,
+            bounds_proven,
             ..
         } => {
             f(*array);
             f(*data_ptr);
-            f(*len);
+            if !*bounds_proven {
+                f(*len);
+            }
             f(*index);
         }
         IrInst::FastStoreArrayElemI32 {
@@ -1109,6 +1126,7 @@ pub(crate) fn visit_inst_uses(inst: &IrInst, mut f: impl FnMut(ValueId)) {
             len,
             index,
             value,
+            bounds_proven,
         }
         | IrInst::FastStoreArrayElemF32 {
             array,
@@ -1116,6 +1134,7 @@ pub(crate) fn visit_inst_uses(inst: &IrInst, mut f: impl FnMut(ValueId)) {
             len,
             index,
             value,
+            bounds_proven,
         }
         | IrInst::FastStoreArrayElemF64 {
             array,
@@ -1123,10 +1142,13 @@ pub(crate) fn visit_inst_uses(inst: &IrInst, mut f: impl FnMut(ValueId)) {
             len,
             index,
             value,
+            bounds_proven,
         } => {
             f(*array);
             f(*data_ptr);
-            f(*len);
+            if !*bounds_proven {
+                f(*len);
+            }
             f(*index);
             f(*value);
         }

@@ -2261,3 +2261,689 @@ fn opt_phase18d_hoist_array_views_and_gc_allocation_barrier() -> Result<()> {
     assert!(bad_view.validate().is_err());
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn phase21c_dominator_cse_deduplicates_pure_and_respects_siblings_and_barriers() -> Result<()> {
+    // 1. Dominated duplicate pure ops + cascading CSE + integer commutativity (a+b == b+a).
+    let mut dom_fn = IrFunction {
+        name: String::from("DomCse"),
+        params: vec![IrType::I32, IrType::I32, IrType::I32],
+        return_type: Some(IrType::I32),
+        locals: Vec::new(),
+        value_types: vec![
+            IrType::I32, // v0: a
+            IrType::I32, // v1: b
+            IrType::I32, // v2: c
+            IrType::I32, // v3: a + b
+            IrType::I32, // v4: b + a (commuted duplicate of v3!)
+            IrType::I32, // v5: v3 * c
+            IrType::I32, // v6: v4 * c (cascading duplicate of v5!)
+            IrType::I32, // v7: v5 + v6
+        ],
+        blocks: vec![
+            BasicBlock {
+                id: BlockId(0),
+                il_start_offset: 0,
+                instructions: vec![
+                    IrInst::LoadArg {
+                        dst: ValueId(0),
+                        index: 0,
+                        ty: IrType::I32,
+                    },
+                    IrInst::LoadArg {
+                        dst: ValueId(1),
+                        index: 1,
+                        ty: IrType::I32,
+                    },
+                    IrInst::LoadArg {
+                        dst: ValueId(2),
+                        index: 2,
+                        ty: IrType::I32,
+                    },
+                    IrInst::Add {
+                        dst: ValueId(3),
+                        lhs: ValueId(0),
+                        rhs: ValueId(1),
+                        ty: IrType::I32,
+                    },
+                    IrInst::Mul {
+                        dst: ValueId(5),
+                        lhs: ValueId(3),
+                        rhs: ValueId(2),
+                        ty: IrType::I32,
+                    },
+                ],
+                terminator: Terminator::Br { target: BlockId(1) },
+            },
+            BasicBlock {
+                id: BlockId(1),
+                il_start_offset: 12,
+                instructions: vec![
+                    IrInst::Add {
+                        dst: ValueId(4),
+                        lhs: ValueId(1),
+                        rhs: ValueId(0),
+                        ty: IrType::I32,
+                    },
+                    IrInst::Mul {
+                        dst: ValueId(6),
+                        lhs: ValueId(4),
+                        rhs: ValueId(2),
+                        ty: IrType::I32,
+                    },
+                    IrInst::Add {
+                        dst: ValueId(7),
+                        lhs: ValueId(5),
+                        rhs: ValueId(6),
+                        ty: IrType::I32,
+                    },
+                ],
+                terminator: Terminator::Ret(Some((ValueId(7), IrType::I32))),
+            },
+        ],
+        safepoints: Vec::new(),
+    };
+
+    let eliminated = crate::cse_pure_ops(&mut dom_fn)?;
+    assert_eq!(
+        eliminated, 2,
+        "expected both commuted Add and cascading Mul eliminated across dominator edge"
+    );
+    dom_fn.validate()?;
+
+    // 2. Non-dominating sibling branches MUST NOT be falsely merged!
+    let mut diamond_fn = IrFunction {
+        name: String::from("SiblingBranchesNoCse"),
+        params: vec![IrType::I32, IrType::I32, IrType::I32],
+        return_type: Some(IrType::I32),
+        locals: vec![IrType::I32],
+        value_types: vec![
+            IrType::I32, // v0: cond
+            IrType::I32, // v1: a
+            IrType::I32, // v2: b
+            IrType::I32, // v3: left a + b
+            IrType::I32, // v4: right a + b (sibling branch - NOT dominated by bb1!)
+            IrType::I32, // v5: ret
+        ],
+        blocks: vec![
+            BasicBlock {
+                id: BlockId(0),
+                il_start_offset: 0,
+                instructions: vec![
+                    IrInst::LoadArg {
+                        dst: ValueId(0),
+                        index: 0,
+                        ty: IrType::I32,
+                    },
+                    IrInst::LoadArg {
+                        dst: ValueId(1),
+                        index: 1,
+                        ty: IrType::I32,
+                    },
+                    IrInst::LoadArg {
+                        dst: ValueId(2),
+                        index: 2,
+                        ty: IrType::I32,
+                    },
+                ],
+                terminator: Terminator::BrTrue {
+                    cond: ValueId(0),
+                    cond_ty: IrType::I32,
+                    target: BlockId(1),
+                    fallthrough: BlockId(2),
+                },
+            },
+            BasicBlock {
+                id: BlockId(1),
+                il_start_offset: 8,
+                instructions: vec![
+                    IrInst::Add {
+                        dst: ValueId(3),
+                        lhs: ValueId(1),
+                        rhs: ValueId(2),
+                        ty: IrType::I32,
+                    },
+                    IrInst::StoreLocal {
+                        index: 0,
+                        value: ValueId(3),
+                        ty: IrType::I32,
+                    },
+                ],
+                terminator: Terminator::Br { target: BlockId(3) },
+            },
+            BasicBlock {
+                id: BlockId(2),
+                il_start_offset: 16,
+                instructions: vec![
+                    IrInst::Add {
+                        dst: ValueId(4),
+                        lhs: ValueId(1),
+                        rhs: ValueId(2),
+                        ty: IrType::I32,
+                    },
+                    IrInst::StoreLocal {
+                        index: 0,
+                        value: ValueId(4),
+                        ty: IrType::I32,
+                    },
+                ],
+                terminator: Terminator::Br { target: BlockId(3) },
+            },
+            BasicBlock {
+                id: BlockId(3),
+                il_start_offset: 24,
+                instructions: vec![IrInst::LoadLocal {
+                    dst: ValueId(5),
+                    index: 0,
+                    ty: IrType::I32,
+                }],
+                terminator: Terminator::Ret(Some((ValueId(5), IrType::I32))),
+            },
+        ],
+        safepoints: Vec::new(),
+    };
+    let sibling_elim = crate::cse_pure_ops(&mut diamond_fn)?;
+    assert_eq!(
+        sibling_elim, 0,
+        "sibling branches in diamond CFG must NEVER merge expressions"
+    );
+
+    // 3. Intervening GC allocation barrier invalidates ResolveArrayDataPtr CSE, whereas
+    //    adjacent ResolveArrayDataPtr / FastLoadArrayLen without a barrier IS deduplicated.
+    let mut barrier_fn = IrFunction {
+        name: String::from("BarrierArrayViewCse"),
+        params: vec![IrType::GC_REF],
+        return_type: Some(IrType::I32),
+        locals: Vec::new(),
+        value_types: vec![
+            IrType::GC_REF,  // v0: arr
+            IrType::RAW_PTR, // v1: ptr1
+            IrType::RAW_PTR, // v2: ptr2 (same before barrier -> CSE!)
+            IrType::I32,     // v3: len1
+            IrType::I32,     // v4: flen1
+            IrType::I32,     // v5: flen2 (duplicate FastLoadArrayLen -> CSE!)
+            IrType::I32,     // v6: const 4
+            IrType::GC_REF,  // v7: alloc barrier
+            IrType::RAW_PTR, // v8: ptr3 after barrier -> MUST NOT CSE!
+            IrType::I32,     // v9: len2 after barrier -> MUST NOT CSE!
+            IrType::I32,     // v10: flen1 + flen2 + len2
+        ],
+        blocks: vec![BasicBlock {
+            id: BlockId(0),
+            il_start_offset: 0,
+            instructions: vec![
+                IrInst::LoadArg {
+                    dst: ValueId(0),
+                    index: 0,
+                    ty: IrType::GC_REF,
+                },
+                IrInst::ResolveArrayDataPtr {
+                    dst: ValueId(1),
+                    array: ValueId(0),
+                    elem_kind: crate::FastArrayElemKind::I32,
+                },
+                IrInst::ResolveArrayDataPtr {
+                    dst: ValueId(2),
+                    array: ValueId(0),
+                    elem_kind: crate::FastArrayElemKind::I32,
+                },
+                IrInst::ResolveArrayLen {
+                    dst: ValueId(3),
+                    array: ValueId(0),
+                    elem_kind: crate::FastArrayElemKind::I32,
+                },
+                IrInst::FastLoadArrayLen {
+                    dst: ValueId(4),
+                    array: ValueId(0),
+                    data_ptr: ValueId(1),
+                    len: ValueId(3),
+                },
+                IrInst::FastLoadArrayLen {
+                    dst: ValueId(5),
+                    array: ValueId(0),
+                    data_ptr: ValueId(2),
+                    len: ValueId(3),
+                },
+                IrInst::ConstI32 {
+                    dst: ValueId(6),
+                    value: 4,
+                },
+                IrInst::AllocArrayI32 {
+                    dst: ValueId(7),
+                    length: ValueId(6),
+                },
+                IrInst::ResolveArrayDataPtr {
+                    dst: ValueId(8),
+                    array: ValueId(0),
+                    elem_kind: crate::FastArrayElemKind::I32,
+                },
+                IrInst::ResolveArrayLen {
+                    dst: ValueId(9),
+                    array: ValueId(0),
+                    elem_kind: crate::FastArrayElemKind::I32,
+                },
+                IrInst::Add {
+                    dst: ValueId(10),
+                    lhs: ValueId(4),
+                    rhs: ValueId(5),
+                    ty: IrType::I32,
+                },
+            ],
+            terminator: Terminator::Ret(Some((ValueId(10), IrType::I32))),
+        }],
+        safepoints: Vec::new(),
+    };
+    let barrier_elim = crate::cse_pure_ops(&mut barrier_fn)?;
+    assert_eq!(
+        barrier_elim, 2,
+        "expected ptr2 and flen2 CSE'd before barrier, while post-barrier resolves survive"
+    );
+    let post_barrier_resolves = barrier_fn.blocks[0]
+        .instructions
+        .iter()
+        .filter(|i| {
+            matches!(
+                i,
+                IrInst::ResolveArrayDataPtr { .. } | IrInst::ResolveArrayLen { .. }
+            )
+        })
+        .count();
+    assert_eq!(post_barrier_resolves, 4);
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn phase21c_bce_soundness_positive_and_negative_cases() -> Result<()> {
+    // Helper building `for (int i = start; i <op> a.Length; i += step) acc += target_arr[i + idx_delta]`
+    let make_loop = |name: &str,
+                     start: i32,
+                     cmp_kind: CondBranchKind,
+                     step: i32,
+                     idx_delta: i32,
+                     use_second_array: bool|
+     -> IrFunction {
+        let mut body_insts = vec![
+            IrInst::LoadArg {
+                dst: ValueId(5),
+                index: u16::from(use_second_array),
+                ty: IrType::GC_REF,
+            },
+            IrInst::LoadLocal {
+                dst: ValueId(6),
+                index: 0,
+                ty: IrType::I32,
+            },
+        ];
+        let elem_idx_val = if idx_delta == 0 {
+            ValueId(6)
+        } else {
+            body_insts.push(IrInst::ConstI32 {
+                dst: ValueId(14),
+                value: idx_delta,
+            });
+            body_insts.push(IrInst::Add {
+                dst: ValueId(15),
+                lhs: ValueId(6),
+                rhs: ValueId(14),
+                ty: IrType::I32,
+            });
+            ValueId(15)
+        };
+        body_insts.extend([
+            IrInst::LoadArrayElemI32 {
+                dst: ValueId(7),
+                array: ValueId(5),
+                index: elem_idx_val,
+            },
+            IrInst::LoadLocal {
+                dst: ValueId(8),
+                index: 1,
+                ty: IrType::I32,
+            },
+            IrInst::Add {
+                dst: ValueId(9),
+                lhs: ValueId(8),
+                rhs: ValueId(7),
+                ty: IrType::I32,
+            },
+            IrInst::StoreLocal {
+                index: 1,
+                value: ValueId(9),
+                ty: IrType::I32,
+            },
+            IrInst::LoadLocal {
+                dst: ValueId(10),
+                index: 0,
+                ty: IrType::I32,
+            },
+            IrInst::ConstI32 {
+                dst: ValueId(11),
+                value: step,
+            },
+            IrInst::Add {
+                dst: ValueId(12),
+                lhs: ValueId(10),
+                rhs: ValueId(11),
+                ty: IrType::I32,
+            },
+            IrInst::StoreLocal {
+                index: 0,
+                value: ValueId(12),
+                ty: IrType::I32,
+            },
+        ]);
+
+        IrFunction {
+            name: String::from(name),
+            params: vec![IrType::GC_REF, IrType::GC_REF],
+            return_type: Some(IrType::I32),
+            locals: vec![IrType::I32, IrType::I32],
+            value_types: vec![
+                IrType::I32,    // v0: start
+                IrType::I32,    // v1: 0 (acc)
+                IrType::I32,    // v2: i (hdr)
+                IrType::GC_REF, // v3: a (hdr)
+                IrType::I32,    // v4: a.Length
+                IrType::GC_REF, // v5: target arr
+                IrType::I32,    // v6: i (body)
+                IrType::I32,    // v7: arr[idx]
+                IrType::I32,    // v8: acc
+                IrType::I32,    // v9: acc + elem
+                IrType::I32,    // v10: i (step)
+                IrType::I32,    // v11: step const
+                IrType::I32,    // v12: i + step
+                IrType::I32,    // v13: ret acc
+                IrType::I32,    // v14: delta const
+                IrType::I32,    // v15: i + delta
+            ],
+            blocks: vec![
+                BasicBlock {
+                    id: BlockId(0),
+                    il_start_offset: 0,
+                    instructions: vec![
+                        IrInst::ConstI32 {
+                            dst: ValueId(0),
+                            value: start,
+                        },
+                        IrInst::StoreLocal {
+                            index: 0,
+                            value: ValueId(0),
+                            ty: IrType::I32,
+                        },
+                        IrInst::ConstI32 {
+                            dst: ValueId(1),
+                            value: 0,
+                        },
+                        IrInst::StoreLocal {
+                            index: 1,
+                            value: ValueId(1),
+                            ty: IrType::I32,
+                        },
+                    ],
+                    terminator: Terminator::Br { target: BlockId(1) },
+                },
+                BasicBlock {
+                    id: BlockId(1),
+                    il_start_offset: 8,
+                    instructions: vec![
+                        IrInst::LoadLocal {
+                            dst: ValueId(2),
+                            index: 0,
+                            ty: IrType::I32,
+                        },
+                        IrInst::LoadArg {
+                            dst: ValueId(3),
+                            index: 0,
+                            ty: IrType::GC_REF,
+                        },
+                        IrInst::LoadArrayLen {
+                            dst: ValueId(4),
+                            array: ValueId(3),
+                        },
+                    ],
+                    terminator: Terminator::CondBr {
+                        kind: cmp_kind,
+                        lhs: ValueId(2),
+                        rhs: ValueId(4),
+                        operand_ty: IrType::I32,
+                        target: BlockId(2),
+                        fallthrough: BlockId(3),
+                    },
+                },
+                BasicBlock {
+                    id: BlockId(2),
+                    il_start_offset: 16,
+                    instructions: body_insts,
+                    terminator: Terminator::Br { target: BlockId(1) },
+                },
+                BasicBlock {
+                    id: BlockId(3),
+                    il_start_offset: 32,
+                    instructions: vec![IrInst::LoadLocal {
+                        dst: ValueId(13),
+                        index: 1,
+                        ty: IrType::I32,
+                    }],
+                    terminator: Terminator::Ret(Some((ValueId(13), IrType::I32))),
+                },
+            ],
+            safepoints: Vec::new(),
+        }
+    };
+
+    // Positive: canonical `0..a.Length`, step +1, direct `a[i]` -> BCE proves bounds!
+    let mut canonical = make_loop("CanonicalOk", 0, CondBranchKind::Blt, 1, 0, false);
+    let stats_ok = crate::optimize_function(&mut canonical)?;
+    assert_eq!(stats_ok.bounds_checks_eliminated, 1);
+    assert!(canonical.blocks[2].instructions.iter().any(|i| matches!(
+        i,
+        IrInst::FastLoadArrayElemI32 {
+            bounds_proven: true,
+            ..
+        }
+    )));
+    // Preheader/header null guard MUST still exist (`FastLoadArrayLen` checks `data_ptr != 0`).
+    assert!(
+        canonical.blocks[1]
+            .instructions
+            .iter()
+            .any(|i| matches!(i, IrInst::FastLoadArrayLen { .. }))
+    );
+
+    // Negative 1: `i <= a.Length` MUST NOT eliminate bounds check!
+    let mut le_loop = make_loop("InvalidLe", 0, CondBranchKind::Ble, 1, 0, false);
+    let stats_le = crate::optimize_function(&mut le_loop)?;
+    assert_eq!(stats_le.bounds_checks_eliminated, 0);
+
+    // Negative 2: `a[i - 1]` MUST NOT eliminate bounds check!
+    let mut minus1_loop = make_loop("InvalidMinus1", 0, CondBranchKind::Blt, 1, -1, false);
+    let stats_minus_one = crate::optimize_function(&mut minus1_loop)?;
+    assert_eq!(stats_minus_one.bounds_checks_eliminated, 0);
+
+    // Negative 3: `a[i + 1]` MUST NOT eliminate bounds check!
+    let mut plus1_loop = make_loop("InvalidPlus1", 0, CondBranchKind::Blt, 1, 1, false);
+    let stats_plus_one = crate::optimize_function(&mut plus1_loop)?;
+    assert_eq!(stats_plus_one.bounds_checks_eliminated, 0);
+
+    // Negative 4: negative start `i = -1` MUST NOT eliminate bounds check!
+    let mut neg_start = make_loop("InvalidNegStart", -1, CondBranchKind::Blt, 1, 0, false);
+    let stats_neg_start = crate::optimize_function(&mut neg_start)?;
+    assert_eq!(stats_neg_start.bounds_checks_eliminated, 0);
+
+    // Negative 5: non-unit step `i += 2` MUST NOT eliminate bounds check!
+    let mut step2 = make_loop("InvalidStep2", 0, CondBranchKind::Blt, 2, 0, false);
+    let stats_step_two = crate::optimize_function(&mut step2)?;
+    assert_eq!(stats_step_two.bounds_checks_eliminated, 0);
+
+    // Negative 6: mismatched second array `b[i]` when loop guards `a.Length` MUST NOT eliminate!
+    let mut mismatched = make_loop("InvalidMismatchedB", 0, CondBranchKind::Blt, 1, 0, true);
+    let stats_mismatch = crate::optimize_function(&mut mismatched)?;
+    assert_eq!(stats_mismatch.bounds_checks_eliminated, 0);
+
+    // Structural validator rejects forged `bounds_proven: true` without ResolveArrayDataPtr/Len.
+    let forged = IrFunction {
+        name: String::from("ForgedBce"),
+        params: vec![IrType::GC_REF, IrType::RAW_PTR, IrType::I32],
+        return_type: Some(IrType::I32),
+        locals: Vec::new(),
+        value_types: vec![IrType::GC_REF, IrType::RAW_PTR, IrType::I32, IrType::I32],
+        blocks: vec![BasicBlock {
+            id: BlockId(0),
+            il_start_offset: 0,
+            instructions: vec![
+                IrInst::LoadArg {
+                    dst: ValueId(0),
+                    index: 0,
+                    ty: IrType::GC_REF,
+                },
+                IrInst::LoadArg {
+                    dst: ValueId(1),
+                    index: 1,
+                    ty: IrType::RAW_PTR,
+                },
+                IrInst::LoadArg {
+                    dst: ValueId(2),
+                    index: 2,
+                    ty: IrType::I32,
+                },
+                IrInst::FastLoadArrayElemI32 {
+                    dst: ValueId(3),
+                    array: ValueId(0),
+                    data_ptr: ValueId(1),
+                    len: ValueId(2),
+                    index: ValueId(2),
+                    bounds_proven: true,
+                },
+            ],
+            terminator: Terminator::Ret(Some((ValueId(3), IrType::I32))),
+        }],
+        safepoints: Vec::new(),
+    };
+    assert!(forged.validate().is_err());
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn phase21c_bit_ops_constant_folding_and_identity() -> Result<()> {
+    let mut func = IrFunction {
+        name: String::from("BitOpsFold"),
+        params: vec![IrType::I32],
+        return_type: Some(IrType::I32),
+        locals: Vec::new(),
+        value_types: vec![
+            IrType::I32, // v0: param x
+            IrType::I32, // v1: 0
+            IrType::I32, // v2: rol(x, 0) -> x
+            IrType::I32, // v3: 0x8000_0001
+            IrType::I32, // v4: 1
+            IrType::I32, // v5: rol(0x8000_0001, 1) -> 3
+            IrType::I32, // v6: popcount(v5) -> 2
+            IrType::I32, // v7: lzc(0) -> 32
+            IrType::I32, // v8: tzc(0) -> 32
+            IrType::I32, // v9: log2(0) -> 0
+            IrType::I32, // v10: v2 + v6
+            IrType::I32, // v11: v10 + v7
+            IrType::I32, // v12: v11 + v8
+            IrType::I32, // v13: v12 + v9
+        ],
+        blocks: vec![BasicBlock {
+            id: BlockId(0),
+            il_start_offset: 0,
+            instructions: vec![
+                IrInst::LoadArg {
+                    dst: ValueId(0),
+                    index: 0,
+                    ty: IrType::I32,
+                },
+                IrInst::ConstI32 {
+                    dst: ValueId(1),
+                    value: 0,
+                },
+                IrInst::Rol {
+                    dst: ValueId(2),
+                    lhs: ValueId(0),
+                    rhs: ValueId(1),
+                    ty: IrType::I32,
+                },
+                IrInst::ConstI32 {
+                    dst: ValueId(3),
+                    value: 0x8000_0001_u32.cast_signed(),
+                },
+                IrInst::ConstI32 {
+                    dst: ValueId(4),
+                    value: 1,
+                },
+                IrInst::Rol {
+                    dst: ValueId(5),
+                    lhs: ValueId(3),
+                    rhs: ValueId(4),
+                    ty: IrType::I32,
+                },
+                IrInst::PopCount {
+                    dst: ValueId(6),
+                    src: ValueId(5),
+                    src_ty: IrType::I32,
+                },
+                IrInst::LeadingZeroCount {
+                    dst: ValueId(7),
+                    src: ValueId(1),
+                    src_ty: IrType::I32,
+                },
+                IrInst::TrailingZeroCount {
+                    dst: ValueId(8),
+                    src: ValueId(1),
+                    src_ty: IrType::I32,
+                },
+                IrInst::BitLog2 {
+                    dst: ValueId(9),
+                    src: ValueId(1),
+                    src_ty: IrType::I32,
+                },
+                IrInst::Add {
+                    dst: ValueId(10),
+                    lhs: ValueId(2),
+                    rhs: ValueId(6),
+                    ty: IrType::I32,
+                },
+                IrInst::Add {
+                    dst: ValueId(11),
+                    lhs: ValueId(10),
+                    rhs: ValueId(7),
+                    ty: IrType::I32,
+                },
+                IrInst::Add {
+                    dst: ValueId(12),
+                    lhs: ValueId(11),
+                    rhs: ValueId(8),
+                    ty: IrType::I32,
+                },
+                IrInst::Add {
+                    dst: ValueId(13),
+                    lhs: ValueId(12),
+                    rhs: ValueId(9),
+                    ty: IrType::I32,
+                },
+            ],
+            terminator: Terminator::Ret(Some((ValueId(13), IrType::I32))),
+        }],
+        safepoints: Vec::new(),
+    };
+
+    let stats = crate::optimize_function(&mut func)?;
+    assert!(stats.constants_folded >= 5);
+    assert!(stats.strength_reductions >= 1);
+    // All bit ops should have folded away completely!
+    assert!(!func.blocks[0].instructions.iter().any(|i| matches!(
+        i,
+        IrInst::Rol { .. }
+            | IrInst::Ror { .. }
+            | IrInst::PopCount { .. }
+            | IrInst::LeadingZeroCount { .. }
+            | IrInst::TrailingZeroCount { .. }
+            | IrInst::BitLog2 { .. }
+    )));
+    Ok(())
+}

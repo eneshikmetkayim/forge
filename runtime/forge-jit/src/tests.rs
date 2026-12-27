@@ -3874,3 +3874,494 @@ fn phase18d_interleaved_newarr_gc_stress_never_uses_stale_pointer() -> Result<()
     );
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines, clippy::similar_names)]
+fn phase21c_x64_rol_ror_bsr_bsf_encodings_and_execution() -> Result<()> {
+    use crate::OptLevel;
+    // 1. Verify exact x86-64 machine code byte encodings for ROL/ROR (imm1, imm8, CL, R8..R15)
+    //    and BSF/BSR.
+    let mut asm = Assembler::new();
+    asm.rol_ri32(Reg::Rax, 1); // D1 C0
+    asm.rol_ri32(Reg::R8, 5); // 41 C1 C0 05
+    asm.rol_ri64(Reg::R15, 13); // 49 C1 C7 0D
+    asm.rol_cl32(Reg::R8); // 41 D3 C0
+    asm.rol_cl64(Reg::R15); // 49 D3 C7
+    asm.ror_ri32(Reg::Rax, 1); // D1 C8
+    asm.ror_ri32(Reg::R9, 7); // 41 C1 C9 07
+    asm.ror_ri64(Reg::R14, 19); // 49 C1 CE 13
+    asm.ror_cl32(Reg::R10); // 41 D3 CA
+    asm.ror_cl64(Reg::R12); // 49 D3 CC
+    asm.bsf32(Reg::Rax, Reg::R8); // 41 0F BC C0
+    asm.bsr64(Reg::R11, Reg::R15); // 4D 0F BD DF
+    let code = asm.finish()?;
+    assert_eq!(
+        code,
+        vec![
+            0xD1, 0xC0, // rol eax, 1
+            0x41, 0xC1, 0xC0, 0x05, // rol r8d, 5
+            0x49, 0xC1, 0xC7, 0x0D, // rol r15, 13
+            0x41, 0xD3, 0xC0, // rol r8d, cl
+            0x49, 0xD3, 0xC7, // rol r15, cl
+            0xD1, 0xC8, // ror eax, 1
+            0x41, 0xC1, 0xC9, 0x07, // ror r9d, 7
+            0x49, 0xC1, 0xCE, 0x13, // ror r14, 19
+            0x41, 0xD3, 0xCA, // ror r10d, cl
+            0x49, 0xD3, 0xCC, // ror r12, cl
+            0x41, 0x0F, 0xBC, 0xC0, // bsf eax, r8d
+            0x4D, 0x0F, 0xBD, 0xDF, // bsr r11, r15
+        ]
+    );
+
+    // 2. Live execution across Tier 1 & Tier 2 for Rol/Ror/PopCount/Lzc/Tzc/BitLog2
+    //    with edge cases (0, 1, u32::MAX, u64::MAX, negative offsets).
+    let make_rot_mod = |is_rol: bool, ty: IrType| IrModule {
+        functions: vec![IrFunction {
+            name: String::from("Rot"),
+            params: vec![ty, IrType::I32],
+            return_type: Some(ty),
+            locals: Vec::new(),
+            value_types: vec![ty, IrType::I32, ty],
+            blocks: vec![BasicBlock {
+                id: BlockId(0),
+                il_start_offset: 0,
+                instructions: vec![
+                    IrInst::LoadArg {
+                        dst: ValueId(0),
+                        index: 0,
+                        ty,
+                    },
+                    IrInst::LoadArg {
+                        dst: ValueId(1),
+                        index: 1,
+                        ty: IrType::I32,
+                    },
+                    if is_rol {
+                        IrInst::Rol {
+                            dst: ValueId(2),
+                            lhs: ValueId(0),
+                            rhs: ValueId(1),
+                            ty,
+                        }
+                    } else {
+                        IrInst::Ror {
+                            dst: ValueId(2),
+                            lhs: ValueId(0),
+                            rhs: ValueId(1),
+                            ty,
+                        }
+                    },
+                ],
+                terminator: Terminator::Ret(Some((ValueId(2), ty))),
+            }],
+            safepoints: Vec::new(),
+        }],
+        entry_index: 0,
+        method_tokens: Vec::new(),
+        static_fields: Vec::new(),
+    };
+
+    let mut engine = JitExecutionEngine::new();
+    for level in [OptLevel::Tier1Baseline, OptLevel::Tier2Optimizing] {
+        let (rol32, _) =
+            engine.compile_ir_module_with_level(&make_rot_mod(true, IrType::I32), level)?;
+        let (ror32, _) =
+            engine.compile_ir_module_with_level(&make_rot_mod(false, IrType::I32), level)?;
+        let (rol64, _) =
+            engine.compile_ir_module_with_level(&make_rot_mod(true, IrType::I64), level)?;
+        let (ror64, _) =
+            engine.compile_ir_module_with_level(&make_rot_mod(false, IrType::I64), level)?;
+        assert!(rol32.is_execute_read_only()? && rol32.unwind_entry_verified());
+        assert!(ror64.is_execute_read_only()? && ror64.unwind_entry_verified());
+
+        for val in [0u32, 1, 0x1234_5678, 0x8000_0001, u32::MAX] {
+            for amt in [-33i32, -1, 0, 1, 7, 31, 32, 37] {
+                let exp_l = val.rotate_left(amt.cast_unsigned() & 31).cast_signed();
+                let exp_r = val.rotate_right(amt.cast_unsigned() & 31).cast_signed();
+                assert_eq!(
+                    rol32.invoke(&[JitValue::I32(val.cast_signed()), JitValue::I32(amt)])?,
+                    Some(JitValue::I32(exp_l))
+                );
+                assert_eq!(
+                    ror32.invoke(&[JitValue::I32(val.cast_signed()), JitValue::I32(amt)])?,
+                    Some(JitValue::I32(exp_r))
+                );
+            }
+        }
+        for val in [
+            0u64,
+            1,
+            0x0123_4567_89AB_CDEF,
+            0x8000_0000_0000_0001,
+            u64::MAX,
+        ] {
+            for amt in [-65i32, -1, 0, 1, 13, 63, 64, 71] {
+                let exp_l = val.rotate_left(amt.cast_unsigned() & 63).cast_signed();
+                let exp_r = val.rotate_right(amt.cast_unsigned() & 63).cast_signed();
+                assert_eq!(
+                    rol64.invoke(&[JitValue::I64(val.cast_signed()), JitValue::I32(amt)])?,
+                    Some(JitValue::I64(exp_l))
+                );
+                assert_eq!(
+                    ror64.invoke(&[JitValue::I64(val.cast_signed()), JitValue::I32(amt)])?,
+                    Some(JitValue::I64(exp_r))
+                );
+            }
+        }
+    }
+
+    // 3. PopCount / LeadingZeroCount / TrailingZeroCount / BitLog2 edge cases (0, 1, MAX).
+    let make_bit_unary_mod = |kind: u8, src_ty: IrType| IrModule {
+        functions: vec![IrFunction {
+            name: String::from("BitUnary"),
+            params: vec![src_ty],
+            return_type: Some(IrType::I32),
+            locals: Vec::new(),
+            value_types: vec![src_ty, IrType::I32],
+            blocks: vec![BasicBlock {
+                id: BlockId(0),
+                il_start_offset: 0,
+                instructions: vec![
+                    IrInst::LoadArg {
+                        dst: ValueId(0),
+                        index: 0,
+                        ty: src_ty,
+                    },
+                    match kind {
+                        0 => IrInst::PopCount {
+                            dst: ValueId(1),
+                            src: ValueId(0),
+                            src_ty,
+                        },
+                        1 => IrInst::LeadingZeroCount {
+                            dst: ValueId(1),
+                            src: ValueId(0),
+                            src_ty,
+                        },
+                        2 => IrInst::TrailingZeroCount {
+                            dst: ValueId(1),
+                            src: ValueId(0),
+                            src_ty,
+                        },
+                        _ => IrInst::BitLog2 {
+                            dst: ValueId(1),
+                            src: ValueId(0),
+                            src_ty,
+                        },
+                    },
+                ],
+                terminator: Terminator::Ret(Some((ValueId(1), IrType::I32))),
+            }],
+            safepoints: Vec::new(),
+        }],
+        entry_index: 0,
+        method_tokens: Vec::new(),
+        static_fields: Vec::new(),
+    };
+
+    for level in [OptLevel::Tier1Baseline, OptLevel::Tier2Optimizing] {
+        let (pop32, _) =
+            engine.compile_ir_module_with_level(&make_bit_unary_mod(0, IrType::I32), level)?;
+        let (lzc32, _) =
+            engine.compile_ir_module_with_level(&make_bit_unary_mod(1, IrType::I32), level)?;
+        let (tzc32, _) =
+            engine.compile_ir_module_with_level(&make_bit_unary_mod(2, IrType::I32), level)?;
+        let (log32, _) =
+            engine.compile_ir_module_with_level(&make_bit_unary_mod(3, IrType::I32), level)?;
+        for u in [0u32, 1, 2, 0x0001_0000, 0x8000_0000, 0xA5A5_5A5A, u32::MAX] {
+            let arg = [JitValue::I32(u.cast_signed())];
+            assert_eq!(
+                pop32.invoke(&arg)?,
+                Some(JitValue::I32(u.count_ones().cast_signed()))
+            );
+            assert_eq!(
+                lzc32.invoke(&arg)?,
+                Some(JitValue::I32(u.leading_zeros().cast_signed()))
+            );
+            assert_eq!(
+                tzc32.invoke(&arg)?,
+                Some(JitValue::I32(u.trailing_zeros().cast_signed()))
+            );
+            let exp_log = if u == 0 { 0 } else { u.ilog2().cast_signed() };
+            assert_eq!(log32.invoke(&arg)?, Some(JitValue::I32(exp_log)));
+        }
+
+        let (pop64, _) =
+            engine.compile_ir_module_with_level(&make_bit_unary_mod(0, IrType::I64), level)?;
+        let (lzc64, _) =
+            engine.compile_ir_module_with_level(&make_bit_unary_mod(1, IrType::I64), level)?;
+        let (tzc64, _) =
+            engine.compile_ir_module_with_level(&make_bit_unary_mod(2, IrType::I64), level)?;
+        let (log64, _) =
+            engine.compile_ir_module_with_level(&make_bit_unary_mod(3, IrType::I64), level)?;
+        for u in [
+            0u64,
+            1,
+            2,
+            1u64 << 32,
+            1u64 << 63,
+            0xF0F0_0F0F_A5A5_5A5A,
+            u64::MAX,
+        ] {
+            let arg = [JitValue::I64(u.cast_signed())];
+            assert_eq!(
+                pop64.invoke(&arg)?,
+                Some(JitValue::I32(u.count_ones().cast_signed()))
+            );
+            assert_eq!(
+                lzc64.invoke(&arg)?,
+                Some(JitValue::I32(u.leading_zeros().cast_signed()))
+            );
+            assert_eq!(
+                tzc64.invoke(&arg)?,
+                Some(JitValue::I32(u.trailing_zeros().cast_signed()))
+            );
+            let exp_log = if u == 0 { 0 } else { u.ilog2().cast_signed() };
+            assert_eq!(log64.invoke(&arg)?, Some(JitValue::I32(exp_log)));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn phase21c_tier2_bce_soundness_traps_null_and_mismatched_arrays() -> Result<()> {
+    use crate::{JitFaultKind, JitRuntimeContext, OptLevel};
+    use forge_cts::StaticStorage;
+    use forge_gc::{ArrayElementKind, GcHeap, GcPolicy, ManagedValue};
+    // Function: `for (int i = 0; i < a.Length; i++) acc += a[i] + b[i];`
+    // BCE MUST eliminate `a[i]`'s bounds check (bounds_checks_eliminated == 1),
+    // MUST keep `b[i]` checked (different parameter array!), AND MUST still trap
+    // NullReferenceException when `a == null` or `b == null` and IndexOutOfRangeException
+    // when `b.Length < a.Length`!
+    let pair_mod = IrModule {
+        functions: vec![IrFunction {
+            name: String::from("SumPair"),
+            params: vec![IrType::GC_REF, IrType::GC_REF],
+            return_type: Some(IrType::I32),
+            locals: vec![IrType::I32, IrType::I32],
+            value_types: vec![
+                IrType::I32,    // v0: 0
+                IrType::I32,    // v1: 0
+                IrType::I32,    // v2: i (hdr)
+                IrType::GC_REF, // v3: a (hdr)
+                IrType::I32,    // v4: a.Length
+                IrType::GC_REF, // v5: a (body)
+                IrType::I32,    // v6: i (body)
+                IrType::I32,    // v7: a[i]
+                IrType::GC_REF, // v8: b (body)
+                IrType::I32,    // v9: b[i]
+                IrType::I32,    // v10: a[i] + b[i]
+                IrType::I32,    // v11: acc
+                IrType::I32,    // v12: acc + pair
+                IrType::I32,    // v13: i (step)
+                IrType::I32,    // v14: 1
+                IrType::I32,    // v15: i + 1
+                IrType::I32,    // v16: ret acc
+            ],
+            blocks: vec![
+                BasicBlock {
+                    id: BlockId(0),
+                    il_start_offset: 0,
+                    instructions: vec![
+                        IrInst::ConstI32 {
+                            dst: ValueId(0),
+                            value: 0,
+                        },
+                        IrInst::StoreLocal {
+                            index: 0,
+                            value: ValueId(0),
+                            ty: IrType::I32,
+                        },
+                        IrInst::ConstI32 {
+                            dst: ValueId(1),
+                            value: 0,
+                        },
+                        IrInst::StoreLocal {
+                            index: 1,
+                            value: ValueId(1),
+                            ty: IrType::I32,
+                        },
+                    ],
+                    terminator: Terminator::Br { target: BlockId(1) },
+                },
+                BasicBlock {
+                    id: BlockId(1),
+                    il_start_offset: 8,
+                    instructions: vec![
+                        IrInst::LoadLocal {
+                            dst: ValueId(2),
+                            index: 0,
+                            ty: IrType::I32,
+                        },
+                        IrInst::LoadArg {
+                            dst: ValueId(3),
+                            index: 0,
+                            ty: IrType::GC_REF,
+                        },
+                        IrInst::LoadArrayLen {
+                            dst: ValueId(4),
+                            array: ValueId(3),
+                        },
+                    ],
+                    terminator: Terminator::CondBr {
+                        kind: CondBranchKind::Blt,
+                        lhs: ValueId(2),
+                        rhs: ValueId(4),
+                        operand_ty: IrType::I32,
+                        target: BlockId(2),
+                        fallthrough: BlockId(3),
+                    },
+                },
+                BasicBlock {
+                    id: BlockId(2),
+                    il_start_offset: 16,
+                    instructions: vec![
+                        IrInst::LoadArg {
+                            dst: ValueId(5),
+                            index: 0,
+                            ty: IrType::GC_REF,
+                        },
+                        IrInst::LoadLocal {
+                            dst: ValueId(6),
+                            index: 0,
+                            ty: IrType::I32,
+                        },
+                        IrInst::LoadArrayElemI32 {
+                            dst: ValueId(7),
+                            array: ValueId(5),
+                            index: ValueId(6),
+                        },
+                        IrInst::LoadArg {
+                            dst: ValueId(8),
+                            index: 1,
+                            ty: IrType::GC_REF,
+                        },
+                        IrInst::LoadArrayElemI32 {
+                            dst: ValueId(9),
+                            array: ValueId(8),
+                            index: ValueId(6),
+                        },
+                        IrInst::Add {
+                            dst: ValueId(10),
+                            lhs: ValueId(7),
+                            rhs: ValueId(9),
+                            ty: IrType::I32,
+                        },
+                        IrInst::LoadLocal {
+                            dst: ValueId(11),
+                            index: 1,
+                            ty: IrType::I32,
+                        },
+                        IrInst::Add {
+                            dst: ValueId(12),
+                            lhs: ValueId(11),
+                            rhs: ValueId(10),
+                            ty: IrType::I32,
+                        },
+                        IrInst::StoreLocal {
+                            index: 1,
+                            value: ValueId(12),
+                            ty: IrType::I32,
+                        },
+                        IrInst::LoadLocal {
+                            dst: ValueId(13),
+                            index: 0,
+                            ty: IrType::I32,
+                        },
+                        IrInst::ConstI32 {
+                            dst: ValueId(14),
+                            value: 1,
+                        },
+                        IrInst::Add {
+                            dst: ValueId(15),
+                            lhs: ValueId(13),
+                            rhs: ValueId(14),
+                            ty: IrType::I32,
+                        },
+                        IrInst::StoreLocal {
+                            index: 0,
+                            value: ValueId(15),
+                            ty: IrType::I32,
+                        },
+                    ],
+                    terminator: Terminator::Br { target: BlockId(1) },
+                },
+                BasicBlock {
+                    id: BlockId(3),
+                    il_start_offset: 40,
+                    instructions: vec![IrInst::LoadLocal {
+                        dst: ValueId(16),
+                        index: 1,
+                        ty: IrType::I32,
+                    }],
+                    terminator: Terminator::Ret(Some((ValueId(16), IrType::I32))),
+                },
+            ],
+            safepoints: Vec::new(),
+        }],
+        entry_index: 0,
+        method_tokens: Vec::new(),
+        static_fields: Vec::new(),
+    };
+
+    let mut engine = JitExecutionEngine::new();
+    let (compiled, report) =
+        engine.compile_ir_module_with_level(&pair_mod, OptLevel::Tier2Optimizing)?;
+    assert_eq!(report.opt_stats.array_views_hoisted, 2);
+    assert_eq!(
+        report.opt_stats.bounds_checks_eliminated, 1,
+        "only `a[i]` is proven by `i < a.Length`; `b[i]` MUST remain bounds-checked!"
+    );
+
+    let mut heap = GcHeap::new(GcPolicy::new().with_collection_threshold(None));
+    let a = heap.alloc_array(ArrayElementKind::I32, 4)?;
+    let b_ok = heap.alloc_array(ArrayElementKind::I32, 4)?;
+    let b_short = heap.alloc_array(ArrayElementKind::I32, 2)?;
+    for i in 0..4usize {
+        let i_i32 = i32::try_from(i).unwrap_or(0);
+        heap.set_array_element(a, i, ManagedValue::I32(i_i32 + 1))?;
+        heap.set_array_element(b_ok, i, ManagedValue::I32(i_i32 * 10))?;
+    }
+    let mut statics = StaticStorage::default();
+
+    // 1. Valid equal-length arrays succeed.
+    {
+        let mut ctx = JitRuntimeContext::new(&mut heap, &mut statics, &[], &[]);
+        let res = compiled.invoke_with_context(
+            &[JitValue::GcRef(Some(a)), JitValue::GcRef(Some(b_ok))],
+            &mut ctx,
+        )?;
+        assert_eq!(ctx.fault(), JitFaultKind::None);
+        assert_eq!(res, Some(JitValue::I32((1 + 2 + 3 + 4) + (10 + 20 + 30))));
+    }
+
+    // 2. Shorter `b` traps with exact IndexOutOfRangeException!
+    {
+        let mut ctx = JitRuntimeContext::new(&mut heap, &mut statics, &[], &[]);
+        let _ = compiled.invoke_with_context(
+            &[JitValue::GcRef(Some(a)), JitValue::GcRef(Some(b_short))],
+            &mut ctx,
+        );
+        assert_eq!(ctx.fault(), JitFaultKind::IndexOutOfRange);
+    }
+
+    // 3. Null `a` traps with exact NullReferenceException!
+    {
+        let mut ctx = JitRuntimeContext::new(&mut heap, &mut statics, &[], &[]);
+        let _ = compiled.invoke_with_context(
+            &[JitValue::GcRef(None), JitValue::GcRef(Some(b_ok))],
+            &mut ctx,
+        );
+        assert_eq!(ctx.fault(), JitFaultKind::NullReference);
+    }
+
+    // 4. Null `b` traps with exact NullReferenceException!
+    {
+        let mut ctx = JitRuntimeContext::new(&mut heap, &mut statics, &[], &[]);
+        let _ = compiled
+            .invoke_with_context(&[JitValue::GcRef(Some(a)), JitValue::GcRef(None)], &mut ctx);
+        assert_eq!(ctx.fault(), JitFaultKind::NullReference);
+    }
+    Ok(())
+}

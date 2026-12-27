@@ -340,6 +340,69 @@ pub enum IrInst {
         /// Value and result type (`I32` or `I64`).
         ty: IrType,
     },
+    /// Bitwise rotate left (`System.Numerics.BitOperations::RotateLeft`, x64 `rol`),
+    /// masking rotation amount by width (`& 31` for `I32`, `& 63` for `I64`).
+    Rol {
+        /// Destination SSA value.
+        dst: ValueId,
+        /// Value to rotate (`ty`).
+        lhs: ValueId,
+        /// Rotation count (`I32` or `I64`).
+        rhs: ValueId,
+        /// Value and result type (`I32` or `I64`).
+        ty: IrType,
+    },
+    /// Bitwise rotate right (`System.Numerics.BitOperations::RotateRight`, x64 `ror`),
+    /// masking rotation amount by width (`& 31` for `I32`, `& 63` for `I64`).
+    Ror {
+        /// Destination SSA value.
+        dst: ValueId,
+        /// Value to rotate (`ty`).
+        lhs: ValueId,
+        /// Rotation count (`I32` or `I64`).
+        rhs: ValueId,
+        /// Value and result type (`I32` or `I64`).
+        ty: IrType,
+    },
+    /// Population count of set bits (`System.Numerics.BitOperations::PopCount`), producing `I32`.
+    PopCount {
+        /// Destination `I32` SSA value (`0..=32` or `0..=64`).
+        dst: ValueId,
+        /// Source integer operand (`src_ty`).
+        src: ValueId,
+        /// Source operand width (`I32` or `I64`).
+        src_ty: IrType,
+    },
+    /// Count of leading zero bits (`System.Numerics.BitOperations::LeadingZeroCount`),
+    /// producing `I32` (`32` for `0u32`, `64` for `0u64`).
+    LeadingZeroCount {
+        /// Destination `I32` SSA value (`0..=32` or `0..=64`).
+        dst: ValueId,
+        /// Source integer operand (`src_ty`).
+        src: ValueId,
+        /// Source operand width (`I32` or `I64`).
+        src_ty: IrType,
+    },
+    /// Count of trailing zero bits (`System.Numerics.BitOperations::TrailingZeroCount`),
+    /// producing `I32` (`32` for `0u32`, `64` for `0u64`).
+    TrailingZeroCount {
+        /// Destination `I32` SSA value (`0..=32` or `0..=64`).
+        dst: ValueId,
+        /// Source integer operand (`src_ty`).
+        src: ValueId,
+        /// Source operand width (`I32` or `I64`).
+        src_ty: IrType,
+    },
+    /// Floor base-2 logarithm (`System.Numerics.BitOperations::Log2`), producing `I32`
+    /// (`0` for input `0`, matching `.NET 10` semantics).
+    BitLog2 {
+        /// Destination `I32` SSA value (`0..=31` or `0..=63`).
+        dst: ValueId,
+        /// Source integer operand (`src_ty`).
+        src: ValueId,
+        /// Source operand width (`I32` or `I64`).
+        src_ty: IrType,
+    },
     /// Compare equal (`ceq`), producing `I32` (`0` or `1`).
     Ceq {
         /// Destination `I32` SSA value.
@@ -685,7 +748,7 @@ pub enum IrInst {
     },
     /// Inline bounds-checked native `int[]` element load (`mov r32, [data_ptr + index*4]`).
     /// Traps with `NullReference` when `data_ptr == 0` or `IndexOutOfRange` when
-    /// `(index as u32) >= (len as u32)`.
+    /// `(index as u32) >= (len as u32)`, unless `bounds_proven` was verified by BCE.
     FastLoadArrayElemI32 {
         /// Destination `I32` SSA value.
         dst: ValueId,
@@ -697,6 +760,8 @@ pub enum IrInst {
         len: ValueId,
         /// Zero-based element index (`IrType::I32`).
         index: ValueId,
+        /// `true` when inductive BCE has proven `data_ptr != 0` and `0 <= index < len`.
+        bounds_proven: bool,
     },
     /// Inline bounds-checked native `int[]` element store (`mov [data_ptr + index*4], r32`).
     FastStoreArrayElemI32 {
@@ -710,6 +775,8 @@ pub enum IrInst {
         index: ValueId,
         /// Value to store (`IrType::I32`).
         value: ValueId,
+        /// `true` when inductive BCE has proven `data_ptr != 0` and `0 <= index < len`.
+        bounds_proven: bool,
     },
     /// Inline bounds-checked native `float[]` element load (`movss xmm, [data_ptr + index*4]`).
     FastLoadArrayElemF32 {
@@ -723,6 +790,8 @@ pub enum IrInst {
         len: ValueId,
         /// Zero-based element index (`IrType::I32`).
         index: ValueId,
+        /// `true` when inductive BCE has proven `data_ptr != 0` and `0 <= index < len`.
+        bounds_proven: bool,
     },
     /// Inline bounds-checked native `float[]` element store (`movss [data_ptr + index*4], xmm`).
     FastStoreArrayElemF32 {
@@ -736,6 +805,8 @@ pub enum IrInst {
         index: ValueId,
         /// Value to store (`IrType::F32`).
         value: ValueId,
+        /// `true` when inductive BCE has proven `data_ptr != 0` and `0 <= index < len`.
+        bounds_proven: bool,
     },
     /// Inline bounds-checked native `double[]` element load (`movsd xmm, [data_ptr + index*8]`).
     FastLoadArrayElemF64 {
@@ -749,6 +820,8 @@ pub enum IrInst {
         len: ValueId,
         /// Zero-based element index (`IrType::I32`).
         index: ValueId,
+        /// `true` when inductive BCE has proven `data_ptr != 0` and `0 <= index < len`.
+        bounds_proven: bool,
     },
     /// Inline bounds-checked native `double[]` element store (`movsd [data_ptr + index*8], xmm`).
     FastStoreArrayElemF64 {
@@ -762,6 +835,8 @@ pub enum IrInst {
         index: ValueId,
         /// Value to store (`IrType::F64`).
         value: ValueId,
+        /// `true` when inductive BCE has proven `data_ptr != 0` and `0 <= index < len`.
+        bounds_proven: bool,
     },
     /// Allocate a managed class instance (`HeapObject::Instance`) in `GcHeap` via the JIT
     /// allocation helper (passing all live JIT frame `GcRef` roots for GC safety).
@@ -969,6 +1044,82 @@ impl IrFunction {
 
         let block_count = self.blocks.len();
         let value_count = self.value_types.len();
+
+        // Pre-index ResolveArrayDataPtr and ResolveArrayLen definitions so `bounds_proven`
+        // fast array ops can be structurally validated against matching hoisted views.
+        let mut resolved_data_ptrs: std::collections::HashMap<
+            ValueId,
+            Option<(ValueId, FastArrayElemKind)>,
+        > = std::collections::HashMap::new();
+        let mut resolved_lens: std::collections::HashMap<
+            ValueId,
+            Option<(ValueId, FastArrayElemKind)>,
+        > = std::collections::HashMap::new();
+        for block in &self.blocks {
+            for inst in &block.instructions {
+                match *inst {
+                    IrInst::ResolveArrayDataPtr {
+                        dst,
+                        array,
+                        elem_kind,
+                    } => {
+                        resolved_data_ptrs
+                            .entry(dst)
+                            .and_modify(|slot| *slot = None)
+                            .or_insert(Some((array, elem_kind)));
+                    }
+                    IrInst::ResolveArrayLen {
+                        dst,
+                        array,
+                        elem_kind,
+                    } => {
+                        resolved_lens
+                            .entry(dst)
+                            .and_modify(|slot| *slot = None)
+                            .or_insert(Some((array, elem_kind)));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let check_bounds_proven = |array: ValueId,
+                                   data_ptr: ValueId,
+                                   len: ValueId,
+                                   index: ValueId,
+                                   expected_kind: FastArrayElemKind,
+                                   ctx: &str|
+         -> Result<()> {
+            if self.value_types[index.0 as usize] != IrType::I32 {
+                return Err(ForgeError::runtime(
+                    701,
+                    format!(
+                        "IR function `{}` {ctx} with bounds_proven=true requires I32 index",
+                        self.name
+                    ),
+                ));
+            }
+            if resolved_data_ptrs.get(&data_ptr).copied().flatten() != Some((array, expected_kind))
+            {
+                return Err(ForgeError::runtime(
+                    701,
+                    format!(
+                        "IR function `{}` {ctx} with bounds_proven=true requires matching unique ResolveArrayDataPtr",
+                        self.name
+                    ),
+                ));
+            }
+            if resolved_lens.get(&len).copied().flatten() != Some((array, expected_kind)) {
+                return Err(ForgeError::runtime(
+                    701,
+                    format!(
+                        "IR function `{}` {ctx} with bounds_proven=true requires matching unique ResolveArrayLen",
+                        self.name
+                    ),
+                ));
+            }
+            Ok(())
+        };
 
         let check_val = |v: ValueId, ctx: &str| -> Result<()> {
             if usize::try_from(v.0).unwrap_or(usize::MAX) >= value_count {
@@ -1209,7 +1360,9 @@ impl IrFunction {
                     }
                     IrInst::Shl { dst, lhs, rhs, ty }
                     | IrInst::Shr { dst, lhs, rhs, ty }
-                    | IrInst::ShrUn { dst, lhs, rhs, ty } => {
+                    | IrInst::ShrUn { dst, lhs, rhs, ty }
+                    | IrInst::Rol { dst, lhs, rhs, ty }
+                    | IrInst::Ror { dst, lhs, rhs, ty } => {
                         check_val(*dst, "shift_dst")?;
                         check_val(*lhs, "shift_lhs")?;
                         check_val(*rhs, "shift_rhs")?;
@@ -1221,7 +1374,26 @@ impl IrFunction {
                             return Err(ForgeError::runtime(
                                 701,
                                 format!(
-                                    "IR function `{}` shift op requires integer operands",
+                                    "IR function `{}` shift/rotate op requires integer operands",
+                                    self.name
+                                ),
+                            ));
+                        }
+                    }
+                    IrInst::PopCount { dst, src, src_ty }
+                    | IrInst::LeadingZeroCount { dst, src, src_ty }
+                    | IrInst::TrailingZeroCount { dst, src, src_ty }
+                    | IrInst::BitLog2 { dst, src, src_ty } => {
+                        check_val(*dst, "bitop_dst")?;
+                        check_val(*src, "bitop_src")?;
+                        if !src_ty.is_int()
+                            || self.value_types[src.0 as usize] != *src_ty
+                            || self.value_types[dst.0 as usize] != IrType::I32
+                        {
+                            return Err(ForgeError::runtime(
+                                701,
+                                format!(
+                                    "IR function `{}` bit-counting op requires matching integer src and I32 dst",
                                     self.name
                                 ),
                             ));
@@ -1694,6 +1866,7 @@ impl IrFunction {
                         data_ptr,
                         len,
                         index,
+                        bounds_proven,
                     } => {
                         check_val(*dst, "fast_load_array_i32_dst")?;
                         check_val(*array, "fast_load_array_i32_arr")?;
@@ -1714,6 +1887,16 @@ impl IrFunction {
                                 ),
                             ));
                         }
+                        if *bounds_proven {
+                            check_bounds_proven(
+                                *array,
+                                *data_ptr,
+                                *len,
+                                *index,
+                                FastArrayElemKind::I32,
+                                "FastLoadArrayElemI32",
+                            )?;
+                        }
                     }
                     IrInst::FastStoreArrayElemI32 {
                         array,
@@ -1721,6 +1904,7 @@ impl IrFunction {
                         len,
                         index,
                         value,
+                        bounds_proven,
                     } => {
                         check_val(*array, "fast_store_array_i32_arr")?;
                         check_val(*data_ptr, "fast_store_array_i32_ptr")?;
@@ -1741,6 +1925,16 @@ impl IrFunction {
                                 ),
                             ));
                         }
+                        if *bounds_proven {
+                            check_bounds_proven(
+                                *array,
+                                *data_ptr,
+                                *len,
+                                *index,
+                                FastArrayElemKind::I32,
+                                "FastStoreArrayElemI32",
+                            )?;
+                        }
                     }
                     IrInst::FastLoadArrayElemF32 {
                         dst,
@@ -1748,6 +1942,7 @@ impl IrFunction {
                         data_ptr,
                         len,
                         index,
+                        bounds_proven,
                     } => {
                         check_val(*dst, "fast_load_array_f32_dst")?;
                         check_val(*array, "fast_load_array_f32_arr")?;
@@ -1768,6 +1963,16 @@ impl IrFunction {
                                 ),
                             ));
                         }
+                        if *bounds_proven {
+                            check_bounds_proven(
+                                *array,
+                                *data_ptr,
+                                *len,
+                                *index,
+                                FastArrayElemKind::F32,
+                                "FastLoadArrayElemF32",
+                            )?;
+                        }
                     }
                     IrInst::FastStoreArrayElemF32 {
                         array,
@@ -1775,6 +1980,7 @@ impl IrFunction {
                         len,
                         index,
                         value,
+                        bounds_proven,
                     } => {
                         check_val(*array, "fast_store_array_f32_arr")?;
                         check_val(*data_ptr, "fast_store_array_f32_ptr")?;
@@ -1795,6 +2001,16 @@ impl IrFunction {
                                 ),
                             ));
                         }
+                        if *bounds_proven {
+                            check_bounds_proven(
+                                *array,
+                                *data_ptr,
+                                *len,
+                                *index,
+                                FastArrayElemKind::F32,
+                                "FastStoreArrayElemF32",
+                            )?;
+                        }
                     }
                     IrInst::FastLoadArrayElemF64 {
                         dst,
@@ -1802,6 +2018,7 @@ impl IrFunction {
                         data_ptr,
                         len,
                         index,
+                        bounds_proven,
                     } => {
                         check_val(*dst, "fast_load_array_f64_dst")?;
                         check_val(*array, "fast_load_array_f64_arr")?;
@@ -1822,6 +2039,16 @@ impl IrFunction {
                                 ),
                             ));
                         }
+                        if *bounds_proven {
+                            check_bounds_proven(
+                                *array,
+                                *data_ptr,
+                                *len,
+                                *index,
+                                FastArrayElemKind::F64,
+                                "FastLoadArrayElemF64",
+                            )?;
+                        }
                     }
                     IrInst::FastStoreArrayElemF64 {
                         array,
@@ -1829,6 +2056,7 @@ impl IrFunction {
                         len,
                         index,
                         value,
+                        bounds_proven,
                     } => {
                         check_val(*array, "fast_store_array_f64_arr")?;
                         check_val(*data_ptr, "fast_store_array_f64_ptr")?;
@@ -1848,6 +2076,16 @@ impl IrFunction {
                                     self.name
                                 ),
                             ));
+                        }
+                        if *bounds_proven {
+                            check_bounds_proven(
+                                *array,
+                                *data_ptr,
+                                *len,
+                                *index,
+                                FastArrayElemKind::F64,
+                                "FastStoreArrayElemF64",
+                            )?;
                         }
                     }
                     IrInst::AllocInstance { dst, .. } => {

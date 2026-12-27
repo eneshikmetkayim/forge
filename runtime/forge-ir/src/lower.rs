@@ -113,6 +113,26 @@ enum MathIntrinsicKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BitIntrinsicKind {
+    PopCount32,
+    PopCount64,
+    LeadingZeroCount32,
+    LeadingZeroCount64,
+    TrailingZeroCount32,
+    TrailingZeroCount64,
+    RotateLeft32,
+    RotateLeft64,
+    RotateRight32,
+    RotateRight64,
+    IsPow2I32,
+    IsPow2U32,
+    IsPow2I64,
+    IsPow2U64,
+    Log2U32,
+    Log2U64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum JitArrayElemKind {
     I32,
     F32,
@@ -127,6 +147,7 @@ struct LoweringTables<'a> {
     noop_object_ctors: &'a HashSet<MetadataToken>,
     array_elem_tokens: &'a HashMap<MetadataToken, JitArrayElemKind>,
     math_intrinsics: &'a HashMap<MetadataToken, MathIntrinsicKind>,
+    bit_intrinsics: &'a HashMap<MetadataToken, BitIntrinsicKind>,
 }
 
 /// Lowers a single decoded `CIL` method into a validated [`IrFunction`].
@@ -153,6 +174,7 @@ pub fn lower_cil_method(
     let empty_noops = HashSet::new();
     let empty_arr_toks = HashMap::new();
     let empty_math = HashMap::new();
+    let empty_bit = HashMap::new();
     let tables = LoweringTables {
         callees: &empty_callees,
         static_fields: &empty_statics,
@@ -161,6 +183,7 @@ pub fn lower_cil_method(
         noop_object_ctors: &empty_noops,
         array_elem_tokens: &empty_arr_toks,
         math_intrinsics: &empty_math,
+        bit_intrinsics: &empty_bit,
     };
     lower_cil_method_with_tables(
         metadata,
@@ -211,6 +234,7 @@ pub fn lower_assembly_method_group(
     let mut noop_object_ctors: HashSet<MetadataToken> = HashSet::new();
     let mut array_elem_tokens: HashMap<MetadataToken, JitArrayElemKind> = HashMap::new();
     let mut math_intrinsics: HashMap<MetadataToken, MathIntrinsicKind> = HashMap::new();
+    let mut bit_intrinsics: HashMap<MetadataToken, BitIntrinsicKind> = HashMap::new();
     let mut queue: VecDeque<MetadataToken> = VecDeque::new();
     let mut decoded_cache: HashMap<
         MetadataToken,
@@ -273,6 +297,10 @@ pub fn lower_assembly_method_group(
                     }
                     if let Some(intrinsic) = resolve_math_intrinsic(metadata, callee_tok)? {
                         math_intrinsics.insert(callee_tok, intrinsic);
+                        continue;
+                    }
+                    if let Some(intrinsic) = resolve_bit_intrinsic(metadata, callee_tok)? {
+                        bit_intrinsics.insert(callee_tok, intrinsic);
                         continue;
                     }
                     if callee_tok.table() != Some(TableId::MethodDef) {
@@ -451,6 +479,7 @@ pub fn lower_assembly_method_group(
         noop_object_ctors: &noop_object_ctors,
         array_elem_tokens: &array_elem_tokens,
         math_intrinsics: &math_intrinsics,
+        bit_intrinsics: &bit_intrinsics,
     };
 
     let mut functions = Vec::with_capacity(ordered_tokens.len());
@@ -753,6 +782,69 @@ fn resolve_math_intrinsic(
     )
 }
 
+fn resolve_bit_intrinsic(
+    metadata: &Metadata<'_>,
+    token: MetadataToken,
+) -> Result<Option<BitIntrinsicKind>> {
+    if token.table() != Some(TableId::MemberRef) {
+        return Ok(None);
+    }
+    let mr = metadata.member_ref(token.row_index())?;
+    let (ns, type_name) = match mr.class.table() {
+        Some(TableId::TypeRef) => {
+            let tr = metadata.type_ref(mr.class.row_index())?;
+            (tr.type_namespace, tr.type_name)
+        }
+        Some(TableId::TypeDef) => {
+            let td = metadata.type_def(mr.class.row_index())?;
+            (td.type_namespace, td.type_name)
+        }
+        _ => return Ok(None),
+    };
+    if ns != "System.Numerics" || type_name != "BitOperations" {
+        return Ok(None);
+    }
+    let sig = MethodSig::parse(mr.signature)?;
+    if sig.has_this || sig.generic_param_count > 0 {
+        return Ok(None);
+    }
+    Ok(match (mr.name, sig.params.as_slice(), &sig.return_type) {
+        ("PopCount", [ElementType::U4], ElementType::I4) => Some(BitIntrinsicKind::PopCount32),
+        ("PopCount", [ElementType::U8], ElementType::I4) => Some(BitIntrinsicKind::PopCount64),
+        ("LeadingZeroCount", [ElementType::U4], ElementType::I4) => {
+            Some(BitIntrinsicKind::LeadingZeroCount32)
+        }
+        ("LeadingZeroCount", [ElementType::U8], ElementType::I4) => {
+            Some(BitIntrinsicKind::LeadingZeroCount64)
+        }
+        ("TrailingZeroCount", [ElementType::U4 | ElementType::I4], ElementType::I4) => {
+            Some(BitIntrinsicKind::TrailingZeroCount32)
+        }
+        ("TrailingZeroCount", [ElementType::U8 | ElementType::I8], ElementType::I4) => {
+            Some(BitIntrinsicKind::TrailingZeroCount64)
+        }
+        ("RotateLeft", [ElementType::U4, ElementType::I4], ElementType::U4) => {
+            Some(BitIntrinsicKind::RotateLeft32)
+        }
+        ("RotateLeft", [ElementType::U8, ElementType::I4], ElementType::U8) => {
+            Some(BitIntrinsicKind::RotateLeft64)
+        }
+        ("RotateRight", [ElementType::U4, ElementType::I4], ElementType::U4) => {
+            Some(BitIntrinsicKind::RotateRight32)
+        }
+        ("RotateRight", [ElementType::U8, ElementType::I4], ElementType::U8) => {
+            Some(BitIntrinsicKind::RotateRight64)
+        }
+        ("IsPow2", [ElementType::I4], ElementType::Boolean) => Some(BitIntrinsicKind::IsPow2I32),
+        ("IsPow2", [ElementType::U4], ElementType::Boolean) => Some(BitIntrinsicKind::IsPow2U32),
+        ("IsPow2", [ElementType::I8], ElementType::Boolean) => Some(BitIntrinsicKind::IsPow2I64),
+        ("IsPow2", [ElementType::U8], ElementType::Boolean) => Some(BitIntrinsicKind::IsPow2U64),
+        ("Log2", [ElementType::U4], ElementType::I4) => Some(BitIntrinsicKind::Log2U32),
+        ("Log2", [ElementType::U8], ElementType::I4) => Some(BitIntrinsicKind::Log2U64),
+        _ => None,
+    })
+}
+
 fn is_system_object_ctor(metadata: &Metadata<'_>, token: MetadataToken) -> Result<bool> {
     if token.table() != Some(TableId::MemberRef) {
         return Ok(false);
@@ -899,6 +991,7 @@ pub fn lower_cil_instructions<S: BuildHasher>(
     let empty_noops = HashSet::new();
     let empty_arr_toks = HashMap::new();
     let empty_math = HashMap::new();
+    let empty_bit = HashMap::new();
     let tables = LoweringTables {
         callees: &callees_owned,
         static_fields: &empty_statics,
@@ -907,6 +1000,7 @@ pub fn lower_cil_instructions<S: BuildHasher>(
         noop_object_ctors: &empty_noops,
         array_elem_tokens: &empty_arr_toks,
         math_intrinsics: &empty_math,
+        bit_intrinsics: &empty_bit,
     };
     lower_verified_body(
         fn_name.to_owned(),
@@ -1826,6 +1920,148 @@ fn lower_verified_body(
                         }
                         continue;
                     }
+                    if let Some(&intrinsic) = tables.bit_intrinsics.get(&callee_tok) {
+                        match intrinsic {
+                            BitIntrinsicKind::RotateLeft32 | BitIntrinsicKind::RotateLeft64 => {
+                                let ty = if intrinsic == BitIntrinsicKind::RotateLeft64 {
+                                    IrType::I64
+                                } else {
+                                    IrType::I32
+                                };
+                                let (rhs, _) = pop_val(&fn_name, decoded.offset, &mut sym_stack)?;
+                                let (lhs, _) = pop_val(&fn_name, decoded.offset, &mut sym_stack)?;
+                                let dst = alloc_value(&mut value_types, ty)?;
+                                ir_insts.push(IrInst::Rol { dst, lhs, rhs, ty });
+                                sym_stack.push((dst, ty));
+                            }
+                            BitIntrinsicKind::RotateRight32 | BitIntrinsicKind::RotateRight64 => {
+                                let ty = if intrinsic == BitIntrinsicKind::RotateRight64 {
+                                    IrType::I64
+                                } else {
+                                    IrType::I32
+                                };
+                                let (rhs, _) = pop_val(&fn_name, decoded.offset, &mut sym_stack)?;
+                                let (lhs, _) = pop_val(&fn_name, decoded.offset, &mut sym_stack)?;
+                                let dst = alloc_value(&mut value_types, ty)?;
+                                ir_insts.push(IrInst::Ror { dst, lhs, rhs, ty });
+                                sym_stack.push((dst, ty));
+                            }
+                            BitIntrinsicKind::PopCount32 | BitIntrinsicKind::PopCount64 => {
+                                let src_ty = if intrinsic == BitIntrinsicKind::PopCount64 {
+                                    IrType::I64
+                                } else {
+                                    IrType::I32
+                                };
+                                let (src, _) = pop_val(&fn_name, decoded.offset, &mut sym_stack)?;
+                                let dst = alloc_value(&mut value_types, IrType::I32)?;
+                                ir_insts.push(IrInst::PopCount { dst, src, src_ty });
+                                sym_stack.push((dst, IrType::I32));
+                            }
+                            BitIntrinsicKind::LeadingZeroCount32
+                            | BitIntrinsicKind::LeadingZeroCount64 => {
+                                let src_ty = if intrinsic == BitIntrinsicKind::LeadingZeroCount64 {
+                                    IrType::I64
+                                } else {
+                                    IrType::I32
+                                };
+                                let (src, _) = pop_val(&fn_name, decoded.offset, &mut sym_stack)?;
+                                let dst = alloc_value(&mut value_types, IrType::I32)?;
+                                ir_insts.push(IrInst::LeadingZeroCount { dst, src, src_ty });
+                                sym_stack.push((dst, IrType::I32));
+                            }
+                            BitIntrinsicKind::TrailingZeroCount32
+                            | BitIntrinsicKind::TrailingZeroCount64 => {
+                                let src_ty = if intrinsic == BitIntrinsicKind::TrailingZeroCount64 {
+                                    IrType::I64
+                                } else {
+                                    IrType::I32
+                                };
+                                let (src, _) = pop_val(&fn_name, decoded.offset, &mut sym_stack)?;
+                                let dst = alloc_value(&mut value_types, IrType::I32)?;
+                                ir_insts.push(IrInst::TrailingZeroCount { dst, src, src_ty });
+                                sym_stack.push((dst, IrType::I32));
+                            }
+                            BitIntrinsicKind::Log2U32 | BitIntrinsicKind::Log2U64 => {
+                                let src_ty = if intrinsic == BitIntrinsicKind::Log2U64 {
+                                    IrType::I64
+                                } else {
+                                    IrType::I32
+                                };
+                                let (src, _) = pop_val(&fn_name, decoded.offset, &mut sym_stack)?;
+                                let dst = alloc_value(&mut value_types, IrType::I32)?;
+                                ir_insts.push(IrInst::BitLog2 { dst, src, src_ty });
+                                sym_stack.push((dst, IrType::I32));
+                            }
+                            BitIntrinsicKind::IsPow2I32
+                            | BitIntrinsicKind::IsPow2U32
+                            | BitIntrinsicKind::IsPow2I64
+                            | BitIntrinsicKind::IsPow2U64 => {
+                                let (val_ty, signed) = match intrinsic {
+                                    BitIntrinsicKind::IsPow2I32 => (IrType::I32, true),
+                                    BitIntrinsicKind::IsPow2U32 => (IrType::I32, false),
+                                    BitIntrinsicKind::IsPow2I64 => (IrType::I64, true),
+                                    BitIntrinsicKind::IsPow2U64 => (IrType::I64, false),
+                                    _ => unreachable!(),
+                                };
+                                let (src, _) = pop_val(&fn_name, decoded.offset, &mut sym_stack)?;
+                                let c0 = alloc_value(&mut value_types, val_ty)?;
+                                let c1 = alloc_value(&mut value_types, val_ty)?;
+                                if val_ty == IrType::I64 {
+                                    ir_insts.push(IrInst::ConstI64 { dst: c0, value: 0 });
+                                    ir_insts.push(IrInst::ConstI64 { dst: c1, value: 1 });
+                                } else {
+                                    ir_insts.push(IrInst::ConstI32 { dst: c0, value: 0 });
+                                    ir_insts.push(IrInst::ConstI32 { dst: c1, value: 1 });
+                                }
+                                let pos = alloc_value(&mut value_types, IrType::I32)?;
+                                if signed {
+                                    ir_insts.push(IrInst::Cgt {
+                                        dst: pos,
+                                        lhs: src,
+                                        rhs: c0,
+                                        operand_ty: val_ty,
+                                    });
+                                } else {
+                                    ir_insts.push(IrInst::CgtUn {
+                                        dst: pos,
+                                        lhs: src,
+                                        rhs: c0,
+                                        operand_ty: val_ty,
+                                    });
+                                }
+                                let sub1 = alloc_value(&mut value_types, val_ty)?;
+                                ir_insts.push(IrInst::Sub {
+                                    dst: sub1,
+                                    lhs: src,
+                                    rhs: c1,
+                                    ty: val_ty,
+                                });
+                                let masked = alloc_value(&mut value_types, val_ty)?;
+                                ir_insts.push(IrInst::And {
+                                    dst: masked,
+                                    lhs: src,
+                                    rhs: sub1,
+                                    ty: val_ty,
+                                });
+                                let eq0 = alloc_value(&mut value_types, IrType::I32)?;
+                                ir_insts.push(IrInst::Ceq {
+                                    dst: eq0,
+                                    lhs: masked,
+                                    rhs: c0,
+                                    operand_ty: val_ty,
+                                });
+                                let dst = alloc_value(&mut value_types, IrType::I32)?;
+                                ir_insts.push(IrInst::And {
+                                    dst,
+                                    lhs: pos,
+                                    rhs: eq0,
+                                    ty: IrType::I32,
+                                });
+                                sym_stack.push((dst, IrType::I32));
+                            }
+                        }
+                        continue;
+                    }
                     let desc = tables.callees.get(&callee_tok).ok_or_else(|| {
                         ForgeError::runtime(
                             730,
@@ -2129,6 +2365,7 @@ fn check_instruction_supported(inst: Instruction, tables: &LoweringTables<'_>) -
             if tables.callees.contains_key(&tok)
                 || tables.noop_object_ctors.contains(&tok)
                 || tables.math_intrinsics.contains_key(&tok)
+                || tables.bit_intrinsics.contains_key(&tok)
             {
                 None
             } else {
@@ -2476,6 +2713,45 @@ fn simulate_type_step(
                     check_ty_eq(fn_name, off, expected, actual, "math intrinsic")?;
                 }
                 stack.push(expected);
+                return Ok(TypeStepFlow::Continue);
+            }
+            if let Some(&intrinsic) = tables.bit_intrinsics.get(&tok) {
+                match intrinsic {
+                    BitIntrinsicKind::RotateLeft32 | BitIntrinsicKind::RotateRight32 => {
+                        let amt_ty = pop_ty(fn_name, off, stack, "bit rotate offset")?;
+                        check_ty_eq(fn_name, off, IrType::I32, amt_ty, "bit rotate offset")?;
+                        let val_ty = pop_ty(fn_name, off, stack, "bit rotate value")?;
+                        check_ty_eq(fn_name, off, IrType::I32, val_ty, "bit rotate value")?;
+                        stack.push(IrType::I32);
+                    }
+                    BitIntrinsicKind::RotateLeft64 | BitIntrinsicKind::RotateRight64 => {
+                        let amt_ty = pop_ty(fn_name, off, stack, "bit rotate offset")?;
+                        check_ty_eq(fn_name, off, IrType::I32, amt_ty, "bit rotate offset")?;
+                        let val_ty = pop_ty(fn_name, off, stack, "bit rotate value")?;
+                        check_ty_eq(fn_name, off, IrType::I64, val_ty, "bit rotate value")?;
+                        stack.push(IrType::I64);
+                    }
+                    BitIntrinsicKind::PopCount32
+                    | BitIntrinsicKind::LeadingZeroCount32
+                    | BitIntrinsicKind::TrailingZeroCount32
+                    | BitIntrinsicKind::IsPow2I32
+                    | BitIntrinsicKind::IsPow2U32
+                    | BitIntrinsicKind::Log2U32 => {
+                        let val_ty = pop_ty(fn_name, off, stack, "bit intrinsic")?;
+                        check_ty_eq(fn_name, off, IrType::I32, val_ty, "bit intrinsic")?;
+                        stack.push(IrType::I32);
+                    }
+                    BitIntrinsicKind::PopCount64
+                    | BitIntrinsicKind::LeadingZeroCount64
+                    | BitIntrinsicKind::TrailingZeroCount64
+                    | BitIntrinsicKind::IsPow2I64
+                    | BitIntrinsicKind::IsPow2U64
+                    | BitIntrinsicKind::Log2U64 => {
+                        let val_ty = pop_ty(fn_name, off, stack, "bit intrinsic")?;
+                        check_ty_eq(fn_name, off, IrType::I64, val_ty, "bit intrinsic")?;
+                        stack.push(IrType::I32);
+                    }
+                }
                 return Ok(TypeStepFlow::Continue);
             }
             let desc = tables.callees.get(&tok).ok_or_else(|| {

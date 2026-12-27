@@ -2647,3 +2647,230 @@ fn uri_rfc3986_parsing_escaping_and_7bit_varint() -> Result<()> {
     assert_eq!(v4, vec![0x80, 0x80, 0x01]);
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn phase21c_bit_operations_corelib_semantics() -> Result<()> {
+    let mut heap = GcHeap::new(GcPolicy::default());
+    let types = TypeTable::builtin_only();
+    let monitors = MonitorTable::new();
+    let mut host = TestHost::new(0);
+    let mut ctx = CoreLibContext {
+        heap: &mut heap,
+        types: &types,
+        monitors: &monitors,
+        thread_id: ManagedThreadId::MAIN,
+        host: &mut host,
+    };
+
+    let call = |ctx: &mut CoreLibContext<'_>,
+                name: &str,
+                params: Vec<ElementType>,
+                ret: ElementType,
+                args: &[CoreValue]|
+     -> Result<CoreLibOutcome> {
+        let method_sig = sig(false, params, ret);
+        dispatch_static_method(
+            ctx,
+            "System.Numerics",
+            "BitOperations",
+            name,
+            &method_sig,
+            args,
+        )
+    };
+
+    // PopCount
+    assert_eq!(
+        call(
+            &mut ctx,
+            "PopCount",
+            vec![ElementType::U4],
+            ElementType::I4,
+            &[CoreValue::I32(0)]
+        )?,
+        CoreLibOutcome::Returned(Some(CoreValue::I32(0)))
+    );
+    assert_eq!(
+        call(
+            &mut ctx,
+            "PopCount",
+            vec![ElementType::U4],
+            ElementType::I4,
+            &[CoreValue::I32(u32::MAX.cast_signed())]
+        )?,
+        CoreLibOutcome::Returned(Some(CoreValue::I32(32)))
+    );
+    assert_eq!(
+        call(
+            &mut ctx,
+            "PopCount",
+            vec![ElementType::U8],
+            ElementType::I4,
+            &[CoreValue::I64(u64::MAX.cast_signed())]
+        )?,
+        CoreLibOutcome::Returned(Some(CoreValue::I32(64)))
+    );
+
+    // LeadingZeroCount & TrailingZeroCount
+    assert_eq!(
+        call(
+            &mut ctx,
+            "LeadingZeroCount",
+            vec![ElementType::U4],
+            ElementType::I4,
+            &[CoreValue::I32(0)]
+        )?,
+        CoreLibOutcome::Returned(Some(CoreValue::I32(32)))
+    );
+    assert_eq!(
+        call(
+            &mut ctx,
+            "LeadingZeroCount",
+            vec![ElementType::U8],
+            ElementType::I4,
+            &[CoreValue::I64(0)]
+        )?,
+        CoreLibOutcome::Returned(Some(CoreValue::I32(64)))
+    );
+    assert_eq!(
+        call(
+            &mut ctx,
+            "TrailingZeroCount",
+            vec![ElementType::I4],
+            ElementType::I4,
+            &[CoreValue::I32(i32::MIN)]
+        )?,
+        CoreLibOutcome::Returned(Some(CoreValue::I32(31)))
+    );
+    assert_eq!(
+        call(
+            &mut ctx,
+            "TrailingZeroCount",
+            vec![ElementType::I8],
+            ElementType::I4,
+            &[CoreValue::I64(i64::MIN)]
+        )?,
+        CoreLibOutcome::Returned(Some(CoreValue::I32(63)))
+    );
+
+    // RotateLeft & RotateRight (including negative & > width offsets)
+    assert_eq!(
+        call(
+            &mut ctx,
+            "RotateLeft",
+            vec![ElementType::U4, ElementType::I4],
+            ElementType::U4,
+            &[
+                CoreValue::I32(0x8000_0001u32.cast_signed()),
+                CoreValue::I32(1)
+            ]
+        )?,
+        CoreLibOutcome::Returned(Some(CoreValue::I32(3)))
+    );
+    assert_eq!(
+        call(
+            &mut ctx,
+            "RotateRight",
+            vec![ElementType::U4, ElementType::I4],
+            ElementType::U4,
+            &[CoreValue::I32(1), CoreValue::I32(1)]
+        )?,
+        CoreLibOutcome::Returned(Some(CoreValue::I32(0x8000_0000u32.cast_signed())))
+    );
+    assert_eq!(
+        call(
+            &mut ctx,
+            "RotateLeft",
+            vec![ElementType::U8, ElementType::I4],
+            ElementType::U8,
+            &[CoreValue::I64(1), CoreValue::I32(-1)]
+        )?,
+        CoreLibOutcome::Returned(Some(CoreValue::I64(i64::MIN)))
+    );
+
+    // IsPow2 (signed vs unsigned edge cases)
+    assert_eq!(
+        call(
+            &mut ctx,
+            "IsPow2",
+            vec![ElementType::I4],
+            ElementType::Boolean,
+            &[CoreValue::I32(i32::MIN)]
+        )?,
+        CoreLibOutcome::Returned(Some(CoreValue::I32(0)))
+    );
+    assert_eq!(
+        call(
+            &mut ctx,
+            "IsPow2",
+            vec![ElementType::U4],
+            ElementType::Boolean,
+            &[CoreValue::I32(i32::MIN)]
+        )?,
+        CoreLibOutcome::Returned(Some(CoreValue::I32(1)))
+    );
+    assert_eq!(
+        call(
+            &mut ctx,
+            "IsPow2",
+            vec![ElementType::I8],
+            ElementType::Boolean,
+            &[CoreValue::I64(i64::MIN)]
+        )?,
+        CoreLibOutcome::Returned(Some(CoreValue::I32(0)))
+    );
+    assert_eq!(
+        call(
+            &mut ctx,
+            "IsPow2",
+            vec![ElementType::U8],
+            ElementType::Boolean,
+            &[CoreValue::I64(i64::MIN)]
+        )?,
+        CoreLibOutcome::Returned(Some(CoreValue::I32(1)))
+    );
+
+    // Log2 (0 -> 0 matching .NET 10!)
+    assert_eq!(
+        call(
+            &mut ctx,
+            "Log2",
+            vec![ElementType::U4],
+            ElementType::I4,
+            &[CoreValue::I32(0)]
+        )?,
+        CoreLibOutcome::Returned(Some(CoreValue::I32(0)))
+    );
+    assert_eq!(
+        call(
+            &mut ctx,
+            "Log2",
+            vec![ElementType::U4],
+            ElementType::I4,
+            &[CoreValue::I32(u32::MAX.cast_signed())]
+        )?,
+        CoreLibOutcome::Returned(Some(CoreValue::I32(31)))
+    );
+    assert_eq!(
+        call(
+            &mut ctx,
+            "Log2",
+            vec![ElementType::U8],
+            ElementType::I4,
+            &[CoreValue::I64(0)]
+        )?,
+        CoreLibOutcome::Returned(Some(CoreValue::I32(0)))
+    );
+    assert_eq!(
+        call(
+            &mut ctx,
+            "Log2",
+            vec![ElementType::U8],
+            ElementType::I4,
+            &[CoreValue::I64(u64::MAX.cast_signed())]
+        )?,
+        CoreLibOutcome::Returned(Some(CoreValue::I32(63)))
+    );
+    Ok(())
+}

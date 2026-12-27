@@ -56,8 +56,8 @@ pub use lower::{
     StaticFieldDescriptor, lower_assembly_method_group, lower_cil_instructions, lower_cil_method,
 };
 pub use opt::{
-    OptStats, hoist_array_views, hoist_loop_invariants, inline_small_leaf_calls, optimize_function,
-    optimize_module,
+    OptStats, cse_pure_ops, eliminate_proven_bounds_checks, hoist_array_views,
+    hoist_loop_invariants, inline_small_leaf_calls, optimize_function, optimize_module,
 };
 pub use types::{
     BlockId, IrType, JitEligibility, JitFaultKind, SafepointId, SafepointMetadata, ValueId,

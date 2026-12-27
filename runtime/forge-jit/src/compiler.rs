@@ -997,9 +997,11 @@ fn emit_function(
                 }
                 IrInst::Shl { dst, lhs, rhs, ty }
                 | IrInst::Shr { dst, lhs, rhs, ty }
-                | IrInst::ShrUn { dst, lhs, rhs, ty } => {
+                | IrInst::ShrUn { dst, lhs, rhs, ty }
+                | IrInst::Rol { dst, lhs, rhs, ty }
+                | IrInst::Ror { dst, lhs, rhs, ty } => {
                     emit_load_slot(asm, Reg::Rax, layout.value_disp(*lhs)?, *ty);
-                    // Low byte CL holds the shift count; x86 automatically masks by 31/63.
+                    // Low byte CL holds the shift/rotate count; x86 automatically masks by 31/63.
                     asm.mov_rm32(Reg::Rcx, Reg::Rbp, layout.value_disp(*rhs)?);
                     match (inst, ty.is_64_bit()) {
                         (IrInst::Shl { .. }, false) => asm.shl_cl32(Reg::Rax),
@@ -1008,8 +1010,32 @@ fn emit_function(
                         (IrInst::Shr { .. }, true) => asm.sar_cl64(Reg::Rax),
                         (IrInst::ShrUn { .. }, false) => asm.shr_cl32(Reg::Rax),
                         (IrInst::ShrUn { .. }, true) => asm.shr_cl64(Reg::Rax),
+                        (IrInst::Rol { .. }, false) => asm.rol_cl32(Reg::Rax),
+                        (IrInst::Rol { .. }, true) => asm.rol_cl64(Reg::Rax),
+                        (IrInst::Ror { .. }, false) => asm.ror_cl32(Reg::Rax),
+                        (IrInst::Ror { .. }, true) => asm.ror_cl64(Reg::Rax),
                         _ => unreachable!(),
                     }
+                    asm.mov_mr64(Reg::Rbp, layout.value_disp(*dst)?, Reg::Rax);
+                }
+                IrInst::PopCount { dst, src, src_ty } => {
+                    emit_load_slot(asm, Reg::Rax, layout.value_disp(*src)?, *src_ty);
+                    emit_popcount(asm, Reg::Rax, Reg::Rax, src_ty.is_64_bit());
+                    asm.mov_mr64(Reg::Rbp, layout.value_disp(*dst)?, Reg::Rax);
+                }
+                IrInst::LeadingZeroCount { dst, src, src_ty } => {
+                    emit_load_slot(asm, Reg::Rax, layout.value_disp(*src)?, *src_ty);
+                    emit_leading_zero_count(asm, Reg::Rax, Reg::Rax, src_ty.is_64_bit())?;
+                    asm.mov_mr64(Reg::Rbp, layout.value_disp(*dst)?, Reg::Rax);
+                }
+                IrInst::TrailingZeroCount { dst, src, src_ty } => {
+                    emit_load_slot(asm, Reg::Rax, layout.value_disp(*src)?, *src_ty);
+                    emit_trailing_zero_count(asm, Reg::Rax, Reg::Rax, src_ty.is_64_bit())?;
+                    asm.mov_mr64(Reg::Rbp, layout.value_disp(*dst)?, Reg::Rax);
+                }
+                IrInst::BitLog2 { dst, src, src_ty } => {
+                    emit_load_slot(asm, Reg::Rax, layout.value_disp(*src)?, *src_ty);
+                    emit_bit_log2(asm, Reg::Rax, Reg::Rax, src_ty.is_64_bit())?;
                     asm.mov_mr64(Reg::Rbp, layout.value_disp(*dst)?, Reg::Rax);
                 }
                 IrInst::Ceq {
@@ -1553,16 +1579,19 @@ fn emit_function(
                     data_ptr,
                     len,
                     index,
+                    bounds_proven,
                     ..
                 } => {
-                    needs_null_ref_stub = true;
-                    needs_index_oob_stub = true;
-                    needs_null_or_oob_rdx_stub = true;
                     asm.mov_rm64(Reg::Rdx, Reg::Rbp, layout.value_disp(*data_ptr)?);
                     asm.mov_rm32(Reg::Rax, Reg::Rbp, layout.value_disp(*index)?);
-                    asm.mov_rm32(Reg::Rcx, Reg::Rbp, layout.value_disp(*len)?);
-                    asm.cmp_rr32(Reg::Rax, Reg::Rcx);
-                    asm.jcc(Cond::Ae, trap_null_or_oob_rdx_label);
+                    if !*bounds_proven {
+                        needs_null_ref_stub = true;
+                        needs_index_oob_stub = true;
+                        needs_null_or_oob_rdx_stub = true;
+                        asm.mov_rm32(Reg::Rcx, Reg::Rbp, layout.value_disp(*len)?);
+                        asm.cmp_rr32(Reg::Rax, Reg::Rcx);
+                        asm.jcc(Cond::Ae, trap_null_or_oob_rdx_label);
+                    }
                     asm.mov_rm32_indexed(Reg::Rcx, Reg::Rdx, Reg::Rax, 4)?;
                     asm.mov_mr64(Reg::Rbp, layout.value_disp(*dst)?, Reg::Rcx);
                 }
@@ -1571,16 +1600,19 @@ fn emit_function(
                     len,
                     index,
                     value,
+                    bounds_proven,
                     ..
                 } => {
-                    needs_null_ref_stub = true;
-                    needs_index_oob_stub = true;
-                    needs_null_or_oob_rdx_stub = true;
                     asm.mov_rm64(Reg::Rdx, Reg::Rbp, layout.value_disp(*data_ptr)?);
                     asm.mov_rm32(Reg::Rax, Reg::Rbp, layout.value_disp(*index)?);
-                    asm.mov_rm32(Reg::Rcx, Reg::Rbp, layout.value_disp(*len)?);
-                    asm.cmp_rr32(Reg::Rax, Reg::Rcx);
-                    asm.jcc(Cond::Ae, trap_null_or_oob_rdx_label);
+                    if !*bounds_proven {
+                        needs_null_ref_stub = true;
+                        needs_index_oob_stub = true;
+                        needs_null_or_oob_rdx_stub = true;
+                        asm.mov_rm32(Reg::Rcx, Reg::Rbp, layout.value_disp(*len)?);
+                        asm.cmp_rr32(Reg::Rax, Reg::Rcx);
+                        asm.jcc(Cond::Ae, trap_null_or_oob_rdx_label);
+                    }
                     asm.mov_rm32(Reg::Rcx, Reg::Rbp, layout.value_disp(*value)?);
                     asm.mov_mr32_indexed(Reg::Rdx, Reg::Rax, 4, Reg::Rcx)?;
                 }
@@ -1589,16 +1621,19 @@ fn emit_function(
                     data_ptr,
                     len,
                     index,
+                    bounds_proven,
                     ..
                 } => {
-                    needs_null_ref_stub = true;
-                    needs_index_oob_stub = true;
-                    needs_null_or_oob_rdx_stub = true;
                     asm.mov_rm64(Reg::Rdx, Reg::Rbp, layout.value_disp(*data_ptr)?);
                     asm.mov_rm32(Reg::Rax, Reg::Rbp, layout.value_disp(*index)?);
-                    asm.mov_rm32(Reg::Rcx, Reg::Rbp, layout.value_disp(*len)?);
-                    asm.cmp_rr32(Reg::Rax, Reg::Rcx);
-                    asm.jcc(Cond::Ae, trap_null_or_oob_rdx_label);
+                    if !*bounds_proven {
+                        needs_null_ref_stub = true;
+                        needs_index_oob_stub = true;
+                        needs_null_or_oob_rdx_stub = true;
+                        asm.mov_rm32(Reg::Rcx, Reg::Rbp, layout.value_disp(*len)?);
+                        asm.cmp_rr32(Reg::Rax, Reg::Rcx);
+                        asm.jcc(Cond::Ae, trap_null_or_oob_rdx_label);
+                    }
                     asm.movss_rm_indexed(Xmm::Xmm0, Reg::Rdx, Reg::Rax, 4)?;
                     emit_store_xmm_slot(asm, layout.value_disp(*dst)?, Xmm::Xmm0, IrType::F32);
                 }
@@ -1607,17 +1642,20 @@ fn emit_function(
                     len,
                     index,
                     value,
+                    bounds_proven,
                     ..
                 } => {
-                    needs_null_ref_stub = true;
-                    needs_index_oob_stub = true;
-                    needs_null_or_oob_rdx_stub = true;
                     emit_load_xmm_slot(asm, Xmm::Xmm0, layout.value_disp(*value)?, IrType::F32);
                     asm.mov_rm64(Reg::Rdx, Reg::Rbp, layout.value_disp(*data_ptr)?);
                     asm.mov_rm32(Reg::Rax, Reg::Rbp, layout.value_disp(*index)?);
-                    asm.mov_rm32(Reg::Rcx, Reg::Rbp, layout.value_disp(*len)?);
-                    asm.cmp_rr32(Reg::Rax, Reg::Rcx);
-                    asm.jcc(Cond::Ae, trap_null_or_oob_rdx_label);
+                    if !*bounds_proven {
+                        needs_null_ref_stub = true;
+                        needs_index_oob_stub = true;
+                        needs_null_or_oob_rdx_stub = true;
+                        asm.mov_rm32(Reg::Rcx, Reg::Rbp, layout.value_disp(*len)?);
+                        asm.cmp_rr32(Reg::Rax, Reg::Rcx);
+                        asm.jcc(Cond::Ae, trap_null_or_oob_rdx_label);
+                    }
                     asm.movss_mr_indexed(Reg::Rdx, Reg::Rax, 4, Xmm::Xmm0)?;
                 }
                 IrInst::FastLoadArrayElemF64 {
@@ -1625,16 +1663,19 @@ fn emit_function(
                     data_ptr,
                     len,
                     index,
+                    bounds_proven,
                     ..
                 } => {
-                    needs_null_ref_stub = true;
-                    needs_index_oob_stub = true;
-                    needs_null_or_oob_rdx_stub = true;
                     asm.mov_rm64(Reg::Rdx, Reg::Rbp, layout.value_disp(*data_ptr)?);
                     asm.mov_rm32(Reg::Rax, Reg::Rbp, layout.value_disp(*index)?);
-                    asm.mov_rm32(Reg::Rcx, Reg::Rbp, layout.value_disp(*len)?);
-                    asm.cmp_rr32(Reg::Rax, Reg::Rcx);
-                    asm.jcc(Cond::Ae, trap_null_or_oob_rdx_label);
+                    if !*bounds_proven {
+                        needs_null_ref_stub = true;
+                        needs_index_oob_stub = true;
+                        needs_null_or_oob_rdx_stub = true;
+                        asm.mov_rm32(Reg::Rcx, Reg::Rbp, layout.value_disp(*len)?);
+                        asm.cmp_rr32(Reg::Rax, Reg::Rcx);
+                        asm.jcc(Cond::Ae, trap_null_or_oob_rdx_label);
+                    }
                     asm.movsd_rm_indexed(Xmm::Xmm0, Reg::Rdx, Reg::Rax, 8)?;
                     emit_store_xmm_slot(asm, layout.value_disp(*dst)?, Xmm::Xmm0, IrType::F64);
                 }
@@ -1643,17 +1684,20 @@ fn emit_function(
                     len,
                     index,
                     value,
+                    bounds_proven,
                     ..
                 } => {
-                    needs_null_ref_stub = true;
-                    needs_index_oob_stub = true;
-                    needs_null_or_oob_rdx_stub = true;
                     emit_load_xmm_slot(asm, Xmm::Xmm0, layout.value_disp(*value)?, IrType::F64);
                     asm.mov_rm64(Reg::Rdx, Reg::Rbp, layout.value_disp(*data_ptr)?);
                     asm.mov_rm32(Reg::Rax, Reg::Rbp, layout.value_disp(*index)?);
-                    asm.mov_rm32(Reg::Rcx, Reg::Rbp, layout.value_disp(*len)?);
-                    asm.cmp_rr32(Reg::Rax, Reg::Rcx);
-                    asm.jcc(Cond::Ae, trap_null_or_oob_rdx_label);
+                    if !*bounds_proven {
+                        needs_null_ref_stub = true;
+                        needs_index_oob_stub = true;
+                        needs_null_or_oob_rdx_stub = true;
+                        asm.mov_rm32(Reg::Rcx, Reg::Rbp, layout.value_disp(*len)?);
+                        asm.cmp_rr32(Reg::Rax, Reg::Rcx);
+                        asm.jcc(Cond::Ae, trap_null_or_oob_rdx_label);
+                    }
                     asm.movsd_mr_indexed(Reg::Rdx, Reg::Rax, 8, Xmm::Xmm0)?;
                 }
                 IrInst::AllocInstance {
@@ -2181,6 +2225,12 @@ const fn inst_dst(inst: &IrInst) -> Option<ValueId> {
         | IrInst::Shl { dst, .. }
         | IrInst::Shr { dst, .. }
         | IrInst::ShrUn { dst, .. }
+        | IrInst::Rol { dst, .. }
+        | IrInst::Ror { dst, .. }
+        | IrInst::PopCount { dst, .. }
+        | IrInst::LeadingZeroCount { dst, .. }
+        | IrInst::TrailingZeroCount { dst, .. }
+        | IrInst::BitLog2 { dst, .. }
         | IrInst::Ceq { dst, .. }
         | IrInst::Cgt { dst, .. }
         | IrInst::CgtUn { dst, .. }
@@ -2263,6 +2313,8 @@ fn visit_inst_uses(inst: &IrInst, mut f: impl FnMut(ValueId)) {
         | IrInst::Shl { lhs, rhs, .. }
         | IrInst::Shr { lhs, rhs, .. }
         | IrInst::ShrUn { lhs, rhs, .. }
+        | IrInst::Rol { lhs, rhs, .. }
+        | IrInst::Ror { lhs, rhs, .. }
         | IrInst::Ceq { lhs, rhs, .. }
         | IrInst::Cgt { lhs, rhs, .. }
         | IrInst::CgtUn { lhs, rhs, .. }
@@ -2277,6 +2329,10 @@ fn visit_inst_uses(inst: &IrInst, mut f: impl FnMut(ValueId)) {
         | IrInst::Sqrt { src, .. }
         | IrInst::FAbs { src, .. }
         | IrInst::Not { src, .. }
+        | IrInst::PopCount { src, .. }
+        | IrInst::LeadingZeroCount { src, .. }
+        | IrInst::TrailingZeroCount { src, .. }
+        | IrInst::BitLog2 { src, .. }
         | IrInst::ConvI1 { src, .. }
         | IrInst::ConvI2 { src, .. }
         | IrInst::ConvI4 { src, .. }
@@ -2341,6 +2397,7 @@ fn visit_inst_uses(inst: &IrInst, mut f: impl FnMut(ValueId)) {
             len,
             index,
             value,
+            ..
         }
         | IrInst::FastStoreArrayElemF32 {
             array,
@@ -2348,6 +2405,7 @@ fn visit_inst_uses(inst: &IrInst, mut f: impl FnMut(ValueId)) {
             len,
             index,
             value,
+            ..
         }
         | IrInst::FastStoreArrayElemF64 {
             array,
@@ -2355,6 +2413,7 @@ fn visit_inst_uses(inst: &IrInst, mut f: impl FnMut(ValueId)) {
             len,
             index,
             value,
+            ..
         } => {
             f(*array);
             f(*data_ptr);
@@ -2797,6 +2856,138 @@ pub(crate) fn emit_u64_to_f64(
     asm.cvtsi2sd_64(dst, tmp1);
     asm.bind_label(done)?;
     Ok(())
+}
+
+/// Emits baseline x86-64 branchless SWAR `PopCount` (32-bit or 64-bit) into `dst`,
+/// using ONLY reserved scratch registers `RAX`, `RCX`, and `RDX`.
+pub(crate) fn emit_popcount(asm: &mut Assembler, dst: Reg, src: Reg, is_64: bool) {
+    if is_64 {
+        if src != Reg::Rax {
+            asm.mov_rr64(Reg::Rax, src);
+        }
+        asm.mov_rr64(Reg::Rcx, Reg::Rax);
+        asm.shr_ri64(Reg::Rcx, 1);
+        asm.mov_ri64(Reg::Rdx, 0x5555_5555_5555_5555_u64.cast_signed());
+        asm.and_rr64(Reg::Rcx, Reg::Rdx);
+        asm.sub_rr64(Reg::Rax, Reg::Rcx);
+
+        asm.mov_rr64(Reg::Rcx, Reg::Rax);
+        asm.shr_ri64(Reg::Rcx, 2);
+        asm.mov_ri64(Reg::Rdx, 0x3333_3333_3333_3333_u64.cast_signed());
+        asm.and_rr64(Reg::Rax, Reg::Rdx);
+        asm.and_rr64(Reg::Rcx, Reg::Rdx);
+        asm.add_rr64(Reg::Rax, Reg::Rcx);
+
+        asm.mov_rr64(Reg::Rcx, Reg::Rax);
+        asm.shr_ri64(Reg::Rcx, 4);
+        asm.add_rr64(Reg::Rax, Reg::Rcx);
+        asm.mov_ri64(Reg::Rdx, 0x0F0F_0F0F_0F0F_0F0F_u64.cast_signed());
+        asm.and_rr64(Reg::Rax, Reg::Rdx);
+
+        asm.mov_ri64(Reg::Rdx, 0x0101_0101_0101_0101_u64.cast_signed());
+        asm.imul_rr64(Reg::Rax, Reg::Rdx);
+        asm.shr_ri64(Reg::Rax, 56);
+    } else {
+        if src != Reg::Rax {
+            asm.mov_rr32(Reg::Rax, src);
+        }
+        asm.mov_rr32(Reg::Rcx, Reg::Rax);
+        asm.shr_ri32(Reg::Rcx, 1);
+        asm.and_ri32(Reg::Rcx, 0x5555_5555_u32.cast_signed());
+        asm.sub_rr32(Reg::Rax, Reg::Rcx);
+
+        asm.mov_rr32(Reg::Rcx, Reg::Rax);
+        asm.shr_ri32(Reg::Rcx, 2);
+        asm.and_ri32(Reg::Rax, 0x3333_3333_u32.cast_signed());
+        asm.and_ri32(Reg::Rcx, 0x3333_3333_u32.cast_signed());
+        asm.add_rr32(Reg::Rax, Reg::Rcx);
+
+        asm.mov_rr32(Reg::Rcx, Reg::Rax);
+        asm.shr_ri32(Reg::Rcx, 4);
+        asm.add_rr32(Reg::Rax, Reg::Rcx);
+        asm.and_ri32(Reg::Rax, 0x0F0F_0F0F_u32.cast_signed());
+
+        asm.imul_rri32(Reg::Rax, Reg::Rax, 0x0101_0101_u32.cast_signed());
+        asm.shr_ri32(Reg::Rax, 24);
+    }
+    if dst != Reg::Rax {
+        asm.mov_rr32(dst, Reg::Rax);
+    }
+}
+
+/// Emits baseline x86-64 `LeadingZeroCount` via `test` + `bsr` + `xor` (`32`/`64` for `0`).
+pub(crate) fn emit_leading_zero_count(
+    asm: &mut Assembler,
+    dst: Reg,
+    src: Reg,
+    is_64: bool,
+) -> Result<()> {
+    let nz = asm.create_label();
+    let done = asm.create_label();
+    if is_64 {
+        asm.test_rr64(src, src);
+    } else {
+        asm.test_rr32(src, src);
+    }
+    asm.jcc(Cond::Ne, nz);
+    asm.mov_ri32(dst, if is_64 { 64 } else { 32 });
+    asm.jmp(done);
+    asm.bind_label(nz)?;
+    if is_64 {
+        asm.bsr64(dst, src);
+        asm.xor_ri32(dst, 63);
+    } else {
+        asm.bsr32(dst, src);
+        asm.xor_ri32(dst, 31);
+    }
+    asm.bind_label(done)
+}
+
+/// Emits baseline x86-64 `TrailingZeroCount` via `test` + `bsf` (`32`/`64` for `0`).
+pub(crate) fn emit_trailing_zero_count(
+    asm: &mut Assembler,
+    dst: Reg,
+    src: Reg,
+    is_64: bool,
+) -> Result<()> {
+    let nz = asm.create_label();
+    let done = asm.create_label();
+    if is_64 {
+        asm.test_rr64(src, src);
+    } else {
+        asm.test_rr32(src, src);
+    }
+    asm.jcc(Cond::Ne, nz);
+    asm.mov_ri32(dst, if is_64 { 64 } else { 32 });
+    asm.jmp(done);
+    asm.bind_label(nz)?;
+    if is_64 {
+        asm.bsf64(dst, src);
+    } else {
+        asm.bsf32(dst, src);
+    }
+    asm.bind_label(done)
+}
+
+/// Emits baseline x86-64 `BitOperations.Log2` via `test` + `bsr` (`0` for `0`).
+pub(crate) fn emit_bit_log2(asm: &mut Assembler, dst: Reg, src: Reg, is_64: bool) -> Result<()> {
+    let nz = asm.create_label();
+    let done = asm.create_label();
+    if is_64 {
+        asm.test_rr64(src, src);
+    } else {
+        asm.test_rr32(src, src);
+    }
+    asm.jcc(Cond::Ne, nz);
+    asm.xor_rr32(dst, dst);
+    asm.jmp(done);
+    asm.bind_label(nz)?;
+    if is_64 {
+        asm.bsr64(dst, src);
+    } else {
+        asm.bsr32(dst, src);
+    }
+    asm.bind_label(done)
 }
 
 const fn cond_from_branch_kind(kind: CondBranchKind) -> Cond {
