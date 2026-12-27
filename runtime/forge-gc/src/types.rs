@@ -265,8 +265,58 @@ impl TypeId {
     pub const REGEX_PARSE_EXCEPTION: Self = Self(127);
     /// Built-in runtime type identifier for `System.ObjectDisposedException`.
     pub const OBJECT_DISPOSED_EXCEPTION: Self = Self(128);
+    /// Built-in runtime type identifier for `System.OperationCanceledException`.
+    pub const OPERATION_CANCELED_EXCEPTION: Self = Self(129);
+    /// Built-in runtime type identifier for `System.Threading.Tasks.TaskCanceledException`.
+    pub const TASK_CANCELED_EXCEPTION: Self = Self(130);
+    /// Built-in runtime type identifier for `System.Threading.SemaphoreFullException`.
+    pub const SEMAPHORE_FULL_EXCEPTION: Self = Self(131);
+    /// Built-in runtime type identifier for `System.Threading.Channels.ChannelClosedException`.
+    pub const CHANNEL_CLOSED_EXCEPTION: Self = Self(132);
+    /// Built-in runtime type identifier for `System.Threading.CancellationTokenSource`.
+    pub const CANCELLATION_TOKEN_SOURCE: Self = Self(133);
+    /// Built-in runtime type identifier for `System.Threading.CancellationToken`.
+    pub const CANCELLATION_TOKEN: Self = Self(134);
+    /// Built-in runtime type identifier for `System.Threading.CancellationTokenRegistration`.
+    pub const CANCELLATION_TOKEN_REGISTRATION: Self = Self(135);
+    /// Built-in runtime type identifier for `System.Threading.Tasks.TaskCompletionSource`.
+    pub const TASK_COMPLETION_SOURCE: Self = Self(136);
+    /// Built-in runtime type identifier for open generic `System.Threading.Tasks.TaskCompletionSource<T>`.
+    pub const TASK_COMPLETION_SOURCE_OF_T: Self = Self(137);
+    /// Built-in runtime type identifier for `System.Threading.SemaphoreSlim`.
+    pub const SEMAPHORE_SLIM: Self = Self(138);
+    /// Built-in runtime type identifier for `System.Threading.Channels.Channel`.
+    pub const CHANNEL: Self = Self(139);
+    /// Built-in runtime type identifier for open generic `System.Threading.Channels.Channel<T>`.
+    pub const CHANNEL_OF_T: Self = Self(140);
+    /// Built-in runtime type identifier for open generic `System.Threading.Channels.Channel<TWrite, TRead>`.
+    pub const CHANNEL_OF_TW_TR: Self = Self(141);
+    /// Built-in runtime type identifier for open generic `System.Threading.Channels.ChannelReader<T>`.
+    pub const CHANNEL_READER_OF_T: Self = Self(142);
+    /// Built-in runtime type identifier for open generic `System.Threading.Channels.ChannelWriter<T>`.
+    pub const CHANNEL_WRITER_OF_T: Self = Self(143);
+    /// Built-in runtime type identifier for `System.Threading.Tasks.ValueTask`.
+    pub const VALUE_TASK: Self = Self(144);
+    /// Built-in runtime type identifier for open generic `System.Threading.Tasks.ValueTask<T>`.
+    pub const VALUE_TASK_OF_T: Self = Self(145);
+    /// Built-in runtime type identifier for `System.Runtime.CompilerServices.ValueTaskAwaiter`.
+    pub const VALUE_TASK_AWAITER: Self = Self(146);
+    /// Built-in runtime type identifier for open generic `System.Runtime.CompilerServices.ValueTaskAwaiter<T>`.
+    pub const VALUE_TASK_AWAITER_OF_T: Self = Self(147);
+    /// Built-in runtime type identifier for `System.Runtime.CompilerServices.AsyncValueTaskMethodBuilder`.
+    pub const ASYNC_VALUE_TASK_METHOD_BUILDER: Self = Self(148);
+    /// Built-in runtime type identifier for open generic `System.Runtime.CompilerServices.AsyncValueTaskMethodBuilder<T>`.
+    pub const ASYNC_VALUE_TASK_METHOD_BUILDER_OF_T: Self = Self(149);
+    /// Built-in runtime type identifier for `System.Threading.Channels.BoundedChannelOptions`.
+    pub const BOUNDED_CHANNEL_OPTIONS: Self = Self(150);
+    /// Built-in runtime type identifier for `System.Threading.Channels.UnboundedChannelOptions`.
+    pub const UNBOUNDED_CHANNEL_OPTIONS: Self = Self(151);
+    /// Built-in runtime type identifier for `System.Threading.Channels.BoundedChannelFullMode`.
+    pub const BOUNDED_CHANNEL_FULL_MODE: Self = Self(152);
+    /// Built-in runtime type identifier for `System.Threading.Tasks.TaskCreationOptions`.
+    pub const TASK_CREATION_OPTIONS: Self = Self(153);
     /// First runtime type identifier allocated for user-defined assembly `TypeDef` rows.
-    pub const FIRST_USER_TYPE_ID: u32 = 129;
+    pub const FIRST_USER_TYPE_ID: u32 = 154;
 
     /// Constructs a [`TypeId`] from a raw non-zero numeric identifier.
     pub const fn from_raw(raw: u32) -> Self {
@@ -501,10 +551,12 @@ impl ArrayElementKind {
 pub enum TaskState {
     /// Task has not yet completed.
     Pending,
-    /// Task ran to completion without faulting.
+    /// Task ran to completion without faulting or canceling.
     Completed,
     /// Task faulted with an unhandled managed exception.
     Faulted,
+    /// Task transitioned to the canceled terminal state.
+    Canceled,
 }
 
 /// Character encoding kind represented by `System.Text.Encoding`.
@@ -1205,6 +1257,98 @@ pub enum HeapObject {
         /// Ordered `RegexMatch` object references traced by GC.
         matches: Vec<GcRef>,
     },
+    /// Managed `System.Threading.CancellationTokenSource` instance whose registered
+    /// callbacks, linked sources, and waiting tasks are precisely traced by [`crate::GcHeap`].
+    CancellationTokenSource {
+        /// Whether cancellation has been requested.
+        canceled: bool,
+        /// Whether `Dispose()` has been called.
+        disposed: bool,
+        /// Monotonic timer generation incremented by `CancelAfter`/`Cancel`/`Dispose`.
+        timer_generation: u64,
+        /// Next monotonic registration ID for `CancellationToken.Register`.
+        next_registration_id: u64,
+        /// Registered `(registration_id, Action delegate)` callbacks traced by GC.
+        callbacks: Vec<(u64, GcRef)>,
+        /// Child linked `CancellationTokenSource` handles traced by GC.
+        linked_children: Vec<GcRef>,
+        /// Parent `CancellationTokenSource` handles traced by GC (for unlink on dispose).
+        linked_parents: Vec<GcRef>,
+        /// Pending async `Task` handles awaiting cancellation notification (traced by GC).
+        cancel_waiter_tasks: Vec<GcRef>,
+    },
+    /// Managed `System.Threading.CancellationToken` value-type handle.
+    CancellationToken {
+        /// Optional backing `CancellationTokenSource` handle (traced by GC).
+        source: Option<GcRef>,
+        /// `true` for tokens constructed via `new CancellationToken(true)`.
+        always_canceled: bool,
+    },
+    /// Managed `System.Threading.CancellationTokenRegistration` value-type handle.
+    CancellationTokenRegistration {
+        /// Backing `CancellationTokenSource` handle (`None` for empty/disposed registration).
+        source: Option<GcRef>,
+        /// Registration identifier within `source`.
+        registration_id: u64,
+    },
+    /// Managed `System.Threading.Tasks.TaskCompletionSource` or `TaskCompletionSource<T>`.
+    TaskCompletionSource {
+        /// Concrete runtime [`TypeId`] (`TASK_COMPLETION_SOURCE` or closed `TASK_COMPLETION_SOURCE_OF_T`).
+        type_id: TypeId,
+        /// Backing managed `Task` or `Task<T>` handle (traced by GC).
+        task_ref: GcRef,
+    },
+    /// Managed `System.Threading.SemaphoreSlim` concurrency gate whose pending `WaitAsync`
+    /// tasks are precisely traced by [`crate::GcHeap`].
+    SemaphoreSlim {
+        /// Currently available semaphore slots.
+        current_count: i32,
+        /// Maximum permitted semaphore slots.
+        max_count: i32,
+        /// Whether `Dispose()` has been called.
+        disposed: bool,
+        /// FIFO queue of pending `WaitAsync` `Task` handles traced by GC.
+        async_waiters: VecDeque<GcRef>,
+    },
+    /// Managed `System.Threading.Channels.Channel<T>` bounded or unbounded async channel
+    /// whose buffered items, completion task/error, and async waiters are precisely traced
+    /// by [`crate::GcHeap`].
+    Channel {
+        /// Concrete closed `Channel<T>` runtime [`TypeId`].
+        type_id: TypeId,
+        /// Element classification of buffered items.
+        element_kind: ArrayElementKind,
+        /// Optional bounded capacity (`None` for unbounded channels).
+        capacity: Option<usize>,
+        /// FIFO buffered items traced by GC.
+        buffer: VecDeque<ManagedValue>,
+        /// Whether `Complete()`/`TryComplete()` has been invoked.
+        completed: bool,
+        /// Optional terminal error supplied to `Complete(Exception)`.
+        completion_error: Option<GcRef>,
+        /// `ChannelReader<T>.Completion` managed `Task` handle traced by GC.
+        completion_task: GcRef,
+        /// FIFO queue of blocked bounded writers `(item, write_task)` traced by GC.
+        pending_writers: VecDeque<(ManagedValue, GcRef)>,
+        /// FIFO queue of blocked `ReadAsync` `Task<T>` waiters traced by GC.
+        pending_readers: VecDeque<GcRef>,
+        /// FIFO queue of blocked `WaitToReadAsync` `Task<bool>` waiters traced by GC.
+        pending_wait_to_read: VecDeque<GcRef>,
+    },
+    /// Managed `System.Threading.Channels.ChannelReader<T>` view over a [`HeapObject::Channel`].
+    ChannelReader {
+        /// Concrete closed `ChannelReader<T>` runtime [`TypeId`].
+        type_id: TypeId,
+        /// Backing [`HeapObject::Channel`] handle traced by GC.
+        channel: GcRef,
+    },
+    /// Managed `System.Threading.Channels.ChannelWriter<T>` view over a [`HeapObject::Channel`].
+    ChannelWriter {
+        /// Concrete closed `ChannelWriter<T>` runtime [`TypeId`].
+        type_id: TypeId,
+        /// Backing [`HeapObject::Channel`] handle traced by GC.
+        channel: GcRef,
+    },
 }
 
 impl HeapObject {
@@ -1225,7 +1369,11 @@ impl HeapObject {
             | Self::Span { type_id, .. }
             | Self::Enumerator { type_id, .. }
             | Self::LinqSequence { type_id, .. }
-            | Self::Nullable { type_id, .. } => *type_id,
+            | Self::Nullable { type_id, .. }
+            | Self::TaskCompletionSource { type_id, .. }
+            | Self::Channel { type_id, .. }
+            | Self::ChannelReader { type_id, .. }
+            | Self::ChannelWriter { type_id, .. } => *type_id,
             Self::Array { .. } => TypeId::ARRAY,
             Self::StringBuilder { .. } => TypeId::STRING_BUILDER,
             Self::RuntimeType { .. } => TypeId::TYPE,
@@ -1249,6 +1397,10 @@ impl HeapObject {
             Self::RegexGroup { .. } => TypeId::REGEX_GROUP,
             Self::RegexGroupCollection { .. } => TypeId::REGEX_GROUP_COLLECTION,
             Self::RegexMatchCollection { .. } => TypeId::REGEX_MATCH_COLLECTION,
+            Self::CancellationTokenSource { .. } => TypeId::CANCELLATION_TOKEN_SOURCE,
+            Self::CancellationToken { .. } => TypeId::CANCELLATION_TOKEN,
+            Self::CancellationTokenRegistration { .. } => TypeId::CANCELLATION_TOKEN_REGISTRATION,
+            Self::SemaphoreSlim { .. } => TypeId::SEMAPHORE_SLIM,
         }
     }
 }

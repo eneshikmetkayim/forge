@@ -30,9 +30,9 @@ use forge_corelib::{
     dispatch_reflection_static, dispatch_span_enumerator_instance, dispatch_span_instance,
     dispatch_span_newobj, dispatch_span_static, dispatch_stack_method, dispatch_stack_newobj,
     dispatch_static_method, dispatch_task_awaiter_instance, dispatch_task_generic_static,
-    dispatch_task_of_t_instance, dispose_managed_stream_object, find_concurrent_dict_key,
-    format_boxed_value, format_datetime, format_guid, format_timespan, managed_value_hash_code,
-    managed_values_equal_with_types,
+    dispatch_task_of_t_instance, dispatch_value_task_of_t_ctor, dispose_managed_stream_object,
+    find_concurrent_dict_key, format_boxed_value, format_datetime, format_guid, format_timespan,
+    inspect_cancellation_token, managed_value_hash_code, managed_values_equal_with_types,
 };
 use forge_cts::{
     CctorState, FieldDescriptor, ObjectIntrinsic, StaticStorage, TypeTable, VTableTarget,
@@ -73,8 +73,12 @@ use crate::linq::{
     TerminalState, drive_linq_task, value_to_managed_generic,
 };
 use crate::threading::{
-    BlockingAction, PendingContinuation, ThreadCompletion, ThreadRegistry, lock_unpoisoned,
+    BlockingAction, PendingContinuation, SignalEpoch, ThreadCompletion, ThreadRegistry,
+    lock_unpoisoned,
 };
+
+#[path = "async_runtime.rs"]
+mod async_runtime;
 
 /// Maximum single 1D array element count permitted to prevent host allocation panics on
 /// adversarial inputs.
@@ -144,6 +148,7 @@ struct SharedRuntimeState {
     method_targets: Vec<ResolvedMethodTarget>,
     method_target_cache: HashMap<ResolvedMethodTarget, MethodHandle>,
     pending_continuations: HashMap<GcRef, Vec<PendingContinuation>>,
+    when_any_waiters: HashMap<GcRef, Vec<GcRef>>,
     thread_objects: HashMap<ManagedThreadId, GcRef>,
     cctor_owners: HashMap<TypeId, ManagedThreadId>,
     active_worker_threads: usize,
@@ -170,6 +175,7 @@ impl SharedRuntimeState {
             method_targets: Vec::new(),
             method_target_cache: HashMap::new(),
             pending_continuations: HashMap::new(),
+            when_any_waiters: HashMap::new(),
             thread_objects: HashMap::new(),
             cctor_owners: HashMap::new(),
             active_worker_threads: 0,
@@ -201,6 +207,10 @@ impl SharedRuntimeState {
             for c in conts {
                 out.push(c.state_machine);
             }
+        }
+        for (&task_ref, waiters) in &self.when_any_waiters {
+            out.push(task_ref);
+            out.extend(waiters.iter().copied());
         }
     }
 
@@ -505,7 +515,9 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                 ManagedThreadId::MAIN,
             );
             main_runner.prepare_root_call(method_token, args)?;
-            main_runner.run_loop(Some(&mut self.host_io), self.tiered.as_mut())
+            let res = main_runner.run_loop(Some(&mut self.host_io), self.tiered.as_mut());
+            threads.signal_shutdown();
+            res
         });
 
         // All scoped OS threads are guaranteed joined before `std::thread::scope` returns,
@@ -1057,6 +1069,43 @@ where
                         result_element_type,
                     );
                 }
+                StepOutcome::SpawnContinuations(conts) => {
+                    self.spawn_continuations(conts);
+                }
+                StepOutcome::SpawnTaskDelay {
+                    worker_tid,
+                    task_ref,
+                    millis,
+                    cts_ref,
+                    timer_id,
+                    delay_epoch,
+                } => {
+                    self.spawn_task_delay(
+                        worker_tid,
+                        task_ref,
+                        millis,
+                        cts_ref,
+                        timer_id,
+                        delay_epoch,
+                    );
+                }
+                StepOutcome::SpawnCtsTimer {
+                    worker_tid,
+                    cts_ref,
+                    millis,
+                    generation,
+                    timer_id,
+                    timer_epoch,
+                } => {
+                    self.spawn_cts_timer(
+                        worker_tid,
+                        cts_ref,
+                        millis,
+                        generation,
+                        timer_id,
+                        timer_epoch,
+                    );
+                }
             }
         }
     }
@@ -1158,11 +1207,16 @@ where
                 );
                 match task_state {
                     TaskState::Completed => Ok(()),
-                    TaskState::Faulted => {
+                    TaskState::Faulted | TaskState::Canceled => {
                         let msg = if let Some(ex_ref) = exception {
                             let inner =
                                 exception_message(&exec.state.heap, &exec.state.types, ex_ref)?;
                             Some(format!("One or more errors occurred. ({inner})"))
+                        } else if task_state == TaskState::Canceled {
+                            Some(format!(
+                                "One or more errors occurred. ({})",
+                                BuiltInExceptionKind::TaskCanceledException.default_message()
+                            ))
                         } else {
                             None
                         };
@@ -1202,11 +1256,16 @@ where
                     TaskState::Completed => {
                         current_frame_mut(&mut self.call_stack)?.push(Value::from_managed(result))
                     }
-                    TaskState::Faulted => {
+                    TaskState::Faulted | TaskState::Canceled => {
                         let msg = if let Some(ex_ref) = exception {
                             let inner =
                                 exception_message(&exec.state.heap, &exec.state.types, ex_ref)?;
                             Some(format!("One or more errors occurred. ({inner})"))
+                        } else if task_state == TaskState::Canceled {
+                            Some(format!(
+                                "One or more errors occurred. ({})",
+                                BuiltInExceptionKind::TaskCanceledException.default_message()
+                            ))
                         } else {
                             None
                         };
@@ -1260,6 +1319,15 @@ where
                         None => exec.throw_builtin(
                             &mut self.call_stack,
                             BuiltInExceptionKind::InvalidOperationException,
+                        ),
+                    },
+                    TaskState::Canceled => match exception {
+                        Some(ex_ref) => {
+                            exec.dispatch_managed_exception(&mut self.call_stack, ex_ref)
+                        }
+                        None => exec.throw_builtin(
+                            &mut self.call_stack,
+                            BuiltInExceptionKind::TaskCanceledException,
                         ),
                     },
                     TaskState::Pending => exec.throw_builtin_with_message(
@@ -1321,6 +1389,12 @@ where
                 }
                 Ok(())
             }
+            BlockingAction::SemaphoreWait {
+                sem_ref,
+                timeout_ms,
+                cts_ref,
+                returns_bool,
+            } => self.perform_semaphore_wait(sem_ref, timeout_ms, cts_ref, returns_bool),
         }
     }
 
@@ -1440,7 +1514,23 @@ where
                             _ => None,
                         };
                         if let Some(inner_task) = inner_ref {
-                            if let Err(err) = threads.wait_task(inner_task) {
+                            let need_wait = {
+                                let state = lock_unpoisoned(&shared);
+                                let is_pending = state
+                                    .heap
+                                    .task_info(inner_task)
+                                    .is_ok_and(|(_, st, _, _)| st == TaskState::Pending);
+                                if is_pending {
+                                    threads.ensure_task_latch(inner_task);
+                                }
+                                is_pending
+                            };
+                            let wait_res = if need_wait {
+                                threads.wait_task(inner_task)
+                            } else {
+                                Ok(())
+                            };
+                            if let Err(err) = wait_res {
                                 Some(err.to_string())
                             } else {
                                 let mut state = lock_unpoisoned(&shared);
@@ -1454,6 +1544,11 @@ where
                                     Ok((_, TaskState::Faulted, _, Some(ex_ref))) => state_mut
                                         .heap
                                         .fault_task(task_ref, ex_ref)
+                                        .err()
+                                        .map(|e| e.to_string()),
+                                    Ok((_, TaskState::Canceled, _, opt_ex)) => state_mut
+                                        .heap
+                                        .cancel_task(task_ref, opt_ex)
                                         .err()
                                         .map(|e| e.to_string()),
                                     Ok(_) => {
@@ -1514,13 +1609,31 @@ where
                 }
             };
 
-            {
+            let conts_to_spawn = {
                 let mut state = lock_unpoisoned(&shared);
+                let mut spawned = Vec::new();
+                if let Ok(ready) =
+                    state.settle_task_and_collect_continuations(task_ref, &threads, host_err)
+                {
+                    for cont in ready {
+                        if let Ok(tid) = worker.thread_ids.allocate() {
+                            state.active_worker_threads =
+                                state.active_worker_threads.saturating_add(1);
+                            state
+                                .pinned_worker_roots
+                                .insert(tid, vec![cont.state_machine]);
+                            spawned.push((tid, cont));
+                        }
+                    }
+                }
                 state.pinned_worker_roots.remove(&worker_tid);
                 state.active_worker_threads = state.active_worker_threads.saturating_sub(1);
                 state.release_thread_cctors(worker_tid, &threads);
+                spawned
+            };
+            if !conts_to_spawn.is_empty() {
+                worker.spawn_continuations(conts_to_spawn);
             }
-            threads.complete_task(task_ref, host_err);
         });
     }
 
@@ -1531,22 +1644,38 @@ where
         input_tasks: Vec<GcRef>,
         result_element_type: Option<ElementType>,
     ) {
+        let pe = self.pe;
         let metadata = self.metadata;
+        let config = self.config;
         let shared = Arc::clone(&self.shared);
+        let monitors = self.monitors.clone();
+        let thread_ids = Arc::clone(&self.thread_ids);
         let threads = Arc::clone(&self.threads);
         let scope = self.scope;
 
         scope.spawn(move || {
             let mut host_err: Option<String> = None;
             for &t in &input_tasks {
-                if let Err(err) = threads.wait_task(t)
+                let need_wait = {
+                    let state = lock_unpoisoned(&shared);
+                    let is_pending = state
+                        .heap
+                        .task_info(t)
+                        .is_ok_and(|(_, st, _, _)| st == TaskState::Pending);
+                    if is_pending {
+                        threads.ensure_task_latch(t);
+                    }
+                    is_pending
+                };
+                if need_wait
+                    && let Err(err) = threads.wait_task(t)
                     && host_err.is_none()
                 {
                     host_err = Some(err.to_string());
                 }
             }
 
-            {
+            let conts_to_spawn = {
                 let mut state = lock_unpoisoned(&shared);
                 if host_err.is_none() {
                     let settle_res = settle_when_all_locked(
@@ -1560,10 +1689,34 @@ where
                         host_err = Some(err.to_string());
                     }
                 }
+                let mut spawned = Vec::new();
+                if let Ok(ready) = state.settle_task_and_collect_continuations(
+                    combined_task_ref,
+                    &threads,
+                    host_err,
+                ) {
+                    for cont in ready {
+                        if let Ok(tid) = thread_ids.allocate() {
+                            state.active_worker_threads =
+                                state.active_worker_threads.saturating_add(1);
+                            state
+                                .pinned_worker_roots
+                                .insert(tid, vec![cont.state_machine]);
+                            spawned.push((tid, cont));
+                        }
+                    }
+                }
                 state.pinned_worker_roots.remove(&worker_tid);
                 state.active_worker_threads = state.active_worker_threads.saturating_sub(1);
+                spawned
+            };
+
+            if !conts_to_spawn.is_empty() {
+                let spawner = ThreadRunner::new(
+                    pe, metadata, config, shared, monitors, thread_ids, threads, scope, worker_tid,
+                );
+                spawner.spawn_continuations(conts_to_spawn);
             }
-            threads.complete_task(combined_task_ref, host_err);
         });
     }
 }
@@ -1576,6 +1729,7 @@ fn settle_when_all_locked(
     result_element_type: Option<&ElementType>,
 ) -> Result<()> {
     let mut first_fault: Option<Option<GcRef>> = None;
+    let mut first_cancel: Option<Option<GcRef>> = None;
     let mut results = Vec::with_capacity(input_tasks.len());
 
     for &t in input_tasks {
@@ -1585,6 +1739,11 @@ fn settle_when_all_locked(
             TaskState::Faulted => {
                 if first_fault.is_none() {
                     first_fault = Some(exception);
+                }
+            }
+            TaskState::Canceled => {
+                if first_cancel.is_none() {
+                    first_cancel = Some(exception);
                 }
             }
             TaskState::Pending => {
@@ -1607,6 +1766,17 @@ fn settle_when_all_locked(
             )?,
         };
         state.heap.fault_task(combined_task_ref, ex_ref)?;
+    } else if let Some(opt_ex) = first_cancel {
+        let ex_ref = match opt_ex {
+            Some(r) => r,
+            None => allocate_exception(
+                &mut state.heap,
+                &state.types,
+                TypeId::TASK_CANCELED_EXCEPTION,
+                Some(BuiltInExceptionKind::TaskCanceledException.default_message()),
+            )?,
+        };
+        state.heap.cancel_task(combined_task_ref, Some(ex_ref))?;
     } else if let Some(elem_ty) = result_element_type {
         let elem_kind = element_type_to_array_kind_in_table(&mut state.types, metadata, elem_ty)?;
         let arr_ref = state.heap.alloc_array_with_elements(elem_kind, results)?;
@@ -2227,6 +2397,17 @@ impl<'a, 'b> StepExec<'a, 'b> {
                                 offset,
                             );
                         }
+                        if member_ref.name == ".ctor"
+                            && self.try_dispatch_async_newobj(
+                                call_stack,
+                                tr.type_namespace,
+                                tr.type_name,
+                                &sig,
+                                offset,
+                            )?
+                        {
+                            return Ok(());
+                        }
                         if member_ref.name == ".ctor" {
                             let core_args = try_pop_core_args(call_stack, sig.params.len())?;
                             let outcome = self.run_corelib(call_stack, |ctx| {
@@ -2265,6 +2446,46 @@ impl<'a, 'b> StepExec<'a, 'b> {
                         self.state
                             .statics
                             .ensure_type(self.state.types.get(owner_type_id)?);
+
+                        if self.state.types.get(owner_type_id)?.generic_def
+                            == Some(TypeId::TASK_COMPLETION_SOURCE_OF_T)
+                            && member_ref.name == ".ctor"
+                        {
+                            self.execute_tcs_of_t_newobj(call_stack, owner_type_id, &sig)?;
+                            return Ok(());
+                        }
+
+                        if self.state.types.get(owner_type_id)?.generic_def
+                            == Some(TypeId::VALUE_TASK_OF_T)
+                            && member_ref.name == ".ctor"
+                        {
+                            let res_ty = self
+                                .state
+                                .types
+                                .get(owner_type_id)?
+                                .generic_type_args
+                                .first()
+                                .cloned()
+                                .unwrap_or(ElementType::Object);
+                            let closed_task_id = self.state.types.instantiate_generic_type_by_id(
+                                TypeId::TASK_OF_T,
+                                vec![res_ty.clone()],
+                                self.metadata,
+                            )?;
+                            let core_args = pop_core_args(call_stack, sig.params.len())?;
+                            let outcome = self.run_corelib(call_stack, |ctx| {
+                                dispatch_value_task_of_t_ctor(
+                                    ctx,
+                                    closed_task_id,
+                                    &res_ty,
+                                    &sig,
+                                    &core_args,
+                                )
+                            })?;
+                            if self.apply_corelib_outcome(call_stack, outcome)? {
+                                return Ok(());
+                            }
+                        }
 
                         if self.state.types.get(owner_type_id)?.generic_def == Some(TypeId::LIST)
                             && member_ref.name == ".ctor"
@@ -2669,6 +2890,7 @@ impl<'a, 'b> StepExec<'a, 'b> {
         current_frame_mut(call_stack)?.push(Value::ObjectRef(del_ref))
     }
 
+    #[allow(clippy::too_many_lines)]
     fn execute_builtin_exception_newobj(
         &mut self,
         call_stack: &mut [CallFrame],
@@ -2755,6 +2977,44 @@ impl<'a, 'b> StepExec<'a, 'b> {
                     None,
                 )?;
                 set_exception_message(&mut self.state.heap, ex_ref, msg_ref)?;
+                current_frame_mut(call_stack)?.push(Value::ObjectRef(ex_ref))
+            }
+            other
+                if matches!(
+                    kind,
+                    BuiltInExceptionKind::OperationCanceledException
+                        | BuiltInExceptionKind::TaskCanceledException
+                        | BuiltInExceptionKind::SemaphoreFullException
+                        | BuiltInExceptionKind::ChannelClosedException
+                ) && (1..=3).contains(&other.len()) =>
+            {
+                let mut vals = Vec::with_capacity(other.len());
+                {
+                    let caller = current_frame_mut(call_stack)?;
+                    for _ in 0..other.len() {
+                        vals.push(caller.pop()?);
+                    }
+                }
+                vals.reverse();
+                let msg_ref = if other.first() == Some(&ElementType::String) {
+                    match vals.first().copied() {
+                        Some(Value::ObjectRef(r)) => Some(r),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let extra_roots: Vec<GcRef> = msg_ref.into_iter().collect();
+                self.maybe_collect_garbage(call_stack, &extra_roots)?;
+                let ex_ref = allocate_exception(
+                    &mut self.state.heap,
+                    &self.state.types,
+                    kind.type_id(),
+                    None,
+                )?;
+                if msg_ref.is_some() {
+                    set_exception_message(&mut self.state.heap, ex_ref, msg_ref)?;
+                }
                 current_frame_mut(call_stack)?.push(Value::ObjectRef(ex_ref))
             }
             other => Err(ForgeError::runtime(
@@ -3983,10 +4243,16 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 let tr = self.metadata.type_ref(member_ref.class.row_index())?;
                 match (tr.type_namespace, tr.type_name, member_ref.name) {
                     ("System.Threading.Tasks", "Task", "Run") => {
+                        let sig = MethodSig::parse(member_ref.signature)?;
                         let result_ty = method_args.first().cloned().ok_or_else(|| {
                             ForgeError::runtime(546, "Task.Run<T> missing generic type argument")
                         })?;
-                        self.execute_task_run(call_stack, Some(result_ty), offset)?;
+                        self.execute_task_run(
+                            call_stack,
+                            Some(result_ty),
+                            sig.params.len(),
+                            offset,
+                        )?;
                         Ok(true)
                     }
                     ("System.Threading.Tasks", "Task", "WhenAll") => {
@@ -3999,7 +4265,27 @@ impl<'a, 'b> StepExec<'a, 'b> {
                         self.execute_task_when_all(call_stack, Some(elem_ty), offset)?;
                         Ok(true)
                     }
-                    ("System.Threading.Tasks", "Task", "FromResult" | "FromException") => {
+                    ("System.Threading.Tasks", "Task", "WhenAny") => {
+                        let sig = MethodSig::parse(member_ref.signature)?;
+                        let elem_ty = method_args.first().cloned().ok_or_else(|| {
+                            ForgeError::runtime(
+                                546,
+                                "Task.WhenAny<T> missing generic type argument",
+                            )
+                        })?;
+                        self.execute_task_when_any(
+                            call_stack,
+                            sig.params.len(),
+                            Some(&elem_ty),
+                            offset,
+                        )?;
+                        Ok(true)
+                    }
+                    (
+                        "System.Threading.Tasks",
+                        "Task" | "ValueTask",
+                        "FromResult" | "FromException" | "FromCanceled",
+                    ) => {
                         let result_ty = method_args.first().cloned().ok_or_else(|| {
                             ForgeError::runtime(
                                 546,
@@ -4023,13 +4309,31 @@ impl<'a, 'b> StepExec<'a, 'b> {
                         })?;
                         self.apply_corelib_outcome(call_stack, outcome)
                     }
-                    ("System.Runtime.CompilerServices", "AsyncTaskMethodBuilder", "Start") => {
+                    (
+                        "System.Threading.Channels",
+                        "Channel",
+                        "CreateUnbounded" | "CreateBounded",
+                    ) => {
+                        let sig = MethodSig::parse(member_ref.signature)?;
+                        let elem_ty = method_args.first().cloned().ok_or_else(|| {
+                            ForgeError::runtime(
+                                546,
+                                format!("Channel.{}<T> missing generic argument", member_ref.name),
+                            )
+                        })?;
+                        self.execute_channel_factory(call_stack, member_ref.name, &elem_ty, &sig)
+                    }
+                    (
+                        "System.Runtime.CompilerServices",
+                        "AsyncTaskMethodBuilder" | "AsyncValueTaskMethodBuilder",
+                        "Start",
+                    ) => {
                         self.invoke_async_builder_start(call_stack, offset)?;
                         Ok(true)
                     }
                     (
                         "System.Runtime.CompilerServices",
-                        "AsyncTaskMethodBuilder",
+                        "AsyncTaskMethodBuilder" | "AsyncValueTaskMethodBuilder",
                         "AwaitUnsafeOnCompleted" | "AwaitOnCompleted",
                     ) => {
                         self.invoke_async_builder_await(call_stack, offset)?;
@@ -4145,9 +4449,13 @@ impl<'a, 'b> StepExec<'a, 'b> {
                     &cur_type_args,
                     &cur_method_args,
                 )?;
-                if self.state.types.get(owner_id)?.generic_def
-                    == Some(TypeId::ASYNC_TASK_METHOD_BUILDER_OF_T)
-                {
+                if matches!(
+                    self.state.types.get(owner_id)?.generic_def,
+                    Some(
+                        TypeId::ASYNC_TASK_METHOD_BUILDER_OF_T
+                            | TypeId::ASYNC_VALUE_TASK_METHOD_BUILDER_OF_T
+                    )
+                ) {
                     match member_ref.name {
                         "Start" => {
                             self.invoke_async_builder_start(call_stack, offset)?;
@@ -4284,7 +4592,9 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 move_next_token: move_next_tok,
                 type_args: sm_type_args,
             };
-            if self.threads.has_task_latch(awaited_task_ref) {
+            if self.thread_id == ManagedThreadId::MAIN
+                && self.threads.has_task_latch(awaited_task_ref)
+            {
                 self.pending_step_override =
                     Some(StepOutcome::Block(BlockingAction::WaitTaskForAsyncResume {
                         task_ref: awaited_task_ref,
@@ -5885,7 +6195,66 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 }
             }
 
-            if self.state.types.get(owner_type_id)?.generic_def == Some(TypeId::TASK_OF_T) {
+            if self.state.types.get(owner_type_id)?.generic_def
+                == Some(TypeId::TASK_COMPLETION_SOURCE_OF_T)
+                && sig.has_this
+            {
+                let res_ty = self
+                    .state
+                    .types
+                    .get(owner_type_id)?
+                    .generic_type_args
+                    .first()
+                    .cloned()
+                    .unwrap_or(ElementType::Object);
+                if self.execute_tcs_instance_method(
+                    call_stack,
+                    member_ref.name,
+                    Some(&res_ty),
+                    &sig,
+                )? {
+                    return Ok(());
+                }
+            }
+
+            if matches!(
+                self.state.types.get(owner_type_id)?.generic_def,
+                Some(TypeId::CHANNEL_OF_T | TypeId::CHANNEL_OF_TW_TR)
+            ) && self.execute_channel_method(call_stack, owner_type_id, member_ref.name, &sig)?
+            {
+                return Ok(());
+            }
+
+            if self.state.types.get(owner_type_id)?.generic_def == Some(TypeId::CHANNEL_WRITER_OF_T)
+                && sig.has_this
+                && self.execute_channel_writer_method(
+                    call_stack,
+                    owner_type_id,
+                    member_ref.name,
+                    &sig,
+                    offset,
+                )?
+            {
+                return Ok(());
+            }
+
+            if self.state.types.get(owner_type_id)?.generic_def == Some(TypeId::CHANNEL_READER_OF_T)
+                && sig.has_this
+                && self.execute_channel_reader_method(
+                    call_stack,
+                    owner_type_id,
+                    member_ref.name,
+                    &sig,
+                    offset,
+                )?
+            {
+                return Ok(());
+            }
+
+            if matches!(
+                self.state.types.get(owner_type_id)?.generic_def,
+                Some(TypeId::TASK_OF_T | TypeId::VALUE_TASK_OF_T)
+            ) {
                 let (receiver, _core_args) =
                     pop_core_receiver_and_args(call_stack, sig.params.len())?;
                 if matches!(member_ref.name, "get_Result" | "Wait")
@@ -5909,7 +6278,10 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 }
             }
 
-            if self.state.types.get(owner_type_id)?.generic_def == Some(TypeId::TASK_AWAITER_OF_T) {
+            if matches!(
+                self.state.types.get(owner_type_id)?.generic_def,
+                Some(TypeId::TASK_AWAITER_OF_T | TypeId::VALUE_TASK_AWAITER_OF_T)
+            ) {
                 let (receiver, _core_args) =
                     pop_core_receiver_and_args(call_stack, sig.params.len())?;
                 if member_ref.name == "GetResult"
@@ -5933,9 +6305,13 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 }
             }
 
-            if self.state.types.get(owner_type_id)?.generic_def
-                == Some(TypeId::ASYNC_TASK_METHOD_BUILDER_OF_T)
-            {
+            if matches!(
+                self.state.types.get(owner_type_id)?.generic_def,
+                Some(
+                    TypeId::ASYNC_TASK_METHOD_BUILDER_OF_T
+                        | TypeId::ASYNC_VALUE_TASK_METHOD_BUILDER_OF_T
+                )
+            ) {
                 let result_ty = self
                     .state
                     .types
@@ -6625,6 +7001,17 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 }
             }
 
+            if self.try_dispatch_async_instance(
+                call_stack,
+                type_ref.type_namespace,
+                type_ref.type_name,
+                member_ref.name,
+                &sig,
+                offset,
+            )? {
+                return Ok(());
+            }
+
             // Delegate remaining CoreLib instance intrinsics (`System.String`,
             // `System.Text.StringBuilder`, `Task`, `TaskAwaiter`, primitive `.ToString()`)
             // to `forge-corelib`, intercepting blocking `Task.Wait` / `TaskAwaiter.GetResult`
@@ -6654,7 +7041,7 @@ impl<'a, 'b> StepExec<'a, 'b> {
                     return Ok(());
                 }
                 if type_ref.type_namespace == "System.Runtime.CompilerServices"
-                    && type_ref.type_name == "TaskAwaiter"
+                    && matches!(type_ref.type_name, "TaskAwaiter" | "ValueTaskAwaiter")
                     && member_ref.name == "GetResult"
                     && sig.params.is_empty()
                     && let Some(task_ref) =
@@ -6704,14 +7091,29 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 return Ok(());
             }
 
+            if type_ref.type_namespace == "System.Threading"
+                && type_ref.type_name == "CancellationTokenSource"
+                && self.try_dispatch_cts_static(call_stack, member_ref.name, &sig, offset)?
+            {
+                return Ok(());
+            }
+
             if type_ref.type_namespace == "System.Threading.Tasks" && type_ref.type_name == "Task" {
                 match (member_ref.name, sig.params.as_slice()) {
-                    ("Run", [_]) => {
-                        self.execute_task_run(call_stack, None, offset)?;
+                    ("Run", [_] | [_, _]) => {
+                        self.execute_task_run(call_stack, None, sig.params.len(), offset)?;
                         return Ok(());
                     }
                     ("WhenAll", [_]) => {
                         self.execute_task_when_all(call_stack, None, offset)?;
+                        return Ok(());
+                    }
+                    ("WhenAny", [_] | [_, _]) => {
+                        self.execute_task_when_any(call_stack, sig.params.len(), None, offset)?;
+                        return Ok(());
+                    }
+                    ("Delay", [_] | [_, _]) => {
+                        self.execute_task_delay(call_stack, sig.params.len(), offset)?;
                         return Ok(());
                     }
                     _ => {}
@@ -7187,26 +7589,12 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 Ok(true)
             }
             CoreLibOutcome::TaskSettled(task_ref) => {
-                if let Some(conts) = self.state.pending_continuations.remove(&task_ref) {
-                    for cont in conts.into_iter().rev() {
-                        if call_stack.len() >= self.config.max_call_depth {
-                            return Err(ForgeError::runtime(
-                                514,
-                                format!(
-                                    "maximum call depth ({}) exceeded resuming async continuation",
-                                    self.config.max_call_depth
-                                ),
-                            ));
-                        }
-                        let frame = self.prepare_frame_with_generics(
-                            cont.move_next_token,
-                            vec![Value::ObjectRef(cont.state_machine)],
-                            cont.type_args,
-                            Vec::new(),
-                        )?;
-                        call_stack.push(frame);
-                    }
-                }
+                let conts = self.state.settle_task_and_collect_continuations(
+                    task_ref,
+                    self.threads,
+                    None,
+                )?;
+                self.dispatch_settled_continuations(call_stack, conts, false)?;
                 Ok(true)
             }
             CoreLibOutcome::InvokeReflectedMethod {
@@ -8108,6 +8496,7 @@ impl<'a, 'b> StepExec<'a, 'b> {
         self.default_value_for_element_type_alloc_depth(elem_ty, 0)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn default_value_for_element_type_alloc_depth(
         &mut self,
         elem_ty: &ElementType,
@@ -8137,11 +8526,33 @@ impl<'a, 'b> StepExec<'a, 'b> {
                             let r = self.state.heap.alloc_interpolated_string_handler(0)?;
                             return Ok(Value::ObjectRef(r));
                         }
+                        TypeId::CANCELLATION_TOKEN => {
+                            let r = self.state.heap.alloc_cancellation_token(None, false)?;
+                            return Ok(Value::ObjectRef(r));
+                        }
+                        TypeId::CANCELLATION_TOKEN_REGISTRATION => {
+                            let r = self
+                                .state
+                                .heap
+                                .alloc_cancellation_token_registration(None, 0)?;
+                            return Ok(Value::ObjectRef(r));
+                        }
+                        TypeId::VALUE_TASK => {
+                            let r = self.state.heap.alloc_task(
+                                TypeId::TASK,
+                                TaskState::Completed,
+                                ManagedValue::Null,
+                                None,
+                            )?;
+                            return Ok(Value::ObjectRef(r));
+                        }
                         TypeId::DAY_OF_WEEK
                         | TypeId::DATE_TIME_KIND
                         | TypeId::STRING_COMPARISON
                         | TypeId::STRING_SPLIT_OPTIONS
-                        | TypeId::MIDPOINT_ROUNDING => {
+                        | TypeId::MIDPOINT_ROUNDING
+                        | TypeId::BOUNDED_CHANNEL_FULL_MODE
+                        | TypeId::TASK_CREATION_OPTIONS => {
                             return Ok(Value::I32(0));
                         }
                         _ if tok.table() == Some(TableId::TypeDef)
@@ -8177,6 +8588,22 @@ impl<'a, 'b> StepExec<'a, 'b> {
                             .state
                             .heap
                             .alloc_nullable(closed_id, false, def_inner)?;
+                        return Ok(Value::ObjectRef(r));
+                    }
+                    if def_id == TypeId::VALUE_TASK_OF_T {
+                        let inner_ty = type_args.first().cloned().unwrap_or(ElementType::Object);
+                        let closed_task_id = self.state.types.instantiate_generic_type_by_id(
+                            TypeId::TASK_OF_T,
+                            vec![inner_ty.clone()],
+                            self.metadata,
+                        )?;
+                        let def_inner = default_value_for_element_type(&inner_ty);
+                        let r = self.state.heap.alloc_task(
+                            closed_task_id,
+                            TaskState::Completed,
+                            def_inner,
+                            None,
+                        )?;
                         return Ok(Value::ObjectRef(r));
                     }
                     if generic_type.table() == Some(TableId::TypeDef) {
@@ -9413,20 +9840,35 @@ impl<'a, 'b> StepExec<'a, 'b> {
             return Ok(None);
         };
         let (_, state, _, _) = self.state.heap.task_info(task_ref)?;
-        if state == TaskState::Pending && self.threads.has_task_latch(task_ref) {
+        if state == TaskState::Pending
+            && (self.threads.has_task_latch(task_ref) || self.state.active_worker_threads > 0)
+        {
+            self.threads.ensure_task_latch(task_ref);
             Ok(Some(task_ref))
         } else {
             Ok(None)
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn execute_task_run(
         &mut self,
         call_stack: &mut Vec<CallFrame>,
         result_type: Option<ElementType>,
+        param_count: usize,
         offset: usize,
     ) -> Result<()> {
-        let del_val = current_frame_mut(call_stack)?.pop()?;
+        let (del_val, ct_opt) = {
+            let frame = current_frame_mut(call_stack)?;
+            if param_count == 2 {
+                let ct = frame.pop()?;
+                let del = frame.pop()?;
+                (del, Some(ct))
+            } else {
+                let del = frame.pop()?;
+                (del, None)
+            }
+        };
         let del_ref = match del_val {
             Value::Null => {
                 return self.throw_builtin_with_message(
@@ -9444,6 +9886,37 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 .with_context(format!("offset=0x{offset:04X}")));
             }
         };
+
+        if let Some(ct_val) = ct_opt {
+            let (_, is_canceled, _) =
+                inspect_cancellation_token(&self.state.heap, ct_val.to_core_value()?)?;
+            if is_canceled {
+                let closed_task_id = if let Some(ref res_ty) = result_type {
+                    self.state.types.instantiate_generic_type_by_id(
+                        TypeId::TASK_OF_T,
+                        vec![res_ty.clone()],
+                        self.metadata,
+                    )?
+                } else {
+                    TypeId::TASK
+                };
+                self.maybe_collect_garbage(call_stack, &[])?;
+                let ex_ref = allocate_exception(
+                    &mut self.state.heap,
+                    &self.state.types,
+                    TypeId::TASK_CANCELED_EXCEPTION,
+                    Some(BuiltInExceptionKind::TaskCanceledException.default_message()),
+                )?;
+                let task_ref = self.state.heap.alloc_task(
+                    closed_task_id,
+                    TaskState::Canceled,
+                    ManagedValue::Null,
+                    Some(ex_ref),
+                )?;
+                current_frame_mut(call_stack)?.push(Value::ObjectRef(task_ref))?;
+                return Ok(());
+            }
+        }
 
         let (_, _, method_handle) = self.state.heap.get_delegate(del_ref)?;
         let target = self
@@ -9548,6 +10021,37 @@ impl<'a, 'b> StepExec<'a, 'b> {
         let raw_items: Vec<ManagedValue> = match self.state.heap.get(tasks_ref)? {
             HeapObject::Array { elements, .. } => elements.clone(),
             HeapObject::List { items, .. } => items.clone(),
+            HeapObject::Span {
+                backing,
+                offset: sp_off,
+                length,
+                ..
+            } => match *backing {
+                forge_gc::SpanBacking::Empty => Vec::new(),
+                forge_gc::SpanBacking::Array(arr_ref) => match self.state.heap.get(arr_ref)? {
+                    HeapObject::Array { elements, .. } => {
+                        let end = sp_off.saturating_add(*length).min(elements.len());
+                        elements[*sp_off..end].to_vec()
+                    }
+                    other => {
+                        return Err(ForgeError::runtime(
+                            509,
+                            format!(
+                                "Task.WhenAll span backing expected Array, found type {}",
+                                other.runtime_type_id()
+                            ),
+                        )
+                        .with_context(format!("offset=0x{offset:04X}")));
+                    }
+                },
+                forge_gc::SpanBacking::String(_) => {
+                    return Err(ForgeError::runtime(
+                        509,
+                        "Task.WhenAll expected Task span, found string span",
+                    )
+                    .with_context(format!("offset=0x{offset:04X}")));
+                }
+            },
             other => {
                 return Err(ForgeError::runtime(
                     509,
@@ -9786,6 +10290,23 @@ impl<'a, 'b> StepExec<'a, 'b> {
                         dispose_managed_stream_object(ctx, recv_ref)
                     })?;
                     let _ = self.apply_corelib_outcome(call_stack, outcome)?;
+                    Ok(true)
+                }
+                HeapObject::CancellationTokenSource { .. } => {
+                    self.state.dispose_cts_locked(recv_ref, self.threads)?;
+                    Ok(true)
+                }
+                HeapObject::CancellationTokenRegistration { .. } => {
+                    let _ = self.state.dispose_cts_registration_locked(recv_ref)?;
+                    Ok(true)
+                }
+                HeapObject::SemaphoreSlim { .. } => {
+                    if let HeapObject::SemaphoreSlim { disposed, .. } =
+                        self.state.heap.get_mut(recv_ref)?
+                    {
+                        *disposed = true;
+                    }
+                    self.threads.notify_semaphore(recv_ref);
                     Ok(true)
                 }
                 HeapObject::HttpClient { .. }
@@ -11194,6 +11715,23 @@ enum StepOutcome {
         combined_task_ref: GcRef,
         input_tasks: Vec<GcRef>,
         result_element_type: Option<ElementType>,
+    },
+    SpawnContinuations(Vec<(ManagedThreadId, PendingContinuation)>),
+    SpawnTaskDelay {
+        worker_tid: ManagedThreadId,
+        task_ref: GcRef,
+        millis: Option<u64>,
+        cts_ref: Option<GcRef>,
+        timer_id: u64,
+        delay_epoch: Arc<SignalEpoch>,
+    },
+    SpawnCtsTimer {
+        worker_tid: ManagedThreadId,
+        cts_ref: GcRef,
+        millis: u64,
+        generation: u64,
+        timer_id: u64,
+        timer_epoch: Arc<SignalEpoch>,
     },
 }
 

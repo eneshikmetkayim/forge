@@ -59,6 +59,14 @@ pub enum BuiltInExceptionKind {
     RegexParseException,
     /// `System.ObjectDisposedException`.
     ObjectDisposedException,
+    /// `System.OperationCanceledException`.
+    OperationCanceledException,
+    /// `System.Threading.Tasks.TaskCanceledException`.
+    TaskCanceledException,
+    /// `System.Threading.SemaphoreFullException`.
+    SemaphoreFullException,
+    /// `System.Threading.Channels.ChannelClosedException`.
+    ChannelClosedException,
 }
 
 impl BuiltInExceptionKind {
@@ -91,6 +99,10 @@ impl BuiltInExceptionKind {
             Self::FormatException => TypeId::FORMAT_EXCEPTION,
             Self::RegexParseException => TypeId::REGEX_PARSE_EXCEPTION,
             Self::ObjectDisposedException => TypeId::OBJECT_DISPOSED_EXCEPTION,
+            Self::OperationCanceledException => TypeId::OPERATION_CANCELED_EXCEPTION,
+            Self::TaskCanceledException => TypeId::TASK_CANCELED_EXCEPTION,
+            Self::SemaphoreFullException => TypeId::SEMAPHORE_FULL_EXCEPTION,
+            Self::ChannelClosedException => TypeId::CHANNEL_CLOSED_EXCEPTION,
         }
     }
 
@@ -123,6 +135,10 @@ impl BuiltInExceptionKind {
             Self::FormatException => "System.FormatException",
             Self::RegexParseException => "System.Text.RegularExpressions.RegexParseException",
             Self::ObjectDisposedException => "System.ObjectDisposedException",
+            Self::OperationCanceledException => "System.OperationCanceledException",
+            Self::TaskCanceledException => "System.Threading.Tasks.TaskCanceledException",
+            Self::SemaphoreFullException => "System.Threading.SemaphoreFullException",
+            Self::ChannelClosedException => "System.Threading.Channels.ChannelClosedException",
         }
     }
 
@@ -165,6 +181,12 @@ impl BuiltInExceptionKind {
             Self::FormatException => "One of the identified items was in an invalid format.",
             Self::RegexParseException => "Invalid pattern.",
             Self::ObjectDisposedException => "Cannot access a closed object.",
+            Self::OperationCanceledException => "The operation was canceled.",
+            Self::TaskCanceledException => "A task was canceled.",
+            Self::SemaphoreFullException => {
+                "Adding the specified count to the semaphore would cause it to exceed its maximum count."
+            }
+            Self::ChannelClosedException => "The channel has been closed.",
         }
     }
 
@@ -205,6 +227,14 @@ impl BuiltInExceptionKind {
                 Some(Self::RegexParseException)
             }
             ("System", "ObjectDisposedException") => Some(Self::ObjectDisposedException),
+            ("System", "OperationCanceledException") => Some(Self::OperationCanceledException),
+            ("System.Threading.Tasks", "TaskCanceledException") => {
+                Some(Self::TaskCanceledException)
+            }
+            ("System.Threading", "SemaphoreFullException") => Some(Self::SemaphoreFullException),
+            ("System.Threading.Channels", "ChannelClosedException") => {
+                Some(Self::ChannelClosedException)
+            }
             _ => None,
         }
     }
@@ -238,6 +268,10 @@ impl BuiltInExceptionKind {
             TypeId::FORMAT_EXCEPTION => Some(Self::FormatException),
             TypeId::REGEX_PARSE_EXCEPTION => Some(Self::RegexParseException),
             TypeId::OBJECT_DISPOSED_EXCEPTION => Some(Self::ObjectDisposedException),
+            TypeId::OPERATION_CANCELED_EXCEPTION => Some(Self::OperationCanceledException),
+            TypeId::TASK_CANCELED_EXCEPTION => Some(Self::TaskCanceledException),
+            TypeId::SEMAPHORE_FULL_EXCEPTION => Some(Self::SemaphoreFullException),
+            TypeId::CHANNEL_CLOSED_EXCEPTION => Some(Self::ChannelClosedException),
             _ => None,
         }
     }

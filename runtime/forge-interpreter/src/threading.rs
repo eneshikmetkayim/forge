@@ -19,7 +19,9 @@
 //!    been dropped.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use forge_corelib::ByRefTarget;
 use forge_foundation::{ForgeError, Result};
@@ -33,6 +35,71 @@ pub(crate) fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 fn wait_unpoisoned<'a, T>(cv: &Condvar, guard: MutexGuard<'a, T>) -> MutexGuard<'a, T> {
     cv.wait(guard).unwrap_or_else(PoisonError::into_inner)
+}
+
+fn wait_timeout_unpoisoned<'a, T>(
+    cv: &Condvar,
+    guard: MutexGuard<'a, T>,
+    dur: Duration,
+) -> (MutexGuard<'a, T>, bool) {
+    let (g, res) = cv
+        .wait_timeout(guard, dur)
+        .unwrap_or_else(PoisonError::into_inner);
+    (g, res.timed_out())
+}
+
+/// Monotonic versioned condition variable used to wake blocked `SemaphoreSlim.Wait`,
+/// `Task.Delay`, and `CancellationTokenSource.CancelAfter` threads with zero missed wakeups.
+#[derive(Debug, Default)]
+pub(crate) struct SignalEpoch {
+    version: Mutex<u64>,
+    cv: Condvar,
+}
+
+impl SignalEpoch {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn snapshot(&self) -> u64 {
+        *lock_unpoisoned(&self.version)
+    }
+
+    pub(crate) fn bump(&self) {
+        let mut ver = lock_unpoisoned(&self.version);
+        *ver = ver.wrapping_add(1);
+        self.cv.notify_all();
+    }
+
+    /// Blocks until the epoch advances past `observed` or `deadline` expires.
+    /// Returns `true` if the epoch changed, `false` if `deadline` elapsed first.
+    pub(crate) fn wait_change(&self, observed: u64, deadline: Option<Instant>) -> bool {
+        let mut ver = lock_unpoisoned(&self.version);
+        loop {
+            if *ver != observed {
+                return true;
+            }
+            match deadline {
+                None => {
+                    ver = wait_unpoisoned(&self.cv, ver);
+                }
+                Some(dl) => {
+                    let now = Instant::now();
+                    if now >= dl {
+                        return *ver != observed;
+                    }
+                    let (next_ver, _) = wait_timeout_unpoisoned(&self.cv, ver, dl - now);
+                    ver = next_ver;
+                    if *ver != observed {
+                        return true;
+                    }
+                    if Instant::now() >= dl {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Deferred async state machine continuation waiting for a `Task` to settle.
@@ -61,7 +128,9 @@ pub(crate) enum BlockingAction {
     WaitTaskForResult { task_ref: GcRef },
     /// Blocking `TaskAwaiter.GetResult()` / `TaskAwaiter<T>.GetResult()` on a background task.
     WaitTaskForAwaiterGetResult { task_ref: GcRef, is_generic: bool },
-    /// Blocking `AwaitUnsafeOnCompleted` waiting on a background task before resuming `MoveNext`.
+    /// Blocking `AwaitUnsafeOnCompleted` on `ManagedThreadId::MAIN` waiting for a background
+    /// `Task.Run`/`Task.WhenAll` latch so `Main`'s async continuation resumes on `MAIN` with
+    /// tiered JIT attachment intact.
     WaitTaskForAsyncResume {
         task_ref: GcRef,
         continuation: PendingContinuation,
@@ -70,6 +139,13 @@ pub(crate) enum BlockingAction {
     WaitCctor { type_id: TypeId, rewind_pc: usize },
     /// Cooperative sleep (`Thread.Sleep(int)`).
     Sleep { millis: u64 },
+    /// Blocking `SemaphoreSlim.Wait(...)` with optional timeout and cancellation token.
+    SemaphoreWait {
+        sem_ref: GcRef,
+        timeout_ms: Option<i32>,
+        cts_ref: Option<GcRef>,
+        returns_bool: bool,
+    },
 }
 
 /// Terminal outcome reported by a spawned `System.Threading.Thread` worker OS thread.
@@ -213,17 +289,101 @@ impl CctorLatch {
 }
 
 /// Level 3 synchronization registry tracking live spawned `Thread`s, background `Task`
-/// completion latches, and in-flight `.cctor` latches across OS threads.
+/// completion latches, in-flight `.cctor` latches, `SemaphoreSlim` wait epochs, and
+/// `CancellationTokenSource` / `Task.Delay` wakeup epochs across OS threads.
 #[derive(Debug, Default)]
 pub(crate) struct ThreadRegistry {
     threads: Mutex<HashMap<ManagedThreadId, Arc<ThreadSlot>>>,
     tasks: Mutex<HashMap<GcRef, Arc<TaskLatch>>>,
     cctors: Mutex<HashMap<TypeId, Arc<CctorLatch>>>,
+    semaphore_epochs: Mutex<HashMap<GcRef, Arc<SignalEpoch>>>,
+    cts_linked_epochs: Mutex<HashMap<GcRef, Vec<Arc<SignalEpoch>>>>,
+    active_timer_epochs: Mutex<HashMap<u64, Arc<SignalEpoch>>>,
+    next_timer_id: Mutex<u64>,
+    shutdown: AtomicBool,
 }
 
 impl ThreadRegistry {
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn is_shutdown(&self) -> bool {
+        self.shutdown.load(Ordering::Acquire)
+    }
+
+    /// Signals runtime shutdown and wakes all sleeping `Task.Delay` / `CancelAfter` timers
+    /// immediately so `std::thread::scope` exits without waiting for unelapsed delays.
+    pub(crate) fn signal_shutdown(&self) {
+        self.shutdown.store(true, Ordering::Release);
+        let epochs: Vec<Arc<SignalEpoch>> = {
+            let map = lock_unpoisoned(&self.active_timer_epochs);
+            map.values().cloned().collect()
+        };
+        for ep in epochs {
+            ep.bump();
+        }
+    }
+
+    pub(crate) fn register_timer_epoch(&self, cts_ref: Option<GcRef>) -> (u64, Arc<SignalEpoch>) {
+        let ep = Arc::new(SignalEpoch::new());
+        let id = {
+            let mut next = lock_unpoisoned(&self.next_timer_id);
+            *next = next.wrapping_add(1);
+            *next
+        };
+        {
+            let mut map = lock_unpoisoned(&self.active_timer_epochs);
+            map.insert(id, Arc::clone(&ep));
+        }
+        if let Some(cts) = cts_ref {
+            self.attach_cts_epoch(cts, Arc::clone(&ep));
+        }
+        if self.is_shutdown() {
+            ep.bump();
+        }
+        (id, ep)
+    }
+
+    pub(crate) fn unregister_timer_epoch(&self, id: u64) {
+        let mut map = lock_unpoisoned(&self.active_timer_epochs);
+        map.remove(&id);
+    }
+
+    pub(crate) fn semaphore_epoch(&self, sem_ref: GcRef) -> Arc<SignalEpoch> {
+        let mut map = lock_unpoisoned(&self.semaphore_epochs);
+        Arc::clone(
+            map.entry(sem_ref)
+                .or_insert_with(|| Arc::new(SignalEpoch::new())),
+        )
+    }
+
+    pub(crate) fn notify_semaphore(&self, sem_ref: GcRef) {
+        let ep = {
+            let map = lock_unpoisoned(&self.semaphore_epochs);
+            map.get(&sem_ref).cloned()
+        };
+        if let Some(e) = ep {
+            e.bump();
+        }
+    }
+
+    pub(crate) fn attach_cts_epoch(&self, cts_ref: GcRef, ep: Arc<SignalEpoch>) {
+        let mut map = lock_unpoisoned(&self.cts_linked_epochs);
+        let list = map.entry(cts_ref).or_default();
+        if !list.iter().any(|existing| Arc::ptr_eq(existing, &ep)) {
+            list.push(ep);
+        }
+    }
+
+    pub(crate) fn notify_cts(&self, cts_ref: GcRef) {
+        let epochs = {
+            let map = lock_unpoisoned(&self.cts_linked_epochs);
+            map.get(&cts_ref).cloned().unwrap_or_default()
+        };
+        for ep in epochs {
+            ep.bump();
+        }
     }
 
     pub(crate) fn register_thread(&self, tid: ManagedThreadId) {
@@ -277,7 +437,12 @@ impl ThreadRegistry {
 
     pub(crate) fn register_task(&self, task_ref: GcRef) {
         let mut map = lock_unpoisoned(&self.tasks);
-        map.insert(task_ref, Arc::new(TaskLatch::new()));
+        map.entry(task_ref)
+            .or_insert_with(|| Arc::new(TaskLatch::new()));
+    }
+
+    pub(crate) fn ensure_task_latch(&self, task_ref: GcRef) {
+        self.register_task(task_ref);
     }
 
     pub(crate) fn has_task_latch(&self, task_ref: GcRef) -> bool {
@@ -292,6 +457,23 @@ impl ThreadRegistry {
         };
         if let Some(l) = latch {
             l.mark_completed(host_error);
+        }
+    }
+
+    /// Fails all pending task latches with `host_error` so no waiting thread can hang
+    /// if a background continuation encounters a fatal host runtime error.
+    pub(crate) fn fail_all_pending_tasks(&self, host_error: &str) {
+        let latches: Vec<Arc<TaskLatch>> = {
+            let map = lock_unpoisoned(&self.tasks);
+            map.values().cloned().collect()
+        };
+        for l in latches {
+            let mut st = lock_unpoisoned(&l.state);
+            if !st.completed {
+                st.completed = true;
+                st.host_error = Some(host_error.to_owned());
+                l.cv.notify_all();
+            }
         }
     }
 

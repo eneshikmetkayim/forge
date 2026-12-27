@@ -417,7 +417,10 @@ fn round_to_even_f64_to_i64(v: f64) -> core::result::Result<i64, BuiltInExceptio
     Ok(rounded as i64)
 }
 
-fn parse_i32_radix(s: &str, from_base: i32) -> core::result::Result<i32, BuiltInExceptionKind> {
+pub(crate) fn parse_i32_radix(
+    s: &str,
+    from_base: i32,
+) -> core::result::Result<i32, BuiltInExceptionKind> {
     if !matches!(from_base, 2 | 8 | 10 | 16) {
         return Err(BuiltInExceptionKind::ArgumentException);
     }
@@ -452,7 +455,10 @@ fn parse_i32_radix(s: &str, from_base: i32) -> core::result::Result<i32, BuiltIn
         })
 }
 
-fn parse_i64_radix(s: &str, from_base: i32) -> core::result::Result<i64, BuiltInExceptionKind> {
+pub(crate) fn parse_i64_radix(
+    s: &str,
+    from_base: i32,
+) -> core::result::Result<i64, BuiltInExceptionKind> {
     if !matches!(from_base, 2 | 8 | 10 | 16) {
         return Err(BuiltInExceptionKind::ArgumentException);
     }

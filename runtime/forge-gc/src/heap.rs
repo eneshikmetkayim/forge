@@ -555,6 +555,282 @@ impl GcHeap {
         }
     }
 
+    /// Transitions the managed `Task` referenced by `r` to [`TaskState::Canceled`] with an
+    /// optional `OperationCanceledException` / `TaskCanceledException` object.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or is not a [`HeapObject::Task`].
+    pub fn cancel_task(&mut self, r: GcRef, ex_ref: Option<GcRef>) -> Result<()> {
+        match self.get_mut(r)? {
+            HeapObject::Task {
+                state,
+                result,
+                exception,
+                ..
+            } => {
+                *state = TaskState::Canceled;
+                *result = ManagedValue::Null;
+                *exception = ex_ref;
+                Ok(())
+            }
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a System.Threading.Tasks.Task"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Attempts to transition a [`TaskState::Pending`] `Task` to [`TaskState::Completed`].
+    /// Returns `true` if the transition succeeded, or `false` if the task was already settled.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or is not a [`HeapObject::Task`].
+    pub fn try_complete_task(&mut self, r: GcRef, value: ManagedValue) -> Result<bool> {
+        match self.get_mut(r)? {
+            HeapObject::Task {
+                state,
+                result,
+                exception,
+                ..
+            } => {
+                if *state != TaskState::Pending {
+                    return Ok(false);
+                }
+                *state = TaskState::Completed;
+                *result = value;
+                *exception = None;
+                Ok(true)
+            }
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a System.Threading.Tasks.Task"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Attempts to transition a [`TaskState::Pending`] `Task` to [`TaskState::Faulted`].
+    /// Returns `true` if the transition succeeded, or `false` if the task was already settled.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or is not a [`HeapObject::Task`].
+    pub fn try_fault_task(&mut self, r: GcRef, ex_ref: GcRef) -> Result<bool> {
+        match self.get_mut(r)? {
+            HeapObject::Task {
+                state,
+                result,
+                exception,
+                ..
+            } => {
+                if *state != TaskState::Pending {
+                    return Ok(false);
+                }
+                *state = TaskState::Faulted;
+                *result = ManagedValue::Null;
+                *exception = Some(ex_ref);
+                Ok(true)
+            }
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a System.Threading.Tasks.Task"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Attempts to transition a [`TaskState::Pending`] `Task` to [`TaskState::Canceled`].
+    /// Returns `true` if the transition succeeded, or `false` if the task was already settled.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or is not a [`HeapObject::Task`].
+    pub fn try_cancel_task(&mut self, r: GcRef, ex_ref: Option<GcRef>) -> Result<bool> {
+        match self.get_mut(r)? {
+            HeapObject::Task {
+                state,
+                result,
+                exception,
+                ..
+            } => {
+                if *state != TaskState::Pending {
+                    return Ok(false);
+                }
+                *state = TaskState::Canceled;
+                *result = ManagedValue::Null;
+                *exception = ex_ref;
+                Ok(true)
+            }
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a System.Threading.Tasks.Task"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Allocates a managed `System.Threading.CancellationTokenSource` instance.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_cancellation_token_source(&mut self, canceled: bool) -> Result<GcRef> {
+        self.alloc(HeapObject::CancellationTokenSource {
+            canceled,
+            disposed: false,
+            timer_generation: 0,
+            next_registration_id: 1,
+            callbacks: Vec::new(),
+            linked_children: Vec::new(),
+            linked_parents: Vec::new(),
+            cancel_waiter_tasks: Vec::new(),
+        })
+    }
+
+    /// Allocates a managed `System.Threading.CancellationToken` value-type handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_cancellation_token(
+        &mut self,
+        source: Option<GcRef>,
+        always_canceled: bool,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::CancellationToken {
+            source,
+            always_canceled,
+        })
+    }
+
+    /// Reads `(source, always_canceled)` from the `CancellationToken` referenced by `r`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or is not a
+    /// [`HeapObject::CancellationToken`].
+    pub fn cancellation_token_info(&self, r: GcRef) -> Result<(Option<GcRef>, bool)> {
+        match self.get(r)? {
+            HeapObject::CancellationToken {
+                source,
+                always_canceled,
+            } => Ok((*source, *always_canceled)),
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a System.Threading.CancellationToken"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Allocates a managed `System.Threading.CancellationTokenRegistration` value-type handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_cancellation_token_registration(
+        &mut self,
+        source: Option<GcRef>,
+        registration_id: u64,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::CancellationTokenRegistration {
+            source,
+            registration_id,
+        })
+    }
+
+    /// Allocates a managed `System.Threading.Tasks.TaskCompletionSource` or
+    /// `TaskCompletionSource<T>` backed by `task_ref`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_task_completion_source(
+        &mut self,
+        type_id: TypeId,
+        task_ref: GcRef,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::TaskCompletionSource { type_id, task_ref })
+    }
+
+    /// Reads `(type_id, task_ref)` from the `TaskCompletionSource` referenced by `r`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or is not a
+    /// [`HeapObject::TaskCompletionSource`].
+    pub fn task_completion_source_info(&self, r: GcRef) -> Result<(TypeId, GcRef)> {
+        match self.get(r)? {
+            HeapObject::TaskCompletionSource { type_id, task_ref } => Ok((*type_id, *task_ref)),
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a System.Threading.Tasks.TaskCompletionSource"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Allocates a managed `System.Threading.SemaphoreSlim` concurrency gate.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_semaphore_slim(&mut self, initial_count: i32, max_count: i32) -> Result<GcRef> {
+        self.alloc(HeapObject::SemaphoreSlim {
+            current_count: initial_count,
+            max_count,
+            disposed: false,
+            async_waiters: VecDeque::new(),
+        })
+    }
+
+    /// Allocates a managed `System.Threading.Channels.Channel<T>` instance.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_channel(
+        &mut self,
+        type_id: TypeId,
+        element_kind: ArrayElementKind,
+        capacity: Option<usize>,
+        completion_task: GcRef,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::Channel {
+            type_id,
+            element_kind,
+            capacity,
+            buffer: VecDeque::new(),
+            completed: false,
+            completion_error: None,
+            completion_task,
+            pending_writers: VecDeque::new(),
+            pending_readers: VecDeque::new(),
+            pending_wait_to_read: VecDeque::new(),
+        })
+    }
+
+    /// Allocates a managed `System.Threading.Channels.ChannelReader<T>` handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_channel_reader(&mut self, type_id: TypeId, channel: GcRef) -> Result<GcRef> {
+        self.alloc(HeapObject::ChannelReader { type_id, channel })
+    }
+
+    /// Allocates a managed `System.Threading.Channels.ChannelWriter<T>` handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_channel_writer(&mut self, type_id: TypeId, channel: GcRef) -> Result<GcRef> {
+        self.alloc(HeapObject::ChannelWriter { type_id, channel })
+    }
+
     /// Allocates a managed `System.Type` runtime reflection object.
     ///
     /// # Errors
@@ -2347,6 +2623,63 @@ impl GcHeap {
                     out.push(*dict);
                 }
             },
+            HeapObject::CancellationTokenSource {
+                callbacks,
+                linked_children,
+                linked_parents,
+                cancel_waiter_tasks,
+                ..
+            } => {
+                for &(_, cb) in callbacks {
+                    out.push(cb);
+                }
+                out.extend(linked_children.iter().copied());
+                out.extend(linked_parents.iter().copied());
+                out.extend(cancel_waiter_tasks.iter().copied());
+            }
+            HeapObject::CancellationToken { source, .. }
+            | HeapObject::CancellationTokenRegistration { source, .. } => {
+                if let Some(src) = source {
+                    out.push(*src);
+                }
+            }
+            HeapObject::TaskCompletionSource { task_ref, .. } => {
+                out.push(*task_ref);
+            }
+            HeapObject::SemaphoreSlim { async_waiters, .. } => {
+                out.extend(async_waiters.iter().copied());
+            }
+            HeapObject::Channel {
+                buffer,
+                completion_error,
+                completion_task,
+                pending_writers,
+                pending_readers,
+                pending_wait_to_read,
+                ..
+            } => {
+                for val in buffer {
+                    if let ManagedValue::Object(child) = val {
+                        out.push(*child);
+                    }
+                }
+                if let Some(err) = completion_error {
+                    out.push(*err);
+                }
+                out.push(*completion_task);
+                for (val, task_ref) in pending_writers {
+                    if let ManagedValue::Object(child) = val {
+                        out.push(*child);
+                    }
+                    out.push(*task_ref);
+                }
+                out.extend(pending_readers.iter().copied());
+                out.extend(pending_wait_to_read.iter().copied());
+            }
+            HeapObject::ChannelReader { channel, .. }
+            | HeapObject::ChannelWriter { channel, .. } => {
+                out.push(*channel);
+            }
         }
     }
 }
@@ -2979,6 +3312,127 @@ mod tests {
         assert_eq!(report.reclaimed_objects, 1);
         for live in [hs_item, q_item, st_item, cd_key, cd_val, ms, m_obj] {
             assert!(heap.is_live(live));
+        }
+        assert!(!heap.is_live(garbage));
+        Ok(())
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn traces_and_sweeps_phase16a_cancellation_tcs_semaphore_and_channel_objects() -> Result<()> {
+        let mut heap = GcHeap::new(
+            GcPolicy::new()
+                .with_max_heap_objects(1_024)
+                .with_collection_threshold(None),
+        );
+
+        // 1. CancellationTokenSource -> callback delegate, linked child, cancel waiter task, token, registration
+        let parent_cts = heap.alloc_cancellation_token_source(false)?;
+        let child_cts = heap.alloc_cancellation_token_source(false)?;
+        let cb_target = heap.alloc_string("cb-target")?;
+        let cb_del =
+            heap.alloc_delegate(TypeId::ACTION, Some(cb_target), MethodHandle::from_raw(1))?;
+        let cancel_waiter =
+            heap.alloc_task(TypeId::TASK, TaskState::Pending, ManagedValue::Null, None)?;
+        if let HeapObject::CancellationTokenSource {
+            callbacks,
+            linked_children,
+            cancel_waiter_tasks,
+            ..
+        } = heap.get_mut(parent_cts)?
+        {
+            callbacks.push((1, cb_del));
+            linked_children.push(child_cts);
+            cancel_waiter_tasks.push(cancel_waiter);
+        }
+        let ct = heap.alloc_cancellation_token(Some(parent_cts), false)?;
+        let reg = heap.alloc_cancellation_token_registration(Some(parent_cts), 1)?;
+
+        // 2. TaskCompletionSource -> task -> result string
+        let tcs_res = heap.alloc_string("tcs-result")?;
+        let tcs_task = heap.alloc_task(
+            TypeId::TASK_OF_T,
+            TaskState::Completed,
+            ManagedValue::Object(tcs_res),
+            None,
+        )?;
+        let tcs =
+            heap.alloc_task_completion_source(TypeId::TASK_COMPLETION_SOURCE_OF_T, tcs_task)?;
+
+        // 3. SemaphoreSlim -> async waiter task
+        let sem = heap.alloc_semaphore_slim(0, 2)?;
+        let sem_waiter =
+            heap.alloc_task(TypeId::TASK, TaskState::Pending, ManagedValue::Null, None)?;
+        if let HeapObject::SemaphoreSlim { async_waiters, .. } = heap.get_mut(sem)? {
+            async_waiters.push_back(sem_waiter);
+        }
+
+        // 4. Channel<string> -> buffered item, pending writer item + task, pending reader task,
+        //    wait-to-read task, completion task, reader & writer wrappers
+        let comp_task =
+            heap.alloc_task(TypeId::TASK, TaskState::Pending, ManagedValue::Null, None)?;
+        let chan = heap.alloc_channel(
+            TypeId::CHANNEL_OF_T,
+            ArrayElementKind::String,
+            Some(2),
+            comp_task,
+        )?;
+        let buf_str = heap.alloc_string("buffered-msg")?;
+        let pending_write_str = heap.alloc_string("blocked-write-msg")?;
+        let write_task =
+            heap.alloc_task(TypeId::TASK, TaskState::Pending, ManagedValue::Null, None)?;
+        let read_task = heap.alloc_task(
+            TypeId::TASK_OF_T,
+            TaskState::Pending,
+            ManagedValue::Null,
+            None,
+        )?;
+        let wtr_task = heap.alloc_task(
+            TypeId::TASK_OF_T,
+            TaskState::Pending,
+            ManagedValue::Bool(false),
+            None,
+        )?;
+        if let HeapObject::Channel {
+            buffer,
+            pending_writers,
+            pending_readers,
+            pending_wait_to_read,
+            ..
+        } = heap.get_mut(chan)?
+        {
+            buffer.push_back(ManagedValue::Object(buf_str));
+            pending_writers.push_back((ManagedValue::Object(pending_write_str), write_task));
+            pending_readers.push_back(read_task);
+            pending_wait_to_read.push_back(wtr_task);
+        }
+        let reader = heap.alloc_channel_reader(TypeId::CHANNEL_READER_OF_T, chan)?;
+        let writer = heap.alloc_channel_writer(TypeId::CHANNEL_WRITER_OF_T, chan)?;
+
+        let garbage = heap.alloc_string("unreachable-p16a")?;
+
+        // Root ONLY outer handles (`ct`, `reg`, `tcs`, `sem`, `reader`, `writer`):
+        // every nested CTS, callback, waiter task, buffered string, and pending writer MUST survive!
+        let report = heap.collect(&[ct, reg, tcs, sem, reader, writer])?;
+        assert_eq!(report.reclaimed_objects, 1);
+        for live in [
+            parent_cts,
+            child_cts,
+            cb_target,
+            cb_del,
+            cancel_waiter,
+            tcs_res,
+            tcs_task,
+            sem_waiter,
+            comp_task,
+            chan,
+            buf_str,
+            pending_write_str,
+            write_task,
+            read_task,
+            wtr_task,
+        ] {
+            assert!(heap.is_live(live), "expected {live} to survive GC");
         }
         assert!(!heap.is_live(garbage));
         Ok(())

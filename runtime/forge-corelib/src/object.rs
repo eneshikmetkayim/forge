@@ -148,6 +148,22 @@ pub fn default_object_to_string(ctx: &mut CoreLibContext<'_>, receiver: GcRef) -
         HeapObject::HttpResponseMessage { .. } => {
             String::from("System.Net.Http.HttpResponseMessage")
         }
+        HeapObject::CancellationTokenSource { .. } => {
+            String::from("System.Threading.CancellationTokenSource")
+        }
+        HeapObject::CancellationToken { .. } => String::from("System.Threading.CancellationToken"),
+        HeapObject::CancellationTokenRegistration { .. } => {
+            String::from("System.Threading.CancellationTokenRegistration")
+        }
+        HeapObject::SemaphoreSlim { .. } => String::from("System.Threading.SemaphoreSlim"),
+        HeapObject::TaskCompletionSource { type_id, .. }
+        | HeapObject::Channel { type_id, .. }
+        | HeapObject::ChannelReader { type_id, .. }
+        | HeapObject::ChannelWriter { type_id, .. } => ctx
+            .types
+            .get(*type_id)
+            .map_or("System.Object", |d| d.full_name.as_str())
+            .to_owned(),
         HeapObject::Array { element_kind, .. } => match element_kind {
             ArrayElementKind::Bool => String::from("System.Boolean[]"),
             ArrayElementKind::I32 => String::from("System.Int32[]"),

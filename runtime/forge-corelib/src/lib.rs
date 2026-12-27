@@ -127,7 +127,8 @@ pub use stopwatch::{STOPWATCH_FREQUENCY, stopwatch_get_timestamp};
 pub use streams::dispose_managed_stream_object;
 pub use task::{
     dispatch_builder_of_t_instance, dispatch_builder_of_t_static, dispatch_task_awaiter_instance,
-    dispatch_task_generic_static, dispatch_task_of_t_instance,
+    dispatch_task_generic_static, dispatch_task_of_t_instance, dispatch_value_task_of_t_ctor,
+    inspect_cancellation_token,
 };
 
 /// Platform-native line terminator matching `.NET 10 LTS` (`System.Environment.NewLine`):
@@ -685,6 +686,10 @@ pub fn dispatch_newobj(
         ("System.IO", "StreamReader") => streams::dispatch_stream_reader_ctor(ctx, sig, args),
         ("System.Diagnostics", "Stopwatch") => stopwatch::dispatch_ctor(ctx, sig, args),
         ("System.Text.RegularExpressions", "Regex") => regex::dispatch_regex_ctor(ctx, sig, args),
+        ("System.Threading", "CancellationToken") => {
+            task::dispatch_cancellation_token_ctor(ctx, sig, args)
+        }
+        ("System.Threading.Tasks", "ValueTask") => task::dispatch_value_task_ctor(ctx, sig, args),
         _ => Ok(CoreLibOutcome::NotHandled),
     }
 }
@@ -783,11 +788,18 @@ pub fn dispatch_instance_method(
         ("System.Threading.Tasks", "Task") => {
             task::dispatch_task_instance(ctx, method_name, sig, receiver)
         }
-        ("System.Runtime.CompilerServices", "TaskAwaiter") => {
+        ("System.Threading.Tasks", "ValueTask") => {
+            task::dispatch_value_task_instance(ctx, method_name, sig, receiver)
+        }
+        ("System.Runtime.CompilerServices", "TaskAwaiter" | "ValueTaskAwaiter") => {
             dispatch_task_awaiter_instance(ctx, method_name, false, sig, receiver)
         }
-        ("System.Runtime.CompilerServices", "AsyncTaskMethodBuilder") => {
-            task::dispatch_builder_instance(ctx, method_name, sig, receiver, args)
+        (
+            "System.Runtime.CompilerServices",
+            "AsyncTaskMethodBuilder" | "AsyncValueTaskMethodBuilder",
+        ) => task::dispatch_builder_instance(ctx, method_name, sig, receiver, args),
+        ("System.Threading", "CancellationToken") => {
+            task::dispatch_cancellation_token_instance(ctx, method_name, sig, receiver, args)
         }
         ("System.Net.Http", "HttpResponseMessage") => {
             http::dispatch_http_response_instance(ctx, method_name, sig, receiver)
@@ -961,16 +973,54 @@ pub fn dispatch_static_method(
         ("System.IO", "Path") => io::dispatch_path_static(ctx, method_name, sig, args),
         ("System.IO", "File") => io::dispatch_file_static(ctx, method_name, sig, args),
         ("System.IO", "Directory") => io::dispatch_directory_static(ctx, method_name, sig, args),
-        ("System.Threading.Tasks", "Task") => {
+        ("System.Threading.Tasks", "Task" | "ValueTask") => {
             task::dispatch_task_static(ctx, method_name, sig, args)
         }
-        ("System.Runtime.CompilerServices", "AsyncTaskMethodBuilder") => {
-            task::dispatch_builder_static(ctx, method_name, sig)
+        (
+            "System.Runtime.CompilerServices",
+            "AsyncTaskMethodBuilder" | "AsyncValueTaskMethodBuilder",
+        ) => task::dispatch_builder_static(ctx, method_name, sig),
+        ("System.Threading", "CancellationToken") => {
+            task::dispatch_cancellation_token_static(ctx, method_name, sig, args)
         }
         ("System.Text", "Encoding") => {
             encoding::dispatch_encoding_static(ctx, method_name, sig, args)
         }
         ("System", "Convert") => encoding::dispatch_convert_static(ctx, method_name, sig, args),
+        ("System", "Int32") if method_name == "Parse" && sig.params == [ElementType::String] => {
+            match require_arg(args, 0)? {
+                CoreValue::Null => Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentNullException,
+                )),
+                CoreValue::ObjectRef(r) => {
+                    match encoding::parse_i32_radix(ctx.heap.get_string(r)?, 10) {
+                        Ok(v) => Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(v)))),
+                        Err(kind) => Ok(CoreLibOutcome::throw(kind)),
+                    }
+                }
+                other => Err(ForgeError::runtime(
+                    509,
+                    format!("Int32.Parse expected string, found {other}"),
+                )),
+            }
+        }
+        ("System", "Int64") if method_name == "Parse" && sig.params == [ElementType::String] => {
+            match require_arg(args, 0)? {
+                CoreValue::Null => Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentNullException,
+                )),
+                CoreValue::ObjectRef(r) => {
+                    match encoding::parse_i64_radix(ctx.heap.get_string(r)?, 10) {
+                        Ok(v) => Ok(CoreLibOutcome::Returned(Some(CoreValue::I64(v)))),
+                        Err(kind) => Ok(CoreLibOutcome::throw(kind)),
+                    }
+                }
+                other => Err(ForgeError::runtime(
+                    509,
+                    format!("Int64.Parse expected string, found {other}"),
+                )),
+            }
+        }
         ("System.Diagnostics", "Stopwatch") => {
             stopwatch::dispatch_static(ctx, method_name, sig, args)
         }
