@@ -5376,3 +5376,171 @@ fn security_audit_f05_jit_step_budget_stops_infinite_loop_in_tier1_and_tier2() -
     }
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn phase31a_jit_checked_overflow_all_ops_tier1_and_tier2() -> Result<()> {
+    use forge_cts::StaticStorage;
+    use forge_gc::{GcHeap, GcPolicy};
+    use forge_ir::{CheckedBinOpKind, JitFaultKind};
+
+    use crate::{JitRuntimeContext, OptLevel};
+
+    let i32_cases: &[(CheckedBinOpKind, i32, i32, Option<i32>)] = &[
+        (CheckedBinOpKind::AddSigned, 100, 250, Some(350)),
+        (CheckedBinOpKind::AddSigned, i32::MAX, 1, None),
+        (CheckedBinOpKind::AddSigned, i32::MIN, -1, None),
+        (
+            CheckedBinOpKind::AddUnsigned,
+            0x7FFF_FFFF,
+            1,
+            Some(i32::MIN),
+        ),
+        (CheckedBinOpKind::AddUnsigned, -1, 1, None), // u32::MAX + 1
+        (CheckedBinOpKind::SubSigned, 50, 80, Some(-30)),
+        (CheckedBinOpKind::SubSigned, i32::MIN, 1, None),
+        (CheckedBinOpKind::SubUnsigned, 10, 10, Some(0)),
+        (CheckedBinOpKind::SubUnsigned, 0, 1, None),
+        (CheckedBinOpKind::MulSigned, -12, 30, Some(-360)),
+        (CheckedBinOpKind::MulSigned, i32::MAX, 2, None),
+        (CheckedBinOpKind::MulSigned, i32::MIN, -1, None),
+        (CheckedBinOpKind::MulUnsigned, 65_535, 65_537, Some(-1)), // 0xFFFF_FFFF
+        (CheckedBinOpKind::MulUnsigned, 65_536, 65_536, None),     // 2^32 overflows u32
+    ];
+
+    let i64_cases: &[(CheckedBinOpKind, i64, i64, Option<i64>)] = &[
+        (
+            CheckedBinOpKind::AddSigned,
+            1_000_000_000_000,
+            42,
+            Some(1_000_000_000_042),
+        ),
+        (CheckedBinOpKind::AddSigned, i64::MAX, 1, None),
+        (CheckedBinOpKind::AddUnsigned, -1, 1, None),
+        (CheckedBinOpKind::SubSigned, i64::MIN, 1, None),
+        (CheckedBinOpKind::SubUnsigned, 0, 1, None),
+        (CheckedBinOpKind::MulSigned, i64::MAX, 2, None),
+        (CheckedBinOpKind::MulUnsigned, 1i64 << 32, 1i64 << 32, None),
+        (
+            CheckedBinOpKind::MulUnsigned,
+            1i64 << 32,
+            (1i64 << 32) - 1,
+            Some((1i64 << 32).wrapping_mul((1i64 << 32) - 1)),
+        ),
+    ];
+
+    for level in [OptLevel::Tier1Baseline, OptLevel::Tier2Optimizing] {
+        for &(op, a, b, expected) in i32_cases {
+            let func = IrFunction {
+                name: format!("CheckedI32_{op:?}"),
+                params: vec![IrType::I32, IrType::I32],
+                return_type: Some(IrType::I32),
+                locals: Vec::new(),
+                value_types: vec![IrType::I32, IrType::I32, IrType::I32],
+                blocks: vec![BasicBlock {
+                    id: BlockId(0),
+                    il_start_offset: 0,
+                    instructions: vec![
+                        IrInst::LoadArg {
+                            dst: ValueId(0),
+                            index: 0,
+                            ty: IrType::I32,
+                        },
+                        IrInst::LoadArg {
+                            dst: ValueId(1),
+                            index: 1,
+                            ty: IrType::I32,
+                        },
+                        IrInst::CheckedBinOp {
+                            dst: ValueId(2),
+                            lhs: ValueId(0),
+                            rhs: ValueId(1),
+                            ty: IrType::I32,
+                            op,
+                        },
+                    ],
+                    terminator: Terminator::Ret(Some((ValueId(2), IrType::I32))),
+                }],
+                safepoints: Vec::new(),
+            };
+            let mut engine = JitExecutionEngine::new();
+            let (compiled, _) = engine.compile_ir_function_with_level(&func, level)?;
+            assert!(compiled.unwind_entry_verified());
+            let mut heap = GcHeap::new(GcPolicy::default());
+            let mut statics = StaticStorage::default();
+            let mut ctx = JitRuntimeContext::new(&mut heap, &mut statics, &[], &[]);
+            let res = compiled.invoke_with_context(&[JitValue::I32(a), JitValue::I32(b)], &mut ctx);
+            if let Some(want) = expected {
+                assert_eq!(
+                    res?,
+                    Some(JitValue::I32(want)),
+                    "{level:?} {op:?}({a}, {b})"
+                );
+                assert_eq!(ctx.fault(), JitFaultKind::None);
+            } else {
+                let err = res.err().ok_or_else(|| {
+                    ForgeError::runtime(799, format!("expected overflow for {op:?}({a}, {b})"))
+                })?;
+                assert_eq!(err.code().number(), 523);
+                assert_eq!(ctx.fault(), JitFaultKind::ArithmeticOverflow);
+            }
+        }
+
+        for &(op, a, b, expected) in i64_cases {
+            let func = IrFunction {
+                name: format!("CheckedI64_{op:?}"),
+                params: vec![IrType::I64, IrType::I64],
+                return_type: Some(IrType::I64),
+                locals: Vec::new(),
+                value_types: vec![IrType::I64, IrType::I64, IrType::I64],
+                blocks: vec![BasicBlock {
+                    id: BlockId(0),
+                    il_start_offset: 0,
+                    instructions: vec![
+                        IrInst::LoadArg {
+                            dst: ValueId(0),
+                            index: 0,
+                            ty: IrType::I64,
+                        },
+                        IrInst::LoadArg {
+                            dst: ValueId(1),
+                            index: 1,
+                            ty: IrType::I64,
+                        },
+                        IrInst::CheckedBinOp {
+                            dst: ValueId(2),
+                            lhs: ValueId(0),
+                            rhs: ValueId(1),
+                            ty: IrType::I64,
+                            op,
+                        },
+                    ],
+                    terminator: Terminator::Ret(Some((ValueId(2), IrType::I64))),
+                }],
+                safepoints: Vec::new(),
+            };
+            let mut engine = JitExecutionEngine::new();
+            let (compiled, _) = engine.compile_ir_function_with_level(&func, level)?;
+            assert!(compiled.unwind_entry_verified());
+            let mut heap = GcHeap::new(GcPolicy::default());
+            let mut statics = StaticStorage::default();
+            let mut ctx = JitRuntimeContext::new(&mut heap, &mut statics, &[], &[]);
+            let res = compiled.invoke_with_context(&[JitValue::I64(a), JitValue::I64(b)], &mut ctx);
+            if let Some(want) = expected {
+                assert_eq!(
+                    res?,
+                    Some(JitValue::I64(want)),
+                    "{level:?} {op:?}({a}, {b})"
+                );
+                assert_eq!(ctx.fault(), JitFaultKind::None);
+            } else {
+                let err = res.err().ok_or_else(|| {
+                    ForgeError::runtime(799, format!("expected overflow for {op:?}({a}, {b})"))
+                })?;
+                assert_eq!(err.code().number(), 523);
+                assert_eq!(ctx.fault(), JitFaultKind::ArithmeticOverflow);
+            }
+        }
+    }
+    Ok(())
+}

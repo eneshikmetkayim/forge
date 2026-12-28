@@ -13,8 +13,8 @@ use std::collections::BTreeMap;
 
 use forge_foundation::{ForgeError, Result};
 use forge_ir::{
-    BasicBlock, CondBranchKind, IrFunction, IrInst, IrModule, IrType, OptStats, Terminator,
-    ValueId, optimize_module,
+    BasicBlock, CheckedBinOpKind, CondBranchKind, IrFunction, IrInst, IrModule, IrType, OptStats,
+    Terminator, ValueId, optimize_module,
 };
 use forge_windows::{UnwindFunctionEntry, UnwindRegionSpec};
 
@@ -1456,6 +1456,76 @@ fn emit_function_tier2(
                     } else {
                         emitter.emit_binary_alu(dst, lhs, rhs, ty, BinAluOp::Mul, fused_target)?;
                         consumed_next = fused_target.is_some();
+                    }
+                }
+                IrInst::CheckedBinOp {
+                    dst,
+                    lhs,
+                    rhs,
+                    ty,
+                    op,
+                } => {
+                    needs_overflow_stub = true;
+                    // RAX, RCX, RDX are reserved ISA scratch registers in Tier 2 regalloc,
+                    // so `mul32`/`mul64` writing RDX:RAX never clobbers any live register.
+                    emitter.load_val(Reg::Rax, lhs, ty)?;
+                    emitter.load_val(Reg::Rcx, rhs, ty)?;
+                    let cond = match (op, ty.is_64_bit()) {
+                        (CheckedBinOpKind::AddSigned, true) => {
+                            emitter.asm.add_rr64(Reg::Rax, Reg::Rcx);
+                            Cond::O
+                        }
+                        (CheckedBinOpKind::AddSigned, false) => {
+                            emitter.asm.add_rr32(Reg::Rax, Reg::Rcx);
+                            Cond::O
+                        }
+                        (CheckedBinOpKind::AddUnsigned, true) => {
+                            emitter.asm.add_rr64(Reg::Rax, Reg::Rcx);
+                            Cond::B
+                        }
+                        (CheckedBinOpKind::AddUnsigned, false) => {
+                            emitter.asm.add_rr32(Reg::Rax, Reg::Rcx);
+                            Cond::B
+                        }
+                        (CheckedBinOpKind::SubSigned, true) => {
+                            emitter.asm.sub_rr64(Reg::Rax, Reg::Rcx);
+                            Cond::O
+                        }
+                        (CheckedBinOpKind::SubSigned, false) => {
+                            emitter.asm.sub_rr32(Reg::Rax, Reg::Rcx);
+                            Cond::O
+                        }
+                        (CheckedBinOpKind::SubUnsigned, true) => {
+                            emitter.asm.sub_rr64(Reg::Rax, Reg::Rcx);
+                            Cond::B
+                        }
+                        (CheckedBinOpKind::SubUnsigned, false) => {
+                            emitter.asm.sub_rr32(Reg::Rax, Reg::Rcx);
+                            Cond::B
+                        }
+                        (CheckedBinOpKind::MulSigned, true) => {
+                            emitter.asm.imul_rr64(Reg::Rax, Reg::Rcx);
+                            Cond::O
+                        }
+                        (CheckedBinOpKind::MulSigned, false) => {
+                            emitter.asm.imul_rr32(Reg::Rax, Reg::Rcx);
+                            Cond::O
+                        }
+                        (CheckedBinOpKind::MulUnsigned, true) => {
+                            emitter.asm.mul64(Reg::Rcx);
+                            Cond::O
+                        }
+                        (CheckedBinOpKind::MulUnsigned, false) => {
+                            emitter.asm.mul32(Reg::Rcx);
+                            Cond::O
+                        }
+                    };
+                    emitter.asm.jcc(cond, trap_overflow_label);
+                    if let Some(ft) = fused_target {
+                        emit_mov_rr(emitter.asm, ft, Reg::Rax, ty);
+                        consumed_next = true;
+                    } else {
+                        emitter.store_val(dst, Reg::Rax, ty)?;
                     }
                 }
                 IrInst::And { dst, lhs, rhs, ty } => {
@@ -3658,6 +3728,7 @@ fn detect_fused_store_target(
             | IrInst::Add { .. }
             | IrInst::Sub { .. }
             | IrInst::Mul { .. }
+            | IrInst::CheckedBinOp { .. }
             | IrInst::And { .. }
             | IrInst::Or { .. }
             | IrInst::Xor { .. }

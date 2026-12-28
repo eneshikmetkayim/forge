@@ -940,6 +940,7 @@ pub(crate) const fn inst_dst(inst: &IrInst) -> Option<ValueId> {
         | IrInst::Add { dst, .. }
         | IrInst::Sub { dst, .. }
         | IrInst::Mul { dst, .. }
+        | IrInst::CheckedBinOp { dst, .. }
         | IrInst::Div { dst, .. }
         | IrInst::DivUn { dst, .. }
         | IrInst::Rem { dst, .. }
@@ -1047,6 +1048,7 @@ pub(crate) fn visit_inst_uses(inst: &IrInst, mut f: impl FnMut(ValueId)) {
         IrInst::Add { lhs, rhs, .. }
         | IrInst::Sub { lhs, rhs, .. }
         | IrInst::Mul { lhs, rhs, .. }
+        | IrInst::CheckedBinOp { lhs, rhs, .. }
         | IrInst::Div { lhs, rhs, .. }
         | IrInst::DivUn { lhs, rhs, .. }
         | IrInst::Rem { lhs, rhs, .. }

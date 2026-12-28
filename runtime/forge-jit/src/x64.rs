@@ -130,6 +130,8 @@ impl Reg {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum Cond {
+    /// Overflow (`OF == 1`, `0x0`, set on signed arithmetic overflow and `mul` high-half != 0).
+    O = 0x0,
     /// Equal / Zero (`ZF == 1`, `0x4`).
     E = 0x4,
     /// Not equal / Not zero (`ZF == 0`, `0x5`).
@@ -603,6 +605,16 @@ impl Assembler {
     /// Emits `imul dst64, src64, imm32` (sign-extended `imm32`, compact `6B` in `i8` range).
     pub fn imul_rri64(&mut self, dst: Reg, src: Reg, imm: i32) {
         self.emit_imul_rri(true, dst, src, imm);
+    }
+
+    /// Emits `mul src32` (unsigned `EDX:EAX = EAX * src32`, setting `CF = OF = 1` iff `EDX != 0`).
+    pub fn mul32(&mut self, src: Reg) {
+        self.emit_unary_f7(false, 4, src);
+    }
+
+    /// Emits `mul src64` (unsigned `RDX:RAX = RAX * src64`, setting `CF = OF = 1` iff `RDX != 0`).
+    pub fn mul64(&mut self, src: Reg) {
+        self.emit_unary_f7(true, 4, src);
     }
 
     /// Emits `cdq` (sign-extend `EAX` into `EDX:EAX`).

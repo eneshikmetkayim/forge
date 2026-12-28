@@ -609,7 +609,7 @@ fn try_reserve_temp_vec<T>(
 }
 
 /// Validates a cryptographic output byte length against configured limits (`F-12`).
-fn validate_crypto_output_len(
+pub(crate) fn validate_crypto_output_len(
     ctx: &CoreLibContext<'_>,
     len: usize,
     op: &str,
@@ -1530,8 +1530,12 @@ fn compute_hash_bytes(
 }
 
 /// Disposes a managed `SHA256`, `SHA384`, `SHA512`, `HMACSHA256`, `HMACSHA384`, `HMACSHA512`,
-/// or `RandomNumberGenerator` object.
-pub(crate) fn dispose_crypto_object(ctx: &mut CoreLibContext<'_>, obj_ref: GcRef) -> Result<()> {
+/// `AesGcm`, or `RandomNumberGenerator` object, zeroizing secret key material via [`Zeroize`].
+///
+/// # Errors
+///
+/// Returns a [`ForgeError`] if `obj_ref` is invalid.
+pub fn dispose_crypto_object(ctx: &mut CoreLibContext<'_>, obj_ref: GcRef) -> Result<()> {
     match ctx.heap.get_mut(obj_ref)? {
         HeapObject::Sha256 { disposed }
         | HeapObject::Sha384 { disposed }
@@ -1543,6 +1547,16 @@ pub(crate) fn dispose_crypto_object(ctx: &mut CoreLibContext<'_>, obj_ref: GcRef
         | HeapObject::HmacSha384 { key, disposed }
         | HeapObject::HmacSha512 { key, disposed } => {
             key.zeroize();
+            *disposed = true;
+        }
+        HeapObject::AesGcm {
+            round_keys,
+            h_subkey,
+            disposed,
+            ..
+        } => {
+            round_keys.zeroize();
+            h_subkey.zeroize();
             *disposed = true;
         }
         _ => {}
@@ -2538,7 +2552,7 @@ pub(crate) fn dispatch_hkdf_static(
 }
 
 pub(crate) fn dispatch_crypto_ops_static(
-    ctx: &CoreLibContext<'_>,
+    ctx: &mut CoreLibContext<'_>,
     method_name: &str,
     sig: &MethodSig,
     args: &[CoreValue],
@@ -2557,6 +2571,10 @@ pub(crate) fn dispatch_crypto_ops_static(
             Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(i32::from(
                 eq,
             )))))
+        }
+        ("ZeroMemory", [ElementType::GenericInst { .. }]) => {
+            crate::aes_gcm::zero_managed_span_bytes(ctx, require_arg(args, 0)?)?;
+            Ok(CoreLibOutcome::Returned(None))
         }
         _ => Ok(CoreLibOutcome::NotHandled),
     }

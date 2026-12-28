@@ -48,8 +48,8 @@ mod types;
 mod tests;
 
 pub use ir::{
-    BasicBlock, CondBranchKind, FastArrayElemKind, FloatRoundMode, IrFunction, IrInst, IrModule,
-    StaticFieldRef, Terminator,
+    BasicBlock, CheckedBinOpKind, CondBranchKind, FastArrayElemKind, FloatRoundMode, IrFunction,
+    IrInst, IrModule, StaticFieldRef, Terminator,
 };
 pub use lower::{
     CalleeDescriptor, CtorDescriptor, InstanceFieldDescriptor, LoweringOutcome,
