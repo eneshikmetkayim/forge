@@ -59,9 +59,11 @@
 pub mod app;
 pub mod compression;
 pub mod context;
+pub mod drain;
 pub mod etag;
 pub mod health;
 pub mod observability;
+pub mod problem;
 pub mod request_id;
 pub mod router;
 pub mod security_headers;
@@ -83,14 +85,18 @@ pub use compression::{
     negotiate_encoding,
 };
 pub use context::RequestContext;
+pub use drain::{
+    DEFAULT_DRAIN_RETRY_AFTER_SECS, DrainMiddleware, DrainOutcome, DrainService,
+    GracefulDrainController, InFlightGuard,
+};
 pub use etag::{
     ETag, ETagMiddleware, ETagService, etag_matches_if_none_match, with_etag_response,
     with_explicit_etag_response,
 };
 pub use forge_http::{
     BodyLimitMiddleware, ClientKeyExtractor, CorsMiddleware, CorsPolicy, CorsPolicyBuilder,
-    HttpRequest, HttpResponse, ManualRateLimitClock, Method, ProblemDetails, REQUEST_ID_HEADER,
-    RateLimitClock, RateLimitPolicy, RateLimiterMiddleware, SseEvent, SseResponse, StatusCode,
+    HttpRequest, HttpResponse, ManualRateLimitClock, Method, REQUEST_ID_HEADER, RateLimitClock,
+    RateLimitPolicy, RateLimiterMiddleware, SseEvent, SseResponse, StatusCode,
     SystemRateLimitClock, WsConfig, WsConnection, WsFrame, WsOpcode,
 };
 pub use health::{
@@ -102,6 +108,12 @@ pub use observability::{
     METRIC_HTTP_REQUEST_DURATION_MS, METRIC_HTTP_REQUESTS_TOTAL, ObservabilityConfig,
     ObservabilityMiddleware, ObservabilityService, ObservabilityState, TRACEPARENT_HEADER,
     prometheus_metrics_response,
+};
+pub use problem::{
+    ABOUT_BLANK_PROBLEM_TYPE, PROBLEM_TYPE_BAD_REQUEST, PROBLEM_TYPE_CONFLICT,
+    PROBLEM_TYPE_FORBIDDEN, PROBLEM_TYPE_INTERNAL_ERROR, PROBLEM_TYPE_NOT_FOUND,
+    PROBLEM_TYPE_SERVICE_UNAVAILABLE, PROBLEM_TYPE_TOO_MANY_REQUESTS, PROBLEM_TYPE_UNAUTHORIZED,
+    PROBLEM_TYPE_UNPROCESSABLE_ENTITY, ProblemDetails, ProblemDetailsMapper, extract_trace_id,
 };
 pub use request_id::{
     DEFAULT_REQUEST_ID_MAX_LEN, DEFAULT_REQUEST_ID_PREFIX, RequestId, RequestIdConfig,
