@@ -76,7 +76,7 @@ pub struct BenchOptions {
     pub warmup: usize,
     /// Number of timed measurement iterations per kernel.
     pub iterations: usize,
-    /// Optional case-sensitive substring filter matching kernel names (runs all 12 kernels when `None`).
+    /// Optional case-sensitive substring filter matching kernel names (runs all 14 kernels when `None`).
     pub filter: Option<String>,
     /// When `true`, uses compact workload inputs suitable for fast CI verification.
     pub smoke: bool,
@@ -110,7 +110,7 @@ pub fn render_help() -> String {
          Options:\n\
            --warmup <n>          Untimed warmup iterations per kernel (default: 3; smoke: 1)\n\
            --iterations <n>      Timed iterations per kernel (default: 25; smoke: 3)\n\
-           --filter <substring>  Run only kernels whose name contains <substring> (default: all 12 kernels)\n\
+           --filter <substring>  Run only kernels whose name contains <substring> (default: all 14 kernels)\n\
            --smoke               Use compact inputs and low iteration counts for fast CI checks\n\
            --json                Emit deterministic machine-readable JSON output\n\
            -h, --help            Display this help message\n",
@@ -258,7 +258,8 @@ pub struct BenchmarkEnvironment {
 pub struct KernelBenchmarkResult {
     /// Canonical kernel identifier (`fib_iter`, `prime_count`, `gcd_batch`, `sum_loop`,
     /// `horner_poly_f64`, `harmonic_sum_f64`, `newton_sqrt_f64`, `array_dot_f64`,
-    /// `sqrt_inlined_norm_f64`, `array_mix_i64`, `bitops_hash_u64`, `byte_fnv1a_u8`).
+    /// `sqrt_inlined_norm_f64`, `array_mix_i64`, `bitops_hash_u64`, `byte_fnv1a_u8`,
+    /// `checked_sum_ovf_i32`, `clamp_round_f64`).
     pub name: String,
     /// Return value representation kind (`"i64"` or `"f64"`).
     pub value_kind: String,
@@ -663,6 +664,40 @@ const KERNELS_CS: &str = r"namespace ForgeBenchKernels
             }
             return total;
         }
+
+        public static int CheckedSumOvfI32(int count)
+        {
+            int acc = 17;
+            int running = 3;
+            for (int i = 1; i <= count; i++)
+            {
+                int step = (i & 63) + 1;
+                checked
+                {
+                    int prod = step * 13;
+                    int delta = prod - 7;
+                    int term = running + delta;
+                    running = (term & 1023) - 256;
+                    acc = (acc & 0x00FF_FFFF) + (term - running);
+                }
+            }
+            return acc;
+        }
+
+        public static double ClampRoundF64(int count)
+        {
+            double total = 0.0;
+            for (int i = 1; i <= count; i++)
+            {
+                double raw = (((double)(i & 127)) * 0.375) - 24.125;
+                double clamped = System.Math.Clamp(raw, -12.5, 12.5);
+                double fl = System.Math.Floor(clamped + 0.25);
+                double ce = System.Math.Ceiling(clamped - 0.25);
+                double tr = System.Math.Truncate(clamped * 1.5);
+                total = total + (clamped + (fl * 0.5) + (ce * 0.25) + (tr * 0.125));
+            }
+            return total;
+        }
     }
 }
 ";
@@ -726,6 +761,7 @@ fn kernel_specs(smoke: bool) -> Vec<KernelSpec> {
     let mut specs = int_kernel_specs(smoke);
     specs.extend(f64_kernel_specs(smoke));
     specs.extend(bitops_and_i64_array_kernel_specs(smoke));
+    specs.extend(checked_ovf_and_clamp_round_kernel_specs(smoke));
     specs
 }
 
@@ -924,6 +960,32 @@ fn bitops_and_i64_array_kernel_specs(smoke: bool) -> Vec<KernelSpec> {
             input_summary: format!("len={byte_len}, rep={byte_repeats}"),
             interp_args: vec![Value::I32(byte_len), Value::I32(byte_repeats)],
             jit_args: vec![JitValue::I32(byte_len), JitValue::I32(byte_repeats)],
+        },
+    ]
+}
+
+fn checked_ovf_and_clamp_round_kernel_specs(smoke: bool) -> Vec<KernelSpec> {
+    let (ovf_count, clamp_count) = if smoke { (400, 200) } else { (50_000, 20_000) };
+    vec![
+        KernelSpec {
+            name: "checked_sum_ovf_i32",
+            method_name: "CheckedSumOvfI32",
+            return_kind: KernelReturnKind::Int,
+            needs_gc_context: false,
+            description: "Phase 31A checked i32 overflow arithmetic loop (add.ovf/sub.ovf/mul.ovf x64 JO traps)",
+            input_summary: format!("count={ovf_count}"),
+            interp_args: vec![Value::I32(ovf_count)],
+            jit_args: vec![JitValue::I32(ovf_count)],
+        },
+        KernelSpec {
+            name: "clamp_round_f64",
+            method_name: "ClampRoundF64",
+            return_kind: KernelReturnKind::F64,
+            needs_gc_context: false,
+            description: "Phase 25C IEEE-754 f64 SSE2 Math.Clamp + Floor/Ceiling/Truncate loop",
+            input_summary: format!("count={clamp_count}"),
+            interp_args: vec![Value::I32(clamp_count)],
+            jit_args: vec![JitValue::I32(clamp_count)],
         },
     ]
 }
