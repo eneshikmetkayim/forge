@@ -7,6 +7,37 @@ use forge_metadata::MetadataToken;
 
 use crate::types::{BlockId, IrType, SafepointId, SafepointMetadata, ValueId};
 
+/// Overflow-checked integer binary operation kind matching `ECMA-335` Partition III
+/// `add.ovf`, `add.ovf.un`, `sub.ovf`, `sub.ovf.un`, `mul.ovf`, and `mul.ovf.un`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CheckedBinOpKind {
+    /// Signed checked addition (`add.ovf`).
+    AddSigned,
+    /// Unsigned checked addition (`add.ovf.un`).
+    AddUnsigned,
+    /// Signed checked subtraction (`sub.ovf`).
+    SubSigned,
+    /// Unsigned checked subtraction (`sub.ovf.un`).
+    SubUnsigned,
+    /// Signed checked multiplication (`mul.ovf`).
+    MulSigned,
+    /// Unsigned checked multiplication (`mul.ovf.un`).
+    MulUnsigned,
+}
+
+impl fmt::Display for CheckedBinOpKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AddSigned => f.write_str("add.ovf"),
+            Self::AddUnsigned => f.write_str("add.ovf.un"),
+            Self::SubSigned => f.write_str("sub.ovf"),
+            Self::SubUnsigned => f.write_str("sub.ovf.un"),
+            Self::MulSigned => f.write_str("mul.ovf"),
+            Self::MulUnsigned => f.write_str("mul.ovf.un"),
+        }
+    }
+}
+
 /// Rounding direction for IEEE-754 floating-point rounding intrinsics (`Math.Floor`,
 /// `Math.Ceiling`, `Math.Truncate`, and `MathF.*`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -210,6 +241,20 @@ pub enum IrInst {
         rhs: ValueId,
         /// Operand and result type (`I32` or `I64`).
         ty: IrType,
+    },
+    /// Overflow-checked integer binary arithmetic (`add.ovf`, `sub.ovf`, `mul.ovf`, `.un`),
+    /// trapping [`crate::JitFaultKind::ArithmeticOverflow`] (`System.OverflowException`).
+    CheckedBinOp {
+        /// Destination SSA value.
+        dst: ValueId,
+        /// Left-hand operand.
+        lhs: ValueId,
+        /// Right-hand operand.
+        rhs: ValueId,
+        /// Operand and result integer type (`I32` or `I64`).
+        ty: IrType,
+        /// Specific checked arithmetic operation kind.
+        op: CheckedBinOpKind,
     },
     /// Signed integer division (`div`), guarding divide-by-zero and `MIN / -1` overflow.
     Div {
@@ -1529,6 +1574,9 @@ impl IrFunction {
                     }
                     IrInst::DivUn { dst, lhs, rhs, ty }
                     | IrInst::RemUn { dst, lhs, rhs, ty }
+                    | IrInst::CheckedBinOp {
+                        dst, lhs, rhs, ty, ..
+                    }
                     | IrInst::And { dst, lhs, rhs, ty }
                     | IrInst::Or { dst, lhs, rhs, ty }
                     | IrInst::Xor { dst, lhs, rhs, ty } => {

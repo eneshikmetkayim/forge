@@ -2948,6 +2948,45 @@ impl GcHeap {
         })
     }
 
+    /// Allocates a managed `System.Security.Cryptography.AesGcm` instance.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_aes_gcm(
+        &mut self,
+        round_keys: Vec<u32>,
+        rounds: u8,
+        h_subkey: [u8; 16],
+        tag_size: Option<u8>,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::AesGcm {
+            round_keys,
+            rounds,
+            h_subkey,
+            tag_size,
+            disposed: false,
+        })
+    }
+
+    /// Allocates a managed `System.Security.Cryptography.KeySizes` descriptor.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_key_sizes(
+        &mut self,
+        min_size: i32,
+        max_size: i32,
+        skip_size: i32,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::KeySizes {
+            min_size,
+            max_size,
+            skip_size,
+        })
+    }
+
     /// Allocates a managed `System.Security.Cryptography.RandomNumberGenerator` instance.
     ///
     /// # Errors
@@ -4755,6 +4794,8 @@ impl GcHeap {
             | HeapObject::HmacSha256 { .. }
             | HeapObject::HmacSha384 { .. }
             | HeapObject::HmacSha512 { .. }
+            | HeapObject::AesGcm { .. }
+            | HeapObject::KeySizes { .. }
             | HeapObject::RandomNumberGenerator { .. }
             | HeapObject::Random { .. }
             | HeapObject::Uri { .. }

@@ -2784,6 +2784,12 @@ impl<'a, 'b> StepExec<'a, 'b> {
             Instruction::Add
             | Instruction::Sub
             | Instruction::Mul
+            | Instruction::AddOvf
+            | Instruction::AddOvfUn
+            | Instruction::SubOvf
+            | Instruction::SubOvfUn
+            | Instruction::MulOvf
+            | Instruction::MulOvfUn
             | Instruction::Div
             | Instruction::DivUn
             | Instruction::Rem
@@ -17370,18 +17376,13 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 }
                 HeapObject::HmacSha256 { .. }
                 | HeapObject::HmacSha384 { .. }
-                | HeapObject::HmacSha512 { .. } => {
-                    match self.state.heap.get_mut(recv_ref)? {
-                        HeapObject::HmacSha256 { key, disposed }
-                        | HeapObject::HmacSha384 { key, disposed }
-                        | HeapObject::HmacSha512 { key, disposed } => {
-                            for b in key.iter_mut() {
-                                *b = 0;
-                            }
-                            *disposed = true;
-                        }
-                        _ => {}
-                    }
+                | HeapObject::HmacSha512 { .. }
+                | HeapObject::AesGcm { .. } => {
+                    let outcome = self.run_corelib(call_stack, |ctx| {
+                        forge_corelib::dispose_crypto_object(ctx, recv_ref)?;
+                        Ok(CoreLibOutcome::Returned(None))
+                    })?;
+                    let _ = self.apply_corelib_outcome(call_stack, outcome)?;
                     Ok(true)
                 }
                 HeapObject::RandomNumberGenerator { .. } => {
@@ -20063,6 +20064,84 @@ fn eval_binary_arithmetic(
             (Value::F64(a), Value::F32(b)) => Ok(Value::from_f64(
                 f64::from_bits(a) * f64::from(f32::from_bits(b)),
             )),
+            _ => Err(ArithError::Fatal(operand_type_error(
+                inst, lhs, rhs, offset,
+            ))),
+        },
+        Instruction::AddOvf => match (lhs, rhs) {
+            (Value::I32(a), Value::I32(b)) => {
+                a.checked_add(b).map(Value::I32).ok_or(ArithError::Overflow)
+            }
+            (Value::I64(a), Value::I64(b)) => {
+                a.checked_add(b).map(Value::I64).ok_or(ArithError::Overflow)
+            }
+            _ => Err(ArithError::Fatal(operand_type_error(
+                inst, lhs, rhs, offset,
+            ))),
+        },
+        Instruction::AddOvfUn => match (lhs, rhs) {
+            (Value::I32(a), Value::I32(b)) => a
+                .cast_unsigned()
+                .checked_add(b.cast_unsigned())
+                .map(|v| Value::I32(v.cast_signed()))
+                .ok_or(ArithError::Overflow),
+            (Value::I64(a), Value::I64(b)) => a
+                .cast_unsigned()
+                .checked_add(b.cast_unsigned())
+                .map(|v| Value::I64(v.cast_signed()))
+                .ok_or(ArithError::Overflow),
+            _ => Err(ArithError::Fatal(operand_type_error(
+                inst, lhs, rhs, offset,
+            ))),
+        },
+        Instruction::SubOvf => match (lhs, rhs) {
+            (Value::I32(a), Value::I32(b)) => {
+                a.checked_sub(b).map(Value::I32).ok_or(ArithError::Overflow)
+            }
+            (Value::I64(a), Value::I64(b)) => {
+                a.checked_sub(b).map(Value::I64).ok_or(ArithError::Overflow)
+            }
+            _ => Err(ArithError::Fatal(operand_type_error(
+                inst, lhs, rhs, offset,
+            ))),
+        },
+        Instruction::SubOvfUn => match (lhs, rhs) {
+            (Value::I32(a), Value::I32(b)) => a
+                .cast_unsigned()
+                .checked_sub(b.cast_unsigned())
+                .map(|v| Value::I32(v.cast_signed()))
+                .ok_or(ArithError::Overflow),
+            (Value::I64(a), Value::I64(b)) => a
+                .cast_unsigned()
+                .checked_sub(b.cast_unsigned())
+                .map(|v| Value::I64(v.cast_signed()))
+                .ok_or(ArithError::Overflow),
+            _ => Err(ArithError::Fatal(operand_type_error(
+                inst, lhs, rhs, offset,
+            ))),
+        },
+        Instruction::MulOvf => match (lhs, rhs) {
+            (Value::I32(a), Value::I32(b)) => {
+                a.checked_mul(b).map(Value::I32).ok_or(ArithError::Overflow)
+            }
+            (Value::I64(a), Value::I64(b)) => {
+                a.checked_mul(b).map(Value::I64).ok_or(ArithError::Overflow)
+            }
+            _ => Err(ArithError::Fatal(operand_type_error(
+                inst, lhs, rhs, offset,
+            ))),
+        },
+        Instruction::MulOvfUn => match (lhs, rhs) {
+            (Value::I32(a), Value::I32(b)) => a
+                .cast_unsigned()
+                .checked_mul(b.cast_unsigned())
+                .map(|v| Value::I32(v.cast_signed()))
+                .ok_or(ArithError::Overflow),
+            (Value::I64(a), Value::I64(b)) => a
+                .cast_unsigned()
+                .checked_mul(b.cast_unsigned())
+                .map(|v| Value::I64(v.cast_signed()))
+                .ok_or(ArithError::Overflow),
             _ => Err(ArithError::Fatal(operand_type_error(
                 inst, lhs, rhs, offset,
             ))),

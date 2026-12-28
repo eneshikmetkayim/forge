@@ -5,8 +5,8 @@ use core::mem::offset_of;
 
 use forge_foundation::{ForgeError, Result};
 use forge_ir::{
-    BasicBlock, CondBranchKind, FloatRoundMode, IrFunction, IrInst, IrModule, IrType, JitFaultKind,
-    OptStats, SafepointId, Terminator, ValueId,
+    BasicBlock, CheckedBinOpKind, CondBranchKind, FloatRoundMode, IrFunction, IrInst, IrModule,
+    IrType, JitFaultKind, OptStats, SafepointId, Terminator, ValueId,
 };
 use forge_windows::{UnwindFunctionEntry, UnwindRegionSpec};
 
@@ -840,6 +840,69 @@ fn emit_function(
                         }
                         asm.mov_mr64(Reg::Rbp, layout.value_disp(*dst)?, Reg::Rax);
                     }
+                }
+                IrInst::CheckedBinOp {
+                    dst,
+                    lhs,
+                    rhs,
+                    ty,
+                    op,
+                } => {
+                    needs_overflow_stub = true;
+                    emit_load_slot(asm, Reg::Rax, layout.value_disp(*lhs)?, *ty);
+                    emit_load_slot(asm, Reg::Rcx, layout.value_disp(*rhs)?, *ty);
+                    let cond = match (op, ty.is_64_bit()) {
+                        (CheckedBinOpKind::AddSigned, true) => {
+                            asm.add_rr64(Reg::Rax, Reg::Rcx);
+                            Cond::O
+                        }
+                        (CheckedBinOpKind::AddSigned, false) => {
+                            asm.add_rr32(Reg::Rax, Reg::Rcx);
+                            Cond::O
+                        }
+                        (CheckedBinOpKind::AddUnsigned, true) => {
+                            asm.add_rr64(Reg::Rax, Reg::Rcx);
+                            Cond::B
+                        }
+                        (CheckedBinOpKind::AddUnsigned, false) => {
+                            asm.add_rr32(Reg::Rax, Reg::Rcx);
+                            Cond::B
+                        }
+                        (CheckedBinOpKind::SubSigned, true) => {
+                            asm.sub_rr64(Reg::Rax, Reg::Rcx);
+                            Cond::O
+                        }
+                        (CheckedBinOpKind::SubSigned, false) => {
+                            asm.sub_rr32(Reg::Rax, Reg::Rcx);
+                            Cond::O
+                        }
+                        (CheckedBinOpKind::SubUnsigned, true) => {
+                            asm.sub_rr64(Reg::Rax, Reg::Rcx);
+                            Cond::B
+                        }
+                        (CheckedBinOpKind::SubUnsigned, false) => {
+                            asm.sub_rr32(Reg::Rax, Reg::Rcx);
+                            Cond::B
+                        }
+                        (CheckedBinOpKind::MulSigned, true) => {
+                            asm.imul_rr64(Reg::Rax, Reg::Rcx);
+                            Cond::O
+                        }
+                        (CheckedBinOpKind::MulSigned, false) => {
+                            asm.imul_rr32(Reg::Rax, Reg::Rcx);
+                            Cond::O
+                        }
+                        (CheckedBinOpKind::MulUnsigned, true) => {
+                            asm.mul64(Reg::Rcx);
+                            Cond::O
+                        }
+                        (CheckedBinOpKind::MulUnsigned, false) => {
+                            asm.mul32(Reg::Rcx);
+                            Cond::O
+                        }
+                    };
+                    asm.jcc(cond, trap_overflow_label);
+                    asm.mov_mr64(Reg::Rbp, layout.value_disp(*dst)?, Reg::Rax);
                 }
                 IrInst::Div { dst, lhs, rhs, ty } if ty.is_float() => {
                     emit_load_xmm_slot(asm, Xmm::Xmm0, layout.value_disp(*lhs)?, *ty);
@@ -2444,6 +2507,7 @@ const fn inst_dst(inst: &IrInst) -> Option<ValueId> {
         | IrInst::Add { dst, .. }
         | IrInst::Sub { dst, .. }
         | IrInst::Mul { dst, .. }
+        | IrInst::CheckedBinOp { dst, .. }
         | IrInst::Div { dst, .. }
         | IrInst::DivUn { dst, .. }
         | IrInst::Rem { dst, .. }
@@ -2551,6 +2615,7 @@ fn visit_inst_uses(inst: &IrInst, mut f: impl FnMut(ValueId)) {
         IrInst::Add { lhs, rhs, .. }
         | IrInst::Sub { lhs, rhs, .. }
         | IrInst::Mul { lhs, rhs, .. }
+        | IrInst::CheckedBinOp { lhs, rhs, .. }
         | IrInst::Div { lhs, rhs, .. }
         | IrInst::DivUn { lhs, rhs, .. }
         | IrInst::Rem { lhs, rhs, .. }

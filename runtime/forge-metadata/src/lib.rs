@@ -34,12 +34,17 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+mod deps;
 mod heaps;
 mod method_body;
 mod signature;
 mod tables;
 mod token;
 
+pub use deps::{
+    DEFAULT_TARGET_RID, DepsAssemblyAsset, DepsManifest, MAX_DEPS_JSON_BYTES, MAX_DEPS_JSON_DEPTH,
+    validate_deps_relative_path,
+};
 pub use heaps::{BlobHeap, GuidHeap, StringsHeap, UserStringsHeap};
 pub use method_body::{ExceptionClause, ExceptionClauseKind, MethodBody};
 pub use signature::{ElementType, FieldSig, LocalVarSig, MethodSig, MethodSpecSig, TypeSpecSig};

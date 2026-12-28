@@ -5,7 +5,7 @@ use std::fs;
 use std::path::Path;
 
 use forge_foundation::{ForgeError, Result};
-use forge_metadata::{Metadata, MetadataToken};
+use forge_metadata::{DEFAULT_TARGET_RID, DepsManifest, Metadata, MetadataToken};
 use forge_pe::PeImage;
 
 /// Validated in-memory managed `.NET` (`ECMA-335`) assembly image.
@@ -76,6 +76,8 @@ impl ManagedAssembly {
         let mut entry = Self::from_bytes(&bytes)?;
 
         if let Some(parent_dir) = path_ref.parent() {
+            let deps_manifest = DepsManifest::probe_for_assembly(path_ref)?;
+
             let mut seen = HashSet::new();
             if let Some(name) = entry.assembly_name() {
                 seen.insert(name.to_ascii_lowercase());
@@ -110,10 +112,23 @@ impl ManagedAssembly {
                 }
 
                 for ref_name in ref_names {
-                    let candidate = parent_dir.join(format!("{ref_name}.dll"));
-                    if !candidate.is_file() {
-                        continue;
-                    }
+                    let deps_candidate = match deps_manifest.as_ref() {
+                        Some(manifest) => manifest.resolve_assembly_path(
+                            parent_dir,
+                            &ref_name,
+                            DEFAULT_TARGET_RID,
+                        )?,
+                        None => None,
+                    };
+                    let candidate = if let Some(path) = deps_candidate {
+                        path
+                    } else {
+                        let fallback = parent_dir.join(format!("{ref_name}.dll"));
+                        if !fallback.is_file() {
+                            continue;
+                        }
+                        fallback
+                    };
                     let dep_bytes = fs::read(&candidate).map_err(|err| {
                         ForgeError::runtime(550, "failed to read referenced sibling assembly")
                             .with_context(candidate.display().to_string())

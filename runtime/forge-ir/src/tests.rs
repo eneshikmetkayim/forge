@@ -3531,3 +3531,95 @@ fn phase28b_u8_array_fast_path_hoisting_and_bce_soundness() -> Result<()> {
     assert!(func.validate().is_err());
     Ok(())
 }
+
+#[test]
+fn phase31a_checked_binop_constant_folding_preserves_overflow_traps() -> Result<()> {
+    // 1. Non-overflowing checked arithmetic folds cleanly to a constant.
+    let mut safe_fn = IrFunction {
+        name: String::from("CheckedSafeFold"),
+        params: Vec::new(),
+        return_type: Some(IrType::I32),
+        locals: Vec::new(),
+        value_types: vec![IrType::I32, IrType::I32, IrType::I32],
+        blocks: vec![BasicBlock {
+            id: BlockId(0),
+            il_start_offset: 0,
+            instructions: vec![
+                IrInst::ConstI32 {
+                    dst: ValueId(0),
+                    value: 1000,
+                },
+                IrInst::ConstI32 {
+                    dst: ValueId(1),
+                    value: 2000,
+                },
+                IrInst::CheckedBinOp {
+                    dst: ValueId(2),
+                    lhs: ValueId(0),
+                    rhs: ValueId(1),
+                    ty: IrType::I32,
+                    op: crate::CheckedBinOpKind::MulSigned,
+                },
+            ],
+            terminator: Terminator::Ret(Some((ValueId(2), IrType::I32))),
+        }],
+        safepoints: Vec::new(),
+    };
+    let safe_stats = crate::optimize_function(&mut safe_fn)?;
+    safe_fn.validate()?;
+    assert!(safe_stats.constants_folded >= 1);
+    assert!(
+        !safe_fn.blocks[0]
+            .instructions
+            .iter()
+            .any(|i| matches!(i, IrInst::CheckedBinOp { .. })),
+        "non-overflowing CheckedBinOp should constant-fold"
+    );
+
+    // 2. Overflowing checked arithmetic MUST NEVER fold or be DCE'd!
+    let mut ovf_fn = IrFunction {
+        name: String::from("CheckedOvfMustTrap"),
+        params: Vec::new(),
+        return_type: Some(IrType::I32),
+        locals: Vec::new(),
+        value_types: vec![IrType::I32, IrType::I32, IrType::I32, IrType::I32],
+        blocks: vec![BasicBlock {
+            id: BlockId(0),
+            il_start_offset: 0,
+            instructions: vec![
+                IrInst::ConstI32 {
+                    dst: ValueId(0),
+                    value: i32::MAX,
+                },
+                IrInst::ConstI32 {
+                    dst: ValueId(1),
+                    value: 1,
+                },
+                // Unused result, yet overflowing -> DCE MUST preserve the trap!
+                IrInst::CheckedBinOp {
+                    dst: ValueId(2),
+                    lhs: ValueId(0),
+                    rhs: ValueId(1),
+                    ty: IrType::I32,
+                    op: crate::CheckedBinOpKind::AddSigned,
+                },
+                IrInst::ConstI32 {
+                    dst: ValueId(3),
+                    value: 42,
+                },
+            ],
+            terminator: Terminator::Ret(Some((ValueId(3), IrType::I32))),
+        }],
+        safepoints: Vec::new(),
+    };
+    let _ = crate::optimize_function(&mut ovf_fn)?;
+    ovf_fn.validate()?;
+    assert!(
+        ovf_fn.blocks[0]
+            .instructions
+            .iter()
+            .any(|i| matches!(i, IrInst::CheckedBinOp { .. })),
+        "overflowing CheckedBinOp must NEVER be folded or dropped by DCE"
+    );
+    Ok(())
+}
