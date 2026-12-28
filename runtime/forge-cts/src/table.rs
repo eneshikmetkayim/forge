@@ -4973,6 +4973,14 @@ impl TypeTable {
                 exception_fields.clone(),
             ),
             make_builtin(
+                TypeId::OUT_OF_MEMORY_EXCEPTION,
+                "System",
+                "OutOfMemoryException",
+                0x0000_0001,
+                Some(TypeId::SYSTEM_EXCEPTION),
+                exception_fields.clone(),
+            ),
+            make_builtin(
                 TypeId::CONCURRENT_QUEUE,
                 "System.Collections.Concurrent",
                 "ConcurrentQueue`1",
@@ -5465,6 +5473,7 @@ fn builtin_type_id_by_name(namespace: &str, name: &str) -> Option<TypeId> {
         ("System.Net.WebSockets", "WebSocketMessageType") => Some(TypeId::WEB_SOCKET_MESSAGE_TYPE),
         ("System.Net.WebSockets", "WebSocketCloseStatus") => Some(TypeId::WEB_SOCKET_CLOSE_STATUS),
         ("System.Net.WebSockets", "WebSocketException") => Some(TypeId::WEB_SOCKET_EXCEPTION),
+        ("System", "OutOfMemoryException") => Some(TypeId::OUT_OF_MEMORY_EXCEPTION),
         ("System.Collections.Concurrent", "ConcurrentQueue`1") => Some(TypeId::CONCURRENT_QUEUE),
         ("System.Collections.Concurrent", "ConcurrentBag`1") => Some(TypeId::CONCURRENT_BAG),
         ("System.Collections.Concurrent", "BlockingCollection`1") => {

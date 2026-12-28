@@ -84,7 +84,7 @@ fn nested_try_catch_finally_clause_selection_order() -> Result<()> {
                 }
             );
         }
-        ThrowResolution::Unhandled { .. } => {
+        ThrowResolution::Unhandled { .. } | ThrowResolution::UnsupportedFilter { .. } => {
             return Err(forge_foundation::ForgeError::runtime(
                 599,
                 "expected SystemException catch to match DivideByZeroException",
@@ -188,7 +188,7 @@ fn cross_frame_unwinding_collects_finally_and_fault_innermost_to_outermost() -> 
                 .collect();
             assert_eq!(ordered, vec![(2, 50), (1, 30), (1, 40), (0, 10)]);
         }
-        ThrowResolution::Unhandled { .. } => {
+        ThrowResolution::Unhandled { .. } | ThrowResolution::UnsupportedFilter { .. } => {
             return Err(forge_foundation::ForgeError::runtime(
                 599,
                 "expected outer frame 0 to catch NullReferenceException",
@@ -494,5 +494,50 @@ fn phase16a_cancellation_semaphore_and_channel_exception_hierarchy() -> Result<(
     let res =
         ExceptionDispatcher::plan_throw(&frames, TypeId::TASK_CANCELED_EXCEPTION, tce, &types);
     assert!(matches!(res, ThrowResolution::Handled(plan) if plan.catch_handler_offset == 10));
+    Ok(())
+}
+
+#[test]
+fn security_audit_f07_exception_filter_never_silently_matches_as_catch() -> Result<()> {
+    let types = TypeTable::builtin_only();
+    let mut heap = GcHeap::new(GcPolicy::default());
+    let ex = allocate_exception(
+        &mut heap,
+        &types,
+        BuiltInExceptionKind::InvalidOperationException.type_id(),
+        Some("filter-test"),
+    )?;
+
+    // A covering Filter clause MUST return UnsupportedFilter, never Handled or Unhandled!
+    let clauses = [
+        ResolvedClause {
+            kind: ResolvedClauseKind::Filter { filter_offset: 24 },
+            try_offset: 0,
+            try_length: 20,
+            handler_offset: 32,
+            handler_length: 12,
+        },
+        ResolvedClause {
+            kind: ResolvedClauseKind::Catch(TypeId::EXCEPTION),
+            try_offset: 0,
+            try_length: 44,
+            handler_offset: 48,
+            handler_length: 10,
+        },
+    ];
+    let frames = [EhFrameView {
+        frame_index: 0,
+        fault_offset: 8,
+        clauses: &clauses,
+    }];
+    let res =
+        ExceptionDispatcher::plan_throw(&frames, TypeId::INVALID_OPERATION_EXCEPTION, ex, &types);
+    assert_eq!(
+        res,
+        ThrowResolution::UnsupportedFilter {
+            frame_index: 0,
+            filter_offset: 24,
+        }
+    );
     Ok(())
 }

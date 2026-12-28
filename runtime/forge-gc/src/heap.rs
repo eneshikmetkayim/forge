@@ -16,6 +16,8 @@ use crate::types::{
 
 /// Default maximum number of live objects allowed in [`GcHeap`].
 pub const DEFAULT_MAX_HEAP_OBJECTS: usize = 65_536;
+/// Default maximum live managed heap footprint in bytes (64 MiB).
+pub const DEFAULT_MAX_HEAP_BYTES: usize = 64 * 1024 * 1024;
 /// Default allocation count between automatic GC trigger recommendations.
 pub const DEFAULT_COLLECTION_THRESHOLD: usize = 512;
 
@@ -24,6 +26,8 @@ pub const DEFAULT_COLLECTION_THRESHOLD: usize = 512;
 pub struct GcPolicy {
     /// Maximum number of simultaneously live objects permitted on the heap.
     pub max_heap_objects: usize,
+    /// Maximum cumulative live managed byte footprint permitted on the heap.
+    pub max_heap_bytes: usize,
     /// Number of allocations since the last collection after which
     /// [`GcHeap::should_collect`] returns `true`. `None` disables threshold triggers
     /// (manual collections only).
@@ -34,6 +38,7 @@ impl Default for GcPolicy {
     fn default() -> Self {
         Self {
             max_heap_objects: DEFAULT_MAX_HEAP_OBJECTS,
+            max_heap_bytes: DEFAULT_MAX_HEAP_BYTES,
             collection_threshold: Some(DEFAULT_COLLECTION_THRESHOLD),
         }
     }
@@ -44,6 +49,7 @@ impl GcPolicy {
     pub const fn new() -> Self {
         Self {
             max_heap_objects: DEFAULT_MAX_HEAP_OBJECTS,
+            max_heap_bytes: DEFAULT_MAX_HEAP_BYTES,
             collection_threshold: Some(DEFAULT_COLLECTION_THRESHOLD),
         }
     }
@@ -52,6 +58,13 @@ impl GcPolicy {
     #[must_use]
     pub const fn with_max_heap_objects(mut self, max_heap_objects: usize) -> Self {
         self.max_heap_objects = max_heap_objects;
+        self
+    }
+
+    /// Sets the maximum cumulative live managed heap footprint in bytes.
+    #[must_use]
+    pub const fn with_max_heap_bytes(mut self, max_heap_bytes: usize) -> Self {
+        self.max_heap_bytes = max_heap_bytes;
         self
     }
 
@@ -70,12 +83,16 @@ pub struct GcStats {
     pub total_allocations: u64,
     /// Current number of live (reachable / allocated) managed objects on the heap.
     pub live_objects: usize,
+    /// Current estimated live managed heap footprint in bytes.
+    pub live_bytes: usize,
     /// Total number of mark-sweep collection cycles executed.
     pub collections_run: u64,
     /// Total number of unreachable objects reclaimed across all collection cycles.
     pub total_reclaimed: u64,
     /// Peak number of simultaneously live objects observed.
     pub peak_live_objects: usize,
+    /// Peak estimated live managed heap footprint in bytes observed.
+    pub peak_live_bytes: usize,
 }
 
 /// Summary report returned by a single [`GcHeap::collect`] mark-sweep cycle.
@@ -94,6 +111,7 @@ pub struct GcCycleReport {
 #[derive(Debug, Clone)]
 struct Slot {
     generation: u32,
+    allocated_bytes: usize,
     object: Option<HeapObject>,
 }
 
@@ -110,6 +128,7 @@ pub struct GcHeap {
     free_list: Vec<u32>,
     stats: GcStats,
     allocations_since_last_gc: usize,
+    bytes_allocated_since_last_gc: usize,
 }
 
 impl Default for GcHeap {
@@ -128,11 +147,14 @@ impl GcHeap {
             stats: GcStats {
                 total_allocations: 0,
                 live_objects: 0,
+                live_bytes: 0,
                 collections_run: 0,
                 total_reclaimed: 0,
                 peak_live_objects: 0,
+                peak_live_bytes: 0,
             },
             allocations_since_last_gc: 0,
+            bytes_allocated_since_last_gc: 0,
         }
     }
 
@@ -168,18 +190,65 @@ impl GcHeap {
     }
 
     /// Returns `true` if the heap has reached its configured allocation threshold or
-    /// capacity limit and the runtime should trigger [`Self::collect`] at the next
-    /// safepoint.
+    /// capacity limit (by object count or live byte budget) since the last GC cycle and the
+    /// runtime should trigger [`Self::collect`] at the next safepoint.
     pub const fn should_collect(&self) -> bool {
+        if self.allocations_since_last_gc == 0 {
+            return false;
+        }
         if self.stats.live_objects >= self.policy.max_heap_objects
             && self.policy.max_heap_objects > 0
         {
             return true;
         }
+        if self.policy.max_heap_bytes > 0 && self.stats.live_bytes >= self.policy.max_heap_bytes {
+            return true;
+        }
         match self.policy.collection_threshold {
-            Some(threshold) if threshold > 0 => self.allocations_since_last_gc >= threshold,
+            Some(threshold) if threshold > 0 => {
+                if self.allocations_since_last_gc >= threshold {
+                    return true;
+                }
+                let byte_threshold = self.policy.max_heap_bytes / 4;
+                byte_threshold > 0 && self.bytes_allocated_since_last_gc >= byte_threshold
+            }
             _ => false,
         }
+    }
+
+    /// Returns `true` if allocating `additional_bytes` would exceed [`GcPolicy::max_heap_bytes`].
+    pub const fn would_exceed_bytes(&self, additional_bytes: usize) -> bool {
+        self.policy.max_heap_bytes > 0
+            && self.stats.live_bytes.saturating_add(additional_bytes) > self.policy.max_heap_bytes
+    }
+
+    /// Validates that an upcoming allocation of `additional_bytes` fits within
+    /// [`GcPolicy::max_heap_objects`] and [`GcPolicy::max_heap_bytes`] before reserving memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns a structured [`ForgeError`] in [`forge_foundation::ErrorDomain::Runtime`]
+    /// (`code = 503`) if object-count or byte-budget limits would be exceeded.
+    pub fn check_allocation_budget(&self, additional_bytes: usize) -> Result<()> {
+        if self.stats.live_objects >= self.policy.max_heap_objects {
+            return Err(
+                ForgeError::runtime(503, "managed heap object allocation limit exceeded")
+                    .with_context(format!(
+                        "live_objects={}, max_heap_objects={}",
+                        self.stats.live_objects, self.policy.max_heap_objects
+                    )),
+            );
+        }
+        if self.would_exceed_bytes(additional_bytes) {
+            return Err(
+                ForgeError::runtime(503, "managed heap byte allocation limit exceeded")
+                    .with_context(format!(
+                        "live_bytes={}, requested_bytes={}, max_heap_bytes={}",
+                        self.stats.live_bytes, additional_bytes, self.policy.max_heap_bytes
+                    )),
+            );
+        }
+        Ok(())
     }
 
     /// Returns `true` if `r` currently refers to a live object with matching generation.
@@ -213,9 +282,15 @@ impl GcHeap {
     /// # Errors
     ///
     /// Returns a [`ForgeError`] in [`forge_foundation::ErrorDomain::Runtime`] if the heap
-    /// has reached [`GcPolicy::max_heap_objects`].
+    /// has reached [`GcPolicy::max_heap_objects`], would exceed [`GcPolicy::max_heap_bytes`],
+    /// or fails fallible memory reservation (`try_reserve_exact`).
     pub fn alloc_array(&mut self, element_kind: ArrayElementKind, length: usize) -> Result<GcRef> {
-        let elements = ArrayStorage::with_default(element_kind, length);
+        let payload_bytes = length
+            .checked_mul(element_kind.element_byte_size())
+            .ok_or_else(|| ForgeError::runtime(503, "managed array byte size overflow"))?;
+        let estimated = HeapObject::OBJECT_HEADER_BYTES.saturating_add(payload_bytes);
+        self.check_allocation_budget(estimated)?;
+        let elements = ArrayStorage::try_with_default(element_kind, length)?;
         self.alloc(HeapObject::Array {
             element_kind,
             elements,
@@ -4408,26 +4483,36 @@ impl GcHeap {
             }
         }
 
-        // Deterministic sweep phase.
+        // Deterministic sweep phase with exact live-byte recomputation.
         let mut reclaimed_objects = 0usize;
+        let mut surviving_bytes = 0usize;
         for (idx, slot) in self.slots.iter_mut().enumerate() {
-            if slot.object.is_some() && !marked[idx] {
-                slot.object = None;
-                slot.generation = next_generation(slot.generation);
-                if let Ok(slot_u32) = u32::try_from(idx) {
-                    self.free_list.push(slot_u32);
+            if let Some(obj) = &slot.object {
+                if marked[idx] {
+                    let obj_bytes = obj.estimated_bytes();
+                    slot.allocated_bytes = obj_bytes;
+                    surviving_bytes = surviving_bytes.saturating_add(obj_bytes);
+                } else {
+                    slot.object = None;
+                    slot.allocated_bytes = 0;
+                    slot.generation = next_generation(slot.generation);
+                    if let Ok(slot_u32) = u32::try_from(idx) {
+                        self.free_list.push(slot_u32);
+                    }
+                    reclaimed_objects += 1;
                 }
-                reclaimed_objects += 1;
             }
         }
 
         self.stats.live_objects = marked_objects;
+        self.stats.live_bytes = surviving_bytes;
         self.stats.collections_run = self.stats.collections_run.saturating_add(1);
         self.stats.total_reclaimed = self
             .stats
             .total_reclaimed
             .saturating_add(u64::try_from(reclaimed_objects).unwrap_or(u64::MAX));
         self.allocations_since_last_gc = 0;
+        self.bytes_allocated_since_last_gc = 0;
 
         Ok(GcCycleReport {
             roots_scanned: roots.len(),
@@ -4438,15 +4523,8 @@ impl GcHeap {
     }
 
     fn alloc(&mut self, obj: HeapObject) -> Result<GcRef> {
-        if self.stats.live_objects >= self.policy.max_heap_objects {
-            return Err(
-                ForgeError::runtime(503, "managed heap object allocation limit exceeded")
-                    .with_context(format!(
-                        "live_objects={}, max_heap_objects={}",
-                        self.stats.live_objects, self.policy.max_heap_objects
-                    )),
-            );
-        }
+        let obj_bytes = obj.estimated_bytes();
+        self.check_allocation_budget(obj_bytes)?;
 
         let gc_ref = if let Some(slot_u32) = self.free_list.pop() {
             let idx = usize::try_from(slot_u32)
@@ -4454,6 +4532,7 @@ impl GcHeap {
             let slot = self.slots.get_mut(idx).ok_or_else(|| {
                 ForgeError::runtime(503, "GC internal error: free-list index out of range")
             })?;
+            slot.allocated_bytes = obj_bytes;
             slot.object = Some(obj);
             GcRef::new(slot_u32, slot.generation)
         } else {
@@ -4462,6 +4541,7 @@ impl GcHeap {
             })?;
             self.slots.push(Slot {
                 generation: 1,
+                allocated_bytes: obj_bytes,
                 object: Some(obj),
             });
             GcRef::new(slot_u32, 1)
@@ -4469,10 +4549,16 @@ impl GcHeap {
 
         self.stats.total_allocations = self.stats.total_allocations.saturating_add(1);
         self.stats.live_objects += 1;
+        self.stats.live_bytes = self.stats.live_bytes.saturating_add(obj_bytes);
         if self.stats.live_objects > self.stats.peak_live_objects {
             self.stats.peak_live_objects = self.stats.live_objects;
         }
+        if self.stats.live_bytes > self.stats.peak_live_bytes {
+            self.stats.peak_live_bytes = self.stats.live_bytes;
+        }
         self.allocations_since_last_gc = self.allocations_since_last_gc.saturating_add(1);
+        self.bytes_allocated_since_last_gc =
+            self.bytes_allocated_since_last_gc.saturating_add(obj_bytes);
 
         Ok(gc_ref)
     }
@@ -7123,6 +7209,42 @@ mod tests {
 
         let final_report = heap.collect(&[])?;
         assert_eq!(final_report.live_after, 0);
+        assert_eq!(heap.stats().live_bytes, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn security_audit_f06_heap_byte_budget_tracking_and_sweep_reclamation() -> Result<()> {
+        assert_eq!(DEFAULT_MAX_HEAP_BYTES, 64 * 1024 * 1024);
+
+        let policy = GcPolicy::new()
+            .with_max_heap_objects(1_000)
+            .with_max_heap_bytes(4_096)
+            .with_collection_threshold(Some(100));
+        let mut heap = GcHeap::new(policy);
+
+        let retained = heap.alloc_array(ArrayElementKind::U8, 1_024)?;
+        let bytes_after_first = heap.stats().live_bytes;
+        assert!(bytes_after_first >= 1_024 + HeapObject::OBJECT_HEADER_BYTES);
+
+        let garbage = heap.alloc_array(ArrayElementKind::U8, 2_048)?;
+        assert!(heap.stats().live_bytes >= 3_072 + 2 * HeapObject::OBJECT_HEADER_BYTES);
+        assert!(heap.stats().peak_live_bytes >= heap.stats().live_bytes);
+
+        // Next 2_048-byte allocation exceeds 4_096 byte limit -> rejected cleanly without corrupting heap
+        let err = heap.alloc_array(ArrayElementKind::U8, 2_048);
+        assert!(err.is_err());
+        assert_eq!(heap.len(), 2);
+        assert!(heap.is_live(retained));
+        assert!(heap.is_live(garbage));
+
+        // Sweep garbage -> live_bytes drops and the 2_048-byte allocation now succeeds!
+        let report = heap.collect(&[retained])?;
+        assert_eq!(report.reclaimed_objects, 1);
+        assert_eq!(heap.stats().live_bytes, bytes_after_first);
+        let after_gc = heap.alloc_array(ArrayElementKind::U8, 2_048)?;
+        assert!(heap.is_live(after_gc));
+        assert!(heap.is_live(retained));
         Ok(())
     }
 }

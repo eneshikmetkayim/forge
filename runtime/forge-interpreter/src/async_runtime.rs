@@ -809,7 +809,11 @@ where
                 }
             }
             // Level 1 lock is dropped before blocking on Level 3 SignalEpoch!
-            let _ = sem_epoch.wait_change(observed, deadline);
+            let mut park_roots = vec![sem_ref];
+            if let Some(cts) = cts_ref {
+                park_roots.push(cts);
+            }
+            let _ = self.run_parked(&park_roots, || sem_epoch.wait_change(observed, deadline));
         }
     }
 }

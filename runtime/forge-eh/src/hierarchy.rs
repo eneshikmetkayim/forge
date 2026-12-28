@@ -83,6 +83,8 @@ pub enum BuiltInExceptionKind {
     ArithmeticException,
     /// `System.Net.WebSockets.WebSocketException`.
     WebSocketException,
+    /// `System.OutOfMemoryException`.
+    OutOfMemoryException,
 }
 
 impl BuiltInExceptionKind {
@@ -127,6 +129,7 @@ impl BuiltInExceptionKind {
             Self::XmlException => TypeId::XML_EXCEPTION,
             Self::ArithmeticException => TypeId::ARITHMETIC_EXCEPTION,
             Self::WebSocketException => TypeId::WEB_SOCKET_EXCEPTION,
+            Self::OutOfMemoryException => TypeId::OUT_OF_MEMORY_EXCEPTION,
         }
     }
 
@@ -171,6 +174,7 @@ impl BuiltInExceptionKind {
             Self::XmlException => "System.Xml.XmlException",
             Self::ArithmeticException => "System.ArithmeticException",
             Self::WebSocketException => "System.Net.WebSockets.WebSocketException",
+            Self::OutOfMemoryException => "System.OutOfMemoryException",
         }
     }
 
@@ -229,6 +233,9 @@ impl BuiltInExceptionKind {
             Self::XmlException => "An XML error has occurred.",
             Self::ArithmeticException => "Overflow or underflow in the arithmetic operation.",
             Self::WebSocketException => "An internal WebSocket error occurred.",
+            Self::OutOfMemoryException => {
+                "Insufficient memory to continue the execution of the program."
+            }
         }
     }
 
@@ -285,6 +292,7 @@ impl BuiltInExceptionKind {
             ("System.Xml", "XmlException") => Some(Self::XmlException),
             ("System", "ArithmeticException") => Some(Self::ArithmeticException),
             ("System.Net.WebSockets", "WebSocketException") => Some(Self::WebSocketException),
+            ("System", "OutOfMemoryException") => Some(Self::OutOfMemoryException),
             _ => None,
         }
     }
@@ -330,6 +338,7 @@ impl BuiltInExceptionKind {
             TypeId::XML_EXCEPTION => Some(Self::XmlException),
             TypeId::ARITHMETIC_EXCEPTION => Some(Self::ArithmeticException),
             TypeId::WEB_SOCKET_EXCEPTION => Some(Self::WebSocketException),
+            TypeId::OUT_OF_MEMORY_EXCEPTION => Some(Self::OutOfMemoryException),
             _ => None,
         }
     }

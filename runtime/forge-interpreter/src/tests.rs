@@ -929,3 +929,61 @@ fn executes_unsigned_conditional_branches_and_unsigned_console_intrinsics() -> R
     );
     Ok(())
 }
+
+#[test]
+fn security_audit_f02_and_f06_pinvoke_policy_and_resource_defaults() {
+    use crate::{
+        DEFAULT_MAX_ARRAY_ELEMENTS, DEFAULT_MAX_CRYPTO_OUTPUT_BYTES, DEFAULT_MAX_HEAP_BYTES,
+        DEFAULT_MAX_HEAP_OBJECTS, DEFAULT_MAX_TEMP_ALLOC_BYTES, PInvokePolicy,
+        RuntimeResourcePolicy,
+    };
+
+    // OD-03 exact defaults
+    let cfg = ExecutionConfig::new();
+    assert_eq!(cfg.resources.max_live_objects, DEFAULT_MAX_HEAP_OBJECTS);
+    assert_eq!(cfg.resources.max_live_objects, 65_536);
+    assert_eq!(cfg.resources.max_heap_bytes, DEFAULT_MAX_HEAP_BYTES);
+    assert_eq!(cfg.resources.max_heap_bytes, 64 * 1024 * 1024);
+    assert_eq!(cfg.resources.max_array_elements, DEFAULT_MAX_ARRAY_ELEMENTS);
+    assert_eq!(cfg.resources.max_array_elements, 4_194_304);
+    assert_eq!(
+        cfg.resources.max_temp_alloc_bytes,
+        DEFAULT_MAX_TEMP_ALLOC_BYTES
+    );
+    assert_eq!(cfg.resources.max_temp_alloc_bytes, 16 * 1024 * 1024);
+    assert_eq!(
+        cfg.resources.max_crypto_output_bytes,
+        DEFAULT_MAX_CRYPTO_OUTPUT_BYTES
+    );
+    assert_eq!(cfg.resources.max_crypto_output_bytes, 1024 * 1024);
+
+    // OD-01 default vs restricted PInvokePolicy
+    assert_eq!(cfg.pinvoke_policy(), PInvokePolicy::UnrestrictedTrusted);
+    assert!(cfg.is_pinvoke_allowed("kernel32.dll"));
+
+    let restricted = ExecutionConfig::restricted();
+    assert_eq!(restricted.pinvoke_policy(), PInvokePolicy::Disabled);
+    assert!(!restricted.is_pinvoke_allowed("kernel32.dll"));
+    assert!(restricted.resources.max_heap_bytes < cfg.resources.max_heap_bytes);
+
+    // Allowlist case-insensitive & optional .dll normalization + path-traversal rejection
+    let allowed = ExecutionConfig::new()
+        .with_pinvoke_policy(PInvokePolicy::allowlist(["KERNEL32.DLL", "bcrypt"]));
+    assert!(allowed.is_pinvoke_allowed("kernel32"));
+    assert!(allowed.is_pinvoke_allowed("kernel32.dll"));
+    assert!(allowed.is_pinvoke_allowed("Kernel32.DLL"));
+    assert!(allowed.is_pinvoke_allowed("bcrypt.dll"));
+    assert!(!allowed.is_pinvoke_allowed("user32.dll"));
+    assert!(!allowed.is_pinvoke_allowed("..\\evil\\kernel32.dll"));
+    assert!(!allowed.is_pinvoke_allowed("C:\\evil\\kernel32.dll"));
+    assert!(!allowed.is_pinvoke_allowed(""));
+
+    // Copy + structural equality on interned allowlists
+    let same_allowed = ExecutionConfig::new()
+        .with_pinvoke_policy(PInvokePolicy::allowlist(["kernel32", "BCRYPT.dll"]));
+    assert_eq!(allowed, same_allowed);
+
+    let custom_res = RuntimeResourcePolicy::new().with_max_heap_bytes(8 * 1024 * 1024);
+    let custom_cfg = ExecutionConfig::new().with_resources(custom_res);
+    assert_eq!(custom_cfg.gc_policy().max_heap_bytes, 8 * 1024 * 1024);
+}

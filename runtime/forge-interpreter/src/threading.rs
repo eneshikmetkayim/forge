@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 
 use forge_corelib::{ByRefTarget, NetworkStreamReadOp, WsClientConnection};
 use forge_foundation::{ForgeError, Result};
-use forge_gc::{GcRef, ManagedValue, TypeId};
+use forge_gc::{GcRef, ManagedValue, SpanBacking, TypeId};
 use forge_metadata::{ElementType, MetadataToken};
 use forge_threading::ManagedThreadId;
 
@@ -259,6 +259,376 @@ pub(crate) enum BlockingAction {
     },
 }
 
+fn push_byref_root(target: ByRefTarget, out: &mut Vec<GcRef>) {
+    match target {
+        ByRefTarget::Field(r, _) | ByRefTarget::ArrayElem(r, _) | ByRefTarget::StringChar(r, _) => {
+            out.push(r);
+        }
+        ByRefTarget::Local(_)
+        | ByRefTarget::Arg(_)
+        | ByRefTarget::FrameLocal(_, _)
+        | ByRefTarget::FrameArg(_, _)
+        | ByRefTarget::StaticField(_, _) => {}
+    }
+}
+
+impl BlockingAction {
+    /// Appends every live managed [`GcRef`] carried inside this pending blocking action so
+    /// stop-the-world GC never reclaims objects referenced across a parked OS wait (`F-03`).
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn collect_roots(&self, out: &mut Vec<GcRef>) {
+        match self {
+            Self::MonitorEnter {
+                obj,
+                lock_taken_target,
+            } => {
+                if let Some(r) = obj {
+                    out.push(*r);
+                }
+                if let Some(t) = lock_taken_target {
+                    push_byref_root(*t, out);
+                }
+            }
+            Self::MonitorWait { obj } => {
+                if let Some(r) = obj {
+                    out.push(*r);
+                }
+            }
+            Self::WaitTaskForWait { task_ref }
+            | Self::WaitTaskForResult { task_ref }
+            | Self::WaitTaskForAwaiterGetResult { task_ref, .. } => {
+                out.push(*task_ref);
+            }
+            Self::WaitTaskForAsyncResume {
+                task_ref,
+                continuation,
+            } => {
+                out.push(*task_ref);
+                out.push(continuation.state_machine);
+            }
+            Self::WaitLazy { lazy_ref, .. } => out.push(*lazy_ref),
+            Self::SemaphoreWait {
+                sem_ref, cts_ref, ..
+            } => {
+                out.push(*sem_ref);
+                if let Some(r) = cts_ref {
+                    out.push(*r);
+                }
+            }
+            Self::TcpConnect { client_ref, .. } => {
+                if let Some(r) = client_ref {
+                    out.push(*r);
+                }
+            }
+            Self::NetworkRead { op, .. } => match op {
+                NetworkStreamReadOp::IntoArray { arr_ref, .. } => out.push(*arr_ref),
+                NetworkStreamReadOp::IntoSpan { backing, .. } => match backing {
+                    SpanBacking::Array(r) | SpanBacking::String(r) => out.push(*r),
+                    SpanBacking::Empty => {}
+                },
+                NetworkStreamReadOp::CopyTo { dest_stream } => out.push(*dest_stream),
+                NetworkStreamReadOp::StreamReaderLine { sr_ref, .. }
+                | NetworkStreamReadOp::StreamReaderToEnd { sr_ref, .. } => out.push(*sr_ref),
+                NetworkStreamReadOp::ReadByte
+                | NetworkStreamReadOp::BinaryFixed(_)
+                | NetworkStreamReadOp::BinaryBytes { .. }
+                | NetworkStreamReadOp::BinaryString { .. } => {}
+            },
+            Self::RunParallel { work, cts_ref, .. } => {
+                match work {
+                    ParallelWorkKind::ForI32 { body_delegate, .. }
+                    | ParallelWorkKind::ForI64 { body_delegate, .. } => out.push(*body_delegate),
+                    ParallelWorkKind::ForEach {
+                        items,
+                        body_delegate,
+                    } => {
+                        out.push(*body_delegate);
+                        for item in items {
+                            if let ManagedValue::Object(r) = *item {
+                                out.push(r);
+                            }
+                        }
+                    }
+                    ParallelWorkKind::Invoke { actions } => out.extend(actions.iter().copied()),
+                }
+                if let Some(r) = cts_ref {
+                    out.push(*r);
+                }
+            }
+            Self::BlockingCollectionAdd {
+                bc_ref,
+                item,
+                cts_ref,
+                ..
+            } => {
+                out.push(*bc_ref);
+                if let ManagedValue::Object(r) = *item {
+                    out.push(r);
+                }
+                if let Some(r) = cts_ref {
+                    out.push(*r);
+                }
+            }
+            Self::BlockingCollectionTake {
+                bc_ref,
+                cts_ref,
+                out_target,
+                ..
+            } => {
+                out.push(*bc_ref);
+                if let Some(r) = cts_ref {
+                    out.push(*r);
+                }
+                if let Some(t) = out_target {
+                    push_byref_root(*t, out);
+                }
+            }
+            Self::BlockingCollectionConsumingMoveNext {
+                enum_ref,
+                bc_ref,
+                cts_ref,
+            } => {
+                out.push(*enum_ref);
+                out.push(*bc_ref);
+                if let Some(r) = cts_ref {
+                    out.push(*r);
+                }
+            }
+            Self::ThreadJoin { .. }
+            | Self::WaitCctor { .. }
+            | Self::Sleep { .. }
+            | Self::TcpAccept { .. }
+            | Self::NetworkWrite { .. } => {}
+        }
+    }
+}
+
+/// Execution state of a live CIL-executing thread tracked by [`GcSafepointCoordinator`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ThreadGcState {
+    /// Actively executing CIL instructions; checks `gc_requested` at interpreter loop ticks.
+    Running,
+    /// Parked outside Level 1 lock (for example in `BlockingAction`); its exact roots are published.
+    Parked,
+    /// Stopped at a GC safepoint waiting for the active GC cycle to finish; its exact roots are published.
+    AtSafepoint,
+}
+
+#[derive(Debug)]
+struct RegisteredGcThread {
+    state: ThreadGcState,
+    roots: Vec<GcRef>,
+}
+
+#[derive(Debug, Default)]
+struct SafepointCoordinatorState {
+    gc_requested: bool,
+    collector: Option<ManagedThreadId>,
+    cycle_epoch: u64,
+    threads: HashMap<ManagedThreadId, RegisteredGcThread>,
+}
+
+/// Outcome of requesting a stop-the-world GC cycle via [`GcSafepointCoordinator::begin_stw_gc`].
+#[derive(Debug)]
+pub(crate) enum StwRole {
+    /// This thread won collector election; every other registered CIL thread is stopped at a
+    /// safepoint or parked, and `Vec<GcRef>` contains the union of all thread-private roots.
+    Collector(Vec<GcRef>),
+    /// Another thread was already running a GC cycle; this thread published its roots, waited
+    /// at the safepoint until collection finished, and may now resume.
+    Participated,
+}
+
+/// Stop-the-world GC safepoint coordinator enabling precise, deadlock-free threshold and
+/// explicit garbage collection across arbitrary concurrent worker threads (`F-03`).
+///
+/// # Lock Ordering
+///
+/// `GcSafepointCoordinator::state` is a strict leaf lock (never acquires Level 1
+/// `SharedRuntimeState`, Level 2 `MonitorTable`, or Level 3 `ThreadRegistry`). Waiting on
+/// `collector_cv` / `resume_cv` MUST ONLY occur when Level 1 `SharedRuntimeState` is NOT held.
+#[derive(Debug, Default)]
+pub(crate) struct GcSafepointCoordinator {
+    gc_requested_fast: AtomicBool,
+    state: Mutex<SafepointCoordinatorState>,
+    collector_cv: Condvar,
+    resume_cv: Condvar,
+}
+
+impl GcSafepointCoordinator {
+    pub(crate) fn is_gc_requested(&self) -> bool {
+        self.gc_requested_fast.load(Ordering::Acquire)
+    }
+
+    /// Registers a CIL-executing thread as `Running`, waiting if a GC cycle is currently active.
+    pub(crate) fn register_thread(&self, tid: ManagedThreadId) {
+        let mut st = lock_unpoisoned(&self.state);
+        while st.gc_requested {
+            st = wait_unpoisoned(&self.resume_cv, st);
+        }
+        st.threads.insert(
+            tid,
+            RegisteredGcThread {
+                state: ThreadGcState::Running,
+                roots: Vec::new(),
+            },
+        );
+    }
+
+    /// Unregisters a CIL-executing thread upon exiting `run_loop` and wakes any waiting collector.
+    pub(crate) fn unregister_thread(&self, tid: ManagedThreadId) {
+        let mut st = lock_unpoisoned(&self.state);
+        st.threads.remove(&tid);
+        self.collector_cv.notify_all();
+    }
+
+    /// Marks `tid` as `Parked` with its exact live `roots` published before entering a blocking
+    /// OS / Monitor / Thread / Task / Socket / Channel wait, waking any waiting GC collector.
+    pub(crate) fn park_thread(&self, tid: ManagedThreadId, roots: Vec<GcRef>) {
+        let mut st = lock_unpoisoned(&self.state);
+        if let Some(entry) = st.threads.get_mut(&tid) {
+            entry.state = ThreadGcState::Parked;
+            entry.roots = roots;
+            self.collector_cv.notify_all();
+        }
+    }
+
+    /// Restores `tid` from `Parked` to `Running` after a blocking wait finishes, waiting on
+    /// `resume_cv` if a stop-the-world GC cycle is currently in progress.
+    pub(crate) fn unpark_thread(&self, tid: ManagedThreadId) {
+        let mut st = lock_unpoisoned(&self.state);
+        while st.gc_requested {
+            st = wait_unpoisoned(&self.resume_cv, st);
+        }
+        if let Some(entry) = st.threads.get_mut(&tid) {
+            entry.state = ThreadGcState::Running;
+            entry.roots.clear();
+        }
+    }
+
+    /// Stops an active `Running` thread at a GC safepoint, publishes its live `roots`, notifies
+    /// the collector, and waits until the active GC cycle clears `gc_requested`.
+    pub(crate) fn arrive_and_wait(&self, tid: ManagedThreadId, roots: Vec<GcRef>) {
+        let mut st = lock_unpoisoned(&self.state);
+        if !st.gc_requested {
+            return;
+        }
+        if let Some(entry) = st.threads.get_mut(&tid) {
+            entry.state = ThreadGcState::AtSafepoint;
+            entry.roots = roots;
+            self.collector_cv.notify_all();
+        }
+        while st.gc_requested {
+            st = wait_unpoisoned(&self.resume_cv, st);
+        }
+        if let Some(entry) = st.threads.get_mut(&tid) {
+            entry.state = ThreadGcState::Running;
+            entry.roots.clear();
+        }
+    }
+
+    /// Non-blocking fast-path usable while holding Level 1 `SharedRuntimeState`: if no GC is
+    /// already active and EVERY other registered CIL thread is already `Parked` or
+    /// `AtSafepoint` (including the single-threaded case), immediately claims the collector
+    /// role and returns all other threads' published roots.
+    ///
+    /// Returns `None` if another GC is active or any other thread is currently `Running`
+    /// (caller must release Level 1 and run [`Self::begin_stw_gc`]).
+    pub(crate) fn try_begin_immediate_gc(
+        &self,
+        collector_tid: ManagedThreadId,
+    ) -> Option<Vec<GcRef>> {
+        let mut st = lock_unpoisoned(&self.state);
+        if st.gc_requested {
+            return None;
+        }
+        let any_other_running = st
+            .threads
+            .iter()
+            .any(|(&other, info)| other != collector_tid && info.state == ThreadGcState::Running);
+        if any_other_running {
+            return None;
+        }
+        st.gc_requested = true;
+        st.collector = Some(collector_tid);
+        self.gc_requested_fast.store(true, Ordering::Release);
+        let mut other_roots = Vec::new();
+        for (&other, info) in &st.threads {
+            if other != collector_tid {
+                other_roots.extend(info.roots.iter().copied());
+            }
+        }
+        Some(other_roots)
+    }
+
+    /// Initiates a full stop-the-world GC cycle (MUST be called WITHOUT holding Level 1
+    /// `SharedRuntimeState`).
+    ///
+    /// If another thread already won collector election, this thread smoothly parks at the
+    /// safepoint as a participant instead of deadlocking.
+    pub(crate) fn begin_stw_gc(&self, tid: ManagedThreadId, my_roots: Vec<GcRef>) -> StwRole {
+        let mut st = lock_unpoisoned(&self.state);
+        if st.gc_requested {
+            if let Some(entry) = st.threads.get_mut(&tid) {
+                entry.state = ThreadGcState::AtSafepoint;
+                entry.roots = my_roots;
+                self.collector_cv.notify_all();
+            }
+            while st.gc_requested {
+                st = wait_unpoisoned(&self.resume_cv, st);
+            }
+            if let Some(entry) = st.threads.get_mut(&tid) {
+                entry.state = ThreadGcState::Running;
+                entry.roots.clear();
+            }
+            return StwRole::Participated;
+        }
+
+        st.gc_requested = true;
+        st.collector = Some(tid);
+        self.gc_requested_fast.store(true, Ordering::Release);
+
+        let registered = if let Some(entry) = st.threads.get_mut(&tid) {
+            entry.roots = my_roots;
+            true
+        } else {
+            false
+        };
+
+        while st
+            .threads
+            .iter()
+            .any(|(&other, info)| other != tid && info.state == ThreadGcState::Running)
+        {
+            st = wait_unpoisoned(&self.collector_cv, st);
+        }
+
+        let mut all_thread_roots = Vec::new();
+        for info in st.threads.values() {
+            all_thread_roots.extend(info.roots.iter().copied());
+        }
+        if !registered {
+            // Unregistered caller (defensive): roots weren't stored in map, handled above.
+            let _ = registered;
+        }
+        StwRole::Collector(all_thread_roots)
+    }
+
+    /// Completes an active GC cycle, clears `gc_requested`, and wakes all safepointed/parked
+    /// threads.
+    pub(crate) fn finish_gc(&self, collector_tid: ManagedThreadId) {
+        let mut st = lock_unpoisoned(&self.state);
+        st.gc_requested = false;
+        st.collector = None;
+        st.cycle_epoch = st.cycle_epoch.wrapping_add(1);
+        if let Some(entry) = st.threads.get_mut(&collector_tid) {
+            entry.roots.clear();
+        }
+        self.gc_requested_fast.store(false, Ordering::Release);
+        self.resume_cv.notify_all();
+    }
+}
+
 /// Terminal outcome reported by a spawned `System.Threading.Thread` worker OS thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ThreadCompletion {
@@ -418,6 +788,7 @@ pub(crate) struct ThreadRegistry {
     tcp_listeners: Mutex<HashMap<u64, Arc<TcpListener>>>,
     tcp_streams: Mutex<HashMap<u64, Arc<TcpStream>>>,
     ws_connections: Mutex<HashMap<u64, Arc<Mutex<WsClientConnection>>>>,
+    gc_safepoint: GcSafepointCoordinator,
     shutdown: AtomicBool,
 }
 
@@ -427,6 +798,10 @@ impl ThreadRegistry {
             next_socket_id: AtomicU64::new(1),
             ..Self::default()
         }
+    }
+
+    pub(crate) fn gc_safepoint(&self) -> &GcSafepointCoordinator {
+        &self.gc_safepoint
     }
 
     pub(crate) fn register_tcp_listener(&self, listener: TcpListener) -> u64 {

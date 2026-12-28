@@ -5,7 +5,7 @@ use core::hash::{BuildHasher, Hasher};
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::collections::hash_map::RandomState;
 use std::io::{Read as _, Write as _};
-use std::net::{IpAddr, Shutdown, TcpStream};
+use std::net::{Shutdown, TcpStream};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use forge_eh::BuiltInExceptionKind;
@@ -13,6 +13,7 @@ use forge_foundation::{ForgeError, Result};
 use forge_gc::{HeapObject, ManagedValue, TypeId};
 use forge_metadata::MethodSig;
 
+use crate::net::{connect_validated_loopback_tcp, resolve_validated_loopback_addrs};
 use crate::{CoreLibContext, CoreLibOutcome, CoreValue, collect_roots};
 
 /// RFC 6455 §1.3 globally unique WebSocket handshake GUID.
@@ -187,14 +188,9 @@ fn next_mask_bytes<const N: usize>() -> [u8; N] {
     out
 }
 
-/// Validates that `scheme` is `"ws"` and `host` is a safe loopback host (`127.0.0.1`,
-/// `localhost`, `::1`, or any loopback IP literal).
+/// Validates that `host` resolves strictly to loopback addresses (`127.0.0.0/8` or `::1`).
 pub fn is_safe_loopback_host(host: &str) -> bool {
-    let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
-    if trimmed.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
-    trimmed.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    resolve_validated_loopback_addrs(host, 0).is_ok()
 }
 
 // ============================================================================
@@ -283,14 +279,8 @@ impl WsClientConnection {
         port: u16,
         path_and_query: &str,
     ) -> core::result::Result<Self, String> {
-        if !is_safe_loopback_host(host) {
-            return Err(format!(
-                "ClientWebSocket is restricted to safe loopback hosts; rejected `{host}`"
-            ));
-        }
-        let connect_host = host.trim().trim_start_matches('[').trim_end_matches(']');
-        let mut stream = TcpStream::connect((connect_host, port))
-            .map_err(|e| format!("WebSocket TCP connect failed: {e}"))?;
+        let mut stream = connect_validated_loopback_tcp(host, port, None)
+            .map_err(|e| format!("WebSocket loopback connect failed: {e}"))?;
         let _ = stream.set_nodelay(true);
 
         let nonce = next_mask_bytes::<16>();

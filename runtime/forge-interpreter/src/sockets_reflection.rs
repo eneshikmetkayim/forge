@@ -7,7 +7,9 @@ use std::io::{Read as _, Write as _};
 use std::net::{IpAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 
-use forge_corelib::{NetworkStreamReadOp, write_bytes_to_local_stream};
+use forge_corelib::{
+    NetworkStreamReadOp, connect_validated_loopback_tcp, write_bytes_to_local_stream,
+};
 use forge_eh::{BuiltInExceptionKind, allocate_exception};
 use forge_foundation::{ForgeError, Result};
 use forge_gc::{
@@ -95,7 +97,7 @@ where
                 Some("TcpListener is not active."),
             );
         };
-        match listener.accept() {
+        match self.run_parked(&[], || listener.accept()) {
             Ok((stream, _peer)) => {
                 let stream_id = self.threads.register_tcp_stream(stream);
                 let mut state = lock_unpoisoned(&self.shared);
@@ -110,14 +112,21 @@ where
     }
 
     /// Executes blocking `TcpClient..ctor(host, port)` / `TcpClient.Connect(...)` OUTSIDE
-    /// the Level 1 lock.
+    /// the Level 1 lock, enforcing the shared loopback-only destination policy and single-shot
+    /// DNS resolution before attempting any OS socket connection.
     pub(super) fn perform_tcp_connect(
         &mut self,
         client_ref: Option<GcRef>,
         host: &str,
         port: u16,
     ) -> Result<()> {
-        match TcpStream::connect((host, port)) {
+        let mut park_roots = Vec::new();
+        if let Some(cr) = client_ref {
+            park_roots.push(cr);
+        }
+        match self.run_parked(&park_roots, || {
+            connect_validated_loopback_tcp(host, port, None)
+        }) {
             Ok(stream) => {
                 let stream_id = self.threads.register_tcp_stream(stream);
                 let mut state = lock_unpoisoned(&self.shared);
@@ -134,10 +143,9 @@ where
                     current_frame_mut(&mut self.call_stack)?.push(Value::ObjectRef(cr))
                 }
             }
-            Err(err) => self.throw_builtin_under_lock(
-                BuiltInExceptionKind::SocketException,
-                Some(&err.to_string()),
-            ),
+            Err(err) => {
+                self.throw_builtin_under_lock(BuiltInExceptionKind::SocketException, Some(&err))
+            }
         }
     }
 
@@ -158,7 +166,7 @@ where
                 Some("Cannot access a closed NetworkStream."),
             );
         };
-        let write_res = (&*tcp).write_all(data);
+        let write_res = self.run_parked(&[], || (&*tcp).write_all(data));
         if let Some(cid) = close_stream_id {
             self.threads.close_tcp_stream(cid);
         }
@@ -193,12 +201,14 @@ where
                 count,
             } => {
                 let mut buf = vec![0u8; count];
-                let res = loop {
-                    match (&*tcp).read(&mut buf) {
-                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                        other => break other,
+                let res = self.run_parked(&[arr_ref], || {
+                    loop {
+                        match (&*tcp).read(&mut buf) {
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                            other => break other,
+                        }
                     }
-                };
+                });
                 match res {
                     Ok(n) => {
                         let mut state = lock_unpoisoned(&self.shared);
@@ -224,12 +234,18 @@ where
                 length,
             } => {
                 let mut buf = vec![0u8; length];
-                let res = loop {
-                    match (&*tcp).read(&mut buf) {
-                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                        other => break other,
+                let mut park_roots = Vec::new();
+                if let SpanBacking::Array(r) | SpanBacking::String(r) = backing {
+                    park_roots.push(r);
+                }
+                let res = self.run_parked(&park_roots, || {
+                    loop {
+                        match (&*tcp).read(&mut buf) {
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                            other => break other,
+                        }
                     }
-                };
+                });
                 match res {
                     Ok(n) => {
                         let mut state = lock_unpoisoned(&self.shared);
@@ -253,12 +269,14 @@ where
             }
             NetworkStreamReadOp::ReadByte => {
                 let mut b = [0u8; 1];
-                let res = loop {
-                    match (&*tcp).read(&mut b) {
-                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                        other => break other,
+                let res = self.run_parked(&[], || {
+                    loop {
+                        match (&*tcp).read(&mut b) {
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                            other => break other,
+                        }
                     }
-                };
+                });
                 match res {
                     Ok(0) => current_frame_mut(&mut self.call_stack)?.push(Value::I32(-1)),
                     Ok(_) => {
@@ -270,36 +288,44 @@ where
                     ),
                 }
             }
-            NetworkStreamReadOp::BinaryFixed(kind) => match read_exact_tcp(&tcp, kind.byte_len()) {
-                Ok(Some(bytes)) => {
-                    let val = Value::from_core_value(kind.decode(&bytes));
-                    current_frame_mut(&mut self.call_stack)?.push(val)
+            NetworkStreamReadOp::BinaryFixed(kind) => {
+                match self.run_parked(&[], || read_exact_tcp(&tcp, kind.byte_len())) {
+                    Ok(Some(bytes)) => {
+                        let val = Value::from_core_value(kind.decode(&bytes));
+                        current_frame_mut(&mut self.call_stack)?.push(val)
+                    }
+                    Ok(None) => self
+                        .throw_builtin_under_lock(BuiltInExceptionKind::EndOfStreamException, None),
+                    Err(err) => self.throw_builtin_under_lock(
+                        BuiltInExceptionKind::IoException,
+                        Some(&err.to_string()),
+                    ),
                 }
-                Ok(None) => {
-                    self.throw_builtin_under_lock(BuiltInExceptionKind::EndOfStreamException, None)
-                }
-                Err(err) => self.throw_builtin_under_lock(
-                    BuiltInExceptionKind::IoException,
-                    Some(&err.to_string()),
-                ),
-            },
+            }
             NetworkStreamReadOp::BinaryBytes { count } => {
-                let mut out = Vec::with_capacity(count.min(65_536));
-                let mut tmp = vec![0u8; count.min(8192)];
-                while out.len() < count {
-                    let want = (count - out.len()).min(tmp.len());
-                    match (&*tcp).read(&mut tmp[..want]) {
-                        Ok(0) => break,
-                        Ok(n) => out.extend_from_slice(&tmp[..n]),
-                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                        Err(err) => {
-                            return self.throw_builtin_under_lock(
-                                BuiltInExceptionKind::IoException,
-                                Some(&err.to_string()),
-                            );
+                let res = self.run_parked(&[], || {
+                    let mut out = Vec::with_capacity(count.min(65_536));
+                    let mut tmp = vec![0u8; count.min(8192)];
+                    while out.len() < count {
+                        let want = (count - out.len()).min(tmp.len());
+                        match (&*tcp).read(&mut tmp[..want]) {
+                            Ok(0) => break,
+                            Ok(n) => out.extend_from_slice(&tmp[..n]),
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                            Err(err) => return Err(err),
                         }
                     }
-                }
+                    Ok(out)
+                });
+                let out = match res {
+                    Ok(v) => v,
+                    Err(err) => {
+                        return self.throw_builtin_under_lock(
+                            BuiltInExceptionKind::IoException,
+                            Some(&err.to_string()),
+                        );
+                    }
+                };
                 let mut state = lock_unpoisoned(&self.shared);
                 let arr = state.heap.alloc_array_with_storage(
                     ArrayElementKind::U8,
@@ -307,36 +333,40 @@ where
                 )?;
                 current_frame_mut(&mut self.call_stack)?.push(Value::ObjectRef(arr))
             }
-            NetworkStreamReadOp::BinaryString { encoding } => match read_7bit_uint_tcp(&tcp) {
-                Ok(len_u32) => {
-                    if len_u32.cast_signed() < 0 {
-                        return self.throw_builtin_under_lock(
-                            BuiltInExceptionKind::IoException,
-                            Some("BinaryReader encountered an invalid string length."),
-                        );
-                    }
-                    match read_exact_tcp(&tcp, len_u32 as usize) {
-                        Ok(Some(raw)) => {
-                            let text = decode_network_text(encoding, &raw);
-                            let mut state = lock_unpoisoned(&self.shared);
-                            let s_ref = state.heap.alloc_string(text)?;
-                            current_frame_mut(&mut self.call_stack)?.push(Value::ObjectRef(s_ref))
+            NetworkStreamReadOp::BinaryString { encoding } => {
+                match self.run_parked(&[], || read_7bit_uint_tcp(&tcp)) {
+                    Ok(len_u32) => {
+                        if len_u32.cast_signed() < 0 {
+                            return self.throw_builtin_under_lock(
+                                BuiltInExceptionKind::IoException,
+                                Some("BinaryReader encountered an invalid string length."),
+                            );
                         }
-                        Ok(None) => self.throw_builtin_under_lock(
-                            BuiltInExceptionKind::EndOfStreamException,
-                            None,
-                        ),
-                        Err(err) => self.throw_builtin_under_lock(
-                            BuiltInExceptionKind::IoException,
-                            Some(&err.to_string()),
-                        ),
+                        match self.run_parked(&[], || read_exact_tcp(&tcp, len_u32 as usize)) {
+                            Ok(Some(raw)) => {
+                                let text = decode_network_text(encoding, &raw);
+                                let mut state = lock_unpoisoned(&self.shared);
+                                let s_ref = state.heap.alloc_string(text)?;
+                                current_frame_mut(&mut self.call_stack)?
+                                    .push(Value::ObjectRef(s_ref))
+                            }
+                            Ok(None) => self.throw_builtin_under_lock(
+                                BuiltInExceptionKind::EndOfStreamException,
+                                None,
+                            ),
+                            Err(err) => self.throw_builtin_under_lock(
+                                BuiltInExceptionKind::IoException,
+                                Some(&err.to_string()),
+                            ),
+                        }
                     }
+                    Err((kind, msg)) => self.throw_builtin_under_lock(kind, msg.as_deref()),
                 }
-                Err((kind, msg)) => self.throw_builtin_under_lock(kind, msg.as_deref()),
-            },
+            }
             NetworkStreamReadOp::CopyTo { dest_stream } => {
                 let mut data = Vec::new();
-                if let Err(err) = (&*tcp).read_to_end(&mut data) {
+                if let Err(err) = self.run_parked(&[dest_stream], || (&*tcp).read_to_end(&mut data))
+                {
                     return self.throw_builtin_under_lock(
                         BuiltInExceptionKind::IoException,
                         Some(&err.to_string()),
@@ -376,35 +406,39 @@ where
                 let _ = exec.apply_corelib_outcome(&mut self.call_stack, outcome)?;
                 Ok(())
             }
-            NetworkStreamReadOp::StreamReaderLine {
-                sr_ref: _,
-                encoding,
-            } => {
-                let mut line_bytes = Vec::new();
-                let mut got_any = false;
-                let mut b = [0u8; 1];
-                loop {
-                    match (&*tcp).read(&mut b) {
-                        Ok(0) => break,
-                        Ok(_) => {
-                            got_any = true;
-                            if b[0] == b'\n' {
-                                if line_bytes.last() == Some(&b'\r') {
-                                    line_bytes.pop();
+            NetworkStreamReadOp::StreamReaderLine { sr_ref, encoding } => {
+                let res = self.run_parked(&[sr_ref], || {
+                    let mut line_bytes = Vec::new();
+                    let mut got_any = false;
+                    let mut b = [0u8; 1];
+                    loop {
+                        match (&*tcp).read(&mut b) {
+                            Ok(0) => break,
+                            Ok(_) => {
+                                got_any = true;
+                                if b[0] == b'\n' {
+                                    if line_bytes.last() == Some(&b'\r') {
+                                        line_bytes.pop();
+                                    }
+                                    break;
                                 }
-                                break;
+                                line_bytes.push(b[0]);
                             }
-                            line_bytes.push(b[0]);
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                        Err(err) => {
-                            return self.throw_builtin_under_lock(
-                                BuiltInExceptionKind::IoException,
-                                Some(&err.to_string()),
-                            );
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                            Err(err) => return Err(err),
                         }
                     }
-                }
+                    Ok((got_any, line_bytes))
+                });
+                let (got_any, line_bytes) = match res {
+                    Ok(v) => v,
+                    Err(err) => {
+                        return self.throw_builtin_under_lock(
+                            BuiltInExceptionKind::IoException,
+                            Some(&err.to_string()),
+                        );
+                    }
+                };
                 if !got_any {
                     return current_frame_mut(&mut self.call_stack)?.push(Value::Null);
                 }
@@ -413,12 +447,9 @@ where
                 let s_ref = state.heap.alloc_string(text)?;
                 current_frame_mut(&mut self.call_stack)?.push(Value::ObjectRef(s_ref))
             }
-            NetworkStreamReadOp::StreamReaderToEnd {
-                sr_ref: _,
-                encoding,
-            } => {
+            NetworkStreamReadOp::StreamReaderToEnd { sr_ref, encoding } => {
                 let mut data = Vec::new();
-                if let Err(err) = (&*tcp).read_to_end(&mut data) {
+                if let Err(err) = self.run_parked(&[sr_ref], || (&*tcp).read_to_end(&mut data)) {
                     return self.throw_builtin_under_lock(
                         BuiltInExceptionKind::IoException,
                         Some(&err.to_string()),
@@ -562,7 +593,7 @@ where
         let scope = self.scope;
 
         self.scope.spawn(move || {
-            let connect_res = TcpStream::connect((host.as_str(), port));
+            let connect_res = connect_validated_loopback_tcp(&host, port, None);
             let conts_to_spawn = {
                 let mut guard = lock_unpoisoned(&shared);
                 let state = &mut *guard;
@@ -581,7 +612,7 @@ where
                             &mut state.heap,
                             &state.types,
                             TypeId::SOCKET_EXCEPTION,
-                            Some(&err.to_string()),
+                            Some(&err),
                         ) {
                             let _ = state.heap.fault_task(task_ref, ex_ref);
                         }
@@ -1121,6 +1152,34 @@ impl StepExec<'_, '_> {
                     };
                     let HeapObject::IpAddress { addr } = *self.state.heap.get(ip_ref)? else {
                         return Err(ForgeError::runtime(506, "expected System.Net.IPAddress"));
+                    };
+                    self.start_tcp_connect_async(call_stack, recv_ref, addr.to_string(), port_u16)?;
+                    Ok(true)
+                }
+                ("ConnectAsync", [ElementType::Class(_)]) => {
+                    let Some(ep_ref) = args[0].as_gc_ref() else {
+                        self.throw_builtin(
+                            call_stack,
+                            BuiltInExceptionKind::ArgumentNullException,
+                        )?;
+                        return Ok(true);
+                    };
+                    let HeapObject::IpEndPoint {
+                        address: addr_ref,
+                        port,
+                    } = *self.state.heap.get(ep_ref)?
+                    else {
+                        return Err(ForgeError::runtime(506, "expected System.Net.IPEndPoint"));
+                    };
+                    let HeapObject::IpAddress { addr } = *self.state.heap.get(addr_ref)? else {
+                        return Err(ForgeError::runtime(506, "expected System.Net.IPAddress"));
+                    };
+                    let Ok(port_u16) = u16::try_from(port) else {
+                        self.throw_builtin(
+                            call_stack,
+                            BuiltInExceptionKind::ArgumentOutOfRangeException,
+                        )?;
+                        return Ok(true);
                     };
                     self.start_tcp_connect_async(call_stack, recv_ref, addr.to_string(), port_u16)?;
                     Ok(true)

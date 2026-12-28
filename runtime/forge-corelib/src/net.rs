@@ -1,6 +1,8 @@
-//! `System.Net.IPAddress` and `System.Net.IPEndPoint` clean-room BCL intrinsics (`Phase 18A`).
+//! `System.Net.IPAddress`, `System.Net.IPEndPoint`, and shared managed loopback policy
+//! helpers (`Phase 18A`, hardened in Security Audit Track 2A `F-01`).
 
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::time::Duration;
 
 use forge_eh::BuiltInExceptionKind;
 use forge_foundation::{ForgeError, Result};
@@ -9,6 +11,145 @@ use forge_metadata::{ElementType, MethodSig};
 
 use crate::encoding::alloc_byte_array;
 use crate::{CoreLibContext, CoreLibOutcome, CoreValue, collect_roots, require_arg};
+
+/// Validates that `ip` is strictly a loopback address (`127.0.0.0/8` for IPv4 or `::1` for IPv6).
+///
+/// # Errors
+///
+/// Returns a descriptive error string when `ip` is not a loopback address.
+pub fn validate_loopback_ip(ip: IpAddr) -> core::result::Result<IpAddr, String> {
+    if ip.is_loopback() {
+        Ok(ip)
+    } else {
+        Err(format!(
+            "Managed networking is restricted to loopback destinations; rejected non-loopback IP `{ip}`"
+        ))
+    }
+}
+
+/// Validates a pre-resolved sequence of [`SocketAddr`] entries for `host`, requiring at least
+/// one address and rejecting the entire set if **any** resolved address is non-loopback
+/// (preventing mixed-DNS and DNS-rebinding bypasses).
+///
+/// # Errors
+///
+/// Returns a descriptive error string if `addrs` is empty or contains any non-loopback IP.
+pub fn validate_resolved_loopback_addrs(
+    host: &str,
+    addrs: impl IntoIterator<Item = SocketAddr>,
+) -> core::result::Result<Vec<SocketAddr>, String> {
+    let mut validated = Vec::new();
+    for addr in addrs {
+        if !addr.ip().is_loopback() {
+            return Err(format!(
+                "Managed networking is restricted to loopback destinations; host `{host}` resolved to non-loopback address `{}`",
+                addr.ip()
+            ));
+        }
+        validated.push(addr);
+    }
+    if validated.is_empty() {
+        return Err(format!(
+            "Failed resolving loopback destination `{host}`: no addresses returned"
+        ));
+    }
+    Ok(validated)
+}
+
+/// Resolves `(host, port)` **once** and verifies that every resulting [`SocketAddr`] is a
+/// loopback IP (`127.0.0.0/8` or `::1`).
+///
+/// - Literal IPv4 and IPv6 addresses (including bracketed `[::1]`) are validated directly
+///   without triggering DNS resolution.
+/// - Hostnames are resolved via [`ToSocketAddrs`] once, and **every** returned address must
+///   satisfy [`IpAddr::is_loopback`]; mixed DNS results containing any non-loopback address
+///   are rejected in full.
+///
+/// Callers MUST connect directly to the returned validated [`SocketAddr`] values (for example
+/// via [`connect_validated_loopback_addrs`] or [`connect_validated_loopback_tcp`]) rather than
+/// re-resolving `host`, eliminating DNS-rebinding TOCTOU windows.
+///
+/// # Errors
+///
+/// Returns a descriptive error string if `host` is empty, fails resolution, or resolves to
+/// any non-loopback address.
+pub fn resolve_validated_loopback_addrs(
+    host: &str,
+    port: u16,
+) -> core::result::Result<Vec<SocketAddr>, String> {
+    let trimmed = host.trim();
+    if trimmed.is_empty() {
+        return Err(String::from("Destination host cannot be empty"));
+    }
+    let clean = if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() >= 2 {
+        &trimmed[1..trimmed.len() - 1]
+    } else {
+        trimmed
+    };
+    if clean.is_empty() {
+        return Err(String::from("Destination host cannot be empty"));
+    }
+
+    if let Ok(ip) = clean.parse::<IpAddr>() {
+        let valid_ip = validate_loopback_ip(ip)?;
+        return Ok(vec![SocketAddr::new(valid_ip, port)]);
+    }
+
+    let resolved = (clean, port)
+        .to_socket_addrs()
+        .map_err(|err| format!("Failed resolving host `{clean}`: {err}"))?;
+    validate_resolved_loopback_addrs(clean, resolved)
+}
+
+/// Connects a [`TcpStream`] directly to a pre-validated slice of loopback [`SocketAddr`]s
+/// without performing any additional DNS lookup.
+///
+/// # Errors
+///
+/// Returns a descriptive error string if `addrs` is empty, contains a non-loopback address,
+/// or every connection attempt fails.
+pub fn connect_validated_loopback_addrs(
+    addrs: &[SocketAddr],
+    timeout: Option<Duration>,
+) -> core::result::Result<TcpStream, String> {
+    if addrs.is_empty() {
+        return Err(String::from(
+            "No validated loopback addresses available for TCP connection",
+        ));
+    }
+    for addr in addrs {
+        validate_loopback_ip(addr.ip())?;
+    }
+    let mut last_err: Option<String> = None;
+    for addr in addrs {
+        let attempt = match timeout {
+            Some(t) => TcpStream::connect_timeout(addr, t),
+            None => TcpStream::connect(addr),
+        };
+        match attempt {
+            Ok(stream) => return Ok(stream),
+            Err(err) => {
+                last_err = Some(format!("Failed connecting to {addr}: {err}"));
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| String::from("TCP loopback connection failed")))
+}
+
+/// Resolves `(host, port)` once under the shared loopback policy and connects a [`TcpStream`]
+/// directly to the validated loopback [`SocketAddr`] without re-resolving DNS.
+///
+/// # Errors
+///
+/// Returns a descriptive error string if validation, resolution, or connection fails.
+pub fn connect_validated_loopback_tcp(
+    host: &str,
+    port: u16,
+    timeout: Option<Duration>,
+) -> core::result::Result<TcpStream, String> {
+    let addrs = resolve_validated_loopback_addrs(host, port)?;
+    connect_validated_loopback_addrs(&addrs, timeout)
+}
 
 /// Formats an [`IpAddr`] to its `.NET` `IPAddress.ToString()` string.
 pub(crate) fn format_ip_address(addr: IpAddr) -> String {
