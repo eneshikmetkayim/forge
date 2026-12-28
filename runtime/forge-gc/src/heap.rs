@@ -3983,6 +3983,19 @@ impl GcHeap {
     }
 
     /// Returns a safe mutable backing-buffer pointer and element count `(ptr, len)` for a
+    /// live packed `char[]`/`ushort[]` array (`ArrayElementKind::U16` with [`ArrayStorage::U16`]),
+    /// or `None` if `r` is stale, not an array, or has a different element kind/storage.
+    pub fn array_u16_mut_view(&mut self, r: GcRef) -> Option<(*mut u16, usize)> {
+        match self.get_mut(r).ok()? {
+            HeapObject::Array {
+                element_kind: ArrayElementKind::U16,
+                elements: ArrayStorage::U16(buf),
+            } => Some((buf.as_mut_ptr(), buf.len())),
+            _ => None,
+        }
+    }
+
+    /// Returns a safe mutable backing-buffer pointer and element count `(ptr, len)` for a
     /// live packed `int[]` array (`ArrayElementKind::I32` with [`ArrayStorage::I32`]), or
     /// `None` if `r` is stale, not an array, or has a different element kind/storage.
     pub fn array_i32_mut_view(&mut self, r: GcRef) -> Option<(*mut i32, usize)> {
@@ -4050,6 +4063,9 @@ impl GcHeap {
         match expected_kind {
             ArrayElementKind::U8 => self
                 .array_u8_mut_view(r)
+                .map(|(ptr, len)| (ptr.addr(), len)),
+            ArrayElementKind::U16 => self
+                .array_u16_mut_view(r)
                 .map(|(ptr, len)| (ptr.addr(), len)),
             ArrayElementKind::I32 => self
                 .array_i32_mut_view(r)
@@ -4663,6 +4679,44 @@ impl GcHeap {
         })
     }
 
+    /// Allocates a managed `System.Text.Rune` Unicode scalar value.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap allocation limit is exceeded.
+    pub fn alloc_rune(&mut self, value: u32) -> Result<GcRef> {
+        self.alloc(HeapObject::Rune { value })
+    }
+
+    /// Reads the Unicode scalar value of a managed `System.Text.Rune` handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is invalid/stale or not a [`HeapObject::Rune`].
+    pub fn get_rune(&self, r: GcRef) -> Result<u32> {
+        match self.get(r)? {
+            HeapObject::Rune { value } => Ok(*value),
+            other => Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a System.Text.Rune"),
+            )
+            .with_context(format!("actual_type={}", other.runtime_type_id()))),
+        }
+    }
+
+    /// Allocates a managed `System.Text.StringRuneEnumerator` iterating over `text`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap allocation limit is exceeded.
+    pub fn alloc_string_rune_enumerator(&mut self, text: Option<GcRef>) -> Result<GcRef> {
+        self.alloc(HeapObject::StringRuneEnumerator {
+            text,
+            utf16_offset: 0,
+            current: 0,
+        })
+    }
+
     /// Returns every outgoing [`GcRef`] directly referenced by the live object `r`
     /// (visiting all [`ManagedValue::Object`] entries in `Instance.fields` and
     /// `Array.elements`).
@@ -4892,7 +4946,13 @@ impl GcHeap {
             | HeapObject::ClientWebSocket { .. }
             | HeapObject::WebSocketReceiveResult { .. }
             | HeapObject::CompositeFormat { .. }
-            | HeapObject::MediaTypeHeaderValue { .. } => {}
+            | HeapObject::MediaTypeHeaderValue { .. }
+            | HeapObject::Rune { .. } => {}
+            HeapObject::StringRuneEnumerator { text, .. } => {
+                if let Some(t) = text {
+                    out.push(*t);
+                }
+            }
             HeapObject::ThreadingLockScope { lock_ref } => {
                 if let Some(r) = lock_ref {
                     out.push(*r);

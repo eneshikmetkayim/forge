@@ -42,6 +42,7 @@
 #![deny(missing_docs)]
 
 mod aes_gcm;
+mod base64url_rune;
 mod bigint;
 mod bitops;
 mod calendar;
@@ -109,6 +110,7 @@ pub use aes_gcm::{
     AES_GCM_MAX_TAG_LEN, AES_GCM_MIN_TAG_LEN, AES_GCM_NONCE_LEN, AesGcmKeySchedule,
     aes_gcm_decrypt_into, aes_gcm_encrypt_into,
 };
+pub use base64url_rune::format_rune;
 pub use bigint::ForgeBigInt;
 pub use calendar::{
     MAX_DATEONLY_DAY_NUMBER, MAX_TIMEONLY_TICKS, MIN_DATEONLY_DAY_NUMBER, MIN_TIMEONLY_TICKS,
@@ -851,6 +853,7 @@ impl CoreLibContext<'_> {
                 let elem_ty = match elem_kind {
                     ArrayElementKind::Bool => ElementType::Boolean,
                     ArrayElementKind::U8 => ElementType::U1,
+                    ArrayElementKind::U16 => ElementType::U2,
                     ArrayElementKind::I32 => ElementType::I4,
                     ArrayElementKind::I64 => ElementType::I8,
                     ArrayElementKind::F32 => ElementType::R4,
@@ -916,24 +919,7 @@ pub fn dispatch_newobj(
     args: &[CoreValue],
 ) -> Result<CoreLibOutcome> {
     match (namespace, type_name) {
-        ("System", "String") => match sig.params.as_slice() {
-            [ElementType::Char, ElementType::I4] => {
-                let ch_raw = require_arg(args, 0)?.expect_i32("String..ctor(char, int)")?;
-                let count = require_arg(args, 1)?.expect_i32("String..ctor(char, int)")?;
-                let Ok(cnt) = usize::try_from(count) else {
-                    return Ok(CoreLibOutcome::throw(
-                        BuiltInExceptionKind::ArgumentOutOfRangeException,
-                    ));
-                };
-                let ch = char::from_u32(u32::from(u16::try_from(ch_raw & 0xFFFF).unwrap_or(0)))
-                    .unwrap_or(char::REPLACEMENT_CHARACTER);
-                let text: String = core::iter::repeat_n(ch, cnt).collect();
-                ctx.maybe_gc(&[])?;
-                let s = ctx.heap.alloc_string(text)?;
-                Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(s))))
-            }
-            _ => Ok(CoreLibOutcome::NotHandled),
-        },
+        ("System", "String") => string::dispatch_ctor(ctx, sig, args),
         ("System.Text", "StringBuilder") => string_builder::dispatch_ctor(ctx, sig, args),
         ("System.Net.Http", "HttpClient") => http::dispatch_http_client_ctor(ctx, sig, args),
         ("System.Net.Http", "StringContent") => http::dispatch_string_content_ctor(ctx, sig, args),
@@ -953,6 +939,7 @@ pub fn dispatch_newobj(
         ("System", "TimeOnly") => calendar::dispatch_timeonly_ctor(ctx, sig, args),
         ("System", "DateTimeOffset") => calendar::dispatch_datetime_offset_ctor(ctx, sig, args),
         ("System", "Guid") => guid::dispatch_ctor(ctx, sig, args),
+        ("System.Text", "Rune") => base64url_rune::dispatch_rune_ctor(ctx, sig, args),
         ("System.Runtime.CompilerServices", "DefaultInterpolatedStringHandler") => {
             interpolated::dispatch_ctor(ctx, sig, args)
         }
@@ -1246,6 +1233,7 @@ pub fn dispatch_instance_method(
                         ctx.heap.get(r)?,
                         forge_gc::HeapObject::JsonArrayEnumerator { .. }
                             | forge_gc::HeapObject::JsonObjectEnumerator { .. }
+                            | forge_gc::HeapObject::StringRuneEnumerator { .. }
                             | forge_gc::HeapObject::HttpClient { .. }
                             | forge_gc::HeapObject::HttpResponseMessage { .. }
                             | forge_gc::HeapObject::HttpContent { .. }
@@ -1283,6 +1271,18 @@ pub fn dispatch_instance_method(
             calendar::dispatch_datetime_offset_instance(ctx, method_name, sig, receiver, args)
         }
         ("System", "Guid") => guid::dispatch_instance(ctx, method_name, sig, receiver, args),
+        ("System.Text", "Rune") => {
+            base64url_rune::dispatch_rune_instance(ctx, method_name, sig, receiver, args)
+        }
+        ("System.Text", "StringRuneEnumerator") => {
+            base64url_rune::dispatch_string_rune_enumerator_instance(
+                ctx,
+                method_name,
+                sig,
+                receiver,
+                args,
+            )
+        }
         ("System.Runtime.CompilerServices", "DefaultInterpolatedStringHandler") => {
             interpolated::dispatch_instance(ctx, method_name, sig, receiver, args)
         }
@@ -1572,6 +1572,12 @@ pub fn dispatch_static_method(
             calendar::dispatch_datetime_offset_static(ctx, method_name, sig, args)
         }
         ("System", "Guid") => guid::dispatch_static(ctx, method_name, sig, args),
+        ("System.Buffers.Text", "Base64Url") => {
+            base64url_rune::dispatch_base64url_static(ctx, method_name, sig, args)
+        }
+        ("System.Text", "Rune") => {
+            base64url_rune::dispatch_rune_static(ctx, method_name, sig, args)
+        }
         ("System.Globalization", "CultureInfo")
             if method_name == "get_InvariantCulture" && sig.params.is_empty() =>
         {

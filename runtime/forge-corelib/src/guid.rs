@@ -59,6 +59,70 @@ pub(crate) fn new_guid_v4_bytes() -> [u8; 16] {
     bytes
 }
 
+/// `.NET` ticks corresponding to the Unix epoch (`1970-01-01T00:00:00Z`).
+const UNIX_EPOCH_TICKS: i64 = 621_355_968_000_000_000;
+/// `.NET` ticks per millisecond.
+const TICKS_PER_MILLISECOND: i64 = 10_000;
+/// Maximum unsigned 48-bit millisecond timestamp representable in RFC 9562 UUID v7.
+const MAX_UUID_V7_UNIX_MS: i64 = 0x0000_FFFF_FFFF_FFFF;
+
+/// Generates an RFC 9562 version-7 `System.Guid` in `.NET` 16-byte layout for `unix_ms`,
+/// strictly backed by the shared OS CSPRNG ([`forge_foundation::fill_os_random_bytes`]).
+///
+/// # Errors
+///
+/// Returns a [`ForgeError`] if OS CSPRNG entropy generation fails.
+pub(crate) fn new_guid_v7_bytes(
+    unix_ms: i64,
+) -> Result<core::result::Result<[u8; 16], BuiltInExceptionKind>> {
+    if !(0..=MAX_UUID_V7_UNIX_MS).contains(&unix_ms) {
+        return Ok(Err(BuiltInExceptionKind::ArgumentOutOfRangeException));
+    }
+    let mut rand = [0u8; 10];
+    forge_foundation::fill_os_random_bytes(&mut rand)?;
+
+    let ts_be = unix_ms.cast_unsigned().to_be_bytes();
+    let mut rfc = [0u8; 16];
+    rfc[0..6].copy_from_slice(&ts_be[2..8]);
+    rfc[6..16].copy_from_slice(&rand);
+    // RFC 9562 version 7 (high nibble of byte 6 = 0b0111) and variant 10xx (high 2 bits of byte 8).
+    rfc[6] = (rfc[6] & 0x0F) | 0x70;
+    rfc[8] = (rfc[8] & 0x3F) | 0x80;
+
+    // Convert RFC 9562 big-endian layout into .NET's mixed-endian Guid byte layout:
+    // a: u32 LE, b: u16 LE, c: u16 LE, d..k: 8 bytes BE.
+    let a = u32::from_be_bytes([rfc[0], rfc[1], rfc[2], rfc[3]]);
+    let b = u16::from_be_bytes([rfc[4], rfc[5]]);
+    let c = u16::from_be_bytes([rfc[6], rfc[7]]);
+    let mut out = [0u8; 16];
+    out[0..4].copy_from_slice(&a.to_le_bytes());
+    out[4..6].copy_from_slice(&b.to_le_bytes());
+    out[6..8].copy_from_slice(&c.to_le_bytes());
+    out[8..16].copy_from_slice(&rfc[8..16]);
+    Ok(Ok(out))
+}
+
+fn current_unix_ms() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| {
+        i64::try_from(d.as_millis()).unwrap_or(MAX_UUID_V7_UNIX_MS)
+    })
+}
+
+fn read_datetime_offset_utc_ticks(ctx: &CoreLibContext<'_>, val: CoreValue) -> Result<i64> {
+    let raw = match val {
+        CoreValue::ByRef(target) => ctx.load_byref(target)?,
+        other => other,
+    };
+    match raw {
+        CoreValue::Null => Ok(0),
+        CoreValue::ObjectRef(r) => Ok(ctx.heap.get_datetime_offset(r)?.0),
+        other => Err(ForgeError::runtime(
+            509,
+            format!("Guid.CreateVersion7 expected System.DateTimeOffset, found {other}"),
+        )),
+    }
+}
+
 /// Formats a `.NET` 16-byte `System.Guid` using format specifier `D` (default), `N`, `B`, or `P`.
 ///
 /// # Errors
@@ -343,6 +407,12 @@ pub(crate) fn dispatch_instance(
         ("GetHashCode", []) => Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(hash_guid(
             bytes,
         ))))),
+        ("get_Version", []) => Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(i32::from(
+            bytes[7] >> 4,
+        ))))),
+        ("get_Variant", []) => Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(i32::from(
+            bytes[8] >> 4,
+        ))))),
         _ => Ok(CoreLibOutcome::NotHandled),
     }
 }
@@ -360,6 +430,31 @@ pub(crate) fn dispatch_static(
             ctx.maybe_gc(&roots)?;
             let r = ctx.heap.alloc_guid(bytes)?;
             Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(r))))
+        }
+        ("CreateVersion7", []) => match new_guid_v7_bytes(current_unix_ms())? {
+            Ok(bytes) => {
+                ctx.maybe_gc(&roots)?;
+                let r = ctx.heap.alloc_guid(bytes)?;
+                Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(r))))
+            }
+            Err(kind) => Ok(CoreLibOutcome::throw(kind)),
+        },
+        ("CreateVersion7", [ElementType::ValueType(_)]) => {
+            let utc_ticks = read_datetime_offset_utc_ticks(ctx, require_arg(args, 0)?)?;
+            if utc_ticks < UNIX_EPOCH_TICKS {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentOutOfRangeException,
+                ));
+            }
+            let unix_ms = (utc_ticks - UNIX_EPOCH_TICKS) / TICKS_PER_MILLISECOND;
+            match new_guid_v7_bytes(unix_ms)? {
+                Ok(bytes) => {
+                    ctx.maybe_gc(&roots)?;
+                    let r = ctx.heap.alloc_guid(bytes)?;
+                    Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(r))))
+                }
+                Err(kind) => Ok(CoreLibOutcome::throw(kind)),
+            }
         }
         ("Parse", [ElementType::String] | [ElementType::String, _]) => {
             let CoreValue::ObjectRef(s_ref) = require_arg(args, 0)? else {
