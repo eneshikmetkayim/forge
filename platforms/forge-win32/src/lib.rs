@@ -28,29 +28,46 @@
 pub mod clipboard;
 pub mod direct2d;
 pub mod error;
+pub mod file_dialog;
 pub mod jit_mem;
+pub mod monitors;
 pub mod probe;
+pub mod tray;
 pub mod uia;
 pub mod window;
 
-pub use clipboard::{read_clipboard_text, write_clipboard_text};
+pub use clipboard::{
+    MAX_CLIPBOARD_UTF16_BYTES, clipboard_clear, clipboard_get_text, clipboard_has_unicode_text,
+    clipboard_sequence_number, clipboard_set_text, decode_utf16_nul, encode_utf16_nul,
+    read_clipboard_text, write_clipboard_text,
+};
 pub use direct2d::{
     ColorRgba, Direct2DContext, DrawPrimitive, FrameContent, FramePalette, FrameStats,
     HwndRenderer, TextAlignment, TextMetrics, TextStyleKind,
 };
 pub use error::{
     PLATFORM_CODE_ACCESSIBILITY, PLATFORM_CODE_CLIPBOARD, PLATFORM_CODE_DIRECT2D,
-    PLATFORM_CODE_JIT_MEM, PLATFORM_CODE_OS_PROBE, PLATFORM_CODE_WINDOW, from_hresult,
-    from_ntstatus, from_win32_error, from_windows_error,
+    PLATFORM_CODE_FILE_DIALOG, PLATFORM_CODE_JIT_MEM, PLATFORM_CODE_MONITORS,
+    PLATFORM_CODE_OS_PROBE, PLATFORM_CODE_TRAY, PLATFORM_CODE_WINDOW, from_hresult, from_ntstatus,
+    from_win32_error, from_windows_error,
+};
+pub use file_dialog::{
+    Win32FileDialogKind, Win32FileDialogResult, Win32FileDialogSpec, Win32FileFilter,
+    probe_com_file_dialog_available, show_file_dialog, show_open_dialog, show_save_dialog,
 };
 pub use jit_mem::{
     ExecutableCodeRegion, JIT_PAGE_SIZE, UnwindFunctionSpec, UnwindRegistrationSpec,
     WritableCodeBuffer, lookup_registered_function,
 };
+pub use monitors::{Win32MonitorInfo, Win32Rect, enumerate_monitors};
 pub use probe::{
     DpiInfo, STANDARD_DPI, SystemTheme, SystemThemeInfo, WindowsVersion,
     enable_per_monitor_dpi_awareness_v2, query_system_dpi, query_system_theme,
     query_system_theme_info, query_window_dpi, query_windows_version,
+};
+pub use tray::{
+    DEFAULT_TRAY_CALLBACK_MESSAGE, TRAY_BALLOON_BODY_BUF_LEN, TRAY_BALLOON_TITLE_BUF_LEN,
+    TRAY_TOOLTIP_BUF_LEN, Win32TrayIcon, decode_utf16_fixed, encode_utf16_fixed,
 };
 pub use uia::{
     UiaControlKind, UiaFragmentRecord, UiaSnapshot, uia_clients_are_listening, uia_control_type_id,
