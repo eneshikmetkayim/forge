@@ -442,6 +442,8 @@ pub enum FrameCompletion {
     MetricsDispatch(Box<MetricsDispatchTask>),
     /// Resume a `System.TimeProvider` helper (`GetElapsedTime` / `GetLocalNow`) after virtual dispatch.
     TimeProvider(TimeProviderTask),
+    /// Boundary frame executing an `ECMA-335` exception filter region (`endfilter` exits it).
+    FilterBoundary,
 }
 
 /// Active activation record for a single managed method invocation.
@@ -729,6 +731,23 @@ impl CallFrame {
             )
             .with_context(format!("token={}, pc={}", self.method_token, self.pc))
         })
+    }
+
+    /// Returns a read-only slice of this frame's argument slots.
+    pub fn args(&self) -> &[Value] {
+        &self.args
+    }
+
+    /// Returns a read-only slice of this frame's local variable slots.
+    pub fn locals(&self) -> &[Value] {
+        &self.locals
+    }
+
+    /// Synchronizes modified argument and local slots back into this frame (used when a
+    /// `FilterBoundary` proxy frame exits via `endfilter` or nested exception abort).
+    pub fn sync_args_and_locals(&mut self, args: Vec<Value>, locals: Vec<Value>) {
+        self.args = args;
+        self.locals = locals;
     }
 
     /// Loads the argument at `index`.

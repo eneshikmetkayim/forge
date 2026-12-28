@@ -45,6 +45,7 @@ mod aes_gcm;
 mod bigint;
 mod bitops;
 mod calendar;
+mod chacha20_poly1305;
 mod collections;
 mod compression;
 mod console;
@@ -116,6 +117,10 @@ pub use calendar::{
     format_datetime_offset, format_timeonly, parse_dateonly, parse_datetime_offset, parse_timeonly,
     time_to_ticks, timeonly_add_ticks, timeonly_is_between, validate_offset_ticks,
 };
+pub use chacha20_poly1305::{
+    CHACHA20_POLY1305_KEY_LEN, CHACHA20_POLY1305_NONCE_LEN, CHACHA20_POLY1305_TAG_LEN,
+    chacha20_poly1305_decrypt_into, chacha20_poly1305_encrypt_into,
+};
 pub use collections::{
     HashSetBulkOp, apply_hash_set_bulk_op, dispatch_blocking_collection_newobj,
     dispatch_blocking_collection_sync_method, dispatch_concurrent_bag_method,
@@ -131,10 +136,10 @@ pub use compression::{
     inflate_raw,
 };
 pub use crypto::{
-    CryptoHashKind, dispatch_random_generic_instance, dispose_crypto_object,
-    fill_secure_random_bytes, fill_secure_random_bytes_with_entropy, fixed_time_equals,
-    hkdf_derive_key, hkdf_expand, hkdf_extract, hmac_sha256, hmac_sha384, hmac_sha512, pbkdf2,
-    sha256, sha384, sha512,
+    CryptoHashKind, dispatch_random_generic_instance, dispatch_rng_generic_static,
+    dispose_crypto_object, fill_secure_random_bytes, fill_secure_random_bytes_with_entropy,
+    fixed_time_equals, hkdf_derive_key, hkdf_expand, hkdf_extract, hmac_sha256, hmac_sha384,
+    hmac_sha512, pbkdf2, sha256, sha384, sha512,
 };
 pub use datetime::{
     MAX_DATETIME_TICKS, MIN_DATETIME_TICKS, UNIX_EPOCH_TICKS, format_datetime, format_timespan,
@@ -991,6 +996,9 @@ pub fn dispatch_newobj(
         ("System.Security.Cryptography", "AesGcm") => {
             aes_gcm::dispatch_aes_gcm_ctor(ctx, sig, args)
         }
+        ("System.Security.Cryptography", "ChaCha20Poly1305") => {
+            chacha20_poly1305::dispatch_chacha20_poly1305_ctor(ctx, sig, args)
+        }
         ("System.Security.Cryptography", "KeySizes") => {
             aes_gcm::dispatch_key_sizes_ctor(ctx, sig, args)
         }
@@ -1226,6 +1234,7 @@ pub fn dispatch_instance_method(
                             | forge_gc::HeapObject::HmacSha384 { .. }
                             | forge_gc::HeapObject::HmacSha512 { .. }
                             | forge_gc::HeapObject::AesGcm { .. }
+                            | forge_gc::HeapObject::ChaCha20Poly1305 { .. }
                             | forge_gc::HeapObject::RandomNumberGenerator { .. }
                     ) =>
                 {
@@ -1374,6 +1383,15 @@ pub fn dispatch_instance_method(
         }
         ("System.Security.Cryptography", "AesGcm") => {
             aes_gcm::dispatch_aes_gcm_instance(ctx, method_name, sig, receiver, args)
+        }
+        ("System.Security.Cryptography", "ChaCha20Poly1305") => {
+            chacha20_poly1305::dispatch_chacha20_poly1305_instance(
+                ctx,
+                method_name,
+                sig,
+                receiver,
+                args,
+            )
         }
         ("System.Security.Cryptography", "KeySizes") => {
             aes_gcm::dispatch_key_sizes_instance(ctx, method_name, sig, receiver)
@@ -1715,6 +1733,9 @@ pub fn dispatch_static_method(
         ("System.Security.Cryptography", "AesGcm") => {
             aes_gcm::dispatch_aes_gcm_static(ctx, method_name, sig)
         }
+        ("System.Security.Cryptography", "ChaCha20Poly1305") => Ok(
+            chacha20_poly1305::dispatch_chacha20_poly1305_static(method_name, sig),
+        ),
         ("System", "Random") => crypto::dispatch_random_static(ctx, method_name, sig, args),
         ("System", "Uri") => uri::dispatch_uri_static(ctx, method_name, sig, args),
         ("System.Net", "IPAddress") => net::dispatch_ip_address_static(ctx, method_name, sig, args),

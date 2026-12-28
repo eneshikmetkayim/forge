@@ -84,7 +84,7 @@ fn nested_try_catch_finally_clause_selection_order() -> Result<()> {
                 }
             );
         }
-        ThrowResolution::Unhandled { .. } | ThrowResolution::UnsupportedFilter { .. } => {
+        ThrowResolution::Unhandled { .. } | ThrowResolution::EvaluateFilter(_) => {
             return Err(forge_foundation::ForgeError::runtime(
                 599,
                 "expected SystemException catch to match DivideByZeroException",
@@ -188,7 +188,7 @@ fn cross_frame_unwinding_collects_finally_and_fault_innermost_to_outermost() -> 
                 .collect();
             assert_eq!(ordered, vec![(2, 50), (1, 30), (1, 40), (0, 10)]);
         }
-        ThrowResolution::Unhandled { .. } | ThrowResolution::UnsupportedFilter { .. } => {
+        ThrowResolution::Unhandled { .. } | ThrowResolution::EvaluateFilter(_) => {
             return Err(forge_foundation::ForgeError::runtime(
                 599,
                 "expected outer frame 0 to catch NullReferenceException",
@@ -498,7 +498,7 @@ fn phase16a_cancellation_semaphore_and_channel_exception_hierarchy() -> Result<(
 }
 
 #[test]
-fn security_audit_f07_exception_filter_never_silently_matches_as_catch() -> Result<()> {
+fn two_pass_exception_filter_pauses_before_finally_and_supports_accept_or_continue() -> Result<()> {
     let types = TypeTable::builtin_only();
     let mut heap = GcHeap::new(GcPolicy::default());
     let ex = allocate_exception(
@@ -508,8 +508,15 @@ fn security_audit_f07_exception_filter_never_silently_matches_as_catch() -> Resu
         Some("filter-test"),
     )?;
 
-    // A covering Filter clause MUST return UnsupportedFilter, never Handled or Unhandled!
-    let clauses = [
+    // Frame 1 (inner) has a finally block; Frame 0 (outer) has a Filter followed by a Catch.
+    let inner_clauses = [ResolvedClause {
+        kind: ResolvedClauseKind::Finally,
+        try_offset: 0,
+        try_length: 12,
+        handler_offset: 12,
+        handler_length: 6,
+    }];
+    let outer_clauses = [
         ResolvedClause {
             kind: ResolvedClauseKind::Filter { filter_offset: 24 },
             try_offset: 0,
@@ -525,19 +532,71 @@ fn security_audit_f07_exception_filter_never_silently_matches_as_catch() -> Resu
             handler_length: 10,
         },
     ];
-    let frames = [EhFrameView {
-        frame_index: 0,
-        fault_offset: 8,
-        clauses: &clauses,
-    }];
+    let frames = [
+        EhFrameView {
+            frame_index: 0,
+            fault_offset: 8,
+            clauses: &outer_clauses,
+        },
+        EhFrameView {
+            frame_index: 1,
+            fault_offset: 4,
+            clauses: &inner_clauses,
+        },
+    ];
+
+    // Pass 1 pauses at the Filter clause WITHOUT running inner_clauses[0] Finally yet!
     let res =
         ExceptionDispatcher::plan_throw(&frames, TypeId::INVALID_OPERATION_EXCEPTION, ex, &types);
     assert_eq!(
         res,
-        ThrowResolution::UnsupportedFilter {
-            frame_index: 0,
+        ThrowResolution::EvaluateFilter(crate::FilterEvalPlan {
+            exception_ref: ex,
+            exception_type: TypeId::INVALID_OPERATION_EXCEPTION,
+            filter_frame_index: 0,
+            filter_view_index: 0,
+            clause_index: 0,
             filter_offset: 24,
-        }
+            handler_offset: 32,
+            handler_length: 12,
+        })
     );
+
+    // If the filter returns non-zero, Pass 2 queues inner Finally BEFORE outer Filter handler!
+    let Some(accepted) = ExceptionDispatcher::plan_unwind_for_clause(&frames, ex, 0, 0) else {
+        return Err(forge_foundation::ForgeError::runtime(
+            590,
+            "filter clause should build unwind plan",
+        ));
+    };
+    assert_eq!(accepted.catch_frame_index, 0);
+    assert_eq!(accepted.catch_handler_offset, 32);
+    assert_eq!(accepted.pending_handlers.len(), 1);
+    assert_eq!(accepted.pending_handlers[0].frame_index, 1);
+    assert_eq!(accepted.pending_handlers[0].handler_offset, 12);
+
+    // If the filter returns 0, Pass 1 resumes after clause 0 and matches outer Catch at 48,
+    // still queuing inner Finally first!
+    let resumed = ExceptionDispatcher::plan_throw_from(
+        &frames,
+        TypeId::INVALID_OPERATION_EXCEPTION,
+        ex,
+        &types,
+        Some(crate::FilterSearchCursor {
+            view_index: 0,
+            next_clause_index: 1,
+        }),
+    );
+    let ThrowResolution::Handled(plan) = resumed else {
+        return Err(forge_foundation::ForgeError::runtime(
+            590,
+            format!("expected Handled after filter skip, got {resumed:?}"),
+        ));
+    };
+    assert_eq!(plan.catch_frame_index, 0);
+    assert_eq!(plan.catch_handler_offset, 48);
+    assert_eq!(plan.pending_handlers.len(), 1);
+    assert_eq!(plan.pending_handlers[0].frame_index, 1);
+    assert_eq!(plan.pending_handlers[0].handler_offset, 12);
     Ok(())
 }
