@@ -319,7 +319,7 @@ mod tests {
         assert_eq!(report.codename, "FORGE");
         assert_eq!(report.license, "PolyForm-Noncommercial-1.0.0");
         assert!(report.total_crates >= 40);
-        assert_eq!(report.subcommands.len(), 14);
+        assert_eq!(report.subcommands.len(), 16);
         for layer in CANONICAL_LAYERS {
             assert!(
                 report.layer_counts.contains_key(layer),
@@ -333,7 +333,7 @@ mod tests {
         let text = format_info_text(&report);
         assert!(text.contains("FORGE Workspace Info"));
         assert!(text.contains("PolyForm-Noncommercial-1.0.0"));
-        assert!(text.contains("CLI Subcommands (14):"));
+        assert!(text.contains("CLI Subcommands (16):"));
         Ok(())
     }
 }

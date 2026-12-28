@@ -199,7 +199,7 @@ fn cli_doctor_and_compat_emit_honest_json_and_text() -> Result<(), Box<dyn Error
     let list_json_out = run_forge(&["new", "--list", "--json"])?;
     assert_success("forge new --list --json", &list_json_out);
     let list: TemplateListReport = serde_json::from_slice(&list_json_out.stdout)?;
-    assert_eq!(list.templates.len(), 4);
+    assert_eq!(list.templates.len(), 6);
     Ok(())
 }
 
@@ -606,11 +606,11 @@ fn cli_run_tier2_jit_promotes_hot_methods_in_json_and_text_modes() -> Result<(),
 
 #[test]
 fn cli_help_and_unknown_project_errors_for_build_and_test() -> Result<(), Box<dyn Error>> {
-    // 1. Verify `forge --help` lists all 14 unified subcommands (including `sbom`).
+    // 1. Verify `forge --help` lists all 16 unified subcommands (including `init`, `clean`, `sbom`).
     let help_out = run_forge(&["--help"])?;
     assert_success("forge --help", &help_out);
     let help_text = String::from_utf8_lossy(&help_out.stdout);
-    assert_eq!(ALL_SUBCOMMANDS.len(), 14);
+    assert_eq!(ALL_SUBCOMMANDS.len(), 16);
     for cmd in ALL_SUBCOMMANDS {
         assert!(
             help_text.contains(cmd),
@@ -1029,7 +1029,7 @@ fn cli_info_and_audit_verify_real_and_simulated_workspaces_end_to_end() -> Resul
     assert_eq!(info.codename, "FORGE");
     assert_eq!(info.license, "PolyForm-Noncommercial-1.0.0");
     assert!(info.total_crates >= 40);
-    assert_eq!(info.subcommands.len(), 14);
+    assert_eq!(info.subcommands.len(), 16);
     for cmd in ALL_SUBCOMMANDS {
         assert!(
             info.subcommands.iter().any(|c| c == cmd),
@@ -1048,7 +1048,7 @@ fn cli_info_and_audit_verify_real_and_simulated_workspaces_end_to_end() -> Resul
     let info_text = String::from_utf8_lossy(&info_text_out.stdout);
     assert!(info_text.contains("=== FORGE Workspace Info ==="));
     assert!(info_text.contains("PolyForm-Noncommercial-1.0.0"));
-    assert!(info_text.contains("CLI Subcommands (14):"));
+    assert!(info_text.contains("CLI Subcommands (16):"));
 
     // 2. `forge audit --path <repo_root> --json` and text mode pass on real FORGE workspace.
     let audit_json_out = run_forge(&["audit", "--path", &repo_root_str, "--json"])?;
