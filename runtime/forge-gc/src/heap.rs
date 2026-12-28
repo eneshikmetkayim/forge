@@ -2987,6 +2987,68 @@ impl GcHeap {
         })
     }
 
+    /// Allocates a managed `System.Security.Cryptography.ChaCha20Poly1305` AEAD instance.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_chacha20_poly1305(&mut self, key: [u8; 32]) -> Result<GcRef> {
+        self.alloc(HeapObject::ChaCha20Poly1305 {
+            key,
+            disposed: false,
+        })
+    }
+
+    /// Allocates a managed `System.Threading.Lock` mutual-exclusion lock.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_threading_lock(&mut self) -> Result<GcRef> {
+        self.alloc(HeapObject::ThreadingLock {
+            owner_thread: None,
+            recursion_count: 0,
+        })
+    }
+
+    /// Allocates a managed `System.Threading.Lock+Scope` RAII guard.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_threading_lock_scope(&mut self, lock_ref: Option<GcRef>) -> Result<GcRef> {
+        self.alloc(HeapObject::ThreadingLockScope { lock_ref })
+    }
+
+    /// Allocates a managed `System.Threading.ReaderWriterLockSlim` instance.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_reader_writer_lock_slim(&mut self, recursion_policy: i32) -> Result<GcRef> {
+        self.alloc(HeapObject::ReaderWriterLockSlim {
+            recursion_policy,
+            read_holders: Vec::new(),
+            upgradeable_holder: None,
+            write_holder: None,
+            waiting_write_count: 0,
+            disposed: false,
+        })
+    }
+
+    /// Allocates a managed `System.Threading.CountdownEvent` instance.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap has reached [`GcPolicy::max_heap_objects`].
+    pub fn alloc_countdown_event(&mut self, initial_count: i32) -> Result<GcRef> {
+        self.alloc(HeapObject::CountdownEvent {
+            initial_count,
+            current_count: initial_count,
+            disposed: false,
+        })
+    }
+
     /// Allocates a managed `System.Security.Cryptography.RandomNumberGenerator` instance.
     ///
     /// # Errors
@@ -4796,6 +4858,10 @@ impl GcHeap {
             | HeapObject::HmacSha512 { .. }
             | HeapObject::AesGcm { .. }
             | HeapObject::KeySizes { .. }
+            | HeapObject::ChaCha20Poly1305 { .. }
+            | HeapObject::ThreadingLock { .. }
+            | HeapObject::ReaderWriterLockSlim { .. }
+            | HeapObject::CountdownEvent { .. }
             | HeapObject::RandomNumberGenerator { .. }
             | HeapObject::Random { .. }
             | HeapObject::Uri { .. }
@@ -4827,6 +4893,11 @@ impl GcHeap {
             | HeapObject::WebSocketReceiveResult { .. }
             | HeapObject::CompositeFormat { .. }
             | HeapObject::MediaTypeHeaderValue { .. } => {}
+            HeapObject::ThreadingLockScope { lock_ref } => {
+                if let Some(r) = lock_ref {
+                    out.push(*r);
+                }
+            }
             HeapObject::ParallelOptions {
                 cancellation_token, ..
             } => {

@@ -918,7 +918,7 @@ impl StepExec<'_, '_> {
         Ok(())
     }
 
-    fn resolve_ct_arg(
+    pub(super) fn resolve_ct_arg(
         &self,
         call_stack: &[CallFrame],
         val: Value,

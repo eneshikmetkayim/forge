@@ -399,6 +399,15 @@ pub fn default_object_to_string(ctx: &mut CoreLibContext<'_>, receiver: GcRef) -
         HeapObject::CompositeFormat { .. } => String::from("System.Text.CompositeFormat"),
         HeapObject::AesGcm { .. } => String::from("System.Security.Cryptography.AesGcm"),
         HeapObject::KeySizes { .. } => String::from("System.Security.Cryptography.KeySizes"),
+        HeapObject::ChaCha20Poly1305 { .. } => {
+            String::from("System.Security.Cryptography.ChaCha20Poly1305")
+        }
+        HeapObject::ThreadingLock { .. } => String::from("System.Threading.Lock"),
+        HeapObject::ThreadingLockScope { .. } => String::from("System.Threading.Lock+Scope"),
+        HeapObject::ReaderWriterLockSlim { .. } => {
+            String::from("System.Threading.ReaderWriterLockSlim")
+        }
+        HeapObject::CountdownEvent { .. } => String::from("System.Threading.CountdownEvent"),
         HeapObject::Array { element_kind, .. } => match element_kind {
             ArrayElementKind::Bool => String::from("System.Boolean[]"),
             ArrayElementKind::U8 => String::from("System.Byte[]"),
