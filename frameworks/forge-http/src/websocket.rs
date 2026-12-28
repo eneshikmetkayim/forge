@@ -17,7 +17,8 @@
 
 use core::future::poll_fn;
 use core::pin::Pin;
-use core::task::Poll;
+use core::task::{Context, Poll};
+use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -28,9 +29,14 @@ use http::{HeaderMap, Method, StatusCode, Uri};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 
+use crate::tls::{
+    TlsAcceptor, TlsConfig, TlsConnector, TlsSessionInfo, TlsStream, validate_sni_hostname,
+    verify_tls_session,
+};
 use crate::types::{HttpRequest, HttpResponse};
 use crate::{
-    ERR_HTTP_CLIENT, ERR_HTTP_PAYLOAD_TOO_LARGE, ERR_HTTP_WEBSOCKET_HANDSHAKE,
+    ERR_HTTP_CLIENT, ERR_HTTP_CLIENT_INVALID_URL, ERR_HTTP_PAYLOAD_TOO_LARGE,
+    ERR_HTTP_TLS_NOT_CONFIGURED, ERR_HTTP_TLS_VERSION_TOO_LOW, ERR_HTTP_WEBSOCKET_HANDSHAKE,
     ERR_HTTP_WEBSOCKET_PROTOCOL,
 };
 
@@ -758,9 +764,95 @@ impl<S> WsConnection<S> {
         &self.config
     }
 
+    /// Returns a shared reference to the underlying transport stream.
+    pub const fn stream(&self) -> &S {
+        &self.stream
+    }
+
+    /// Returns a mutable reference to the underlying transport stream.
+    pub const fn stream_mut(&mut self) -> &mut S {
+        &mut self.stream
+    }
+
     /// Consumes this connection and returns the underlying stream.
     pub fn into_inner(self) -> S {
         self.stream
+    }
+}
+
+impl WsConnection<TlsStream> {
+    /// Returns the negotiated [`TlsSessionInfo`] for this `wss://` connection.
+    pub fn tls_session(&self) -> &TlsSessionInfo {
+        self.stream.session_info()
+    }
+}
+
+/// Client WebSocket transport stream covering both plaintext `ws://` and
+/// TLS-encrypted `wss://` connections.
+#[derive(Debug)]
+pub enum WsTransportStream {
+    /// Plaintext TCP transport (`ws://`).
+    Plain(TcpStream),
+    /// TLS-encrypted transport (`wss://`).
+    Tls(TlsStream),
+}
+
+impl WsTransportStream {
+    /// Returns negotiated [`TlsSessionInfo`] when connected over `wss://`, or
+    /// `None` for plaintext `ws://`.
+    pub fn tls_session(&self) -> Option<&TlsSessionInfo> {
+        match self {
+            Self::Plain(_) => None,
+            Self::Tls(tls) => Some(tls.session_info()),
+        }
+    }
+}
+
+impl AsyncRead for WsTransportStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match &mut *self {
+            Self::Plain(tcp) => Pin::new(tcp).poll_read(cx, buf),
+            Self::Tls(tls) => Pin::new(tls).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for WsTransportStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match &mut *self {
+            Self::Plain(tcp) => Pin::new(tcp).poll_write(cx, buf),
+            Self::Tls(tls) => Pin::new(tls).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match &mut *self {
+            Self::Plain(tcp) => Pin::new(tcp).poll_flush(cx),
+            Self::Tls(tls) => Pin::new(tls).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match &mut *self {
+            Self::Plain(tcp) => Pin::new(tcp).poll_shutdown(cx),
+            Self::Tls(tls) => Pin::new(tls).poll_shutdown(cx),
+        }
+    }
+}
+
+impl WsConnection<WsTransportStream> {
+    /// Returns negotiated [`TlsSessionInfo`] when this connection uses `wss://`,
+    /// or `None` for plaintext `ws://`.
+    pub fn tls_session(&self) -> Option<&TlsSessionInfo> {
+        self.stream.tls_session()
     }
 }
 
@@ -939,6 +1031,38 @@ where
     ))
 }
 
+/// Accepts a server-side `wss://` WebSocket connection by performing a TLS
+/// handshake via `acceptor` under `tls_config`, verifying the negotiated TLS
+/// minimum version, and executing the RFC 6455 HTTP/1.1 upgrade handshake.
+///
+/// # Errors
+///
+/// - [`crate::ERR_HTTP_CLIENT_INVALID_CONFIG`] if `tls_config` is invalid.
+/// - [`crate::ERR_HTTP_TLS_VERSION_TOO_LOW`] if the negotiated TLS protocol
+///   version is below `tls_config.min_version`.
+/// - [`crate::ERR_HTTP_TLS_HANDSHAKE_FAILED`] or other TLS errors from `acceptor`.
+/// - [`ERR_HTTP_WEBSOCKET_HANDSHAKE`] or [`ERR_HTTP_CLIENT`] on upgrade/I/O failures.
+pub async fn accept_websocket_tls(
+    stream: TcpStream,
+    acceptor: &dyn TlsAcceptor,
+    tls_config: &TlsConfig,
+    ws_config: WsConfig,
+) -> Result<(HttpRequest, WsConnection<TlsStream>)> {
+    tls_config.validate()?;
+    let tls_stream = acceptor.accept(stream, tls_config).await?;
+    let session = tls_stream.session_info();
+    if session.protocol_version < tls_config.min_version {
+        return Err(ForgeError::new(
+            ERR_HTTP_TLS_VERSION_TOO_LOW,
+            format!(
+                "accepted WebSocket TLS version {} is below configured minimum {}",
+                session.protocol_version, tls_config.min_version
+            ),
+        ));
+    }
+    accept_websocket(tls_stream, ws_config).await
+}
+
 /// Connects to a WebSocket server at `addr` (for example loopback `127.0.0.1:0`
 /// ephemeral listener), performs the RFC 6455 HTTP/1.1 upgrade handshake for
 /// `path`, verifies `101 Switching Protocols` and `Sec-WebSocket-Accept`, and
@@ -961,7 +1085,7 @@ pub async fn connect_websocket(
         ));
     }
 
-    let mut stream = TcpStream::connect(addr).await.map_err(|err| {
+    let stream = TcpStream::connect(addr).await.map_err(|err| {
         ForgeError::new(
             ERR_HTTP_CLIENT,
             format!("failed to connect WebSocket client to {addr}"),
@@ -970,12 +1094,143 @@ pub async fn connect_websocket(
         .with_source(err)
     })?;
 
+    perform_client_handshake(stream, &addr.to_string(), path, config).await
+}
+
+/// Connects to a `wss://` WebSocket server using `connector` and `tls_config`,
+/// validating the URL, SNI hostname, TLS minimum version, and peer verification
+/// before performing the RFC 6455 upgrade handshake.
+///
+/// # Errors
+///
+/// - [`ERR_HTTP_CLIENT_INVALID_URL`] if `url` is malformed or does not use the
+///   `wss://` scheme.
+/// - [`crate::ERR_HTTP_CLIENT_INVALID_CONFIG`] if `tls_config` is invalid.
+/// - [`crate::ERR_HTTP_TLS_INVALID_SNI`], [`ERR_HTTP_TLS_VERSION_TOO_LOW`], or
+///   [`crate::ERR_HTTP_TLS_HANDSHAKE_FAILED`] on TLS validation/handshake failure.
+/// - [`ERR_HTTP_CLIENT`] or [`ERR_HTTP_WEBSOCKET_HANDSHAKE`] on TCP/upgrade failure.
+pub async fn connect_websocket_tls(
+    url: &str,
+    config: WsConfig,
+    connector: &dyn TlsConnector,
+    tls_config: &TlsConfig,
+) -> Result<WsConnection<TlsStream>> {
+    let parsed = parse_ws_url(url)?;
+    if !parsed.is_tls {
+        return Err(ForgeError::new(
+            ERR_HTTP_CLIENT_INVALID_URL,
+            format!("connect_websocket_tls requires a 'wss://' URL (got '{url}')"),
+        )
+        .with_context(url));
+    }
+
+    tls_config.validate()?;
+    let server_name = validate_sni_hostname(&parsed.host)?;
+
+    let tcp = TcpStream::connect((parsed.host.as_str(), parsed.port))
+        .await
+        .map_err(|err| {
+            ForgeError::new(
+                ERR_HTTP_CLIENT,
+                format!(
+                    "failed to connect wss:// WebSocket client to {}",
+                    parsed.display_target()
+                ),
+            )
+            .with_context(parsed.display_target())
+            .with_source(err)
+        })?;
+
+    let tls_stream = connector.connect(tcp, &server_name, tls_config).await?;
+    verify_tls_session(tls_stream.session_info(), tls_config, &server_name)?;
+
+    perform_client_handshake(
+        tls_stream,
+        &parsed.host_header,
+        &parsed.path_and_query,
+        config,
+    )
+    .await
+}
+
+/// Connects to a `ws://` or `wss://` WebSocket URL with an optional
+/// [`TlsConnector`] and [`TlsConfig`].
+///
+/// **Fail-closed security:** calling this function with a `wss://` URL when
+/// `connector` is `None` immediately returns [`ERR_HTTP_TLS_NOT_CONFIGURED`]
+/// without opening a TCP socket or downgrading to plaintext `ws://`.
+///
+/// # Errors
+///
+/// - [`ERR_HTTP_CLIENT_INVALID_URL`] if `url` is malformed or not `ws://`/`wss://`.
+/// - [`ERR_HTTP_TLS_NOT_CONFIGURED`] if `url` is `wss://` and `connector` is `None`.
+/// - [`crate::ERR_HTTP_TLS_INVALID_SNI`], [`ERR_HTTP_TLS_VERSION_TOO_LOW`], or
+///   [`crate::ERR_HTTP_TLS_HANDSHAKE_FAILED`] on TLS policy/handshake failure.
+/// - [`ERR_HTTP_CLIENT`] or [`ERR_HTTP_WEBSOCKET_HANDSHAKE`] on TCP/upgrade failure.
+pub async fn connect_websocket_with_tls(
+    url: &str,
+    config: WsConfig,
+    connector: Option<&dyn TlsConnector>,
+    tls_config: Option<&TlsConfig>,
+) -> Result<WsConnection<WsTransportStream>> {
+    let parsed = parse_ws_url(url)?;
+
+    if parsed.is_tls {
+        let tls_connector = connector.ok_or_else(|| {
+            ForgeError::new(
+                ERR_HTTP_TLS_NOT_CONFIGURED,
+                format!(
+                    "cannot connect to wss:// target '{}' without a configured TlsConnector",
+                    parsed.display_target()
+                ),
+            )
+            .with_context(parsed.display_target())
+        })?;
+        let effective_tls = tls_config.cloned().unwrap_or_default();
+        let conn = connect_websocket_tls(url, config, tls_connector, &effective_tls).await?;
+        let read_buf = conn.read_buf;
+        let stream = WsTransportStream::Tls(conn.stream);
+        return Ok(WsConnection::from_parts(stream, read_buf, config, true));
+    }
+
+    let tcp = TcpStream::connect((parsed.host.as_str(), parsed.port))
+        .await
+        .map_err(|err| {
+            ForgeError::new(
+                ERR_HTTP_CLIENT,
+                format!(
+                    "failed to connect ws:// WebSocket client to {}",
+                    parsed.display_target()
+                ),
+            )
+            .with_context(parsed.display_target())
+            .with_source(err)
+        })?;
+
+    perform_client_handshake(
+        WsTransportStream::Plain(tcp),
+        &parsed.host_header,
+        &parsed.path_and_query,
+        config,
+    )
+    .await
+}
+
+async fn perform_client_handshake<S>(
+    mut stream: S,
+    host_header: &str,
+    path: &str,
+    config: WsConfig,
+) -> Result<WsConnection<S>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let nonce = generate_client_nonce();
     let key = base64_encode(&nonce);
     let expected_accept = compute_accept_key(&key);
 
     let request_wire = format!(
-        "GET {path} HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: {WEBSOCKET_VERSION}\r\n\r\n"
+        "GET {path} HTTP/1.1\r\nHost: {host_header}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: {WEBSOCKET_VERSION}\r\n\r\n"
     );
     io_write_all(&mut stream, request_wire.as_bytes()).await?;
     io_flush(&mut stream).await?;
@@ -1019,6 +1274,205 @@ pub async fn connect_websocket(
     }
 
     Ok(WsConnection::from_parts(stream, leftover, config, true))
+}
+
+#[derive(Debug, Clone)]
+struct ParsedWsUrl {
+    is_tls: bool,
+    host: String,
+    port: u16,
+    is_ipv6: bool,
+    host_header: String,
+    path_and_query: String,
+}
+
+impl ParsedWsUrl {
+    fn display_target(&self) -> String {
+        if self.is_ipv6 {
+            format!("[{}]:{}", self.host, self.port)
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+}
+
+fn parse_ws_url(raw: &str) -> Result<ParsedWsUrl> {
+    if raw.is_empty()
+        || raw
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7F || b == b'\r' || b == b'\n')
+    {
+        return Err(ForgeError::new(
+            ERR_HTTP_CLIENT_INVALID_URL,
+            "WebSocket URL is empty or contains forbidden control/whitespace characters",
+        ));
+    }
+    if raw.contains('#') {
+        return Err(ForgeError::new(
+            ERR_HTTP_CLIENT_INVALID_URL,
+            "WebSocket URL must not contain a fragment ('#')",
+        )
+        .with_context(raw));
+    }
+
+    let Some((scheme, rest)) = raw.split_once("://") else {
+        return Err(ForgeError::new(
+            ERR_HTTP_CLIENT_INVALID_URL,
+            format!("invalid WebSocket URL '{raw}': missing 'ws://' or 'wss://' scheme"),
+        )
+        .with_context(raw));
+    };
+
+    let (is_tls, default_port) = if scheme.eq_ignore_ascii_case("ws") {
+        (false, 80_u16)
+    } else if scheme.eq_ignore_ascii_case("wss") {
+        (true, 443_u16)
+    } else {
+        return Err(ForgeError::new(
+            ERR_HTTP_CLIENT_INVALID_URL,
+            format!("unsupported WebSocket URL scheme '{scheme}'; expected 'ws://' or 'wss://'"),
+        )
+        .with_context(scheme));
+    };
+
+    let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let remainder = &rest[authority_end..];
+
+    if authority.is_empty() || authority.contains('@') {
+        return Err(ForgeError::new(
+            ERR_HTTP_CLIENT_INVALID_URL,
+            format!("invalid WebSocket URL authority in '{raw}'"),
+        )
+        .with_context(raw));
+    }
+
+    let (host, port, is_ipv6) = parse_ws_authority(authority, default_port, raw)?;
+
+    let path_and_query = if remainder.is_empty() {
+        String::from("/")
+    } else if remainder.starts_with('?') {
+        format!("/{remainder}")
+    } else {
+        remainder.to_owned()
+    };
+
+    let _validated_uri: Uri = path_and_query.parse().map_err(|err| {
+        ForgeError::new(
+            ERR_HTTP_CLIENT_INVALID_URL,
+            format!("invalid WebSocket request target '{path_and_query}'"),
+        )
+        .with_context(raw)
+        .with_source(err)
+    })?;
+
+    let host_header = if is_ipv6 {
+        if port == default_port {
+            format!("[{host}]")
+        } else {
+            format!("[{host}]:{port}")
+        }
+    } else if port == default_port {
+        host.clone()
+    } else {
+        format!("{host}:{port}")
+    };
+
+    Ok(ParsedWsUrl {
+        is_tls,
+        host,
+        port,
+        is_ipv6,
+        host_header,
+        path_and_query,
+    })
+}
+
+fn parse_ws_authority(
+    authority: &str,
+    default_port: u16,
+    raw_url: &str,
+) -> Result<(String, u16, bool)> {
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((ipv6_host, after_close)) = after_open.split_once(']') else {
+            return Err(ForgeError::new(
+                ERR_HTTP_CLIENT_INVALID_URL,
+                format!("invalid WebSocket URL '{raw_url}': unclosed IPv6 host bracket"),
+            )
+            .with_context(raw_url));
+        };
+        if ipv6_host.is_empty()
+            || !ipv6_host
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+        {
+            return Err(ForgeError::new(
+                ERR_HTTP_CLIENT_INVALID_URL,
+                format!("invalid WebSocket URL '{raw_url}': invalid IPv6 host"),
+            )
+            .with_context(raw_url));
+        }
+        let port = if after_close.is_empty() {
+            default_port
+        } else if let Some(port_str) = after_close.strip_prefix(':') {
+            parse_ws_port(port_str, raw_url)?
+        } else {
+            return Err(ForgeError::new(
+                ERR_HTTP_CLIENT_INVALID_URL,
+                format!("invalid WebSocket URL '{raw_url}': unexpected characters after IPv6 host"),
+            )
+            .with_context(raw_url));
+        };
+        return Ok((ipv6_host.to_owned(), port, true));
+    }
+
+    let (host, port) = match authority.split_once(':') {
+        Some((h, port_str)) => (h, parse_ws_port(port_str, raw_url)?),
+        None => (authority, default_port),
+    };
+
+    if host.is_empty()
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.contains("..")
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+    {
+        return Err(ForgeError::new(
+            ERR_HTTP_CLIENT_INVALID_URL,
+            format!("invalid WebSocket URL '{raw_url}': invalid host '{host}'"),
+        )
+        .with_context(raw_url));
+    }
+
+    Ok((host.to_owned(), port, false))
+}
+
+fn parse_ws_port(port_str: &str, raw_url: &str) -> Result<u16> {
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(ForgeError::new(
+            ERR_HTTP_CLIENT_INVALID_URL,
+            format!("invalid WebSocket URL '{raw_url}': invalid port '{port_str}'"),
+        )
+        .with_context(raw_url));
+    }
+    let port = port_str.parse::<u16>().map_err(|err| {
+        ForgeError::new(
+            ERR_HTTP_CLIENT_INVALID_URL,
+            format!("invalid WebSocket URL '{raw_url}': port out of range"),
+        )
+        .with_context(raw_url)
+        .with_source(err)
+    })?;
+    if port == 0 {
+        return Err(ForgeError::new(
+            ERR_HTTP_CLIENT_INVALID_URL,
+            format!("invalid WebSocket URL '{raw_url}': port 0 is not allowed"),
+        )
+        .with_context(raw_url));
+    }
+    Ok(port)
 }
 
 // ---------------------------------------------------------------------------

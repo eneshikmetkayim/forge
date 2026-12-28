@@ -37,6 +37,7 @@ use crate::request_id::{RequestIdConfig, RequestIdMiddleware};
 use crate::router::{
     CompiledRouter, RouteMatch, Router, method_not_allowed_response, not_found_response,
 };
+use crate::security_headers::{SecurityHeadersConfig, SecurityHeadersMiddleware};
 use crate::static_files::{
     StaticFilesConfig, normalize_mount_prefix, serve_static_file, strip_mount_prefix,
 };
@@ -77,6 +78,7 @@ pub struct WebAppBuilder {
     etag_middleware: Option<ETagMiddleware>,
     compression_middleware: Option<CompressionMiddleware>,
     request_id_middleware: Option<RequestIdMiddleware>,
+    security_headers_middleware: Option<SecurityHeadersMiddleware>,
     observability_state: Option<ObservabilityState>,
     observability_middleware: Option<ObservabilityMiddleware>,
     prometheus_registry: Option<Arc<PrometheusRegistry>>,
@@ -419,6 +421,25 @@ impl WebAppBuilder {
         self
     }
 
+    /// Attaches a [`SecurityHeadersMiddleware`] enforcing defense-in-depth HTTP
+    /// security headers, HSTS (`Strict-Transport-Security`), and optional HTTPS
+    /// redirect enforcement.
+    #[must_use]
+    pub fn with_security_headers(mut self, config: SecurityHeadersConfig) -> Self {
+        self.security_headers_middleware = Some(SecurityHeadersMiddleware::new(config));
+        self
+    }
+
+    /// Attaches a pre-constructed [`SecurityHeadersMiddleware`].
+    #[must_use]
+    pub fn with_security_headers_middleware(
+        mut self,
+        middleware: SecurityHeadersMiddleware,
+    ) -> Self {
+        self.security_headers_middleware = Some(middleware);
+        self
+    }
+
     /// Enables W3C Trace Context auto-instrumentation via
     /// [`ObservabilityMiddleware`] and mounts the Prometheus exposition endpoint
     /// at `state.config().metrics_path` (default `"/metrics"`).
@@ -632,6 +653,10 @@ impl WebAppBuilder {
             });
         }
 
+        if let Some(ref security_mw) = self.security_headers_middleware {
+            security_mw.config().validate()?;
+        }
+
         let compiled_router = self.router.compile()?;
         let compiled_ws_router = self.ws_registry.compile()?;
 
@@ -648,6 +673,7 @@ impl WebAppBuilder {
             etag_middleware: self.etag_middleware,
             compression_middleware: self.compression_middleware,
             request_id_middleware: self.request_id_middleware,
+            security_headers_middleware: self.security_headers_middleware,
             observability_state,
             observability_middleware,
             static_mounts: self.static_mounts,
@@ -685,6 +711,7 @@ pub struct WebApp {
     etag_middleware: Option<ETagMiddleware>,
     compression_middleware: Option<CompressionMiddleware>,
     request_id_middleware: Option<RequestIdMiddleware>,
+    security_headers_middleware: Option<SecurityHeadersMiddleware>,
     observability_state: Option<ObservabilityState>,
     observability_middleware: Option<ObservabilityMiddleware>,
     static_mounts: Vec<StaticFilesMount>,
@@ -751,6 +778,7 @@ impl WebApp {
             })
             .layer(TelemetryLayer::new(self.telemetry.clone()))
             .layer(OptionalLayer::new(self.observability_middleware))
+            .layer(OptionalLayer::new(self.security_headers_middleware))
             .layer(OptionalLayer::new(self.compression_middleware))
             .layer(OptionalLayer::new(self.cors_middleware))
             .layer(OptionalLayer::new(self.body_limit_middleware))
