@@ -1,8 +1,8 @@
 # FORGE Release Readiness — Supported Windows 11 Matrix, Packaging E2E & Authenticode Evaluation
 
-> **Last Verified:** 2026-12-27 (Phase 14 — Licensing Hardening & Post-Phase 14A Docs Sync)  
-> **Release Tag Status:** **Not Tagged Yet** (`v0.1.0` has not been cut; this document establishes reproducible release readiness criteria, empirical host evidence, and remaining blockers)  
-> **Canonical References:** [architecture/DECISIONS.md](../architecture/DECISIONS.md) (`ADR-001`–`ADR-007`), [docs/LICENSING.md](LICENSING.md), [docs/COMPATIBILITY.md](COMPATIBILITY.md), [docs/SECURITY_AUDIT.md](SECURITY_AUDIT.md)
+> **Last Verified:** 2026-12-28 (Security Audit Final Unified Wave — `F-01..F-18` & `OD-01..OD-04`, branch `security/audit-remediation-complete`, code commit `a8298bbabf07a34e68bbc9674bd62a002311fe2d`)  
+> **Production-Readiness Posture:** **NOT production-ready.** Release tag `v0.1.0` has not been cut. This document strictly separates **implemented & locally/CI verified engineering controls** from **externally audited / production-ready release blockers** (Section 4.2).  
+> **Canonical References:** [architecture/DECISIONS.md](../architecture/DECISIONS.md) (`ADR-001`–`ADR-007`), [SECURITY.md](../SECURITY.md), [docs/SECURITY.md](SECURITY.md), [docs/LICENSING.md](LICENSING.md), [docs/COMPATIBILITY.md](COMPATIBILITY.md), [docs/SECURITY_AUDIT.md](SECURITY_AUDIT.md)
 
 ---
 
@@ -145,24 +145,27 @@ When production signing is enabled for `.exe`, `.dll`, and `.msix` release artif
 
 Every mandatory gate below MUST pass with zero warnings and zero errors before cutting `v0.1.0` or any future release tag.
 
-### 4.1 Mandatory Local & CI Engineering Gates (Required for Every Release)
+### 4.1 Implemented & Locally/CI Verified Engineering Gates (Required for Every Release)
+
+> **Scope Note:** All rows below represent **internal engineering verification** (local & CI). Passing these gates does **not** make FORGE production-ready or substitute for an independent external security audit or Authenticode code-signing (Section 4.2).
 
 | # | Gate | Exact Verification Command | Required Pass Criterion | Current Status |
 |---:|---|---|---|---|
 | 1 | **Formatting** | `cargo fmt --all -- --check` | Exit `0`, zero formatting diffs | **Passing** |
-| 2 | **Workspace Lints** | `cargo clippy --workspace --all-targets -- -D warnings` | Exit `0`, zero warnings across all 44 crates (enforces `missing_docs`, `unwrap_used`, `expect_used`, `panic`, `pedantic`) | **Passing** |
-| 3 | **Unit & Integration Tests** | `cargo test --workspace` | Exit `0`, `0` failed, `0` unexpected ignored | **Passing** |
-| 4 | **Documentation Tests** | `cargo test --workspace --doc` | Exit `0`, `0` failed | **Passing** |
-| 5 | **6-Layer Acyclic Crate DAG & Windows Isolation** | `cargo metadata --no-deps --format-version 1` + crate dependency inspection | Strict DAG (`crates -> platforms -> runtime/frameworks -> desktop/tools`), zero circular deps, `windows-rs` exclusively in `platforms/forge-win32`, `runtime/` zero dependency on `desktop/` | **Passing** |
-| 6 | **Security & `unsafe` Boundary Audit** | `cargo test -p forge-pack --test pack_integration workspace_unsafe_boundary_audit_passes` | `41/44` `#![forbid(unsafe_code)]`, `3/44` allowlisted (`forge-interop`, `forge-win32`, `forge-jit`), `248/248` (`100%`) `// SAFETY:` / `# Safety` coverage, `0` violations, synchronized with [docs/SECURITY_AUDIT.md](SECURITY_AUDIT.md) | **Passing** |
-| 7 | **Packaging & Install E2E Validation** | `cargo test -p forge-pack` | Deterministic portable ZIP reproducibility, `SHA256SUMS.txt` 1-bit tamper rejection, verified `extract` + native binary execution outside `target/`, well-formed Windows 11 `AppxManifest.xml` validation, and `MakeAppx.exe` pack round-trip on Windows 11 SDK hosts | **Passing** |
-| 8 | **Licensing & Third-Party Notice Bundle Gate** | `forge-pack bundle --input <staging> --output <dist> --name <pkg> --version <semver> --license-file LICENSE --third-party-notices THIRD_PARTY_NOTICES.txt --require-license` | Distributed bundle contains validated complete root [`LICENSE`](../LICENSE) (PolyForm Noncommercial 1.0.0 URL/terms + exact `Required Notice:`) and non-empty [`THIRD_PARTY_NOTICES.txt`](../THIRD_PARTY_NOTICES.txt) per `ADR-007` and [docs/LICENSING.md](LICENSING.md) | **Passing** |
-| 9 | **`.NET 10 LTS` Differential & Fuzz Parity** | `cargo test -p forge-differential` (Debug & Release) | `100%` pass against pinned `.NET 10 LTS` (`10.0.405`) including Phase 14A 4-way IEEE-754 `float`/`double` SSE2 JIT suite, 2,400+ adversarial fuzz cases with zero panics, and honest compatibility status synchronized with [docs/COMPATIBILITY.md](COMPATIBILITY.md) | **Passing** |
-| 10 | **Git & Release Hygiene** | `git status --short` + branch/PR review | Clean working tree, no untracked build/temp artifacts, no secrets/keys in history, ADRs `001`–`007` unmodified, license metadata aligned with [docs/LICENSING.md](LICENSING.md), explicit owner approval before tagging | **Enforced** |
+| 2 | **Workspace Lints (Locked)** | `cargo clippy --workspace --all-targets --locked -- -D warnings` | Exit `0`, zero warnings across all 44 crates (enforces `missing_docs`, `unwrap_used`, `expect_used`, `panic`, `pedantic`) | **Passing** |
+| 3 | **Unit & Integration Tests (Locked)** | `cargo test --workspace --locked` | Exit `0`, **`948` passing** (`874` unit/integration across `116` binaries + `74` doc tests across `40` targets, `0` failed, `0` ignored) | **Passing** |
+| 4 | **Documentation Tests (Locked)** | `cargo test --workspace --doc --locked` | Exit `0`, **`74` passing**, `0` failed, `0` ignored | **Passing** |
+| 5 | **6-Layer Acyclic Crate DAG, License & Windows Isolation (Locked)** | `cargo run --locked -p forge-cli -- audit --json` | `passed = true`, `6/6` checks (`LICENSE`, `THIRD_PARTY_NOTICES.txt`, `44` crates, `PolyForm-Noncommercial-1.0.0`, `windows-rs` isolated to `forge-win32`, `0` `runtime/* -> desktop/*` edges) | **Passing** |
+| 6 | **Security & `unsafe` Boundary Audit (Locked)** | `cargo test --locked -p forge-pack --test pack_integration workspace_unsafe_boundary_audit_passes` | `41/44` `#![forbid(unsafe_code)]`, `3/44` allowlisted (`forge-interop`, `forge-win32`, `forge-jit`), `377` `.rs` files, **`250/250` (`100%`)** `// SAFETY:` / `# Safety` coverage, `0` violations, synchronized with [docs/SECURITY_AUDIT.md](SECURITY_AUDIT.md) | **Passing** |
+| 7 | **Deterministic SPDX 2.3 SBOM & Packaging E2E (`F-09`)** | `cargo run --locked -p forge-pack -- sbom . --out target/sbom-check.spdx.json --json` + `cargo test --locked -p forge-pack` | Reproducible SPDX 2.3 SBOM (`165` packages, `516` relationships, `PolyForm-Noncommercial-1.0.0`), deterministic portable ZIP + `SHA256SUMS.txt` 1-bit tamper rejection, verified `extract` + native binary execution outside `target/`, `AppxManifest.xml` validation, and `MakeAppx.exe` pack round-trip | **Passing** |
+| 8 | **Licensing & Third-Party Notice Bundle Gate** | `forge-pack stage --binary <exe> --output-dir <dist> --name <pkg> --version <semver> --license-file LICENSE --third-party-notices THIRD_PARTY_NOTICES.txt --with-sbom --sbom-workspace .` | Staged bundle contains validated root [`LICENSE`](../LICENSE) (PolyForm Noncommercial 1.0.0 + exact `Required Notice:`), [`THIRD_PARTY_NOTICES.txt`](../THIRD_PARTY_NOTICES.txt), deterministic SPDX 2.3 SBOM, and `SHA256SUMS.txt` per `ADR-007` and [docs/LICENSING.md](LICENSING.md) | **Passing** |
+| 9 | **`.NET 10 LTS` Differential, Security & Fuzz Parity (Locked)** | `cargo test --locked -p forge-differential` (Debug & Release) | `100%` pass (`114` tests across `26` integration suites + lib) against pinned `.NET 10 LTS` (`10.0.405`), including `security_audit_track2a_suite` (`F-01..F-14`), 2,400+ adversarial fuzz cases with zero panics, and honest compatibility status synchronized with [docs/COMPATIBILITY.md](COMPATIBILITY.md) | **Passing** |
+| 10 | **CI Isolation, Security Workflow & `main` Branch Protection (`F-04`, `F-09`, `F-11`)** | `.github/workflows/ci.yml` + `.github/workflows/security-verify.yml` + live GitHub `main` branch protection | Ephemeral `windows-latest` PR job (`Format, Lint, and Test (Windows x64)`) required on `main` (direct pushes blocked); self-hosted runner restricted strictly to trusted `main` pushes; locked `security-verify.yml` runs SBOM/bundle/adversarial/crypto checks | **Enforced** |
+| 11 | **Git & Release Hygiene** | `git status --short` + branch/PR review | Clean working tree, no untracked build/temp artifacts, no secrets/keys in history, ADRs `001`–`007` unmodified, license metadata aligned with [docs/LICENSING.md](LICENSING.md), explicit owner approval before tagging | **Enforced** |
 
-### 4.2 Remaining Release Blockers / Gaps Before Public Signed GA
+### 4.2 Remaining Blockers Before Production-Ready / Public Signed GA
 
-In accordance with FORGE's strict honesty policy, the following items remain **OPEN / BLOCKING** for a public signed Windows 11 GA release (while an unsigned developer-preview portable bundle with `SHA256SUMS.txt` is already reproducible):
+In accordance with FORGE's strict honesty policy, FORGE remains **NOT production-ready**, and the following items remain **OPEN / BLOCKING** for a public signed Windows 11 GA release (while an unsigned developer-preview portable bundle with SPDX 2.3 SBOM and `SHA256SUMS.txt` is reproducible):
 
 | Blocker / Gap | Scope Affected | Required Action to Close |
 |---|---|---|

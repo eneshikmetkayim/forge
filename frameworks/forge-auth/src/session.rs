@@ -1,22 +1,22 @@
 //! OAuth-style refresh-token family rotation with automatic replay-breach detection
 //! and family-wide revocation.
 //!
-//! [`RefreshTokenStore`] issues high-entropy opaque refresh tokens while storing
-//! **only** their 32-byte SHA-256 digests in memory—never plaintext tokens.
-//! Presenting an already-rotated token immediately triggers replay-breach
-//! detection: the entire token family (including its currently active descendant
-//! token) is revoked, a [`ReuseBreachEvent`] is recorded, and
-//! [`ERR_AUTH_TOKEN_REUSE_DETECTED`] is returned.
+//! [`RefreshTokenStore`] issues opaque 256-bit refresh tokens generated directly
+//! from the operating-system CSPRNG via [`forge_foundation::OsEntropySource`]
+//! (encoded as unpadded RFC 4648 §5 `Base64URL` with the `fgrt_` prefix, failing
+//! closed on any OS entropy error) while storing **only** their 32-byte SHA-256
+//! digests in memory—never plaintext tokens. Presenting an already-rotated token
+//! immediately triggers replay-breach detection: the entire token family
+//! (including its currently active descendant token) is revoked, a
+//! [`ReuseBreachEvent`] is recorded, and [`ERR_AUTH_TOKEN_REUSE_DETECTED`] is
+//! returned.
 
 use core::fmt;
 use std::collections::BTreeMap;
-use std::collections::hash_map::RandomState;
-use std::hash::{BuildHasher, Hasher};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 
-use forge_foundation::{ForgeError, Result};
-use forge_security::{SHA256_DIGEST_LEN, SecretString, ct_eq_bytes, sha256};
+use forge_foundation::{EntropySource, ForgeError, OsEntropySource, Result};
+use forge_security::{SHA256_DIGEST_LEN, SecretString, Zeroizing, ct_eq_bytes, sha256};
 use serde::{Deserialize, Serialize};
 
 use crate::base64url::encode_base64url;
@@ -26,7 +26,8 @@ use crate::{
     ERR_AUTH_TOKEN_REUSE_DETECTED,
 };
 
-static TOKEN_ENTROPY_SEQ: AtomicU64 = AtomicU64::new(1);
+/// Number of raw OS CSPRNG bytes (256 bits) encoded into each opaque refresh token.
+const OPAQUE_TOKEN_ENTROPY_BYTES: usize = 32;
 
 /// Session lifetime and concurrency bounds enforced by [`RefreshTokenStore`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -256,11 +257,13 @@ struct StoreState {
 pub struct RefreshTokenStore {
     config: SessionConfig,
     clock: Arc<dyn AuthClock>,
+    entropy: Arc<dyn EntropySource>,
     state: Arc<RwLock<StoreState>>,
 }
 
 impl RefreshTokenStore {
-    /// Creates a new [`RefreshTokenStore`] with validated `config` and [`SystemAuthClock`].
+    /// Creates a new [`RefreshTokenStore`] with validated `config`,
+    /// [`SystemAuthClock`], and [`OsEntropySource`].
     ///
     /// # Errors
     ///
@@ -270,6 +273,7 @@ impl RefreshTokenStore {
         Ok(Self {
             config,
             clock: Arc::new(SystemAuthClock),
+            entropy: Arc::new(OsEntropySource),
             state: Arc::new(RwLock::new(StoreState::default())),
         })
     }
@@ -288,6 +292,24 @@ impl RefreshTokenStore {
         self
     }
 
+    /// Replaces the [`EntropySource`] used to generate opaque refresh tokens.
+    ///
+    /// Production callers should retain the default [`OsEntropySource`]; this
+    /// builder enables deterministic failure-injection testing of fail-closed
+    /// entropy handling.
+    #[must_use]
+    pub fn with_entropy_source<E: EntropySource + 'static>(mut self, entropy: Arc<E>) -> Self {
+        self.entropy = entropy;
+        self
+    }
+
+    /// Replaces the [`EntropySource`] with an already type-erased trait object.
+    #[must_use]
+    pub fn with_dyn_entropy_source(mut self, entropy: Arc<dyn EntropySource>) -> Self {
+        self.entropy = entropy;
+        self
+    }
+
     /// Returns the active [`SessionConfig`].
     pub const fn config(&self) -> SessionConfig {
         self.config
@@ -302,7 +324,10 @@ impl RefreshTokenStore {
     ///
     /// # Errors
     ///
-    /// Returns [`ERR_AUTH_REFRESH_TOKEN_INVALID`] if `subject` is empty/whitespace.
+    /// - Returns [`ERR_AUTH_REFRESH_TOKEN_INVALID`] if `subject` is empty/whitespace.
+    /// - Fails closed with [`forge_foundation::ERR_OS_ENTROPY_FAILED`] if the
+    ///   configured [`EntropySource`] fails, leaving existing session families
+    ///   unmodified.
     pub fn issue_family<I, S>(
         &self,
         subject: &str,
@@ -320,7 +345,11 @@ impl RefreshTokenStore {
             ));
         }
 
+        // Obtain OS CSPRNG token material before mutating or evicting any state.
+        let raw_token = generate_opaque_token(self.entropy.as_ref())?;
+        let token_hash = sha256(raw_token.expose_secret().as_bytes());
         let canonical_scopes = deduplicate_scopes(scopes);
+
         let mut state = self.write_state();
 
         // Enforce max_sessions_per_subject by revoking oldest active families if needed.
@@ -348,9 +377,6 @@ impl RefreshTokenStore {
         let expires_at_secs = now_secs
             .saturating_add(self.config.idle_ttl_secs)
             .min(absolute_expires_at_secs);
-
-        let raw_token = generate_opaque_token(&family_id, subject, 0, now_secs);
-        let token_hash = sha256(raw_token.expose_secret().as_bytes());
 
         state.families.insert(
             family_id.clone(),
@@ -389,7 +415,8 @@ impl RefreshTokenStore {
     ///
     /// # Errors
     ///
-    /// Returns [`ERR_AUTH_REFRESH_TOKEN_INVALID`] if `subject` is empty/whitespace.
+    /// Returns [`ERR_AUTH_REFRESH_TOKEN_INVALID`] if `subject` is empty/whitespace,
+    /// or propagates [`forge_foundation::ERR_OS_ENTROPY_FAILED`] fail-closed.
     pub fn issue_family_now<I, S>(&self, subject: &str, scopes: I) -> Result<IssuedRefreshToken>
     where
         I: IntoIterator<Item = S>,
@@ -417,6 +444,9 @@ impl RefreshTokenStore {
     ///   not present on the presented token.
     /// - [`ERR_AUTH_REFRESH_TOKEN_INVALID`] if the token is unknown, revoked,
     ///   or expired.
+    /// - [`forge_foundation::ERR_OS_ENTROPY_FAILED`] if the configured
+    ///   [`EntropySource`] fails, leaving the existing active token family
+    ///   unmodified and uncorrupted.
     pub fn rotate(
         &self,
         token: &str,
@@ -492,6 +522,11 @@ impl RefreshTokenStore {
         let effective_scopes =
             resolve_downscoped_scopes(&record_scopes, requested_scopes, &family_id)?;
 
+        // Obtain fresh OS CSPRNG token material BEFORE mutating parent/family
+        // state so entropy failure leaves the existing active token uncorrupted.
+        let raw_token = generate_opaque_token(self.entropy.as_ref())?;
+        let new_hash = sha256(raw_token.expose_secret().as_bytes());
+
         // Mark parent token Rotated and issue fresh descendant in the same family.
         state.tokens[idx].status = TokenStatus::Rotated;
 
@@ -503,13 +538,6 @@ impl RefreshTokenStore {
         let new_expires_at = now_secs
             .saturating_add(self.config.idle_ttl_secs)
             .min(family_snapshot.absolute_expires_at_secs);
-        let raw_token = generate_opaque_token(
-            &family_id,
-            &family_snapshot.subject,
-            next_generation,
-            now_secs,
-        );
-        let new_hash = sha256(raw_token.expose_secret().as_bytes());
 
         state.tokens.push(TokenRecord {
             token_hash: new_hash,
@@ -711,32 +739,11 @@ where
     out
 }
 
-fn generate_opaque_token(
-    family_id: &str,
-    subject: &str,
-    generation: u64,
-    now_secs: u64,
-) -> SecretString {
-    let seq = TOKEN_ENTROPY_SEQ.fetch_add(1, Ordering::Relaxed);
-    let mut material = Vec::with_capacity(96 + family_id.len() + subject.len());
-    for i in 0_u64..4 {
-        let state = RandomState::new();
-        let mut hasher = state.build_hasher();
-        hasher.write_u64(seq);
-        hasher.write_u64(i);
-        hasher.write_u64(generation);
-        material.extend_from_slice(&hasher.finish().to_le_bytes());
-    }
-    material.extend_from_slice(&seq.to_le_bytes());
-    material.extend_from_slice(&generation.to_le_bytes());
-    material.extend_from_slice(&now_secs.to_le_bytes());
-    material.extend_from_slice(family_id.as_bytes());
-    material.push(0xff);
-    material.extend_from_slice(subject.as_bytes());
-
-    let digest = sha256(&material);
-    let encoded = encode_base64url(&digest);
-    SecretString::new(format!("fgrt_{encoded}"))
+fn generate_opaque_token(entropy: &dyn EntropySource) -> Result<SecretString> {
+    let mut random_bytes = Zeroizing::new([0_u8; OPAQUE_TOKEN_ENTROPY_BYTES]);
+    entropy.fill_bytes(random_bytes.as_mut_slice())?;
+    let encoded = Zeroizing::new(encode_base64url(random_bytes.as_slice()));
+    Ok(SecretString::new(format!("fgrt_{}", encoded.as_str())))
 }
 
 #[cfg(test)]

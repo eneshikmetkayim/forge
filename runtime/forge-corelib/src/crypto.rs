@@ -1,18 +1,38 @@
-//! Pure-safe `System.Security.Cryptography` (`SHA256`, `HMACSHA256`,
+//! Pure-safe `System.Security.Cryptography` (`SHA256`, `SHA384`, `SHA512`,
+//! `HMACSHA256`, `HMACSHA384`, `HMACSHA512`, `Rfc2898DeriveBytes`, `HKDF`,
 //! `CryptographicOperations`, `RandomNumberGenerator`) and `System.Random`
-//! BCL intrinsics (`#![forbid(unsafe_code)]`, zero external crypto crates).
+//! BCL intrinsics (`#![forbid(unsafe_code)]`).
+//!
+//! # Cryptographic Randomness (`F-14`)
+//!
+//! All `RandomNumberGenerator` overloads and default parameterless `HMACSHA*`
+//! key generators delegate exclusively to the shared fail-closed OS CSPRNG in
+//! [`forge_foundation::fill_os_random_bytes`] (via [`forge_foundation::EntropySource`]).
+//! There is zero fallback to `RandomState`, wall-clock timestamps, counters, or
+//! hash-DRBG mixing on entropy failure. Non-cryptographic `System.Random`
+//! (`new Random()`, `new Random(int)`, `Random.Shared`) remains strictly
+//! separate from `RandomNumberGenerator`.
+//!
+//! # Secret Buffer Zeroization (`F-18`)
+//!
+//! Temporary Rust-side secret-bearing buffers (HMAC key blocks, `ipad`/`opad`
+//! staging buffers, intermediate inner hashes, SHA compression schedules/states
+//! when invoked over keyed material, PBKDF2 `U`/`T`/output scratch buffers,
+//! HKDF `PRK`/`T`/output scratch buffers, and temporary CSPRNG staging slices)
+//! are wrapped in [`zeroize::Zeroizing`], which issues volatile zero writes on
+//! drop to inhibit dead-store elimination of those Rust buffers. This provides
+//! best-effort Rust heap/stack hygiene and does **not** claim elimination of
+//! CPU registers, OS swap/pagefile copies, or managed GC heap arrays.
 
-use core::hash::{BuildHasher, Hasher};
-use core::sync::atomic::{AtomicU64, Ordering};
-use std::collections::hash_map::RandomState;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Mutex;
 
 use forge_eh::BuiltInExceptionKind;
-use forge_foundation::{ForgeError, Result};
+use forge_foundation::{EntropySource, ForgeError, OsEntropySource, Result};
 use forge_gc::{
     ArrayElementKind, GcRef, HeapObject, ManagedValue, RandomStateKind, SpanBacking, TypeId,
 };
 use forge_metadata::{ElementType, MethodSig};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::encoding::{alloc_byte_array, read_byte_array};
 use crate::{CoreLibContext, CoreLibOutcome, CoreValue, collect_roots, require_arg};
@@ -101,7 +121,7 @@ const SHA256_K: [u32; 64] = [
 
 /// Computes a FIPS 180-4 SHA-256 digest over `data` in pure safe Rust.
 pub fn sha256(data: &[u8]) -> [u8; 32] {
-    let mut state = SHA256_H0;
+    let mut state = Zeroizing::new(SHA256_H0);
 
     let full_blocks = data.len() / 64;
     for b in 0..full_blocks {
@@ -111,7 +131,7 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
 
     // Merkle-Damgård padding: 0x80, zero pad to 56 mod 64, 64-bit big-endian bit length.
     let rem = &data[full_blocks * 64..];
-    let mut tail = [0u8; 128];
+    let mut tail = Zeroizing::new([0u8; 128]);
     tail[..rem.len()].copy_from_slice(rem);
     tail[rem.len()] = 0x80;
     let total_len = if rem.len() < 56 { 64 } else { 128 };
@@ -132,7 +152,7 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
 
 #[allow(clippy::many_single_char_names)]
 fn sha256_compress(state: &mut [u32; 8], block: &[u8]) {
-    let mut w = [0u32; 64];
+    let mut w = Zeroizing::new([0u32; 64]);
     for i in 0..16 {
         w[i] = u32::from_be_bytes([
             block[i * 4],
@@ -185,27 +205,27 @@ fn sha256_compress(state: &mut [u32; 8], block: &[u8]) {
 
 /// Computes an RFC 2104 HMAC-SHA256 message authentication code in pure safe Rust.
 pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
-    let mut k_block = [0u8; 64];
+    let mut k_block = Zeroizing::new([0u8; 64]);
     if key.len() > 64 {
-        let hashed = sha256(key);
-        k_block[..32].copy_from_slice(&hashed);
+        let hashed = Zeroizing::new(sha256(key));
+        k_block[..32].copy_from_slice(&hashed[..]);
     } else {
         k_block[..key.len()].copy_from_slice(key);
     }
 
-    let mut inner_input = Vec::with_capacity(64 + data.len());
-    for &b in &k_block {
+    let mut inner_input = Zeroizing::new(Vec::with_capacity(64 + data.len()));
+    for &b in k_block.iter() {
         inner_input.push(b ^ 0x36);
     }
     inner_input.extend_from_slice(data);
-    let inner_hash = sha256(&inner_input);
+    let inner_hash = Zeroizing::new(sha256(&inner_input));
 
-    let mut outer_input = [0u8; 96];
+    let mut outer_input = Zeroizing::new([0u8; 96]);
     for i in 0..64 {
         outer_input[i] = k_block[i] ^ 0x5C;
     }
-    outer_input[64..96].copy_from_slice(&inner_hash);
-    sha256(&outer_input)
+    outer_input[64..96].copy_from_slice(&inner_hash[..]);
+    sha256(&outer_input[..])
 }
 
 /// Constant-time byte slice equality matching `CryptographicOperations.FixedTimeEquals`.
@@ -332,7 +352,7 @@ const SHA512_K: [u64; 80] = [
 
 #[allow(clippy::many_single_char_names)]
 fn sha512_compress(state: &mut [u64; 8], block: &[u8]) {
-    let mut w = [0u64; 80];
+    let mut w = Zeroizing::new([0u64; 80]);
     for (i, slot) in w.iter_mut().take(16).enumerate() {
         let base = i * 8;
         *slot = u64::from_be_bytes([
@@ -388,15 +408,15 @@ fn sha512_compress(state: &mut [u64; 8], block: &[u8]) {
     state[7] = state[7].wrapping_add(h);
 }
 
-fn sha512_family(init: [u64; 8], data: &[u8]) -> [u64; 8] {
-    let mut state = init;
+fn sha512_family(init: [u64; 8], data: &[u8]) -> Zeroizing<[u64; 8]> {
+    let mut state = Zeroizing::new(init);
     let full_blocks = data.len() / 128;
     for b in 0..full_blocks {
         sha512_compress(&mut state, &data[b * 128..(b + 1) * 128]);
     }
 
     let rem = &data[full_blocks * 128..];
-    let mut tail = [0u8; 256];
+    let mut tail = Zeroizing::new([0u8; 256]);
     tail[..rem.len()].copy_from_slice(rem);
     tail[rem.len()] = 0x80;
     let total_len = if rem.len() < 112 { 128 } else { 256 };
@@ -432,52 +452,52 @@ pub fn sha512(data: &[u8]) -> [u8; 64] {
 
 /// Computes an RFC 2104 HMAC-SHA384 message authentication code in pure safe Rust.
 pub fn hmac_sha384(key: &[u8], data: &[u8]) -> [u8; 48] {
-    let mut k_block = [0u8; 128];
+    let mut k_block = Zeroizing::new([0u8; 128]);
     if key.len() > 128 {
-        let hashed = sha384(key);
-        k_block[..48].copy_from_slice(&hashed);
+        let hashed = Zeroizing::new(sha384(key));
+        k_block[..48].copy_from_slice(&hashed[..]);
     } else {
         k_block[..key.len()].copy_from_slice(key);
     }
 
-    let mut inner_input = Vec::with_capacity(128 + data.len());
-    for &b in &k_block {
+    let mut inner_input = Zeroizing::new(Vec::with_capacity(128 + data.len()));
+    for &b in k_block.iter() {
         inner_input.push(b ^ 0x36);
     }
     inner_input.extend_from_slice(data);
-    let inner_hash = sha384(&inner_input);
+    let inner_hash = Zeroizing::new(sha384(&inner_input));
 
-    let mut outer_input = [0u8; 176];
+    let mut outer_input = Zeroizing::new([0u8; 176]);
     for i in 0..128 {
         outer_input[i] = k_block[i] ^ 0x5C;
     }
-    outer_input[128..176].copy_from_slice(&inner_hash);
-    sha384(&outer_input)
+    outer_input[128..176].copy_from_slice(&inner_hash[..]);
+    sha384(&outer_input[..])
 }
 
 /// Computes an RFC 2104 HMAC-SHA512 message authentication code in pure safe Rust.
 pub fn hmac_sha512(key: &[u8], data: &[u8]) -> [u8; 64] {
-    let mut k_block = [0u8; 128];
+    let mut k_block = Zeroizing::new([0u8; 128]);
     if key.len() > 128 {
-        let hashed = sha512(key);
-        k_block[..64].copy_from_slice(&hashed);
+        let hashed = Zeroizing::new(sha512(key));
+        k_block[..64].copy_from_slice(&hashed[..]);
     } else {
         k_block[..key.len()].copy_from_slice(key);
     }
 
-    let mut inner_input = Vec::with_capacity(128 + data.len());
-    for &b in &k_block {
+    let mut inner_input = Zeroizing::new(Vec::with_capacity(128 + data.len()));
+    for &b in k_block.iter() {
         inner_input.push(b ^ 0x36);
     }
     inner_input.extend_from_slice(data);
-    let inner_hash = sha512(&inner_input);
+    let inner_hash = Zeroizing::new(sha512(&inner_input));
 
-    let mut outer_input = [0u8; 192];
+    let mut outer_input = Zeroizing::new([0u8; 192]);
     for i in 0..128 {
         outer_input[i] = k_block[i] ^ 0x5C;
     }
-    outer_input[128..192].copy_from_slice(&inner_hash);
-    sha512(&outer_input)
+    outer_input[128..192].copy_from_slice(&inner_hash[..]);
+    sha512(&outer_input[..])
 }
 
 /// Supported FIPS hash algorithms for PBKDF2 and HKDF key derivation.
@@ -524,6 +544,149 @@ impl CryptoHashKind {
     }
 }
 
+/// Fallible helper reserving a zero-initialized temporary byte buffer strictly within
+/// `max_bytes` using [`Vec::try_reserve_exact`] (`F-12`).
+fn try_alloc_zeroed_bytes(
+    len: usize,
+    max_bytes: usize,
+    op: &str,
+) -> core::result::Result<Vec<u8>, CoreLibOutcome> {
+    if len > max_bytes {
+        return Err(CoreLibOutcome::throw_with_message(
+            BuiltInExceptionKind::OutOfMemoryException,
+            format!("{op}: requested {len} bytes exceeds configured limit ({max_bytes} bytes)."),
+        ));
+    }
+    let mut buf = Vec::new();
+    if buf.try_reserve_exact(len).is_err() {
+        return Err(CoreLibOutcome::throw_with_message(
+            BuiltInExceptionKind::OutOfMemoryException,
+            format!("{op}: failed to reserve {len} bytes."),
+        ));
+    }
+    buf.resize(len, 0u8);
+    Ok(buf)
+}
+
+/// Fallible helper reserving a typed temporary `Vec<T>` strictly within both element-count
+/// and byte-count limits using [`Vec::try_reserve_exact`] (`F-12`).
+fn try_reserve_temp_vec<T>(
+    len: usize,
+    max_elements: usize,
+    max_temp_bytes: usize,
+    op: &str,
+) -> core::result::Result<Vec<T>, CoreLibOutcome> {
+    if len > max_elements {
+        return Err(CoreLibOutcome::throw_with_message(
+            BuiltInExceptionKind::OutOfMemoryException,
+            format!(
+                "{op}: requested {len} elements exceeds configured limit ({max_elements} elements)."
+            ),
+        ));
+    }
+    let Some(byte_len) = len.checked_mul(size_of::<T>()) else {
+        return Err(CoreLibOutcome::throw_with_message(
+            BuiltInExceptionKind::OutOfMemoryException,
+            format!("{op}: requested byte size overflows platform usize."),
+        ));
+    };
+    if byte_len > max_temp_bytes {
+        return Err(CoreLibOutcome::throw_with_message(
+            BuiltInExceptionKind::OutOfMemoryException,
+            format!(
+                "{op}: requested temporary buffer of {byte_len} bytes exceeds configured limit ({max_temp_bytes} bytes)."
+            ),
+        ));
+    }
+    let mut buf = Vec::new();
+    if buf.try_reserve_exact(len).is_err() {
+        return Err(CoreLibOutcome::throw_with_message(
+            BuiltInExceptionKind::OutOfMemoryException,
+            format!("{op}: failed to reserve temporary buffer for {len} elements."),
+        ));
+    }
+    Ok(buf)
+}
+
+/// Validates a cryptographic output byte length against configured limits (`F-12`).
+fn validate_crypto_output_len(
+    ctx: &CoreLibContext<'_>,
+    len: usize,
+    op: &str,
+) -> core::result::Result<(), CoreLibOutcome> {
+    let limits = ctx.resource_limits();
+    let effective_max = limits
+        .max_crypto_output_bytes
+        .min(limits.max_temp_alloc_bytes)
+        .min(limits.max_array_elements);
+    if len > effective_max {
+        return Err(CoreLibOutcome::throw_with_message(
+            BuiltInExceptionKind::OutOfMemoryException,
+            format!(
+                "{op}: requested {len} bytes exceeds configured cryptographic output limit ({effective_max} bytes)."
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Fallible PBKDF2 derivation using [`Vec::try_reserve_exact`] (`F-12`) with
+/// [`Zeroizing`] intermediate and scratch output buffers (`F-18`).
+fn try_pbkdf2(
+    alg: CryptoHashKind,
+    password: &[u8],
+    salt: &[u8],
+    iterations: u32,
+    output_len: usize,
+) -> core::result::Result<Zeroizing<Vec<u8>>, CoreLibOutcome> {
+    if output_len == 0 {
+        return Ok(Zeroizing::new(Vec::new()));
+    }
+    let h_len = alg.hash_len();
+    let block_count = output_len.div_ceil(h_len);
+    let mut out = Zeroizing::new(Vec::new());
+    if out.try_reserve_exact(output_len).is_err() {
+        return Err(CoreLibOutcome::throw_with_message(
+            BuiltInExceptionKind::OutOfMemoryException,
+            format!("PBKDF2: failed to reserve {output_len} output bytes."),
+        ));
+    }
+    let mut salt_block = Zeroizing::new(Vec::new());
+    let Some(salt_cap) = salt.len().checked_add(4) else {
+        return Err(CoreLibOutcome::throw_with_message(
+            BuiltInExceptionKind::OutOfMemoryException,
+            "PBKDF2: salt buffer length overflow.",
+        ));
+    };
+    if salt_block.try_reserve_exact(salt_cap).is_err() {
+        return Err(CoreLibOutcome::throw_with_message(
+            BuiltInExceptionKind::OutOfMemoryException,
+            "PBKDF2: failed to reserve salt scratch buffer.",
+        ));
+    }
+    salt_block.extend_from_slice(salt);
+    salt_block.extend_from_slice(&[0u8; 4]);
+
+    for block_idx in 1..=block_count {
+        #[allow(clippy::cast_possible_truncation)]
+        let be = (block_idx as u32).to_be_bytes();
+        let salt_len = salt.len();
+        salt_block[salt_len..salt_len + 4].copy_from_slice(&be);
+
+        let mut u = Zeroizing::new(alg.hmac(password, &salt_block));
+        let mut t = Zeroizing::new(u.to_vec());
+        for _ in 1..iterations {
+            u = Zeroizing::new(alg.hmac(password, &u));
+            for (ti, &ui) in t.iter_mut().zip(u.iter()) {
+                *ti ^= ui;
+            }
+        }
+        let take = (output_len - out.len()).min(h_len);
+        out.extend_from_slice(&t[..take]);
+    }
+    Ok(out)
+}
+
 /// Derives a key using RFC 2898 PBKDF2-HMAC with `alg` (`SHA256`, `SHA384`, or `SHA512`).
 pub fn pbkdf2(
     alg: CryptoHashKind,
@@ -538,7 +701,7 @@ pub fn pbkdf2(
     let h_len = alg.hash_len();
     let block_count = output_len.div_ceil(h_len);
     let mut out = Vec::with_capacity(output_len);
-    let mut salt_block = Vec::with_capacity(salt.len() + 4);
+    let mut salt_block = Zeroizing::new(Vec::with_capacity(salt.len() + 4));
     salt_block.extend_from_slice(salt);
     salt_block.extend_from_slice(&[0u8; 4]);
 
@@ -548,10 +711,10 @@ pub fn pbkdf2(
         let salt_len = salt.len();
         salt_block[salt_len..salt_len + 4].copy_from_slice(&be);
 
-        let mut u = alg.hmac(password, &salt_block);
-        let mut t = u.clone();
+        let mut u = Zeroizing::new(alg.hmac(password, &salt_block));
+        let mut t = Zeroizing::new(u.to_vec());
         for _ in 1..iterations {
-            u = alg.hmac(password, &u);
+            u = Zeroizing::new(alg.hmac(password, &u));
             for (ti, &ui) in t.iter_mut().zip(u.iter()) {
                 *ti ^= ui;
             }
@@ -590,9 +753,21 @@ pub fn hkdf_expand(
     }
     let info_bytes = info.unwrap_or(&[]);
     let n = output_len.div_ceil(h_len);
-    let mut okm = Vec::with_capacity(output_len);
-    let mut prev: Vec<u8> = Vec::new();
-    let mut buf = Vec::with_capacity(h_len + info_bytes.len() + 1);
+    let mut okm = Vec::new();
+    if okm.try_reserve_exact(output_len).is_err() {
+        return Err(BuiltInExceptionKind::OutOfMemoryException);
+    }
+    let mut prev: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::new());
+    let mut buf: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::new());
+    let Some(buf_cap) = h_len
+        .checked_add(info_bytes.len())
+        .and_then(|v| v.checked_add(1))
+    else {
+        return Err(BuiltInExceptionKind::OutOfMemoryException);
+    };
+    if buf.try_reserve_exact(buf_cap).is_err() {
+        return Err(BuiltInExceptionKind::OutOfMemoryException);
+    }
 
     for i in 1..=n {
         buf.clear();
@@ -600,7 +775,7 @@ pub fn hkdf_expand(
         buf.extend_from_slice(info_bytes);
         #[allow(clippy::cast_possible_truncation)]
         buf.push(i as u8);
-        prev = alg.hmac(prk, &buf);
+        prev = Zeroizing::new(alg.hmac(prk, &buf));
         let take = (output_len - okm.len()).min(h_len);
         okm.extend_from_slice(&prev[..take]);
     }
@@ -620,46 +795,77 @@ pub fn hkdf_derive_key(
     salt: Option<&[u8]>,
     info: Option<&[u8]>,
 ) -> core::result::Result<Vec<u8>, BuiltInExceptionKind> {
-    let prk = hkdf_extract(alg, ikm, salt);
+    let prk = Zeroizing::new(hkdf_extract(alg, ikm, salt));
     hkdf_expand(alg, &prk, output_len, info)
 }
 
 // ============================================================================
-// Pure-Safe Entropy-Seeded SHA-256 CTR Random Bytes & Xoshiro256** / Knuth PRNG
+// Fail-Closed OS CSPRNG (`F-14`) & Separate Non-Cryptographic `System.Random`
 // ============================================================================
 
-static ENTROPY_COUNTER: AtomicU64 = AtomicU64::new(1);
+/// Fills `out` with cryptographically secure random bytes from the shared
+/// operating-system CSPRNG ([`forge_foundation::fill_os_random_bytes`]).
+///
+/// # Errors
+///
+/// Fails closed with a structured [`ForgeError`]
+/// ([`forge_foundation::ERR_OS_ENTROPY_FAILED`]) if the OS CSPRNG fails.
+/// Never falls back to `RandomState`, timestamps, counters, or hashes.
+pub fn fill_secure_random_bytes(out: &mut [u8]) -> Result<()> {
+    fill_secure_random_bytes_with_entropy(out, &OsEntropySource)
+}
 
-fn fill_secure_random_bytes(out: &mut [u8]) {
-    let mut offset = 0usize;
-    while offset < out.len() {
-        let ctr = ENTROPY_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let rs1 = RandomState::new();
-        let rs2 = RandomState::new();
-        let mut h1 = rs1.build_hasher();
-        h1.write_u64(ctr);
-        let mut h2 = rs2.build_hasher();
-        h2.write_u64(ctr.wrapping_mul(0x9E37_79B9_7F4A_7C15));
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0u128, |d| d.as_nanos());
+/// Fills `out` with cryptographically secure random bytes from `entropy`.
+///
+/// # Errors
+///
+/// Fails closed with the structured [`ForgeError`] returned by `entropy`.
+/// An empty slice succeeds immediately without querying the entropy source.
+pub fn fill_secure_random_bytes_with_entropy(
+    out: &mut [u8],
+    entropy: &dyn EntropySource,
+) -> Result<()> {
+    if out.is_empty() {
+        return Ok(());
+    }
+    entropy.fill_bytes(out)
+}
 
-        let mut seed_buf = [0u8; 40];
-        seed_buf[0..8].copy_from_slice(&ctr.to_le_bytes());
-        seed_buf[8..16].copy_from_slice(&h1.finish().to_le_bytes());
-        seed_buf[16..24].copy_from_slice(&h2.finish().to_le_bytes());
-        seed_buf[24..40].copy_from_slice(&nanos.to_le_bytes());
-
-        let block = sha256(&seed_buf);
-        let take = (out.len() - offset).min(32);
-        out[offset..offset + take].copy_from_slice(&block[..take]);
-        offset += take;
+/// Unbiased uniform `i32` in `[from_inclusive, to_exclusive)` drawn exclusively
+/// from `entropy` using rejection sampling (`RandomNumberGenerator.GetInt32`).
+fn rng_get_int32_range(
+    from_inclusive: i32,
+    to_exclusive: i32,
+    entropy: &dyn EntropySource,
+) -> Result<i32> {
+    let span = to_exclusive.wrapping_sub(from_inclusive).cast_unsigned();
+    let range = span - 1;
+    if range == 0 {
+        return Ok(from_inclusive);
+    }
+    let mut mask = range;
+    mask |= mask >> 1;
+    mask |= mask >> 2;
+    mask |= mask >> 4;
+    mask |= mask >> 8;
+    mask |= mask >> 16;
+    loop {
+        let mut raw = Zeroizing::new([0u8; 4]);
+        fill_secure_random_bytes_with_entropy(&mut raw[..], entropy)?;
+        let candidate = u32::from_le_bytes(*raw) & mask;
+        if candidate <= range {
+            return Ok(from_inclusive.wrapping_add(candidate.cast_signed()));
+        }
     }
 }
 
-fn new_unseeded_xoshiro_state() -> [u64; 4] {
-    let mut raw = [0u8; 32];
-    fill_secure_random_bytes(&mut raw);
+/// Non-cryptographic shared `Xoshiro256**` PRNG backing `System.Random.Shared`.
+/// Kept strictly separate from `System.Security.Cryptography.RandomNumberGenerator`.
+static SHARED_RANDOM_STATE: Mutex<Option<[u64; 4]>> = Mutex::new(None);
+
+fn new_unseeded_xoshiro_state(entropy: &dyn EntropySource) -> Result<[u64; 4]> {
+    let mut raw = Zeroizing::new([0u8; 32]);
+    fill_secure_random_bytes_with_entropy(&mut raw[..], entropy)?;
     let mut s = [
         u64::from_le_bytes([
             raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
@@ -677,7 +883,7 @@ fn new_unseeded_xoshiro_state() -> [u64; 4] {
     if s == [0, 0, 0, 0] {
         s[0] = 0x9E37_79B9_7F4A_7C15;
     }
-    s
+    Ok(s)
 }
 
 fn xoshiro_next_u64(s: &mut [u64; 4]) -> u64 {
@@ -755,15 +961,23 @@ fn knuth_internal_sample(seed_array: &mut [i32], inext: &mut usize, inextp: &mut
     ret
 }
 
-fn shared_next_u64() -> u64 {
-    let mut raw = [0u8; 8];
-    fill_secure_random_bytes(&mut raw);
-    u64::from_le_bytes(raw)
+fn shared_next_u64() -> Result<u64> {
+    let mut guard = match SHARED_RANDOM_STATE.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let state = if let Some(s) = guard.as_mut() {
+        s
+    } else {
+        let seeded = new_unseeded_xoshiro_state(&OsEntropySource)?;
+        guard.insert(seeded)
+    };
+    Ok(xoshiro_next_u64(state))
 }
 
-fn random_next_u64(kind: &mut RandomStateKind) -> u64 {
+fn random_next_u64(kind: &mut RandomStateKind) -> Result<u64> {
     match kind {
-        RandomStateKind::Unseeded { state } => xoshiro_next_u64(state),
+        RandomStateKind::Unseeded { state } => Ok(xoshiro_next_u64(state)),
         RandomStateKind::Shared => shared_next_u64(),
         RandomStateKind::Seeded {
             seed_array,
@@ -772,12 +986,12 @@ fn random_next_u64(kind: &mut RandomStateKind) -> u64 {
         } => {
             let hi = u64::from(knuth_internal_sample(seed_array, inext, inextp).cast_unsigned());
             let lo = u64::from(knuth_internal_sample(seed_array, inext, inextp).cast_unsigned());
-            (hi << 33) | (lo << 2) ^ (hi >> 29)
+            Ok((hi << 33) | (lo << 2) ^ (hi >> 29))
         }
     }
 }
 
-fn random_next_double(kind: &mut RandomStateKind) -> f64 {
+fn random_next_double(kind: &mut RandomStateKind) -> Result<f64> {
     match kind {
         RandomStateKind::Seeded {
             seed_array,
@@ -785,53 +999,59 @@ fn random_next_double(kind: &mut RandomStateKind) -> f64 {
             inextp,
         } => {
             let s = knuth_internal_sample(seed_array, inext, inextp);
-            f64::from(s) * (1.0 / f64::from(i32::MAX))
+            Ok(f64::from(s) * (1.0 / f64::from(i32::MAX)))
         }
         RandomStateKind::Unseeded { .. } | RandomStateKind::Shared => {
             // 53-bit uniform double in [0.0, 1.0) matching .NET XoshiroImpl.
             #[allow(clippy::cast_precision_loss)]
-            let bits = (random_next_u64(kind) >> 11) as f64;
-            bits * (1.0 / 9_007_199_254_740_992.0_f64)
+            let bits = (random_next_u64(kind)? >> 11) as f64;
+            Ok(bits * (1.0 / 9_007_199_254_740_992.0_f64))
         }
     }
 }
 
-fn random_next_i32(kind: &mut RandomStateKind) -> i32 {
+fn random_next_i32(kind: &mut RandomStateKind) -> Result<i32> {
     match kind {
         RandomStateKind::Seeded {
             seed_array,
             inext,
             inextp,
-        } => knuth_internal_sample(seed_array, inext, inextp),
+        } => Ok(knuth_internal_sample(seed_array, inext, inextp)),
         RandomStateKind::Unseeded { .. } | RandomStateKind::Shared => loop {
             #[allow(clippy::cast_possible_truncation)]
-            let v = ((random_next_u64(kind) >> 33) as u32).cast_signed();
+            let v = ((random_next_u64(kind)? >> 33) as u32).cast_signed();
             if v < i32::MAX {
-                return v;
+                return Ok(v);
             }
         },
     }
 }
 
 #[allow(clippy::cast_possible_truncation)]
-fn random_next_i32_max(kind: &mut RandomStateKind, max_value: i32) -> i32 {
+fn random_next_i32_max(kind: &mut RandomStateKind, max_value: i32) -> Result<i32> {
     if max_value <= 1 {
-        return 0;
+        return Ok(0);
     }
     match kind {
-        RandomStateKind::Seeded { .. } => (random_next_double(kind) * f64::from(max_value)) as i32,
+        RandomStateKind::Seeded { .. } => {
+            Ok((random_next_double(kind)? * f64::from(max_value)) as i32)
+        }
         RandomStateKind::Unseeded { .. } | RandomStateKind::Shared => {
             let max_u64 = max_value.cast_unsigned();
-            let v = (random_next_u64(kind) % u64::from(max_u64)) as u32;
-            v.cast_signed()
+            let v = (random_next_u64(kind)? % u64::from(max_u64)) as u32;
+            Ok(v.cast_signed())
         }
     }
 }
 
 #[allow(clippy::cast_possible_truncation)]
-fn random_next_i32_range(kind: &mut RandomStateKind, min_value: i32, max_value: i32) -> i32 {
+fn random_next_i32_range(
+    kind: &mut RandomStateKind,
+    min_value: i32,
+    max_value: i32,
+) -> Result<i32> {
     if min_value == max_value {
-        return min_value;
+        return Ok(min_value);
     }
     let range = i64::from(max_value) - i64::from(min_value);
     match kind {
@@ -845,7 +1065,7 @@ fn random_next_i32_range(kind: &mut RandomStateKind, min_value: i32, max_value: 
                 let d = f64::from(s) * (1.0 / f64::from(i32::MAX));
                 #[allow(clippy::cast_precision_loss)]
                 let off = (d * (range as f64)) as i32;
-                min_value.wrapping_add(off)
+                Ok(min_value.wrapping_add(off))
             } else {
                 let mut r = knuth_internal_sample(seed_array, inext, inextp);
                 let neg = (knuth_internal_sample(seed_array, inext, inextp) & 1) == 0;
@@ -857,18 +1077,18 @@ fn random_next_i32_range(kind: &mut RandomStateKind, min_value: i32, max_value: 
                 d /= 2.0 * f64::from(i32::MAX - 1);
                 #[allow(clippy::cast_precision_loss)]
                 let val = (d * (range as f64)) as i64 + i64::from(min_value);
-                val as i32
+                Ok(val as i32)
             }
         }
         RandomStateKind::Unseeded { .. } | RandomStateKind::Shared => {
             let span = range.cast_unsigned();
-            let off = (random_next_u64(kind) % span).cast_signed();
-            (i64::from(min_value) + off) as i32
+            let off = (random_next_u64(kind)? % span).cast_signed();
+            Ok((i64::from(min_value) + off) as i32)
         }
     }
 }
 
-fn random_fill_bytes(kind: &mut RandomStateKind, buf: &mut [u8]) {
+fn random_fill_bytes(kind: &mut RandomStateKind, buf: &mut [u8]) -> Result<()> {
     match kind {
         RandomStateKind::Seeded {
             seed_array,
@@ -882,6 +1102,7 @@ fn random_fill_bytes(kind: &mut RandomStateKind, buf: &mut [u8]) {
                         as u8;
                 }
             }
+            Ok(())
         }
         RandomStateKind::Unseeded { state } => {
             let mut i = 0usize;
@@ -891,8 +1112,18 @@ fn random_fill_bytes(kind: &mut RandomStateKind, buf: &mut [u8]) {
                 buf[i..i + take].copy_from_slice(&word[..take]);
                 i += take;
             }
+            Ok(())
         }
-        RandomStateKind::Shared => fill_secure_random_bytes(buf),
+        RandomStateKind::Shared => {
+            let mut i = 0usize;
+            while i < buf.len() {
+                let word = shared_next_u64()?.to_le_bytes();
+                let take = (buf.len() - i).min(8);
+                buf[i..i + take].copy_from_slice(&word[..take]);
+                i += take;
+            }
+            Ok(())
+        }
     }
 }
 
@@ -1029,10 +1260,10 @@ pub(crate) fn dispatch_hmac_sha256_ctor(
     let roots = collect_roots(None, args);
     match sig.params.as_slice() {
         [] => {
-            let mut key = vec![0u8; 64];
-            fill_secure_random_bytes(&mut key);
+            let mut key = Zeroizing::new(vec![0u8; 64]);
+            fill_secure_random_bytes_with_entropy(&mut key, ctx.entropy_source())?;
             ctx.maybe_gc(&roots)?;
-            let h = ctx.heap.alloc_hmac_sha256(key)?;
+            let h = ctx.heap.alloc_hmac_sha256(key.to_vec())?;
             Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(h))))
         }
         [ElementType::SzArray(_)] => {
@@ -1081,7 +1312,7 @@ pub(crate) fn dispatch_hmac_sha256_static(
                     "Value cannot be null. (Parameter 'source')",
                 ));
             };
-            let key = read_byte_array(ctx, key_ref)?;
+            let key = Zeroizing::new(read_byte_array(ctx, key_ref)?);
             let src = read_byte_array(ctx, src_ref)?;
             let mac = hmac_sha256(&key, &src);
             let out_ref = alloc_byte_array(ctx, &mac, &roots)?;
@@ -1096,7 +1327,7 @@ pub(crate) fn dispatch_hmac_sha256_static(
                 ElementType::GenericInst { .. },
             ],
         ) => {
-            let key = read_span_bytes(ctx, require_arg(args, 0)?)?;
+            let key = Zeroizing::new(read_span_bytes(ctx, require_arg(args, 0)?)?);
             let src = read_span_bytes(ctx, require_arg(args, 1)?)?;
             let mac = hmac_sha256(&key, &src);
             let out_ref = alloc_byte_array(ctx, &mac, &roots)?;
@@ -1311,9 +1542,7 @@ pub(crate) fn dispose_crypto_object(ctx: &mut CoreLibContext<'_>, obj_ref: GcRef
         HeapObject::HmacSha256 { key, disposed }
         | HeapObject::HmacSha384 { key, disposed }
         | HeapObject::HmacSha512 { key, disposed } => {
-            for b in key.iter_mut() {
-                *b = 0;
-            }
+            key.zeroize();
             *disposed = true;
         }
         _ => {}
@@ -1426,10 +1655,10 @@ pub(crate) fn dispatch_hmac_sha384_ctor(
     let roots = collect_roots(None, args);
     match sig.params.as_slice() {
         [] => {
-            let mut key = vec![0u8; 128];
-            fill_secure_random_bytes(&mut key);
+            let mut key = Zeroizing::new(vec![0u8; 128]);
+            fill_secure_random_bytes_with_entropy(&mut key, ctx.entropy_source())?;
             ctx.maybe_gc(&roots)?;
-            let h = ctx.heap.alloc_hmac_sha384(key)?;
+            let h = ctx.heap.alloc_hmac_sha384(key.to_vec())?;
             Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(h))))
         }
         [ElementType::SzArray(_)] => {
@@ -1476,7 +1705,7 @@ pub(crate) fn dispatch_hmac_sha384_static(
                     "Value cannot be null. (Parameter 'source')",
                 ));
             };
-            let key = read_byte_array(ctx, key_ref)?;
+            let key = Zeroizing::new(read_byte_array(ctx, key_ref)?);
             let src = read_byte_array(ctx, src_ref)?;
             let mac = hmac_sha384(&key, &src);
             let out_ref = alloc_byte_array(ctx, &mac, &roots)?;
@@ -1491,7 +1720,7 @@ pub(crate) fn dispatch_hmac_sha384_static(
                 ElementType::GenericInst { .. },
             ],
         ) => {
-            let key = read_span_bytes(ctx, require_arg(args, 0)?)?;
+            let key = Zeroizing::new(read_span_bytes(ctx, require_arg(args, 0)?)?);
             let src = read_span_bytes(ctx, require_arg(args, 1)?)?;
             let mac = hmac_sha384(&key, &src);
             let out_ref = alloc_byte_array(ctx, &mac, &roots)?;
@@ -1511,10 +1740,10 @@ pub(crate) fn dispatch_hmac_sha512_ctor(
     let roots = collect_roots(None, args);
     match sig.params.as_slice() {
         [] => {
-            let mut key = vec![0u8; 128];
-            fill_secure_random_bytes(&mut key);
+            let mut key = Zeroizing::new(vec![0u8; 128]);
+            fill_secure_random_bytes_with_entropy(&mut key, ctx.entropy_source())?;
             ctx.maybe_gc(&roots)?;
-            let h = ctx.heap.alloc_hmac_sha512(key)?;
+            let h = ctx.heap.alloc_hmac_sha512(key.to_vec())?;
             Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(h))))
         }
         [ElementType::SzArray(_)] => {
@@ -1561,7 +1790,7 @@ pub(crate) fn dispatch_hmac_sha512_static(
                     "Value cannot be null. (Parameter 'source')",
                 ));
             };
-            let key = read_byte_array(ctx, key_ref)?;
+            let key = Zeroizing::new(read_byte_array(ctx, key_ref)?);
             let src = read_byte_array(ctx, src_ref)?;
             let mac = hmac_sha512(&key, &src);
             let out_ref = alloc_byte_array(ctx, &mac, &roots)?;
@@ -1576,7 +1805,7 @@ pub(crate) fn dispatch_hmac_sha512_static(
                 ElementType::GenericInst { .. },
             ],
         ) => {
-            let key = read_span_bytes(ctx, require_arg(args, 0)?)?;
+            let key = Zeroizing::new(read_span_bytes(ctx, require_arg(args, 0)?)?);
             let src = read_span_bytes(ctx, require_arg(args, 1)?)?;
             let mac = hmac_sha512(&key, &src);
             let out_ref = alloc_byte_array(ctx, &mac, &roots)?;
@@ -1876,19 +2105,22 @@ pub(crate) fn dispatch_rfc2898_static(
                     "Non-negative number required. (Parameter 'outputLength')",
                 ));
             }
+            let out_len = usize::try_from(output_len).unwrap_or(0);
+            if let Err(outcome) =
+                validate_crypto_output_len(ctx, out_len, "Rfc2898DeriveBytes.Pbkdf2")
+            {
+                return Ok(outcome);
+            }
             let alg = match resolve_crypto_hash_arg(ctx, alg_val)? {
                 Ok(a) => a,
                 Err(outcome) => return Ok(outcome),
             };
-            let pw = read_byte_array(ctx, pw_ref)?;
+            let pw = Zeroizing::new(read_byte_array(ctx, pw_ref)?);
             let salt = read_byte_array(ctx, salt_ref)?;
-            let derived = pbkdf2(
-                alg,
-                &pw,
-                &salt,
-                iterations.cast_unsigned(),
-                usize::try_from(output_len).unwrap_or(0),
-            );
+            let derived = match try_pbkdf2(alg, &pw, &salt, iterations.cast_unsigned(), out_len) {
+                Ok(buf) => buf,
+                Err(outcome) => return Ok(outcome),
+            };
             let out_ref = alloc_byte_array(ctx, &derived, &roots)?;
             Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
                 out_ref,
@@ -1929,19 +2161,22 @@ pub(crate) fn dispatch_rfc2898_static(
                     "Non-negative number required. (Parameter 'outputLength')",
                 ));
             }
+            let out_len = usize::try_from(output_len).unwrap_or(0);
+            if let Err(outcome) =
+                validate_crypto_output_len(ctx, out_len, "Rfc2898DeriveBytes.Pbkdf2")
+            {
+                return Ok(outcome);
+            }
             let alg = match resolve_crypto_hash_arg(ctx, alg_val)? {
                 Ok(a) => a,
                 Err(outcome) => return Ok(outcome),
             };
-            let pw = ctx.heap.get_string(pw_ref)?.as_bytes().to_vec();
+            let pw = Zeroizing::new(ctx.heap.get_string(pw_ref)?.as_bytes().to_vec());
             let salt = read_byte_array(ctx, salt_ref)?;
-            let derived = pbkdf2(
-                alg,
-                &pw,
-                &salt,
-                iterations.cast_unsigned(),
-                usize::try_from(output_len).unwrap_or(0),
-            );
+            let derived = match try_pbkdf2(alg, &pw, &salt, iterations.cast_unsigned(), out_len) {
+                Ok(buf) => buf,
+                Err(outcome) => return Ok(outcome),
+            };
             let out_ref = alloc_byte_array(ctx, &derived, &roots)?;
             Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
                 out_ref,
@@ -1963,32 +2198,37 @@ pub(crate) fn dispatch_rfc2898_static(
             let alg_val = require_arg(args, 3)?;
             let output_len = require_arg(args, 4)?.expect_i32("Pbkdf2 outputLength")?;
             if iterations <= 0 {
-                return Ok(CoreLibOutcome::throw(
+                return Ok(CoreLibOutcome::throw_with_message(
                     BuiltInExceptionKind::ArgumentOutOfRangeException,
+                    "Positive number required. (Parameter 'iterations')",
                 ));
             }
             if output_len < 0 {
-                return Ok(CoreLibOutcome::throw(
+                return Ok(CoreLibOutcome::throw_with_message(
                     BuiltInExceptionKind::ArgumentOutOfRangeException,
+                    "Non-negative number required. (Parameter 'outputLength')",
                 ));
+            }
+            let out_len = usize::try_from(output_len).unwrap_or(0);
+            if let Err(outcome) =
+                validate_crypto_output_len(ctx, out_len, "Rfc2898DeriveBytes.Pbkdf2")
+            {
+                return Ok(outcome);
             }
             let alg = match resolve_crypto_hash_arg(ctx, alg_val)? {
                 Ok(a) => a,
                 Err(outcome) => return Ok(outcome),
             };
-            let pw = if pw_ta.first() == Some(&ElementType::Char) {
+            let pw = Zeroizing::new(if pw_ta.first() == Some(&ElementType::Char) {
                 read_span_chars_utf8(ctx, pw_arg)?
             } else {
                 read_span_bytes(ctx, pw_arg)?
-            };
+            });
             let salt = read_span_bytes(ctx, salt_arg)?;
-            let derived = pbkdf2(
-                alg,
-                &pw,
-                &salt,
-                iterations.cast_unsigned(),
-                usize::try_from(output_len).unwrap_or(0),
-            );
+            let derived = match try_pbkdf2(alg, &pw, &salt, iterations.cast_unsigned(), out_len) {
+                Ok(buf) => buf,
+                Err(outcome) => return Ok(outcome),
+            };
             let out_ref = alloc_byte_array(ctx, &derived, &roots)?;
             Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
                 out_ref,
@@ -2018,14 +2258,22 @@ pub(crate) fn dispatch_rfc2898_static(
                 Ok(a) => a,
                 Err(outcome) => return Ok(outcome),
             };
-            let pw = if pw_ta.first() == Some(&ElementType::Char) {
+            let pw = Zeroizing::new(if pw_ta.first() == Some(&ElementType::Char) {
                 read_span_chars_utf8(ctx, pw_arg)?
             } else {
                 read_span_bytes(ctx, pw_arg)?
-            };
+            });
             let salt = read_span_bytes(ctx, salt_arg)?;
             let dest_len = span_length(ctx, dest_arg)?;
-            let derived = pbkdf2(alg, &pw, &salt, iterations.cast_unsigned(), dest_len);
+            if let Err(outcome) =
+                validate_crypto_output_len(ctx, dest_len, "Rfc2898DeriveBytes.Pbkdf2")
+            {
+                return Ok(outcome);
+            }
+            let derived = match try_pbkdf2(alg, &pw, &salt, iterations.cast_unsigned(), dest_len) {
+                Ok(buf) => buf,
+                Err(outcome) => return Ok(outcome),
+            };
             write_span_bytes(ctx, dest_arg, &derived)?;
             Ok(CoreLibOutcome::Returned(None))
         }
@@ -2061,7 +2309,7 @@ pub(crate) fn dispatch_hkdf_static(
                     "Value cannot be null. (Parameter 'ikm')",
                 ));
             };
-            let ikm = read_byte_array(ctx, ikm_ref)?;
+            let ikm = Zeroizing::new(read_byte_array(ctx, ikm_ref)?);
             let salt = match require_arg(args, 2)? {
                 CoreValue::Null => None,
                 CoreValue::ObjectRef(salt_ref) => Some(read_byte_array(ctx, salt_ref)?),
@@ -2072,7 +2320,7 @@ pub(crate) fn dispatch_hkdf_static(
                     ));
                 }
             };
-            let prk = hkdf_extract(alg, &ikm, salt.as_deref());
+            let prk = Zeroizing::new(hkdf_extract(alg, &ikm, salt.as_deref()));
             let out_ref = alloc_byte_array(ctx, &prk, &roots)?;
             Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
                 out_ref,
@@ -2092,7 +2340,7 @@ pub(crate) fn dispatch_hkdf_static(
                 Ok(a) => a,
                 Err(outcome) => return Ok(outcome),
             };
-            let ikm = read_span_bytes(ctx, require_arg(args, 1)?)?;
+            let ikm = Zeroizing::new(read_span_bytes(ctx, require_arg(args, 1)?)?);
             let salt = read_span_bytes(ctx, require_arg(args, 2)?)?;
             let dest_arg = require_arg(args, 3)?;
             let dest_len = span_length(ctx, dest_arg)?;
@@ -2101,7 +2349,7 @@ pub(crate) fn dispatch_hkdf_static(
                     BuiltInExceptionKind::ArgumentException,
                 ));
             }
-            let prk = hkdf_extract(alg, &ikm, Some(&salt));
+            let prk = Zeroizing::new(hkdf_extract(alg, &ikm, Some(&salt)));
             write_span_bytes(ctx, dest_arg, &prk)?;
             #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
             Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(
@@ -2134,7 +2382,11 @@ pub(crate) fn dispatch_hkdf_static(
                     BuiltInExceptionKind::ArgumentOutOfRangeException,
                 ));
             }
-            let prk = read_byte_array(ctx, prk_ref)?;
+            let out_len = usize::try_from(output_len).unwrap_or(0);
+            if let Err(outcome) = validate_crypto_output_len(ctx, out_len, "HKDF.Expand") {
+                return Ok(outcome);
+            }
+            let prk = Zeroizing::new(read_byte_array(ctx, prk_ref)?);
             let info = match require_arg(args, 3)? {
                 CoreValue::Null => None,
                 CoreValue::ObjectRef(info_ref) => Some(read_byte_array(ctx, info_ref)?),
@@ -2145,13 +2397,9 @@ pub(crate) fn dispatch_hkdf_static(
                     ));
                 }
             };
-            match hkdf_expand(
-                alg,
-                &prk,
-                usize::try_from(output_len).unwrap_or(0),
-                info.as_deref(),
-            ) {
+            match hkdf_expand(alg, &prk, out_len, info.as_deref()) {
                 Ok(okm) => {
+                    let okm = Zeroizing::new(okm);
                     let out_ref = alloc_byte_array(ctx, &okm, &roots)?;
                     Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
                         out_ref,
@@ -2174,12 +2422,16 @@ pub(crate) fn dispatch_hkdf_static(
                 Ok(a) => a,
                 Err(outcome) => return Ok(outcome),
             };
-            let prk = read_span_bytes(ctx, require_arg(args, 1)?)?;
+            let prk = Zeroizing::new(read_span_bytes(ctx, require_arg(args, 1)?)?);
             let out_arg = require_arg(args, 2)?;
             let out_len = span_length(ctx, out_arg)?;
+            if let Err(outcome) = validate_crypto_output_len(ctx, out_len, "HKDF.Expand") {
+                return Ok(outcome);
+            }
             let info = read_span_bytes(ctx, require_arg(args, 3)?)?;
             match hkdf_expand(alg, &prk, out_len, Some(&info)) {
                 Ok(okm) => {
+                    let okm = Zeroizing::new(okm);
                     write_span_bytes(ctx, out_arg, &okm)?;
                     Ok(CoreLibOutcome::Returned(None))
                 }
@@ -2213,7 +2465,11 @@ pub(crate) fn dispatch_hkdf_static(
                     BuiltInExceptionKind::ArgumentOutOfRangeException,
                 ));
             }
-            let ikm = read_byte_array(ctx, ikm_ref)?;
+            let out_len = usize::try_from(output_len).unwrap_or(0);
+            if let Err(outcome) = validate_crypto_output_len(ctx, out_len, "HKDF.DeriveKey") {
+                return Ok(outcome);
+            }
+            let ikm = Zeroizing::new(read_byte_array(ctx, ikm_ref)?);
             let salt = match require_arg(args, 3)? {
                 CoreValue::Null => None,
                 CoreValue::ObjectRef(r) => Some(read_byte_array(ctx, r)?),
@@ -2234,14 +2490,9 @@ pub(crate) fn dispatch_hkdf_static(
                     ));
                 }
             };
-            match hkdf_derive_key(
-                alg,
-                &ikm,
-                usize::try_from(output_len).unwrap_or(0),
-                salt.as_deref(),
-                info.as_deref(),
-            ) {
+            match hkdf_derive_key(alg, &ikm, out_len, salt.as_deref(), info.as_deref()) {
                 Ok(okm) => {
+                    let okm = Zeroizing::new(okm);
                     let out_ref = alloc_byte_array(ctx, &okm, &roots)?;
                     Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
                         out_ref,
@@ -2265,13 +2516,17 @@ pub(crate) fn dispatch_hkdf_static(
                 Ok(a) => a,
                 Err(outcome) => return Ok(outcome),
             };
-            let ikm = read_span_bytes(ctx, require_arg(args, 1)?)?;
+            let ikm = Zeroizing::new(read_span_bytes(ctx, require_arg(args, 1)?)?);
             let out_arg = require_arg(args, 2)?;
             let out_len = span_length(ctx, out_arg)?;
+            if let Err(outcome) = validate_crypto_output_len(ctx, out_len, "HKDF.DeriveKey") {
+                return Ok(outcome);
+            }
             let salt = read_span_bytes(ctx, require_arg(args, 3)?)?;
             let info = read_span_bytes(ctx, require_arg(args, 4)?)?;
             match hkdf_derive_key(alg, &ikm, out_len, Some(&salt), Some(&info)) {
                 Ok(okm) => {
+                    let okm = Zeroizing::new(okm);
                     write_span_bytes(ctx, out_arg, &okm)?;
                     Ok(CoreLibOutcome::Returned(None))
                 }
@@ -2322,8 +2577,18 @@ pub(crate) fn dispatch_rng_static(
                     BuiltInExceptionKind::ArgumentOutOfRangeException,
                 ));
             };
-            let mut bytes = vec![0u8; len];
-            fill_secure_random_bytes(&mut bytes);
+            let limits = ctx.resource_limits();
+            let max_bytes = limits
+                .max_crypto_output_bytes
+                .min(limits.max_temp_alloc_bytes)
+                .min(limits.max_array_elements);
+            let mut bytes = Zeroizing::new(
+                match try_alloc_zeroed_bytes(len, max_bytes, "RandomNumberGenerator.GetBytes") {
+                    Ok(buf) => buf,
+                    Err(outcome) => return Ok(outcome),
+                },
+            );
+            fill_secure_random_bytes_with_entropy(&mut bytes, ctx.entropy_source())?;
             let arr_ref = alloc_byte_array(ctx, &bytes, &roots)?;
             Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
                 arr_ref,
@@ -2332,10 +2597,45 @@ pub(crate) fn dispatch_rng_static(
         ("Fill", [ElementType::GenericInst { .. }]) => {
             let span_arg = require_arg(args, 0)?;
             let len = span_length(ctx, span_arg)?;
-            let mut bytes = vec![0u8; len];
-            fill_secure_random_bytes(&mut bytes);
+            let limits = ctx.resource_limits();
+            let max_bytes = limits
+                .max_crypto_output_bytes
+                .min(limits.max_temp_alloc_bytes);
+            let mut bytes = Zeroizing::new(
+                match try_alloc_zeroed_bytes(len, max_bytes, "RandomNumberGenerator.Fill") {
+                    Ok(buf) => buf,
+                    Err(outcome) => return Ok(outcome),
+                },
+            );
+            fill_secure_random_bytes_with_entropy(&mut bytes, ctx.entropy_source())?;
             write_span_bytes(ctx, span_arg, &bytes)?;
             Ok(CoreLibOutcome::Returned(None))
+        }
+        ("GetInt32", [ElementType::I4]) => {
+            let to_exclusive =
+                require_arg(args, 0)?.expect_i32("RandomNumberGenerator.GetInt32(int)")?;
+            if to_exclusive <= 0 {
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::ArgumentOutOfRangeException,
+                    "Positive number required. (Parameter 'toExclusive')",
+                ));
+            }
+            let value = rng_get_int32_range(0, to_exclusive, ctx.entropy_source())?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(value))))
+        }
+        ("GetInt32", [ElementType::I4, ElementType::I4]) => {
+            let from_inclusive =
+                require_arg(args, 0)?.expect_i32("RandomNumberGenerator.GetInt32(int, int)")?;
+            let to_exclusive =
+                require_arg(args, 1)?.expect_i32("RandomNumberGenerator.GetInt32(int, int)")?;
+            if from_inclusive >= to_exclusive {
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::ArgumentException,
+                    "Range of random number does not contain at least one possibility.",
+                ));
+            }
+            let value = rng_get_int32_range(from_inclusive, to_exclusive, ctx.entropy_source())?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(value))))
         }
         ("Create", []) => {
             ctx.maybe_gc(&roots)?;
@@ -2346,6 +2646,7 @@ pub(crate) fn dispatch_rng_static(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) fn dispatch_rng_instance(
     ctx: &mut CoreLibContext<'_>,
     method_name: &str,
@@ -2386,8 +2687,17 @@ pub(crate) fn dispatch_rng_instance(
                 ));
             };
             let (_, len) = ctx.heap.array_info(arr_ref)?;
-            let mut bytes = vec![0u8; len];
-            fill_secure_random_bytes(&mut bytes);
+            let limits = ctx.resource_limits();
+            let max_bytes = limits
+                .max_crypto_output_bytes
+                .min(limits.max_temp_alloc_bytes);
+            let mut bytes = Zeroizing::new(
+                match try_alloc_zeroed_bytes(len, max_bytes, "RandomNumberGenerator.GetBytes") {
+                    Ok(buf) => buf,
+                    Err(outcome) => return Ok(outcome),
+                },
+            );
+            fill_secure_random_bytes_with_entropy(&mut bytes, ctx.entropy_source())?;
             for (i, &b) in bytes.iter().enumerate() {
                 ctx.heap
                     .set_array_element(arr_ref, i, ManagedValue::I32(i32::from(b)))?;
@@ -2420,8 +2730,17 @@ pub(crate) fn dispatch_rng_instance(
                     BuiltInExceptionKind::ArgumentException,
                 ));
             }
-            let mut bytes = vec![0u8; cnt];
-            fill_secure_random_bytes(&mut bytes);
+            let limits = ctx.resource_limits();
+            let max_bytes = limits
+                .max_crypto_output_bytes
+                .min(limits.max_temp_alloc_bytes);
+            let mut bytes = Zeroizing::new(
+                match try_alloc_zeroed_bytes(cnt, max_bytes, "RandomNumberGenerator.GetBytes") {
+                    Ok(buf) => buf,
+                    Err(outcome) => return Ok(outcome),
+                },
+            );
+            fill_secure_random_bytes_with_entropy(&mut bytes, ctx.entropy_source())?;
             for (i, &b) in bytes.iter().enumerate() {
                 ctx.heap
                     .set_array_element(arr_ref, off + i, ManagedValue::I32(i32::from(b)))?;
@@ -2431,8 +2750,17 @@ pub(crate) fn dispatch_rng_instance(
         ("GetBytes", [ElementType::GenericInst { .. }]) => {
             let span_arg = require_arg(args, 0)?;
             let len = span_length(ctx, span_arg)?;
-            let mut bytes = vec![0u8; len];
-            fill_secure_random_bytes(&mut bytes);
+            let limits = ctx.resource_limits();
+            let max_bytes = limits
+                .max_crypto_output_bytes
+                .min(limits.max_temp_alloc_bytes);
+            let mut bytes = Zeroizing::new(
+                match try_alloc_zeroed_bytes(len, max_bytes, "RandomNumberGenerator.GetBytes") {
+                    Ok(buf) => buf,
+                    Err(outcome) => return Ok(outcome),
+                },
+            );
+            fill_secure_random_bytes_with_entropy(&mut bytes, ctx.entropy_source())?;
             write_span_bytes(ctx, span_arg, &bytes)?;
             Ok(CoreLibOutcome::Returned(None))
         }
@@ -2448,10 +2776,9 @@ pub(crate) fn dispatch_random_ctor(
     let roots = collect_roots(None, args);
     match sig.params.as_slice() {
         [] => {
+            let state = new_unseeded_xoshiro_state(ctx.entropy_source())?;
             ctx.maybe_gc(&roots)?;
-            let r = ctx.heap.alloc_random(RandomStateKind::Unseeded {
-                state: new_unseeded_xoshiro_state(),
-            })?;
+            let r = ctx.heap.alloc_random(RandomStateKind::Unseeded { state })?;
             Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(r))))
         }
         [ElementType::I4] => {
@@ -2503,7 +2830,7 @@ pub(crate) fn dispatch_random_instance(
     match (method_name, sig.params.as_slice()) {
         ("Next", []) => match ctx.heap.get_mut(rand_ref)? {
             HeapObject::Random { kind } => {
-                let v = random_next_i32(kind);
+                let v = random_next_i32(kind)?;
                 Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(v))))
             }
             other => Err(ForgeError::runtime(
@@ -2520,7 +2847,7 @@ pub(crate) fn dispatch_random_instance(
             }
             match ctx.heap.get_mut(rand_ref)? {
                 HeapObject::Random { kind } => {
-                    let v = random_next_i32_max(kind, max_val);
+                    let v = random_next_i32_max(kind, max_val)?;
                     Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(v))))
                 }
                 other => Err(ForgeError::runtime(
@@ -2539,7 +2866,7 @@ pub(crate) fn dispatch_random_instance(
             }
             match ctx.heap.get_mut(rand_ref)? {
                 HeapObject::Random { kind } => {
-                    let v = random_next_i32_range(kind, min_val, max_val);
+                    let v = random_next_i32_range(kind, min_val, max_val)?;
                     Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(v))))
                 }
                 other => Err(ForgeError::runtime(
@@ -2550,7 +2877,7 @@ pub(crate) fn dispatch_random_instance(
         }
         ("NextDouble", []) => match ctx.heap.get_mut(rand_ref)? {
             HeapObject::Random { kind } => {
-                let v = random_next_double(kind);
+                let v = random_next_double(kind)?;
                 Ok(CoreLibOutcome::Returned(Some(CoreValue::from_f64(v))))
             }
             other => Err(ForgeError::runtime(
@@ -2561,7 +2888,7 @@ pub(crate) fn dispatch_random_instance(
         ("NextSingle", []) => match ctx.heap.get_mut(rand_ref)? {
             HeapObject::Random { kind } => {
                 #[allow(clippy::cast_possible_truncation)]
-                let v = random_next_double(kind) as f32;
+                let v = random_next_double(kind)? as f32;
                 Ok(CoreLibOutcome::Returned(Some(CoreValue::from_f32(v))))
             }
             other => Err(ForgeError::runtime(
@@ -2578,9 +2905,17 @@ pub(crate) fn dispatch_random_instance(
                 ));
             };
             let (_, len) = ctx.heap.array_info(arr_ref)?;
-            let mut bytes = vec![0u8; len];
+            let limits = ctx.resource_limits();
+            let mut bytes = match try_alloc_zeroed_bytes(
+                len,
+                limits.max_temp_alloc_bytes,
+                "Random.NextBytes",
+            ) {
+                Ok(buf) => buf,
+                Err(outcome) => return Ok(outcome),
+            };
             match ctx.heap.get_mut(rand_ref)? {
-                HeapObject::Random { kind } => random_fill_bytes(kind, &mut bytes),
+                HeapObject::Random { kind } => random_fill_bytes(kind, &mut bytes)?,
                 other => {
                     return Err(ForgeError::runtime(
                         506,
@@ -2597,9 +2932,17 @@ pub(crate) fn dispatch_random_instance(
         ("NextBytes", [ElementType::GenericInst { .. }]) => {
             let span_arg = require_arg(args, 0)?;
             let len = span_length(ctx, span_arg)?;
-            let mut bytes = vec![0u8; len];
+            let limits = ctx.resource_limits();
+            let mut bytes = match try_alloc_zeroed_bytes(
+                len,
+                limits.max_temp_alloc_bytes,
+                "Random.NextBytes",
+            ) {
+                Ok(buf) => buf,
+                Err(outcome) => return Ok(outcome),
+            };
             match ctx.heap.get_mut(rand_ref)? {
-                HeapObject::Random { kind } => random_fill_bytes(kind, &mut bytes),
+                HeapObject::Random { kind } => random_fill_bytes(kind, &mut bytes)?,
                 other => {
                     return Err(ForgeError::runtime(
                         506,
@@ -2713,7 +3056,7 @@ pub fn dispatch_random_generic_instance(
             for i in 0..(len - 1) {
                 let i_i32 = i32::try_from(i).unwrap_or(0);
                 let j_i32 = match ctx.heap.get_mut(rand_ref)? {
-                    HeapObject::Random { kind } => random_next_i32_range(kind, i_i32, len_i32),
+                    HeapObject::Random { kind } => random_next_i32_range(kind, i_i32, len_i32)?,
                     other => {
                         return Err(ForgeError::runtime(
                             506,
@@ -2758,7 +3101,7 @@ pub fn dispatch_random_generic_instance(
             for i in 0..(len - 1) {
                 let i_i32 = i32::try_from(i).unwrap_or(0);
                 let j_i32 = match ctx.heap.get_mut(rand_ref)? {
-                    HeapObject::Random { kind } => random_next_i32_range(kind, i_i32, len_i32),
+                    HeapObject::Random { kind } => random_next_i32_range(kind, i_i32, len_i32)?,
                     other => {
                         return Err(ForgeError::runtime(
                             506,
@@ -2806,15 +3149,32 @@ pub fn dispatch_random_generic_instance(
             let choice_len_i32 = i32::try_from(choice_len).map_err(|_| {
                 ForgeError::runtime(541, "Random.GetItems choices length exceeds i32::MAX")
             })?;
-            let mut choices = Vec::with_capacity(choice_len);
+            let limits = ctx.resource_limits();
+            let mut result = match try_reserve_temp_vec::<ManagedValue>(
+                out_len,
+                limits.max_array_elements,
+                limits.max_temp_alloc_bytes,
+                "Random.GetItems",
+            ) {
+                Ok(buf) => buf,
+                Err(outcome) => return Ok(outcome),
+            };
+            let mut choices = match try_reserve_temp_vec::<ManagedValue>(
+                choice_len,
+                limits.max_array_elements,
+                limits.max_temp_alloc_bytes,
+                "Random.GetItems(choices)",
+            ) {
+                Ok(buf) => buf,
+                Err(outcome) => return Ok(outcome),
+            };
             for i in 0..choice_len {
                 let (_, mv) = ctx.heap.get_array_element(arr_ref, i)?;
                 choices.push(mv);
             }
-            let mut result = Vec::with_capacity(out_len);
             for _ in 0..out_len {
                 let idx_i32 = match ctx.heap.get_mut(rand_ref)? {
-                    HeapObject::Random { kind } => random_next_i32_max(kind, choice_len_i32),
+                    HeapObject::Random { kind } => random_next_i32_max(kind, choice_len_i32)?,
                     other => {
                         return Err(ForgeError::runtime(
                             506,
@@ -2838,6 +3198,16 @@ pub fn dispatch_random_generic_instance(
                     BuiltInExceptionKind::ArgumentOutOfRangeException,
                 ));
             };
+            let limits = ctx.resource_limits();
+            let mut result = match try_reserve_temp_vec::<ManagedValue>(
+                out_len,
+                limits.max_array_elements,
+                limits.max_temp_alloc_bytes,
+                "Random.GetItems",
+            ) {
+                Ok(buf) => buf,
+                Err(outcome) => return Ok(outcome),
+            };
             let choices = read_span_managed_elements(ctx, require_arg(args, 0)?)?;
             if choices.is_empty() {
                 return Ok(CoreLibOutcome::throw_with_message(
@@ -2848,10 +3218,9 @@ pub fn dispatch_random_generic_instance(
             let choice_len_i32 = i32::try_from(choices.len()).map_err(|_| {
                 ForgeError::runtime(541, "Random.GetItems choices length exceeds i32::MAX")
             })?;
-            let mut result = Vec::with_capacity(out_len);
             for _ in 0..out_len {
                 let idx_i32 = match ctx.heap.get_mut(rand_ref)? {
-                    HeapObject::Random { kind } => random_next_i32_max(kind, choice_len_i32),
+                    HeapObject::Random { kind } => random_next_i32_max(kind, choice_len_i32)?,
                     other => {
                         return Err(ForgeError::runtime(
                             506,
@@ -2907,7 +3276,7 @@ pub fn dispatch_random_generic_instance(
             })?;
             for i in 0..dst_len {
                 let idx_i32 = match ctx.heap.get_mut(rand_ref)? {
-                    HeapObject::Random { kind } => random_next_i32_max(kind, choice_len_i32),
+                    HeapObject::Random { kind } => random_next_i32_max(kind, choice_len_i32)?,
                     other => {
                         return Err(ForgeError::runtime(
                             506,

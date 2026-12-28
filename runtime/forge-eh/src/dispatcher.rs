@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 
 use forge_cts::TypeTable;
-use forge_foundation::Result;
+use forge_foundation::{ForgeError, Result};
 use forge_gc::{GcRef, TypeId};
 use forge_metadata::{ElementType, ExceptionClause, ExceptionClauseKind, Metadata};
 
@@ -105,7 +105,12 @@ pub fn resolve_clauses_in_assemblies(
             ExceptionClauseKind::Finally => ResolvedClauseKind::Finally,
             ExceptionClauseKind::Fault => ResolvedClauseKind::Fault,
             ExceptionClauseKind::Filter { filter_offset } => {
-                ResolvedClauseKind::Filter { filter_offset }
+                return Err(ForgeError::runtime(
+                    535,
+                    format!(
+                        "unsupported ECMA-335 exception filter (`when`) clause at filter_offset=0x{filter_offset:04X}"
+                    ),
+                ));
             }
         };
         resolved.push(ResolvedClause {
@@ -181,6 +186,14 @@ pub enum ThrowResolution {
         /// Runtime [`TypeId`] of the unhandled exception object.
         exception_type: TypeId,
     },
+    /// Pass 1 encountered an enclosing user-defined exception filter (`when`) clause, which is
+    /// not yet implemented and must be explicitly rejected rather than silently matched or skipped.
+    UnsupportedFilter {
+        /// 0-based frame index containing the unsupported filter clause.
+        frame_index: usize,
+        /// Byte offset of the filter block within the method's `CIL` bytecode.
+        filter_offset: u32,
+    },
 }
 
 /// Ordered queue of `Finally` handlers to execute during a normal `leave` / `leave.s` exit
@@ -244,11 +257,20 @@ impl ExceptionDispatcher {
                 if !clause.covers_try(frame.fault_offset) {
                     continue;
                 }
-                if let ResolvedClauseKind::Catch(catch_type) = clause.kind
-                    && types.is_assignable_to(thrown_type, catch_type)
-                {
-                    matched = Some((view_idx, clause_idx, clause));
-                    break;
+                match clause.kind {
+                    ResolvedClauseKind::Catch(catch_type)
+                        if types.is_assignable_to(thrown_type, catch_type) =>
+                    {
+                        matched = Some((view_idx, clause_idx, clause));
+                        break;
+                    }
+                    ResolvedClauseKind::Filter { filter_offset } => {
+                        return ThrowResolution::UnsupportedFilter {
+                            frame_index: frame.frame_index,
+                            filter_offset,
+                        };
+                    }
+                    _ => {}
                 }
             }
             if matched.is_some() {

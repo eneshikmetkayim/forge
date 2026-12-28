@@ -2,7 +2,10 @@
 //! provisioning URIs, and single-use salted recovery codes.
 //!
 //! All OTP verification uses constant-time comparisons via [`crate::ct_eq_bytes`],
-//! sensitive MAC and key buffers are wrapped in [`zeroize::Zeroizing`], and
+//! sensitive MAC, SHA-1 message-schedule/padding, key, and recovery-seed buffers
+//! are wrapped in [`zeroize::Zeroizing`] (which performs a volatile write on drop
+//! to prevent compiler dead-store elimination of those buffers, without claiming
+//! OS swap/paging, core-dump, or CPU register protection), and
 //! [`ProvisioningUri`] stores decoded shared secrets in [`SecretBytes`].
 //!
 //! # Standards & Interoperability
@@ -15,19 +18,17 @@
 //!   FIPS 180-4 SHA-1 / RFC 2104 HMAC-SHA1 is implemented strictly scoped inside
 //!   this module for RFC 4226/6238 authenticator interoperability alongside the
 //!   audited `hmac` + `sha2` HMAC-SHA256 and HMAC-SHA512 primitives.
-//! - **Single-Use Recovery Codes:** [`RecoveryCodeSet`] hashes every backup code
-//!   with a unique per-code salt and SHA-256, verifies in constant time across
-//!   all entries, and burns redeemed codes atomically.
+//! - **Single-Use Recovery Codes:** [`RecoveryCodeSet`] generates seeds directly
+//!   from the operating-system CSPRNG via [`forge_foundation::OsEntropySource`]
+//!   (failing closed on OS entropy errors with zero fallback), hashes every backup
+//!   code with a unique per-code salt and SHA-256, verifies in constant time
+//!   across all entries, and burns redeemed codes atomically.
 
 use core::fmt;
 use std::collections::BTreeMap;
-use std::collections::hash_map::RandomState;
-use std::hash::{BuildHasher, Hasher};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use forge_foundation::{ForgeError, Result};
+use forge_foundation::{EntropySource, ForgeError, OsEntropySource, Result};
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Sha256, Sha512};
 use zeroize::Zeroizing;
@@ -62,8 +63,6 @@ const BASE32_ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 const RECOVERY_HKDF_INFO: &[u8] = b"forge-security-recovery-codes-v1";
 const RECOVERY_HASH_DOMAIN: &[u8] = b"forge-security-recovery-hash-v1:";
 const RECOVERY_SALT_DOMAIN: &[u8] = b"forge-security-recovery-salt-v1:";
-
-static ENTROPY_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 type HmacSha256 = Hmac<Sha256>;
 type HmacSha512 = Hmac<Sha512>;
@@ -308,7 +307,11 @@ fn decode_base32_char(byte: u8) -> Result<u8> {
 // Scoped FIPS 180-4 SHA-1 & RFC 2104 HMAC-SHA1 (for RFC 4226 / RFC 6238 OTP)
 // =============================================================================
 
-fn sha1_digest(data: &[u8]) -> [u8; 20] {
+/// Computes a FIPS 180-4 SHA-1 digest, wrapping internal padding, message-schedule,
+/// and digest buffers in [`Zeroizing`] so secret HMAC inputs receive a volatile
+/// overwrite on drop (preventing dead-store elimination of those buffers; this does
+/// not protect against OS swap/paging, core dumps, or CPU register retention).
+fn sha1_digest(data: &[u8]) -> Zeroizing<[u8; 20]> {
     let mut h0: u32 = 0x6745_2301;
     let mut h1: u32 = 0xefcd_ab89;
     let mut h2: u32 = 0x98ba_dcfe;
@@ -316,7 +319,7 @@ fn sha1_digest(data: &[u8]) -> [u8; 20] {
     let mut h4: u32 = 0xc3d2_e1f0;
 
     let bit_len = u64::try_from(data.len()).map_or(u64::MAX, |n| n.wrapping_mul(8));
-    let mut padded = Vec::with_capacity(data.len() + 72);
+    let mut padded = Zeroizing::new(Vec::with_capacity(data.len() + 72));
     padded.extend_from_slice(data);
     padded.push(0x80);
     while padded.len() % 64 != 56 {
@@ -324,7 +327,7 @@ fn sha1_digest(data: &[u8]) -> [u8; 20] {
     }
     padded.extend_from_slice(&bit_len.to_be_bytes());
 
-    let mut words = [0_u32; 80];
+    let mut words = Zeroizing::new([0_u32; 80]);
     for block in padded.as_chunks::<64>().0 {
         for (idx, word) in block.as_chunks::<4>().0.iter().enumerate() {
             words[idx] = u32::from_be_bytes(*word);
@@ -372,7 +375,7 @@ fn sha1_digest(data: &[u8]) -> [u8; 20] {
         h4 = h4.wrapping_add(reg_e);
     }
 
-    let mut out = [0_u8; 20];
+    let mut out = Zeroizing::new([0_u8; 20]);
     out[0..4].copy_from_slice(&h0.to_be_bytes());
     out[4..8].copy_from_slice(&h1.to_be_bytes());
     out[8..12].copy_from_slice(&h2.to_be_bytes());
@@ -385,7 +388,7 @@ fn hmac_sha1(key: &[u8], message: &[u8]) -> Zeroizing<[u8; 20]> {
     let mut key_block = Zeroizing::new([0_u8; 64]);
     if key.len() > 64 {
         let hashed = sha1_digest(key);
-        key_block[..20].copy_from_slice(&hashed);
+        key_block[..20].copy_from_slice(hashed.as_slice());
     } else {
         key_block[..key.len()].copy_from_slice(key);
     }
@@ -395,7 +398,7 @@ fn hmac_sha1(key: &[u8], message: &[u8]) -> Zeroizing<[u8; 20]> {
         inner_input.push(byte ^ 0x36);
     }
     inner_input.extend_from_slice(message);
-    let inner_hash = Zeroizing::new(sha1_digest(&inner_input));
+    let inner_hash = sha1_digest(inner_input.as_slice());
 
     let mut outer_input = Zeroizing::new([0_u8; 84]);
     for (dst, &byte) in outer_input[..64].iter_mut().zip(key_block.iter()) {
@@ -403,7 +406,7 @@ fn hmac_sha1(key: &[u8], message: &[u8]) -> Zeroizing<[u8; 20]> {
     }
     outer_input[64..84].copy_from_slice(inner_hash.as_slice());
 
-    Zeroizing::new(sha1_digest(outer_input.as_slice()))
+    sha1_digest(outer_input.as_slice())
 }
 
 // =============================================================================
@@ -1062,24 +1065,62 @@ pub struct RecoveryCodeSet {
 }
 
 impl RecoveryCodeSet {
-    /// Generates `count` single-use recovery codes using pure-safe OS-seeded
-    /// entropy (`RandomState` + timestamp + atomic counter mixed via SHA-256 and
-    /// HKDF-SHA256).
+    /// Generates `count` single-use recovery codes seeded with 32 bytes (256 bits)
+    /// directly from the operating-system CSPRNG ([`OsEntropySource`]) and expanded
+    /// via RFC 5869 HKDF-SHA256.
     ///
     /// Returns the hashed [`RecoveryCodeSet`] alongside the one-time plaintext
-    /// [`SecretString`] codes to display once to the user.
+    /// [`SecretString`] codes to display once to the user. The temporary 32-byte
+    /// OS seed is wrapped in [`Zeroizing`] and scrubbed on drop.
     ///
     /// # Errors
     ///
-    /// Returns [`ERR_SECURITY_INVALID_RECOVERY_CODE_PARAMS`] if `count` is `0`
-    /// or exceeds [`MAX_RECOVERY_CODE_COUNT`].
+    /// - Returns [`ERR_SECURITY_INVALID_RECOVERY_CODE_PARAMS`] if `count` is `0`
+    ///   or exceeds [`MAX_RECOVERY_CODE_COUNT`].
+    /// - Fails closed with [`forge_foundation::ERR_OS_ENTROPY_FAILED`] if the
+    ///   operating-system CSPRNG fails (there is no fallback entropy generator).
     pub fn generate(count: usize) -> Result<(Self, Vec<SecretString>)> {
-        let seed = Zeroizing::new(collect_entropy_seed());
+        Self::generate_with_entropy(count, &OsEntropySource)
+    }
+
+    /// Generates `count` single-use recovery codes seeded with 32 bytes (256 bits)
+    /// from the supplied [`EntropySource`] and expanded via RFC 5869 HKDF-SHA256.
+    ///
+    /// Production callers should use [`Self::generate`] (which supplies
+    /// [`OsEntropySource`]). This method enables deterministic failure-injection
+    /// testing of fail-closed entropy error handling.
+    ///
+    /// # Errors
+    ///
+    /// - Returns [`ERR_SECURITY_INVALID_RECOVERY_CODE_PARAMS`] if `count` is `0`
+    ///   or exceeds [`MAX_RECOVERY_CODE_COUNT`].
+    /// - Propagates any [`EntropySource::fill_bytes`] error fail-closed without
+    ///   producing any codes.
+    pub fn generate_with_entropy(
+        count: usize,
+        entropy: &dyn EntropySource,
+    ) -> Result<(Self, Vec<SecretString>)> {
+        if count == 0 || count > MAX_RECOVERY_CODE_COUNT {
+            return Err(ForgeError::new(
+                ERR_SECURITY_INVALID_RECOVERY_CODE_PARAMS,
+                format!(
+                    "recovery code count must be in 1..={MAX_RECOVERY_CODE_COUNT}, got {count}"
+                ),
+            ));
+        }
+        let mut seed = Zeroizing::new([0_u8; SHA256_DIGEST_LEN]);
+        entropy.fill_bytes(seed.as_mut_slice())?;
         Self::generate_from_seed(seed.as_slice(), count)
     }
 
-    /// Deterministically generates `count` single-use recovery codes from `seed`
-    /// using RFC 5869 HKDF-SHA256.
+    /// Deterministically generates `count` single-use recovery codes from a
+    /// caller-supplied `seed` using RFC 5869 HKDF-SHA256.
+    ///
+    /// **Security Note:** This API is explicitly deterministic for testing and
+    /// reproducible key-derivation workflows. If used in production, the caller
+    /// MUST supply a cryptographically secure random seed (at least
+    /// [`MIN_RECOVERY_SEED_LEN`] bytes; 32 bytes from an OS CSPRNG recommended).
+    /// Most production callers should prefer [`Self::generate`].
     ///
     /// Each code is formatted as `XXXX-XXXX-XXXX-XXXX` (16 uppercase RFC 4648
     /// Base32 characters = 80 bits of entropy) and stored with a unique 16-byte
@@ -1118,7 +1159,7 @@ impl RecoveryCodeSet {
 
         for idx in 0..count {
             let chunk = &material[idx * 26..(idx + 1) * 26];
-            let raw_code = encode_base32_nopad(&chunk[..10]);
+            let raw_code = Zeroizing::new(encode_base32_nopad(&chunk[..10]));
             let formatted = format!(
                 "{}-{}-{}-{}",
                 &raw_code[0..4],
@@ -1129,7 +1170,7 @@ impl RecoveryCodeSet {
 
             let mut salt = [0_u8; 16];
             salt.copy_from_slice(&chunk[10..26]);
-            let hash = hash_recovery_code(&salt, &raw_code);
+            let hash = hash_recovery_code(&salt, raw_code.as_str());
 
             entries.push(RecoveryCodeEntry {
                 salt,
@@ -1172,7 +1213,7 @@ impl RecoveryCodeSet {
 
         let mut entries = Vec::with_capacity(codes.len());
         for (idx, code) in codes.iter().enumerate() {
-            let normalized = normalize_recovery_code(code.expose_secret());
+            let normalized = Zeroizing::new(normalize_recovery_code(code.expose_secret()));
             if normalized.is_empty() {
                 return Err(ForgeError::new(
                     ERR_SECURITY_INVALID_RECOVERY_CODE_PARAMS,
@@ -1180,7 +1221,7 @@ impl RecoveryCodeSet {
                 ));
             }
             let entry_salt = derive_entry_salt(salt, idx);
-            let hash = hash_recovery_code(&entry_salt, &normalized);
+            let hash = hash_recovery_code(&entry_salt, normalized.as_str());
             entries.push(RecoveryCodeEntry {
                 salt: entry_salt,
                 hash,
@@ -1199,14 +1240,14 @@ impl RecoveryCodeSet {
     /// reliably. Returns `true` if a valid unused code was redeemed and burned,
     /// or `false` if invalid or already used.
     pub fn redeem(&mut self, candidate: &str) -> bool {
-        let normalized = normalize_recovery_code(candidate);
+        let normalized = Zeroizing::new(normalize_recovery_code(candidate));
         if normalized.is_empty() {
             return false;
         }
 
         let mut matched_idx: Option<usize> = None;
         for (idx, entry) in self.entries.iter().enumerate() {
-            let candidate_hash = hash_recovery_code(&entry.salt, &normalized);
+            let candidate_hash = hash_recovery_code(&entry.salt, normalized.as_str());
             if ct_eq_bytes(&candidate_hash, &entry.hash) && !entry.used {
                 matched_idx = Some(idx);
             }
@@ -1281,27 +1322,6 @@ fn hash_recovery_code(salt: &[u8; 16], normalized_code: &str) -> [u8; SHA256_DIG
     sha256(input.as_slice())
 }
 
-fn collect_entropy_seed() -> [u8; SHA256_DIGEST_LEN] {
-    let counter = ENTROPY_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0_u128, |d| d.as_nanos());
-    let pid = std::process::id();
-
-    let mut material = Zeroizing::new(Vec::with_capacity(64));
-    for i in 0_u64..4 {
-        let state = RandomState::new();
-        let mut hasher = state.build_hasher();
-        hasher.write_u64(counter);
-        hasher.write_u64(i);
-        material.extend_from_slice(&hasher.finish().to_le_bytes());
-    }
-    material.extend_from_slice(&nanos.to_le_bytes());
-    material.extend_from_slice(&pid.to_le_bytes());
-    material.extend_from_slice(&counter.to_le_bytes());
-    sha256(material.as_slice())
-}
-
 // =============================================================================
 // RFC 3986 Percent-Encoding / Decoding for otpauth:// URIs
 // =============================================================================
@@ -1372,17 +1392,17 @@ mod tests {
     #[test]
     fn fips_180_4_sha1_vectors() {
         assert_eq!(
-            encode_hex_lower(&sha1_digest(b"")),
+            encode_hex_lower(sha1_digest(b"").as_slice()),
             "da39a3ee5e6b4b0d3255bfef95601890afd80709"
         );
         assert_eq!(
-            encode_hex_lower(&sha1_digest(b"abc")),
+            encode_hex_lower(sha1_digest(b"abc").as_slice()),
             "a9993e364706816aba3e25717850c26c9cd0d89d"
         );
         assert_eq!(
-            encode_hex_lower(&sha1_digest(
-                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
-            )),
+            encode_hex_lower(
+                sha1_digest(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq").as_slice()
+            ),
             "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
         );
     }

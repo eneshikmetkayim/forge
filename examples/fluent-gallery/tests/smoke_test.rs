@@ -173,9 +173,34 @@ fn fluent_gallery_smoke_test_exits_zero_and_verifies_phase_9c_mica_animation_and
         stdout.contains("p26b_uia_roles_ok=true"),
         "stdout:\n{stdout}"
     );
+    let (initial_w, initial_h) = parse_dimensions(&stdout, "initial_frame")?;
+    let (resized_w, resized_h) = parse_dimensions(&stdout, "resized_client")?;
+    // The smoke test starts at 960x620 and requests a resize to 1040x740.
+    // On headless virtual monitors (e.g. GitHub-hosted windows-latest at 1024x768),
+    // Windows clamps tracked window dimensions via WM_GETMINMAXINFO (e.g. 1028x740),
+    // so verify that both axes grew beyond the initial frame without exceeding 1040x740.
     assert!(
-        stdout.contains("resized_client=1040x740"),
-        "stdout:\n{stdout}"
+        resized_w > initial_w && resized_w <= 1040,
+        "expected resized width in ({initial_w}, 1040], got {resized_w}x{resized_h}\nstdout:\n{stdout}"
+    );
+    assert!(
+        resized_h > initial_h && resized_h <= 740,
+        "expected resized height in ({initial_h}, 740], got {resized_w}x{resized_h}\nstdout:\n{stdout}"
     );
     Ok(())
+}
+
+fn parse_dimensions(stdout: &str, key: &str) -> Result<(u32, u32), Box<dyn std::error::Error>> {
+    let prefix = format!("{key}=");
+    let raw = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix(&prefix))
+        .ok_or_else(|| format!("missing `{prefix}<width>x<height>` in stdout:\n{stdout}"))?;
+    let dims = raw.split_whitespace().next().unwrap_or(raw);
+    let (w_str, h_str) = dims
+        .split_once('x')
+        .ok_or_else(|| format!("malformed `{prefix}{raw}` in stdout:\n{stdout}"))?;
+    let width: u32 = w_str.parse()?;
+    let height: u32 = h_str.parse()?;
+    Ok((width, height))
 }

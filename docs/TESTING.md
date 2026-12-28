@@ -1,6 +1,6 @@
 # Testing Strategy — FORGE
 
-> **Recorded Local Verification (Phase 28C — Phases 27A–28A Closure Sync, base `origin/main` `dad8cc70c5d64ba36df0b3ab40bcd77e354a6042`):** All **44 workspace crates** (`374` `.rs` files) pass formatting, strict Clippy (`-D warnings`), and **`914` automated tests** (`842` unit/integration across `114` test binaries + `72` doc tests across `40` targets, `0` failed, `0` ignored — passing the **900+ automated test milestone**). Automated `.NET 10 LTS` (`10.0.405`) differential testing (`101` integration tests across `24` suites: 2-way, 3-way JIT, 4-way Tier 2 JIT, 4-way Phase 14A IEEE-754 `float`/`double` SSE2 JIT, 4-way Phase 16D/18D `double[]`/`float[]` SSE2 fast-path arrays + native `Math.Sqrt`/`Abs`/`Min`/`Max` intrinsics + Tier 2 inlining/LICM/strength reduction, 4-way Phase 21C Tier 2 dominator CSE + sound inductive BCE + `BitOperations` x64 `rol`/`ror`/`bsf`/`bsr` `jit_phase21c_bce_cse_bitops_diff_suite`, Phase 23A `System.Index`/`Range` + GC-traced `Memory<T>`/`ReadOnlyMemory<T>`/`ArraySegment<T>` + `ArrayPool<T>.Shared` + `System.Collections.Immutable` `modern_slicing_memory_immutable_diff_suite`, Phase 23C `DateOnly`/`TimeOnly`/`DateTimeOffset` + real OS-threaded `Parallel` + 4-way Tier 2 `long[]` `ArrayStorage::I64` fast-path/BCE `phase23c_datetime_parallel_jit_i64_diff_suite`, Phase 25A PKWARE `ZipArchive`/`ZipArchiveEntry`/`ZipFile` bidirectional interop + GC-traced `SortedDictionary<K,V>`/`SortedSet<T>`/`LinkedList<T>` + thread-safe `Lazy<T>` `phase25a_zip_sorted_lazy_diff_suite`, Phase 25C `System.Numerics` + pure-safe FIPS `SHA384`/`SHA512`/`HMACSHA384`/`HMACSHA512`/`HashAlgorithmName`/`Rfc2898DeriveBytes.Pbkdf2`/`HKDF` + 4-way Tier 1/2 JIT `Math.Clamp`/pure-SSE2 `Floor`/`Ceiling`/`Truncate`/`Sign`/`DivRem` `phase25c_numerics_crypto_jit_math_diff_suite`, Phase 27A `.NET 9/10` `OrderedDictionary<K,V>` + `.NET 8–10` `FrozenDictionary<K,V>`/`FrozenSet<T>` + `SearchValues<char>`/`<byte>` + `.NET 6–10` LINQ `phase27a_dotnet10_collections_linq_searchvalues_diff_suite`, Phase 27C `PeriodicTimer` + W3C `ActivitySource`/`Activity`/`ActivityListener`/`ActivityEvent` + pure-safe RFC 6455 loopback `ClientWebSocket` + `ConcurrentQueue<T>`/`ConcurrentBag<T>`/`BlockingCollection<T>` `phase27c_timer_activity_ws_concurrent_diff_suite`, Phase 14C `IEnumerable`/LINQ/`Span`, Phase 15A custom `struct`/`Nullable<T>`/`decimal`/`DateTime`/rich `String`, Phase 15C collections/streams/`Encoding`/`Convert`/`Stopwatch`/`Regex`, Phase 16A `CancellationToken`/`TaskCompletionSource<T>`/`Task.Delay`/`Task.WhenAny`/`ValueTask<T>`/`SemaphoreSlim`/`Channel<T>`, Phase 17B `BigInteger`/`JsonDocument`/`SHA256`/`HMACSHA256`/`Random`/`GZipStream`/`DeflateStream`, Phase 18A loopback TCP/`System.Uri`/`FileStream`/`BinaryReader`/`BinaryWriter`/`0x0C` `CustomAttribute`/`Activator`, Phase 19C 2-project multi-assembly Capstone + symbolic `Enum` + `StringComparer` `multi_assembly_capstone_diff_suite`, Phase 20C `System.Xml.Linq` + `JsonSerializerOptions`/`Utf8JsonWriter` + `PriorityQueue` `xml_json_options_pq_diff_suite`, BCL, threading, and Phase 13 E2E managed workloads), Phase 14B/15B/16C/18C/20A/22A/26B/27B Windows 11 platform & Fluent 2 desktop/productivity/interaction/Settings & Inspector/Pickers/Suggest/Charts/7-page Gallery E2E tests (`phase14b_controls.rs`, `phase16c_productivity_controls.rs`, `phase18c_interactions.rs`, `phase20a_shell_platform.rs`, `phase20a_settings_shell.rs`, `phase22a_settings_inspector_e2e.rs`, `phase22a_d2d_uia_settings_e2e.rs`, `phase26b_picker_suggest_chart_e2e.rs`, `phase26b_d2d_uia_pickers_charts_e2e.rs`, `examples/fluent-gallery/tests/smoke_test.rs`), Phase 14D/15D/16B/17A/18B/19A/20B/21A/21B/22B/23B/24A/25B/26A/28A Rust-native hosting/DI/scheduler/`EventBus`+DLQ/observability/web/HTTP cookies-negotiation-chunked/compression/WebSocket/data/WAL/indexes/`EXPLAIN`/migrations/OpenAPI diff & Markdown/security/HOTP-TOTP/auth/refresh-token-rotation/ABAC/layered-config/resilience/`IdempotencyStore`/AIMD-`AdaptiveLimiter`/cache/`Singleflight`/CRC32-snapshot suites (`phase_16b_e2e.rs`, `e2e_hardening_stack.rs`, `e2e_websocket_multipart_static.rs`, `e2e_http_client.rs`, `e2e_observability_and_ddl.rs`, `phase22b_wal_embedded_db.rs`, `phase23b_fullstack_production_e2e.rs`, `phase24a_indexes_explain_migrations.rs`, `phase25b_event_bus.rs`, `phase25b_idempotency_adaptive.rs`, `phase25b_singleflight_snapshot.rs`, `phase26a_totp_recovery.rs`, `phase26a_sessions_abac.rs`, `phase26a_layered_profiles.rs`, `phase28a_diff_and_markdown.rs`, `phase28a_cookies_negotiation_chunked.rs`), unified 14-command `forge` CLI (`forge info`/`audit`/`build`/`test`/`check`/`bench`/`pack`/`sbom`/`new --template native-web`, `cli_sbom`), `forge-pack stage [--with-sbom]` + SPDX 2.3 SBOM (`165` packages, `512` relationships, `phase27b_sbom_and_checksums.rs`) & **11-kernel** Release `forge-bench` (`bench_integration.rs`) suites, adversarial fuzzing (2,400+ Phase 11A cases + Phase 13 adversarial EH/CIL/IR/JIT & concurrency/FFI stress suites in [docs/RELIABILITY.md](RELIABILITY.md)), and E2E packaging/licensing/install validation ([docs/RELEASE_READINESS.md](RELEASE_READINESS.md)) are active in CI. Honest L1–L4 compatibility posture is tracked in [docs/COMPATIBILITY.md](COMPATIBILITY.md) (L1 and L2 have verified partial subsets; L3 = `0%`; full L4 = `0%` with custom x64 Tier 1/Tier 2 integer & fast-path `double[]`/`long[]` array/BCE/CSE/BitOps/Math-Clamp-Rounding-DivRem/intrinsic/inlining/LICM JIT subsets verified).
+> **Recorded Local Verification (Security Audit Final Unified Wave — `F-01..F-18`, branch `security/audit-remediation-complete`, code commit `a8298bbabf07a34e68bbc9674bd62a002311fe2d`, base `origin/main` `b3f5a9e`):** All **44 workspace crates** (`377` `.rs` files) pass formatting, strict locked Clippy (`--locked -- -D warnings`), and **`948` automated tests** (`874` unit/integration across `116` test binaries + `74` doc tests across `40` targets, `0` failed, `0` ignored). Automated `.NET 10 LTS` (`10.0.405`) differential testing (`112` integration tests across `26` suites + `2` library unit tests = `114` tests in `forge-differential`, including `phase28b_byte_jit_bce_and_io_random_diff_suite` and `security_audit_track2a_suite` covering `F-01..F-14`), workspace `unsafe` boundary verification (`250/250` audited non-test `src/` `unsafe` sites, `0` violations), `forge audit --json` (`6/6` passed), and deterministic SPDX 2.3 SBOM generation (`165` packages, `516` relationships) are active and enforced in CI. Honest L1–L4 compatibility posture is tracked in [docs/COMPATIBILITY.md](COMPATIBILITY.md) (L1 and L2 have verified selected subsets; L3 = `0%`; full L4 = `0%` with custom x64 Tier 1/Tier 2 JIT subsets verified).
 
 ## 1. Testing Pyramid
 
@@ -19,16 +19,18 @@
    - Compare Phase 7 custom Windows x64 Tier 1 & Tier 2 JIT output against both the Tier 0 interpreter and `.NET 10 LTS` (`jit_differential_suite`, `jit_tier2_suite`, `forge run --tier2`, and `benchmarks/forge-bench`).
    - Validate deterministic portable ZIP creation, `SHA256SUMS.txt` tamper rejection, verify-then-extract (`forge-pack extract`) & unpacked execution outside `target/`, Windows 11 `AppxManifest.xml` well-formedness, and live Windows 11 SDK `MakeAppx.exe` pack round-trips ([docs/RELEASE_READINESS.md](RELEASE_READINESS.md)).
 
-## 2. Mandatory CI Verification Gate
+## 2. Mandatory CI Verification Gate (`F-04`, `F-09`, `F-11`)
 
-Every push and pull request targeting `main` runs [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) on the self-hosted Windows 11 x64 runner (`runs-on: [self-hosted, windows, X64]`, runner name `forge-win11-local`) with `RUSTFLAGS: "-D warnings"`:
+Pull requests targeting `main` run [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) job **`Format, Lint, and Test (Windows x64)`** exclusively on **ephemeral GitHub-hosted `windows-latest`** runners (`permissions: contents: read`, `persist-credentials: false`, `RUSTFLAGS: "-D warnings"`) — required by live `main` branch protection (`F-11`). Trusted `push` and `workflow_dispatch` runs on `eneshikmetkayim/forge` `main` run on the dedicated self-hosted runner (`[self-hosted, windows, X64, forge-local]`). In addition, [`.github/workflows/security-verify.yml`](../.github/workflows/security-verify.yml) runs on `main`, weekly schedule (`0 6 * * 1`), and manual dispatch on `windows-latest` to enforce locked security, SBOM reproducibility, unsafe-boundary, adversarial stress, crypto/parser, and staged bundle checksum verification.
 
 | Check | Command | Gate Requirement |
 |---|---|---|
 | Formatting | `cargo fmt --all -- --check` | Zero diffs |
-| Linting | `cargo clippy --workspace --all-targets -- -D warnings` | Zero warnings |
-| Unit & Integration Tests | `cargo test --workspace` | 100% pass (`0` failed) |
-| Doc Tests | `cargo test --workspace --doc` | 100% pass (`0` failed) |
+| Linting (Locked) | `cargo clippy --workspace --all-targets --locked -- -D warnings` | Zero warnings |
+| Unit & Integration Tests (Locked) | `cargo test --workspace --locked` | 100% pass (`0` failed, `0` ignored) |
+| Doc Tests (Locked) | `cargo test --workspace --doc --locked` | 100% pass (`0` failed, `0` ignored) |
+| Policy, License & DAG Audit (Locked) | `cargo run --locked -p forge-cli -- audit --json` | `passed = true` (`6/6` checks) |
+| Deterministic SPDX 2.3 SBOM (Locked) | `cargo run --locked -p forge-pack -- sbom . --out target/sbom-check.spdx.json --json` | Reproducible SPDX 2.3 JSON (`165` packages, `516` relationships) |
 
 ## 3. Test Authoring Rules
 
@@ -36,52 +38,55 @@ Every push and pull request targeting `main` runs [`.github/workflows/ci.yml`](.
 - Respect workspace Clippy lints (`unwrap_used = "deny"`, `expect_used = "deny"`, `panic = "deny"`)—prefer returning `Result<(), Box<dyn std::error::Error>>` with `?` in tests.
 - Never silently skip failing differential tests; track known gaps explicitly in [docs/COMPATIBILITY.md](COMPATIBILITY.md).
 
-## 4. Phase 13–28 Reproducible Verification Protocol & Baseline Record
+## 4. Reproducible Verification Protocol & Latest Executed Baseline Record
 
 ### Verified Baseline & Toolchain
 
 | Property | Verified Value |
 |---|---|
-| **Base `origin/main` Commit** | `dad8cc70c5d64ba36df0b3ab40bcd77e354a6042` (post-PR #88, combining PR #84 Phase 26C closure sync, PR #85 Phase 27A `.NET 9/10` `OrderedDictionary<K,V>`, `.NET 8–10` `FrozenDictionary<K,V>`/`FrozenSet<T>`, `SearchValues<char>`/`<byte>` + `MemoryExtensions`, and `.NET 6–10` LINQ, PR #86 Phase 27B `examples/fluent-gallery` 7th "Data & Pickers" page and deterministic `forge-pack sbom` SPDX 2.3 [`165` packages, `512` relationships] + `SHA256SUMS.txt` tamper verification, PR #87 Phase 27C `PeriodicTimer`, W3C `ActivitySource`/`Activity`/`ActivityListener`/`ActivityEvent`, pure-safe RFC 6455 loopback `ClientWebSocket`, and `ConcurrentQueue<T>`/`ConcurrentBag<T>`/`BlockingCollection<T>`, and PR #88 Phase 28A `forge-openapi` breaking-change diff + Markdown generator, `forge-http` RFC 6265/6265bis cookies / RFC 9110 negotiation / RFC 9112 chunked codec, and 14-subcommand `forge sbom` CLI) |
-| **Verification Branch** | `phase-28/p28c-closure-sync` |
-| **Verification Date** | `2026-12-27` |
+| **Verified Branch & Code Commit** | `security/audit-remediation-complete` · code commit `a8298bbabf07a34e68bbc9674bd62a002311fe2d` (combining Track 1 `fad32ca`–`7b16cc6`, Track 2A `0644c9e`–`57403dd`, and Track 2B `a8298bb` on top of `origin/main` `b3f5a9e`) |
+| **Verification Date** | `2026-12-28` |
 | **Operating System** | Microsoft Windows 11 Pro (`Microsoft Windows NT 10.0.26300.0`, Build `26300`, x64) |
-| **CPU** | AMD Ryzen 7 8845HS w/ Radeon 780M Graphics (`8` physical cores / `16` logical processors, `3801 MHz` max clock) |
 | **Rust Compiler / Cargo** | `rustc 1.100.0 (0ef1bc386 2026-11-09)` / `cargo 1.100.0 (3acc79c0c 2026-11-05)` |
-| **Reference `.NET` SDK / Runtime** | `.NET SDK 10.0.405` (`Commit 13555f31c6`), `Microsoft.NETCore.App 10.0.16` (`.NET 10 LTS`, `win-x64`) |
-| **CI Runner Configuration** | `[self-hosted, windows, X64]` (`forge-win11-local`) via `.github/workflows/ci.yml` |
+| **Reference `.NET` SDK / Runtime** | `.NET SDK 10.0.405` (`.NET 10 LTS`, `win-x64`) |
+| **CI Runner Configuration** | Ephemeral `windows-latest` for PRs (`Format, Lint, and Test (Windows x64)` — required by `main` branch protection) + `[self-hosted, windows, X64, forge-local]` for trusted `main` pushes + `windows-latest` for `.github/workflows/security-verify.yml` |
 
 ### Exact Reproduction Commands
 
 Run from a clean checkout in PowerShell on Windows x64:
 
 ```powershell
-# 1. Mandatory workspace verification gates
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-cargo test --workspace --doc
-cargo run -p forge-cli -- audit --json
-cargo run -p forge-cli -- doctor
+# 1. Toolchain versions
+rustc --version
+cargo --version
+dotnet --version
 
-# 2. Independent 11-kernel Release benchmark reproduction (see benchmarks/RESULTS.md)
-cargo run --release -p forge-bench -- --warmup 3 --iterations 25 --json
-cargo run --release -p forge-bench -- --smoke --json
+# 2. Mandatory locked workspace verification gates
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo test --workspace --doc --locked
+cargo run --locked -p forge-cli -- audit --json
+cargo run --locked -p forge-pack -- sbom . --out target/sbom-check.spdx.json --json
+
+# 3. Independent 11-kernel Release benchmark reproduction (see benchmarks/RESULTS.md)
+cargo run --release --locked -p forge-bench -- --warmup 3 --iterations 25 --json
+cargo run --release --locked -p forge-bench -- --smoke --json
 ```
 
-### Recorded Local Quality Gate Results (Phase 28C — Combined Phases 27A–28A)
+### Recorded Local Quality Gate Results (Security Audit Final Unified Wave — `2026-12-28`)
 
 | Gate | Command | Exit Code | Verified Result |
 |---|---|---:|---|
 | Format Check | `cargo fmt --all -- --check` | `0` | `0` formatting diffs |
-| Clippy Lint | `cargo clippy --workspace --all-targets -- -D warnings` | `0` | `0` warnings, `0` errors across all 44 crates |
-| Full Workspace Tests | `cargo test --workspace` | `0` | **`914` passed** (`842` unit/integration across `114` test binaries + `72` doc tests across `40` targets), `0` failed, `0` ignored |
-| Workspace Doc Tests | `cargo test --workspace --doc` | `0` | **`72` passed** (across `40` doc-test targets), `0` failed, `0` ignored |
-| Unsafe Boundary Audit | `cargo test -p forge-pack workspace_unsafe_boundary_audit_passes` | `0` | **`44` crates** (`41/44` `#![forbid(unsafe_code)]`, `374` `.rs` files, `250` audited `src/` `unsafe` sites, `0` violations) |
-| Workspace Policy Audit | `cargo run -p forge-cli -- audit --json` | `0` | `passed = true`, `44` crates, `149` normal / `13` dev-only internal edges, `6/6` policy checks passed |
-| Environment Doctor | `cargo run -p forge-cli -- doctor` | `0` | `READY`, prints `License: PolyForm-Noncommercial-1.0.0`, Rust `1.100.0`, `.NET 10.0.405` |
+| Clippy Lint (Locked) | `cargo clippy --workspace --all-targets --locked -- -D warnings` | `0` | `0` warnings, `0` errors across all 44 crates |
+| Full Workspace Tests (Locked) | `cargo test --workspace --locked` | `0` | **`948` passed** (`874` unit/integration across `116` test binaries + `74` doc tests across `40` targets), `0` failed, `0` ignored |
+| Workspace Doc Tests (Locked) | `cargo test --workspace --doc --locked` | `0` | **`74` passed** (across `40` doc-test targets), `0` failed, `0` ignored |
+| Unsafe Boundary Audit (Locked) | `cargo test --locked -p forge-pack --test pack_integration workspace_unsafe_boundary_audit_passes` | `0` | **`44` crates** (`41/44` `#![forbid(unsafe_code)]`, `377` `.rs` files, `250/250` audited `src/` `unsafe` sites, `0` violations) |
+| Workspace Policy Audit (Locked) | `cargo run --locked -p forge-cli -- audit --json` | `0` | `passed = true`, `44` crates, `149` normal / `13` dev-only internal edges, `6/6` policy checks passed |
+| SPDX 2.3 SBOM Generation (Locked) | `cargo run --locked -p forge-pack -- sbom . --out target/sbom-check.spdx.json --json` | `0` | `SPDX-2.3`, `package_count = 165`, `relationship_count = 516`, `created = 2026-01-01T00:00:00Z` |
 
-*(Historical progression: `P13-02` passed `432` tests = `380` unit/integration + `52` doc tests; `P13-03..P13-06` added `+19` tests to reach `451`; Phase 14A + licensing hardening added `+11` tests to reach `462`; Phases 14B–14F added `+45` unit/integration tests to reach `507`; Phases 15A–15E added `+58` tests to reach `565`; Phases 16A–16D & 17A added `+59` tests to reach `624`; Phases 17B–19A added `+65` tests to reach `689`; Phases 19C–22B added `+92` unit/integration tests across `+10` new test binaries and `+3` doc tests to reach `784`; Phases 23A–24B added `+30` unit/integration tests across `+4` new test binaries to reach `814`; Phases 25A–26B added `+67` unit/integration tests across `+10` new test binaries and `+7` doc tests to reach `888`; Phases 27A–28A added `+26` unit/integration tests across `+5` new test binaries [`phase27a_dotnet10_collections_linq_searchvalues_diff_suite`, `phase27b_sbom_and_checksums`, `phase27c_timer_activity_ws_concurrent_diff_suite`, `phase28a_diff_and_markdown`, `phase28a_cookies_negotiation_chunked`] plus `cli_sbom` and CoreLib unit tests to reach **`914`** passing tests.)*
+*(Historical progression: `P13-02` passed `432` tests; Phases 13–28C progressed to `914` tests [`842` unit/integration + `72` doc tests]; Phase 28B + Security Audit Tracks 1, 2A & 2B added `+32` unit/integration tests across `+2` new test binaries [`phase28b_byte_jit_bce_and_io_random_diff_suite`, `security_audit_track2a_suite`] and `+2` doc tests in `forge-foundation::entropy` to reach **`948`** passing tests [`874` unit/integration + `74` doc tests, `0` failed, `0` ignored].)*
 
 ### Verified GitHub Actions `main` CI Runs
 

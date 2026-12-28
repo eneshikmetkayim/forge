@@ -145,12 +145,17 @@ impl Default for JitHelperTable {
 /// Stack-pinned binding active exclusively during a synchronous [`invoke_sealed_with_context`]
 /// call under `CompiledModule::invoke_lock`.
 ///
-/// `#[repr(C)]` pins `gc_poll_needed` at byte offset `0` so Tier 2 native loops can test
-/// `dword ptr [ctx_ptr + 0]` inline and skip the Win64 FFI safepoint helper call unless a
-/// GC cycle is actually pending (`force_collect_once` or `GcHeap::should_collect()`).
+/// `#[repr(C)]` pins:
+/// - `gc_poll_needed` at byte offset `0` (Tier 2 fast-path GC check),
+/// - `budget_enabled` at byte offset `4` (`1` when unified `max_steps` enforcement is active),
+/// - `remaining_steps` at byte offset `8` (signed remaining step counter decremented inline at
+///   JIT function entry and loop back-edge safepoints, trapping cleanly on `< 0` without any
+///   extra FFI call or `unsafe` block — `F-05`).
 #[repr(C)]
 struct ActiveHelperContext<'a, 'b> {
     gc_poll_needed: u32,
+    budget_enabled: u32,
+    remaining_steps: i64,
     ctx: &'b mut JitRuntimeContext<'a>,
     trap_slot: &'b AtomicU32,
 }
@@ -163,6 +168,10 @@ impl ActiveHelperContext<'_, '_> {
 
 const _: () =
     assert!(core::mem::offset_of!(ActiveHelperContext<'static, 'static>, gc_poll_needed) == 0);
+const _: () =
+    assert!(core::mem::offset_of!(ActiveHelperContext<'static, 'static>, budget_enabled) == 4);
+const _: () =
+    assert!(core::mem::offset_of!(ActiveHelperContext<'static, 'static>, remaining_steps) == 8);
 
 /// RAII guard clearing the module's `ctx_slot` back to `0` on every exit path.
 struct CtxSlotGuard<'a> {
@@ -1096,13 +1105,22 @@ pub(crate) fn invoke_sealed_with_context(
     ctx: &mut JitRuntimeContext<'_>,
 ) -> Result<Option<i64>> {
     let gc_poll_needed = u32::from(ctx.needs_safepoint_poll());
+    let (budget_enabled, remaining_steps) = match ctx.step_budget_remaining() {
+        Some(rem) => (1u32, rem),
+        None => (0u32, i64::MAX),
+    };
     let mut active = ActiveHelperContext {
         gc_poll_needed,
+        budget_enabled,
+        remaining_steps,
         ctx,
         trap_slot,
     };
     let active_addr = (&raw mut active).addr();
     ctx_slot.store(active_addr, Ordering::Release);
     let _guard = CtxSlotGuard { slot: ctx_slot };
-    invoke_sealed(entry_addr, entry_thunk_addr, return_type, raw_args)
+    let res = invoke_sealed(entry_addr, entry_thunk_addr, return_type, raw_args);
+    let final_remaining = active.remaining_steps;
+    active.ctx.sync_step_budget_after_call(final_remaining);
+    res
 }
