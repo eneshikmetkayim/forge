@@ -8,11 +8,11 @@
 //! recovery, and RAII transactions with savepoints and auto-rollback on `Drop`.
 
 use core::fmt;
-use std::collections::BTreeMap;
-use std::io::{BufReader, Write};
+use std::collections::{BTreeMap, VecDeque};
+use std::io::{self, BufReader, Read, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use forge_foundation::{ForgeError, Result};
 use forge_security::{REDACTED_PLACEHOLDER, SecretString};
@@ -23,12 +23,16 @@ use crate::pgwire::auth::{
 };
 use crate::pgwire::codec::{
     BackendMessage, DEFAULT_MAX_FRAME_BYTES, FrontendMessage, MIN_PG_FRAME_BYTES,
-    PgColumnDescription, PgErrorDetails, PgFieldFormat, PgTargetKind, PgTransactionStatus,
-    decode_pg_value, encode_frontend_message, encode_sql_value_text, parse_command_complete_rows,
-    protocol_error, read_backend_message, sql_value_type_oid,
+    PgColumnDescription, PgErrorDetails, PgFieldFormat, PgNotification, PgTargetKind,
+    PgTransactionStatus, decode_pg_value, encode_frontend_message, encode_sql_value_text,
+    parse_command_complete_rows, protocol_error, read_backend_message,
+    read_backend_message_after_tag, sql_value_type_oid,
 };
 use crate::query::{SelectBuilder, SqlDialect, SqlValue};
-use crate::{ERR_DATA_INVALID_DDL, ERR_DATA_INVALID_QUERY, ERR_DATA_PG_CONNECTION};
+use crate::{
+    ERR_DATA_INVALID_DDL, ERR_DATA_INVALID_QUERY, ERR_DATA_PG_CONNECTION,
+    ERR_DATA_PG_COPY_LIMIT_EXCEEDED, ERR_DATA_PG_TLS_REQUIRED,
+};
 
 /// Default PostgreSQL server TCP port (`5432`).
 pub const DEFAULT_PG_PORT: u16 = 5432;
@@ -41,6 +45,78 @@ pub const DEFAULT_PG_IO_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Default `application_name` advertised in PostgreSQL `StartupMessage`.
 pub const DEFAULT_PG_APPLICATION_NAME: &str = "forge-data";
+
+/// Default maximum total payload bytes buffered by [`PgConnection::copy_out`] (`16 MiB`).
+pub const DEFAULT_MAX_COPY_BYTES: usize = 16 * 1024 * 1024;
+
+/// Default maximum number of buffered asynchronous `LISTEN`/`NOTIFY` messages
+/// retained on a [`PgConnection`].
+pub const DEFAULT_MAX_NOTIFICATIONS: usize = 1024;
+
+/// TLS negotiation mode for PostgreSQL Wire Protocol v3.0 `SSLRequest` handshakes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum PgSslMode {
+    /// Do not issue `SSLRequest`; connect directly in plaintext (default).
+    #[default]
+    Disable,
+    /// Send `SSLRequest`; upgrade via [`PgTlsUpgrader`] if the server replies `'S'`,
+    /// or continue in plaintext if the server replies `'N'`.
+    Prefer,
+    /// Send `SSLRequest`; upgrade via [`PgTlsUpgrader`] on `'S'`, and fail closed
+    /// with [`ERR_DATA_PG_TLS_REQUIRED`] if the server replies `'N'` or no upgrader
+    /// is configured.
+    Require,
+}
+
+/// Transport stream abstraction backing [`PgConnection`].
+///
+/// Implemented automatically for [`TcpStream`] and any pure-safe custom TLS
+/// stream returned by [`PgTlsUpgrader::upgrade`].
+pub trait PgIoStream: Read + Write + Send {
+    /// Updates the read timeout on the underlying transport, if supported.
+    ///
+    /// # Errors
+    ///
+    /// Returns any underlying I/O error reported by the transport.
+    fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+        let _ = dur;
+        Ok(())
+    }
+
+    /// Gracefully shuts down both directions of the underlying transport, if supported.
+    ///
+    /// # Errors
+    ///
+    /// Returns any underlying I/O error reported by the transport.
+    fn shutdown_stream(&self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl PgIoStream for TcpStream {
+    fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+        Self::set_read_timeout(self, dur)
+    }
+
+    fn shutdown_stream(&self) -> io::Result<()> {
+        Self::shutdown(self, Shutdown::Both)
+    }
+}
+
+/// Pure-safe pluggable TLS upgrader invoked when a PostgreSQL server responds
+/// `'S'` to an `SSLRequest` prelude.
+pub trait PgTlsUpgrader: Send + Sync {
+    /// Upgrades an established [`TcpStream`] to a TLS-protected [`PgIoStream`]
+    /// for target `host`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if TLS negotiation or peer verification fails.
+    fn upgrade(&self, stream: TcpStream, host: &str) -> Result<Box<dyn PgIoStream>>;
+}
+
+/// Ergonomic alias for [`PgClientConfig`].
+pub type PgConfig = PgClientConfig;
 
 /// Connection configuration for [`PgConnection`] and [`crate::pgwire::PgPool`].
 ///
@@ -58,12 +134,17 @@ pub struct PgClientConfig {
     connect_timeout: Duration,
     io_timeout: Duration,
     max_frame_bytes: usize,
+    max_copy_bytes: usize,
+    max_notifications: usize,
     allow_cleartext_password: bool,
+    ssl_mode: PgSslMode,
+    tls_upgrader: Option<Arc<dyn PgTlsUpgrader>>,
 }
 
 impl PgClientConfig {
     /// Creates a new [`PgClientConfig`] with secure defaults (`port = 5432`,
-    /// `max_frame_bytes = 16 MiB`, `allow_cleartext_password = false`).
+    /// `max_frame_bytes = 16 MiB`, `allow_cleartext_password = false`,
+    /// `ssl_mode = PgSslMode::Disable`).
     pub fn new(
         host: impl Into<String>,
         user: impl Into<String>,
@@ -79,7 +160,11 @@ impl PgClientConfig {
             connect_timeout: DEFAULT_PG_CONNECT_TIMEOUT,
             io_timeout: DEFAULT_PG_IO_TIMEOUT,
             max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
+            max_copy_bytes: DEFAULT_MAX_COPY_BYTES,
+            max_notifications: DEFAULT_MAX_NOTIFICATIONS,
             allow_cleartext_password: false,
+            ssl_mode: PgSslMode::Disable,
+            tls_upgrader: None,
         }
     }
 
@@ -125,11 +210,40 @@ impl PgClientConfig {
         self
     }
 
+    /// Sets the maximum cumulative payload bytes permitted during [`PgConnection::copy_out`].
+    #[must_use]
+    pub const fn with_max_copy_bytes(mut self, max_copy_bytes: usize) -> Self {
+        self.max_copy_bytes = max_copy_bytes;
+        self
+    }
+
+    /// Sets the bounded queue capacity for buffered asynchronous `LISTEN`/`NOTIFY`
+    /// notifications on a [`PgConnection`].
+    #[must_use]
+    pub const fn with_max_notifications(mut self, max_notifications: usize) -> Self {
+        self.max_notifications = max_notifications;
+        self
+    }
+
     /// Explicitly opts into (or out of) `AuthenticationCleartextPassword` support
     /// (default `false` for security).
     #[must_use]
     pub const fn with_allow_cleartext_password(mut self, allow: bool) -> Self {
         self.allow_cleartext_password = allow;
+        self
+    }
+
+    /// Configures the PostgreSQL `SSLRequest` negotiation policy (default [`PgSslMode::Disable`]).
+    #[must_use]
+    pub const fn with_ssl_mode(mut self, ssl_mode: PgSslMode) -> Self {
+        self.ssl_mode = ssl_mode;
+        self
+    }
+
+    /// Attaches a pluggable [`PgTlsUpgrader`] used when the server accepts `SSLRequest` (`'S'`).
+    #[must_use]
+    pub fn with_tls_upgrader(mut self, upgrader: Arc<dyn PgTlsUpgrader>) -> Self {
+        self.tls_upgrader = Some(upgrader);
         self
     }
 
@@ -178,9 +292,29 @@ impl PgClientConfig {
         self.max_frame_bytes
     }
 
+    /// Returns the maximum permitted cumulative bytes buffered during `COPY OUT`.
+    pub const fn max_copy_bytes(&self) -> usize {
+        self.max_copy_bytes
+    }
+
+    /// Returns the bounded capacity of the asynchronous notification queue.
+    pub const fn max_notifications(&self) -> usize {
+        self.max_notifications
+    }
+
     /// Returns whether `AuthenticationCleartextPassword` is permitted.
     pub const fn allow_cleartext_password(&self) -> bool {
         self.allow_cleartext_password
+    }
+
+    /// Returns the configured [`PgSslMode`].
+    pub const fn ssl_mode(&self) -> PgSslMode {
+        self.ssl_mode
+    }
+
+    /// Returns `true` if a [`PgTlsUpgrader`] has been configured.
+    pub fn has_tls_upgrader(&self) -> bool {
+        self.tls_upgrader.is_some()
     }
 }
 
@@ -197,7 +331,11 @@ impl fmt::Debug for PgClientConfig {
             .field("connect_timeout", &self.connect_timeout)
             .field("io_timeout", &self.io_timeout)
             .field("max_frame_bytes", &self.max_frame_bytes)
+            .field("max_copy_bytes", &self.max_copy_bytes)
+            .field("max_notifications", &self.max_notifications)
             .field("allow_cleartext_password", &self.allow_cleartext_password)
+            .field("ssl_mode", &self.ssl_mode)
+            .field("tls_upgrader_configured", &self.tls_upgrader.is_some())
             .finish()
     }
 }
@@ -306,10 +444,16 @@ impl PgQueryResult {
     }
 }
 
-/// Live PostgreSQL Wire Protocol v3.0 client connection over TCP.
+/// Live PostgreSQL Wire Protocol v3.0 client connection over TCP or a
+/// pluggable [`PgIoStream`] TLS transport.
 pub struct PgConnection {
-    stream: Option<BufReader<TcpStream>>,
+    stream: Option<BufReader<Box<dyn PgIoStream>>>,
+    io_timeout: Duration,
+    is_tls: bool,
     max_frame_bytes: usize,
+    max_copy_bytes: usize,
+    max_notifications: usize,
+    notifications: VecDeque<PgNotification>,
     transaction_status: PgTransactionStatus,
     backend_pid: Option<i32>,
     backend_secret_key: Option<i32>,
@@ -322,9 +466,12 @@ pub struct PgConnection {
 impl fmt::Debug for PgConnection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PgConnection")
+            .field("is_tls", &self.is_tls)
             .field("transaction_status", &self.transaction_status)
             .field("backend_pid", &self.backend_pid)
             .field("max_frame_bytes", &self.max_frame_bytes)
+            .field("max_copy_bytes", &self.max_copy_bytes)
+            .field("pending_notifications", &self.notifications.len())
             .field("broken", &self.broken)
             .field("closed", &self.closed)
             .finish_non_exhaustive()
@@ -332,14 +479,17 @@ impl fmt::Debug for PgConnection {
 }
 
 impl PgConnection {
-    /// Connects to a PostgreSQL v3.0 server, completes startup & authentication
-    /// (`SCRAM-SHA-256`, legacy `MD5`, or opt-in cleartext), and waits for the
-    /// initial `ReadyForQuery`.
+    /// Connects to a PostgreSQL v3.0 server, optionally performs the `SSLRequest`
+    /// (`80877103`) TLS upgrade per [`PgClientConfig::ssl_mode`], completes
+    /// startup & authentication (`SCRAM-SHA-256`, legacy `MD5`, or opt-in
+    /// cleartext), and waits for the initial `ReadyForQuery`.
     ///
     /// # Errors
     ///
     /// Returns:
     /// - [`ERR_DATA_PG_CONNECTION`] if TCP resolution, connect, or socket I/O fails.
+    /// - [`ERR_DATA_PG_TLS_REQUIRED`] if [`PgSslMode::Require`] is active and the
+    ///   server rejects SSL (`'N'`) or no [`PgTlsUpgrader`] is configured.
     /// - [`crate::ERR_DATA_PG_AUTH`] if authentication fails or the server requests
     ///   cleartext passwords while `allow_cleartext_password == false`.
     /// - [`crate::ERR_DATA_PG_SERVER_ERROR`] if the server returns `ErrorResponse`.
@@ -359,10 +509,16 @@ impl PgConnection {
             )));
         }
 
-        let stream = connect_tcp(&config)?;
+        let tcp_stream = connect_tcp(&config)?;
+        let (io_stream, is_tls) = negotiate_ssl(tcp_stream, &config)?;
         let mut conn = Self {
-            stream: Some(BufReader::new(stream)),
+            stream: Some(BufReader::new(io_stream)),
+            io_timeout: config.io_timeout,
+            is_tls,
             max_frame_bytes: config.max_frame_bytes,
+            max_copy_bytes: config.max_copy_bytes,
+            max_notifications: config.max_notifications,
+            notifications: VecDeque::new(),
             transaction_status: PgTransactionStatus::Idle,
             backend_pid: None,
             backend_secret_key: None,
@@ -379,7 +535,12 @@ impl PgConnection {
     pub(crate) const fn detached() -> Self {
         Self {
             stream: None,
+            io_timeout: DEFAULT_PG_IO_TIMEOUT,
+            is_tls: false,
             max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
+            max_copy_bytes: DEFAULT_MAX_COPY_BYTES,
+            max_notifications: DEFAULT_MAX_NOTIFICATIONS,
+            notifications: VecDeque::new(),
             transaction_status: PgTransactionStatus::Idle,
             backend_pid: None,
             backend_secret_key: None,
@@ -432,6 +593,9 @@ impl PgConnection {
                 }
                 BackendMessage::NoticeResponse(notice) => {
                     current.notices.push(notice);
+                }
+                BackendMessage::NotificationResponse(notification) => {
+                    self.push_notification(notification);
                 }
                 BackendMessage::ParameterStatus { name, value } => {
                     self.server_parameters.insert(name, value);
@@ -528,6 +692,9 @@ impl PgConnection {
                 }
                 BackendMessage::NoticeResponse(notice) => {
                     result.notices.push(notice);
+                }
+                BackendMessage::NotificationResponse(notification) => {
+                    self.push_notification(notification);
                 }
                 BackendMessage::ParameterStatus { name, value } => {
                     self.server_parameters.insert(name, value);
@@ -632,6 +799,389 @@ impl PgConnection {
         Ok(())
     }
 
+    /// Executes a PostgreSQL `COPY ... FROM STDIN` statement, streaming every
+    /// byte slice in `chunks` as `CopyData` (`'d'`) frames followed by
+    /// `CopyDone` (`'c'`), and returns the row count reported in
+    /// `CommandComplete`.
+    ///
+    /// For fallible chunk producers that may abort with `CopyFail` (`'f'`), see
+    /// [`Self::copy_in_iter`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a server, protocol, or connection error if the server rejects
+    /// the statement or fails during `COPY IN`.
+    pub fn copy_in(&mut self, sql: &str, chunks: &[&[u8]]) -> Result<u64> {
+        self.copy_in_iter(sql, chunks.iter().copied().map(Ok))
+    }
+
+    /// Executes a PostgreSQL `COPY ... FROM STDIN` statement from a fallible
+    /// chunk iterator.
+    ///
+    /// If the iterator yields `Err(err)`, this method sends a PostgreSQL
+    /// `CopyFail` (`'f'`) message carrying a NUL-sanitized reason, drains the
+    /// server's `ErrorResponse` and `ReadyForQuery` frames so the connection
+    /// remains synchronized, and returns `Err(err)`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the caller error after sending `CopyFail`, or returns any
+    /// PostgreSQL server, protocol, or transport error.
+    pub fn copy_in_iter<I, B>(&mut self, sql: &str, chunks: I) -> Result<u64>
+    where
+        I: IntoIterator<Item = Result<B>>,
+        B: AsRef<[u8]>,
+    {
+        self.ensure_open()?;
+        self.last_error = None;
+        self.send_messages(&[FrontendMessage::Query(sql.to_owned())])?;
+
+        // Phase 1: wait for CopyInResponse ('G').
+        let mut pending_error: Option<PgErrorDetails> = None;
+        loop {
+            match self.recv_message()? {
+                BackendMessage::CopyInResponse(_) => break,
+                BackendMessage::NotificationResponse(notification) => {
+                    self.push_notification(notification);
+                }
+                BackendMessage::NoticeResponse(_) => {}
+                BackendMessage::ParameterStatus { name, value } => {
+                    self.server_parameters.insert(name, value);
+                }
+                BackendMessage::ErrorResponse(details) => {
+                    if pending_error.is_none() {
+                        pending_error = Some(details);
+                    }
+                }
+                BackendMessage::ReadyForQuery(status) => {
+                    self.transaction_status = status;
+                    if let Some(err) = pending_error {
+                        let ferr = err.to_forge_error();
+                        self.last_error = Some(err);
+                        return Err(ferr);
+                    }
+                    return Err(protocol_error(
+                        "PostgreSQL server returned ReadyForQuery without entering COPY IN mode",
+                    ));
+                }
+                other => {
+                    self.broken = true;
+                    return Err(protocol_error(format!(
+                        "unexpected PostgreSQL backend message while entering COPY IN: {other:?}"
+                    )));
+                }
+            }
+        }
+
+        // Phase 2: stream CopyData chunks or abort cleanly with CopyFail.
+        let mut caller_abort: Option<ForgeError> = None;
+        for chunk_res in chunks {
+            match chunk_res {
+                Ok(chunk) => {
+                    let bytes = chunk.as_ref();
+                    self.send_messages(&[FrontendMessage::CopyData(bytes.to_vec())])?;
+                }
+                Err(err) => {
+                    let reason = err.message().replace('\0', " ");
+                    self.send_messages(&[FrontendMessage::CopyFail(reason)])?;
+                    caller_abort = Some(err);
+                    break;
+                }
+            }
+        }
+
+        if caller_abort.is_none() {
+            self.send_messages(&[FrontendMessage::CopyDone])?;
+        }
+
+        // Phase 3: drain CommandComplete / ErrorResponse until ReadyForQuery.
+        let mut rows_affected = 0_u64;
+        loop {
+            match self.recv_message()? {
+                BackendMessage::CommandComplete(tag) => {
+                    rows_affected = parse_command_complete_rows(&tag);
+                }
+                BackendMessage::NotificationResponse(notification) => {
+                    self.push_notification(notification);
+                }
+                BackendMessage::NoticeResponse(_) => {}
+                BackendMessage::ParameterStatus { name, value } => {
+                    self.server_parameters.insert(name, value);
+                }
+                BackendMessage::ErrorResponse(details) => {
+                    if pending_error.is_none() {
+                        pending_error = Some(details);
+                    }
+                }
+                BackendMessage::ReadyForQuery(status) => {
+                    self.transaction_status = status;
+                    if let Some(err) = pending_error {
+                        let ferr = err.to_forge_error();
+                        self.last_error = Some(err);
+                        if let Some(abort_err) = caller_abort {
+                            return Err(abort_err);
+                        }
+                        return Err(ferr);
+                    }
+                    if let Some(abort_err) = caller_abort {
+                        return Err(abort_err);
+                    }
+                    return Ok(rows_affected);
+                }
+                other => {
+                    self.broken = true;
+                    return Err(protocol_error(format!(
+                        "unexpected PostgreSQL backend message while finishing COPY IN: {other:?}"
+                    )));
+                }
+            }
+        }
+    }
+
+    /// Executes a PostgreSQL `COPY ... TO STDOUT` statement, returning each
+    /// `CopyData` (`'d'`) chunk received from the server while enforcing the
+    /// connection's `max_copy_bytes` bound to prevent unbounded memory growth.
+    ///
+    /// # Errors
+    ///
+    /// - Returns [`ERR_DATA_PG_COPY_LIMIT_EXCEEDED`] if cumulative `CopyData`
+    ///   bytes exceed `max_copy_bytes` (discarding excess bytes while cleanly
+    ///   draining the stream to `ReadyForQuery`).
+    /// - Returns [`crate::ERR_DATA_PG_SERVER_ERROR`], [`crate::ERR_DATA_PG_PROTOCOL`],
+    ///   or [`ERR_DATA_PG_CONNECTION`] on server or transport errors.
+    pub fn copy_out(&mut self, sql: &str) -> Result<Vec<Vec<u8>>> {
+        self.ensure_open()?;
+        self.last_error = None;
+        self.send_messages(&[FrontendMessage::Query(sql.to_owned())])?;
+
+        self.wait_for_copy_out_response()?;
+        let collected = self.read_copy_out_chunks()?;
+        self.finish_copy_out(collected)
+    }
+
+    fn wait_for_copy_out_response(&mut self) -> Result<()> {
+        let mut pending_error: Option<PgErrorDetails> = None;
+        loop {
+            match self.recv_message()? {
+                BackendMessage::CopyOutResponse(_) => return Ok(()),
+                BackendMessage::NotificationResponse(notification) => {
+                    self.push_notification(notification);
+                }
+                BackendMessage::NoticeResponse(_) => {}
+                BackendMessage::ParameterStatus { name, value } => {
+                    self.server_parameters.insert(name, value);
+                }
+                BackendMessage::ErrorResponse(details) => {
+                    if pending_error.is_none() {
+                        pending_error = Some(details);
+                    }
+                }
+                BackendMessage::ReadyForQuery(status) => {
+                    self.transaction_status = status;
+                    if let Some(err) = pending_error {
+                        let ferr = err.to_forge_error();
+                        self.last_error = Some(err);
+                        return Err(ferr);
+                    }
+                    return Err(protocol_error(
+                        "PostgreSQL server returned ReadyForQuery without entering COPY OUT mode",
+                    ));
+                }
+                other => {
+                    self.broken = true;
+                    return Err(protocol_error(format!(
+                        "unexpected PostgreSQL backend message while entering COPY OUT: {other:?}"
+                    )));
+                }
+            }
+        }
+    }
+
+    fn read_copy_out_chunks(&mut self) -> Result<CopyOutCollection> {
+        let mut chunks = Vec::new();
+        let mut total_bytes = 0_usize;
+        let mut limit_exceeded: Option<usize> = None;
+        let mut pending_error: Option<PgErrorDetails> = None;
+
+        loop {
+            match self.recv_message()? {
+                BackendMessage::CopyData(data) => {
+                    let next_total = total_bytes.saturating_add(data.len());
+                    if next_total > self.max_copy_bytes {
+                        if limit_exceeded.is_none() {
+                            limit_exceeded = Some(next_total);
+                            chunks.clear();
+                        }
+                        total_bytes = next_total;
+                    } else if limit_exceeded.is_none() {
+                        total_bytes = next_total;
+                        chunks.push(data);
+                    }
+                }
+                BackendMessage::CopyDone => {
+                    return Ok(CopyOutCollection {
+                        chunks,
+                        limit_exceeded,
+                        pending_error,
+                    });
+                }
+                BackendMessage::NotificationResponse(notification) => {
+                    self.push_notification(notification);
+                }
+                BackendMessage::NoticeResponse(_) => {}
+                BackendMessage::ParameterStatus { name, value } => {
+                    self.server_parameters.insert(name, value);
+                }
+                BackendMessage::ErrorResponse(details) => {
+                    if pending_error.is_none() {
+                        pending_error = Some(details);
+                    }
+                }
+                BackendMessage::ReadyForQuery(status) => {
+                    self.transaction_status = status;
+                    if let Some(err) = pending_error {
+                        let ferr = err.to_forge_error();
+                        self.last_error = Some(err);
+                        return Err(ferr);
+                    }
+                    if let Some(attempted) = limit_exceeded {
+                        return Err(ForgeError::new(
+                            ERR_DATA_PG_COPY_LIMIT_EXCEEDED,
+                            format!(
+                                "PostgreSQL COPY OUT exceeded max_copy_bytes limit ({attempted} > {})",
+                                self.max_copy_bytes
+                            ),
+                        ));
+                    }
+                    return Err(protocol_error(
+                        "PostgreSQL COPY OUT ended with ReadyForQuery before CopyDone",
+                    ));
+                }
+                other => {
+                    self.broken = true;
+                    return Err(protocol_error(format!(
+                        "unexpected PostgreSQL backend message during COPY OUT: {other:?}"
+                    )));
+                }
+            }
+        }
+    }
+
+    fn finish_copy_out(&mut self, collected: CopyOutCollection) -> Result<Vec<Vec<u8>>> {
+        let CopyOutCollection {
+            chunks,
+            limit_exceeded,
+            mut pending_error,
+        } = collected;
+        loop {
+            match self.recv_message()? {
+                BackendMessage::CommandComplete(_) | BackendMessage::NoticeResponse(_) => {}
+                BackendMessage::NotificationResponse(notification) => {
+                    self.push_notification(notification);
+                }
+                BackendMessage::ParameterStatus { name, value } => {
+                    self.server_parameters.insert(name, value);
+                }
+                BackendMessage::ErrorResponse(details) => {
+                    if pending_error.is_none() {
+                        pending_error = Some(details);
+                    }
+                }
+                BackendMessage::ReadyForQuery(status) => {
+                    self.transaction_status = status;
+                    if let Some(err) = pending_error {
+                        let ferr = err.to_forge_error();
+                        self.last_error = Some(err);
+                        return Err(ferr);
+                    }
+                    if let Some(attempted) = limit_exceeded {
+                        return Err(ForgeError::new(
+                            ERR_DATA_PG_COPY_LIMIT_EXCEEDED,
+                            format!(
+                                "PostgreSQL COPY OUT exceeded max_copy_bytes limit ({attempted} > {})",
+                                self.max_copy_bytes
+                            ),
+                        ));
+                    }
+                    return Ok(chunks);
+                }
+                other => {
+                    self.broken = true;
+                    return Err(protocol_error(format!(
+                        "unexpected PostgreSQL backend message after CopyDone: {other:?}"
+                    )));
+                }
+            }
+        }
+    }
+
+    /// Drains and returns all buffered asynchronous `LISTEN`/`NOTIFY`
+    /// notifications received on this connection in FIFO order.
+    pub fn drain_notifications(&mut self) -> Vec<PgNotification> {
+        self.notifications.drain(..).collect()
+    }
+
+    /// Returns the number of currently buffered asynchronous notifications.
+    pub fn pending_notification_count(&self) -> usize {
+        self.notifications.len()
+    }
+
+    /// Returns the next asynchronous [`PgNotification`] immediately if already
+    /// buffered, or waits up to `timeout` for a `NotificationResponse` (`'A'`)
+    /// frame to arrive from the server.
+    ///
+    /// Returns `Ok(None)` without marking the connection broken if `timeout`
+    /// elapses before any notification arrives.
+    ///
+    /// # Errors
+    ///
+    /// Returns a connection, protocol, frame-limit, or server error if the
+    /// stream closes or emits an invalid/error frame.
+    pub fn poll_notification(&mut self, timeout: Duration) -> Result<Option<PgNotification>> {
+        if let Some(notification) = self.notifications.pop_front() {
+            return Ok(Some(notification));
+        }
+        self.ensure_open()?;
+
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let read_window = remaining.max(Duration::from_millis(1));
+            let maybe_msg = self.try_recv_async_message(read_window)?;
+            let Some(msg) = maybe_msg else {
+                return Ok(None);
+            };
+            match msg {
+                BackendMessage::NotificationResponse(notification) => {
+                    return Ok(Some(notification));
+                }
+                BackendMessage::NoticeResponse(_) => {}
+                BackendMessage::ParameterStatus { name, value } => {
+                    self.server_parameters.insert(name, value);
+                }
+                BackendMessage::ErrorResponse(details) => {
+                    let ferr = details.to_forge_error();
+                    self.last_error = Some(details);
+                    return Err(ferr);
+                }
+                other => {
+                    self.broken = true;
+                    return Err(protocol_error(format!(
+                        "unexpected asynchronous PostgreSQL backend message while polling notifications: {other:?}"
+                    )));
+                }
+            }
+            if Instant::now() >= deadline {
+                return Ok(None);
+            }
+        }
+    }
+
+    /// Returns `true` if this connection upgraded to TLS via `SSLRequest`.
+    pub const fn is_tls(&self) -> bool {
+        self.is_tls
+    }
+
     /// Returns the most recent `ReadyForQuery` transaction status.
     pub const fn transaction_status(&self) -> PgTransactionStatus {
         self.transaction_status
@@ -695,7 +1245,7 @@ impl PgConnection {
             Ok(())
         };
         if let Some(reader) = self.stream.take() {
-            let _ = reader.get_ref().shutdown(Shutdown::Both);
+            let _ = reader.get_ref().shutdown_stream();
         }
         self.closed = true;
         send_res
@@ -747,6 +1297,9 @@ impl PgConnection {
                     self.backend_secret_key = Some(secret_key);
                 }
                 BackendMessage::NoticeResponse(_) => {}
+                BackendMessage::NotificationResponse(notification) => {
+                    self.push_notification(notification);
+                }
                 BackendMessage::ErrorResponse(details) => {
                     self.broken = true;
                     let ferr = details.to_forge_error();
@@ -896,6 +1449,62 @@ impl PgConnection {
         Ok(())
     }
 
+    fn push_notification(&mut self, notification: PgNotification) {
+        if self.max_notifications == 0 {
+            return;
+        }
+        while self.notifications.len() >= self.max_notifications {
+            let _ = self.notifications.pop_front();
+        }
+        self.notifications.push_back(notification);
+    }
+
+    fn try_recv_async_message(&mut self, timeout: Duration) -> Result<Option<BackendMessage>> {
+        let io_timeout = self.io_timeout;
+        let max_frame_bytes = self.max_frame_bytes;
+        let Some(reader) = self.stream.as_mut() else {
+            return Err(conn_error("PostgreSQL connection stream is unavailable"));
+        };
+
+        let mut tag_buf = [0_u8; 1];
+        if reader.buffer().is_empty() {
+            let _ = reader.get_ref().set_read_timeout(Some(timeout));
+        }
+
+        let first_read = reader.read(&mut tag_buf);
+        let _ = reader.get_ref().set_read_timeout(Some(io_timeout));
+
+        match first_read {
+            Ok(0) => {
+                self.broken = true;
+                Err(conn_error(
+                    "PostgreSQL server closed connection while waiting for notification",
+                ))
+            }
+            Ok(_) => match read_backend_message_after_tag(reader, tag_buf[0], max_frame_bytes) {
+                Ok(msg) => Ok(Some(msg)),
+                Err(err) => {
+                    self.broken = true;
+                    Err(err)
+                }
+            },
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(err) => {
+                self.broken = true;
+                Err(conn_error(format!(
+                    "failed to poll PostgreSQL notification: {err}"
+                )))
+            }
+        }
+    }
+
     fn recv_message(&mut self) -> Result<BackendMessage> {
         let Some(reader) = self.stream.as_mut() else {
             return Err(conn_error("PostgreSQL connection stream is unavailable"));
@@ -916,7 +1525,7 @@ impl Drop for PgConnection {
             let _ = self.send_messages(&[FrontendMessage::Terminate]);
         }
         if let Some(reader) = self.stream.take() {
-            let _ = reader.get_ref().shutdown(Shutdown::Both);
+            let _ = reader.get_ref().shutdown_stream();
         }
         self.closed = true;
     }
@@ -1108,6 +1717,63 @@ fn connect_tcp(config: &PgClientConfig) -> Result<TcpStream> {
         .map_err(|err| conn_error(format!("failed to set TCP_NODELAY: {err}")))?;
 
     Ok(stream)
+}
+
+fn negotiate_ssl(
+    mut stream: TcpStream,
+    config: &PgClientConfig,
+) -> Result<(Box<dyn PgIoStream>, bool)> {
+    match config.ssl_mode {
+        PgSslMode::Disable => Ok((Box::new(stream), false)),
+        PgSslMode::Prefer | PgSslMode::Require => {
+            let ssl_req = encode_frontend_message(&FrontendMessage::SslRequest)?;
+            stream
+                .write_all(&ssl_req)
+                .and_then(|()| stream.flush())
+                .map_err(|err| {
+                    conn_error(format!("failed to write PostgreSQL SSLRequest: {err}"))
+                })?;
+
+            let mut reply = [0_u8; 1];
+            stream.read_exact(&mut reply).map_err(|err| {
+                conn_error(format!(
+                    "failed to read PostgreSQL SSLRequest response byte: {err}"
+                ))
+            })?;
+
+            match reply[0] {
+                b'S' => {
+                    let Some(upgrader) = config.tls_upgrader.as_ref() else {
+                        return Err(ForgeError::new(
+                            ERR_DATA_PG_TLS_REQUIRED,
+                            "PostgreSQL server accepted SSLRequest ('S'), but no PgTlsUpgrader was configured",
+                        ));
+                    };
+                    let tls_stream = upgrader.upgrade(stream, &config.host)?;
+                    Ok((tls_stream, true))
+                }
+                b'N' => {
+                    if config.ssl_mode == PgSslMode::Require {
+                        Err(ForgeError::new(
+                            ERR_DATA_PG_TLS_REQUIRED,
+                            "PostgreSQL server refused SSLRequest ('N') while PgSslMode::Require is enabled",
+                        ))
+                    } else {
+                        Ok((Box::new(stream), false))
+                    }
+                }
+                other => Err(protocol_error(format!(
+                    "unexpected PostgreSQL SSLRequest response byte: 0x{other:02x}"
+                ))),
+            }
+        }
+    }
+}
+
+struct CopyOutCollection {
+    chunks: Vec<Vec<u8>>,
+    limit_exceeded: Option<usize>,
+    pending_error: Option<PgErrorDetails>,
 }
 
 struct StartupAuthContext {
