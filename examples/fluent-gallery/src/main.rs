@@ -35,15 +35,16 @@ use forge_ui_core::{
 use forge_ui_d2d::{AppContext, FluentApp, FluentWindow, FluentWindowConfig, ViewContext};
 use forge_ui_fluent::{
     AutoSuggestBox, AutoSuggestOutcome, BadgeTone, BuiltScene, ButtonVariant, CalendarDate,
-    CalendarDatePicker, ChartColorToken, ChartKind, ChartPoint, ChartSeries, ColorPicker,
-    ComboBoxState, CommandBarItem, CommandBarState, ContentDialogDefaultButton,
-    ContentDialogResult, ContentDialogState, DataChart, DataGridColumn, DataGridRow, DataGridState,
+    CalendarDatePicker, ChartColorToken, ChartKind, ChartPoint, ChartSeries, CodeEditorState,
+    ColorPicker, ComboBoxState, CommandBarItem, CommandBarState, CommandPaletteEvent,
+    CommandPaletteItem, CommandPaletteState, ContentDialogDefaultButton, ContentDialogResult,
+    ContentDialogState, DataChart, DataGridColumn, DataGridRow, DataGridState, FindOptions,
     FluentSpacing, FluentTheme, InfoBarAction, InfoBarSeverity, KEY_SETTINGS_BREADCRUMB,
     KEY_SETTINGS_DISPLAY_EXPANDER, KEY_SETTINGS_SCALE_NUMBER_BOX, ListViewState, MenuFlyoutItem,
     MenuFlyoutOutcome, MenuFlyoutState, NavigationItem, NavigationViewState, ProgressState,
-    ProgressStatus, RgbColor, SettingsInspectorState, SortDirection, TabItem, TabViewState,
-    TextStyle, TextTone, ThemeMode, ToastHostState, TooltipState, TreeViewState, VirtualItem,
-    Widget, build_scene,
+    ProgressStatus, RgbColor, SettingsInspectorState, SortDirection, SyntaxLanguage, TabItem,
+    TabViewState, TextStyle, TextTone, ThemeMode, ToastHostState, ToastSeverity, TooltipState,
+    TreeViewState, VirtualItem, Widget, build_scene,
 };
 use forge_windows::{BackdropMaterial, UiaControlKind, WindowVisibility};
 
@@ -93,6 +94,27 @@ const KEY_COLOR_PICKER: &str = "p26b_color_picker";
 const KEY_CHART_LINE: &str = "p26b_chart_line";
 const KEY_CHART_BAR: &str = "p26b_chart_bar";
 const KEY_CHART_SPARKLINE: &str = "p26b_chart_sparkline";
+const KEY_WS_EDITOR: &str = "p32a_code_editor";
+const KEY_WS_FIND_BOX: &str = "p32a_find_box";
+const KEY_WS_REPLACE_BOX: &str = "p32a_replace_box";
+const ACTION_WS_LANG_RUST: &str = "p32a_lang_rust";
+const ACTION_WS_LANG_CSHARP: &str = "p32a_lang_csharp";
+const ACTION_WS_LANG_JSON: &str = "p32a_lang_json";
+const ACTION_WS_REPLACE_ALL: &str = "p32a_replace_all";
+const ACTION_WS_UNDO: &str = "p32a_undo";
+const ACTION_WS_REDO: &str = "p32a_redo";
+const ACTION_WS_OPEN_PALETTE: &str = "p32a_open_palette";
+const ACTION_WS_TOAST_TIMED: &str = "p32a_toast_timed";
+const ACTION_WS_TOAST_PINNED: &str = "p32a_toast_pinned";
+const ACTION_WS_TOAST_DISMISS_ALL: &str = "p32a_toast_dismiss_all";
+const KEY_WS_TOAST_STACK: &str = "p32a_toast_stack";
+const KEY_WS_COMMAND_PALETTE: &str = "p32a_command_palette";
+
+const SAMPLE_RUST_CODE: &str = "// FORGE Phase 32A — Fluent 2 CodeEditor (Rust)\npub fn evaluate_frame(value: usize) -> Result<usize, &'static str> {\n    let scaled = (value * 2) + [1, 2, 3][0];\n    if scaled > 0 {\n        Ok(scaled)\n    } else {\n        Err(\"empty\")\n    }\n}";
+
+const SAMPLE_CSHARP_CODE: &str = "// FORGE Phase 32A — Fluent 2 CodeEditor (C#)\npublic sealed class WorkspaceShell {\n    public async Task<int> ComputeAsync(int value) {\n        var total = (value + 42);\n        return total;\n    }\n}";
+
+const SAMPLE_JSON_CODE: &str = "{\n  \"phase\": \"32A\",\n  \"editor\": {\n    \"virtualized\": true,\n    \"maxLines\": 20000,\n    \"theme\": \"Fluent2\"\n  }\n}";
 
 const ANIM_THEME_THUMB: &str = "theme_toggle_thumb";
 const ANIM_PROGRESS: &str = "counter_progress";
@@ -152,6 +174,12 @@ struct FluentGalleryApp {
     bar_chart: DataChart,
     sparkline_chart: DataChart,
     last_chart_hit: Option<String>,
+    code_editor: CodeEditorState,
+    ws_find_input: TextEditState,
+    ws_replace_input: TextEditState,
+    ws_last_replaced: usize,
+    ws_toasts: ToastHostState,
+    command_palette: CommandPaletteState,
 }
 
 impl FluentGalleryApp {
@@ -165,6 +193,7 @@ impl FluentGalleryApp {
             NavigationItem::new("productivity", "Productivity", "⌘").badge("16C"),
             NavigationItem::new("settings", "Settings & Inspector", "⚙").badge("22A"),
             NavigationItem::new("pickers", "Data & Pickers", "◷").badge("26B"),
+            NavigationItem::new("workspace", "Workspace & Editor", "⌨").badge("32A"),
         ]);
 
         let mut list = ListViewState::new(
@@ -356,6 +385,45 @@ impl FluentGalleryApp {
                 .with_color_token(ChartColorToken::Warning),
             );
 
+        let mut code_editor =
+            CodeEditorState::new("workspace.rs", SyntaxLanguage::Rust, SAMPLE_RUST_CODE);
+        code_editor.viewport_height_px = 240.0;
+        let mut ws_find_input = TextEditState::new();
+        ws_find_input.set_text("value");
+        code_editor.find_query = String::from("value");
+        let mut ws_replace_input = TextEditState::new();
+        ws_replace_input.set_text("metric");
+
+        let command_palette = CommandPaletteState::new(vec![
+            CommandPaletteItem::new("ws.lang.rust", "Switch Editor to Rust")
+                .category("Language")
+                .shortcut_hint("Alt+1")
+                .description("Load Rust sample with syntax highlighting"),
+            CommandPaletteItem::new("ws.lang.csharp", "Switch Editor to C#")
+                .category("Language")
+                .shortcut_hint("Alt+2")
+                .description("Load C# sample with syntax highlighting"),
+            CommandPaletteItem::new("ws.lang.json", "Switch Editor to JSON")
+                .category("Language")
+                .shortcut_hint("Alt+3")
+                .description("Load JSON document with syntax highlighting"),
+            CommandPaletteItem::new("ws.disabled", "Admin Diagnostics (Locked)")
+                .category("System")
+                .enabled(false),
+            CommandPaletteItem::new("ws.toast.timed", "Push Timed Success Toast")
+                .category("Toast")
+                .shortcut_hint("Alt+T"),
+            CommandPaletteItem::new("ws.toast.pinned", "Push Pinned Warning Toast")
+                .category("Toast"),
+            CommandPaletteItem::new("ws.toast.clear", "Dismiss All Toasts").category("Toast"),
+            CommandPaletteItem::new("ws.editor.undo", "Undo Editor Change")
+                .category("Editor")
+                .shortcut_hint("Ctrl+Z"),
+            CommandPaletteItem::new("ws.editor.redo", "Redo Editor Change")
+                .category("Editor")
+                .shortcut_hint("Ctrl+Y"),
+        ]);
+
         Self {
             nav,
             counter: 0,
@@ -397,6 +465,12 @@ impl FluentGalleryApp {
             bar_chart,
             sparkline_chart,
             last_chart_hit: None,
+            code_editor,
+            ws_find_input,
+            ws_replace_input,
+            ws_last_replaced: 0,
+            ws_toasts: ToastHostState::new().with_max_visible(4),
+            command_palette,
         }
     }
 
@@ -1030,6 +1104,191 @@ impl FluentGalleryApp {
         .key(KEY_SCROLL)
     }
 
+    fn switch_editor_language(&mut self, language: SyntaxLanguage) {
+        let (title, sample) = match language {
+            SyntaxLanguage::Rust => ("workspace.rs", SAMPLE_RUST_CODE),
+            SyntaxLanguage::CSharp => ("WorkspaceShell.cs", SAMPLE_CSHARP_CODE),
+            SyntaxLanguage::Json => ("workspace.json", SAMPLE_JSON_CODE),
+            SyntaxLanguage::PlainText => ("notes.txt", "FORGE Phase 32A Plain Text"),
+        };
+        self.code_editor.title = String::from(title);
+        self.code_editor.set_language(language);
+        self.code_editor.set_text(sample);
+    }
+
+    fn execute_palette_command(&mut self, cmd_id: &str) {
+        match cmd_id {
+            "ws.lang.rust" => self.switch_editor_language(SyntaxLanguage::Rust),
+            "ws.lang.csharp" => self.switch_editor_language(SyntaxLanguage::CSharp),
+            "ws.lang.json" => self.switch_editor_language(SyntaxLanguage::Json),
+            "ws.toast.timed" => {
+                let _ = self.ws_toasts.push_toast(
+                    "Build Succeeded",
+                    "Phase 32A workspace task completed.",
+                    ToastSeverity::Success,
+                    Some(2_000),
+                    false,
+                    None,
+                    None,
+                );
+            }
+            "ws.toast.pinned" => {
+                let _ = self.ws_toasts.push_toast(
+                    "Pinned Diagnostic",
+                    "Pinned alert persists across virtual clock ticks.",
+                    ToastSeverity::Warning,
+                    Some(1_500),
+                    true,
+                    Some(String::from("Inspect")),
+                    Some(String::from("ws.inspect.pinned")),
+                );
+            }
+            "ws.toast.clear" => self.ws_toasts.dismiss_all(),
+            "ws.editor.undo" => {
+                let _ = self.code_editor.undo();
+            }
+            "ws.editor.redo" => {
+                let _ = self.code_editor.redo();
+            }
+            _ => {}
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn build_workspace_page(&self, ctx: &ViewContext<'_>) -> Widget {
+        let cursor = self.code_editor.cursor();
+        let editor_status = format!(
+            "{} · Ln {}, Col {} · {} lines",
+            self.code_editor.language.display_name(),
+            cursor.line + 1,
+            cursor.col + 1,
+            self.code_editor.line_count(),
+        );
+        let palette_badge = self.command_palette.last_executed.as_deref().map_or_else(
+            || String::from("Palette: Ready (Ctrl+K)"),
+            |id| format!("Last Cmd: {id}"),
+        );
+        let toast_badge = if self.ws_toasts.overflow_count() > 0 {
+            format!(
+                "Toasts: {} (+{} overflow)",
+                self.ws_toasts.visible_items().len(),
+                self.ws_toasts.overflow_count()
+            )
+        } else {
+            format!("Toasts: {}", self.ws_toasts.len())
+        };
+        let match_count = self
+            .code_editor
+            .find_all(self.ws_find_input.text(), FindOptions::new(true, true))
+            .len();
+
+        Widget::scroll_view(
+            self.scroll,
+            vec![
+                Self::build_header(ctx),
+                Widget::divider(),
+                Widget::card(vec![
+                    Widget::row(vec![
+                        Widget::text(
+                            "Command Palette (Ctrl+K) & ToastHost Notification Stack",
+                            TextStyle::Subtitle,
+                        ),
+                        Widget::spacer(),
+                        Widget::badge(palette_badge, BadgeTone::Accent),
+                        Widget::badge(toast_badge, BadgeTone::Success),
+                    ])
+                    .gap(FluentSpacing::SM),
+                    Widget::row(vec![
+                        Widget::button("Open Command Palette (Ctrl+K)", ButtonVariant::Accent)
+                            .key(ACTION_WS_OPEN_PALETTE),
+                        Widget::button("Push Timed Toast", ButtonVariant::Standard)
+                            .key(ACTION_WS_TOAST_TIMED),
+                        Widget::button("Push Pinned Alert", ButtonVariant::Standard)
+                            .key(ACTION_WS_TOAST_PINNED),
+                        Widget::button("Dismiss All Toasts", ButtonVariant::Subtle)
+                            .key(ACTION_WS_TOAST_DISMISS_ALL),
+                    ])
+                    .gap(FluentSpacing::SM),
+                ])
+                .gap(FluentSpacing::SM),
+                Widget::card(vec![
+                    Widget::row(vec![
+                        Widget::text(
+                            "Virtualized Syntax-Highlighted CodeEditor",
+                            TextStyle::Subtitle,
+                        ),
+                        Widget::spacer(),
+                        Widget::badge(editor_status, BadgeTone::Accent),
+                        Widget::badge(
+                            format!(
+                                "Matches: {match_count} · Replaced: {}",
+                                self.ws_last_replaced
+                            ),
+                            BadgeTone::Neutral,
+                        ),
+                    ])
+                    .gap(FluentSpacing::SM),
+                    Widget::row(vec![
+                        Widget::button(
+                            "Rust",
+                            if self.code_editor.language == SyntaxLanguage::Rust {
+                                ButtonVariant::Accent
+                            } else {
+                                ButtonVariant::Standard
+                            },
+                        )
+                        .key(ACTION_WS_LANG_RUST),
+                        Widget::button(
+                            "C#",
+                            if self.code_editor.language == SyntaxLanguage::CSharp {
+                                ButtonVariant::Accent
+                            } else {
+                                ButtonVariant::Standard
+                            },
+                        )
+                        .key(ACTION_WS_LANG_CSHARP),
+                        Widget::button(
+                            "JSON",
+                            if self.code_editor.language == SyntaxLanguage::Json {
+                                ButtonVariant::Accent
+                            } else {
+                                ButtonVariant::Standard
+                            },
+                        )
+                        .key(ACTION_WS_LANG_JSON),
+                        Widget::spacer(),
+                        Widget::button("Undo", ButtonVariant::Standard)
+                            .enabled(self.code_editor.can_undo())
+                            .key(ACTION_WS_UNDO),
+                        Widget::button("Redo", ButtonVariant::Standard)
+                            .enabled(self.code_editor.can_redo())
+                            .key(ACTION_WS_REDO),
+                    ])
+                    .gap(FluentSpacing::SM),
+                    Widget::row(vec![
+                        Widget::text_box(&self.ws_find_input, "Find whole word...")
+                            .width(Length::Fixed(180.0))
+                            .key(KEY_WS_FIND_BOX),
+                        Widget::text_box(&self.ws_replace_input, "Replace with...")
+                            .width(Length::Fixed(180.0))
+                            .key(KEY_WS_REPLACE_BOX),
+                        Widget::button("Replace All", ButtonVariant::Standard)
+                            .key(ACTION_WS_REPLACE_ALL),
+                    ])
+                    .gap(FluentSpacing::SM),
+                    Widget::code_editor(&self.code_editor)
+                        .width(Length::Fill)
+                        .height(Length::Fixed(240.0))
+                        .key(KEY_WS_EDITOR),
+                ])
+                .gap(FluentSpacing::SM),
+            ],
+        )
+        .padding(Edges::all(FluentSpacing::XL))
+        .gap(FluentSpacing::MD)
+        .key(KEY_SCROLL)
+    }
+
     fn active_page_widget(&self, ctx: &ViewContext<'_>) -> Widget {
         match self.nav.selected_id().unwrap_or("controls") {
             "datagrid" => self.build_data_grid_page(ctx),
@@ -1038,6 +1297,7 @@ impl FluentGalleryApp {
             "productivity" => self.build_productivity_page(ctx),
             "settings" => self.build_settings_page(ctx),
             "pickers" => self.build_pickers_page(ctx),
+            "workspace" => self.build_workspace_page(ctx),
             _ => self.build_controls_page(ctx),
         }
     }
@@ -1055,11 +1315,16 @@ impl FluentApp for FluentGalleryApp {
         if !self.toasts.is_empty() {
             layers.push(Widget::toast_host(&self.toasts).key(KEY_TOAST_HOST));
         }
+        if !self.ws_toasts.is_empty() {
+            layers.push(Widget::toast_stack(&self.ws_toasts).key(KEY_WS_TOAST_STACK));
+        }
         if self.tooltip.is_visible() || self.tooltip.target_key.is_some() {
             layers.push(Widget::tooltip_overlay(&self.tooltip));
         }
 
-        if self.content_dialog.is_visible() {
+        if self.command_palette.is_open() {
+            layers.push(Widget::command_palette(&self.command_palette).key(KEY_WS_COMMAND_PALETTE));
+        } else if self.content_dialog.is_visible() {
             layers.push(
                 Widget::content_dialog_from_state(
                     "FORGE ContentDialog",
@@ -1101,6 +1366,29 @@ impl FluentApp for FluentGalleryApp {
             return;
         }
         if self.toasts.handle_dismiss_action(KEY_TOAST_HOST, action) {
+            return;
+        }
+        if self
+            .ws_toasts
+            .handle_action(KEY_WS_TOAST_STACK, action)
+            .is_some()
+        {
+            return;
+        }
+        if action == format!("{KEY_WS_COMMAND_PALETTE}::search") {
+            if let CommandPaletteEvent::Executed(cmd_id) = self.command_palette.execute_selected() {
+                self.execute_palette_command(&cmd_id);
+            }
+            return;
+        }
+        if let Some(idx_str) = action.strip_prefix(&format!("{KEY_WS_COMMAND_PALETTE}::item::"))
+            && let Ok(idx) = idx_str.parse::<usize>()
+        {
+            if let CommandPaletteEvent::Executed(cmd_id) =
+                self.command_palette.execute_filtered_index(idx)
+            {
+                self.execute_palette_command(&cmd_id);
+            }
             return;
         }
         if self.settings_inspector.handle_action(action) {
@@ -1271,6 +1559,28 @@ impl FluentApp for FluentGalleryApp {
             ACTION_OPEN_FLYOUT => {
                 self.context_menu.open_at(Point::new(340.0, 200.0));
             }
+            ACTION_WS_LANG_RUST => self.switch_editor_language(SyntaxLanguage::Rust),
+            ACTION_WS_LANG_CSHARP => self.switch_editor_language(SyntaxLanguage::CSharp),
+            ACTION_WS_LANG_JSON => self.switch_editor_language(SyntaxLanguage::Json),
+            ACTION_WS_REPLACE_ALL => {
+                self.ws_last_replaced = self.code_editor.replace_all(
+                    self.ws_find_input.text(),
+                    self.ws_replace_input.text(),
+                    FindOptions::new(true, true),
+                );
+            }
+            ACTION_WS_UNDO => {
+                let _ = self.code_editor.undo();
+            }
+            ACTION_WS_REDO => {
+                let _ = self.code_editor.redo();
+            }
+            ACTION_WS_OPEN_PALETTE => {
+                let _ = self.command_palette.open();
+            }
+            ACTION_WS_TOAST_TIMED => self.execute_palette_command("ws.toast.timed"),
+            ACTION_WS_TOAST_PINNED => self.execute_palette_command("ws.toast.pinned"),
+            ACTION_WS_TOAST_DISMISS_ALL => self.ws_toasts.dismiss_all(),
             _ => {}
         }
     }
@@ -1282,6 +1592,31 @@ impl FluentApp for FluentGalleryApp {
         clipboard: &mut dyn Clipboard,
         _ctx: &mut AppContext,
     ) -> bool {
+        if key == format!("{KEY_WS_COMMAND_PALETTE}::search") {
+            let prev_query = self.command_palette.query.clone();
+            let prev_sel = self.command_palette.selected_index;
+            let ev = self.command_palette.handle_key(event);
+            if let CommandPaletteEvent::Executed(cmd_id) = ev {
+                self.execute_palette_command(&cmd_id);
+                return true;
+            }
+            return ev != CommandPaletteEvent::None
+                || self.command_palette.query != prev_query
+                || self.command_palette.selected_index != prev_sel;
+        }
+        if key == KEY_WS_EDITOR {
+            return self.code_editor.handle_key(event, Some(clipboard));
+        }
+        if key == KEY_WS_FIND_BOX {
+            let changed = self.ws_find_input.handle_key(event, clipboard);
+            if changed {
+                self.code_editor.find_query = self.ws_find_input.text().to_owned();
+            }
+            return changed;
+        }
+        if key == KEY_WS_REPLACE_BOX {
+            return self.ws_replace_input.handle_key(event, clipboard);
+        }
         if key == KEY_TEXT_BOX {
             self.text_input.handle_key(event, clipboard)
         } else if key == KEY_AUTO_SUGGEST {
@@ -1312,6 +1647,10 @@ impl FluentApp for FluentGalleryApp {
         } else if scroll_key == KEY_DATA_GRID {
             let before = self.data_grid.scroll_offset_y;
             let after = self.data_grid.scroll_by_y(delta_y);
+            (after - before).abs() > f32::EPSILON
+        } else if scroll_key == KEY_WS_EDITOR {
+            let before = self.code_editor.scroll_top_px;
+            let after = self.code_editor.scroll_by(delta_y);
             (after - before).abs() > f32::EPSILON
         } else if scroll_key == KEY_SCROLL {
             self.scroll
@@ -1492,6 +1831,12 @@ impl FluentApp for FluentGalleryApp {
     }
 
     fn on_global_key(&mut self, event: KeyEvent, _ctx: &mut AppContext) -> bool {
+        if CommandPaletteState::is_toggle_shortcut(event) {
+            return self.command_palette.toggle() != CommandPaletteEvent::None;
+        }
+        if self.command_palette.is_open() {
+            return false;
+        }
         if self.context_menu.is_open() {
             return !matches!(
                 self.context_menu.handle_key(event),
@@ -1537,6 +1882,9 @@ impl FluentApp for FluentGalleryApp {
     }
 
     fn on_escape(&mut self, _ctx: &mut AppContext) -> bool {
+        if self.command_palette.close() == CommandPaletteEvent::Closed {
+            return true;
+        }
         if self.context_menu.close() {
             return true;
         }
@@ -1589,6 +1937,9 @@ impl FluentApp for FluentGalleryApp {
         }
         self.combo.tick(dt_ms);
         if !self.toasts.advance(dt_ms).is_empty() {
+            changed = true;
+        }
+        if !self.ws_toasts.advance(dt_ms).is_empty() {
             changed = true;
         }
         if self.settings_inspector.advance(dt_ms) {
@@ -2548,6 +2899,201 @@ fn verify_phase_26b_data_and_pickers(
     })
 }
 
+#[allow(clippy::struct_excessive_bools)]
+struct Phase32aCheckReport {
+    page_selected: String,
+    editor_replace_undo_ok: bool,
+    toast_pinned_survived: bool,
+    palette_executed: String,
+    all_themes_ok: bool,
+    uia_roles_ok: bool,
+}
+
+#[allow(clippy::too_many_lines)]
+fn verify_phase_32a_workspace_shell(
+    window: &mut FluentWindow<FluentGalleryApp>,
+) -> Result<Phase32aCheckReport> {
+    // Switch to the 8th page: Workspace & Editor (item::7).
+    let nav_ws_rect = require_rect(window, &format!("{KEY_NAV}::item::7"))?;
+    let _ = window.simulate_pointer_click(nav_ws_rect.center())?;
+    let page_selected = window.app().nav.selected_id().unwrap_or("").to_owned();
+    if page_selected != "workspace" {
+        return Err(ForgeError::new(
+            ErrorCode::INTERNAL_INVARIANT,
+            format!("expected NavigationView 'workspace' page, got '{page_selected}'"),
+        ));
+    }
+    window.accessibility().verify_tree_integrity()?;
+
+    // 1. CodeEditor language switcher + Find & Replace + Undo/Redo round-trip.
+    let csharp_btn = require_rect(window, ACTION_WS_LANG_CSHARP)?;
+    let _ = window.simulate_pointer_click(csharp_btn.center())?;
+    if window.app().code_editor.language != SyntaxLanguage::CSharp {
+        return Err(ForgeError::new(
+            ErrorCode::INTERNAL_INVARIANT,
+            "CodeEditor did not switch to C# syntax language",
+        ));
+    }
+    let rust_btn = require_rect(window, ACTION_WS_LANG_RUST)?;
+    let _ = window.simulate_pointer_click(rust_btn.center())?;
+    if window.app().code_editor.language != SyntaxLanguage::Rust {
+        return Err(ForgeError::new(
+            ErrorCode::INTERNAL_INVARIANT,
+            "CodeEditor did not switch back to Rust syntax language",
+        ));
+    }
+
+    let replace_btn = require_rect(window, ACTION_WS_REPLACE_ALL)?;
+    let _ = window.simulate_pointer_click(replace_btn.center())?;
+    let replaced_text = window.app().code_editor.text();
+    let undo_btn = require_rect(window, ACTION_WS_UNDO)?;
+    let _ = window.simulate_pointer_click(undo_btn.center())?;
+    let undone_text = window.app().code_editor.text();
+    let redo_btn = require_rect(window, ACTION_WS_REDO)?;
+    let _ = window.simulate_pointer_click(redo_btn.center())?;
+    let redone_text = window.app().code_editor.text();
+    let editor_replace_undo_ok = window.app().ws_last_replaced == 2
+        && replaced_text.contains("metric")
+        && undone_text.contains("value")
+        && redone_text.contains("metric");
+    if !editor_replace_undo_ok {
+        return Err(ForgeError::new(
+            ErrorCode::INTERNAL_INVARIANT,
+            format!(
+                "CodeEditor Find/Replace + Undo/Redo failed (replaced={})",
+                window.app().ws_last_replaced
+            ),
+        ));
+    }
+
+    // 2. ToastHost: push timed toast + pinned toast -> advance 2200ms -> timed expires, pinned survives.
+    let timed_btn = require_rect(window, ACTION_WS_TOAST_TIMED)?;
+    let _ = window.simulate_pointer_click(timed_btn.center())?;
+    let pinned_btn = require_rect(window, ACTION_WS_TOAST_PINNED)?;
+    let _ = window.simulate_pointer_click(pinned_btn.center())?;
+    let _ = window.advance_animations(2_200.0)?;
+    let toast_pinned_survived = window.app().ws_toasts.len() == 1
+        && window.app().ws_toasts.items()[0].pinned
+        && window
+            .accessibility()
+            .inspect()
+            .has_role(AccessibleRole::LiveRegion)
+        && window
+            .accessibility()
+            .inspect()
+            .has_role(AccessibleRole::Alert);
+    if !toast_pinned_survived {
+        return Err(ForgeError::new(
+            ErrorCode::INTERNAL_INVARIANT,
+            format!(
+                "ToastHost pinned persistence or UIA LiveRegion check failed (len={})",
+                window.app().ws_toasts.len()
+            ),
+        ));
+    }
+
+    // 3. CommandPalette: open via Ctrl+K, verify Dialog/SearchBox/ListItem UIA roles, type "json", Enter -> ws.lang.json.
+    let _ = window.simulate_key(KeyEvent::Shortcut(KeyChord::ctrl(KeyCode::char('k'))))?;
+    if !window.app().command_palette.is_open() {
+        return Err(ForgeError::new(
+            ErrorCode::INTERNAL_INVARIANT,
+            "Ctrl+K did not open CommandPalette overlay",
+        ));
+    }
+    window.accessibility().verify_tree_integrity()?;
+    let open_report = window.accessibility().inspect();
+    let uia_roles_ok = open_report.valid
+        && open_report.has_role(AccessibleRole::Dialog)
+        && open_report.has_role(AccessibleRole::SearchBox)
+        && open_report.has_role(AccessibleRole::ListItem)
+        && open_report.has_role(AccessibleRole::LiveRegion)
+        && open_report.has_role(AccessibleRole::Alert)
+        && open_report.has_role(AccessibleRole::CodeEditor);
+    if !uia_roles_ok {
+        return Err(ForgeError::new(
+            ErrorCode::INTERNAL_INVARIANT,
+            format!("Phase 32A Workspace page failed UIA role check: {open_report:?}"),
+        ));
+    }
+
+    window.simulate_text("json")?;
+    let _ = window.simulate_key(KeyEvent::Enter)?;
+    let palette_executed = window
+        .app()
+        .command_palette
+        .last_executed
+        .clone()
+        .unwrap_or_default();
+    if palette_executed != "ws.lang.json"
+        || window.app().command_palette.is_open()
+        || window.app().code_editor.language != SyntaxLanguage::Json
+    {
+        return Err(ForgeError::new(
+            ErrorCode::INTERNAL_INVARIANT,
+            format!(
+                "CommandPalette execution failed (executed='{palette_executed}', open={}, lang={:?})",
+                window.app().command_palette.is_open(),
+                window.app().code_editor.language
+            ),
+        ));
+    }
+
+    // Dismiss pinned toast cleanly before theme sweep.
+    let dismiss_all_btn = require_rect(window, ACTION_WS_TOAST_DISMISS_ALL)?;
+    let _ = window.simulate_pointer_click(dismiss_all_btn.center())?;
+
+    // 4. Verify Light, Dark, and High-Contrast rendering of the 8th page.
+    let env = *window.environment();
+    let dpi = window.window_dpi()?;
+    let backdrop = window.backdrop_status();
+    let animations = AnimationTimeline::new();
+    let input = InputState::new();
+    let viewport = Size::new(1120.0, 760.0);
+    let mut all_themes_ok = true;
+    for theme in [
+        FluentTheme::light(),
+        FluentTheme::dark(),
+        FluentTheme::high_contrast(),
+    ] {
+        let ctx = ViewContext {
+            environment: &env,
+            theme: &theme,
+            dpi,
+            viewport,
+            frames_rendered: 1,
+            accessibility_node_count: 0,
+            backdrop,
+            animations: &animations,
+        };
+        let widget = window.app().view(&ctx);
+        let scene = build_scene(&widget, viewport, &theme, &input, &EstimatedTextMeasurer);
+        scene.accessibility.verify_tree_integrity()?;
+        if scene.commands.len() <= 20 || scene.code_editor_by_key(KEY_WS_EDITOR).is_none() {
+            all_themes_ok = false;
+        }
+    }
+    if !all_themes_ok {
+        return Err(ForgeError::new(
+            ErrorCode::INTERNAL_INVARIANT,
+            "Phase 32A Workspace & Editor page failed Light/Dark/High-Contrast scene check",
+        ));
+    }
+
+    window.accessibility().verify_tree_integrity()?;
+
+    // Navigate back cleanly to controls.
+    let _ = window.simulate_key(KeyEvent::Left(Modifiers::ALT))?;
+
+    Ok(Phase32aCheckReport {
+        page_selected,
+        editor_replace_undo_ok,
+        toast_pinned_survived,
+        palette_executed,
+        all_themes_ok,
+        uia_roles_ok,
+    })
+}
+
 fn verify_toggle_and_thumb_animation(
     window: &mut FluentWindow<FluentGalleryApp>,
     initial_theme: ThemeMode,
@@ -2603,6 +3149,7 @@ struct SmokeReport<'a> {
     p16c_report: &'a Phase16cCheckReport,
     p22a_report: &'a Phase22aCheckReport,
     p26b_report: &'a Phase26bCheckReport,
+    p32a_report: &'a Phase32aCheckReport,
 }
 
 #[allow(clippy::too_many_lines)]
@@ -2616,6 +3163,7 @@ fn print_smoke_report(r: &SmokeReport<'_>) {
     println!("FORGE Phase 16C Productivity Shell Smoke Test: PASS");
     println!("FORGE Phase 22A Settings & Inspector Smoke Test: PASS");
     println!("FORGE Phase 26B Data & Pickers Smoke Test: PASS");
+    println!("FORGE Phase 32A Workspace & Editor Smoke Test: PASS");
     println!("os_version={}", env.version());
     println!("windows_11={}", env.is_windows_11());
     println!("window_dpi={}", r.dpi.dpi());
@@ -2708,6 +3256,7 @@ fn print_smoke_report(r: &SmokeReport<'_>) {
     println!("p22a_undo_redo_ok={}", r.p22a_report.undo_redo_ok);
     println!("p22a_uia_roles_ok={}", r.p22a_report.uia_roles_ok);
     print_phase_26b_smoke_lines(r.p26b_report);
+    print_phase_32a_smoke_lines(r.p32a_report);
     println!("resized_client={}x{}", r.resized.width, r.resized.height);
     println!("frames_rendered={}", r.final_frame.frames_rendered);
 }
@@ -2721,6 +3270,21 @@ fn print_phase_26b_smoke_lines(report: &Phase26bCheckReport) {
     println!("p26b_charts_plotted_total={}", report.charts_plotted_total);
     println!("p26b_all_themes_ok={}", report.all_themes_ok);
     println!("p26b_uia_roles_ok={}", report.uia_roles_ok);
+}
+
+fn print_phase_32a_smoke_lines(report: &Phase32aCheckReport) {
+    println!("p32a_page_selected={}", report.page_selected);
+    println!(
+        "p32a_editor_replace_undo_ok={}",
+        report.editor_replace_undo_ok
+    );
+    println!(
+        "p32a_toast_pinned_survived={}",
+        report.toast_pinned_survived
+    );
+    println!("p32a_palette_executed={}", report.palette_executed);
+    println!("p32a_all_themes_ok={}", report.all_themes_ok);
+    println!("p32a_uia_roles_ok={}", report.uia_roles_ok);
 }
 
 fn run_smoke_test(mut window: FluentWindow<FluentGalleryApp>) -> Result<()> {
@@ -2767,6 +3331,7 @@ fn run_smoke_test(mut window: FluentWindow<FluentGalleryApp>) -> Result<()> {
     let productivity_report = verify_phase_16c_productivity_shell(&mut window)?;
     let settings_report = verify_phase_22a_settings_inspector(&mut window)?;
     let pickers_report = verify_phase_26b_data_and_pickers(&mut window)?;
+    let workspace_report = verify_phase_32a_workspace_shell(&mut window)?;
 
     let checked_announcements = window
         .accessibility()
@@ -2801,6 +3366,7 @@ fn run_smoke_test(mut window: FluentWindow<FluentGalleryApp>) -> Result<()> {
         p16c_report: &productivity_report,
         p22a_report: &settings_report,
         p26b_report: &pickers_report,
+        p32a_report: &workspace_report,
     });
 
     drop(window);
@@ -2901,6 +3467,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn headless_gallery_builds_all_navigation_pages_with_valid_scene_and_uia() -> Result<()> {
         let env = PlatformProbe::inspect()?;
         let dpi = DpiInfo::try_from_dpi(96)?;
@@ -2921,6 +3488,7 @@ mod tests {
             "productivity",
             "settings",
             "pickers",
+            "workspace",
         ];
         let themes = [
             FluentTheme::light(),
@@ -2993,6 +3561,11 @@ mod tests {
                     assert!(scene.data_chart_by_key(KEY_CHART_LINE).is_some());
                     assert!(scene.data_chart_by_key(KEY_CHART_BAR).is_some());
                     assert!(scene.data_chart_by_key(KEY_CHART_SPARKLINE).is_some());
+                }
+                if *page_id == "workspace" {
+                    assert!(scene.accessibility.has_role(AccessibleRole::CodeEditor));
+                    assert!(scene.code_editor_by_key(KEY_WS_EDITOR).is_some());
+                    assert!(scene.rect_by_key(ACTION_WS_OPEN_PALETTE).is_some());
                 }
                 if let Some(m) = scene.navigation_view_by_key(KEY_NAV) {
                     assert_eq!(m.mode, NavigationPaneMode::Expanded);

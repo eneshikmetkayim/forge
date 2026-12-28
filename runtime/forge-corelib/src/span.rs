@@ -674,7 +674,7 @@ fn construct_readonly_char_span_from_string(
             let span_ref = ctx.heap.alloc_span(
                 ro_char_span_type_id,
                 true,
-                ArrayElementKind::I32,
+                ArrayElementKind::U16,
                 SpanBacking::Empty,
                 0,
                 0,
@@ -705,7 +705,7 @@ fn construct_readonly_char_span_from_string(
             let span_ref = ctx.heap.alloc_span(
                 ro_char_span_type_id,
                 true,
-                ArrayElementKind::I32,
+                ArrayElementKind::U16,
                 SpanBacking::String(str_ref),
                 offset,
                 len,
@@ -916,9 +916,9 @@ pub fn dispatch_memory_extensions_static(
         ("Equals", [_, _, ElementType::I4]) => {
             // `MemoryExtensions.Equals(ReadOnlySpan<char>, ReadOnlySpan<char>, StringComparison)`
             let (_, _, b1, o1, l1) =
-                read_span_value(ctx, require_arg(args, 0)?, true, ArrayElementKind::I32)?;
+                read_span_value(ctx, require_arg(args, 0)?, true, ArrayElementKind::U16)?;
             let (_, _, b2, o2, l2) =
-                read_span_value(ctx, require_arg(args, 1)?, true, ArrayElementKind::I32)?;
+                read_span_value(ctx, require_arg(args, 1)?, true, ArrayElementKind::U16)?;
             let cmp = require_arg(args, 2)?.expect_i32("MemoryExtensions.Equals")?;
             let e1 = snapshot_span_elements(ctx.heap, b1, o1, l1)?;
             let e2 = snapshot_span_elements(ctx.heap, b2, o2, l2)?;
@@ -961,7 +961,7 @@ pub fn dispatch_memory_extensions_static(
             | "ContainsAnyExcept",
             [_, _],
         ) => {
-            dispatch_memory_extensions_search_values(ctx, ArrayElementKind::I32, method_name, args)
+            dispatch_memory_extensions_search_values(ctx, ArrayElementKind::U16, method_name, args)
         }
         _ => Ok(CoreLibOutcome::NotHandled),
     }

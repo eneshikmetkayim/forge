@@ -156,7 +156,7 @@ pub(crate) fn construct_readonly_char_memory_from_string(
             let mem_ref = ctx.heap.alloc_memory(
                 ro_char_mem_type_id,
                 true,
-                ArrayElementKind::I32,
+                ArrayElementKind::U16,
                 SpanBacking::Empty,
                 0,
                 0,
@@ -187,7 +187,7 @@ pub(crate) fn construct_readonly_char_memory_from_string(
             let mem_ref = ctx.heap.alloc_memory(
                 ro_char_mem_type_id,
                 true,
-                ArrayElementKind::I32,
+                ArrayElementKind::U16,
                 SpanBacking::String(str_ref),
                 offset,
                 len,

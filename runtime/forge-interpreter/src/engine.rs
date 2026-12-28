@@ -47,27 +47,27 @@ use forge_corelib::{
     dispatch_ordered_dict_projection_collection, dispatch_priority_queue_method,
     dispatch_priority_queue_newobj, dispatch_queue_method, dispatch_queue_newobj,
     dispatch_random_generic_instance, dispatch_range_instance, dispatch_reflection_instance,
-    dispatch_reflection_static, dispatch_runtime_helpers_get_sub_array,
-    dispatch_search_values_instance, dispatch_search_values_static, dispatch_sorted_dict_method,
-    dispatch_sorted_dict_newobj, dispatch_sorted_set_method, dispatch_sorted_set_newobj,
-    dispatch_span_enumerator_instance, dispatch_span_instance, dispatch_span_newobj,
-    dispatch_span_static, dispatch_stack_method, dispatch_stack_newobj, dispatch_static_method,
-    dispatch_string_comparer_instance, dispatch_string_format_composite_generic,
-    dispatch_task_awaiter_instance, dispatch_task_generic_static, dispatch_task_of_t_instance,
-    dispatch_value_task_of_t_ctor, dispatch_value_tuple2_instance, dispatch_value_tuple2_newobj,
-    dispose_managed_stream_object, dispose_utf8_json_writer, dispose_zip_archive,
-    find_concurrent_dict_key, format_boxed_value, format_dateonly, format_datetime,
-    format_datetime_offset, format_guid, format_timeonly, format_timespan,
-    inspect_cancellation_token, is_builtin_comparer, managed_value_hash_code,
-    managed_values_equal_with_types,
+    dispatch_reflection_static, dispatch_rng_generic_static,
+    dispatch_runtime_helpers_get_sub_array, dispatch_search_values_instance,
+    dispatch_search_values_static, dispatch_sorted_dict_method, dispatch_sorted_dict_newobj,
+    dispatch_sorted_set_method, dispatch_sorted_set_newobj, dispatch_span_enumerator_instance,
+    dispatch_span_instance, dispatch_span_newobj, dispatch_span_static, dispatch_stack_method,
+    dispatch_stack_newobj, dispatch_static_method, dispatch_string_comparer_instance,
+    dispatch_string_format_composite_generic, dispatch_task_awaiter_instance,
+    dispatch_task_generic_static, dispatch_task_of_t_instance, dispatch_value_task_of_t_ctor,
+    dispatch_value_tuple2_instance, dispatch_value_tuple2_newobj, dispose_managed_stream_object,
+    dispose_utf8_json_writer, dispose_zip_archive, find_concurrent_dict_key, format_boxed_value,
+    format_dateonly, format_datetime, format_datetime_offset, format_guid, format_rune,
+    format_timeonly, format_timespan, inspect_cancellation_token, is_builtin_comparer,
+    managed_value_hash_code, managed_values_equal_with_types,
 };
 use forge_cts::{
     CctorState, FieldDescriptor, ObjectIntrinsic, StaticStorage, TypeTable, VTableTarget,
     default_value_for_element_type, substitute_element_type,
 };
 use forge_eh::{
-    ActiveCatch, BuiltInExceptionKind, EhFrameView, ExceptionDispatcher, PendingHandler,
-    ThrowResolution, UnwindPlan, allocate_exception, exception_message,
+    ActiveCatch, BuiltInExceptionKind, EhFrameView, ExceptionDispatcher, FilterSearchCursor,
+    PendingHandler, ThrowResolution, UnwindPlan, allocate_exception, exception_message,
     resolve_clauses_in_assemblies, set_exception_message,
 };
 use forge_foundation::{ForgeError, Result};
@@ -101,8 +101,8 @@ use crate::linq::{
     TerminalState, drive_linq_task, value_to_managed_generic,
 };
 use crate::threading::{
-    BlockingAction, ParallelWorkKind, PendingContinuation, SignalEpoch, StwRole, ThreadCompletion,
-    ThreadRegistry, WsAsyncOp, lock_unpoisoned,
+    BlockingAction, ParallelWorkKind, PendingContinuation, RwLockMode, SignalEpoch, StwRole,
+    ThreadCompletion, ThreadRegistry, WsAsyncOp, lock_unpoisoned,
 };
 
 #[path = "async_runtime.rs"]
@@ -111,6 +111,8 @@ mod async_runtime;
 mod p27c_runtime;
 #[path = "p29b_runtime.rs"]
 mod p29b_runtime;
+#[path = "p31c_sync.rs"]
+mod p31c_sync;
 #[path = "sockets_reflection.rs"]
 mod sockets_reflection;
 
@@ -687,6 +689,9 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                     core::mem::replace(&mut *guard, SharedRuntimeState::empty_placeholder());
             }
         }
+        self.state
+            .pinned_worker_roots
+            .remove(&ManagedThreadId::MAIN);
         let flush_res = self.state.drain_stdout_into(&mut self.host_io);
         let outcome = run_result?;
         flush_res?;
@@ -867,8 +872,35 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
 ///
 /// Covers both standard matched `Catch` unwinds (`Handled`) and host catch-all boundary
 /// unwinds (`Terminal`, used by background `Task.Run` / `Thread` delegates so enclosing
-/// `finally`/`fault` blocks — including `lock`/`Monitor.Exit` — always execute before the
-/// worker faults).
+/// Active `ECMA-335` Partition I §12.4.2.5 Pass-1 exception filter evaluation state.
+#[derive(Debug, Clone)]
+struct ActiveFilter {
+    /// Original managed exception object being searched (GC-traced via `ActiveUnwind::exception_ref`).
+    exception_ref: GcRef,
+    /// Runtime [`TypeId`] of the original exception.
+    exception_type: TypeId,
+    /// Call-stack floor (`0` for top-level throws, or enclosing filter proxy frame index for nested throws).
+    search_floor: usize,
+    /// Number of frames belonging to the original faulting call stack (`0..base_stack_len`).
+    base_stack_len: usize,
+    /// Real frame index in `call_stack` that owns this filter clause.
+    filter_frame_index: usize,
+    /// 0-based index within `call_stack[search_floor..base_stack_len]`.
+    filter_view_index: usize,
+    /// Index of the `Filter` clause within `filter_frame_index`'s `resolved_clauses`.
+    clause_index: usize,
+    /// Index on `call_stack` of the `FilterBoundary` proxy frame executing the filter region.
+    proxy_frame_index: usize,
+}
+
+/// Active Pass-2 exception unwind or Pass-1 filter evaluation state.
+///
+/// `Handled` carries an [`UnwindPlan`] targeting a matched `catch` / accepted `filter` handler;
+/// `Terminal` unwinds all enclosing `finally`/`fault` blocks on a worker thread before terminating
+/// the worker; `FilterEval` pauses Pass 1 while executing a filter block on a proxy frame without
+/// unwinding intervening `finally`/`fault` blocks; `FilterAbort` unwinds any `finally`/`fault`
+/// blocks inside an escaping nested exception thrown within a filter before treating the filter
+/// as `0` (`exception_continue_search`).
 #[derive(Debug)]
 enum ActiveUnwind {
     Handled(UnwindPlan),
@@ -878,20 +910,32 @@ enum ActiveUnwind {
         pending_handlers: VecDeque<PendingHandler>,
         active_handler: Option<PendingHandler>,
     },
+    FilterEval(ActiveFilter),
+    FilterAbort {
+        exception_ref: GcRef,
+        pending_handlers: VecDeque<PendingHandler>,
+        active_handler: Option<PendingHandler>,
+    },
 }
 
 impl ActiveUnwind {
     const fn exception_ref(&self) -> GcRef {
         match self {
             Self::Handled(plan) => plan.exception_ref,
-            Self::Terminal { exception_ref, .. } => *exception_ref,
+            Self::Terminal { exception_ref, .. } | Self::FilterAbort { exception_ref, .. } => {
+                *exception_ref
+            }
+            Self::FilterEval(active) => active.exception_ref,
         }
     }
 
     const fn active_handler(&self) -> Option<PendingHandler> {
         match self {
             Self::Handled(plan) => plan.active_handler,
-            Self::Terminal { active_handler, .. } => *active_handler,
+            Self::Terminal { active_handler, .. } | Self::FilterAbort { active_handler, .. } => {
+                *active_handler
+            }
+            Self::FilterEval(_) => None,
         }
     }
 
@@ -900,14 +944,21 @@ impl ActiveUnwind {
             Self::Handled(plan) => plan.pending_handlers.pop_front(),
             Self::Terminal {
                 pending_handlers, ..
+            }
+            | Self::FilterAbort {
+                pending_handlers, ..
             } => pending_handlers.pop_front(),
+            Self::FilterEval(_) => None,
         }
     }
 
     const fn set_active_handler(&mut self, handler: Option<PendingHandler>) {
         match self {
             Self::Handled(plan) => plan.active_handler = handler,
-            Self::Terminal { active_handler, .. } => *active_handler = handler,
+            Self::Terminal { active_handler, .. } | Self::FilterAbort { active_handler, .. } => {
+                *active_handler = handler;
+            }
+            Self::FilterEval(_) => {}
         }
     }
 }
@@ -1102,6 +1153,12 @@ where
                     .prepare_frame(cctor_tok, Vec::new())?
                     .with_completion(FrameCompletion::MarkCctorInitialized(owner_type));
                 self.call_stack.push(cctor_frame);
+            }
+            // Pin any freshly allocated default value-type locals in the prepared frames BEFORE
+            // releasing Level 1 lock and registering in `GcSafepointCoordinator`.
+            let entry = state.pinned_worker_roots.entry(self.thread_id).or_default();
+            for prepared in &self.call_stack {
+                prepared.collect_roots(entry);
             }
             return Ok(());
         }
@@ -1304,6 +1361,22 @@ where
                 let step = exec.step_instruction(&mut self.call_stack, frame_pc, compiled_inst)?;
                 instructions_executed =
                     instructions_executed.saturating_add(exec.jit_steps_consumed());
+                if let StepOutcome::Returned(Some(
+                    Value::ObjectRef(r)
+                    | Value::FieldRef(r, _)
+                    | Value::ArrayElemRef(r, _)
+                    | Value::StringCharRef(r, _),
+                )) = step
+                {
+                    // Keep returned managed handles rooted across `run_loop` exit
+                    // (when `GcThreadGuard` unregisters this worker from STW GC)
+                    // until the spawning wrapper settles the Task/Thread result.
+                    state
+                        .pinned_worker_roots
+                        .entry(self.thread_id)
+                        .or_default()
+                        .push(r);
+                }
                 if let Some(io) = host_io.as_deref_mut() {
                     state.drain_stdout_into(io)?;
                 }
@@ -1733,6 +1806,26 @@ where
                 cts_ref,
                 returns_bool,
             } => self.perform_semaphore_wait(sem_ref, timeout_ms, cts_ref, returns_bool),
+            BlockingAction::ThreadingLockEnter {
+                lock_ref,
+                timeout_ms,
+                returns_scope,
+                returns_bool,
+            } => {
+                self.perform_threading_lock_enter(lock_ref, timeout_ms, returns_scope, returns_bool)
+            }
+            BlockingAction::RwLockAcquire {
+                rwl_ref,
+                mode,
+                timeout_ms,
+                returns_bool,
+            } => self.perform_rwlock_acquire(rwl_ref, mode, timeout_ms, returns_bool),
+            BlockingAction::CountdownWait {
+                cd_ref,
+                timeout_ms,
+                cts_ref,
+                returns_bool,
+            } => self.perform_countdown_wait(cd_ref, timeout_ms, cts_ref, returns_bool),
             BlockingAction::TcpAccept { listener_id } => self.perform_tcp_accept(listener_id),
             BlockingAction::TcpConnect {
                 client_ref,
@@ -1978,6 +2071,9 @@ where
                                         };
                                         if is_matching_cancel {
                                             canceled_ref.store(true, Ordering::Release);
+                                            lock_unpoisoned(&shared_ref)
+                                                .pinned_worker_roots
+                                                .remove(&worker_tid);
                                         } else {
                                             {
                                                 let mut st = lock_unpoisoned(&shared_ref);
@@ -1985,12 +2081,16 @@ where
                                                     .entry(root_owner_tid)
                                                     .or_default()
                                                     .push(ex_ref);
+                                                st.pinned_worker_roots.remove(&worker_tid);
                                             }
                                             lock_unpoisoned(exceptions_ref).push(ex_ref);
                                         }
                                         stop_ref.store(true, Ordering::Release);
                                         break;
                                     }
+                                    lock_unpoisoned(&shared_ref)
+                                        .pinned_worker_roots
+                                        .remove(&worker_tid);
                                     let mut he = lock_unpoisoned(host_error_ref);
                                     if he.is_none() {
                                         *he = Some(err);
@@ -1998,9 +2098,13 @@ where
                                     stop_ref.store(true, Ordering::Release);
                                     break;
                                 }
+                                lock_unpoisoned(&shared_ref)
+                                    .pinned_worker_roots
+                                    .remove(&worker_tid);
                             }
 
                             let mut st = lock_unpoisoned(&shared_ref);
+                            st.pinned_worker_roots.remove(&worker_tid);
                             st.release_thread_cctors(worker_tid, &threads_ref);
                         });
                     }
@@ -3049,6 +3153,9 @@ impl<'a, 'b> StepExec<'a, 'b> {
             Instruction::EndFinally => {
                 self.execute_endfinally(call_stack, offset)?;
             }
+            Instruction::EndFilter => {
+                self.execute_endfilter(call_stack, offset)?;
+            }
             Instruction::Box(token) => {
                 self.execute_box(call_stack, token, offset)?;
             }
@@ -3224,6 +3331,16 @@ impl<'a, 'b> StepExec<'a, 'b> {
                             && tr.type_namespace == "System.Threading"
                             && tr.type_name == "PeriodicTimer"
                             && self.try_dispatch_periodic_timer_newobj(call_stack, &sig)?
+                        {
+                            return Ok(());
+                        }
+                        if member_ref.name == ".ctor"
+                            && self.try_dispatch_p31c_sync_newobj(
+                                call_stack,
+                                tr.type_namespace,
+                                tr.type_name,
+                                &sig,
+                            )?
                         {
                             return Ok(());
                         }
@@ -4915,6 +5032,7 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 let elem_ty = match elem_kind {
                     ArrayElementKind::Bool => ElementType::Boolean,
                     ArrayElementKind::U8 => ElementType::U1,
+                    ArrayElementKind::U16 => ElementType::U2,
                     ArrayElementKind::I32 => ElementType::I4,
                     ArrayElementKind::I64 => ElementType::I8,
                     ArrayElementKind::F32 => ElementType::R4,
@@ -5738,15 +5856,22 @@ impl<'a, 'b> StepExec<'a, 'b> {
             }
             Instruction::StElemI2 => {
                 let raw = val.expect_i32("stelem.i2")?;
-                if elem_kind != ArrayElementKind::I32 {
-                    return Err(ForgeError::runtime(
-                        509,
-                        format!("stelem.i2 incompatible with array kind {elem_kind:?}"),
-                    )
-                    .with_context(format!("offset=0x{offset:04X}")));
-                }
                 let b = raw.to_le_bytes();
-                ManagedValue::I32(i32::from(i16::from_le_bytes([b[0], b[1]])))
+                match elem_kind {
+                    ArrayElementKind::U16 => {
+                        ManagedValue::I32(i32::from(u16::from_le_bytes([b[0], b[1]])))
+                    }
+                    ArrayElementKind::I32 => {
+                        ManagedValue::I32(i32::from(i16::from_le_bytes([b[0], b[1]])))
+                    }
+                    _ => {
+                        return Err(ForgeError::runtime(
+                            509,
+                            format!("stelem.i2 incompatible with array kind {elem_kind:?}"),
+                        )
+                        .with_context(format!("offset=0x{offset:04X}")));
+                    }
+                }
             }
             Instruction::StElemI4 => {
                 let raw = val.expect_i32("stelem.i4")?;
@@ -7081,6 +7206,26 @@ impl<'a, 'b> StepExec<'a, 'b> {
                         })?;
                         self.apply_corelib_outcome(call_stack, outcome)
                     }
+                    (
+                        "System.Security.Cryptography",
+                        "RandomNumberGenerator",
+                        "Shuffle" | "GetItems",
+                    ) => {
+                        let sig = MethodSig::parse(member_ref.signature)?;
+                        let elem_ty = method_args.first().cloned().unwrap_or(ElementType::Object);
+                        let elem_kind = self.element_type_to_array_kind(&elem_ty)?;
+                        let core_args = pop_core_args(call_stack, sig.params.len())?;
+                        let outcome = self.run_corelib(call_stack, |ctx| {
+                            dispatch_rng_generic_static(
+                                ctx,
+                                elem_kind,
+                                member_ref.name,
+                                &sig,
+                                &core_args,
+                            )
+                        })?;
+                        self.apply_corelib_outcome(call_stack, outcome)
+                    }
                     _ => Ok(false),
                 }
             }
@@ -8064,6 +8209,12 @@ impl<'a, 'b> StepExec<'a, 'b> {
         let mut frame = call_stack.pop().ok_or_else(|| {
             ForgeError::runtime(515, "interpreter internal error: empty call stack on ret")
         })?;
+        if matches!(frame.completion(), FrameCompletion::FilterBoundary) {
+            return Err(ForgeError::runtime(
+                563,
+                "ret executed inside exception filter block without endfilter",
+            ));
+        }
         let return_type = frame.return_type().clone();
         let method_name = frame.method_name().to_owned();
         let method_token = frame.method_token();
@@ -8275,7 +8426,7 @@ impl<'a, 'b> StepExec<'a, 'b> {
             FrameCompletion::TimeProvider(task) => {
                 return self.advance_time_provider_task(call_stack, task, return_value);
             }
-            FrameCompletion::Normal => {}
+            FrameCompletion::Normal | FrameCompletion::FilterBoundary => {}
         }
 
         if let Some(caller) = call_stack.last_mut() {
@@ -11681,6 +11832,17 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 return Ok(());
             }
 
+            if self.try_dispatch_p31c_sync_instance(
+                call_stack,
+                tr_namespace,
+                tr_name,
+                member_ref.name,
+                &sig,
+                offset,
+            )? {
+                return Ok(());
+            }
+
             if self.try_dispatch_async_instance(
                 call_stack,
                 type_ref.type_namespace,
@@ -12022,6 +12184,20 @@ impl<'a, 'b> StepExec<'a, 'b> {
                                 arr_ref,
                                 idx,
                                 ManagedValue::I32(i32::from(byte)),
+                            )?;
+                        }
+                    }
+                    ArrayElementKind::U16 => {
+                        for idx in 0..len {
+                            let start = idx * 2;
+                            let bytes = raw_data.get(start..start + 2).ok_or_else(|| {
+                                ForgeError::runtime(541, "truncated FieldRVA 16-bit array data")
+                            })?;
+                            let v = u16::from_le_bytes([bytes[0], bytes[1]]);
+                            self.state.heap.set_array_element(
+                                arr_ref,
+                                idx,
+                                ManagedValue::I32(i32::from(v)),
                             )?;
                         }
                     }
@@ -12438,6 +12614,9 @@ impl<'a, 'b> StepExec<'a, 'b> {
             activity_listeners: &self.state.activity_listeners,
             current_activities: &self.state.current_activities,
             lazy_owners: &self.state.lazy_owners,
+            active_meters: &self.state.active_meters,
+            active_meter_listeners: &self.state.active_meter_listeners,
+            system_time_provider: self.state.system_time_provider,
             resource_limits: CoreLibResourceLimits {
                 max_array_elements: self.config.resources.max_array_elements,
                 max_temp_alloc_bytes: self.config.resources.max_temp_alloc_bytes,
@@ -12956,27 +13135,84 @@ impl<'a, 'b> StepExec<'a, 'b> {
         self.dispatch_managed_exception(call_stack, ex_ref)
     }
 
+    fn active_filter_floor(&self) -> Option<usize> {
+        self.unwind_stack.iter().rev().find_map(|entry| {
+            if let ActiveUnwind::FilterEval(active) = entry {
+                Some(active.proxy_frame_index)
+            } else {
+                None
+            }
+        })
+    }
+
     fn dispatch_managed_exception(
         &mut self,
         call_stack: &mut Vec<CallFrame>,
         ex_ref: GcRef,
     ) -> Result<()> {
         let thrown_type = self.state.heap.object_type_id(ex_ref)?;
-        let views: Vec<EhFrameView<'_>> = call_stack
+        let search_floor = self.active_filter_floor().unwrap_or(0);
+        self.dispatch_managed_exception_with_cursor(
+            call_stack,
+            ex_ref,
+            thrown_type,
+            search_floor,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn dispatch_managed_exception_with_cursor(
+        &mut self,
+        call_stack: &mut Vec<CallFrame>,
+        ex_ref: GcRef,
+        thrown_type: TypeId,
+        search_floor: usize,
+        resume_from: Option<FilterSearchCursor>,
+    ) -> Result<()> {
+        let views: Vec<EhFrameView<'_>> = call_stack[search_floor..]
             .iter()
             .enumerate()
-            .map(|(idx, frame)| EhFrameView {
-                frame_index: idx,
+            .map(|(rel_idx, frame)| EhFrameView {
+                frame_index: search_floor + rel_idx,
                 fault_offset: u32::try_from(frame.last_inst_offset()).unwrap_or(u32::MAX),
                 clauses: frame.resolved_clauses(),
             })
             .collect();
 
-        match ExceptionDispatcher::plan_throw(&views, thrown_type, ex_ref, &self.state.types) {
+        match ExceptionDispatcher::plan_throw_from(
+            &views,
+            thrown_type,
+            ex_ref,
+            &self.state.types,
+            resume_from,
+        ) {
             ThrowResolution::Unhandled {
                 exception_ref,
                 exception_type,
             } => {
+                // ECMA-335 §I.12.4.2.5: An unhandled exception escaping a filter block is
+                // intercepted by the runtime, runs any inner finally/fault blocks within the
+                // filter, and causes the filter to evaluate as `0` (exception_continue_search)
+                // for the original exception!
+                if self.active_filter_floor() == Some(search_floor) {
+                    let pending_handlers = ExceptionDispatcher::collect_unhandled_handlers(&views);
+                    while let Some(top) = self.unwind_stack.last() {
+                        if matches!(top, ActiveUnwind::FilterEval(_)) {
+                            break;
+                        }
+                        let _ = self.unwind_stack.pop();
+                    }
+                    if !pending_handlers.is_empty() {
+                        self.unwind_stack.push(ActiveUnwind::FilterAbort {
+                            exception_ref,
+                            pending_handlers,
+                            active_handler: None,
+                        });
+                        return self.resume_unwind(call_stack);
+                    }
+                    return self.abort_active_filter(call_stack, exception_ref);
+                }
                 if self.thread_id != ManagedThreadId::MAIN {
                     let pending_handlers = ExceptionDispatcher::collect_unhandled_handlers(&views);
                     if !pending_handlers.is_empty() {
@@ -12996,29 +13232,178 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 }
                 self.finish_unhandled_exception(exception_ref, exception_type)
             }
-            ThrowResolution::Handled(plan) => {
-                while let Some(outer) = self.unwind_stack.last() {
-                    if ExceptionDispatcher::active_handler_contains_catch(
-                        outer.active_handler(),
-                        plan.catch_frame_index,
-                        plan.catch_handler_offset,
-                    ) {
-                        break;
-                    }
-                    let _ = self.unwind_stack.pop();
-                }
-                self.unwind_stack.push(ActiveUnwind::Handled(plan));
-                self.resume_unwind(call_stack)
+            ThrowResolution::Handled(plan) => self.begin_handled_unwind(call_stack, plan),
+            ThrowResolution::EvaluateFilter(plan) => {
+                let owner = call_stack.get(plan.filter_frame_index).ok_or_else(|| {
+                    ForgeError::runtime(515, "exception filter owner frame missing")
+                })?;
+                let filter_clauses = if plan.filter_offset < plan.handler_offset {
+                    owner
+                        .resolved_clauses()
+                        .iter()
+                        .copied()
+                        .filter(|c| {
+                            c.try_offset >= plan.filter_offset
+                                && c.try_offset.saturating_add(c.try_length) <= plan.handler_offset
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let owner_token = owner.method_token();
+                let mut proxy_frame = CallFrame::new(
+                    owner_token,
+                    format!("{}::<filter>", owner.method_name()),
+                    owner.args().to_vec(),
+                    owner.locals().to_vec(),
+                    owner.max_stack().max(1),
+                )
+                .with_context(
+                    owner.type_args().to_vec(),
+                    owner.method_args().to_vec(),
+                    ElementType::Void,
+                    filter_clauses,
+                )
+                .with_has_this(owner.has_this())
+                .with_completion(FrameCompletion::FilterBoundary);
+
+                let filter_pc =
+                    self.instruction_index_for_offset(owner_token, plan.filter_offset)?;
+                proxy_frame.set_pc(filter_pc);
+                proxy_frame.set_last_inst_offset(usize::try_from(plan.filter_offset).unwrap_or(0));
+                proxy_frame.push(Value::ObjectRef(plan.exception_ref))?;
+
+                let proxy_frame_index = call_stack.len();
+                call_stack.push(proxy_frame);
+                self.unwind_stack
+                    .push(ActiveUnwind::FilterEval(ActiveFilter {
+                        exception_ref: plan.exception_ref,
+                        exception_type: plan.exception_type,
+                        search_floor,
+                        base_stack_len: proxy_frame_index,
+                        filter_frame_index: plan.filter_frame_index,
+                        filter_view_index: plan.filter_view_index,
+                        clause_index: plan.clause_index,
+                        proxy_frame_index,
+                    }));
+                Ok(())
             }
-            ThrowResolution::UnsupportedFilter {
-                frame_index,
-                filter_offset,
-            } => Err(ForgeError::runtime(
-                535,
-                format!(
-                    "unsupported ECMA-335 exception filter (`when`) clause in frame {frame_index} at filter_offset=0x{filter_offset:04X}"
-                ),
-            )),
+        }
+    }
+
+    fn begin_handled_unwind(
+        &mut self,
+        call_stack: &mut Vec<CallFrame>,
+        plan: UnwindPlan,
+    ) -> Result<()> {
+        while let Some(outer) = self.unwind_stack.last() {
+            if matches!(outer, ActiveUnwind::FilterEval(_)) {
+                break;
+            }
+            if ExceptionDispatcher::active_handler_contains_catch(
+                outer.active_handler(),
+                plan.catch_frame_index,
+                plan.catch_handler_offset,
+            ) {
+                break;
+            }
+            let _ = self.unwind_stack.pop();
+        }
+        self.unwind_stack.push(ActiveUnwind::Handled(plan));
+        self.resume_unwind(call_stack)
+    }
+
+    fn abort_active_filter(
+        &mut self,
+        call_stack: &mut Vec<CallFrame>,
+        nested_ex_ref: GcRef,
+    ) -> Result<()> {
+        let Some(ActiveUnwind::FilterEval(active)) = self.unwind_stack.pop() else {
+            return Err(ForgeError::runtime(
+                563,
+                "internal error: abort_active_filter without active FilterEval",
+            ));
+        };
+        while call_stack.len() > active.proxy_frame_index + 1 {
+            if let Some(popped) = call_stack.pop() {
+                self.cleanup_unwound_frame(&popped, nested_ex_ref);
+            }
+        }
+        if call_stack.len() == active.proxy_frame_index + 1
+            && let Some(proxy_frame) = call_stack.pop()
+            && let Some(owner) = call_stack.get_mut(active.filter_frame_index)
+        {
+            owner.sync_args_and_locals(proxy_frame.args().to_vec(), proxy_frame.locals().to_vec());
+        }
+        self.dispatch_managed_exception_with_cursor(
+            call_stack,
+            active.exception_ref,
+            active.exception_type,
+            active.search_floor,
+            Some(FilterSearchCursor {
+                view_index: active.filter_view_index,
+                next_clause_index: active.clause_index + 1,
+            }),
+        )
+    }
+
+    fn execute_endfilter(&mut self, call_stack: &mut Vec<CallFrame>, offset: usize) -> Result<()> {
+        let result_i32 = current_frame_mut(call_stack)?
+            .pop()?
+            .expect_i32("endfilter")?;
+        let Some(ActiveUnwind::FilterEval(active)) = self.unwind_stack.pop() else {
+            return Err(ForgeError::runtime(
+                563,
+                "endfilter executed outside of an active exception filter",
+            )
+            .with_context(format!("offset=0x{offset:04X}")));
+        };
+        if call_stack.len() != active.proxy_frame_index + 1 {
+            return Err(ForgeError::runtime(
+                563,
+                "endfilter executed at mismatched call-stack depth",
+            )
+            .with_context(format!("offset=0x{offset:04X}")));
+        }
+        let proxy_frame = call_stack
+            .pop()
+            .ok_or_else(|| ForgeError::runtime(515, "missing filter proxy frame on endfilter"))?;
+        if let Some(owner) = call_stack.get_mut(active.filter_frame_index) {
+            owner.sync_args_and_locals(proxy_frame.args().to_vec(), proxy_frame.locals().to_vec());
+        }
+
+        if result_i32 != 0 {
+            let views: Vec<EhFrameView<'_>> = call_stack
+                [active.search_floor..active.base_stack_len]
+                .iter()
+                .enumerate()
+                .map(|(rel_idx, frame)| EhFrameView {
+                    frame_index: active.search_floor + rel_idx,
+                    fault_offset: u32::try_from(frame.last_inst_offset()).unwrap_or(u32::MAX),
+                    clauses: frame.resolved_clauses(),
+                })
+                .collect();
+            let plan = ExceptionDispatcher::plan_unwind_for_clause(
+                &views,
+                active.exception_ref,
+                active.filter_view_index,
+                active.clause_index,
+            )
+            .ok_or_else(|| {
+                ForgeError::runtime(563, "failed to plan Pass-2 unwind for accepted filter")
+            })?;
+            self.begin_handled_unwind(call_stack, plan)
+        } else {
+            self.dispatch_managed_exception_with_cursor(
+                call_stack,
+                active.exception_ref,
+                active.exception_type,
+                active.search_floor,
+                Some(FilterSearchCursor {
+                    view_index: active.filter_view_index,
+                    next_clause_index: active.clause_index + 1,
+                }),
+            )
         }
     }
 
@@ -13028,6 +13413,14 @@ impl<'a, 'b> StepExec<'a, 'b> {
         exception_type: TypeId,
     ) -> Result<()> {
         *self.unhandled_exception = Some(exception_ref);
+        // Atomically pin `exception_ref` under the Level 1 lock BEFORE `run_loop` exits and
+        // unregisters this thread from `GcSafepointCoordinator`, eliminating any STW GC race
+        // window while propagating uncaught worker exceptions into `Task` / `Thread` latches.
+        self.state
+            .pinned_worker_roots
+            .entry(self.thread_id)
+            .or_default()
+            .push(exception_ref);
         let type_name = self
             .state
             .types
@@ -13046,10 +13439,7 @@ impl<'a, 'b> StepExec<'a, 'b> {
         };
 
         if let Some(next_handler) = active.pop_next_handler() {
-            let ex_ref = match &active {
-                ActiveUnwind::Terminal { exception_ref, .. } => *exception_ref,
-                ActiveUnwind::Handled(plan) => plan.exception_ref,
-            };
+            let ex_ref = active.exception_ref();
             while call_stack.len() > next_handler.frame_index + 1 {
                 if let Some(popped) = call_stack.pop() {
                     self.cleanup_unwound_frame(&popped, ex_ref);
@@ -13082,6 +13472,13 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 }
                 self.finish_unhandled_exception(exception_ref, exception_type)
             }
+            ActiveUnwind::FilterAbort { exception_ref, .. } => {
+                self.abort_active_filter(call_stack, exception_ref)
+            }
+            ActiveUnwind::FilterEval(_) => Err(ForgeError::runtime(
+                561,
+                "endfinally executed with an active exception filter instead of an unwind plan",
+            )),
             ActiveUnwind::Handled(plan) => {
                 // All intervening `Finally`/`Fault` handlers have completed; enter the matched `Catch`!
                 while call_stack.len() > plan.catch_frame_index + 1 {
@@ -13200,7 +13597,14 @@ impl<'a, 'b> StepExec<'a, 'b> {
             return Ok(());
         }
 
-        if !self.unwind_stack.is_empty() {
+        if matches!(
+            self.unwind_stack.last(),
+            Some(
+                ActiveUnwind::Handled(_)
+                    | ActiveUnwind::Terminal { .. }
+                    | ActiveUnwind::FilterAbort { .. }
+            )
+        ) {
             return self.resume_unwind(call_stack);
         }
 
@@ -13612,6 +14016,8 @@ impl<'a, 'b> StepExec<'a, 'b> {
                             | TypeId::DATE_TIME_OFFSET
                             | TypeId::PARALLEL_LOOP_RESULT
                             | TypeId::GUID
+                            | TypeId::RUNE
+                            | TypeId::STRING_RUNE_ENUMERATOR
                             | TypeId::INDEX
                             | TypeId::RANGE
                             | TypeId::DEFAULT_INTERPOLATED_STRING_HANDLER
@@ -13752,6 +14158,14 @@ impl<'a, 'b> StepExec<'a, 'b> {
                             let r = self.state.heap.alloc_guid([0u8; 16])?;
                             return Ok(Value::ObjectRef(r));
                         }
+                        TypeId::RUNE => {
+                            let r = self.state.heap.alloc_rune(0)?;
+                            return Ok(Value::ObjectRef(r));
+                        }
+                        TypeId::STRING_RUNE_ENUMERATOR => {
+                            let r = self.state.heap.alloc_string_rune_enumerator(None)?;
+                            return Ok(Value::ObjectRef(r));
+                        }
                         TypeId::INDEX => {
                             let r = self.state.heap.alloc_index(0, false)?;
                             return Ok(Value::ObjectRef(r));
@@ -13813,6 +14227,10 @@ impl<'a, 'b> StepExec<'a, 'b> {
                         }
                         TypeId::CANCELLATION_TOKEN => {
                             let r = self.state.heap.alloc_cancellation_token(None, false)?;
+                            return Ok(Value::ObjectRef(r));
+                        }
+                        TypeId::THREADING_LOCK_SCOPE => {
+                            let r = self.state.heap.alloc_threading_lock_scope(None)?;
                             return Ok(Value::ObjectRef(r));
                         }
                         TypeId::CANCELLATION_TOKEN_REGISTRATION => {
@@ -17377,7 +17795,8 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 HeapObject::HmacSha256 { .. }
                 | HeapObject::HmacSha384 { .. }
                 | HeapObject::HmacSha512 { .. }
-                | HeapObject::AesGcm { .. } => {
+                | HeapObject::AesGcm { .. }
+                | HeapObject::ChaCha20Poly1305 { .. } => {
                     let outcome = self.run_corelib(call_stack, |ctx| {
                         forge_corelib::dispose_crypto_object(ctx, recv_ref)?;
                         Ok(CoreLibOutcome::Returned(None))
@@ -17408,6 +17827,19 @@ impl<'a, 'b> StepExec<'a, 'b> {
                         *disposed = true;
                     }
                     self.threads.notify_semaphore(recv_ref);
+                    Ok(true)
+                }
+                HeapObject::ReaderWriterLockSlim { .. } => {
+                    self.dispose_rwlock_locked(call_stack, recv_ref)?;
+                    Ok(true)
+                }
+                HeapObject::CountdownEvent { .. } => {
+                    if let HeapObject::CountdownEvent { disposed, .. } =
+                        self.state.heap.get_mut(recv_ref)?
+                    {
+                        *disposed = true;
+                    }
+                    self.threads.notify_sync_object(recv_ref);
                     Ok(true)
                 }
                 HeapObject::PeriodicTimer { .. } => {
@@ -19231,6 +19663,7 @@ impl LinqDriverHost for EngineLinqHost<'_, '_> {
                     offset_minutes,
                 } => Ok(format_datetime_offset(utc_ticks, offset_minutes, None)),
                 HeapObject::Guid { bytes } => Ok(format_guid(bytes, None).unwrap_or_default()),
+                HeapObject::Rune { value } => Ok(format_rune(value)),
                 HeapObject::Boxed { type_id, value } => {
                     if self
                         .state
@@ -19408,12 +19841,10 @@ pub(super) fn element_type_to_array_kind_in_table_multi(
     match elem_ty {
         ElementType::Boolean => Ok(ArrayElementKind::Bool),
         ElementType::U1 => Ok(ArrayElementKind::U8),
-        ElementType::Char
-        | ElementType::I1
-        | ElementType::I2
-        | ElementType::U2
-        | ElementType::I4
-        | ElementType::U4 => Ok(ArrayElementKind::I32),
+        ElementType::Char | ElementType::U2 => Ok(ArrayElementKind::U16),
+        ElementType::I1 | ElementType::I2 | ElementType::I4 | ElementType::U4 => {
+            Ok(ArrayElementKind::I32)
+        }
         ElementType::I8 | ElementType::U8 | ElementType::IntPtr | ElementType::UIntPtr => {
             Ok(ArrayElementKind::I64)
         }
@@ -19521,18 +19952,6 @@ fn compile_method_body(
         *p = types.canonicalize_element_type(asm_idx, p, metadatas)?;
     }
     let body = metadata.method_body(pe, row.rva)?;
-    for clause in &body.exception_clauses {
-        if let forge_metadata::ExceptionClauseKind::Filter { filter_offset } = clause.kind {
-            return Err(ForgeError::runtime(
-                535,
-                format!(
-                    "unsupported ECMA-335 exception filter (`when`) clause in method {} at filter_offset=0x{filter_offset:04X}",
-                    row.name
-                ),
-            )
-            .with_context(format!("token={scoped_token}")));
-        }
-    }
     let decoded = CilDecoder::decode_all(body.code)?;
 
     let mut offset_to_index = BTreeMap::new();
@@ -19697,6 +20116,9 @@ struct InterpreterCoreHost<'a> {
     activity_listeners: &'a [GcRef],
     current_activities: &'a HashMap<ManagedThreadId, Option<GcRef>>,
     lazy_owners: &'a HashMap<GcRef, ManagedThreadId>,
+    active_meters: &'a [GcRef],
+    active_meter_listeners: &'a [GcRef],
+    system_time_provider: Option<GcRef>,
     resource_limits: CoreLibResourceLimits,
 }
 
@@ -19874,6 +20296,11 @@ impl CoreLibHost for InterpreterCoreHost<'_> {
             roots.push(*act);
         }
         roots.extend(self.lazy_owners.keys().copied());
+        roots.extend(self.active_meters.iter().copied());
+        roots.extend(self.active_meter_listeners.iter().copied());
+        if let Some(tp) = self.system_time_provider {
+            roots.push(tp);
+        }
         roots.extend_from_slice(extra_roots);
         let _ = heap.collect(&roots)?;
         Ok(())

@@ -1542,7 +1542,7 @@ fn write_staged_file(path: &Path, bytes: &[u8], label: &str) -> Result<()> {
     })
 }
 
-fn collect_files_recursive(
+pub(crate) fn collect_files_recursive(
     root: &Path,
     current: &Path,
     out: &mut Vec<(String, PathBuf)>,

@@ -26,6 +26,7 @@ use tower::{Layer, Service, ServiceBuilder};
 
 use crate::compression::{CompressionConfig, CompressionMiddleware};
 use crate::context::RequestContext;
+use crate::drain::{DrainMiddleware, GracefulDrainController};
 use crate::etag::ETagMiddleware;
 use crate::health::{
     HEALTH_LIVE_PATH, HEALTH_READY_PATH, HealthCheck, HealthRegistry, evaluate_health_report,
@@ -79,6 +80,7 @@ pub struct WebAppBuilder {
     compression_middleware: Option<CompressionMiddleware>,
     request_id_middleware: Option<RequestIdMiddleware>,
     security_headers_middleware: Option<SecurityHeadersMiddleware>,
+    drain_middleware: Option<DrainMiddleware>,
     observability_state: Option<ObservabilityState>,
     observability_middleware: Option<ObservabilityMiddleware>,
     prometheus_registry: Option<Arc<PrometheusRegistry>>,
@@ -440,6 +442,22 @@ impl WebAppBuilder {
         self
     }
 
+    /// Attaches a [`DrainMiddleware`] backed by `controller` (default
+    /// `Retry-After: 5`) for graceful shutdown draining.
+    #[must_use]
+    pub fn with_drain_controller(mut self, controller: GracefulDrainController) -> Self {
+        self.drain_middleware = Some(DrainMiddleware::new(controller));
+        self
+    }
+
+    /// Attaches a pre-constructed [`DrainMiddleware`] (for example with a
+    /// custom `Retry-After` delay).
+    #[must_use]
+    pub fn with_drain_middleware(mut self, middleware: DrainMiddleware) -> Self {
+        self.drain_middleware = Some(middleware);
+        self
+    }
+
     /// Enables W3C Trace Context auto-instrumentation via
     /// [`ObservabilityMiddleware`] and mounts the Prometheus exposition endpoint
     /// at `state.config().metrics_path` (default `"/metrics"`).
@@ -590,6 +608,12 @@ impl WebAppBuilder {
             service_collection.add_singleton_instance::<PrometheusRegistry>(Arc::clone(registry));
         }
 
+        if let Some(ref drain_mw) = self.drain_middleware {
+            service_collection.add_singleton_instance::<GracefulDrainController>(Arc::new(
+                drain_mw.controller().clone(),
+            ));
+        }
+
         for callback in self.service_callbacks {
             callback(&mut service_collection, &config)?;
         }
@@ -660,6 +684,11 @@ impl WebAppBuilder {
         let compiled_router = self.router.compile()?;
         let compiled_ws_router = self.ws_registry.compile()?;
 
+        let drain_controller = self
+            .drain_middleware
+            .as_ref()
+            .map(|mw| mw.controller().clone());
+
         Ok(WebApp {
             config,
             services,
@@ -674,6 +703,8 @@ impl WebAppBuilder {
             compression_middleware: self.compression_middleware,
             request_id_middleware: self.request_id_middleware,
             security_headers_middleware: self.security_headers_middleware,
+            drain_middleware: self.drain_middleware,
+            drain_controller,
             observability_state,
             observability_middleware,
             static_mounts: self.static_mounts,
@@ -712,6 +743,8 @@ pub struct WebApp {
     compression_middleware: Option<CompressionMiddleware>,
     request_id_middleware: Option<RequestIdMiddleware>,
     security_headers_middleware: Option<SecurityHeadersMiddleware>,
+    drain_middleware: Option<DrainMiddleware>,
+    drain_controller: Option<GracefulDrainController>,
     observability_state: Option<ObservabilityState>,
     observability_middleware: Option<ObservabilityMiddleware>,
     static_mounts: Vec<StaticFilesMount>,
@@ -738,6 +771,11 @@ impl WebApp {
     /// Returns the [`ObservabilityState`] attached to this web application, if configured.
     pub const fn observability(&self) -> Option<&ObservabilityState> {
         self.observability_state.as_ref()
+    }
+
+    /// Returns the [`GracefulDrainController`] attached to this web application, if configured.
+    pub const fn drain_controller(&self) -> Option<&GracefulDrainController> {
+        self.drain_controller.as_ref()
     }
 
     /// Returns the cooperative [`ShutdownToken`] controlling this web application.
@@ -778,6 +816,7 @@ impl WebApp {
             })
             .layer(TelemetryLayer::new(self.telemetry.clone()))
             .layer(OptionalLayer::new(self.observability_middleware))
+            .layer(OptionalLayer::new(self.drain_middleware))
             .layer(OptionalLayer::new(self.security_headers_middleware))
             .layer(OptionalLayer::new(self.compression_middleware))
             .layer(OptionalLayer::new(self.cors_middleware))
@@ -803,6 +842,7 @@ impl WebApp {
                 services: self.services,
                 telemetry: self.telemetry,
                 observability_state: self.observability_state,
+                drain_controller: self.drain_controller,
             })
         } else {
             let public_listener = TcpListener::bind(addr).await.map_err(|err| {
@@ -851,6 +891,7 @@ impl WebApp {
                 services: self.services,
                 telemetry: self.telemetry,
                 observability_state: self.observability_state,
+                drain_controller: self.drain_controller,
             })
         }
     }
@@ -895,6 +936,7 @@ pub struct RunningWebApp {
     services: ServiceProvider,
     telemetry: TelemetryProvider,
     observability_state: Option<ObservabilityState>,
+    drain_controller: Option<GracefulDrainController>,
 }
 
 impl RunningWebApp {
@@ -929,6 +971,11 @@ impl RunningWebApp {
         self.observability_state.as_ref()
     }
 
+    /// Returns the [`GracefulDrainController`] attached to this running server, if configured.
+    pub const fn drain_controller(&self) -> Option<&GracefulDrainController> {
+        self.drain_controller.as_ref()
+    }
+
     /// Cancels the [`ShutdownToken`] and awaits graceful draining of all active
     /// HTTP connections.
     ///
@@ -936,6 +983,9 @@ impl RunningWebApp {
     ///
     /// Propagates any server shutdown error from [`HttpServerHandle::shutdown`].
     pub async fn shutdown(self) -> Result<()> {
+        if let Some(ref ctrl) = self.drain_controller {
+            ctrl.begin_drain();
+        }
         self.shutdown.cancel();
         if let Some(ws_task) = self.ws_listener_task {
             let _ = ws_task.await;
