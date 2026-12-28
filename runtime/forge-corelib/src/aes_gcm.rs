@@ -493,7 +493,7 @@ pub fn aes_gcm_decrypt_into(
 // Managed Buffer Helpers (Bounded by RuntimeResourcePolicy + Zeroizing)
 // ============================================================================
 
-fn try_read_managed_byte_array_bounded(
+pub(crate) fn try_read_managed_byte_array_bounded(
     ctx: &CoreLibContext<'_>,
     arr_ref: GcRef,
     op: &str,
@@ -523,7 +523,7 @@ fn try_read_managed_byte_array_bounded(
     Ok(Ok(out))
 }
 
-fn try_read_managed_span_bytes_bounded(
+pub(crate) fn try_read_managed_span_bytes_bounded(
     ctx: &CoreLibContext<'_>,
     val: CoreValue,
     op: &str,
@@ -578,7 +578,11 @@ fn try_read_managed_span_bytes_bounded(
     }
 }
 
-fn managed_span_len(ctx: &CoreLibContext<'_>, val: CoreValue, op: &str) -> Result<usize> {
+pub(crate) fn managed_span_len(
+    ctx: &CoreLibContext<'_>,
+    val: CoreValue,
+    op: &str,
+) -> Result<usize> {
     let resolved = match val {
         CoreValue::ByRef(target) => ctx.load_byref(target)?,
         other => other,
@@ -596,7 +600,7 @@ fn managed_span_len(ctx: &CoreLibContext<'_>, val: CoreValue, op: &str) -> Resul
     }
 }
 
-fn write_managed_byte_array(
+pub(crate) fn write_managed_byte_array(
     ctx: &mut CoreLibContext<'_>,
     arr_ref: GcRef,
     bytes: &[u8],
@@ -608,7 +612,7 @@ fn write_managed_byte_array(
     Ok(())
 }
 
-fn zero_managed_byte_array(ctx: &mut CoreLibContext<'_>, arr_ref: GcRef) -> Result<()> {
+pub(crate) fn zero_managed_byte_array(ctx: &mut CoreLibContext<'_>, arr_ref: GcRef) -> Result<()> {
     let (_, len) = ctx.heap.array_info(arr_ref)?;
     for i in 0..len {
         ctx.heap
@@ -617,7 +621,7 @@ fn zero_managed_byte_array(ctx: &mut CoreLibContext<'_>, arr_ref: GcRef) -> Resu
     Ok(())
 }
 
-fn write_managed_span_bytes(
+pub(crate) fn write_managed_span_bytes(
     ctx: &mut CoreLibContext<'_>,
     span_val: CoreValue,
     bytes: &[u8],
@@ -714,7 +718,7 @@ fn validate_aes_gcm_lengths(
     validate_tag_len_for_instance(configured_tag_size, tag_len)
 }
 
-fn try_alloc_zeroizing_scratch(
+pub(crate) fn try_alloc_zeroizing_scratch(
     ctx: &CoreLibContext<'_>,
     len: usize,
     op: &str,

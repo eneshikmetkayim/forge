@@ -42,6 +42,8 @@ pub mod adaptive;
 pub mod bulkhead;
 pub mod circuit_breaker;
 pub mod clock;
+pub mod gcra;
+pub mod hedge;
 pub mod idempotency;
 pub mod pipeline;
 pub mod retry;
@@ -55,6 +57,8 @@ pub use circuit_breaker::{
     CircuitBreaker, CircuitBreakerConfig, CircuitBreakerSnapshot, CircuitState,
 };
 pub use clock::{Clock, ManualClock, MonotonicTime, SystemClock};
+pub use gcra::{GcraConfig, GcraDecision, GcraRateLimiter, GcraStats};
+pub use hedge::{HedgeMetrics, HedgeMetricsTracker, HedgePolicy, HedgedExecutor, execute_hedged};
 pub use idempotency::{IdempotencyConfig, IdempotencyOutcome, IdempotencyStats, IdempotencyStore};
 pub use pipeline::{
     BoxResilienceFuture, FallbackPipeline, FallbackPolicy, ResilienceLayer, ResiliencePipeline,

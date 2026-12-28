@@ -55,22 +55,35 @@ pub mod abac;
 pub mod api_key;
 pub mod base64url;
 pub mod clock;
+pub mod eddsa;
 pub mod jwt;
 pub mod keyring;
+pub mod pkce;
 pub mod policy;
 pub mod session;
 
-use forge_foundation::{ErrorCode, ErrorDomain};
+use forge_foundation::{ErrorCode, ErrorDomain, ForgeError};
+
+/// Structured error type returned by `forge-auth` operations.
+pub type AuthError = ForgeError;
 
 pub use abac::{AbacEngine, AbacPolicy, AuthzDecision, AuthzRequest, Condition, PolicyEffect};
 pub use api_key::{API_KEY_HEADER, ApiKeyRecord, ApiKeyRegistry, AuthPrincipal};
 pub use base64url::{decode_base64url, encode_base64url};
 pub use clock::{AuthClock, ManualAuthClock, SystemAuthClock};
+pub use eddsa::{
+    EdDsaKeyRing, JWK_CRV_ED25519, JWK_KTY_OKP, JWK_USE_SIG, JWT_ALG_EDDSA, JwkOkpEd25519,
+    JwksDocument,
+};
 pub use jwt::{
     Claims, Hs256Auth, JWT_ALG_HS256, JWT_TYP_JWT, Principal, TokenValidationConfig,
     extract_bearer_token,
 };
 pub use keyring::{Hs256KeyRing, KeyRingJwtValidator};
+pub use pkce::{
+    PKCE_VERIFIER_MAX_LEN, PKCE_VERIFIER_MIN_LEN, PkceChallenge, PkceMethod,
+    compute_s256_challenge, validate_pkce_verifier, verify_pkce, verify_pkce_s256,
+};
 pub use policy::{
     AuthPolicy, AuthRejection, WWW_AUTHENTICATE_BEARER, authorize_authorization_header,
     authorize_request,
@@ -107,6 +120,15 @@ pub const ERR_AUTH_REFRESH_TOKEN_INVALID: ErrorCode = ErrorCode::new(ErrorDomain
 
 /// Error code when refresh-token rotation requests scopes exceeding parent scopes.
 pub const ERR_AUTH_SCOPE_ESCALATION: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 1208);
+
+/// Error code for malformed, unsupported, or private-key-leaking RFC 7517 JWKS documents.
+pub const ERR_AUTH_INVALID_JWKS: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 1209);
+
+/// Error code for invalid RFC 7636 PKCE verifier, challenge, or disallowed method.
+pub const ERR_AUTH_INVALID_PKCE: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 1210);
+
+/// Error code when a PKCE `code_verifier` does not match its expected `code_challenge`.
+pub const ERR_AUTH_PKCE_MISMATCH: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 1211);
 
 #[cfg(test)]
 mod tests {

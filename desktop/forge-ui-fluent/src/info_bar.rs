@@ -1,10 +1,11 @@
-//! Fluent 2 `InfoBar` severity variants and `ToastHost` deterministic auto-dismiss queue
-//! integrated with `forge-ui-core`'s [`AnimationClock`] and UIA [`LiveRegion`] metadata.
+//! Fluent 2 `InfoBar` severity variants and `ToastEntry` projection integrated with
+//! [`crate::toast_host::ToastHostState`] and UIA [`LiveRegion`] metadata.
 
-use forge_ui_core::{AnimationClock, Color, LiveRegion};
+use forge_ui_core::{Color, LiveRegion};
 use serde::{Deserialize, Serialize};
 
 use crate::theme::FluentTheme;
+pub use crate::toast_host::ToastHostState;
 
 /// Fluent 2 semantic severity level for [`crate::Widget::InfoBar`] and [`ToastEntry`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -139,146 +140,6 @@ impl ToastEntry {
     pub fn is_expired(&self) -> bool {
         self.auto_dismiss_ms
             .is_some_and(|ttl| ttl <= 0.0 || self.elapsed_ms >= ttl)
-    }
-}
-
-/// Deterministic notification queue and auto-dismiss scheduler for a Fluent 2 `ToastHost`.
-///
-/// Advances strictly via caller-supplied `dt_ms` steps (or synchronized with an existing
-/// [`AnimationClock`]) with zero wall-clock reads or thread sleeps.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ToastHostState {
-    clock: AnimationClock,
-    next_id: u64,
-    entries: Vec<ToastEntry>,
-    /// Maximum number of simultaneously visible toasts (oldest evicted when exceeded).
-    pub max_visible: usize,
-}
-
-impl Default for ToastHostState {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl ToastHostState {
-    /// Creates an empty [`ToastHostState`] with `max_visible = 4`.
-    pub const fn new() -> Self {
-        Self {
-            clock: AnimationClock::new(),
-            next_id: 1,
-            entries: Vec::new(),
-            max_visible: 4,
-        }
-    }
-
-    /// Returns a reference to the internal deterministic [`AnimationClock`].
-    pub const fn clock(&self) -> &AnimationClock {
-        &self.clock
-    }
-
-    /// Returns the currently active [`ToastEntry`] slice in insertion order.
-    pub fn entries(&self) -> &[ToastEntry] {
-        &self.entries
-    }
-
-    /// Returns the number of active toasts.
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    /// Returns `true` when no toasts are currently active.
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    /// Enqueues a new toast notification and returns its assigned identifier.
-    pub fn push(
-        &mut self,
-        title: impl Into<String>,
-        message: impl Into<String>,
-        severity: InfoBarSeverity,
-        auto_dismiss_ms: Option<f32>,
-    ) -> u64 {
-        self.push_with_action(title, message, severity, auto_dismiss_ms, None)
-    }
-
-    /// Enqueues a new toast notification with an optional [`InfoBarAction`] button and
-    /// returns its assigned identifier.
-    pub fn push_with_action(
-        &mut self,
-        title: impl Into<String>,
-        message: impl Into<String>,
-        severity: InfoBarSeverity,
-        auto_dismiss_ms: Option<f32>,
-        action: Option<InfoBarAction>,
-    ) -> u64 {
-        let id = self.next_id;
-        self.next_id = self.next_id.saturating_add(1);
-        let safe_ttl = auto_dismiss_ms.map(|ms| if ms.is_finite() { ms.max(0.0) } else { 0.0 });
-        self.entries.push(ToastEntry {
-            id,
-            title: title.into(),
-            message: message.into(),
-            severity,
-            closable: true,
-            action,
-            auto_dismiss_ms: safe_ttl,
-            elapsed_ms: 0.0,
-        });
-        while self.entries.len() > self.max_visible.max(1) {
-            let _ = self.entries.remove(0);
-        }
-        id
-    }
-
-    /// Manually dismisses the toast with `id`, returning `true` if found and removed.
-    pub fn dismiss(&mut self, id: u64) -> bool {
-        let before = self.entries.len();
-        self.entries.retain(|entry| entry.id != id);
-        self.entries.len() != before
-    }
-
-    /// Handles a dismiss button action key formatted by `ToastHost` scene lowering
-    /// (`"{host_key}::dismiss::{id}"`), returning `true` if a toast was dismissed.
-    pub fn handle_dismiss_action(&mut self, host_key: &str, action: &str) -> bool {
-        let Some(id_str) = action
-            .strip_prefix(host_key)
-            .and_then(|s| s.strip_prefix("::dismiss::"))
-        else {
-            return false;
-        };
-        id_str.parse::<u64>().is_ok_and(|id| self.dismiss(id))
-    }
-
-    /// Removes all active toasts.
-    pub fn clear(&mut self) {
-        self.entries.clear();
-    }
-
-    /// Deterministically advances all active toast timers by `dt_ms` milliseconds, removes
-    /// expired toasts, and returns the IDs of all auto-dismissed toasts.
-    pub fn advance(&mut self, dt_ms: f32) -> Vec<u64> {
-        let step = self.clock.advance(dt_ms);
-        for entry in &mut self.entries {
-            entry.elapsed_ms += step;
-        }
-        let mut expired = Vec::new();
-        self.entries.retain(|entry| {
-            if entry.is_expired() {
-                expired.push(entry.id);
-                false
-            } else {
-                true
-            }
-        });
-        expired
-    }
-
-    /// Synchronizes this host with the most recent delta (`last_dt_ms()`) of an external
-    /// [`AnimationClock`], returning the IDs of any expired toasts.
-    pub fn sync_with_clock(&mut self, clock: &AnimationClock) -> Vec<u64> {
-        self.advance(clock.last_dt_ms())
     }
 }
 

@@ -281,6 +281,8 @@ pub enum Instruction {
     Leave(i32),
     /// `0xDC`: End `finally` or `fault` handler (`endfinally` / `endfault`).
     EndFinally,
+    /// `0xFE 0x11`: End exception filter clause (`endfilter`).
+    EndFilter,
 
     // --- Boxing, delegates & generic helpers ---
     /// `0x8C`: Box value type to object reference (`box <typeTok>`).
@@ -463,6 +465,7 @@ impl fmt::Display for Instruction {
             Self::Rethrow => f.write_str("rethrow"),
             Self::Leave(d) => write!(f, "leave {d:+}"),
             Self::EndFinally => f.write_str("endfinally"),
+            Self::EndFilter => f.write_str("endfilter"),
             Self::Box(tok) => write!(f, "box {tok}"),
             Self::UnboxAny(tok) => write!(f, "unbox.any {tok}"),
             Self::LdToken(tok) => write!(f, "ldtoken {tok}"),
@@ -988,6 +991,7 @@ fn decode_fe_prefixed(code: &[u8], offset: usize) -> Result<(Instruction, usize)
         0x0C => Ok((Instruction::LdLoc(read_u16_fe(code, offset, second)?), 4)),
         0x0D => Ok((Instruction::LdLocA(read_u16_fe(code, offset, second)?), 4)),
         0x0E => Ok((Instruction::StLoc(read_u16_fe(code, offset, second)?), 4)),
+        0x11 => Ok((Instruction::EndFilter, 2)),
         0x13 => Ok((Instruction::Volatile, 2)),
         0x14 => Ok((Instruction::Tail, 2)),
         0x15 => Ok((
@@ -1580,6 +1584,18 @@ mod tests {
         assert_eq!(decoded[1].length, 9);
         assert!(CilDecoder::decode_all(&[0x22, 0x01, 0x02]).is_err());
         assert!(CilDecoder::decode_all(&[0x23, 0x01, 0x02, 0x03, 0x04]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn decodes_endfilter_opcode() -> Result<()> {
+        let code = [0x17, 0xFE, 0x11, 0x2A]; // ldc.i4.1; endfilter; ret
+        let decoded = CilDecoder::decode_all(&code)?;
+        assert_eq!(decoded.len(), 3);
+        assert_eq!(decoded[1].offset, 1);
+        assert_eq!(decoded[1].length, 2);
+        assert_eq!(decoded[1].instruction, Instruction::EndFilter);
+        assert_eq!(decoded[1].instruction.to_string(), "endfilter");
         Ok(())
     }
 

@@ -272,6 +272,7 @@ pub fn format_value_with_spec(
                 format,
             )),
             HeapObject::Guid { bytes } => Ok(format_guid(bytes, format).unwrap_or_default()),
+            HeapObject::Rune { value } => Ok(crate::format_rune(value)),
             HeapObject::Nullable {
                 type_id,
                 has_value,

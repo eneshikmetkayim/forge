@@ -43,15 +43,21 @@
 
 pub mod cache;
 pub mod clock;
+pub mod sharded;
 pub mod singleflight;
 pub mod snapshot;
+pub mod write_behind;
 
 use forge_foundation::{ErrorCode, ErrorDomain};
 
 pub use cache::{CacheConfig, CacheStats, MemoryCache};
 pub use clock::{Clock, ManualClock, MonotonicTime, SystemClock};
+pub use sharded::{ShardedCache, ShardedCacheConfig, ShardedCacheStats, SwrResult};
 pub use singleflight::{SingleflightGroup, SingleflightStats};
 pub use snapshot::{SNAPSHOT_MAGIC, SNAPSHOT_VERSION, SnapshotCodec, SnapshotSummary, ieee_crc32};
+pub use write_behind::{
+    FlushBatchReport, WriteBehindBuffer, WriteBehindError, WriteBehindStats, WriteEnqueueOutcome,
+};
 
 /// Canonical alias for [`MemoryCache`] in FORGE applications.
 pub type ForgeCache<K, V, C = SystemClock> = MemoryCache<K, V, C>;
@@ -64,3 +70,5 @@ pub const ERR_CACHE_SINGLEFLIGHT_PANICKED: ErrorCode = ErrorCode::new(ErrorDomai
 pub const ERR_CACHE_SNAPSHOT_CORRUPT: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 802);
 /// Error code returned when persisting or reading a cache snapshot file fails due to I/O.
 pub const ERR_CACHE_SNAPSHOT_IO: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 803);
+/// Error code returned when a [`WriteBehindBuffer`] rejects a new key due to backpressure.
+pub const ERR_CACHE_WRITE_BEHIND_FULL: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 804);

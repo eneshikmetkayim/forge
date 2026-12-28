@@ -55,11 +55,17 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+/// Cardinality-guarded metric label admission preventing unbounded series growth.
+pub mod cardinality;
 /// Pure-safe OpenTelemetry OTLP/JSON v1 trace & metric exporter and
 /// deterministic W3C Trace-ID samplers.
 pub mod otlp;
+/// Bounded-memory latency percentile summaries with Prometheus & JSON rendering.
+pub mod percentiles;
 /// Prometheus 0.0.4 metrics registry and deterministic text exposition.
 pub mod prometheus;
+/// Sensitive attribute redaction for span and OTLP/JSON v1 exports.
+pub mod redaction;
 /// W3C Trace Context linked span ring-buffer and JSON trace exporter.
 pub mod span_export;
 /// W3C Trace Context Level 1 (`traceparent` and `tracestate`) support.
@@ -82,15 +88,24 @@ use opentelemetry_sdk::trace::{
 };
 use serde::{Deserialize, Serialize};
 
+pub use crate::cardinality::{
+    AdmittedLabels, CardinalityGuard, DEFAULT_OVERFLOW_LABEL_KEY, DEFAULT_OVERFLOW_LABEL_VALUE,
+    ERR_INVALID_CARDINALITY_CONFIG,
+};
 pub use crate::otlp::{
     AlwaysOffSampler, AlwaysOnSampler, OtlpAnyValue, OtlpResource, ParentBasedSampler,
     SamplingDecision, TraceIdRatioSampler, TraceSampler, export_otlp_metrics_json,
     export_otlp_traces_json,
 };
+pub use crate::percentiles::{ERR_INVALID_LATENCY_SUMMARY, LatencySummary, SummarySnapshot};
 pub use crate::prometheus::{
     DEFAULT_LATENCY_BUCKETS, ERR_INVALID_PROMETHEUS_NAME, ERR_INVALID_PROMETHEUS_OPERATION,
     MetricType, PrometheusCounter, PrometheusGauge, PrometheusHistogram, PrometheusRegistry,
     validate_label_name, validate_metric_name,
+};
+pub use crate::redaction::{
+    DEFAULT_REDACTED_VALUE, DEFAULT_SENSITIVE_KEY_PATTERNS, TelemetryRedactor,
+    export_redacted_otlp_traces_json, redact_span_attributes,
 };
 pub use crate::span_export::{
     DEFAULT_MAX_SPANS, ERR_INVALID_SPAN_EXPORT, InMemorySpanExporter, SpanRecord, SpanStatus,

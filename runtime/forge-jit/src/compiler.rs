@@ -422,6 +422,8 @@ impl FrameLayout {
                     | IrInst::StoreArrayElemI64 { .. }
                     | IrInst::LoadArrayElemU8 { .. }
                     | IrInst::StoreArrayElemU8 { .. }
+                    | IrInst::LoadArrayElemU16 { .. }
+                    | IrInst::StoreArrayElemU16 { .. }
                     | IrInst::LoadArrayElemF32 { .. }
                     | IrInst::StoreArrayElemF32 { .. }
                     | IrInst::LoadArrayElemF64 { .. }
@@ -449,6 +451,7 @@ impl FrameLayout {
                     }
                     IrInst::AllocArrayI64 { .. }
                     | IrInst::AllocArrayU8 { .. }
+                    | IrInst::AllocArrayU16 { .. }
                     | IrInst::AllocInstance { .. } => {
                         has_helper_call = true;
                         // `helper_alloc_instance` takes 5 args (`RCX`, `EDX`, `R8D`, `R9`, `[RSP+32]`).
@@ -1587,17 +1590,19 @@ fn emit_function(
                     emit_check_trap_slot(asm, trap_slot_addr, epilogue_label);
                     asm.mov_mr64(Reg::Rbp, layout.value_disp(*dst)?, Reg::Rax);
                 }
-                IrInst::AllocArrayI64 { dst, length } | IrInst::AllocArrayU8 { dst, length } => {
+                IrInst::AllocArrayI64 { dst, length }
+                | IrInst::AllocArrayU8 { dst, length }
+                | IrInst::AllocArrayU16 { dst, length } => {
                     needs_helper_fault_stub = true;
                     emit_guard_runtime_context(asm, trap_helper_fault_label);
 
                     let live_roots = collect_live_gc_disps(func, &layout, block, inst_idx, None)?;
                     let root_count = emit_copy_roots_to_buf(asm, &layout, &live_roots)?;
 
-                    let elem_tid = if matches!(inst, IrInst::AllocArrayU8 { .. }) {
-                        forge_gc::TypeId::BYTE
-                    } else {
-                        forge_gc::TypeId::INT64
+                    let elem_tid = match inst {
+                        IrInst::AllocArrayU8 { .. } => forge_gc::TypeId::BYTE,
+                        IrInst::AllocArrayU16 { .. } => forge_gc::TypeId::CHAR,
+                        _ => forge_gc::TypeId::INT64,
                     };
                     // Win64 ABI: RCX = ctx, EDX = elem_tid, R8D = length,
                     // R9 = roots_ptr, [RSP+32] = roots_len.
@@ -1635,6 +1640,7 @@ fn emit_function(
                 IrInst::LoadArrayElemI32 { dst, array, index }
                 | IrInst::LoadArrayElemI64 { dst, array, index }
                 | IrInst::LoadArrayElemU8 { dst, array, index }
+                | IrInst::LoadArrayElemU16 { dst, array, index }
                 | IrInst::LoadArrayElemF32 { dst, array, index }
                 | IrInst::LoadArrayElemF64 { dst, array, index } => {
                     needs_helper_fault_stub = true;
@@ -1645,9 +1651,9 @@ fn emit_function(
                     asm.mov_rm64(Reg::Rdx, Reg::Rbp, layout.value_disp(*array)?);
                     asm.mov_rm32(Reg::R8, Reg::Rbp, layout.value_disp(*index)?);
                     let (helper_off, is_64) = match inst {
-                        IrInst::LoadArrayElemI32 { .. } | IrInst::LoadArrayElemU8 { .. } => {
-                            (helper_array_load_off, false)
-                        }
+                        IrInst::LoadArrayElemI32 { .. }
+                        | IrInst::LoadArrayElemU8 { .. }
+                        | IrInst::LoadArrayElemU16 { .. } => (helper_array_load_off, false),
                         IrInst::LoadArrayElemF32 { .. } => (helper_array_load_f32_off, false),
                         IrInst::LoadArrayElemI64 { .. } | IrInst::LoadArrayElemF64 { .. } => {
                             (helper_array_load_f64_off, true)
@@ -1678,6 +1684,11 @@ fn emit_function(
                     index,
                     value,
                 }
+                | IrInst::StoreArrayElemU16 {
+                    array,
+                    index,
+                    value,
+                }
                 | IrInst::StoreArrayElemF32 {
                     array,
                     index,
@@ -1696,7 +1707,9 @@ fn emit_function(
                     asm.mov_rm64(Reg::Rdx, Reg::Rbp, layout.value_disp(*array)?);
                     asm.mov_rm32(Reg::R8, Reg::Rbp, layout.value_disp(*index)?);
                     let helper_off = match inst {
-                        IrInst::StoreArrayElemI32 { .. } | IrInst::StoreArrayElemU8 { .. } => {
+                        IrInst::StoreArrayElemI32 { .. }
+                        | IrInst::StoreArrayElemU8 { .. }
+                        | IrInst::StoreArrayElemU16 { .. } => {
                             asm.mov_rm32(Reg::R9, Reg::Rbp, layout.value_disp(*value)?);
                             helper_array_store_off
                         }
@@ -1964,6 +1977,48 @@ fn emit_function(
                     }
                     asm.mov_rm32(Reg::Rcx, Reg::Rbp, layout.value_disp(*value)?);
                     asm.mov_mr8_indexed(Reg::Rdx, Reg::Rax, 1, Reg::Rcx)?;
+                }
+                IrInst::FastLoadArrayElemU16 {
+                    dst,
+                    data_ptr,
+                    len,
+                    index,
+                    bounds_proven,
+                    ..
+                } => {
+                    asm.mov_rm64(Reg::Rdx, Reg::Rbp, layout.value_disp(*data_ptr)?);
+                    asm.mov_rm32(Reg::Rax, Reg::Rbp, layout.value_disp(*index)?);
+                    if !*bounds_proven {
+                        needs_null_ref_stub = true;
+                        needs_index_oob_stub = true;
+                        needs_null_or_oob_rdx_stub = true;
+                        asm.mov_rm32(Reg::Rcx, Reg::Rbp, layout.value_disp(*len)?);
+                        asm.cmp_rr32(Reg::Rax, Reg::Rcx);
+                        asm.jcc(Cond::Ae, trap_null_or_oob_rdx_label);
+                    }
+                    asm.movzx_rm16_indexed(Reg::Rcx, Reg::Rdx, Reg::Rax, 2)?;
+                    asm.mov_mr64(Reg::Rbp, layout.value_disp(*dst)?, Reg::Rcx);
+                }
+                IrInst::FastStoreArrayElemU16 {
+                    data_ptr,
+                    len,
+                    index,
+                    value,
+                    bounds_proven,
+                    ..
+                } => {
+                    asm.mov_rm64(Reg::Rdx, Reg::Rbp, layout.value_disp(*data_ptr)?);
+                    asm.mov_rm32(Reg::Rax, Reg::Rbp, layout.value_disp(*index)?);
+                    if !*bounds_proven {
+                        needs_null_ref_stub = true;
+                        needs_index_oob_stub = true;
+                        needs_null_or_oob_rdx_stub = true;
+                        asm.mov_rm32(Reg::Rcx, Reg::Rbp, layout.value_disp(*len)?);
+                        asm.cmp_rr32(Reg::Rax, Reg::Rcx);
+                        asm.jcc(Cond::Ae, trap_null_or_oob_rdx_label);
+                    }
+                    asm.mov_rm32(Reg::Rcx, Reg::Rbp, layout.value_disp(*value)?);
+                    asm.mov_mr16_indexed(Reg::Rdx, Reg::Rax, 2, Reg::Rcx)?;
                 }
                 IrInst::AllocInstance {
                     dst,
@@ -2556,12 +2611,14 @@ const fn inst_dst(inst: &IrInst) -> Option<ValueId> {
         | IrInst::AllocArrayI32 { dst, .. }
         | IrInst::AllocArrayI64 { dst, .. }
         | IrInst::AllocArrayU8 { dst, .. }
+        | IrInst::AllocArrayU16 { dst, .. }
         | IrInst::AllocArrayF32 { dst, .. }
         | IrInst::AllocArrayF64 { dst, .. }
         | IrInst::LoadArrayLen { dst, .. }
         | IrInst::LoadArrayElemI32 { dst, .. }
         | IrInst::LoadArrayElemI64 { dst, .. }
         | IrInst::LoadArrayElemU8 { dst, .. }
+        | IrInst::LoadArrayElemU16 { dst, .. }
         | IrInst::LoadArrayElemF32 { dst, .. }
         | IrInst::LoadArrayElemF64 { dst, .. }
         | IrInst::ResolveArrayDataPtr { dst, .. }
@@ -2570,6 +2627,7 @@ const fn inst_dst(inst: &IrInst) -> Option<ValueId> {
         | IrInst::FastLoadArrayElemI32 { dst, .. }
         | IrInst::FastLoadArrayElemI64 { dst, .. }
         | IrInst::FastLoadArrayElemU8 { dst, .. }
+        | IrInst::FastLoadArrayElemU16 { dst, .. }
         | IrInst::FastLoadArrayElemF32 { dst, .. }
         | IrInst::FastLoadArrayElemF64 { dst, .. }
         | IrInst::AllocInstance { dst, .. }
@@ -2587,11 +2645,13 @@ const fn inst_dst(inst: &IrInst) -> Option<ValueId> {
         | IrInst::StoreArrayElemI32 { .. }
         | IrInst::StoreArrayElemI64 { .. }
         | IrInst::StoreArrayElemU8 { .. }
+        | IrInst::StoreArrayElemU16 { .. }
         | IrInst::StoreArrayElemF32 { .. }
         | IrInst::StoreArrayElemF64 { .. }
         | IrInst::FastStoreArrayElemI32 { .. }
         | IrInst::FastStoreArrayElemI64 { .. }
         | IrInst::FastStoreArrayElemU8 { .. }
+        | IrInst::FastStoreArrayElemU16 { .. }
         | IrInst::FastStoreArrayElemF32 { .. }
         | IrInst::FastStoreArrayElemF64 { .. }
         | IrInst::StoreFieldI32 { .. }
@@ -2674,6 +2734,7 @@ fn visit_inst_uses(inst: &IrInst, mut f: impl FnMut(ValueId)) {
         IrInst::AllocArrayI32 { length, .. }
         | IrInst::AllocArrayI64 { length, .. }
         | IrInst::AllocArrayU8 { length, .. }
+        | IrInst::AllocArrayU16 { length, .. }
         | IrInst::AllocArrayF32 { length, .. }
         | IrInst::AllocArrayF64 { length, .. } => f(*length),
         IrInst::LoadArrayLen { array, .. }
@@ -2704,6 +2765,13 @@ fn visit_inst_uses(inst: &IrInst, mut f: impl FnMut(ValueId)) {
             ..
         }
         | IrInst::FastLoadArrayElemU8 {
+            array,
+            data_ptr,
+            len,
+            index,
+            ..
+        }
+        | IrInst::FastLoadArrayElemU16 {
             array,
             data_ptr,
             len,
@@ -2753,6 +2821,14 @@ fn visit_inst_uses(inst: &IrInst, mut f: impl FnMut(ValueId)) {
             value,
             ..
         }
+        | IrInst::FastStoreArrayElemU16 {
+            array,
+            data_ptr,
+            len,
+            index,
+            value,
+            ..
+        }
         | IrInst::FastStoreArrayElemF32 {
             array,
             data_ptr,
@@ -2778,6 +2854,7 @@ fn visit_inst_uses(inst: &IrInst, mut f: impl FnMut(ValueId)) {
         IrInst::LoadArrayElemI32 { array, index, .. }
         | IrInst::LoadArrayElemI64 { array, index, .. }
         | IrInst::LoadArrayElemU8 { array, index, .. }
+        | IrInst::LoadArrayElemU16 { array, index, .. }
         | IrInst::LoadArrayElemF32 { array, index, .. }
         | IrInst::LoadArrayElemF64 { array, index, .. } => {
             f(*array);
@@ -2794,6 +2871,11 @@ fn visit_inst_uses(inst: &IrInst, mut f: impl FnMut(ValueId)) {
             value,
         }
         | IrInst::StoreArrayElemU8 {
+            array,
+            index,
+            value,
+        }
+        | IrInst::StoreArrayElemU16 {
             array,
             index,
             value,

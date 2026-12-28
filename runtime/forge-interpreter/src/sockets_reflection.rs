@@ -1274,16 +1274,14 @@ impl StepExec<'_, '_> {
                     Some(ElementType::SzArray(inner)) => match inner.as_ref() {
                         ElementType::Boolean => ArrayElementKind::Bool,
                         ElementType::U1 => ArrayElementKind::U8,
+                        ElementType::Char | ElementType::U2 => ArrayElementKind::U16,
                         ElementType::I8 | ElementType::U8 => ArrayElementKind::I64,
                         ElementType::R4 => ArrayElementKind::F32,
                         ElementType::R8 => ArrayElementKind::F64,
                         ElementType::String => ArrayElementKind::String,
-                        ElementType::I1
-                        | ElementType::I2
-                        | ElementType::U2
-                        | ElementType::I4
-                        | ElementType::U4
-                        | ElementType::Char => ArrayElementKind::I32,
+                        ElementType::I1 | ElementType::I2 | ElementType::I4 | ElementType::U4 => {
+                            ArrayElementKind::I32
+                        }
                         _ => ArrayElementKind::Object(TypeId::OBJECT),
                     },
                     _ => ArrayElementKind::Object(TypeId::OBJECT),

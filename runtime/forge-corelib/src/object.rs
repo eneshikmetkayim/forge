@@ -288,6 +288,8 @@ pub fn default_object_to_string(ctx: &mut CoreLibContext<'_>, receiver: GcRef) -
             offset_minutes,
         } => crate::format_datetime_offset(*utc_ticks, *offset_minutes, None),
         HeapObject::Guid { bytes } => format_guid(*bytes, None).unwrap_or_default(),
+        HeapObject::Rune { value } => crate::format_rune(*value),
+        HeapObject::StringRuneEnumerator { .. } => String::from("System.Text.StringRuneEnumerator"),
         HeapObject::Nullable {
             type_id,
             has_value,
@@ -399,9 +401,19 @@ pub fn default_object_to_string(ctx: &mut CoreLibContext<'_>, receiver: GcRef) -
         HeapObject::CompositeFormat { .. } => String::from("System.Text.CompositeFormat"),
         HeapObject::AesGcm { .. } => String::from("System.Security.Cryptography.AesGcm"),
         HeapObject::KeySizes { .. } => String::from("System.Security.Cryptography.KeySizes"),
+        HeapObject::ChaCha20Poly1305 { .. } => {
+            String::from("System.Security.Cryptography.ChaCha20Poly1305")
+        }
+        HeapObject::ThreadingLock { .. } => String::from("System.Threading.Lock"),
+        HeapObject::ThreadingLockScope { .. } => String::from("System.Threading.Lock+Scope"),
+        HeapObject::ReaderWriterLockSlim { .. } => {
+            String::from("System.Threading.ReaderWriterLockSlim")
+        }
+        HeapObject::CountdownEvent { .. } => String::from("System.Threading.CountdownEvent"),
         HeapObject::Array { element_kind, .. } => match element_kind {
             ArrayElementKind::Bool => String::from("System.Boolean[]"),
             ArrayElementKind::U8 => String::from("System.Byte[]"),
+            ArrayElementKind::U16 => String::from("System.Char[]"),
             ArrayElementKind::I32 => String::from("System.Int32[]"),
             ArrayElementKind::I64 => String::from("System.Int64[]"),
             ArrayElementKind::F32 => String::from("System.Single[]"),
@@ -553,6 +565,9 @@ fn managed_values_equal_impl(
                 ) => d1 == d2,
                 (Ok(HeapObject::Guid { bytes: b1 }), Ok(HeapObject::Guid { bytes: b2 })) => {
                     b1 == b2
+                }
+                (Ok(HeapObject::Rune { value: r1 }), Ok(HeapObject::Rune { value: r2 })) => {
+                    r1 == r2
                 }
                 (Ok(HeapObject::Uri { .. }), Ok(HeapObject::Uri { .. })) => uris_equal(heap, a, b),
                 (Ok(HeapObject::IpAddress { .. }), Ok(HeapObject::IpAddress { .. })) => {
@@ -759,6 +774,7 @@ fn managed_value_hash_code_depth(
             ) => (*ticks as i32) ^ ((*ticks >> 32) as i32),
             Ok(HeapObject::DateOnly { day_number }) => *day_number,
             Ok(HeapObject::Guid { bytes }) => hash_guid(*bytes),
+            Ok(HeapObject::Rune { value }) => value.cast_signed(),
             Ok(HeapObject::Index { value, from_end }) => index_raw_value(*value, *from_end),
             Ok(HeapObject::Range {
                 start_value,

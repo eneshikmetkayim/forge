@@ -686,8 +686,30 @@ impl TypeId {
     pub const AES_GCM: Self = Self(337);
     /// Built-in runtime type identifier for `System.Security.Cryptography.KeySizes`.
     pub const KEY_SIZES: Self = Self(338);
+    /// Built-in runtime type identifier for `System.Threading.Lock`.
+    pub const THREADING_LOCK: Self = Self(339);
+    /// Built-in runtime type identifier for `System.Threading.Lock+Scope`.
+    pub const THREADING_LOCK_SCOPE: Self = Self(340);
+    /// Built-in runtime type identifier for `System.Threading.ReaderWriterLockSlim`.
+    pub const READER_WRITER_LOCK_SLIM: Self = Self(341);
+    /// Built-in runtime type identifier for `System.Threading.LockRecursionPolicy`.
+    pub const LOCK_RECURSION_POLICY: Self = Self(342);
+    /// Built-in runtime type identifier for `System.Threading.LockRecursionException`.
+    pub const LOCK_RECURSION_EXCEPTION: Self = Self(343);
+    /// Built-in runtime type identifier for `System.Threading.CountdownEvent`.
+    pub const COUNTDOWN_EVENT: Self = Self(344);
+    /// Built-in runtime type identifier for `System.Security.Cryptography.ChaCha20Poly1305`.
+    pub const CHACHA20_POLY1305: Self = Self(345);
+    /// Built-in runtime type identifier for `System.Buffers.Text.Base64Url`.
+    pub const BASE64_URL: Self = Self(346);
+    /// Built-in runtime type identifier for `System.Text.Rune`.
+    pub const RUNE: Self = Self(347);
+    /// Built-in runtime type identifier for `System.Text.StringRuneEnumerator`.
+    pub const STRING_RUNE_ENUMERATOR: Self = Self(348);
+    /// Built-in runtime type identifier for `System.Buffers.OperationStatus`.
+    pub const OPERATION_STATUS: Self = Self(349);
     /// First runtime type identifier allocated for user-defined assembly `TypeDef` rows.
-    pub const FIRST_USER_TYPE_ID: u32 = 339;
+    pub const FIRST_USER_TYPE_ID: u32 = 350;
 
     /// Constructs a [`TypeId`] from a raw non-zero numeric identifier.
     pub const fn from_raw(raw: u32) -> Self {
@@ -886,7 +908,9 @@ pub enum ArrayElementKind {
     Bool,
     /// Unsigned 8-bit integer element (`byte[]`).
     U8,
-    /// 32-bit integer element (`int[]`, `uint[]`, `char[]`, `short[]`, `ushort[]`, `sbyte[]`).
+    /// Unsigned 16-bit integer / UTF-16 code unit element (`char[]`, `ushort[]`).
+    U16,
+    /// 32-bit integer element (`int[]`, `uint[]`, `short[]`, `sbyte[]`).
     I32,
     /// 64-bit integer element (`long[]`, `ulong[]`, `nint[]`, `nuint[]`).
     I64,
@@ -905,7 +929,7 @@ impl ArrayElementKind {
     pub const fn default_value(self) -> ManagedValue {
         match self {
             Self::Bool => ManagedValue::Bool(false),
-            Self::U8 | Self::I32 => ManagedValue::I32(0),
+            Self::U8 | Self::U16 | Self::I32 => ManagedValue::I32(0),
             Self::I64 => ManagedValue::I64(0),
             Self::F32 => ManagedValue::F32(0),
             Self::F64 => ManagedValue::F64(0),
@@ -1827,7 +1851,9 @@ pub enum EnumeratorKind {
 pub enum ArrayStorage {
     /// Packed unsigned 8-bit integer elements (`byte[]`).
     U8(Vec<u8>),
-    /// Packed 32-bit integer elements (`int[]`, `uint[]`, `char[]`, `short[]`, `sbyte[]`, etc.).
+    /// Packed unsigned 16-bit integer / UTF-16 code unit elements (`char[]`, `ushort[]`).
+    U16(Vec<u16>),
+    /// Packed 32-bit integer elements (`int[]`, `uint[]`, `short[]`, `sbyte[]`, etc.).
     I32(Vec<i32>),
     /// Packed 64-bit integer elements (`long[]`, `ulong[]`, `nint[]`, `nuint[]`).
     I64(Vec<i64>),
@@ -1844,6 +1870,7 @@ impl ArrayElementKind {
     pub const fn element_byte_size(self) -> usize {
         match self {
             Self::U8 => 1,
+            Self::U16 => 2,
             Self::I32 | Self::F32 => 4,
             Self::I64 | Self::F64 => 8,
             Self::Bool | Self::String | Self::Object(_) => size_of::<ManagedValue>(),
@@ -1868,6 +1895,7 @@ impl ArrayStorage {
     pub fn with_default(element_kind: ArrayElementKind, length: usize) -> Self {
         match element_kind {
             ArrayElementKind::U8 => Self::U8(vec![0u8; length]),
+            ArrayElementKind::U16 => Self::U16(vec![0u16; length]),
             ArrayElementKind::I32 => Self::I32(vec![0i32; length]),
             ArrayElementKind::I64 => Self::I64(vec![0i64; length]),
             ArrayElementKind::F32 => Self::F32(vec![0u32; length]),
@@ -1891,6 +1919,7 @@ impl ArrayStorage {
     ) -> forge_foundation::Result<Self> {
         match element_kind {
             ArrayElementKind::U8 => Ok(Self::U8(try_alloc_default_vec(0u8, length)?)),
+            ArrayElementKind::U16 => Ok(Self::U16(try_alloc_default_vec(0u16, length)?)),
             ArrayElementKind::I32 => Ok(Self::I32(try_alloc_default_vec(0i32, length)?)),
             ArrayElementKind::I64 => Ok(Self::I64(try_alloc_default_vec(0i64, length)?)),
             ArrayElementKind::F32 => Ok(Self::F32(try_alloc_default_vec(0u32, length)?)),
@@ -1905,6 +1934,7 @@ impl ArrayStorage {
     pub const fn byte_len(&self) -> usize {
         match self {
             Self::U8(v) => v.len(),
+            Self::U16(v) => v.len().saturating_mul(2),
             Self::I32(v) => v.len().saturating_mul(4),
             Self::I64(v) => v.len().saturating_mul(8),
             Self::F32(v) => v.len().saturating_mul(4),
@@ -1927,6 +1957,20 @@ impl ArrayStorage {
                     }
                 }
                 Self::U8(packed)
+            }
+            ArrayElementKind::U16 => {
+                let mut packed = Vec::with_capacity(elements.len());
+                for &v in &elements {
+                    match v {
+                        ManagedValue::I32(x) => {
+                            let b = x.to_le_bytes();
+                            packed.push(u16::from_le_bytes([b[0], b[1]]));
+                        }
+                        ManagedValue::Bool(b) => packed.push(u16::from(b)),
+                        _ => return Self::Generic(elements),
+                    }
+                }
+                Self::U16(packed)
             }
             ArrayElementKind::I32 => {
                 let mut packed = Vec::with_capacity(elements.len());
@@ -1979,6 +2023,7 @@ impl ArrayStorage {
     pub const fn len(&self) -> usize {
         match self {
             Self::U8(v) => v.len(),
+            Self::U16(v) => v.len(),
             Self::I32(v) => v.len(),
             Self::I64(v) => v.len(),
             Self::F32(v) => v.len(),
@@ -1999,6 +2044,10 @@ impl ArrayStorage {
                 .get(index)
                 .copied()
                 .map(|b| ManagedValue::I32(i32::from(b))),
+            Self::U16(v) => v
+                .get(index)
+                .copied()
+                .map(|u| ManagedValue::I32(i32::from(u))),
             Self::I32(v) => v.get(index).copied().map(ManagedValue::I32),
             Self::I64(v) => v.get(index).copied().map(ManagedValue::I64),
             Self::F32(v) => v.get(index).copied().map(ManagedValue::F32),
@@ -2022,6 +2071,15 @@ impl ArrayStorage {
             }
             (Self::U8(v), ManagedValue::Bool(b)) => {
                 v[index] = u8::from(b);
+                true
+            }
+            (Self::U16(v), ManagedValue::I32(x)) => {
+                let b = x.to_le_bytes();
+                v[index] = u16::from_le_bytes([b[0], b[1]]);
+                true
+            }
+            (Self::U16(v), ManagedValue::Bool(b)) => {
+                v[index] = u16::from(b);
                 true
             }
             (Self::I32(v), ManagedValue::I32(x)) => {
@@ -2065,6 +2123,11 @@ impl ArrayStorage {
                 .copied()
                 .map(|b| ManagedValue::I32(i32::from(b)))
                 .collect(),
+            Self::U16(v) => v
+                .iter()
+                .copied()
+                .map(|u| ManagedValue::I32(i32::from(u)))
+                .collect(),
             Self::I32(v) => v.iter().copied().map(ManagedValue::I32).collect(),
             Self::I64(v) => v.iter().copied().map(ManagedValue::I64).collect(),
             Self::F32(v) => v.iter().copied().map(ManagedValue::F32).collect(),
@@ -2082,6 +2145,11 @@ impl ArrayStorage {
                 .iter()
                 .copied()
                 .map(|b| ManagedValue::I32(i32::from(b)))
+                .collect(),
+            Self::U16(v) => v[clamped_start..clamped_end]
+                .iter()
+                .copied()
+                .map(|u| ManagedValue::I32(i32::from(u)))
                 .collect(),
             Self::I32(v) => v[clamped_start..clamped_end]
                 .iter()
@@ -2111,6 +2179,7 @@ impl ArrayStorage {
     pub fn iter_managed(&self) -> impl ExactSizeIterator<Item = ManagedValue> + '_ {
         (0..self.len()).map(move |idx| match self {
             Self::U8(v) => ManagedValue::I32(i32::from(v[idx])),
+            Self::U16(v) => ManagedValue::I32(i32::from(v[idx])),
             Self::I32(v) => ManagedValue::I32(v[idx]),
             Self::I64(v) => ManagedValue::I64(v[idx]),
             Self::F32(v) => ManagedValue::F32(v[idx]),
@@ -2131,6 +2200,22 @@ impl ArrayStorage {
     pub fn as_u8_mut_slice(&mut self) -> Option<&mut [u8]> {
         match self {
             Self::U8(v) => Some(v.as_mut_slice()),
+            _ => None,
+        }
+    }
+
+    /// Returns a shared slice of packed `u16` elements if this array uses [`Self::U16`].
+    pub fn as_u16_slice(&self) -> Option<&[u16]> {
+        match self {
+            Self::U16(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
+    /// Returns a mutable slice of packed `u16` elements if this array uses [`Self::U16`].
+    pub fn as_u16_mut_slice(&mut self) -> Option<&mut [u16]> {
+        match self {
+            Self::U16(v) => Some(v.as_mut_slice()),
             _ => None,
         }
     }
@@ -2753,6 +2838,50 @@ pub enum HeapObject {
         max_size: i32,
         /// Step between valid sizes.
         skip_size: i32,
+    },
+    /// Managed `System.Security.Cryptography.ChaCha20Poly1305` RFC 8439 AEAD cipher instance.
+    ChaCha20Poly1305 {
+        /// Raw 256-bit (32-byte) `ChaCha20` key (zeroized on `Dispose()`).
+        key: [u8; 32],
+        /// Whether `Dispose()` has been called.
+        disposed: bool,
+    },
+    /// Managed `System.Threading.Lock` (C# 13 / .NET 9–10) reentrant mutual-exclusion lock.
+    ThreadingLock {
+        /// Raw `ManagedThreadId` currently owning this lock (`None` when unlocked).
+        owner_thread: Option<u64>,
+        /// Reentrant recursion depth held by `owner_thread` (`0` when unlocked).
+        recursion_count: u32,
+    },
+    /// Managed `System.Threading.Lock+Scope` ref-struct RAII guard returned by `Lock.EnterScope()`.
+    ThreadingLockScope {
+        /// Underlying `System.Threading.Lock` handle (`None` when default-initialized or disposed).
+        lock_ref: Option<GcRef>,
+    },
+    /// Managed `System.Threading.ReaderWriterLockSlim` supporting concurrent readers,
+    /// exclusive writers, upgradeable read-to-write promotion, and optional recursion.
+    ReaderWriterLockSlim {
+        /// `0` = `LockRecursionPolicy.NoRecursion`, `1` = `LockRecursionPolicy.SupportsRecursion`.
+        recursion_policy: i32,
+        /// Active read-lock holders as `(raw_thread_id, recursion_count)` pairs.
+        read_holders: Vec<(u64, u32)>,
+        /// Active upgradeable-read holder as `(raw_thread_id, recursion_count)`.
+        upgradeable_holder: Option<(u64, u32)>,
+        /// Active exclusive write-lock holder as `(raw_thread_id, recursion_count)`.
+        write_holder: Option<(u64, u32)>,
+        /// Number of threads currently waiting to enter write mode.
+        waiting_write_count: u32,
+        /// Whether `Dispose()` has been called.
+        disposed: bool,
+    },
+    /// Managed `System.Threading.CountdownEvent` multi-threaded fan-out/fan-in barrier.
+    CountdownEvent {
+        /// Initial count configured at construction or via `Reset(int)`.
+        initial_count: i32,
+        /// Remaining count before the event becomes signaled (`0` = signaled).
+        current_count: i32,
+        /// Whether `Dispose()` has been called.
+        disposed: bool,
     },
     /// Managed `System.Security.Cryptography.RandomNumberGenerator` instance.
     RandomNumberGenerator {
@@ -3564,6 +3693,20 @@ pub enum HeapObject {
         /// Whether `MeterListener.Dispose()` has been invoked.
         disposed: bool,
     },
+    /// Managed `System.Text.Rune` Unicode scalar value (`0..=0xD7FF | 0xE000..=0x10FFFF`).
+    Rune {
+        /// Validated Unicode scalar value.
+        value: u32,
+    },
+    /// Managed `System.Text.StringRuneEnumerator` returned by `string.EnumerateRunes()`.
+    StringRuneEnumerator {
+        /// Backing managed `System.String` handle (traced by GC), or `None` for `default`.
+        text: Option<GcRef>,
+        /// Next UTF-16 code unit offset to decode.
+        utf16_offset: usize,
+        /// Most recently decoded Unicode scalar value (`Current`).
+        current: u32,
+    },
 }
 
 /// Kind of synchronous `System.Diagnostics.Metrics` instrument.
@@ -3690,6 +3833,11 @@ impl HeapObject {
             Self::HmacSha512 { .. } => TypeId::HMAC_SHA512,
             Self::AesGcm { .. } => TypeId::AES_GCM,
             Self::KeySizes { .. } => TypeId::KEY_SIZES,
+            Self::ChaCha20Poly1305 { .. } => TypeId::CHACHA20_POLY1305,
+            Self::ThreadingLock { .. } => TypeId::THREADING_LOCK,
+            Self::ThreadingLockScope { .. } => TypeId::THREADING_LOCK_SCOPE,
+            Self::ReaderWriterLockSlim { .. } => TypeId::READER_WRITER_LOCK_SLIM,
+            Self::CountdownEvent { .. } => TypeId::COUNTDOWN_EVENT,
             Self::RandomNumberGenerator { .. } => TypeId::RANDOM_NUMBER_GENERATOR,
             Self::Random { .. } => TypeId::RANDOM,
             Self::CompressionStream { kind, .. } => match kind {
@@ -3741,6 +3889,8 @@ impl HeapObject {
             Self::CompositeFormat { .. } => TypeId::COMPOSITE_FORMAT,
             Self::Meter { .. } => TypeId::METER,
             Self::MeterListener { .. } => TypeId::METER_LISTENER,
+            Self::Rune { .. } => TypeId::RUNE,
+            Self::StringRuneEnumerator { .. } => TypeId::STRING_RUNE_ENUMERATOR,
         }
     }
 
@@ -3856,6 +4006,10 @@ impl HeapObject {
             | Self::HmacSha512 { key, .. } => key.len(),
             Self::AesGcm { round_keys, .. } => {
                 round_keys.len().saturating_mul(4).saturating_add(16)
+            }
+            Self::ChaCha20Poly1305 { .. } => 32,
+            Self::ReaderWriterLockSlim { read_holders, .. } => {
+                read_holders.len().saturating_mul(size_of::<(u64, u32)>())
             }
             Self::ZipArchive { entries, .. } => entries.len().saturating_mul(size_of::<GcRef>()),
             Self::ZipArchiveEntry {

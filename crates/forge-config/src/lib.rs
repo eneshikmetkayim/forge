@@ -51,10 +51,14 @@
 #![deny(missing_docs)]
 
 mod de;
+/// Pure-safe `.env` parser with exact 1-based line diagnostics.
+pub mod dotenv;
 /// Thread-safe live-reloading options monitor (`OptionsMonitor<T>`).
 pub mod options;
 /// Layered configuration profiles, secret-key redaction, and secret-safe diffs.
 pub mod profile;
+/// Declarative configuration schema validator with secret-safe multi-error reporting.
+pub mod schema;
 
 use core::fmt;
 use core::str::FromStr;
@@ -67,11 +71,15 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::de::{ConfigNode, deserialize_node};
+pub use crate::dotenv::{DotEnvError, ERR_CONFIG_DOTENV_PARSE, parse_dotenv};
 pub use crate::options::{ERR_OPTIONS_VALIDATION, OptionsMonitor, OptionsSubscription};
 pub use crate::profile::{
     ConfigDiffEntry, ConfigDiffKind, ConfigProfile, DEFAULT_SECRET_PATTERNS, LAYER_DEFAULT,
     LAYER_ENV, LAYER_OVERRIDE, LAYER_PROFILE, LayeredConfig, RedactedEntry, RedactedSnapshot,
     SecretKeyPolicy, diff_layers,
+};
+pub use crate::schema::{
+    ConfigFieldRule, ConfigSchema, ConfigValidationError, ERR_CONFIG_SCHEMA_VALIDATION,
 };
 
 /// Replacement string used for redacted sensitive configuration values.
