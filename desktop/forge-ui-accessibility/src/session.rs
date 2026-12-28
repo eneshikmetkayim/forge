@@ -16,7 +16,8 @@ pub const fn role_to_uia_control_kind(role: AccessibleRole) -> UiaControlKind {
         | AccessibleRole::Navigation
         | AccessibleRole::Alert
         | AccessibleRole::MenuBar
-        | AccessibleRole::Expander => UiaControlKind::Group,
+        | AccessibleRole::Expander
+        | AccessibleRole::LiveRegion => UiaControlKind::Group,
         AccessibleRole::Button
         | AccessibleRole::ColumnHeader
         | AccessibleRole::ComboBox
@@ -25,7 +26,10 @@ pub const fn role_to_uia_control_kind(role: AccessibleRole) -> UiaControlKind {
         | AccessibleRole::TableCell
         | AccessibleRole::Tooltip
         | AccessibleRole::Status => UiaControlKind::Text,
-        AccessibleRole::TextInput | AccessibleRole::SpinButton => UiaControlKind::Edit,
+        AccessibleRole::TextInput
+        | AccessibleRole::SpinButton
+        | AccessibleRole::SearchBox
+        | AccessibleRole::CodeEditor => UiaControlKind::Edit,
         AccessibleRole::CheckBox => UiaControlKind::CheckBox,
         AccessibleRole::ToggleSwitch => UiaControlKind::ToggleSwitch,
         AccessibleRole::ProgressBar | AccessibleRole::Slider => UiaControlKind::ProgressBar,
@@ -63,10 +67,12 @@ pub const fn role_to_uia_control_type_id(role: AccessibleRole) -> i32 {
         AccessibleRole::TableCell | AccessibleRole::Status => 50020, // UIA_TextControlTypeId
         AccessibleRole::Navigation => 50033,   // UIA_PaneControlTypeId
         AccessibleRole::NavigationItem => 50007, // UIA_ListItemControlTypeId
-        AccessibleRole::Alert | AccessibleRole::Expander => 50026, // UIA_GroupControlTypeId
-        AccessibleRole::Slider => 50015,       // UIA_SliderControlTypeId
-        AccessibleRole::SpinButton => 50016,   // UIA_SpinnerControlTypeId
-        AccessibleRole::Splitter => 50027,     // UIA_ThumbControlTypeId
+        AccessibleRole::Alert | AccessibleRole::Expander | AccessibleRole::LiveRegion => 50026, // UIA_GroupControlTypeId
+        AccessibleRole::SearchBox => 50004, // UIA_EditControlTypeId
+        AccessibleRole::CodeEditor => 50030, // UIA_DocumentControlTypeId
+        AccessibleRole::Slider => 50015,    // UIA_SliderControlTypeId
+        AccessibleRole::SpinButton => 50016, // UIA_SpinnerControlTypeId
+        AccessibleRole::Splitter => 50027,  // UIA_ThumbControlTypeId
         _ => uia_control_type_id(role_to_uia_control_kind(role)),
     }
 }
@@ -417,6 +423,8 @@ const fn is_interactive_role(role: AccessibleRole) -> bool {
             | AccessibleRole::SpinButton
             | AccessibleRole::Splitter
             | AccessibleRole::Expander
+            | AccessibleRole::SearchBox
+            | AccessibleRole::CodeEditor
     )
 }
 
@@ -481,6 +489,8 @@ fn diff_matched_node(
         && matches!(
             next_node.role,
             AccessibleRole::TextInput
+                | AccessibleRole::SearchBox
+                | AccessibleRole::CodeEditor
                 | AccessibleRole::ProgressBar
                 | AccessibleRole::ComboBox
                 | AccessibleRole::Slider
@@ -517,7 +527,7 @@ fn diff_matched_node(
     }
     if matches!(
         next_node.role,
-        AccessibleRole::Alert | AccessibleRole::Status
+        AccessibleRole::Alert | AccessibleRole::Status | AccessibleRole::LiveRegion
     ) && next_node.live_region != LiveRegion::Off
         && (prev_node.value != next_node.value || prev_node.name != next_node.name)
     {
@@ -550,7 +560,7 @@ fn diff_added_node(next_node: &AccessibleNode, out: &mut Vec<AccessibilityEvent>
     }
     if matches!(
         next_node.role,
-        AccessibleRole::Alert | AccessibleRole::Status
+        AccessibleRole::Alert | AccessibleRole::Status | AccessibleRole::LiveRegion
     ) && next_node.live_region != LiveRegion::Off
     {
         out.push(AccessibilityEvent::LiveRegionAnnouncement {
@@ -783,6 +793,18 @@ mod tests {
         assert_eq!(role_to_uia_control_type_id(AccessibleRole::Splitter), 50027);
         assert_eq!(role_to_uia_control_type_id(AccessibleRole::Expander), 50026);
         assert_eq!(role_to_uia_control_type_id(AccessibleRole::Status), 50020);
+        assert_eq!(
+            role_to_uia_control_type_id(AccessibleRole::SearchBox),
+            50004
+        );
+        assert_eq!(
+            role_to_uia_control_type_id(AccessibleRole::LiveRegion),
+            50026
+        );
+        assert_eq!(
+            role_to_uia_control_type_id(AccessibleRole::CodeEditor),
+            50030
+        );
         let _listening = AccessibilitySession::uia_clients_listening();
     }
 

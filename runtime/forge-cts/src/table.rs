@@ -2004,6 +2004,9 @@ impl TypeTable {
             | TypeId::HMAC_SHA384
             | TypeId::HMAC_SHA512
             | TypeId::AES_GCM
+            | TypeId::CHACHA20_POLY1305
+            | TypeId::READER_WRITER_LOCK_SLIM
+            | TypeId::COUNTDOWN_EVENT
             | TypeId::RANDOM_NUMBER_GENERATOR
             | TypeId::PERIODIC_TIMER
             | TypeId::ACTIVITY_SOURCE
@@ -5167,7 +5170,7 @@ impl TypeTable {
                 "AuthenticationTagMismatchException",
                 0x0000_0101,
                 Some(TypeId::CRYPTOGRAPHIC_EXCEPTION),
-                exception_fields,
+                exception_fields.clone(),
             ),
             make_builtin(
                 TypeId::AES_GCM,
@@ -5181,6 +5184,62 @@ impl TypeTable {
                 TypeId::KEY_SIZES,
                 "System.Security.Cryptography",
                 "KeySizes",
+                0x0000_0101,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::THREADING_LOCK,
+                "System.Threading",
+                "Lock",
+                0x0000_0101,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::THREADING_LOCK_SCOPE,
+                "System.Threading",
+                "Lock+Scope",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::READER_WRITER_LOCK_SLIM,
+                "System.Threading",
+                "ReaderWriterLockSlim",
+                0x0000_0001,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::LOCK_RECURSION_POLICY,
+                "System.Threading",
+                "LockRecursionPolicy",
+                0x0000_0101,
+                Some(TypeId::ENUM),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::LOCK_RECURSION_EXCEPTION,
+                "System.Threading",
+                "LockRecursionException",
+                0x0000_0001,
+                Some(TypeId::EXCEPTION),
+                exception_fields,
+            ),
+            make_builtin(
+                TypeId::COUNTDOWN_EVENT,
+                "System.Threading",
+                "CountdownEvent",
+                0x0000_0001,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::CHACHA20_POLY1305,
+                "System.Security.Cryptography",
+                "ChaCha20Poly1305",
                 0x0000_0101,
                 Some(TypeId::OBJECT),
                 FieldLayout::new(),
@@ -5668,6 +5727,13 @@ fn builtin_type_id_by_name(namespace: &str, name: &str) -> Option<TypeId> {
         }
         ("System.Security.Cryptography", "AesGcm") => Some(TypeId::AES_GCM),
         ("System.Security.Cryptography", "KeySizes") => Some(TypeId::KEY_SIZES),
+        ("System.Threading", "Lock") => Some(TypeId::THREADING_LOCK),
+        ("System.Threading", "Lock+Scope") => Some(TypeId::THREADING_LOCK_SCOPE),
+        ("System.Threading", "ReaderWriterLockSlim") => Some(TypeId::READER_WRITER_LOCK_SLIM),
+        ("System.Threading", "LockRecursionPolicy") => Some(TypeId::LOCK_RECURSION_POLICY),
+        ("System.Threading", "LockRecursionException") => Some(TypeId::LOCK_RECURSION_EXCEPTION),
+        ("System.Threading", "CountdownEvent") => Some(TypeId::COUNTDOWN_EVENT),
+        ("System.Security.Cryptography", "ChaCha20Poly1305") => Some(TypeId::CHACHA20_POLY1305),
         _ => None,
     }
 }
@@ -5720,6 +5786,9 @@ fn populate_builtin_enum_metadata(desc: &mut TypeDescriptor) {
             ],
             false,
         )),
+        TypeId::LOCK_RECURSION_POLICY => {
+            Some((&[("NoRecursion", 0), ("SupportsRecursion", 1)], false))
+        }
         TypeId::ACTIVITY_KIND => Some((
             &[
                 ("Internal", 0),

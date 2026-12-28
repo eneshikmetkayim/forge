@@ -92,6 +92,12 @@ pub enum AccessibleRole {
     Expander,
     /// Non-critical live-region status or counter badge (`InfoBadge`).
     Status,
+    /// Interactive search input box (`CommandPalette` query box).
+    SearchBox,
+    /// Dedicated live-region notification container (`ToastHost`).
+    LiveRegion,
+    /// Virtualized multi-line syntax-highlighted code editor document (`CodeEditor`).
+    CodeEditor,
 }
 
 /// A single node in an OS-independent [`AccessibilityTree`].

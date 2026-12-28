@@ -783,26 +783,19 @@ fn f06_and_f12_heap_byte_budget_and_adversarial_crypto_random_limits() -> Result
 }
 
 #[test]
-fn f07_exception_filter_when_clause_is_explicitly_rejected() -> Result<()> {
+fn f07_exception_filter_when_clause_evaluates_real_filter_and_matches_dotnet10() -> Result<()> {
     let runner = DifferentialRunner::new();
-    let compiled = runner.compile_csharp_source(
-        "AuditF07Filter",
-        F07_EXCEPTION_FILTER_CS,
-        BuildConfiguration::Release,
-    )?;
-    let assembly = ManagedAssembly::from_file(compiled.dll_path())?;
-    let mut rt = ForgeClrRuntime::new();
-    let Err(err) = rt.execute_entry_point(&assembly) else {
-        return Err(ForgeError::runtime(
-            590,
-            "exception filter (`when`) clause must be explicitly rejected",
-        ));
-    };
-    assert_eq!(err.code().number(), 535, "unexpected filter error: {err}");
-    assert!(
-        err.to_string().contains("filter"),
-        "expected diagnostic mentioning exception filter, got: {err}"
-    );
+    for config in BuildConfiguration::all() {
+        let outcome =
+            runner.compare_csharp_source("AuditF07Filter", F07_EXCEPTION_FILTER_CS, config)?;
+        assert!(
+            outcome.matched,
+            "F-07 filter differential mismatch ({config:?}): dotnet={:?}, forge={:?}",
+            outcome.dotnet_stdout, outcome.forge_stdout
+        );
+        assert_eq!(outcome.forge_exit_code, 0);
+        assert_eq!(outcome.forge_stdout.trim(), "OUTER_CATCH");
+    }
     Ok(())
 }
 

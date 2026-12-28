@@ -19,6 +19,9 @@ use crate::{ERR_DATA_PG_FRAME_TOO_LARGE, ERR_DATA_PG_PROTOCOL, ERR_DATA_PG_SERVE
 /// PostgreSQL Wire Protocol v3.0 version number (`3 << 16 | 0 = 196608`).
 pub const PG_PROTOCOL_VERSION_3_0: i32 = 196_608;
 
+/// PostgreSQL Wire Protocol v3.0 `SSLRequest` magic code (`80877103` = `0x04D2162F`).
+pub const PG_SSL_REQUEST_CODE: i32 = 80_877_103;
+
 /// Default maximum permitted backend wire frame size (`16 MiB`).
 pub const DEFAULT_MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
@@ -227,9 +230,68 @@ pub struct PgColumnDescription {
     pub format: PgFieldFormat,
 }
 
+/// Overall wire format reported by PostgreSQL `CopyInResponse` (`'G'`) and
+/// `CopyOutResponse` (`'H'`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PgCopyFormat {
+    /// Textual or CSV copy stream (`0`).
+    Text,
+    /// Binary copy stream (`1`).
+    Binary,
+}
+
+impl PgCopyFormat {
+    /// Converts this copy format to its 1-byte wire discriminator (`0` or `1`).
+    pub const fn as_byte(self) -> u8 {
+        match self {
+            Self::Text => 0,
+            Self::Binary => 1,
+        }
+    }
+
+    /// Decodes a 1-byte wire discriminator (`0` = text, `1` = binary).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ERR_DATA_PG_PROTOCOL`] for any byte other than `0` or `1`.
+    pub fn from_byte(byte: u8) -> Result<Self> {
+        match byte {
+            0 => Ok(Self::Text),
+            1 => Ok(Self::Binary),
+            other => Err(protocol_error(format!(
+                "unsupported PostgreSQL COPY overall format byte: 0x{other:02x}"
+            ))),
+        }
+    }
+}
+
+/// Metadata parsed from a PostgreSQL `CopyInResponse` (`'G'`) or
+/// `CopyOutResponse` (`'H'`) backend message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PgCopyResponse {
+    /// Overall format of the copy operation (`Text` or `Binary`).
+    pub overall_format: PgCopyFormat,
+    /// Per-column wire format codes.
+    pub column_formats: Vec<PgFieldFormat>,
+}
+
+/// Asynchronous notification decoded from a PostgreSQL `NotificationResponse`
+/// (`'A'`) backend message (`LISTEN` / `NOTIFY`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PgNotification {
+    /// Process ID of the notifying PostgreSQL backend session.
+    pub process_id: i32,
+    /// Notification channel name.
+    pub channel: String,
+    /// Notification payload string (empty string when no payload was supplied).
+    pub payload: String,
+}
+
 /// PostgreSQL Wire Protocol v3.0 frontend (client-to-server) message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FrontendMessage {
+    /// 8-byte TLS negotiation prelude `SSLRequest` (`len=8`, `code=80877103`).
+    SslRequest,
     /// Initial connection `StartupMessage` carrying protocol version `3.0` and
     /// key/value startup parameters (`user`, `database`, `application_name`,
     /// `client_encoding`, etc.).
@@ -295,6 +357,12 @@ pub enum FrontendMessage {
     },
     /// Extended Query `Sync` (`'S'`) message.
     Sync,
+    /// `CopyData` (`'d'`) chunk sent during `COPY ... FROM STDIN`.
+    CopyData(Vec<u8>),
+    /// `CopyDone` (`'c'`) terminator completing a `COPY IN` stream.
+    CopyDone,
+    /// `CopyFail` (`'f'`) abort carrying a client-provided error reason.
+    CopyFail(String),
     /// Graceful connection termination `Terminate` (`'X'`) message.
     Terminate,
 }
@@ -350,6 +418,16 @@ pub enum BackendMessage {
     NoData,
     /// `ParameterDescription` (`'t'`) carrying parameter type OIDs.
     ParameterDescription(Vec<u32>),
+    /// `CopyInResponse` (`'G'`) signaling readiness to receive `CopyData` frames.
+    CopyInResponse(PgCopyResponse),
+    /// `CopyOutResponse` (`'H'`) signaling start of backend `CopyData` frames.
+    CopyOutResponse(PgCopyResponse),
+    /// `CopyData` (`'d'`) chunk delivered during `COPY ... TO STDOUT`.
+    CopyData(Vec<u8>),
+    /// `CopyDone` (`'c'`) signaling completion of backend `CopyData` frames.
+    CopyDone,
+    /// `NotificationResponse` (`'A'`) carrying an asynchronous `LISTEN`/`NOTIFY` event.
+    NotificationResponse(PgNotification),
     /// `NoticeResponse` (`'N'`).
     NoticeResponse(PgErrorDetails),
     /// `ErrorResponse` (`'E'`).
@@ -364,6 +442,7 @@ pub enum BackendMessage {
 /// NUL byte (`\0`) or if a frame length exceeds `i32::MAX`.
 pub fn encode_frontend_message(msg: &FrontendMessage) -> Result<Vec<u8>> {
     match msg {
+        FrontendMessage::SslRequest => frame_without_tag(&PG_SSL_REQUEST_CODE.to_be_bytes()),
         FrontendMessage::Startup { parameters } => {
             let mut body = Vec::new();
             body.extend_from_slice(&PG_PROTOCOL_VERSION_3_0.to_be_bytes());
@@ -442,6 +521,13 @@ pub fn encode_frontend_message(msg: &FrontendMessage) -> Result<Vec<u8>> {
             frame_with_tag(b'C', &body)
         }
         FrontendMessage::Sync => frame_with_tag(b'S', &[]),
+        FrontendMessage::CopyData(data) => frame_with_tag(b'd', data),
+        FrontendMessage::CopyDone => frame_with_tag(b'c', &[]),
+        FrontendMessage::CopyFail(reason) => {
+            let mut body = Vec::with_capacity(reason.len() + 1);
+            push_cstr(&mut body, reason, "CopyFail error message")?;
+            frame_with_tag(b'f', &body)
+        }
         FrontendMessage::Terminate => frame_with_tag(b'X', &[]),
     }
 }
@@ -516,16 +602,42 @@ pub fn read_backend_message<R: Read>(
     reader: &mut R,
     max_frame_bytes: usize,
 ) -> Result<BackendMessage> {
-    let mut header = [0_u8; 5];
-    reader.read_exact(&mut header).map_err(|err| {
+    let mut tag_buf = [0_u8; 1];
+    reader.read_exact(&mut tag_buf).map_err(|err| {
         ForgeError::new(
             crate::ERR_DATA_PG_CONNECTION,
             format!("failed to read PostgreSQL backend frame header: {err}"),
         )
     })?;
+    read_backend_message_after_tag(reader, tag_buf[0], max_frame_bytes)
+}
 
-    let tag = header[0];
-    let raw_len = i32::from_be_bytes([header[1], header[2], header[3], header[4]]);
+/// Reads the 4-byte length prefix and payload of a [`BackendMessage`] whose
+/// 1-byte `tag` has already been read, strictly enforcing `max_frame_bytes`
+/// with [`Vec::try_reserve_exact`] before allocating payload memory.
+///
+/// # Errors
+///
+/// - Returns [`ERR_DATA_PG_FRAME_TOO_LARGE`] if the frame length exceeds
+///   `max_frame_bytes` or memory reservation fails.
+/// - Returns [`ERR_DATA_PG_PROTOCOL`] if the frame length is `< 4` or the
+///   message payload violates the PostgreSQL v3.0 wire format.
+/// - Returns [`crate::ERR_DATA_PG_CONNECTION`] if reading from the underlying
+///   stream fails or encounters unexpected EOF.
+pub fn read_backend_message_after_tag<R: Read>(
+    reader: &mut R,
+    tag: u8,
+    max_frame_bytes: usize,
+) -> Result<BackendMessage> {
+    let mut len_buf = [0_u8; 4];
+    reader.read_exact(&mut len_buf).map_err(|err| {
+        ForgeError::new(
+            crate::ERR_DATA_PG_CONNECTION,
+            format!("failed to read PostgreSQL backend frame length: {err}"),
+        )
+    })?;
+
+    let raw_len = i32::from_be_bytes(len_buf);
     let frame_len = validate_frame_length(raw_len, max_frame_bytes)?;
     let payload_len = frame_len - MIN_PG_FRAME_BYTES;
 
@@ -647,6 +759,20 @@ pub fn decode_backend_payload(tag: u8, payload: &[u8]) -> Result<BackendMessage>
             cursor.ensure_exhausted("ParameterDescription")?;
             Ok(BackendMessage::ParameterDescription(oids))
         }
+        b'G' => Ok(BackendMessage::CopyInResponse(decode_copy_response(
+            &mut cursor,
+            "CopyInResponse",
+        )?)),
+        b'H' => Ok(BackendMessage::CopyOutResponse(decode_copy_response(
+            &mut cursor,
+            "CopyOutResponse",
+        )?)),
+        b'd' => decode_copy_data(&mut cursor),
+        b'c' => {
+            cursor.ensure_exhausted("CopyDone")?;
+            Ok(BackendMessage::CopyDone)
+        }
+        b'A' => decode_notification(&mut cursor),
         b'N' => Ok(BackendMessage::NoticeResponse(decode_error_fields(
             &mut cursor,
         )?)),
@@ -657,6 +783,54 @@ pub fn decode_backend_payload(tag: u8, payload: &[u8]) -> Result<BackendMessage>
             "unsupported PostgreSQL backend message tag: 0x{other:02x}"
         ))),
     }
+}
+
+fn decode_copy_data(cursor: &mut PayloadCursor<'_>) -> Result<BackendMessage> {
+    let raw = cursor.read_remaining();
+    let mut data = Vec::new();
+    data.try_reserve_exact(raw.len()).map_err(|_| {
+        ForgeError::new(
+            ERR_DATA_PG_FRAME_TOO_LARGE,
+            format!("failed to allocate {} bytes for CopyData frame", raw.len()),
+        )
+    })?;
+    data.extend_from_slice(raw);
+    Ok(BackendMessage::CopyData(data))
+}
+
+fn decode_notification(cursor: &mut PayloadCursor<'_>) -> Result<BackendMessage> {
+    let process_id = cursor.read_i32()?;
+    let channel = cursor.read_cstring()?;
+    let payload_text = cursor.read_cstring()?;
+    cursor.ensure_exhausted("NotificationResponse")?;
+    Ok(BackendMessage::NotificationResponse(PgNotification {
+        process_id,
+        channel,
+        payload: payload_text,
+    }))
+}
+
+fn decode_copy_response(
+    cursor: &mut PayloadCursor<'_>,
+    message_name: &str,
+) -> Result<PgCopyResponse> {
+    let overall_format = PgCopyFormat::from_byte(cursor.read_u8()?)?;
+    let col_count = cursor.read_non_negative_i16("COPY column count")?;
+    let mut column_formats = Vec::new();
+    column_formats.try_reserve_exact(col_count).map_err(|_| {
+        ForgeError::new(
+            ERR_DATA_PG_FRAME_TOO_LARGE,
+            format!("failed to allocate {col_count} column format entries for {message_name}"),
+        )
+    })?;
+    for _ in 0..col_count {
+        column_formats.push(PgFieldFormat::from_code(cursor.read_i16()?)?);
+    }
+    cursor.ensure_exhausted(message_name)?;
+    Ok(PgCopyResponse {
+        overall_format,
+        column_formats,
+    })
 }
 
 fn decode_auth_message(cursor: &mut PayloadCursor<'_>) -> Result<BackendMessage> {
@@ -1320,7 +1494,71 @@ mod tests {
         assert_eq!(parse_command_complete_rows("UPDATE 7"), 7);
         assert_eq!(parse_command_complete_rows("DELETE 2"), 2);
         assert_eq!(parse_command_complete_rows("SELECT 5"), 5);
+        assert_eq!(parse_command_complete_rows("COPY 42"), 42);
         assert_eq!(parse_command_complete_rows("CREATE TABLE"), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn encodes_and_decodes_ssl_request_copy_and_notification_frames() -> Result<()> {
+        let ssl_req = encode_frontend_message(&FrontendMessage::SslRequest)?;
+        assert_eq!(ssl_req, [0, 0, 0, 8, 0x04, 0xD2, 0x16, 0x2F]);
+
+        let copy_data = encode_frontend_message(&FrontendMessage::CopyData(b"1\ta\n".to_vec()))?;
+        assert_eq!(copy_data, b"d\x00\x00\x00\x081\ta\n");
+
+        let copy_done = encode_frontend_message(&FrontendMessage::CopyDone)?;
+        assert_eq!(copy_done, b"c\x00\x00\x00\x04");
+
+        let copy_fail =
+            encode_frontend_message(&FrontendMessage::CopyFail("aborted by client".to_owned()))?;
+        assert_eq!(copy_fail[0], b'f');
+        assert_eq!(copy_fail.last(), Some(&0));
+
+        // CopyInResponse ('G'): text overall (0), 2 columns (text, binary)
+        let copy_in_payload = [0_u8, 0, 2, 0, 0, 0, 1];
+        assert_eq!(
+            decode_backend_payload(b'G', &copy_in_payload)?,
+            BackendMessage::CopyInResponse(PgCopyResponse {
+                overall_format: PgCopyFormat::Text,
+                column_formats: vec![PgFieldFormat::Text, PgFieldFormat::Binary],
+            })
+        );
+
+        // CopyOutResponse ('H'): binary overall (1), 1 binary column
+        let copy_out_payload = [1_u8, 0, 1, 0, 1];
+        assert_eq!(
+            decode_backend_payload(b'H', &copy_out_payload)?,
+            BackendMessage::CopyOutResponse(PgCopyResponse {
+                overall_format: PgCopyFormat::Binary,
+                column_formats: vec![PgFieldFormat::Binary],
+            })
+        );
+
+        assert_eq!(
+            decode_backend_payload(b'd', b"row-bytes")?,
+            BackendMessage::CopyData(b"row-bytes".to_vec())
+        );
+        assert_eq!(decode_backend_payload(b'c', &[])?, BackendMessage::CopyDone);
+
+        // NotificationResponse ('A'): pid=4242, channel="events", payload="order:9"
+        let mut notify_payload = Vec::new();
+        notify_payload.extend_from_slice(&4242_i32.to_be_bytes());
+        notify_payload.extend_from_slice(b"events\0order:9\0");
+        assert_eq!(
+            decode_backend_payload(b'A', &notify_payload)?,
+            BackendMessage::NotificationResponse(PgNotification {
+                process_id: 4242,
+                channel: "events".to_owned(),
+                payload: "order:9".to_owned(),
+            })
+        );
+
+        // Oversized CopyData frame rejected before allocation.
+        let huge = (64_i32 * 1024).to_be_bytes();
+        let mut frame = Cursor::new([b'd', huge[0], huge[1], huge[2], huge[3]]);
+        let err = read_backend_message(&mut frame, 1024).err();
+        assert!(matches!(err, Some(e) if e.code() == ERR_DATA_PG_FRAME_TOO_LARGE));
         Ok(())
     }
 }

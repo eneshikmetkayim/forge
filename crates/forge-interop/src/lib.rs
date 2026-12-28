@@ -37,7 +37,9 @@
 
 pub mod abi;
 pub mod boundary;
+pub mod c_header;
 pub mod handles;
+pub mod handshake;
 pub mod pinvoke;
 pub mod types;
 
@@ -55,14 +57,20 @@ pub use boundary::{
     forge_interop_store_read_utf16, forge_interop_store_remove,
     forge_interop_store_take_owned_utf8, forge_interop_utf16_buffer_free,
 };
+pub use c_header::{FORGE_INTEROP_HEADER_GUARD, generate_c_header};
 pub use handles::HandleTable;
+pub use handshake::{
+    AbiCapabilities, AbiHandshakeError, AbiHandshakeRequest, AbiHandshakeResponse, AbiVersion,
+    CURRENT_ABI_VERSION, ForgeAbiVersion, HandshakeSide, NegotiatedAbi, negotiate_abi,
+    negotiate_abi_response,
+};
 pub use pinvoke::{
     NativeLibrary, PInvokeArg, PInvokeCharSet, PInvokeDispatcher, PInvokeError, PInvokeReturnKind,
     PInvokeValue,
 };
 pub use types::{
     ForgeByteSlice, ForgeFfiResult, ForgeOwnedBuffer, ForgeOwnedUtf16Buffer, ForgeStatusCode,
-    OpaqueHandle,
+    ForgeStringView, OpaqueHandle,
 };
 
 /// Error code for invalid FFI arguments (e.g., misaligned pointer or inconsistent length).
@@ -89,3 +97,5 @@ pub const ERR_INTEROP_DLL_NOT_FOUND: ErrorCode = ErrorCode::new(ErrorDomain::Int
 pub const ERR_INTEROP_ENTRY_POINT_NOT_FOUND: ErrorCode = ErrorCode::new(ErrorDomain::Interop, 20);
 /// Error code when a P/Invoke signature or calling convention is unsupported.
 pub const ERR_INTEROP_PINVOKE_UNSUPPORTED: ErrorCode = ErrorCode::new(ErrorDomain::Interop, 21);
+/// Error code when an ABI handshake fails version or capability negotiation.
+pub const ERR_INTEROP_ABI_MISMATCH: ErrorCode = ErrorCode::new(ErrorDomain::Interop, 22);

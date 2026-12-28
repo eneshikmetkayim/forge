@@ -54,7 +54,7 @@ pub use bytes::Bytes;
 pub use chunked::{decode_chunked, encode_chunked};
 pub use client::{
     DEFAULT_CLIENT_TIMEOUT_MS, DEFAULT_MAX_RESPONSE_BYTES, ForgeHttpClient, HttpClientConfig,
-    HttpClientRequestBuilder, HttpClientResponse, send_http1_request,
+    HttpClientRequestBuilder, HttpClientResponse, RedirectPolicy, send_http1_request,
 };
 pub use cookie::{Cookie, SameSite, SetCookie, parse_cookie_header, parse_set_cookie};
 pub use cors::{CorsMiddleware, CorsPolicy, CorsPolicyBuilder, CorsService};
@@ -75,7 +75,10 @@ pub use rate_limit::{
     RateLimiterService, SystemRateLimitClock,
 };
 pub use server::{HttpServer, HttpServerHandle};
-pub use sse::{CONTENT_TYPE_EVENT_STREAM, SseEvent, SseResponse};
+pub use sse::{
+    CONTENT_TYPE_EVENT_STREAM, DEFAULT_MAX_SSE_EVENT_BYTES, SseEvent, SseParser, SseResponse,
+    parse_sse_stream,
+};
 pub use tls::{
     AsyncTlsStream, MAX_DNS_LABEL_BYTES, MAX_SNI_HOSTNAME_BYTES, TlsAcceptor, TlsConfig,
     TlsConnector, TlsHandshakeFuture, TlsIoStream, TlsSessionInfo, TlsStream, TlsVersion,
@@ -146,3 +149,13 @@ pub const ERR_HTTP_TLS_HANDSHAKE_FAILED: ErrorCode = ErrorCode::new(ErrorDomain:
 pub const ERR_HTTP_TLS_INVALID_SNI: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 626);
 /// Error code when a negotiated TLS protocol version is below the configured minimum.
 pub const ERR_HTTP_TLS_VERSION_TOO_LOW: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 627);
+/// Error code when an HTTP client request exceeds its configured redirect hop limit.
+pub const ERR_HTTP_TOO_MANY_REDIRECTS: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 628);
+/// Error code when an HTTP redirect response has a missing, empty, or malformed `Location` header.
+pub const ERR_HTTP_INVALID_REDIRECT: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 629);
+/// Error code when an HTTP redirect attempts an `https://` to `http://` protocol downgrade while disallowed.
+pub const ERR_HTTP_HTTPS_DOWNGRADE: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 630);
+/// Error code when an incoming Server-Sent Events (SSE) frame exceeds `max_event_bytes`.
+pub const ERR_HTTP_SSE_EVENT_TOO_LARGE: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 631);
+/// Error code when an SSE client receives a non-200 status or non-`text/event-stream` content type.
+pub const ERR_HTTP_SSE_INVALID_RESPONSE: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 632);
