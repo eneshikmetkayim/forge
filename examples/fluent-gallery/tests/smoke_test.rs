@@ -201,6 +201,42 @@ fn fluent_gallery_smoke_test_exits_zero_and_verifies_phase_9c_mica_animation_and
         stdout.contains("p32a_uia_roles_ok=true"),
         "stdout:\n{stdout}"
     );
+    assert!(
+        stdout.contains("FORGE Phase 34A Fluent 2 IDE Shell Smoke Test: PASS"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("p34a_dock_panes_after_split=3"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("p34a_dock_json_roundtrip_ok=true"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("p34a_diff_mode_toggled=Unified"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("p34a_status_bar_summary_ok=true"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("p34a_ctx_menu_clamped_ok=true"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("p34a_ctx_menu_submenu_invoked=ws.ctx.split_h"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("p34a_all_themes_ok=true"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("p34a_uia_roles_ok=true"),
+        "stdout:\n{stdout}"
+    );
     let (initial_w, initial_h) = parse_dimensions(&stdout, "initial_frame")?;
     let (resized_w, resized_h) = parse_dimensions(&stdout, "resized_client")?;
     // The smoke test starts at 960x620 and requests a resize to 1040x740.

@@ -312,7 +312,7 @@ impl SplitPane {
                 moved || ended
             }
             PointerEvent::Leave => self.end_drag(),
-            PointerEvent::Wheel { .. } => false,
+            PointerEvent::SecondaryDown(_) | PointerEvent::Wheel { .. } => false,
         }
     }
 
