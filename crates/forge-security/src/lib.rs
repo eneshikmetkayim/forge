@@ -58,12 +58,14 @@
 
 pub mod crypto;
 pub mod ed25519;
+pub mod envelope;
 pub mod kdf;
 pub mod password;
 pub mod seal;
 pub mod secret;
 pub mod signed_manifest;
 pub mod totp;
+pub mod x25519;
 
 use forge_foundation::{ErrorCode, ErrorDomain, ForgeError};
 
@@ -78,6 +80,9 @@ pub use crypto::{
 pub use ed25519::{
     ED25519_PUBLIC_KEY_LEN, ED25519_SEED_LEN, ED25519_SIGNATURE_LEN, Ed25519Signature,
     Ed25519SigningKey, Ed25519VerifyingKey,
+};
+pub use envelope::{
+    HYBRID_ENVELOPE_HEADER_LEN, HYBRID_ENVELOPE_MIN_LEN, HYBRID_ENVELOPE_VERSION_V1, HybridEnvelope,
 };
 pub use kdf::{
     HKDF_SHA256_MAX_OUTPUT_LEN, hkdf_expand, hkdf_extract, hkdf_sha256, pbkdf2_hmac_sha256,
@@ -100,6 +105,10 @@ pub use totp::{
     MIN_OTP_DIGITS, MIN_RECOVERY_SEED_LEN, OtpAlgorithm, ProvisioningUri, RecoveryCodeSet,
     TotpAuthenticator, TotpConfig, TotpReplayGuard, decode_base32, encode_base32,
     encode_base32_nopad,
+};
+pub use x25519::{
+    X25519_BASEPOINT, X25519_KEY_LEN, X25519PublicKey, X25519SecretKey, X25519SharedSecret, x25519,
+    x25519_basepoint,
 };
 pub use zeroize::Zeroizing;
 
@@ -146,3 +155,14 @@ pub const ERR_SECURITY_INVALID_ED25519_SIGNATURE: ErrorCode =
 
 /// Error code for a malformed or tampered detached [`SignedManifest`].
 pub const ERR_SECURITY_INVALID_MANIFEST: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 1011);
+
+/// Error code returned when an X25519 key agreement yields an all-zero shared
+/// secret due to a low-order Curve25519 point (RFC 7748 §6.1).
+pub const ERR_SECURITY_LOW_ORDER_POINT: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 1012);
+
+/// Error code for an invalid X25519 key byte length.
+pub const ERR_SECURITY_INVALID_X25519_KEY: ErrorCode =
+    ErrorCode::new(ErrorDomain::Foundation, 1013);
+
+/// Error code for a truncated, malformed, or unsupported-version [`HybridEnvelope`].
+pub const ERR_SECURITY_INVALID_ENVELOPE: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 1014);
