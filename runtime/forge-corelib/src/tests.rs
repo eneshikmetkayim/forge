@@ -5820,3 +5820,327 @@ fn security_audit_f17_independent_rustcrypto_crosscheck() {
         }
     }
 }
+
+fn from_hex_test(hex: &str) -> Result<Vec<u8>> {
+    assert_eq!(hex.len() % 2, 0);
+    let bytes = hex.as_bytes();
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    for pair in bytes.as_chunks::<2>().0 {
+        let hi = (pair[0] as char)
+            .to_digit(16)
+            .ok_or_else(|| ForgeError::runtime(590, "invalid hex hi"))?;
+        let lo = (pair[1] as char)
+            .to_digit(16)
+            .ok_or_else(|| ForgeError::runtime(590, "invalid hex lo"))?;
+        #[allow(clippy::cast_possible_truncation)]
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Ok(out)
+}
+
+struct AesLimitedHost(crate::CoreLibResourceLimits);
+
+impl CoreLibHost for AesLimitedHost {
+    fn write_stdout(&mut self, _text: &str) -> Result<()> {
+        Ok(())
+    }
+    fn write_stdout_line(&mut self, _text: &str) -> Result<()> {
+        Ok(())
+    }
+    fn load_byref(&self, _target: ByRefTarget) -> Result<CoreValue> {
+        Err(ForgeError::runtime(513, "unused"))
+    }
+    fn store_byref(&mut self, _target: ByRefTarget, _value: CoreValue) -> Result<()> {
+        Err(ForgeError::runtime(513, "unused"))
+    }
+    fn maybe_collect_garbage(&mut self, _heap: &mut GcHeap, _extra_roots: &[GcRef]) -> Result<()> {
+        Ok(())
+    }
+    fn resource_limits(&self) -> crate::CoreLibResourceLimits {
+        self.0
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn phase31a_aes_gcm_nist_sp800_38d_vectors_and_security_contracts() -> Result<()> {
+    // Official NIST SP 800-38D / GCM Test Cases 1..4 (AES-128-GCM) and 13..16 (AES-256-GCM).
+    let vectors: &[(&str, &str, &str, &str, &str, &str, &str)] = &[
+        (
+            "TC1-AES128-Empty",
+            "00000000000000000000000000000000",
+            "000000000000000000000000",
+            "",
+            "",
+            "",
+            "58e2fccefa7e3061367f1d57a4e7455a",
+        ),
+        (
+            "TC2-AES128-16BZero",
+            "00000000000000000000000000000000",
+            "000000000000000000000000",
+            "00000000000000000000000000000000",
+            "",
+            "0388dace60b6a392f328c2b971b2fe78",
+            "ab6e47d42cec13bdf53a67b21257bddf",
+        ),
+        (
+            "TC3-AES128-64B-NoAAD",
+            "feffe9928665731c6d6a8f9467308308",
+            "cafebabefacedbaddecaf888",
+            "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b391aafd255",
+            "",
+            "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091473f5985",
+            "4d5c2af327cd64a62cf35abd2ba6fab4",
+        ),
+        (
+            "TC4-AES128-60B-WithAAD",
+            "feffe9928665731c6d6a8f9467308308",
+            "cafebabefacedbaddecaf888",
+            "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39",
+            "feedfacedeadbeeffeedfacedeadbeefabaddad2",
+            "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091",
+            "5bc94fbc3221a5db94fae95ae7121a47",
+        ),
+        (
+            "TC13-AES256-Empty",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "000000000000000000000000",
+            "",
+            "",
+            "",
+            "530f8afbc74536b9a963b4f1c4cb738b",
+        ),
+        (
+            "TC14-AES256-16BZero",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "000000000000000000000000",
+            "00000000000000000000000000000000",
+            "",
+            "cea7403d4d606b6e074ec5d3baf39d18",
+            "d0d1c8a799996bf0265b98b5d48ab919",
+        ),
+        (
+            "TC15-AES256-64B-NoAAD",
+            "feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308",
+            "cafebabefacedbaddecaf888",
+            "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b391aafd255",
+            "",
+            "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662898015ad",
+            "b094dac5d93471bdec1a502270e3cc6c",
+        ),
+        (
+            "TC16-AES256-60B-WithAAD",
+            "feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308",
+            "cafebabefacedbaddecaf888",
+            "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39",
+            "feedfacedeadbeeffeedfacedeadbeefabaddad2",
+            "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662",
+            "76fc6ece0f4e1768cddf8853bb2d551b",
+        ),
+    ];
+
+    for &(name, key_hex, iv_hex, pt_hex, aad_hex, ct_hex, tag_hex) in vectors {
+        let key = from_hex_test(key_hex)?;
+        let iv = from_hex_test(iv_hex)?;
+        let pt = from_hex_test(pt_hex)?;
+        let aad = from_hex_test(aad_hex)?;
+        let expected_ct = from_hex_test(ct_hex)?;
+        let expected_tag = from_hex_test(tag_hex)?;
+
+        let sched = crate::AesGcmKeySchedule::new(&key)
+            .map_err(|e| ForgeError::runtime(590, format!("{name}: key init failed: {e:?}")))?;
+        let (ct, tag) = sched
+            .encrypt(&iv, &pt, &aad, 16)
+            .map_err(|e| ForgeError::runtime(590, format!("{name}: encrypt failed: {e:?}")))?;
+        assert_eq!(ct, expected_ct, "{name}: ciphertext mismatch");
+        assert_eq!(tag, expected_tag, "{name}: tag mismatch");
+
+        let dec = sched
+            .decrypt(&iv, &ct, &tag, &aad)
+            .map_err(|e| ForgeError::runtime(590, format!("{name}: decrypt failed: {e:?}")))?;
+        assert_eq!(dec, pt, "{name}: plaintext round-trip mismatch");
+
+        // Tampered tag MUST fail with AuthenticationTagMismatchException AND zero plaintext_out.
+        let mut bad_tag = tag.clone();
+        bad_tag[0] ^= 0x01;
+        let mut sentinel_pt = vec![0xAAu8; ct.len()];
+        let err = crate::aes_gcm_decrypt_into(
+            sched.round_keys(),
+            sched.rounds(),
+            sched.h_subkey(),
+            &iv,
+            &ct,
+            &bad_tag,
+            &aad,
+            &mut sentinel_pt,
+        );
+        assert_eq!(
+            err,
+            Err(BuiltInExceptionKind::AuthenticationTagMismatchException),
+            "{name}: tampered tag must fail authentication"
+        );
+        assert!(
+            sentinel_pt.iter().all(|&b| b == 0),
+            "{name}: plaintext buffer MUST be zeroed on tag mismatch"
+        );
+    }
+
+    // AES-192-GCM (24-byte key) + 12-byte tag round-trip & invalid key rejection.
+    let key192 = [0x42u8; 24];
+    let sched192 = crate::AesGcmKeySchedule::new(&key192)
+        .map_err(|e| ForgeError::runtime(590, format!("AES-192 init failed: {e:?}")))?;
+    assert_eq!(sched192.rounds(), 12);
+    let nonce = [0x11u8; 12];
+    let msg = b"FORGE Phase 31A pure-safe AES-192-GCM";
+    let (ct192, tag192) = sched192
+        .encrypt(&nonce, msg, b"aad-192", 12)
+        .map_err(|e| ForgeError::runtime(590, format!("AES-192 encrypt failed: {e:?}")))?;
+    assert_eq!(tag192.len(), 12);
+    let dec192 = sched192
+        .decrypt(&nonce, &ct192, &tag192, b"aad-192")
+        .map_err(|e| ForgeError::runtime(590, format!("AES-192 decrypt failed: {e:?}")))?;
+    assert_eq!(dec192.as_slice(), msg);
+    assert_eq!(
+        crate::AesGcmKeySchedule::new(&[0u8; 15]).err(),
+        Some(BuiltInExceptionKind::CryptographicException)
+    );
+
+    // CoreLib Dispose() zeroizes stored round keys + H subkey and rejects subsequent operations.
+    let mut heap = GcHeap::new(GcPolicy::default());
+    let types = TypeTable::builtin_only();
+    let monitors = MonitorTable::new();
+    let mut host = AesLimitedHost(crate::CoreLibResourceLimits {
+        max_array_elements: 4096,
+        max_temp_alloc_bytes: 128,
+        max_crypto_output_bytes: 64,
+    });
+    let mut ctx = CoreLibContext {
+        heap: &mut heap,
+        types: &types,
+        monitors: &monitors,
+        thread_id: ManagedThreadId::MAIN,
+        host: &mut host,
+    };
+
+    let key_arr = ctx
+        .heap
+        .alloc_array_with_elements(ArrayElementKind::U8, vec![ManagedValue::I32(7); 16])?;
+    let ctor_sig = MethodSig {
+        has_this: true,
+        explicit_this: false,
+        calling_convention: 0,
+        generic_param_count: 0,
+        return_type: ElementType::Void,
+        params: vec![
+            ElementType::SzArray(Box::new(ElementType::U1)),
+            ElementType::I4,
+        ],
+    };
+    let CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(aes_ref))) = dispatch_newobj(
+        &mut ctx,
+        "System.Security.Cryptography",
+        "AesGcm",
+        &ctor_sig,
+        &[CoreValue::ObjectRef(key_arr), CoreValue::I32(16)],
+    )?
+    else {
+        return Err(ForgeError::runtime(590, "expected AesGcm handle"));
+    };
+
+    // Enforce RuntimeResourcePolicy (max_crypto_output_bytes = 64 -> 128-byte payload throws OOM).
+    let nonce_arr = ctx
+        .heap
+        .alloc_array_with_elements(ArrayElementKind::U8, vec![ManagedValue::I32(1); 12])?;
+    let oversized_plain = ctx
+        .heap
+        .alloc_array_with_elements(ArrayElementKind::U8, vec![ManagedValue::I32(2); 128])?;
+    let oversized_cipher = ctx
+        .heap
+        .alloc_array_with_elements(ArrayElementKind::U8, vec![ManagedValue::I32(0); 128])?;
+    let tag_arr = ctx
+        .heap
+        .alloc_array_with_elements(ArrayElementKind::U8, vec![ManagedValue::I32(0); 16])?;
+    let enc_sig = MethodSig {
+        has_this: true,
+        explicit_this: false,
+        calling_convention: 0,
+        generic_param_count: 0,
+        return_type: ElementType::Void,
+        params: vec![
+            ElementType::SzArray(Box::new(ElementType::U1)),
+            ElementType::SzArray(Box::new(ElementType::U1)),
+            ElementType::SzArray(Box::new(ElementType::U1)),
+            ElementType::SzArray(Box::new(ElementType::U1)),
+            ElementType::SzArray(Box::new(ElementType::U1)),
+        ],
+    };
+    let oom_out = dispatch_instance_method(
+        &mut ctx,
+        "System.Security.Cryptography",
+        "AesGcm",
+        "Encrypt",
+        &enc_sig,
+        CoreValue::ObjectRef(aes_ref),
+        &[
+            CoreValue::ObjectRef(nonce_arr),
+            CoreValue::ObjectRef(oversized_plain),
+            CoreValue::ObjectRef(oversized_cipher),
+            CoreValue::ObjectRef(tag_arr),
+            CoreValue::Null,
+        ],
+    )?;
+    assert!(matches!(
+        oom_out,
+        CoreLibOutcome::Thrown {
+            kind: BuiltInExceptionKind::OutOfMemoryException,
+            ..
+        }
+    ));
+
+    // Dispose zeroizes stored key material and causes subsequent Encrypt to throw ObjectDisposedException.
+    crate::dispose_crypto_object(&mut ctx, aes_ref)?;
+    if let forge_gc::HeapObject::AesGcm {
+        round_keys,
+        h_subkey,
+        disposed,
+        ..
+    } = ctx.heap.get(aes_ref)?
+    {
+        assert!(*disposed);
+        assert!(round_keys.iter().all(|&w| w == 0));
+        assert!(h_subkey.iter().all(|&b| b == 0));
+    } else {
+        return Err(ForgeError::runtime(590, "expected HeapObject::AesGcm"));
+    }
+
+    let small_plain = ctx
+        .heap
+        .alloc_array_with_elements(ArrayElementKind::U8, vec![ManagedValue::I32(3); 16])?;
+    let small_cipher = ctx
+        .heap
+        .alloc_array_with_elements(ArrayElementKind::U8, vec![ManagedValue::I32(0); 16])?;
+    let disposed_out = dispatch_instance_method(
+        &mut ctx,
+        "System.Security.Cryptography",
+        "AesGcm",
+        "Encrypt",
+        &enc_sig,
+        CoreValue::ObjectRef(aes_ref),
+        &[
+            CoreValue::ObjectRef(nonce_arr),
+            CoreValue::ObjectRef(small_plain),
+            CoreValue::ObjectRef(small_cipher),
+            CoreValue::ObjectRef(tag_arr),
+            CoreValue::Null,
+        ],
+    )?;
+    assert!(matches!(
+        disposed_out,
+        CoreLibOutcome::Thrown {
+            kind: BuiltInExceptionKind::ObjectDisposedException,
+            ..
+        }
+    ));
+    Ok(())
+}

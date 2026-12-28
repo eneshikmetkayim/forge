@@ -678,8 +678,16 @@ impl TypeId {
     pub const MEDIA_TYPE_HEADER_VALUE: Self = Self(333);
     /// Built-in runtime type identifier for `System.Net.Http.StringContent`.
     pub const STRING_CONTENT: Self = Self(334);
+    /// Built-in runtime type identifier for `System.Security.Cryptography.CryptographicException`.
+    pub const CRYPTOGRAPHIC_EXCEPTION: Self = Self(335);
+    /// Built-in runtime type identifier for `System.Security.Cryptography.AuthenticationTagMismatchException`.
+    pub const AUTHENTICATION_TAG_MISMATCH_EXCEPTION: Self = Self(336);
+    /// Built-in runtime type identifier for `System.Security.Cryptography.AesGcm`.
+    pub const AES_GCM: Self = Self(337);
+    /// Built-in runtime type identifier for `System.Security.Cryptography.KeySizes`.
+    pub const KEY_SIZES: Self = Self(338);
     /// First runtime type identifier allocated for user-defined assembly `TypeDef` rows.
-    pub const FIRST_USER_TYPE_ID: u32 = 335;
+    pub const FIRST_USER_TYPE_ID: u32 = 339;
 
     /// Constructs a [`TypeId`] from a raw non-zero numeric identifier.
     pub const fn from_raw(raw: u32) -> Self {
@@ -2724,6 +2732,28 @@ pub enum HeapObject {
         /// Whether `Dispose()` has been called.
         disposed: bool,
     },
+    /// Managed `System.Security.Cryptography.AesGcm` AEAD cipher instance (NIST SP 800-38D).
+    AesGcm {
+        /// Expanded FIPS 197 AES round keys (zeroized on `Dispose()`).
+        round_keys: Vec<u32>,
+        /// Number of AES rounds (`10`, `12`, or `14`).
+        rounds: u8,
+        /// Precomputed GHASH authentication subkey `H = AES_K(0^128)` (zeroized on `Dispose()`).
+        h_subkey: [u8; 16],
+        /// Optional fixed tag size in bytes (`12..=16`) configured at construction.
+        tag_size: Option<u8>,
+        /// Whether `Dispose()` has been called.
+        disposed: bool,
+    },
+    /// Managed `System.Security.Cryptography.KeySizes` descriptor (`MinSize`, `MaxSize`, `SkipSize`).
+    KeySizes {
+        /// Minimum valid size.
+        min_size: i32,
+        /// Maximum valid size.
+        max_size: i32,
+        /// Step between valid sizes.
+        skip_size: i32,
+    },
     /// Managed `System.Security.Cryptography.RandomNumberGenerator` instance.
     RandomNumberGenerator {
         /// Whether `Dispose()` has been called.
@@ -3658,6 +3688,8 @@ impl HeapObject {
             Self::HmacSha256 { .. } => TypeId::HMAC_SHA256,
             Self::HmacSha384 { .. } => TypeId::HMAC_SHA384,
             Self::HmacSha512 { .. } => TypeId::HMAC_SHA512,
+            Self::AesGcm { .. } => TypeId::AES_GCM,
+            Self::KeySizes { .. } => TypeId::KEY_SIZES,
             Self::RandomNumberGenerator { .. } => TypeId::RANDOM_NUMBER_GENERATOR,
             Self::Random { .. } => TypeId::RANDOM,
             Self::CompressionStream { kind, .. } => match kind {
@@ -3822,6 +3854,9 @@ impl HeapObject {
             Self::HmacSha256 { key, .. }
             | Self::HmacSha384 { key, .. }
             | Self::HmacSha512 { key, .. } => key.len(),
+            Self::AesGcm { round_keys, .. } => {
+                round_keys.len().saturating_mul(4).saturating_add(16)
+            }
             Self::ZipArchive { entries, .. } => entries.len().saturating_mul(size_of::<GcRef>()),
             Self::ZipArchiveEntry {
                 full_name,

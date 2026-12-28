@@ -10,8 +10,8 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use forge_foundation::{ForgeError, Result};
 
 use crate::ir::{
-    BasicBlock, CondBranchKind, FastArrayElemKind, FloatRoundMode, IrFunction, IrInst, IrModule,
-    Terminator,
+    BasicBlock, CheckedBinOpKind, CondBranchKind, FastArrayElemKind, FloatRoundMode, IrFunction,
+    IrInst, IrModule, Terminator,
 };
 use crate::types::{BlockId, IrType, SafepointId, SafepointMetadata, ValueId};
 
@@ -839,6 +839,22 @@ fn simplify_inst(
             }
             Ok(SimplifyAction::Keep)
         }
+        IrInst::CheckedBinOp {
+            dst,
+            lhs,
+            rhs,
+            ty,
+            op,
+        } => {
+            // Sound constant folding: fold ONLY when mathematically non-overflowing;
+            // NEVER drop or alter an overflow trap!
+            if let (Some(&lc), Some(&rc)) = (consts.get(&lhs), consts.get(&rhs))
+                && let Some(res) = eval_checked_binop(lc, rc, ty, op)
+            {
+                return Ok(SimplifyAction::FoldConst { dst, val: res });
+            }
+            Ok(SimplifyAction::Keep)
+        }
         IrInst::Div { dst, lhs, rhs, ty } => {
             if let (Some(&lc), Some(&rc)) = (consts.get(&lhs), consts.get(&rhs))
                 && let Some(res) = eval_div_rem(lc, rc, ty, DivRemOp::DivSigned)
@@ -1643,6 +1659,51 @@ enum DivRemOp {
     RemUnsigned,
 }
 
+fn eval_checked_binop(
+    lhs: ConstVal,
+    rhs: ConstVal,
+    ty: IrType,
+    op: CheckedBinOpKind,
+) -> Option<ConstVal> {
+    match (ty, lhs, rhs) {
+        (IrType::I32, ConstVal::I32(a), ConstVal::I32(b)) => match op {
+            CheckedBinOpKind::AddSigned => a.checked_add(b).map(ConstVal::I32),
+            CheckedBinOpKind::AddUnsigned => a
+                .cast_unsigned()
+                .checked_add(b.cast_unsigned())
+                .map(|v| ConstVal::I32(v.cast_signed())),
+            CheckedBinOpKind::SubSigned => a.checked_sub(b).map(ConstVal::I32),
+            CheckedBinOpKind::SubUnsigned => a
+                .cast_unsigned()
+                .checked_sub(b.cast_unsigned())
+                .map(|v| ConstVal::I32(v.cast_signed())),
+            CheckedBinOpKind::MulSigned => a.checked_mul(b).map(ConstVal::I32),
+            CheckedBinOpKind::MulUnsigned => a
+                .cast_unsigned()
+                .checked_mul(b.cast_unsigned())
+                .map(|v| ConstVal::I32(v.cast_signed())),
+        },
+        (IrType::I64, ConstVal::I64(a), ConstVal::I64(b)) => match op {
+            CheckedBinOpKind::AddSigned => a.checked_add(b).map(ConstVal::I64),
+            CheckedBinOpKind::AddUnsigned => a
+                .cast_unsigned()
+                .checked_add(b.cast_unsigned())
+                .map(|v| ConstVal::I64(v.cast_signed())),
+            CheckedBinOpKind::SubSigned => a.checked_sub(b).map(ConstVal::I64),
+            CheckedBinOpKind::SubUnsigned => a
+                .cast_unsigned()
+                .checked_sub(b.cast_unsigned())
+                .map(|v| ConstVal::I64(v.cast_signed())),
+            CheckedBinOpKind::MulSigned => a.checked_mul(b).map(ConstVal::I64),
+            CheckedBinOpKind::MulUnsigned => a
+                .cast_unsigned()
+                .checked_mul(b.cast_unsigned())
+                .map(|v| ConstVal::I64(v.cast_signed())),
+        },
+        _ => None,
+    }
+}
+
 fn eval_div_rem(lhs: ConstVal, rhs: ConstVal, ty: IrType, op: DivRemOp) -> Option<ConstVal> {
     match (ty, lhs, rhs) {
         (IrType::I32, ConstVal::I32(a), ConstVal::I32(b)) => {
@@ -2282,7 +2343,8 @@ fn is_side_effecting(inst: &IrInst, consts: &HashMap<ValueId, ConstVal>) -> bool
         | IrInst::LoadFieldRef { .. }
         | IrInst::StoreFieldRef { .. }
         | IrInst::Safepoint { .. }
-        | IrInst::SafepointPoll { .. } => true,
+        | IrInst::SafepointPoll { .. }
+        | IrInst::CheckedBinOp { .. } => true,
         IrInst::Div { rhs, ty, .. } | IrInst::Rem { rhs, ty, .. } => {
             if ty.is_float() {
                 false
@@ -2491,6 +2553,7 @@ const fn inst_dst(inst: &IrInst) -> Option<ValueId> {
         | IrInst::Add { dst, .. }
         | IrInst::Sub { dst, .. }
         | IrInst::Mul { dst, .. }
+        | IrInst::CheckedBinOp { dst, .. }
         | IrInst::Div { dst, .. }
         | IrInst::DivUn { dst, .. }
         | IrInst::Rem { dst, .. }
@@ -2598,6 +2661,7 @@ fn visit_inst_uses(inst: &IrInst, mut f: impl FnMut(ValueId)) {
         IrInst::Add { lhs, rhs, .. }
         | IrInst::Sub { lhs, rhs, .. }
         | IrInst::Mul { lhs, rhs, .. }
+        | IrInst::CheckedBinOp { lhs, rhs, .. }
         | IrInst::Div { lhs, rhs, .. }
         | IrInst::DivUn { lhs, rhs, .. }
         | IrInst::Rem { lhs, rhs, .. }
@@ -2847,6 +2911,7 @@ fn rewrite_inst_uses(inst: &mut IrInst, map: &HashMap<ValueId, ValueId>) {
         IrInst::Add { lhs, rhs, .. }
         | IrInst::Sub { lhs, rhs, .. }
         | IrInst::Mul { lhs, rhs, .. }
+        | IrInst::CheckedBinOp { lhs, rhs, .. }
         | IrInst::Div { lhs, rhs, .. }
         | IrInst::DivUn { lhs, rhs, .. }
         | IrInst::Rem { lhs, rhs, .. }
@@ -3088,6 +3153,7 @@ fn remap_inst_values_single_hop(inst: &mut IrInst, map: &HashMap<ValueId, ValueI
         IrInst::Add { dst, lhs, rhs, .. }
         | IrInst::Sub { dst, lhs, rhs, .. }
         | IrInst::Mul { dst, lhs, rhs, .. }
+        | IrInst::CheckedBinOp { dst, lhs, rhs, .. }
         | IrInst::Div { dst, lhs, rhs, .. }
         | IrInst::DivUn { dst, lhs, rhs, .. }
         | IrInst::Rem { dst, lhs, rhs, .. }
@@ -3519,6 +3585,7 @@ const fn is_inlineable_leaf_inst(inst: &IrInst) -> bool {
         | IrInst::Add { .. }
         | IrInst::Sub { .. }
         | IrInst::Mul { .. }
+        | IrInst::CheckedBinOp { .. }
         | IrInst::Div { .. }
         | IrInst::DivUn { .. }
         | IrInst::Rem { .. }

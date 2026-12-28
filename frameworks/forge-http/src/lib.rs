@@ -43,6 +43,7 @@ pub mod negotiation;
 pub mod rate_limit;
 pub mod server;
 pub mod sse;
+pub mod tls;
 pub mod types;
 pub mod websocket;
 
@@ -75,11 +76,17 @@ pub use rate_limit::{
 };
 pub use server::{HttpServer, HttpServerHandle};
 pub use sse::{CONTENT_TYPE_EVENT_STREAM, SseEvent, SseResponse};
+pub use tls::{
+    AsyncTlsStream, MAX_DNS_LABEL_BYTES, MAX_SNI_HOSTNAME_BYTES, TlsAcceptor, TlsConfig,
+    TlsConnector, TlsHandshakeFuture, TlsIoStream, TlsSessionInfo, TlsStream, TlsVersion,
+    is_ip_literal, sni_extension_hostname, validate_sni_hostname, verify_tls_session,
+};
 pub use types::{HttpRequest, HttpResponse, ProblemDetails, status_for_error};
 pub use websocket::{
     DEFAULT_MAX_PAYLOAD_BYTES, WEBSOCKET_GUID, WEBSOCKET_VERSION, WsConfig, WsConnection, WsFrame,
-    WsOpcode, accept_websocket, compute_accept_key, connect_websocket, decode_frame, encode_frame,
-    validate_sec_websocket_key, validate_upgrade_request,
+    WsOpcode, WsTransportStream, accept_websocket, accept_websocket_tls, compute_accept_key,
+    connect_websocket, connect_websocket_tls, connect_websocket_with_tls, decode_frame,
+    encode_frame, validate_sec_websocket_key, validate_upgrade_request,
 };
 
 /// Error code for malformed client HTTP requests.
@@ -131,3 +138,11 @@ pub const ERR_HTTP_CLIENT_INVALID_CONFIG: ErrorCode = ErrorCode::new(ErrorDomain
 pub const ERR_HTTP_INVALID_COOKIE: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 622);
 /// Error code for malformed RFC 9112 HTTP/1.1 chunked transfer-encoding frames or limits.
 pub const ERR_HTTP_CHUNKED_INVALID: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 623);
+/// Error code when an `https://` or `wss://` request is attempted without a configured [`TlsConnector`].
+pub const ERR_HTTP_TLS_NOT_CONFIGURED: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 624);
+/// Error code for TLS handshake, peer certificate, or hostname verification failures.
+pub const ERR_HTTP_TLS_HANDSHAKE_FAILED: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 625);
+/// Error code for invalid or RFC 6066-violating TLS SNI hostnames.
+pub const ERR_HTTP_TLS_INVALID_SNI: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 626);
+/// Error code when a negotiated TLS protocol version is below the configured minimum.
+pub const ERR_HTTP_TLS_VERSION_TOO_LOW: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 627);

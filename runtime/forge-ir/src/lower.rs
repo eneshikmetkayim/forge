@@ -14,8 +14,8 @@ use forge_metadata::{
 use forge_pe::PeImage;
 
 use crate::ir::{
-    BasicBlock, CondBranchKind, FloatRoundMode, IrFunction, IrInst, IrModule, StaticFieldRef,
-    Terminator,
+    BasicBlock, CheckedBinOpKind, CondBranchKind, FloatRoundMode, IrFunction, IrInst, IrModule,
+    StaticFieldRef, Terminator,
 };
 use crate::types::{BlockId, IrType, JitEligibility, SafepointId, SafepointMetadata, ValueId};
 
@@ -28,7 +28,7 @@ const TYPE_ATTR_INTERFACE: u32 = 0x0000_0020;
 /// Built-in runtime `TypeId` of `System.Object` (matches `forge_gc::TypeId::OBJECT`).
 const TYPE_ID_OBJECT: u32 = 1;
 /// First user-defined runtime `TypeId` (matches `forge_gc::TypeId::FIRST_USER_TYPE_ID`).
-const FIRST_USER_TYPE_ID: u32 = 335;
+const FIRST_USER_TYPE_ID: u32 = 339;
 
 /// Result of attempting to lower a `CIL` method or call-graph into `forge-ir`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1541,6 +1541,12 @@ fn lower_verified_body(
                 Instruction::Add
                 | Instruction::Sub
                 | Instruction::Mul
+                | Instruction::AddOvf
+                | Instruction::AddOvfUn
+                | Instruction::SubOvf
+                | Instruction::SubOvfUn
+                | Instruction::MulOvf
+                | Instruction::MulOvfUn
                 | Instruction::Div
                 | Instruction::DivUn
                 | Instruction::Rem
@@ -1555,6 +1561,48 @@ fn lower_verified_body(
                         Instruction::Add => IrInst::Add { dst, lhs, rhs, ty },
                         Instruction::Sub => IrInst::Sub { dst, lhs, rhs, ty },
                         Instruction::Mul => IrInst::Mul { dst, lhs, rhs, ty },
+                        Instruction::AddOvf => IrInst::CheckedBinOp {
+                            dst,
+                            lhs,
+                            rhs,
+                            ty,
+                            op: CheckedBinOpKind::AddSigned,
+                        },
+                        Instruction::AddOvfUn => IrInst::CheckedBinOp {
+                            dst,
+                            lhs,
+                            rhs,
+                            ty,
+                            op: CheckedBinOpKind::AddUnsigned,
+                        },
+                        Instruction::SubOvf => IrInst::CheckedBinOp {
+                            dst,
+                            lhs,
+                            rhs,
+                            ty,
+                            op: CheckedBinOpKind::SubSigned,
+                        },
+                        Instruction::SubOvfUn => IrInst::CheckedBinOp {
+                            dst,
+                            lhs,
+                            rhs,
+                            ty,
+                            op: CheckedBinOpKind::SubUnsigned,
+                        },
+                        Instruction::MulOvf => IrInst::CheckedBinOp {
+                            dst,
+                            lhs,
+                            rhs,
+                            ty,
+                            op: CheckedBinOpKind::MulSigned,
+                        },
+                        Instruction::MulOvfUn => IrInst::CheckedBinOp {
+                            dst,
+                            lhs,
+                            rhs,
+                            ty,
+                            op: CheckedBinOpKind::MulUnsigned,
+                        },
                         Instruction::Div => IrInst::Div { dst, lhs, rhs, ty },
                         Instruction::DivUn => IrInst::DivUn { dst, lhs, rhs, ty },
                         Instruction::Rem => IrInst::Rem { dst, lhs, rhs, ty },
@@ -2606,6 +2654,12 @@ fn check_instruction_supported(inst: Instruction, tables: &LoweringTables<'_>) -
         | Instruction::Add
         | Instruction::Sub
         | Instruction::Mul
+        | Instruction::AddOvf
+        | Instruction::AddOvfUn
+        | Instruction::SubOvf
+        | Instruction::SubOvfUn
+        | Instruction::MulOvf
+        | Instruction::MulOvfUn
         | Instruction::Div
         | Instruction::DivUn
         | Instruction::Rem
@@ -2800,6 +2854,12 @@ fn simulate_type_step(
         }
         Instruction::DivUn
         | Instruction::RemUn
+        | Instruction::AddOvf
+        | Instruction::AddOvfUn
+        | Instruction::SubOvf
+        | Instruction::SubOvfUn
+        | Instruction::MulOvf
+        | Instruction::MulOvfUn
         | Instruction::And
         | Instruction::Or
         | Instruction::Xor => {

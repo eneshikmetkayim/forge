@@ -729,6 +729,11 @@ pub struct SelectBuilder {
 }
 
 impl SelectBuilder {
+    /// Returns the target [`SqlDialect`] configured for this builder.
+    pub const fn dialect(&self) -> SqlDialect {
+        self.dialect
+    }
+
     /// Attaches a validated table alias (`FROM "table" AS "alias"`) to the primary table.
     #[must_use]
     pub fn from_alias(mut self, alias: Identifier) -> Self {

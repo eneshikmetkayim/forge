@@ -89,6 +89,18 @@ pub enum Instruction {
     Sub,
     /// `0x5A`: Multiply two values (`mul`).
     Mul,
+    /// `0xD6`: Signed checked integer addition throwing `OverflowException` (`add.ovf`).
+    AddOvf,
+    /// `0xD7`: Unsigned checked integer addition throwing `OverflowException` (`add.ovf.un`).
+    AddOvfUn,
+    /// `0xD8`: Signed checked integer multiplication throwing `OverflowException` (`mul.ovf`).
+    MulOvf,
+    /// `0xD9`: Unsigned checked integer multiplication throwing `OverflowException` (`mul.ovf.un`).
+    MulOvfUn,
+    /// `0xDA`: Signed checked integer subtraction throwing `OverflowException` (`sub.ovf`).
+    SubOvf,
+    /// `0xDB`: Unsigned checked integer subtraction throwing `OverflowException` (`sub.ovf.un`).
+    SubOvfUn,
     /// `0x5B`: Signed divide (`div`).
     Div,
     /// `0x5C`: Unsigned divide (`div.un`).
@@ -360,6 +372,12 @@ impl fmt::Display for Instruction {
             Self::Add => f.write_str("add"),
             Self::Sub => f.write_str("sub"),
             Self::Mul => f.write_str("mul"),
+            Self::AddOvf => f.write_str("add.ovf"),
+            Self::AddOvfUn => f.write_str("add.ovf.un"),
+            Self::MulOvf => f.write_str("mul.ovf"),
+            Self::MulOvfUn => f.write_str("mul.ovf.un"),
+            Self::SubOvf => f.write_str("sub.ovf"),
+            Self::SubOvfUn => f.write_str("sub.ovf.un"),
             Self::Div => f.write_str("div"),
             Self::DivUn => f.write_str("div.un"),
             Self::Rem => f.write_str("rem"),
@@ -790,6 +808,12 @@ impl CilDecoder {
             0x58 => (Instruction::Add, 1),
             0x59 => (Instruction::Sub, 1),
             0x5A => (Instruction::Mul, 1),
+            0xD6 => (Instruction::AddOvf, 1),
+            0xD7 => (Instruction::AddOvfUn, 1),
+            0xD8 => (Instruction::MulOvf, 1),
+            0xD9 => (Instruction::MulOvfUn, 1),
+            0xDA => (Instruction::SubOvf, 1),
+            0xDB => (Instruction::SubOvfUn, 1),
             0x5B => (Instruction::Div, 1),
             0x5C => (Instruction::DivUn, 1),
             0x5D => (Instruction::Rem, 1),
@@ -1482,6 +1506,27 @@ mod tests {
         neg_switch.extend_from_slice(&(-100i32).to_le_bytes());
         let neg_dec = CilDecoder::decode_all(&neg_switch)?;
         assert!(neg_dec[0].switch_targets(&neg_switch).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn decodes_checked_overflow_opcodes() -> Result<()> {
+        let code = [0xD6, 0xD7, 0xD8, 0xD9, 0xDA, 0xDB, 0x2A];
+        let decoded = CilDecoder::decode_all(&code)?;
+        let expected = [
+            (Instruction::AddOvf, "add.ovf"),
+            (Instruction::AddOvfUn, "add.ovf.un"),
+            (Instruction::MulOvf, "mul.ovf"),
+            (Instruction::MulOvfUn, "mul.ovf.un"),
+            (Instruction::SubOvf, "sub.ovf"),
+            (Instruction::SubOvfUn, "sub.ovf.un"),
+            (Instruction::Ret, "ret"),
+        ];
+        assert_eq!(decoded.len(), expected.len());
+        for (dec, (inst, text)) in decoded.iter().zip(expected) {
+            assert_eq!(dec.instruction, inst);
+            assert_eq!(dec.instruction.to_string(), text);
+        }
         Ok(())
     }
 

@@ -41,6 +41,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+mod aes_gcm;
 mod bigint;
 mod bitops;
 mod calendar;
@@ -103,6 +104,10 @@ use forge_gc::{ArrayElementKind, GcHeap, GcRef, ManagedValue, TypeId};
 use forge_metadata::{ElementType, MetadataToken, MethodSig};
 use forge_threading::{ManagedThreadId, MonitorTable};
 
+pub use aes_gcm::{
+    AES_GCM_MAX_TAG_LEN, AES_GCM_MIN_TAG_LEN, AES_GCM_NONCE_LEN, AesGcmKeySchedule,
+    aes_gcm_decrypt_into, aes_gcm_encrypt_into,
+};
 pub use bigint::ForgeBigInt;
 pub use calendar::{
     MAX_DATEONLY_DAY_NUMBER, MAX_TIMEONLY_TICKS, MIN_DATEONLY_DAY_NUMBER, MIN_TIMEONLY_TICKS,
@@ -126,9 +131,10 @@ pub use compression::{
     inflate_raw,
 };
 pub use crypto::{
-    CryptoHashKind, dispatch_random_generic_instance, fill_secure_random_bytes,
-    fill_secure_random_bytes_with_entropy, fixed_time_equals, hkdf_derive_key, hkdf_expand,
-    hkdf_extract, hmac_sha256, hmac_sha384, hmac_sha512, pbkdf2, sha256, sha384, sha512,
+    CryptoHashKind, dispatch_random_generic_instance, dispose_crypto_object,
+    fill_secure_random_bytes, fill_secure_random_bytes_with_entropy, fixed_time_equals,
+    hkdf_derive_key, hkdf_expand, hkdf_extract, hmac_sha256, hmac_sha384, hmac_sha512, pbkdf2,
+    sha256, sha384, sha512,
 };
 pub use datetime::{
     MAX_DATETIME_TICKS, MIN_DATETIME_TICKS, UNIX_EPOCH_TICKS, format_datetime, format_timespan,
@@ -982,6 +988,12 @@ pub fn dispatch_newobj(
         ("System.Security.Cryptography", "HashAlgorithmName") => {
             crypto::dispatch_hash_algorithm_name_ctor(ctx, sig, args)
         }
+        ("System.Security.Cryptography", "AesGcm") => {
+            aes_gcm::dispatch_aes_gcm_ctor(ctx, sig, args)
+        }
+        ("System.Security.Cryptography", "KeySizes") => {
+            aes_gcm::dispatch_key_sizes_ctor(ctx, sig, args)
+        }
         ("System", "Random") => crypto::dispatch_random_ctor(ctx, sig, args),
         ("System.IO.Compression", "GZipStream") => dispatch_compression_stream_newobj(
             ctx,
@@ -1213,10 +1225,11 @@ pub fn dispatch_instance_method(
                             | forge_gc::HeapObject::HmacSha256 { .. }
                             | forge_gc::HeapObject::HmacSha384 { .. }
                             | forge_gc::HeapObject::HmacSha512 { .. }
+                            | forge_gc::HeapObject::AesGcm { .. }
                             | forge_gc::HeapObject::RandomNumberGenerator { .. }
                     ) =>
                 {
-                    crypto::dispose_crypto_object(ctx, r)?;
+                    dispose_crypto_object(ctx, r)?;
                     Ok(CoreLibOutcome::Returned(None))
                 }
                 CoreValue::ObjectRef(r)
@@ -1358,6 +1371,12 @@ pub fn dispatch_instance_method(
         ) => crypto::dispatch_hash_algorithm_instance(ctx, method_name, sig, receiver, args),
         ("System.Security.Cryptography", "HashAlgorithmName") => {
             crypto::dispatch_hash_algorithm_name_instance(ctx, method_name, sig, receiver, args)
+        }
+        ("System.Security.Cryptography", "AesGcm") => {
+            aes_gcm::dispatch_aes_gcm_instance(ctx, method_name, sig, receiver, args)
+        }
+        ("System.Security.Cryptography", "KeySizes") => {
+            aes_gcm::dispatch_key_sizes_instance(ctx, method_name, sig, receiver)
         }
         ("System.Security.Cryptography", "RandomNumberGenerator") => {
             crypto::dispatch_rng_instance(ctx, method_name, sig, receiver, args)
@@ -1692,6 +1711,9 @@ pub fn dispatch_static_method(
         }
         ("System.Security.Cryptography", "RandomNumberGenerator") => {
             crypto::dispatch_rng_static(ctx, method_name, sig, args)
+        }
+        ("System.Security.Cryptography", "AesGcm") => {
+            aes_gcm::dispatch_aes_gcm_static(ctx, method_name, sig)
         }
         ("System", "Random") => crypto::dispatch_random_static(ctx, method_name, sig, args),
         ("System", "Uri") => uri::dispatch_uri_static(ctx, method_name, sig, args),

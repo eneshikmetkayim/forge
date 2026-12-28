@@ -85,6 +85,10 @@ pub enum BuiltInExceptionKind {
     WebSocketException,
     /// `System.OutOfMemoryException`.
     OutOfMemoryException,
+    /// `System.Security.Cryptography.CryptographicException`.
+    CryptographicException,
+    /// `System.Security.Cryptography.AuthenticationTagMismatchException`.
+    AuthenticationTagMismatchException,
 }
 
 impl BuiltInExceptionKind {
@@ -130,6 +134,10 @@ impl BuiltInExceptionKind {
             Self::ArithmeticException => TypeId::ARITHMETIC_EXCEPTION,
             Self::WebSocketException => TypeId::WEB_SOCKET_EXCEPTION,
             Self::OutOfMemoryException => TypeId::OUT_OF_MEMORY_EXCEPTION,
+            Self::CryptographicException => TypeId::CRYPTOGRAPHIC_EXCEPTION,
+            Self::AuthenticationTagMismatchException => {
+                TypeId::AUTHENTICATION_TAG_MISMATCH_EXCEPTION
+            }
         }
     }
 
@@ -175,6 +183,10 @@ impl BuiltInExceptionKind {
             Self::ArithmeticException => "System.ArithmeticException",
             Self::WebSocketException => "System.Net.WebSockets.WebSocketException",
             Self::OutOfMemoryException => "System.OutOfMemoryException",
+            Self::CryptographicException => "System.Security.Cryptography.CryptographicException",
+            Self::AuthenticationTagMismatchException => {
+                "System.Security.Cryptography.AuthenticationTagMismatchException"
+            }
         }
     }
 
@@ -236,6 +248,10 @@ impl BuiltInExceptionKind {
             Self::OutOfMemoryException => {
                 "Insufficient memory to continue the execution of the program."
             }
+            Self::CryptographicException => "Error occurred during a cryptographic operation.",
+            Self::AuthenticationTagMismatchException => {
+                "The computed authentication tag did not match the input authentication tag."
+            }
         }
     }
 
@@ -293,6 +309,12 @@ impl BuiltInExceptionKind {
             ("System", "ArithmeticException") => Some(Self::ArithmeticException),
             ("System.Net.WebSockets", "WebSocketException") => Some(Self::WebSocketException),
             ("System", "OutOfMemoryException") => Some(Self::OutOfMemoryException),
+            ("System.Security.Cryptography", "CryptographicException") => {
+                Some(Self::CryptographicException)
+            }
+            ("System.Security.Cryptography", "AuthenticationTagMismatchException") => {
+                Some(Self::AuthenticationTagMismatchException)
+            }
             _ => None,
         }
     }
@@ -339,6 +361,10 @@ impl BuiltInExceptionKind {
             TypeId::ARITHMETIC_EXCEPTION => Some(Self::ArithmeticException),
             TypeId::WEB_SOCKET_EXCEPTION => Some(Self::WebSocketException),
             TypeId::OUT_OF_MEMORY_EXCEPTION => Some(Self::OutOfMemoryException),
+            TypeId::CRYPTOGRAPHIC_EXCEPTION => Some(Self::CryptographicException),
+            TypeId::AUTHENTICATION_TAG_MISMATCH_EXCEPTION => {
+                Some(Self::AuthenticationTagMismatchException)
+            }
             _ => None,
         }
     }

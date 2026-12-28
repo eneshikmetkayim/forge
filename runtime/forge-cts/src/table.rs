@@ -2003,6 +2003,7 @@ impl TypeTable {
             | TypeId::HMAC_SHA256
             | TypeId::HMAC_SHA384
             | TypeId::HMAC_SHA512
+            | TypeId::AES_GCM
             | TypeId::RANDOM_NUMBER_GENERATOR
             | TypeId::PERIODIC_TIMER
             | TypeId::ACTIVITY_SOURCE
@@ -5152,6 +5153,38 @@ impl TypeTable {
                 Some(TypeId::HTTP_CONTENT),
                 FieldLayout::new(),
             ),
+            make_builtin(
+                TypeId::CRYPTOGRAPHIC_EXCEPTION,
+                "System.Security.Cryptography",
+                "CryptographicException",
+                0x0000_0001,
+                Some(TypeId::SYSTEM_EXCEPTION),
+                exception_fields.clone(),
+            ),
+            make_builtin(
+                TypeId::AUTHENTICATION_TAG_MISMATCH_EXCEPTION,
+                "System.Security.Cryptography",
+                "AuthenticationTagMismatchException",
+                0x0000_0101,
+                Some(TypeId::CRYPTOGRAPHIC_EXCEPTION),
+                exception_fields,
+            ),
+            make_builtin(
+                TypeId::AES_GCM,
+                "System.Security.Cryptography",
+                "AesGcm",
+                0x0000_0101,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::KEY_SIZES,
+                "System.Security.Cryptography",
+                "KeySizes",
+                0x0000_0101,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
         ];
 
         for mut desc in builtins {
@@ -5627,6 +5660,14 @@ fn builtin_type_id_by_name(namespace: &str, name: &str) -> Option<TypeId> {
             Some(TypeId::MEDIA_TYPE_HEADER_VALUE)
         }
         ("System.Net.Http", "StringContent") => Some(TypeId::STRING_CONTENT),
+        ("System.Security.Cryptography", "CryptographicException") => {
+            Some(TypeId::CRYPTOGRAPHIC_EXCEPTION)
+        }
+        ("System.Security.Cryptography", "AuthenticationTagMismatchException") => {
+            Some(TypeId::AUTHENTICATION_TAG_MISMATCH_EXCEPTION)
+        }
+        ("System.Security.Cryptography", "AesGcm") => Some(TypeId::AES_GCM),
+        ("System.Security.Cryptography", "KeySizes") => Some(TypeId::KEY_SIZES),
         _ => None,
     }
 }
