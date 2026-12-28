@@ -42,16 +42,20 @@
 #![deny(missing_docs)]
 
 pub mod builder;
+pub mod codegen;
 pub mod diff;
 pub mod markdown;
+pub mod mock;
 pub mod model;
 pub mod validator;
 
 use forge_foundation::{ErrorCode, ErrorDomain};
 
 pub use builder::OpenApiBuilder;
+pub use codegen::{generate_csharp_client, generate_rust_client};
 pub use diff::{ApiChange, ApiChangeSeverity, ApiDiffReport, diff_documents};
 pub use markdown::render_markdown;
+pub use mock::{MockResponse, OpenApiMockResponder};
 pub use model::{
     AdditionalProperties, ComponentsObject, HttpMethod, InfoObject, MEDIA_TYPE_JSON,
     MEDIA_TYPE_PROBLEM_JSON, MediaTypeObject, OPENAPI_VERSION, OpenApiDocument, OperationObject,
