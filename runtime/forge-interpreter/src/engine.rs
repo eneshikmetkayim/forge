@@ -16,15 +16,16 @@ use forge_corelib::{
     compare_managed_values_with_comparer, default_object_to_string as corelib_default_to_string,
     dispatch_activity_creation_options_instance, dispatch_array_pool_instance,
     dispatch_array_segment_instance, dispatch_array_segment_newobj, dispatch_array_segment_static,
-    dispatch_blocking_collection_newobj, dispatch_builder_of_t_instance,
-    dispatch_builder_of_t_static, dispatch_builtin_enumerator_instance,
-    dispatch_collection_get_enumerator, dispatch_comparer_instance, dispatch_comparer_static,
-    dispatch_compression_stream_newobj, dispatch_concurrent_bag_method,
-    dispatch_concurrent_bag_newobj, dispatch_concurrent_dict_get_enumerator,
-    dispatch_concurrent_dict_keys_or_values, dispatch_concurrent_dict_method,
-    dispatch_concurrent_dict_newobj, dispatch_concurrent_queue_method,
-    dispatch_concurrent_queue_newobj, dispatch_dictionary_get_enumerator,
-    dispatch_dictionary_keys_or_values, dispatch_dictionary_method, dispatch_dictionary_newobj,
+    dispatch_blocking_collection_newobj, dispatch_buffers_extensions_generic,
+    dispatch_builder_of_t_instance, dispatch_builder_of_t_static,
+    dispatch_builtin_enumerator_instance, dispatch_collection_get_enumerator,
+    dispatch_comparer_instance, dispatch_comparer_static, dispatch_compression_stream_newobj,
+    dispatch_concurrent_bag_method, dispatch_concurrent_bag_newobj,
+    dispatch_concurrent_dict_get_enumerator, dispatch_concurrent_dict_keys_or_values,
+    dispatch_concurrent_dict_method, dispatch_concurrent_dict_newobj,
+    dispatch_concurrent_queue_method, dispatch_concurrent_queue_newobj,
+    dispatch_dictionary_get_enumerator, dispatch_dictionary_keys_or_values,
+    dispatch_dictionary_method, dispatch_dictionary_newobj,
     dispatch_dictionary_projection_collection, dispatch_enum_generic_static,
     dispatch_enumerable_empty, dispatch_enumerable_range, dispatch_enumerable_repeat,
     dispatch_equality_comparer, dispatch_frozen_dict_method, dispatch_frozen_dict_static,
@@ -35,31 +36,33 @@ use forge_corelib::{
     dispatch_immutable_dict_instance, dispatch_immutable_dict_static_generic,
     dispatch_immutable_list_builder_instance, dispatch_immutable_list_instance,
     dispatch_immutable_list_static_generic, dispatch_instance_method, dispatch_instrument_instance,
-    dispatch_interpolated_append_generic, dispatch_json_deserialize, dispatch_json_serialize,
-    dispatch_kvp_instance, dispatch_kvp_newobj, dispatch_linked_list_get_enumerator,
-    dispatch_linked_list_method, dispatch_linked_list_newobj, dispatch_linked_list_node_method,
-    dispatch_linked_list_node_newobj, dispatch_list_method, dispatch_list_newobj,
-    dispatch_math_divrem_tuple, dispatch_memory_extensions_generic,
+    dispatch_interpolated_append_generic, dispatch_json_deserialize,
+    dispatch_json_node_generic_instance, dispatch_json_serialize,
+    dispatch_json_value_generic_static, dispatch_kvp_instance, dispatch_kvp_newobj,
+    dispatch_linked_list_get_enumerator, dispatch_linked_list_method, dispatch_linked_list_newobj,
+    dispatch_linked_list_node_method, dispatch_linked_list_node_newobj, dispatch_list_method,
+    dispatch_list_newobj, dispatch_math_divrem_tuple, dispatch_memory_extensions_generic,
     dispatch_memory_extensions_static, dispatch_memory_instance, dispatch_memory_newobj,
     dispatch_memory_static, dispatch_newobj, dispatch_nullable_helper_generic,
     dispatch_nullable_instance, dispatch_nullable_newobj, dispatch_nullable_static,
     dispatch_ordered_dict_method, dispatch_ordered_dict_newobj,
     dispatch_ordered_dict_projection_collection, dispatch_priority_queue_method,
     dispatch_priority_queue_newobj, dispatch_queue_method, dispatch_queue_newobj,
-    dispatch_random_generic_instance, dispatch_range_instance, dispatch_reflection_instance,
-    dispatch_reflection_static, dispatch_rng_generic_static,
-    dispatch_runtime_helpers_get_sub_array, dispatch_search_values_instance,
-    dispatch_search_values_static, dispatch_sorted_dict_method, dispatch_sorted_dict_newobj,
-    dispatch_sorted_set_method, dispatch_sorted_set_newobj, dispatch_span_enumerator_instance,
-    dispatch_span_instance, dispatch_span_newobj, dispatch_span_static, dispatch_stack_method,
-    dispatch_stack_newobj, dispatch_static_method, dispatch_string_comparer_instance,
-    dispatch_string_format_composite_generic, dispatch_task_awaiter_instance,
-    dispatch_task_generic_static, dispatch_task_of_t_instance, dispatch_value_task_of_t_ctor,
-    dispatch_value_tuple2_instance, dispatch_value_tuple2_newobj, dispose_managed_stream_object,
-    dispose_utf8_json_writer, dispose_zip_archive, find_concurrent_dict_key, format_boxed_value,
-    format_dateonly, format_datetime, format_datetime_offset, format_guid, format_rune,
-    format_timeonly, format_timespan, inspect_cancellation_token, is_builtin_comparer,
-    managed_value_hash_code, managed_values_equal_with_types,
+    dispatch_random_generic_instance, dispatch_range_instance, dispatch_readonly_sequence_instance,
+    dispatch_readonly_sequence_newobj, dispatch_reflection_instance, dispatch_reflection_static,
+    dispatch_rng_generic_static, dispatch_runtime_helpers_get_sub_array,
+    dispatch_search_values_instance, dispatch_search_values_static, dispatch_sorted_dict_method,
+    dispatch_sorted_dict_newobj, dispatch_sorted_set_method, dispatch_sorted_set_newobj,
+    dispatch_span_enumerator_instance, dispatch_span_instance, dispatch_span_newobj,
+    dispatch_span_static, dispatch_stack_method, dispatch_stack_newobj, dispatch_static_method,
+    dispatch_string_comparer_instance, dispatch_string_format_composite_generic,
+    dispatch_task_awaiter_instance, dispatch_task_generic_static, dispatch_task_of_t_instance,
+    dispatch_value_task_of_t_ctor, dispatch_value_tuple2_instance, dispatch_value_tuple2_newobj,
+    dispose_managed_stream_object, dispose_utf8_json_writer, dispose_zip_archive,
+    find_concurrent_dict_key, format_boxed_value, format_dateonly, format_datetime,
+    format_datetime_offset, format_guid, format_rune, format_timeonly, format_timespan,
+    inspect_cancellation_token, is_builtin_comparer, managed_value_hash_code,
+    managed_values_equal_with_types,
 };
 use forge_cts::{
     CctorState, FieldDescriptor, ObjectIntrinsic, StaticStorage, TypeTable, VTableTarget,
@@ -4386,6 +4389,34 @@ impl<'a, 'b> StepExec<'a, 'b> {
                         }
 
                         if self.state.types.get(owner_type_id)?.generic_def
+                            == Some(TypeId::READONLY_SEQUENCE_OF_T)
+                            && member_ref.name == ".ctor"
+                        {
+                            let elem_ty = self
+                                .state
+                                .types
+                                .get(owner_type_id)?
+                                .generic_type_args
+                                .first()
+                                .cloned()
+                                .unwrap_or(ElementType::U1);
+                            let elem_kind = self.element_type_to_array_kind(&elem_ty)?;
+                            let core_args = pop_core_args(call_stack, sig.params.len())?;
+                            let outcome = self.run_corelib(call_stack, |ctx| {
+                                dispatch_readonly_sequence_newobj(
+                                    ctx,
+                                    owner_type_id,
+                                    elem_kind,
+                                    &sig,
+                                    &core_args,
+                                )
+                            })?;
+                            if self.apply_corelib_outcome(call_stack, outcome)? {
+                                return Ok(());
+                            }
+                        }
+
+                        if self.state.types.get(owner_type_id)?.generic_def
                             == Some(TypeId::ARRAY_SEGMENT_OF_T)
                             && member_ref.name == ".ctor"
                         {
@@ -5421,6 +5452,16 @@ impl<'a, 'b> StepExec<'a, 'b> {
                         self.state
                             .heap
                             .alloc_frozen_set(owner_id, elem_kind, None, Vec::new())?;
+                    return Ok(Some(Value::ObjectRef(r)));
+                }
+                Some(TypeId::READONLY_SEQUENCE_OF_T) => {
+                    let elem_ty = gargs.first().cloned().unwrap_or(ElementType::U1);
+                    let elem_kind = self.element_type_to_array_kind(&elem_ty)?;
+                    self.maybe_collect_garbage(call_stack, &[])?;
+                    let r = self
+                        .state
+                        .heap
+                        .alloc_readonly_sequence(owner_id, elem_kind, None, 0, 0)?;
                     return Ok(Some(Value::ObjectRef(r)));
                 }
                 _ => return Ok(None),
@@ -6615,6 +6656,65 @@ impl<'a, 'b> StepExec<'a, 'b> {
                         )?;
                         current_frame_mut(call_stack)?.push(Value::ObjectRef(span_ref))?;
                         Ok(true)
+                    }
+                    ("System.Text.Json.Nodes", "JsonValue", "Create") => {
+                        let sig = MethodSig::parse(member_ref.signature)?;
+                        let value_ty = method_args.first().cloned().unwrap_or(ElementType::Object);
+                        let core_args = pop_core_args(call_stack, sig.params.len())?;
+                        let outcome = self.run_corelib(call_stack, |ctx| {
+                            dispatch_json_value_generic_static(
+                                ctx,
+                                member_ref.name,
+                                &value_ty,
+                                &core_args,
+                            )
+                        })?;
+                        self.apply_corelib_outcome(call_stack, outcome)
+                    }
+                    (
+                        "System.Text.Json.Nodes",
+                        "JsonNode" | "JsonObject" | "JsonArray" | "JsonValue",
+                        "GetValue" | "TryGetValue" | "Add",
+                    ) => {
+                        let sig = MethodSig::parse(member_ref.signature)?;
+                        let target_ty = method_args.first().cloned().unwrap_or(ElementType::Object);
+                        let (receiver, core_args) =
+                            pop_core_receiver_and_args(call_stack, sig.params.len())?;
+                        let outcome = self.run_corelib(call_stack, |ctx| {
+                            dispatch_json_node_generic_instance(
+                                ctx,
+                                member_ref.name,
+                                &target_ty,
+                                receiver,
+                                &core_args,
+                            )
+                        })?;
+                        self.apply_corelib_outcome(call_stack, outcome)
+                    }
+                    ("System.Buffers", "BuffersExtensions", _) => {
+                        let sig = MethodSig::parse(member_ref.signature)?;
+                        let elem_ty = method_args.first().cloned().unwrap_or(ElementType::U1);
+                        let elem_kind = self.element_type_to_array_kind(&elem_ty)?;
+                        let nullable_seq_pos_type_id = self
+                            .state
+                            .types
+                            .instantiate_generic_type_by_id_in_assemblies(
+                                TypeId::NULLABLE_OF_T,
+                                vec![ElementType::Object],
+                                self.metadatas,
+                            )?;
+                        let core_args = pop_core_args(call_stack, sig.params.len())?;
+                        let outcome = self.run_corelib(call_stack, |ctx| {
+                            dispatch_buffers_extensions_generic(
+                                ctx,
+                                member_ref.name,
+                                &elem_ty,
+                                elem_kind,
+                                nullable_seq_pos_type_id,
+                                &core_args,
+                            )
+                        })?;
+                        self.apply_corelib_outcome(call_stack, outcome)
                     }
                     ("System", "MemoryExtensions", _) => {
                         let sig = MethodSig::parse(member_ref.signature)?;
@@ -9770,6 +9870,62 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 }
             }
 
+            if self.state.types.get(owner_type_id)?.generic_def
+                == Some(TypeId::READONLY_SEQUENCE_OF_T)
+                && sig.has_this
+            {
+                let elem_ty = self
+                    .state
+                    .types
+                    .get(owner_type_id)?
+                    .generic_type_args
+                    .first()
+                    .cloned()
+                    .unwrap_or(ElementType::U1);
+                let elem_kind = self.element_type_to_array_kind(&elem_ty)?;
+                let ro_mem_type_id = self
+                    .state
+                    .types
+                    .instantiate_generic_type_by_id_in_assemblies(
+                        TypeId::READONLY_MEMORY_OF_T,
+                        vec![elem_ty.clone()],
+                        self.metadatas,
+                    )?;
+                let ro_span_type_id = self
+                    .state
+                    .types
+                    .instantiate_generic_type_by_id_in_assemblies(
+                        TypeId::READONLY_SPAN_OF_T,
+                        vec![elem_ty.clone()],
+                        self.metadatas,
+                    )?;
+                let (receiver, core_args) =
+                    pop_core_receiver_and_args(call_stack, sig.params.len())?;
+                let outcome = self.run_corelib(call_stack, |ctx| {
+                    dispatch_readonly_sequence_instance(
+                        ctx,
+                        owner_type_id,
+                        ro_mem_type_id,
+                        ro_span_type_id,
+                        elem_kind,
+                        member_ref.name,
+                        &sig,
+                        receiver,
+                        &core_args,
+                    )
+                })?;
+                if self.apply_corelib_outcome(call_stack, outcome)? {
+                    return Ok(());
+                }
+            }
+
+            if self.state.types.get(owner_type_id)?.generic_def == Some(TypeId::IBUFFER_WRITER_OF_T)
+                && sig.has_this
+                && self.execute_pipe_writer_method(call_stack, member_ref.name, &sig, offset)?
+            {
+                return Ok(());
+            }
+
             if matches!(
                 self.state.types.get(owner_type_id)?.generic_def,
                 Some(TypeId::MEMORY_OF_T | TypeId::READONLY_MEMORY_OF_T)
@@ -11907,6 +12063,39 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 return Ok(());
             }
 
+            if type_ref.type_namespace == "System.IO.Pipelines"
+                && type_ref.type_name == "PipeWriter"
+                && self.execute_pipe_writer_method(call_stack, member_ref.name, &sig, offset)?
+            {
+                return Ok(());
+            }
+
+            if type_ref.type_namespace == "System.IO.Pipelines"
+                && type_ref.type_name == "PipeReader"
+                && self.execute_pipe_reader_method(call_stack, member_ref.name, &sig, offset)?
+            {
+                return Ok(());
+            }
+
+            if type_ref.type_namespace == "System.Text.Json.Nodes"
+                && matches!(type_ref.type_name, "JsonObject" | "JsonArray")
+                && member_ref.name == "GetEnumerator"
+                && sig.params.is_empty()
+            {
+                let recv = current_frame_mut(call_stack)?.pop()?;
+                let Some(recv_ref) =
+                    self.expect_non_null_or_throw(call_stack, recv, type_ref.type_name)?
+                else {
+                    return Ok(());
+                };
+                let _ = self.drive_linq_continuation(
+                    call_stack,
+                    LinqTask::with_root(LinqCont::ReturnEnumerator),
+                    DriveStart::GetEnumerator(recv_ref),
+                )?;
+                return Ok(());
+            }
+
             // Delegate remaining CoreLib instance intrinsics (`System.String`,
             // `System.Text.StringBuilder`, `Task`, `TaskAwaiter`, primitive `.ToString()`)
             // to `forge-corelib`, intercepting blocking `Task.Wait` / `TaskAwaiter.GetResult`
@@ -14026,6 +14215,10 @@ impl<'a, 'b> StepExec<'a, 'b> {
                             | TypeId::JSON_PROPERTY
                             | TypeId::JSON_ARRAY_ENUMERATOR
                             | TypeId::JSON_OBJECT_ENUMERATOR
+                            | TypeId::JSON_NODE_OPTIONS
+                            | TypeId::SEQUENCE_POSITION
+                            | TypeId::PIPE_READ_RESULT
+                            | TypeId::PIPE_FLUSH_RESULT
                     ) {
                         return true;
                     }
@@ -14054,6 +14247,7 @@ impl<'a, 'b> StepExec<'a, 'b> {
                             | TypeId::VALUE_TUPLE_2
                             | TypeId::MEMORY_OF_T
                             | TypeId::READONLY_MEMORY_OF_T
+                            | TypeId::READONLY_SEQUENCE_OF_T
                             | TypeId::IMMUTABLE_ARRAY_OF_T
                     ) {
                         return true;
@@ -14221,6 +14415,40 @@ impl<'a, 'b> StepExec<'a, 'b> {
                             let r = self.state.heap.alloc_json_writer_options(false)?;
                             return Ok(Value::ObjectRef(r));
                         }
+                        TypeId::JSON_NODE_OPTIONS => {
+                            let r = self.state.heap.alloc_json_node_options(false)?;
+                            return Ok(Value::ObjectRef(r));
+                        }
+                        TypeId::SEQUENCE_POSITION => {
+                            let r = self.state.heap.alloc_sequence_position(None, 0)?;
+                            return Ok(Value::ObjectRef(r));
+                        }
+                        TypeId::PIPE_READ_RESULT => {
+                            let seq_ty = self
+                                .state
+                                .types
+                                .instantiate_generic_type_by_id_in_assemblies(
+                                    TypeId::READONLY_SEQUENCE_OF_T,
+                                    vec![ElementType::U1],
+                                    self.metadatas,
+                                )?;
+                            let empty_seq = self.state.heap.alloc_readonly_sequence(
+                                seq_ty,
+                                ArrayElementKind::U8,
+                                None,
+                                0,
+                                0,
+                            )?;
+                            let r = self
+                                .state
+                                .heap
+                                .alloc_pipe_read_result(empty_seq, false, false)?;
+                            return Ok(Value::ObjectRef(r));
+                        }
+                        TypeId::PIPE_FLUSH_RESULT => {
+                            let r = self.state.heap.alloc_pipe_flush_result(false, false)?;
+                            return Ok(Value::ObjectRef(r));
+                        }
                         TypeId::DEFAULT_INTERPOLATED_STRING_HANDLER => {
                             let r = self.state.heap.alloc_interpolated_string_handler(0)?;
                             return Ok(Value::ObjectRef(r));
@@ -14348,6 +14576,22 @@ impl<'a, 'b> StepExec<'a, 'b> {
                             0,
                             0,
                         )?;
+                        return Ok(Value::ObjectRef(r));
+                    }
+                    if def_id == TypeId::READONLY_SEQUENCE_OF_T {
+                        let closed_id = self
+                            .state
+                            .types
+                            .resolve_element_type_to_type_id_in_assemblies(
+                                elem_ty,
+                                self.metadatas,
+                            )?;
+                        let inner_ty = type_args.first().cloned().unwrap_or(ElementType::U1);
+                        let elem_kind = self.element_type_to_array_kind(&inner_ty)?;
+                        let r = self
+                            .state
+                            .heap
+                            .alloc_readonly_sequence(closed_id, elem_kind, None, 0, 0)?;
                         return Ok(Value::ObjectRef(r));
                     }
                     if def_id == TypeId::IMMUTABLE_ARRAY_OF_T {
@@ -19737,6 +19981,16 @@ impl LinqDriverHost for EngineLinqHost<'_, '_> {
             .instantiate_generic_type_by_id_in_assemblies(
                 TypeId::KEY_VALUE_PAIR,
                 vec![key_ty, val_ty],
+                self.metadatas,
+            )
+    }
+
+    fn resolve_kvp_type_for_json_object(&mut self) -> Result<TypeId> {
+        self.state
+            .types
+            .instantiate_generic_type_by_id_in_assemblies(
+                TypeId::KEY_VALUE_PAIR,
+                vec![ElementType::String, ElementType::Object],
                 self.metadatas,
             )
     }

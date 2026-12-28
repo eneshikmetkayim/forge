@@ -879,6 +879,8 @@ const fn is_call_like(inst: &IrInst) -> bool {
         | IrInst::AllocArrayF32 { .. }
         | IrInst::AllocArrayF64 { .. }
         | IrInst::LoadArrayLen { .. }
+        | IrInst::LoadStringLen { .. }
+        | IrInst::LoadStringChar { .. }
         | IrInst::LoadArrayElemI32 { .. }
         | IrInst::StoreArrayElemI32 { .. }
         | IrInst::LoadArrayElemI64 { .. }
@@ -996,6 +998,8 @@ pub(crate) const fn inst_dst(inst: &IrInst) -> Option<ValueId> {
         | IrInst::AllocArrayF32 { dst, .. }
         | IrInst::AllocArrayF64 { dst, .. }
         | IrInst::LoadArrayLen { dst, .. }
+        | IrInst::LoadStringLen { dst, .. }
+        | IrInst::LoadStringChar { dst, .. }
         | IrInst::LoadArrayElemI32 { dst, .. }
         | IrInst::LoadArrayElemI64 { dst, .. }
         | IrInst::LoadArrayElemU8 { dst, .. }
@@ -1009,6 +1013,7 @@ pub(crate) const fn inst_dst(inst: &IrInst) -> Option<ValueId> {
         | IrInst::FastLoadArrayElemI64 { dst, .. }
         | IrInst::FastLoadArrayElemU8 { dst, .. }
         | IrInst::FastLoadArrayElemU16 { dst, .. }
+        | IrInst::FastLoadStringChar { dst, .. }
         | IrInst::FastLoadArrayElemF32 { dst, .. }
         | IrInst::FastLoadArrayElemF64 { dst, .. }
         | IrInst::AllocInstance { dst, .. }
@@ -1119,6 +1124,7 @@ pub(crate) fn visit_inst_uses(inst: &IrInst, mut f: impl FnMut(ValueId)) {
         | IrInst::AllocArrayF32 { length, .. }
         | IrInst::AllocArrayF64 { length, .. } => f(*length),
         IrInst::LoadArrayLen { array, .. }
+        | IrInst::LoadStringLen { string: array, .. }
         | IrInst::ResolveArrayDataPtr { array, .. }
         | IrInst::ResolveArrayLen { array, .. } => f(*array),
         IrInst::FastLoadArrayLen {
@@ -1157,6 +1163,14 @@ pub(crate) fn visit_inst_uses(inst: &IrInst, mut f: impl FnMut(ValueId)) {
         }
         | IrInst::FastLoadArrayElemU16 {
             array,
+            data_ptr,
+            len,
+            index,
+            bounds_proven,
+            ..
+        }
+        | IrInst::FastLoadStringChar {
+            string: array,
             data_ptr,
             len,
             index,
@@ -1246,6 +1260,11 @@ pub(crate) fn visit_inst_uses(inst: &IrInst, mut f: impl FnMut(ValueId)) {
         | IrInst::LoadArrayElemI64 { array, index, .. }
         | IrInst::LoadArrayElemU8 { array, index, .. }
         | IrInst::LoadArrayElemU16 { array, index, .. }
+        | IrInst::LoadStringChar {
+            string: array,
+            index,
+            ..
+        }
         | IrInst::LoadArrayElemF32 { array, index, .. }
         | IrInst::LoadArrayElemF64 { array, index, .. } => {
             f(*array);

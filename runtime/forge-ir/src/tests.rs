@@ -496,7 +496,7 @@ fn reports_unsupported_for_ldstr_and_errors_on_stack_underflow() -> Result<()> {
 fn validates_phase7c_array_object_field_ir_and_fault_kinds() -> Result<()> {
     use forge_metadata::{ElementType, MetadataToken, TableId};
 
-    // ElementType mapping supports int[], Object, Class as GC_REF while excluding String/string[].
+    // ElementType mapping supports int[], Object, Class, String as GC_REF while excluding string[].
     assert_eq!(
         IrType::from_element_type(&ElementType::SzArray(Box::new(ElementType::I4))),
         Some(IrType::GC_REF)
@@ -510,7 +510,10 @@ fn validates_phase7c_array_object_field_ir_and_fault_kinds() -> Result<()> {
         IrType::from_element_type(&ElementType::Class(class_tok)),
         Some(IrType::GC_REF)
     );
-    assert_eq!(IrType::from_element_type(&ElementType::String), None);
+    assert_eq!(
+        IrType::from_element_type(&ElementType::String),
+        Some(IrType::GC_REF)
+    );
     assert_eq!(
         IrType::from_element_type(&ElementType::SzArray(Box::new(ElementType::String))),
         None

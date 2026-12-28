@@ -159,6 +159,8 @@ impl Tier2FrameLayout {
                     | IrInst::LoadStaticF64 { .. }
                     | IrInst::StoreStaticF64 { .. }
                     | IrInst::LoadArrayLen { .. }
+                    | IrInst::LoadStringLen { .. }
+                    | IrInst::LoadStringChar { .. }
                     | IrInst::LoadArrayElemI32 { .. }
                     | IrInst::StoreArrayElemI32 { .. }
                     | IrInst::LoadArrayElemI64 { .. }
@@ -422,6 +424,8 @@ fn function_needs_runtime_ctx(func: &IrFunction) -> bool {
                 | IrInst::AllocArrayF32 { .. }
                 | IrInst::AllocArrayF64 { .. }
                 | IrInst::LoadArrayLen { .. }
+                | IrInst::LoadStringLen { .. }
+                | IrInst::LoadStringChar { .. }
                 | IrInst::LoadArrayElemI32 { .. }
                 | IrInst::StoreArrayElemI32 { .. }
                 | IrInst::LoadArrayElemI64 { .. }
@@ -2658,7 +2662,8 @@ fn emit_function_tier2(
                     emit_check_trap_slot(emitter.asm, trap_slot_addr, epilogue_label);
                     emitter.store_val(dst, Reg::Rax, IrType::GC_REF)?;
                 }
-                IrInst::LoadArrayLen { dst, array } => {
+                IrInst::LoadArrayLen { dst, array }
+                | IrInst::LoadStringLen { dst, string: array } => {
                     needs_helper_fault_stub = true;
                     emitter.emit_guard_runtime_context(trap_helper_fault_label);
 
@@ -2671,7 +2676,12 @@ fn emit_function_tier2(
                 }
                 IrInst::LoadArrayElemI32 { dst, array, index }
                 | IrInst::LoadArrayElemU8 { dst, array, index }
-                | IrInst::LoadArrayElemU16 { dst, array, index } => {
+                | IrInst::LoadArrayElemU16 { dst, array, index }
+                | IrInst::LoadStringChar {
+                    dst,
+                    string: array,
+                    index,
+                } => {
                     needs_helper_fault_stub = true;
                     emitter.emit_guard_runtime_context(trap_helper_fault_label);
 
@@ -3128,6 +3138,14 @@ fn emit_function_tier2(
                     emitter.asm.mov_mr8_indexed(base_reg, idx_reg, 1, val_r)?;
                 }
                 IrInst::FastLoadArrayElemU16 {
+                    dst,
+                    data_ptr,
+                    len,
+                    index,
+                    bounds_proven,
+                    ..
+                }
+                | IrInst::FastLoadStringChar {
                     dst,
                     data_ptr,
                     len,
@@ -3879,6 +3897,7 @@ fn detect_fused_store_target(
             | IrInst::FastLoadArrayElemI64 { .. }
             | IrInst::FastLoadArrayElemU8 { .. }
             | IrInst::FastLoadArrayElemU16 { .. }
+            | IrInst::FastLoadStringChar { .. }
             | IrInst::Call { .. }
     );
     if !fusable {

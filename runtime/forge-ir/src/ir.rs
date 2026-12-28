@@ -77,21 +77,23 @@ pub enum FastArrayElemKind {
     U8 = 4,
     /// Unsigned 16-bit integer / UTF-16 code unit array (`char[]` / `ushort[]`, 2-byte elements).
     U16 = 5,
+    /// Immutable `System.String` UTF-16 code-unit buffer (`char` / `u16`, 2-byte elements).
+    StringUtf16 = 6,
 }
 
 impl FastArrayElemKind {
-    /// Returns the element byte stride (`1` for `U8`, `2` for `U16`, `4` for `I32`/`F32`, `8` for `I64`/`F64`).
+    /// Returns the element byte stride (`1` for `U8`, `2` for `U16`/`StringUtf16`, `4` for `I32`/`F32`, `8` for `I64`/`F64`).
     pub const fn stride_bytes(self) -> u8 {
         match self {
             Self::U8 => 1,
-            Self::U16 => 2,
+            Self::U16 | Self::StringUtf16 => 2,
             Self::I32 | Self::F32 => 4,
             Self::I64 | Self::F64 => 8,
         }
     }
 
     /// Returns the query code used by the JIT `resolve_array_view` helper for data pointers
-    /// (`0 = I32`, `1 = F32`, `2 = F64`, `6 = I64`, `8 = U8`, `10 = U16`).
+    /// (`0 = I32`, `1 = F32`, `2 = F64`, `6 = I64`, `8 = U8`, `10 = U16`, `12 = StringUtf16`).
     pub const fn data_ptr_query_code(self) -> u32 {
         match self {
             Self::I32 => 0,
@@ -100,11 +102,12 @@ impl FastArrayElemKind {
             Self::I64 => 6,
             Self::U8 => 8,
             Self::U16 => 10,
+            Self::StringUtf16 => 12,
         }
     }
 
     /// Returns the query code used by the JIT `resolve_array_view` helper for lengths
-    /// (`3 = I32`, `4 = F32`, `5 = F64`, `7 = I64`, `9 = U8`, `11 = U16`).
+    /// (`3 = I32`, `4 = F32`, `5 = F64`, `7 = I64`, `9 = U8`, `11 = U16`, `13 = StringUtf16`).
     pub const fn len_query_code(self) -> u32 {
         match self {
             Self::I32 => 3,
@@ -113,6 +116,7 @@ impl FastArrayElemKind {
             Self::I64 => 7,
             Self::U8 => 9,
             Self::U16 => 11,
+            Self::StringUtf16 => 13,
         }
     }
 }
@@ -804,6 +808,24 @@ pub enum IrInst {
         /// Managed array reference (`IrType::GC_REF`).
         array: ValueId,
     },
+    /// Load `System.String.get_Length()` into `dst` (`IrType::I32`); null references fault
+    /// with [`crate::JitFaultKind::NullReference`].
+    LoadStringLen {
+        /// Destination `I32` SSA value.
+        dst: ValueId,
+        /// Managed `System.String` reference (`IrType::GC_REF`).
+        string: ValueId,
+    },
+    /// Load a UTF-16 code unit from `System.String.get_Chars(int)` (`char`, zero-extended to
+    /// `I32`); null/out-of-bounds references fault with `NullReference` / `IndexOutOfRange`.
+    LoadStringChar {
+        /// Destination `I32` SSA value (unsigned 16-bit UTF-16 code unit).
+        dst: ValueId,
+        /// Managed `System.String` reference (`IrType::GC_REF`).
+        string: ValueId,
+        /// Zero-based UTF-16 code-unit index (`IrType::I32`).
+        index: ValueId,
+    },
     /// Load a 32-bit integer element from a 1D `int[]` array (`ldelem.i4`); performs null
     /// and bounds checks (`NullReference` / `IndexOutOfRange`).
     LoadArrayElemI32 {
@@ -1136,6 +1158,23 @@ pub enum IrInst {
         index: ValueId,
         /// Value to store (`IrType::I32`, low 16 bits written).
         value: ValueId,
+        /// `true` when inductive BCE has proven `data_ptr != 0` and `0 <= index < len`.
+        bounds_proven: bool,
+    },
+    /// Inline bounds-checked native `System.String` UTF-16 code-unit load
+    /// (`movzx dst32, word ptr [data_ptr + index*2]`), skipping the bounds check when
+    /// `bounds_proven` is `true` via inductive BCE.
+    FastLoadStringChar {
+        /// Rooted managed `System.String` reference (`IrType::GC_REF`).
+        string: ValueId,
+        /// Destination `I32` SSA value (zero-extended `u16`).
+        dst: ValueId,
+        /// Hoisted raw UTF-16 data pointer (`IrType::RAW_PTR`).
+        data_ptr: ValueId,
+        /// Hoisted UTF-16 code-unit length (`IrType::I32`).
+        len: ValueId,
+        /// Zero-based UTF-16 code-unit index (`IrType::I32`).
+        index: ValueId,
         /// `true` when inductive BCE has proven `data_ptr != 0` and `0 <= index < len`.
         bounds_proven: bool,
     },
@@ -2029,6 +2068,38 @@ impl IrFunction {
                             ));
                         }
                     }
+                    IrInst::LoadStringLen { dst, string } => {
+                        check_val(*dst, "load_string_len_dst")?;
+                        check_val(*string, "load_string_len_str")?;
+                        if !self.value_types[string.0 as usize].is_gc_ref()
+                            || self.value_types[dst.0 as usize] != IrType::I32
+                        {
+                            return Err(ForgeError::runtime(
+                                701,
+                                format!(
+                                    "IR function `{}` LoadStringLen requires GC_REF string and i32 dst",
+                                    self.name
+                                ),
+                            ));
+                        }
+                    }
+                    IrInst::LoadStringChar { dst, string, index } => {
+                        check_val(*dst, "load_string_char_dst")?;
+                        check_val(*string, "load_string_char_str")?;
+                        check_val(*index, "load_string_char_idx")?;
+                        if !self.value_types[string.0 as usize].is_gc_ref()
+                            || !self.value_types[index.0 as usize].is_int()
+                            || self.value_types[dst.0 as usize] != IrType::I32
+                        {
+                            return Err(ForgeError::runtime(
+                                701,
+                                format!(
+                                    "IR function `{}` LoadStringChar requires GC_REF string, int index, and i32 dst",
+                                    self.name
+                                ),
+                            ));
+                        }
+                    }
                     IrInst::LoadArrayElemI32 { dst, array, index } => {
                         check_val(*dst, "load_array_elem_dst")?;
                         check_val(*array, "load_array_elem_arr")?;
@@ -2763,6 +2834,44 @@ impl IrFunction {
                                 *index,
                                 FastArrayElemKind::U16,
                                 "FastStoreArrayElemU16",
+                            )?;
+                        }
+                    }
+                    IrInst::FastLoadStringChar {
+                        dst,
+                        string,
+                        data_ptr,
+                        len,
+                        index,
+                        bounds_proven,
+                    } => {
+                        check_val(*dst, "fast_load_string_char_dst")?;
+                        check_val(*string, "fast_load_string_char_str")?;
+                        check_val(*data_ptr, "fast_load_string_char_ptr")?;
+                        check_val(*len, "fast_load_string_char_len")?;
+                        check_val(*index, "fast_load_string_char_idx")?;
+                        if !self.value_types[string.0 as usize].is_gc_ref()
+                            || self.value_types[data_ptr.0 as usize] != IrType::RAW_PTR
+                            || !self.value_types[len.0 as usize].is_int()
+                            || !self.value_types[index.0 as usize].is_int()
+                            || self.value_types[dst.0 as usize] != IrType::I32
+                        {
+                            return Err(ForgeError::runtime(
+                                701,
+                                format!(
+                                    "IR function `{}` FastLoadStringChar requires GC_REF string, RAW_PTR data_ptr, int len/index, and i32 dst",
+                                    self.name
+                                ),
+                            ));
+                        }
+                        if *bounds_proven {
+                            check_bounds_proven(
+                                *string,
+                                *data_ptr,
+                                *len,
+                                *index,
+                                FastArrayElemKind::StringUtf16,
+                                "FastLoadStringChar",
                             )?;
                         }
                     }
