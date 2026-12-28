@@ -40,6 +40,8 @@ pub mod cors;
 pub mod middleware;
 pub mod multipart;
 pub mod negotiation;
+pub mod pool;
+pub mod range;
 pub mod rate_limit;
 pub mod server;
 pub mod sse;
@@ -69,6 +71,14 @@ pub use multipart::{
     parse_multipart_boundary, parse_multipart_request,
 };
 pub use negotiation::{select_language, select_media_type};
+pub use pool::{
+    DEFAULT_IDLE_TTL_MS, DEFAULT_MAX_IDLE_PER_ORIGIN, DEFAULT_MAX_TOTAL_IDLE, HttpConnectionPool,
+    HttpPoolConfig, OriginKey, PoolStats, is_keep_alive_eligible,
+};
+pub use range::{
+    ByteRangeSpec, RangeError, ResolvedByteRange, format_content_range, parse_byte_range_header,
+    resolve_single_range,
+};
 pub use rate_limit::{
     ClientKeyExtractor, ManualRateLimitClock, RATE_LIMIT_LIMIT_HEADER, RATE_LIMIT_REMAINING_HEADER,
     RETRY_AFTER_HEADER, RateLimitClock, RateLimitDecision, RateLimitPolicy, RateLimiterMiddleware,
@@ -159,3 +169,7 @@ pub const ERR_HTTP_HTTPS_DOWNGRADE: ErrorCode = ErrorCode::new(ErrorDomain::Foun
 pub const ERR_HTTP_SSE_EVENT_TOO_LARGE: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 631);
 /// Error code when an SSE client receives a non-200 status or non-`text/event-stream` content type.
 pub const ERR_HTTP_SSE_INVALID_RESPONSE: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 632);
+/// Error code for a malformed RFC 9110 `Range` header syntax or unsupported range unit.
+pub const ERR_HTTP_INVALID_RANGE: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 633);
+/// Error code for HTTP `416 Range Not Satisfiable` responses.
+pub const ERR_HTTP_RANGE_NOT_SATISFIABLE: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 634);

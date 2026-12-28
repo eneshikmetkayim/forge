@@ -39,7 +39,11 @@ use crate::identifier::Identifier;
 use crate::index::{CreateIndexSpec, SecondaryIndex, ValueRangeBound};
 use crate::query::{
     AggregateFunction, ColumnRef, ComparisonOp, HavingClause, HavingExpr, JoinClause, JoinType,
-    ParamValue, SelectBuilder, SelectProjection, SortDirection, WherePredicate,
+    ParamValue, SelectBuilder, SelectProjection, SortDirection, SqlValue, WherePredicate,
+};
+use crate::sql_exec::{
+    SqlExecResult, SqlParserLimits, SqlStatement, execute_read_statement, execute_select_stmt,
+    execute_write_statement, explain_select_stmt, parse_sql_with_limits,
 };
 use crate::store::{ColumnType as StoreColumnType, DataStore, Row, TableSchema, Transaction};
 use crate::wal::{
@@ -779,7 +783,7 @@ fn build_pk_index_for_spec(spec: &CreateTableSpec) -> Option<SecondaryIndex> {
 }
 
 #[derive(Debug, Clone, Default)]
-struct DbState {
+pub(crate) struct DbState {
     version: u64,
     tables: BTreeMap<Identifier, EmbeddedTable>,
     indexes: BTreeMap<Identifier, SecondaryIndex>,
@@ -787,7 +791,7 @@ struct DbState {
 }
 
 #[derive(Debug, Clone)]
-enum WalOp {
+pub(crate) enum WalOp {
     CreateTable(CreateTableSpec),
     DropTable {
         table: Identifier,
@@ -2292,6 +2296,266 @@ impl DbState {
         })?;
         Ok(tbl.rows.len())
     }
+
+    pub(crate) fn table_spec_ref(&self, table: &Identifier) -> Option<&CreateTableSpec> {
+        self.tables.get(table).map(|t| &t.spec)
+    }
+
+    pub(crate) fn create_table_internal(
+        &mut self,
+        spec: &CreateTableSpec,
+        ops: &mut Vec<WalOp>,
+    ) -> Result<()> {
+        self.create_table(spec, ops)
+    }
+
+    pub(crate) fn insert_row_internal(
+        &mut self,
+        table: &Identifier,
+        row: Row,
+        ops: &mut Vec<WalOp>,
+    ) -> Result<StoredRow> {
+        self.insert_row(table, row, ops)
+    }
+
+    pub(crate) fn all_rows_internal(&self, table: &Identifier) -> Result<Vec<Row>> {
+        self.all_rows(table)
+    }
+
+    pub(crate) fn explain_plan_ref(&self, plan: &QueryPlan) -> Result<QueryExplainPlan> {
+        explain_query_plan(self, plan)
+    }
+
+    pub(crate) fn execute_plan_ref(
+        &self,
+        plan: &QueryPlan,
+    ) -> Result<(Vec<Row>, QueryExecutionStats)> {
+        execute_query_plan_with_stats(self, plan)
+    }
+
+    pub(crate) fn update_where_internal<F>(
+        &mut self,
+        table: &Identifier,
+        predicate: F,
+        updates: &[(Identifier, ParamValue)],
+        ops: &mut Vec<WalOp>,
+    ) -> Result<usize>
+    where
+        F: Fn(&Row) -> Result<bool>,
+    {
+        let (spec, matching_indices) = {
+            let tbl = self.tables.get(table).ok_or_else(|| {
+                ForgeError::new(
+                    ERR_DATA_TABLE_NOT_FOUND,
+                    format!("table '{table}' not found"),
+                )
+                .with_context(table.as_str())
+            })?;
+            for (col, val) in updates {
+                let col_def = tbl.spec.column(col).ok_or_else(|| {
+                    ForgeError::new(
+                        ERR_DATA_SCHEMA_VIOLATION,
+                        format!("update column '{table}.{col}' does not exist"),
+                    )
+                })?;
+                validate_column_value(&tbl.spec.table, col_def, val)?;
+            }
+            let mut indices = Vec::new();
+            for (idx, stored) in tbl.rows.iter().enumerate() {
+                if predicate(&stored.row)? {
+                    indices.push(idx);
+                }
+            }
+            (tbl.spec.clone(), indices)
+        };
+
+        if matching_indices.is_empty() {
+            return Ok(0);
+        }
+        self.apply_updates_to_indices(table, &spec, &matching_indices, updates, ops)
+    }
+
+    fn apply_updates_to_indices(
+        &mut self,
+        table: &Identifier,
+        spec: &CreateTableSpec,
+        matching_indices: &[usize],
+        updates: &[(Identifier, ParamValue)],
+        ops: &mut Vec<WalOp>,
+    ) -> Result<usize> {
+        let mut candidate = self.clone();
+        let mut staged_ops = Vec::new();
+
+        for &idx in matching_indices {
+            let old_stored = candidate
+                .tables
+                .get(table)
+                .and_then(|t| t.rows.get(idx))
+                .cloned()
+                .ok_or_else(|| {
+                    ForgeError::new(
+                        ERR_DATA_SCHEMA_VIOLATION,
+                        "row index vanished during update",
+                    )
+                })?;
+
+            let mut new_row = old_stored.row.clone();
+            for (col, val) in updates {
+                new_row.insert(col.clone(), val.clone());
+            }
+            let normalized = validate_and_normalize_row(spec, new_row)?;
+            let next_ver = old_stored.version.next()?;
+
+            {
+                let tbl = candidate.tables.get(table).ok_or_else(|| {
+                    ForgeError::new(
+                        ERR_DATA_TABLE_NOT_FOUND,
+                        format!("table '{table}' not found"),
+                    )
+                })?;
+                check_uniqueness_constraints(
+                    spec,
+                    &tbl.rows,
+                    &normalized,
+                    Some(old_stored.row_id),
+                )?;
+                for index in candidate.indexes.values() {
+                    if &index.spec().table == table {
+                        index.check_unique(&normalized, Some(old_stored.row_id))?;
+                    }
+                }
+            }
+            check_child_foreign_keys(&candidate.tables, spec, &normalized)?;
+
+            let updated_stored = StoredRow {
+                row_id: old_stored.row_id,
+                version: next_ver,
+                row: normalized,
+            };
+            let pk_key = extract_fts_pk(
+                updated_stored.row_id,
+                &updated_stored.row,
+                &spec.primary_key,
+            );
+            if let Some(tbl_mut) = candidate.tables.get_mut(table) {
+                if let Some(pk) = tbl_mut.pk_index.as_mut() {
+                    pk.update_row(old_stored.row_id, &old_stored.row, &updated_stored.row)?;
+                }
+                tbl_mut.rows[idx] = updated_stored.clone();
+            }
+            for index in candidate.indexes.values_mut() {
+                if &index.spec().table == table {
+                    index.update_row(old_stored.row_id, &old_stored.row, &updated_stored.row)?;
+                }
+            }
+            for fts in candidate.fts_indexes.values_mut() {
+                if &fts.spec().table == table {
+                    fts.update_row(old_stored.row_id, pk_key.clone(), &updated_stored.row);
+                }
+            }
+            staged_ops.push(WalOp::UpdateRow {
+                table: table.clone(),
+                stored: updated_stored.clone(),
+            });
+
+            enforce_parent_fk_on_update(
+                &mut candidate.tables,
+                &mut candidate.indexes,
+                &mut candidate.fts_indexes,
+                table,
+                &old_stored.row,
+                &updated_stored.row,
+                &mut staged_ops,
+            )?;
+        }
+
+        let modified = staged_ops
+            .iter()
+            .filter(|op| matches!(op, WalOp::UpdateRow { table: t, .. } if t == table))
+            .count();
+        *self = candidate;
+        ops.extend(staged_ops);
+        Ok(modified)
+    }
+
+    pub(crate) fn delete_where_internal<F>(
+        &mut self,
+        table: &Identifier,
+        predicate: F,
+        ops: &mut Vec<WalOp>,
+    ) -> Result<usize>
+    where
+        F: Fn(&Row) -> Result<bool>,
+    {
+        let matched_rows: Vec<StoredRow> = {
+            let tbl = self.tables.get(table).ok_or_else(|| {
+                ForgeError::new(
+                    ERR_DATA_TABLE_NOT_FOUND,
+                    format!("table '{table}' not found"),
+                )
+                .with_context(table.as_str())
+            })?;
+            let mut matched = Vec::new();
+            for stored in &tbl.rows {
+                if predicate(&stored.row)? {
+                    matched.push(stored.clone());
+                }
+            }
+            matched
+        };
+
+        if matched_rows.is_empty() {
+            return Ok(0);
+        }
+
+        let mut candidate = self.clone();
+        let mut staged_ops = Vec::new();
+        let delete_ids: BTreeSet<u64> = matched_rows.iter().map(|r| r.row_id).collect();
+
+        if let Some(tbl_mut) = candidate.tables.get_mut(table) {
+            if let Some(pk) = tbl_mut.pk_index.as_mut() {
+                for deleted in &matched_rows {
+                    pk.remove_row(deleted.row_id, &deleted.row);
+                }
+            }
+            tbl_mut.rows.retain(|r| !delete_ids.contains(&r.row_id));
+        }
+        for index in candidate.indexes.values_mut() {
+            if &index.spec().table == table {
+                for deleted in &matched_rows {
+                    index.remove_row(deleted.row_id, &deleted.row);
+                }
+            }
+        }
+        for fts in candidate.fts_indexes.values_mut() {
+            if &fts.spec().table == table {
+                for deleted in &matched_rows {
+                    fts.remove_row(deleted.row_id);
+                }
+            }
+        }
+        for stored in &matched_rows {
+            staged_ops.push(WalOp::DeleteRow {
+                table: table.clone(),
+                row_id: stored.row_id,
+            });
+        }
+
+        for deleted in &matched_rows {
+            enforce_parent_fk_on_delete(
+                &mut candidate.tables,
+                &mut candidate.indexes,
+                &mut candidate.fts_indexes,
+                table,
+                &deleted.row,
+                &mut staged_ops,
+            )?;
+        }
+
+        *self = candidate;
+        ops.extend(staged_ops);
+        Ok(matched_rows.len())
+    }
 }
 
 // ============================================================================
@@ -3589,6 +3853,131 @@ impl EmbeddedDatabase {
         self.explain_select(&plan)
     }
 
+    /// Parses and executes a parameterized SQL-subset statement (`CREATE TABLE`,
+    /// `INSERT`, `SELECT`, `UPDATE`, `DELETE`, or `EXPLAIN SELECT`) with strict
+    /// `$1..$n` positional parameter binding and default [`SqlParserLimits`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::ERR_DATA_SQL_PARSE`] on syntax/limit/multi-statement
+    /// errors, or propagates schema, constraint, query, or WAL persistence errors.
+    pub fn execute_sql(&self, sql: &str, params: &[SqlValue]) -> Result<SqlExecResult> {
+        self.execute_sql_with_limits(sql, params, SqlParserLimits::default())
+    }
+
+    /// Variant of [`Self::execute_sql`] enforcing custom [`SqlParserLimits`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::ERR_DATA_SQL_PARSE`] on syntax/limit/multi-statement
+    /// errors, or propagates schema, constraint, query, or WAL persistence errors.
+    pub fn execute_sql_with_limits(
+        &self,
+        sql: &str,
+        params: &[SqlValue],
+        limits: SqlParserLimits,
+    ) -> Result<SqlExecResult> {
+        let stmt = parse_sql_with_limits(sql, limits).map_err(ForgeError::from)?;
+        match stmt {
+            SqlStatement::Select(_) | SqlStatement::ExplainSelect(_) => {
+                let guard = self.state.read().map_err(|_| {
+                    ForgeError::new(
+                        ERR_DATA_TX_CONFLICT,
+                        "embedded database state lock is poisoned",
+                    )
+                })?;
+                execute_read_statement(&guard, &stmt, params)
+            }
+            SqlStatement::CreateTable(_)
+            | SqlStatement::Insert(_)
+            | SqlStatement::Update(_)
+            | SqlStatement::Delete(_) => self.execute_serialized_write(|state, ops| {
+                execute_write_statement(state, &stmt, params, ops)
+            }),
+        }
+    }
+
+    /// Parses and executes a parameterized `SELECT` statement returning matching
+    /// [`Row`]s using [`SqlParserLimits::default`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::ERR_DATA_SQL_PARSE`] on parse errors,
+    /// [`ERR_DATA_INVALID_QUERY`] if `sql` is not a `SELECT`, or table/schema errors.
+    pub fn query_sql(&self, sql: &str, params: &[SqlValue]) -> Result<Vec<Row>> {
+        self.query_sql_with_limits(sql, params, SqlParserLimits::default())
+    }
+
+    /// Variant of [`Self::query_sql`] enforcing custom [`SqlParserLimits`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::ERR_DATA_SQL_PARSE`] on parse errors,
+    /// [`ERR_DATA_INVALID_QUERY`] if `sql` is not a `SELECT`, or table/schema errors.
+    pub fn query_sql_with_limits(
+        &self,
+        sql: &str,
+        params: &[SqlValue],
+        limits: SqlParserLimits,
+    ) -> Result<Vec<Row>> {
+        let stmt = parse_sql_with_limits(sql, limits).map_err(ForgeError::from)?;
+        let SqlStatement::Select(select) = stmt else {
+            return Err(ForgeError::new(
+                ERR_DATA_INVALID_QUERY,
+                "query_sql requires a SELECT statement",
+            ));
+        };
+        let guard = self.state.read().map_err(|_| {
+            ForgeError::new(
+                ERR_DATA_TX_CONFLICT,
+                "embedded database state lock is poisoned",
+            )
+        })?;
+        execute_select_stmt(&guard, &select, params)
+    }
+
+    /// Parses and plans an `EXPLAIN SELECT ...` (or `SELECT ...`) statement,
+    /// returning its structured [`QueryExplainPlan`] (including B-Tree index
+    /// seeks and range scans).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::ERR_DATA_SQL_PARSE`] on parse errors,
+    /// [`ERR_DATA_INVALID_QUERY`] if `sql` is not `SELECT` / `EXPLAIN SELECT`,
+    /// or table/schema errors.
+    pub fn explain_sql(&self, sql: &str, params: &[SqlValue]) -> Result<QueryExplainPlan> {
+        self.explain_sql_with_limits(sql, params, SqlParserLimits::default())
+    }
+
+    /// Variant of [`Self::explain_sql`] enforcing custom [`SqlParserLimits`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::ERR_DATA_SQL_PARSE`] on parse errors,
+    /// [`ERR_DATA_INVALID_QUERY`] if `sql` is not `SELECT` / `EXPLAIN SELECT`,
+    /// or table/schema errors.
+    pub fn explain_sql_with_limits(
+        &self,
+        sql: &str,
+        params: &[SqlValue],
+        limits: SqlParserLimits,
+    ) -> Result<QueryExplainPlan> {
+        let stmt = parse_sql_with_limits(sql, limits).map_err(ForgeError::from)?;
+        let (SqlStatement::Select(select) | SqlStatement::ExplainSelect(select)) = stmt else {
+            return Err(ForgeError::new(
+                ERR_DATA_INVALID_QUERY,
+                "explain_sql requires a SELECT or EXPLAIN SELECT statement",
+            ));
+        };
+        let guard = self.state.read().map_err(|_| {
+            ForgeError::new(
+                ERR_DATA_TX_CONFLICT,
+                "embedded database state lock is poisoned",
+            )
+        })?;
+        explain_select_stmt(&guard, &select, params)
+    }
+
     /// Performs an atomic snapshot checkpoint and WAL compaction.
     ///
     /// Writes a CRC32-protected snapshot to `<dir>/db.snap.tmp`, calls
@@ -4157,6 +4546,101 @@ impl EmbeddedTx<'_> {
     pub fn explain_select_builder(&self, builder: &SelectBuilder) -> Result<QueryExplainPlan> {
         let plan = QueryPlan::from_select(builder)?;
         self.explain_select(&plan)
+    }
+
+    /// Executes a parameterized SQL-subset statement inside this transaction's
+    /// staged view (participating in savepoints, rollback, and atomic commit).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::ERR_DATA_SQL_PARSE`] on syntax/limit/multi-statement
+    /// errors, or propagates schema, constraint, or query errors.
+    pub fn execute_sql(&mut self, sql: &str, params: &[SqlValue]) -> Result<SqlExecResult> {
+        self.execute_sql_with_limits(sql, params, SqlParserLimits::default())
+    }
+
+    /// Variant of [`Self::execute_sql`] enforcing custom [`SqlParserLimits`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::ERR_DATA_SQL_PARSE`] on syntax/limit/multi-statement
+    /// errors, or propagates schema, constraint, or query errors.
+    pub fn execute_sql_with_limits(
+        &mut self,
+        sql: &str,
+        params: &[SqlValue],
+        limits: SqlParserLimits,
+    ) -> Result<SqlExecResult> {
+        let stmt = parse_sql_with_limits(sql, limits).map_err(ForgeError::from)?;
+        execute_write_statement(&mut self.staged, &stmt, params, &mut self.ops)
+    }
+
+    /// Executes a parameterized `SELECT` statement against this transaction's
+    /// staged view.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::ERR_DATA_SQL_PARSE`] on parse errors,
+    /// [`ERR_DATA_INVALID_QUERY`] if `sql` is not a `SELECT`, or table/schema errors.
+    pub fn query_sql(&self, sql: &str, params: &[SqlValue]) -> Result<Vec<Row>> {
+        self.query_sql_with_limits(sql, params, SqlParserLimits::default())
+    }
+
+    /// Variant of [`Self::query_sql`] enforcing custom [`SqlParserLimits`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::ERR_DATA_SQL_PARSE`] on parse errors,
+    /// [`ERR_DATA_INVALID_QUERY`] if `sql` is not a `SELECT`, or table/schema errors.
+    pub fn query_sql_with_limits(
+        &self,
+        sql: &str,
+        params: &[SqlValue],
+        limits: SqlParserLimits,
+    ) -> Result<Vec<Row>> {
+        let stmt = parse_sql_with_limits(sql, limits).map_err(ForgeError::from)?;
+        let SqlStatement::Select(select) = stmt else {
+            return Err(ForgeError::new(
+                ERR_DATA_INVALID_QUERY,
+                "query_sql requires a SELECT statement",
+            ));
+        };
+        execute_select_stmt(&self.staged, &select, params)
+    }
+
+    /// Plans an `EXPLAIN SELECT ...` (or `SELECT ...`) statement against this
+    /// transaction's staged view.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::ERR_DATA_SQL_PARSE`] on parse errors,
+    /// [`ERR_DATA_INVALID_QUERY`] if `sql` is not `SELECT` / `EXPLAIN SELECT`,
+    /// or table/schema errors.
+    pub fn explain_sql(&self, sql: &str, params: &[SqlValue]) -> Result<QueryExplainPlan> {
+        self.explain_sql_with_limits(sql, params, SqlParserLimits::default())
+    }
+
+    /// Variant of [`Self::explain_sql`] enforcing custom [`SqlParserLimits`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::ERR_DATA_SQL_PARSE`] on parse errors,
+    /// [`ERR_DATA_INVALID_QUERY`] if `sql` is not `SELECT` / `EXPLAIN SELECT`,
+    /// or table/schema errors.
+    pub fn explain_sql_with_limits(
+        &self,
+        sql: &str,
+        params: &[SqlValue],
+        limits: SqlParserLimits,
+    ) -> Result<QueryExplainPlan> {
+        let stmt = parse_sql_with_limits(sql, limits).map_err(ForgeError::from)?;
+        let (SqlStatement::Select(select) | SqlStatement::ExplainSelect(select)) = stmt else {
+            return Err(ForgeError::new(
+                ERR_DATA_INVALID_QUERY,
+                "explain_sql requires a SELECT or EXPLAIN SELECT statement",
+            ));
+        };
+        explain_select_stmt(&self.staged, &select, params)
     }
 
     /// Atomically persists all staged mutations to the WAL (`sync_data`) and
@@ -5927,7 +6411,7 @@ fn resolve_order_by_value(entry: &ProjectedEntry, col_ref: &ColumnRef) -> Result
 
 /// Three-valued SQL comparison for `WHERE`, `JOIN ON`, and `HAVING`.
 /// Returns `None` when either operand is `NULL`, `NaN`, or incompatible in type.
-fn compare_sql(left: &ParamValue, right: &ParamValue) -> Option<Ordering> {
+pub(crate) fn compare_sql(left: &ParamValue, right: &ParamValue) -> Option<Ordering> {
     match (left, right) {
         (ParamValue::Bool(a), ParamValue::Bool(b)) => Some(a.cmp(b)),
         (ParamValue::I64(a), ParamValue::I64(b)) => Some(a.cmp(b)),
@@ -5944,7 +6428,7 @@ fn compare_sql(left: &ParamValue, right: &ParamValue) -> Option<Ordering> {
 /// `Null < Bool < Numeric (I64/F64) < Text < Bytes`.
 ///
 /// In `ASC`, `NULL` sorts first; in `DESC`, `NULL` sorts last.
-fn cmp_param_total(left: &ParamValue, right: &ParamValue) -> Ordering {
+pub(crate) fn cmp_param_total(left: &ParamValue, right: &ParamValue) -> Ordering {
     let rank = |v: &ParamValue| -> u8 {
         match v {
             ParamValue::Null => 0,
