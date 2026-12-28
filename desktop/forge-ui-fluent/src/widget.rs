@@ -13,9 +13,11 @@ use crate::auto_suggest::AutoSuggestBox;
 use crate::badge::InfoBadge;
 use crate::breadcrumb::BreadcrumbBar;
 use crate::chart::DataChart;
+use crate::code_editor::CodeEditorState;
 use crate::color_picker::ColorPicker;
 use crate::combo_box::ComboBoxState;
 use crate::command_bar::{CommandBarState, MenuFlyoutItem, MenuFlyoutState};
+use crate::command_palette::CommandPaletteState;
 use crate::content_dialog::{ContentDialogDefaultButton, ContentDialogState};
 use crate::data_grid::{
     DATA_GRID_HEADER_HEIGHT, DataGridColumn, DataGridRow, DataGridRowProvider, DataGridSort,
@@ -867,6 +869,32 @@ pub enum Widget {
         /// Optional stable key.
         key: Option<String>,
     },
+    /// Floating Fluent 2 fuzzy [`CommandPaletteState`] overlay (`Ctrl+K` / `Ctrl+Shift+P`).
+    CommandPalette {
+        /// Command palette controller state.
+        state: CommandPaletteState,
+        /// Optional stable key (defaults to `"command_palette"`).
+        key: Option<String>,
+    },
+    /// Elevated Fluent 2 [`ToastHostState`] corner notification stack with severity accent
+    /// bars, pinned badges, overflow badge, action callbacks, and UIA live-region metadata.
+    ToastStack {
+        /// Toast notification center state.
+        state: ToastHostState,
+        /// Optional stable key (defaults to `"toast_stack"`).
+        key: Option<String>,
+    },
+    /// Pure-safe `O(visible)` virtualized syntax-highlighted [`CodeEditorState`] surface.
+    CodeEditor {
+        /// Code editor controller state.
+        state: CodeEditorState,
+        /// Width sizing behavior.
+        width: Length,
+        /// Height sizing behavior.
+        height: Length,
+        /// Optional stable key (defaults to `"code_editor"`).
+        key: Option<String>,
+    },
     /// Flexible empty spacer consuming remaining axis space.
     Spacer {
         /// Width sizing behavior.
@@ -1409,6 +1437,32 @@ impl Widget {
         }
     }
 
+    /// Creates a Fluent 2 [`Widget::CommandPalette`] overlay from a [`CommandPaletteState`].
+    pub fn command_palette(state: &CommandPaletteState) -> Self {
+        Self::CommandPalette {
+            state: state.clone(),
+            key: None,
+        }
+    }
+
+    /// Creates a Fluent 2 [`Widget::ToastStack`] corner notification stack from a [`ToastHostState`].
+    pub fn toast_stack(state: &ToastHostState) -> Self {
+        Self::ToastStack {
+            state: state.clone(),
+            key: None,
+        }
+    }
+
+    /// Creates a Fluent 2 virtualized [`Widget::CodeEditor`] from a [`CodeEditorState`].
+    pub fn code_editor(state: &CodeEditorState) -> Self {
+        Self::CodeEditor {
+            state: state.clone(),
+            width: Length::Fill,
+            height: Length::Auto,
+            key: None,
+        }
+    }
+
     /// Creates a flexible [`Widget::Spacer`].
     pub const fn spacer() -> Self {
         Self::Spacer {
@@ -1487,6 +1541,7 @@ impl Widget {
             | Self::AutoSuggestBox { width, .. }
             | Self::ColorPicker { width, .. }
             | Self::DataChart { width, .. }
+            | Self::CodeEditor { width, .. }
             | Self::Spacer { width, .. } => {
                 *width = value;
             }
@@ -1508,6 +1563,7 @@ impl Widget {
             | Self::DataGrid { height, .. }
             | Self::SplitPane { height, .. }
             | Self::DataChart { height, .. }
+            | Self::CodeEditor { height, .. }
             | Self::Spacer { height, .. } => {
                 *height = value;
             }
@@ -1760,7 +1816,10 @@ impl Widget {
             | Self::CalendarDatePicker { key, .. }
             | Self::AutoSuggestBox { key, .. }
             | Self::ColorPicker { key, .. }
-            | Self::DataChart { key, .. } => {
+            | Self::DataChart { key, .. }
+            | Self::CommandPalette { key, .. }
+            | Self::ToastStack { key, .. }
+            | Self::CodeEditor { key, .. } => {
                 *key = Some(value.into());
             }
             _ => {}

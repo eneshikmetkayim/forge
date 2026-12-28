@@ -250,6 +250,57 @@ impl ForgeByteSlice {
     }
 }
 
+/// Borrowed C ABI UTF-8 string view descriptor (`ptr`, `len`).
+///
+/// Shares the exact two-word `(const uint8_t*, size_t)` layout of [`ForgeByteSlice`]
+/// while documenting that the referenced bytes are valid UTF-8 and not NUL-terminated.
+/// Ownership remains with the caller for the duration of the FFI call.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ForgeStringView {
+    /// Pointer to the first UTF-8 byte, or null when `len == 0`.
+    pub ptr: *const u8,
+    /// Number of valid UTF-8 bytes starting at `ptr`.
+    pub len: usize,
+}
+
+impl ForgeStringView {
+    /// Returns an empty [`ForgeStringView`] (`ptr = null`, `len = 0`).
+    pub const fn empty() -> Self {
+        Self {
+            ptr: ptr::null(),
+            len: 0,
+        }
+    }
+
+    /// Wraps a Rust `&str` as a borrowed [`ForgeStringView`].
+    ///
+    /// The returned descriptor is only valid while `text` remains alive and unmoved.
+    pub const fn from_str(text: &str) -> Self {
+        if text.is_empty() {
+            Self::empty()
+        } else {
+            Self {
+                ptr: text.as_ptr(),
+                len: text.len(),
+            }
+        }
+    }
+
+    /// Converts this view into a borrowed [`ForgeByteSlice`] with identical `(ptr, len)`.
+    pub const fn as_byte_slice(self) -> ForgeByteSlice {
+        ForgeByteSlice {
+            ptr: self.ptr,
+            len: self.len,
+        }
+    }
+
+    /// Returns `true` when `len == 0`.
+    pub const fn is_empty(self) -> bool {
+        self.len == 0
+    }
+}
+
 /// Owned C ABI byte buffer transferred from Rust across an FFI boundary.
 ///
 /// Intentionally does **not** implement `Copy` or `Clone` to prevent accidental
