@@ -159,11 +159,23 @@ impl WindowsClipboard {
     pub const fn max_text_bytes(&self) -> usize {
         self.max_text_bytes
     }
+
+    /// Returns the non-destructive Windows clipboard sequence number
+    /// (`GetClipboardSequenceNumber`).
+    pub fn sequence_number(&self) -> u32 {
+        forge_win32::clipboard_sequence_number()
+    }
+
+    /// Returns `true` when the Windows clipboard currently contains `CF_UNICODETEXT` data
+    /// without opening or mutating the clipboard.
+    pub fn has_text_format(&self) -> bool {
+        forge_win32::clipboard_has_unicode_text()
+    }
 }
 
 impl ClipboardService for WindowsClipboard {
     fn get_text(&self) -> Result<Option<String>> {
-        let Some(text) = forge_win32::read_clipboard_text()? else {
+        let Some(text) = forge_win32::clipboard_get_text()? else {
             return Ok(None);
         };
         validate_byte_limit(
@@ -180,13 +192,83 @@ impl ClipboardService for WindowsClipboard {
             text.len(),
             self.max_text_bytes,
         )?;
-        forge_win32::write_clipboard_text(text)
+        forge_win32::clipboard_set_text(text)
     }
 
     fn clear(&mut self) -> Result<()> {
-        // Delegates through the existing safe `forge-win32` entry point (which invokes
-        // `EmptyClipboard` and replaces any previous text payload with an empty string).
-        forge_win32::write_clipboard_text("")
+        forge_win32::clipboard_clear()
+    }
+}
+
+/// Production Windows 11 [`ClipboardService`] backend delegating to `forge-win32`'s
+/// contention-retried, RAII-guarded Win32 `CF_UNICODETEXT` operations and non-destructive
+/// sequence/format probes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Win32ClipboardBackend {
+    max_text_bytes: usize,
+}
+
+impl Default for Win32ClipboardBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Win32ClipboardBackend {
+    /// Creates a [`Win32ClipboardBackend`] with [`DEFAULT_MAX_CLIPBOARD_BYTES`] limit.
+    pub const fn new() -> Self {
+        Self {
+            max_text_bytes: DEFAULT_MAX_CLIPBOARD_BYTES,
+        }
+    }
+
+    /// Creates a [`Win32ClipboardBackend`] with an explicit UTF-8 byte limit.
+    pub const fn with_max_text_bytes(max_text_bytes: usize) -> Self {
+        Self { max_text_bytes }
+    }
+
+    /// Returns the configured maximum UTF-8 byte length accepted on reads and writes.
+    pub const fn max_text_bytes(&self) -> usize {
+        self.max_text_bytes
+    }
+
+    /// Returns the non-destructive Windows clipboard sequence number
+    /// (`GetClipboardSequenceNumber`).
+    pub fn sequence_number(&self) -> u32 {
+        forge_win32::clipboard_sequence_number()
+    }
+
+    /// Returns `true` when the Windows clipboard currently holds `CF_UNICODETEXT` without
+    /// opening or modifying clipboard state.
+    pub fn has_text_format(&self) -> bool {
+        forge_win32::clipboard_has_unicode_text()
+    }
+}
+
+impl ClipboardService for Win32ClipboardBackend {
+    fn get_text(&self) -> Result<Option<String>> {
+        let Some(text) = forge_win32::clipboard_get_text()? else {
+            return Ok(None);
+        };
+        validate_byte_limit(
+            "Win32ClipboardBackend::get_text",
+            text.len(),
+            self.max_text_bytes,
+        )?;
+        Ok(Some(text))
+    }
+
+    fn set_text(&mut self, text: &str) -> Result<()> {
+        validate_byte_limit(
+            "Win32ClipboardBackend::set_text",
+            text.len(),
+            self.max_text_bytes,
+        )?;
+        forge_win32::clipboard_set_text(text)
+    }
+
+    fn clear(&mut self) -> Result<()> {
+        forge_win32::clipboard_clear()
     }
 }
 
