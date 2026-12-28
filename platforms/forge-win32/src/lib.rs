@@ -32,6 +32,7 @@ pub mod file_dialog;
 pub mod jit_mem;
 pub mod monitors;
 pub mod probe;
+pub mod tls;
 pub mod tray;
 pub mod uia;
 pub mod window;
@@ -48,8 +49,8 @@ pub use direct2d::{
 pub use error::{
     PLATFORM_CODE_ACCESSIBILITY, PLATFORM_CODE_CLIPBOARD, PLATFORM_CODE_DIRECT2D,
     PLATFORM_CODE_FILE_DIALOG, PLATFORM_CODE_JIT_MEM, PLATFORM_CODE_MONITORS,
-    PLATFORM_CODE_OS_PROBE, PLATFORM_CODE_TRAY, PLATFORM_CODE_WINDOW, from_hresult, from_ntstatus,
-    from_win32_error, from_windows_error,
+    PLATFORM_CODE_OS_PROBE, PLATFORM_CODE_TLS, PLATFORM_CODE_TRAY, PLATFORM_CODE_WINDOW,
+    from_hresult, from_ntstatus, from_win32_error, from_windows_error,
 };
 pub use file_dialog::{
     Win32FileDialogKind, Win32FileDialogResult, Win32FileDialogSpec, Win32FileFilter,
@@ -64,6 +65,11 @@ pub use probe::{
     DpiInfo, STANDARD_DPI, SystemTheme, SystemThemeInfo, WindowsVersion,
     enable_per_monitor_dpi_awareness_v2, query_system_dpi, query_system_theme,
     query_system_theme_info, query_window_dpi, query_windows_version,
+};
+pub use tls::{
+    MAX_HANDSHAKE_BUFFER_BYTES, MAX_SNI_HOSTNAME_LEN, TlsClientHelloSummary, Win32SchannelProbe,
+    Win32TlsConfig, Win32TlsConnectionInfo, Win32TlsStream, Win32TlsVersion,
+    inspect_tls_client_hello, probe_schannel_available, validate_server_name,
 };
 pub use tray::{
     DEFAULT_TRAY_CALLBACK_MESSAGE, TRAY_BALLOON_BODY_BUF_LEN, TRAY_BALLOON_TITLE_BUF_LEN,

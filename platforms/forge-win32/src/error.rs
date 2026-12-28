@@ -23,6 +23,8 @@ pub const PLATFORM_CODE_FILE_DIALOG: u16 = 80;
 pub const PLATFORM_CODE_MONITORS: u16 = 90;
 /// Platform error number for Win32 `Shell_NotifyIconW` system tray operations.
 pub const PLATFORM_CODE_TRAY: u16 = 100;
+/// Platform error number for Windows `SChannel` SSPI TLS 1.2/1.3 operations.
+pub const PLATFORM_CODE_TLS: u16 = 110;
 
 /// Maps a [`windows_core::Error`] into a [`ForgeError`] in [`ErrorDomain::Platform`].
 pub fn from_windows_error(
