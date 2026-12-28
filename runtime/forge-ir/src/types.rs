@@ -84,6 +84,8 @@ impl IrType {
                 if matches!(
                     **inner,
                     ElementType::U1
+                        | ElementType::Char
+                        | ElementType::U2
                         | ElementType::I4
                         | ElementType::I8
                         | ElementType::U8

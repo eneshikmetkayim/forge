@@ -179,6 +179,149 @@ fn alloc_string_array(
     Ok(CoreValue::ObjectRef(arr))
 }
 
+fn extract_utf16_array(ctx: &CoreLibContext<'_>, val: CoreValue) -> Result<Option<Vec<u16>>> {
+    match val {
+        CoreValue::Null => Ok(None),
+        CoreValue::ObjectRef(arr_ref) => {
+            if let forge_gc::HeapObject::Array { elements, .. } = ctx.heap.get(arr_ref)?
+                && let Some(slice) = elements.as_u16_slice()
+            {
+                return Ok(Some(slice.to_vec()));
+            }
+            let (_, len) = ctx.heap.array_info(arr_ref)?;
+            let mut out = Vec::with_capacity(len);
+            for i in 0..len {
+                if let ManagedValue::I32(v) = ctx.heap.get_array_element(arr_ref, i)?.1 {
+                    let b = v.to_le_bytes();
+                    out.push(u16::from_le_bytes([b[0], b[1]]));
+                }
+            }
+            Ok(Some(out))
+        }
+        other => Err(ForgeError::runtime(
+            509,
+            format!("expected char[] or null, found {other}"),
+        )),
+    }
+}
+
+/// Dispatches `new string(...)` constructors (`char[]`, `char[], int, int`, `char, int`,
+/// `ReadOnlySpan<char>`).
+#[allow(clippy::too_many_lines)]
+pub(crate) fn dispatch_ctor(
+    ctx: &mut CoreLibContext<'_>,
+    sig: &MethodSig,
+    args: &[CoreValue],
+) -> Result<CoreLibOutcome> {
+    let roots = collect_roots(None, args);
+    match sig.params.as_slice() {
+        [ElementType::SzArray(inner)] if **inner == ElementType::Char => {
+            let text = match extract_utf16_array(ctx, require_arg(args, 0)?)? {
+                None => String::new(),
+                Some(units) => String::from_utf16_lossy(&units),
+            };
+            ctx.maybe_gc(&roots)?;
+            let s_ref = ctx.heap.alloc_string(text)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(s_ref))))
+        }
+        [
+            ElementType::SzArray(inner),
+            ElementType::I4,
+            ElementType::I4,
+        ] if **inner == ElementType::Char => {
+            let Some(units) = extract_utf16_array(ctx, require_arg(args, 0)?)? else {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentNullException,
+                ));
+            };
+            let start = require_arg(args, 1)?.expect_i32("String..ctor(char[], int, int)")?;
+            let length = require_arg(args, 2)?.expect_i32("String..ctor(char[], int, int)")?;
+            let (Ok(s), Ok(l)) = (usize::try_from(start), usize::try_from(length)) else {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentOutOfRangeException,
+                ));
+            };
+            let Some(end) = s.checked_add(l) else {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentOutOfRangeException,
+                ));
+            };
+            let Some(slice) = units.get(s..end) else {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentOutOfRangeException,
+                ));
+            };
+            let text = String::from_utf16_lossy(slice);
+            ctx.maybe_gc(&roots)?;
+            let s_ref = ctx.heap.alloc_string(text)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(s_ref))))
+        }
+        [ElementType::Char, ElementType::I4] => {
+            let ch_raw = require_arg(args, 0)?.expect_i32("String..ctor(char, int)")?;
+            let count = require_arg(args, 1)?.expect_i32("String..ctor(char, int)")?;
+            let Ok(n) = usize::try_from(count) else {
+                return Ok(CoreLibOutcome::throw(
+                    BuiltInExceptionKind::ArgumentOutOfRangeException,
+                ));
+            };
+            let max_temp = ctx.host.resource_limits().max_temp_alloc_bytes;
+            if n.saturating_mul(2) > max_temp {
+                return Err(ForgeError::runtime(
+                    503,
+                    format!("String..ctor(char, {n}) exceeds max_temp_alloc_bytes ({max_temp})"),
+                ));
+            }
+            let b = ch_raw.to_le_bytes();
+            let unit = u16::from_le_bytes([b[0], b[1]]);
+            let mut units = Vec::new();
+            units.try_reserve_exact(n).map_err(|_| {
+                ForgeError::runtime(503, format!("String..ctor(char, {n}) reservation failed"))
+            })?;
+            units.resize(n, unit);
+            let text = String::from_utf16_lossy(&units);
+            ctx.maybe_gc(&roots)?;
+            let s_ref = ctx.heap.alloc_string(text)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(s_ref))))
+        }
+        [ElementType::GenericInst { .. }] => {
+            let arg = require_arg(args, 0)?;
+            let resolved = match arg {
+                CoreValue::ByRef(target) => ctx.load_byref(target)?,
+                other => other,
+            };
+            let text = match resolved {
+                CoreValue::Null => String::new(),
+                CoreValue::ObjectRef(span_ref) => {
+                    let (_, _, _, backing, offset, length) = ctx.heap.span_info(span_ref)?;
+                    let elems =
+                        crate::span::snapshot_span_elements(ctx.heap, backing, offset, length)?;
+                    let units: Vec<u16> = elems
+                        .iter()
+                        .map(|mv| match mv {
+                            ManagedValue::I32(x) => {
+                                let b = x.to_le_bytes();
+                                u16::from_le_bytes([b[0], b[1]])
+                            }
+                            _ => 0,
+                        })
+                        .collect();
+                    String::from_utf16_lossy(&units)
+                }
+                other => {
+                    return Err(ForgeError::runtime(
+                        509,
+                        format!("String..ctor(ReadOnlySpan<char>) expected span, found {other}"),
+                    ));
+                }
+            };
+            ctx.maybe_gc(&roots)?;
+            let s_ref = ctx.heap.alloc_string(text)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(s_ref))))
+        }
+        _ => Ok(CoreLibOutcome::NotHandled),
+    }
+}
+
 fn extract_char_array(ctx: &CoreLibContext<'_>, val: CoreValue) -> Result<Option<Vec<char>>> {
     match val {
         CoreValue::Null => Ok(None),
@@ -363,19 +506,24 @@ pub(crate) fn dispatch_instance(
             )))))
         }
         ("ToCharArray", [], _) => {
-            let chars: Vec<ManagedValue> = ctx
-                .heap
-                .get_string(this_ref)?
-                .encode_utf16()
-                .map(|u| ManagedValue::I32(i32::from(u)))
-                .collect();
+            let chars: Vec<u16> = ctx.heap.get_string(this_ref)?.encode_utf16().collect();
             let roots = collect_roots(Some(receiver), args);
             ctx.maybe_gc(&roots)?;
-            let arr_ref = ctx
-                .heap
-                .alloc_array_with_elements(ArrayElementKind::I32, chars)?;
+            let arr_ref = ctx.heap.alloc_array_with_storage(
+                ArrayElementKind::U16,
+                forge_gc::ArrayStorage::U16(chars),
+            )?;
             Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
                 arr_ref,
+            ))))
+        }
+        ("EnumerateRunes", [], _) => {
+            let roots = collect_roots(Some(receiver), args);
+            let enum_ref = crate::base64url_rune::alloc_string_rune_enumerator_for_string(
+                ctx, this_ref, &roots,
+            )?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
+                enum_ref,
             ))))
         }
         ("Contains", [ElementType::String], ElementType::Boolean) => {

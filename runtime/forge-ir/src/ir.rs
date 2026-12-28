@@ -75,20 +75,23 @@ pub enum FastArrayElemKind {
     I64 = 3,
     /// Unsigned 8-bit integer array (`byte[]`, 1-byte elements).
     U8 = 4,
+    /// Unsigned 16-bit integer / UTF-16 code unit array (`char[]` / `ushort[]`, 2-byte elements).
+    U16 = 5,
 }
 
 impl FastArrayElemKind {
-    /// Returns the element byte stride (`1` for `U8`, `4` for `I32`/`F32`, `8` for `I64`/`F64`).
+    /// Returns the element byte stride (`1` for `U8`, `2` for `U16`, `4` for `I32`/`F32`, `8` for `I64`/`F64`).
     pub const fn stride_bytes(self) -> u8 {
         match self {
             Self::U8 => 1,
+            Self::U16 => 2,
             Self::I32 | Self::F32 => 4,
             Self::I64 | Self::F64 => 8,
         }
     }
 
     /// Returns the query code used by the JIT `resolve_array_view` helper for data pointers
-    /// (`0 = I32`, `1 = F32`, `2 = F64`, `6 = I64`, `8 = U8`).
+    /// (`0 = I32`, `1 = F32`, `2 = F64`, `6 = I64`, `8 = U8`, `10 = U16`).
     pub const fn data_ptr_query_code(self) -> u32 {
         match self {
             Self::I32 => 0,
@@ -96,11 +99,12 @@ impl FastArrayElemKind {
             Self::F64 => 2,
             Self::I64 => 6,
             Self::U8 => 8,
+            Self::U16 => 10,
         }
     }
 
     /// Returns the query code used by the JIT `resolve_array_view` helper for lengths
-    /// (`3 = I32`, `4 = F32`, `5 = F64`, `7 = I64`, `9 = U8`).
+    /// (`3 = I32`, `4 = F32`, `5 = F64`, `7 = I64`, `9 = U8`, `11 = U16`).
     pub const fn len_query_code(self) -> u32 {
         match self {
             Self::I32 => 3,
@@ -108,6 +112,7 @@ impl FastArrayElemKind {
             Self::F64 => 5,
             Self::I64 => 7,
             Self::U8 => 9,
+            Self::U16 => 11,
         }
     }
 }
@@ -784,6 +789,13 @@ pub enum IrInst {
         /// Requested element count (`IrType::I32`).
         length: ValueId,
     },
+    /// Allocate a zero-based 1D managed `char[]`/`ushort[]` array in `GcHeap` via the JIT helper.
+    AllocArrayU16 {
+        /// Destination GC-tracked SSA value (`IrType::GC_REF`).
+        dst: ValueId,
+        /// Requested element count (`IrType::I32`).
+        length: ValueId,
+    },
     /// Load the element length of a 1D managed array (`ldlen`); null references fault with
     /// [`crate::JitFaultKind::NullReference`].
     LoadArrayLen {
@@ -883,6 +895,26 @@ pub enum IrInst {
         /// Zero-based element index (`IrType::I32`).
         index: ValueId,
         /// Value to store (`IrType::I32`, low 8 bits written).
+        value: ValueId,
+    },
+    /// Load an unsigned 16-bit integer / UTF-16 code unit element from a 1D `char[]`/`ushort[]`
+    /// array (`ldelem.u2`), zero-extended to `IrType::I32` (`0..=65535`).
+    LoadArrayElemU16 {
+        /// Destination `I32` SSA value (`0..=65535`).
+        dst: ValueId,
+        /// Managed `char[]`/`ushort[]` array reference (`IrType::GC_REF`).
+        array: ValueId,
+        /// Zero-based element index (`IrType::I32`).
+        index: ValueId,
+    },
+    /// Store the low 16 bits of an `IrType::I32` value into a 1D `char[]`/`ushort[]` array
+    /// (`stelem.i2`).
+    StoreArrayElemU16 {
+        /// Managed `char[]`/`ushort[]` array reference (`IrType::GC_REF`).
+        array: ValueId,
+        /// Zero-based element index (`IrType::I32`).
+        index: ValueId,
+        /// Value to store (`IrType::I32`, low 16 bits written).
         value: ValueId,
     },
     /// Non-throwing fast-path helper resolving the contiguous backing buffer pointer
@@ -1070,6 +1102,39 @@ pub enum IrInst {
         /// Zero-based element index (`IrType::I32`).
         index: ValueId,
         /// Value to store (`IrType::I32`, low 8 bits written).
+        value: ValueId,
+        /// `true` when inductive BCE has proven `data_ptr != 0` and `0 <= index < len`.
+        bounds_proven: bool,
+    },
+    /// Inline bounds-checked native `char[]`/`ushort[]` element load
+    /// (`movzx r32, word [data_ptr + index*2]`), producing a zero-extended `IrType::I32`
+    /// (`0..=65535`).
+    FastLoadArrayElemU16 {
+        /// Destination `I32` SSA value (`0..=65535`).
+        dst: ValueId,
+        /// Rooted managed `char[]`/`ushort[]` reference (`IrType::GC_REF`).
+        array: ValueId,
+        /// Hoisted raw data pointer (`IrType::RAW_PTR`).
+        data_ptr: ValueId,
+        /// Hoisted element length (`IrType::I32`).
+        len: ValueId,
+        /// Zero-based element index (`IrType::I32`).
+        index: ValueId,
+        /// `true` when inductive BCE has proven `data_ptr != 0` and `0 <= index < len`.
+        bounds_proven: bool,
+    },
+    /// Inline bounds-checked native `char[]`/`ushort[]` element store
+    /// (`mov word [data_ptr + index*2], r16`), truncating the low 16 bits of `value`.
+    FastStoreArrayElemU16 {
+        /// Rooted managed `char[]`/`ushort[]` reference (`IrType::GC_REF`).
+        array: ValueId,
+        /// Hoisted raw data pointer (`IrType::RAW_PTR`).
+        data_ptr: ValueId,
+        /// Hoisted element length (`IrType::I32`).
+        len: ValueId,
+        /// Zero-based element index (`IrType::I32`).
+        index: ValueId,
+        /// Value to store (`IrType::I32`, low 16 bits written).
         value: ValueId,
         /// `true` when inductive BCE has proven `data_ptr != 0` and `0 <= index < len`.
         bounds_proven: bool,
@@ -1927,6 +1992,7 @@ impl IrFunction {
                     IrInst::AllocArrayI32 { dst, length }
                     | IrInst::AllocArrayI64 { dst, length }
                     | IrInst::AllocArrayU8 { dst, length }
+                    | IrInst::AllocArrayU16 { dst, length }
                     | IrInst::AllocArrayF32 { dst, length }
                     | IrInst::AllocArrayF64 { dst, length } => {
                         check_val(*dst, "alloc_array_dst")?;
@@ -2147,6 +2213,44 @@ impl IrFunction {
                                 701,
                                 format!(
                                     "IR function `{}` StoreArrayElemU8 requires GC_REF array, int index, and int value",
+                                    self.name
+                                ),
+                            ));
+                        }
+                    }
+                    IrInst::LoadArrayElemU16 { dst, array, index } => {
+                        check_val(*dst, "load_array_elem_u16_dst")?;
+                        check_val(*array, "load_array_elem_u16_arr")?;
+                        check_val(*index, "load_array_elem_u16_idx")?;
+                        if !self.value_types[array.0 as usize].is_gc_ref()
+                            || !self.value_types[index.0 as usize].is_int()
+                            || self.value_types[dst.0 as usize] != IrType::I32
+                        {
+                            return Err(ForgeError::runtime(
+                                701,
+                                format!(
+                                    "IR function `{}` LoadArrayElemU16 requires GC_REF array, int index, and i32 dst",
+                                    self.name
+                                ),
+                            ));
+                        }
+                    }
+                    IrInst::StoreArrayElemU16 {
+                        array,
+                        index,
+                        value,
+                    } => {
+                        check_val(*array, "store_array_elem_u16_arr")?;
+                        check_val(*index, "store_array_elem_u16_idx")?;
+                        check_val(*value, "store_array_elem_u16_val")?;
+                        if !self.value_types[array.0 as usize].is_gc_ref()
+                            || !self.value_types[index.0 as usize].is_int()
+                            || !self.value_types[value.0 as usize].is_int()
+                        {
+                            return Err(ForgeError::runtime(
+                                701,
+                                format!(
+                                    "IR function `{}` StoreArrayElemU16 requires GC_REF array, int index, and int value",
                                     self.name
                                 ),
                             ));
@@ -2583,6 +2687,82 @@ impl IrFunction {
                                 *index,
                                 FastArrayElemKind::U8,
                                 "FastStoreArrayElemU8",
+                            )?;
+                        }
+                    }
+                    IrInst::FastLoadArrayElemU16 {
+                        dst,
+                        array,
+                        data_ptr,
+                        len,
+                        index,
+                        bounds_proven,
+                    } => {
+                        check_val(*dst, "fast_load_array_u16_dst")?;
+                        check_val(*array, "fast_load_array_u16_arr")?;
+                        check_val(*data_ptr, "fast_load_array_u16_ptr")?;
+                        check_val(*len, "fast_load_array_u16_len")?;
+                        check_val(*index, "fast_load_array_u16_idx")?;
+                        if !self.value_types[array.0 as usize].is_gc_ref()
+                            || self.value_types[data_ptr.0 as usize] != IrType::RAW_PTR
+                            || !self.value_types[len.0 as usize].is_int()
+                            || !self.value_types[index.0 as usize].is_int()
+                            || self.value_types[dst.0 as usize] != IrType::I32
+                        {
+                            return Err(ForgeError::runtime(
+                                701,
+                                format!(
+                                    "IR function `{}` FastLoadArrayElemU16 requires GC_REF array, RAW_PTR data_ptr, int len/index, and i32 dst",
+                                    self.name
+                                ),
+                            ));
+                        }
+                        if *bounds_proven {
+                            check_bounds_proven(
+                                *array,
+                                *data_ptr,
+                                *len,
+                                *index,
+                                FastArrayElemKind::U16,
+                                "FastLoadArrayElemU16",
+                            )?;
+                        }
+                    }
+                    IrInst::FastStoreArrayElemU16 {
+                        array,
+                        data_ptr,
+                        len,
+                        index,
+                        value,
+                        bounds_proven,
+                    } => {
+                        check_val(*array, "fast_store_array_u16_arr")?;
+                        check_val(*data_ptr, "fast_store_array_u16_ptr")?;
+                        check_val(*len, "fast_store_array_u16_len")?;
+                        check_val(*index, "fast_store_array_u16_idx")?;
+                        check_val(*value, "fast_store_array_u16_val")?;
+                        if !self.value_types[array.0 as usize].is_gc_ref()
+                            || self.value_types[data_ptr.0 as usize] != IrType::RAW_PTR
+                            || !self.value_types[len.0 as usize].is_int()
+                            || !self.value_types[index.0 as usize].is_int()
+                            || !self.value_types[value.0 as usize].is_int()
+                        {
+                            return Err(ForgeError::runtime(
+                                701,
+                                format!(
+                                    "IR function `{}` FastStoreArrayElemU16 requires GC_REF array, RAW_PTR data_ptr, int len/index, and int value",
+                                    self.name
+                                ),
+                            ));
+                        }
+                        if *bounds_proven {
+                            check_bounds_proven(
+                                *array,
+                                *data_ptr,
+                                *len,
+                                *index,
+                                FastArrayElemKind::U16,
+                                "FastStoreArrayElemU16",
                             )?;
                         }
                     }
