@@ -10,6 +10,9 @@
 //!   execution planes ([`ExecutionPlane`]), defining `.NET 10 LTS` compatibility tiers
 //!   ([`CompatibilityLevel`]), describing build/runtime targets ([`PlatformTarget`]),
 //!   and exposing honest workspace metadata ([`WorkspaceInfo`]).
+//! - A fail-closed operating-system CSPRNG entropy provider ([`EntropySource`],
+//!   [`OsEntropySource`], [`fill_os_random_bytes`], and [`os_random_array`]) backed
+//!   by `getrandom` (`ProcessPrng` / `BCryptGenRandom` on Windows x64).
 //!
 //! # Examples
 //!
@@ -49,10 +52,14 @@
 #![deny(missing_docs)]
 
 pub mod contracts;
+pub mod entropy;
 pub mod error;
 
 pub use contracts::{
     CompatibilityLevel, CompatibilityStatus, ExecutionPlane, PlatformTarget, TargetAbi, TargetArch,
     TargetOs, WorkspaceInfo,
+};
+pub use entropy::{
+    ERR_OS_ENTROPY_FAILED, EntropySource, OsEntropySource, fill_os_random_bytes, os_random_array,
 };
 pub use error::{ErrorCode, ErrorDomain, ForgeError, Result};

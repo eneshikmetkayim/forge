@@ -1,6 +1,6 @@
 # FORGE Dependencies Policy & Evaluation Register
 
-> **Last Updated:** 2026-12-27 (Phase 14 — Licensing Hardening & Docs Sync)  
+> **Last Updated:** 2026-12-28 (Security Audit Final Unified Wave — `F-14`/`F-17`/`F-18`/`F-10` Reconciliation)  
 > **Third-Party Notices:** [THIRD_PARTY_NOTICES.txt](../THIRD_PARTY_NOTICES.txt) (`104` resolved third-party crates for `x86_64-pc-windows-msvc`, generated deterministically from `cargo metadata --offline --filter-platform x86_64-pc-windows-msvc --format-version 1`)
 
 ## 1. Dependency Governance Policy
@@ -13,12 +13,13 @@
 
 ## 2. Active Direct Workspace Dependencies (`[workspace.dependencies]`)
 
-All **20** direct external crates declared in root [`Cargo.toml`](../Cargo.toml) are permissively licensed (zero copyleft/GPL/AGPL dependencies) and retain their original upstream licenses independently of FORGE's `PolyForm-Noncommercial-1.0.0` license.
+All **21** direct external crates declared in root [`Cargo.toml`](../Cargo.toml) are permissively licensed (zero copyleft/GPL/AGPL dependencies) and retain their original upstream licenses independently of FORGE's `PolyForm-Noncommercial-1.0.0` license.
 
 | Crate | Declared Spec | Resolved Version (`Cargo.lock`) | License | Consuming Workspace Layer(s) | Purpose |
 |---|---|---|---|---|---|
 | `bytes` | `1.12` | `1.12.2` | `MIT` | `frameworks/forge-http` | Zero-copy byte buffers for Rust-native HTTP/1.1 & HTTP/2 payloads. |
-| `hmac` | `0.13` (`zeroize`) | `0.13.0` | `MIT OR Apache-2.0` | `crates/forge-security` | Audited RustCrypto RFC 4231 HMAC-SHA256 signing & HS256 JWT verification. |
+| `getrandom` | `0.3` | `0.3.4` | `MIT OR Apache-2.0` | `crates/forge-foundation` | Operating-system CSPRNG entropy provider (`ProcessPrng` / `BCryptGenRandom` on Windows x64) with fail-closed error propagation. |
+| `hmac` | `0.13` (`zeroize`) | `0.13.0` | `MIT OR Apache-2.0` | `crates/forge-security` *(dev in `runtime/forge-corelib`)* | Audited RustCrypto RFC 4231 HMAC-SHA256/384/512 signing, HS256 JWT verification, and independent `forge-corelib` cross-check (`F-17`). |
 | `http` | `1.6` | `1.6.0` | `MIT OR Apache-2.0` | `frameworks/forge-http` | Typed HTTP request, response, method, status, and header primitives. |
 | `http-body-util` | `0.1` | `0.1.5` | `MIT` | `frameworks/forge-http` | Composable streaming body utilities for `hyper` `1.x`. |
 | `hyper` | `1.13` (`client`, `server`, `http1`, `http2`) | `1.13.1` | `MIT` | `frameworks/forge-http` | Rust-native HTTP/1.1 and HTTP/2 client/server transport engine. |
@@ -27,7 +28,7 @@ All **20** direct external crates declared in root [`Cargo.toml`](../Cargo.toml)
 | `opentelemetry_sdk` | `0.33` (`trace`, `metrics`, `testing`) | `0.33.1` | `Apache-2.0` | `crates/forge-telemetry` | OpenTelemetry SDK providers, exporters, and deterministic in-memory test pipelines. |
 | `serde` | `1.0` (`derive`) | `1.0.230` | `MIT OR Apache-2.0` | `crates/`, `platforms/`, `runtime/forge-corelib`, `frameworks/`, `desktop/`, `tools/`, `benchmarks/`, `tests/`, `examples/` | Serialization and deserialization of structured diagnostics, contracts, config, and CLI JSON reports. |
 | `serde_json` | `1.0` | `1.0.157` | `MIT OR Apache-2.0` | `crates/` *(dev in `forge-foundation`, `forge-telemetry`)*, `runtime/forge-corelib`, `frameworks/`, `tools/`, `benchmarks/`, `tests/`, `examples/` | JSON codec for CLI `--json` contracts, OpenAPI 3.1.0, config/web endpoints, and `System.Text.Json`. |
-| `sha2` | `0.11` (`zeroize`) | `0.11.3` | `MIT OR Apache-2.0` | `crates/forge-security` | Audited RustCrypto NIST FIPS 180-4 SHA-256 hashing (`forge-pack` `SHA256SUMS.txt` and `forge-security`). |
+| `sha2` | `0.11` (`zeroize`) | `0.11.3` | `MIT OR Apache-2.0` | `crates/forge-security` *(dev in `runtime/forge-corelib`)* | Audited RustCrypto NIST FIPS 180-4 SHA-256/384/512 hashing (`forge-pack` `SHA256SUMS.txt`, `forge-security`, and `forge-corelib` cross-check `F-17`). |
 | `subtle` | `2.6` | `2.6.1` | `BSD-3-Clause` | `crates/forge-security` | Constant-time byte comparison (`ct_eq_bytes`) preventing timing side channels in HMAC/JWT and bundle verification. |
 | `thiserror` | `2.0` | `2.0.24` | `MIT OR Apache-2.0` | `crates/forge-foundation` | Ergonomic `std::error::Error` and `Display` derivations for `ForgeError`. |
 | `tokio` | `1` (`rt-multi-thread`, `macros`, `net`, `sync`, `time`, `signal`) | `1.55.0` | `MIT` | `frameworks/` (`forge-hosting`, `forge-http`, `forge-web`, `forge-resilience`), `examples/` (`native-service`, `native-web`) | Multi-threaded async runtime strictly for the Rust-native application/service plane (never conflated with ForgeCLR). |
@@ -36,7 +37,7 @@ All **20** direct external crates declared in root [`Cargo.toml`](../Cargo.toml)
 | `tracing-subscriber` | `0.3` (`fmt`, `json`, `env-filter`) | `0.3.24` | `MIT` | `crates/forge-logging` *(dev in `forge-http`)* | Formatted/JSON log subscribers and `RUST_LOG`-style env filtering. |
 | `windows` | `0.101` | `0.101.0` | `MIT OR Apache-2.0` | `platforms/forge-win32` *(strictly isolated)* | Official Microsoft Win32, COM, DWM, Direct2D, DirectWrite, UIA, W^X, and SEH projections per ADR-004 & ADR-005. |
 | `windows-core` | `0.101` | `0.101.0` | `MIT OR Apache-2.0` | `platforms/forge-win32` *(strictly isolated)* | Core COM/HRESULT/interface runtime support for `windows-rs` (`0.101.x`). |
-| `zeroize` | `1.9` (`derive`) | `1.9.2` | `Apache-2.0 OR MIT` | `crates/forge-security` | Guaranteed memory zeroization on drop for `SecretString` and `SecretBytes`. |
+| `zeroize` | `1.9` (`derive`) | `1.9.2` | `Apache-2.0 OR MIT` | `crates/forge-security`, `runtime/forge-corelib` | Volatile memory zeroization on drop for `SecretString`/`SecretBytes`, MFA/KDF buffers, and `forge-corelib` HMAC/PBKDF2/HKDF/CSPRNG staging buffers (`F-18`). |
 
 ## 3. Complete Transitive Third-Party Inventory & External Reference Tooling
 

@@ -41,8 +41,8 @@ mod heap;
 mod types;
 
 pub use heap::{
-    DEFAULT_COLLECTION_THRESHOLD, DEFAULT_MAX_HEAP_OBJECTS, GcCycleReport, GcHeap, GcPolicy,
-    GcStats,
+    DEFAULT_COLLECTION_THRESHOLD, DEFAULT_MAX_HEAP_BYTES, DEFAULT_MAX_HEAP_OBJECTS, GcCycleReport,
+    GcHeap, GcPolicy, GcStats,
 };
 pub use types::{
     ArrayElementKind, ArrayStorage, CompressionModeKind, CompressionStreamKind, EncodingKind,

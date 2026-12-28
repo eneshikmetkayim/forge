@@ -646,38 +646,40 @@ impl TypeId {
     pub const BLOCKING_COLLECTION_CONSUMING_ENUMERATOR: Self = Self(317);
     /// Built-in runtime type identifier for `System.Text.CompositeFormat`.
     pub const COMPOSITE_FORMAT: Self = Self(318);
+    /// Built-in runtime type identifier for `System.OutOfMemoryException`.
+    pub const OUT_OF_MEMORY_EXCEPTION: Self = Self(319);
     /// Built-in runtime type identifier for `System.Diagnostics.Metrics.Meter`.
-    pub const METER: Self = Self(319);
+    pub const METER: Self = Self(320);
     /// Built-in runtime type identifier for `System.Diagnostics.Metrics.Instrument`.
-    pub const INSTRUMENT: Self = Self(320);
+    pub const INSTRUMENT: Self = Self(321);
     /// Built-in runtime type identifier for open generic `System.Diagnostics.Metrics.Instrument<T>`.
-    pub const INSTRUMENT_OF_T: Self = Self(321);
+    pub const INSTRUMENT_OF_T: Self = Self(322);
     /// Built-in runtime type identifier for open generic `System.Diagnostics.Metrics.Counter<T>`.
-    pub const COUNTER_OF_T: Self = Self(322);
+    pub const COUNTER_OF_T: Self = Self(323);
     /// Built-in runtime type identifier for open generic `System.Diagnostics.Metrics.UpDownCounter<T>`.
-    pub const UP_DOWN_COUNTER_OF_T: Self = Self(323);
+    pub const UP_DOWN_COUNTER_OF_T: Self = Self(324);
     /// Built-in runtime type identifier for open generic `System.Diagnostics.Metrics.Histogram<T>`.
-    pub const HISTOGRAM_OF_T: Self = Self(324);
+    pub const HISTOGRAM_OF_T: Self = Self(325);
     /// Built-in runtime type identifier for `System.Diagnostics.Metrics.MeterListener`.
-    pub const METER_LISTENER: Self = Self(325);
+    pub const METER_LISTENER: Self = Self(326);
     /// Built-in runtime type identifier for open generic `System.Diagnostics.Metrics.MeasurementCallback<T>`.
-    pub const MEASUREMENT_CALLBACK: Self = Self(326);
+    pub const MEASUREMENT_CALLBACK: Self = Self(327);
     /// Built-in runtime type identifier for `System.TimeProvider`.
-    pub const TIME_PROVIDER: Self = Self(327);
+    pub const TIME_PROVIDER: Self = Self(328);
     /// Built-in runtime type identifier for static class `System.Net.Http.Json.HttpClientJsonExtensions`.
-    pub const HTTP_CLIENT_JSON_EXTENSIONS: Self = Self(328);
+    pub const HTTP_CLIENT_JSON_EXTENSIONS: Self = Self(329);
     /// Built-in runtime type identifier for static class `System.Net.Http.Json.HttpContentJsonExtensions`.
-    pub const HTTP_CONTENT_JSON_EXTENSIONS: Self = Self(329);
+    pub const HTTP_CONTENT_JSON_EXTENSIONS: Self = Self(330);
     /// Built-in runtime type identifier for `System.Net.Http.Json.JsonContent`.
-    pub const JSON_CONTENT: Self = Self(330);
+    pub const JSON_CONTENT: Self = Self(331);
     /// Built-in runtime type identifier for `System.Net.Http.Headers.HttpContentHeaders`.
-    pub const HTTP_CONTENT_HEADERS: Self = Self(331);
+    pub const HTTP_CONTENT_HEADERS: Self = Self(332);
     /// Built-in runtime type identifier for `System.Net.Http.Headers.MediaTypeHeaderValue`.
-    pub const MEDIA_TYPE_HEADER_VALUE: Self = Self(332);
+    pub const MEDIA_TYPE_HEADER_VALUE: Self = Self(333);
     /// Built-in runtime type identifier for `System.Net.Http.StringContent`.
-    pub const STRING_CONTENT: Self = Self(333);
+    pub const STRING_CONTENT: Self = Self(334);
     /// First runtime type identifier allocated for user-defined assembly `TypeDef` rows.
-    pub const FIRST_USER_TYPE_ID: u32 = 334;
+    pub const FIRST_USER_TYPE_ID: u32 = 335;
 
     /// Constructs a [`TypeId`] from a raw non-zero numeric identifier.
     pub const fn from_raw(raw: u32) -> Self {
@@ -1829,6 +1831,30 @@ pub enum ArrayStorage {
     Generic(Vec<ManagedValue>),
 }
 
+impl ArrayElementKind {
+    /// Returns the per-element storage size in bytes for this array element kind.
+    pub const fn element_byte_size(self) -> usize {
+        match self {
+            Self::U8 => 1,
+            Self::I32 | Self::F32 => 4,
+            Self::I64 | Self::F64 => 8,
+            Self::Bool | Self::String | Self::Object(_) => size_of::<ManagedValue>(),
+        }
+    }
+}
+
+fn try_alloc_default_vec<T: Clone>(val: T, len: usize) -> forge_foundation::Result<Vec<T>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(len).map_err(|_| {
+        forge_foundation::ForgeError::runtime(
+            503,
+            format!("managed array allocation failed to reserve {len} elements"),
+        )
+    })?;
+    v.resize(len, val);
+    Ok(v)
+}
+
 impl ArrayStorage {
     /// Creates zero/default-initialized storage for `element_kind` and `length`.
     pub fn with_default(element_kind: ArrayElementKind, length: usize) -> Self {
@@ -1841,6 +1867,41 @@ impl ArrayStorage {
             ArrayElementKind::Bool | ArrayElementKind::String | ArrayElementKind::Object(_) => {
                 Self::Generic(vec![element_kind.default_value(); length])
             }
+        }
+    }
+
+    /// Fallibly creates zero/default-initialized storage for `element_kind` and `length`
+    /// using [`Vec::try_reserve_exact`] so oversized allocations return a structured runtime
+    /// error instead of aborting the host process.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`forge_foundation::ForgeError`] if the underlying buffer reservation fails.
+    pub fn try_with_default(
+        element_kind: ArrayElementKind,
+        length: usize,
+    ) -> forge_foundation::Result<Self> {
+        match element_kind {
+            ArrayElementKind::U8 => Ok(Self::U8(try_alloc_default_vec(0u8, length)?)),
+            ArrayElementKind::I32 => Ok(Self::I32(try_alloc_default_vec(0i32, length)?)),
+            ArrayElementKind::I64 => Ok(Self::I64(try_alloc_default_vec(0i64, length)?)),
+            ArrayElementKind::F32 => Ok(Self::F32(try_alloc_default_vec(0u32, length)?)),
+            ArrayElementKind::F64 => Ok(Self::F64(try_alloc_default_vec(0u64, length)?)),
+            ArrayElementKind::Bool | ArrayElementKind::String | ArrayElementKind::Object(_) => Ok(
+                Self::Generic(try_alloc_default_vec(element_kind.default_value(), length)?),
+            ),
+        }
+    }
+
+    /// Returns the storage size in bytes of the element payload buffer.
+    pub const fn byte_len(&self) -> usize {
+        match self {
+            Self::U8(v) => v.len(),
+            Self::I32(v) => v.len().saturating_mul(4),
+            Self::I64(v) => v.len().saturating_mul(8),
+            Self::F32(v) => v.len().saturating_mul(4),
+            Self::F64(v) => v.len().saturating_mul(8),
+            Self::Generic(v) => v.len().saturating_mul(size_of::<ManagedValue>()),
         }
     }
 
@@ -3649,5 +3710,150 @@ impl HeapObject {
             Self::Meter { .. } => TypeId::METER,
             Self::MeterListener { .. } => TypeId::METER_LISTENER,
         }
+    }
+
+    /// Fixed per-object slot/header accounting overhead in bytes.
+    pub const OBJECT_HEADER_BYTES: usize = 64;
+
+    /// Returns the estimated live managed heap footprint of this object in bytes, including
+    /// [`Self::OBJECT_HEADER_BYTES`] plus dynamic payload buffers (arrays, strings, fields,
+    /// collections, streams, DOM arenas, and archives).
+    #[allow(clippy::too_many_lines)]
+    pub fn estimated_bytes(&self) -> usize {
+        let mv_size = size_of::<ManagedValue>();
+        let extra = match self {
+            Self::String(s) => s.len(),
+            Self::Instance { fields, .. } => fields.len().saturating_mul(mv_size),
+            Self::Array { elements, .. } => elements.byte_len(),
+            Self::StringBuilder { buffer } | Self::InterpolatedStringHandler { buffer } => {
+                buffer.len()
+            }
+            Self::List { items, .. }
+            | Self::HashSet { items, .. }
+            | Self::Stack { items, .. }
+            | Self::ImmutableArrayBuilder { items, .. }
+            | Self::ImmutableList { items, .. }
+            | Self::ImmutableListBuilder { items, .. }
+            | Self::SortedSet { items, .. }
+            | Self::FrozenSet { items, .. }
+            | Self::ConcurrentBag { items, .. } => items.len().saturating_mul(mv_size),
+            Self::Queue { items, .. }
+            | Self::ConcurrentQueue { items, .. }
+            | Self::BlockingCollection { items, .. } => items.len().saturating_mul(mv_size),
+            Self::Dictionary { entries, .. }
+            | Self::ImmutableDictionary { entries, .. }
+            | Self::ImmutableDictionaryBuilder { entries, .. }
+            | Self::SortedDictionary { entries, .. }
+            | Self::OrderedDictionary { entries, .. }
+            | Self::FrozenDictionary { entries, .. } => {
+                entries.len().saturating_mul(mv_size.saturating_mul(2))
+            }
+            Self::ConcurrentDictionary { entries, .. } => entries
+                .len()
+                .saturating_mul(mv_size.saturating_mul(2).saturating_add(8)),
+            Self::PriorityQueue { nodes, .. } => {
+                nodes.len().saturating_mul(mv_size.saturating_mul(2))
+            }
+            Self::Channel { buffer, .. } => buffer.len().saturating_mul(mv_size),
+            Self::MemoryStream { buffer, .. }
+            | Self::StreamWriter { buffer, .. }
+            | Self::StreamReader { buffer, .. }
+            | Self::Utf8JsonWriter { buffer, .. }
+            | Self::ZipEntryStream { buffer, .. } => buffer.len(),
+            Self::CompressionStream {
+                write_buffer,
+                decoded_buffer,
+                ..
+            } => write_buffer
+                .len()
+                .saturating_add(decoded_buffer.as_ref().map_or(0, Vec::len)),
+            Self::BigInteger { limbs, .. } => limbs.len().saturating_mul(4),
+            Self::JsonDocument { nodes, .. } => {
+                nodes.len().saturating_mul(size_of::<JsonDomNode>())
+            }
+            Self::HttpResponseMessage {
+                body, content_type, ..
+            } => body
+                .len()
+                .saturating_add(content_type.as_ref().map_or(0, String::len)),
+            Self::HttpContent { body, .. } => body.len(),
+            Self::MediaTypeHeaderValue {
+                media_type,
+                char_set,
+            } => media_type
+                .len()
+                .saturating_add(char_set.as_ref().map_or(0, String::len)),
+            Self::Meter {
+                name,
+                version,
+                instruments,
+                ..
+            } => name
+                .len()
+                .saturating_add(version.as_ref().map_or(0, String::len))
+                .saturating_add(instruments.len().saturating_mul(size_of::<GcRef>())),
+            Self::MetricInstrument {
+                name,
+                unit,
+                description,
+                subscriptions,
+                ..
+            } => name
+                .len()
+                .saturating_add(unit.as_ref().map_or(0, String::len))
+                .saturating_add(description.as_ref().map_or(0, String::len))
+                .saturating_add(
+                    subscriptions
+                        .len()
+                        .saturating_mul(size_of::<(GcRef, Option<GcRef>)>()),
+                ),
+            Self::MeterListener {
+                callbacks,
+                enabled_instruments,
+                ..
+            } => callbacks
+                .len()
+                .saturating_mul(size_of::<(MetricValueKind, GcRef)>())
+                .saturating_add(
+                    enabled_instruments
+                        .len()
+                        .saturating_mul(size_of::<(GcRef, Option<GcRef>)>()),
+                ),
+            Self::HmacSha256 { key, .. }
+            | Self::HmacSha384 { key, .. }
+            | Self::HmacSha512 { key, .. } => key.len(),
+            Self::ZipArchive { entries, .. } => entries.len().saturating_mul(size_of::<GcRef>()),
+            Self::ZipArchiveEntry {
+                full_name,
+                compressed_data,
+                ..
+            } => full_name.len().saturating_add(compressed_data.len()),
+            Self::Regex { pattern, .. } => pattern.len(),
+            Self::RegexMatch { input, pattern, .. } => input.len().saturating_add(pattern.len()),
+            Self::RegexGroup { value, .. } => value.len(),
+            Self::Uri {
+                original_string,
+                absolute_uri,
+                display_string,
+                ..
+            } => original_string
+                .len()
+                .saturating_add(absolute_uri.len())
+                .saturating_add(display_string.len()),
+            Self::RuntimeType { full_name, .. } => full_name.len(),
+            Self::MethodInfo { name, .. }
+            | Self::FieldInfo { name, .. }
+            | Self::PropertyInfo { name, .. }
+            | Self::ConstructorInfo { name, .. }
+            | Self::RuntimeAssembly { name, .. }
+            | Self::AssemblyName { name } => name.len(),
+            Self::ArrayPool { buckets, .. } => buckets
+                .iter()
+                .map(|b| b.len().saturating_mul(size_of::<GcRef>()))
+                .fold(0usize, usize::saturating_add),
+            Self::CompositeFormat { format, .. } => format.len(),
+            _ => 0,
+        };
+        Self::OBJECT_HEADER_BYTES.saturating_add(extra)
     }
 }
