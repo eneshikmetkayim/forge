@@ -43,6 +43,15 @@
 //!   and [`SelectBuilder`]/[`QueryPlan`] relational queries (`WHERE`, `INNER JOIN`/
 //!   `LEFT JOIN`, `GROUP BY`, aggregates, `HAVING`, `ORDER BY`, `LIMIT`/`OFFSET`).
 //!
+//! - **PostgreSQL Wire Protocol v3.0 Client & Connection Pool:** [`pgwire`]
+//!   provides a 100% pure-safe PostgreSQL v3.0 TCP client ([`PgConnection`],
+//!   [`PgClientConfig`], [`PgTx`], [`PgPool`], [`PooledPgConnection`]) with
+//!   RFC 5802 / RFC 7677 `SCRAM-SHA-256` authentication backed by OS CSPRNG
+//!   nonces, legacy `MD5` & opt-in cleartext auth, Extended Query parameterized
+//!   execution (`Parse`/`Bind`/`Describe`/`Execute`/`Sync`), structured
+//!   `ErrorResponse` SQLSTATE parsing, pre-allocation frame size enforcement,
+//!   and bounded `Mutex` + `Condvar` connection pooling.
+//!
 //! # Examples
 //!
 //! ```
@@ -78,6 +87,7 @@ pub mod identifier;
 pub mod index;
 pub mod migration;
 pub mod pagination;
+pub mod pgwire;
 pub mod query;
 pub mod store;
 pub mod wal;
@@ -111,6 +121,16 @@ pub use migration::{
 };
 pub use pagination::{
     DEFAULT_MAX_PAGE_SIZE, KeysetCursor, PageRequest, PageResponse, paginate_rows,
+};
+pub use pgwire::{
+    BackendMessage, DEFAULT_MAX_FRAME_BYTES, DEFAULT_PG_APPLICATION_NAME,
+    DEFAULT_PG_CONNECT_TIMEOUT, DEFAULT_PG_IO_TIMEOUT, DEFAULT_PG_POOL_ACQUIRE_TIMEOUT,
+    DEFAULT_PG_POOL_MAX_CONNECTIONS, DEFAULT_PG_PORT, FrontendMessage, MAX_SCRAM_ITERATIONS,
+    MIN_PG_FRAME_BYTES, OID_BOOL, OID_BPCHAR, OID_BYTEA, OID_FLOAT4, OID_FLOAT8, OID_INT2,
+    OID_INT4, OID_INT8, OID_TEXT, OID_VARCHAR, PG_PROTOCOL_VERSION_3_0, PgClientConfig,
+    PgColumnDescription, PgConnection, PgErrorDetails, PgFieldFormat, PgPool, PgPoolConfig,
+    PgPoolStats, PgQueryResult, PgRow, PgTargetKind, PgTransactionStatus, PgTx, PooledPgConnection,
+    SCRAM_CLIENT_NONCE_BYTES, SCRAM_SHA_256_MECHANISM, ScramClient,
 };
 pub use query::{
     AggregateFunction, BuiltQuery, ColumnRef, ComparisonOp, DeleteBuilder, HavingClause,
@@ -181,3 +201,21 @@ pub const ERR_DATA_INDEX_NOT_FOUND: ErrorCode = ErrorCode::new(ErrorDomain::Foun
 
 /// Error code when rolling back to or releasing a transaction savepoint that does not exist.
 pub const ERR_DATA_SAVEPOINT_NOT_FOUND: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 1117);
+
+/// Error code for a PostgreSQL TCP connection, socket I/O, or closed-session failure.
+pub const ERR_DATA_PG_CONNECTION: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 1118);
+
+/// Error code for a PostgreSQL authentication failure (`SCRAM-SHA-256`, `MD5`, or cleartext policy rejection).
+pub const ERR_DATA_PG_AUTH: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 1119);
+
+/// Error code for a PostgreSQL Wire Protocol v3.0 framing, codec, or state-machine violation.
+pub const ERR_DATA_PG_PROTOCOL: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 1120);
+
+/// Error code when an incoming PostgreSQL backend wire frame exceeds `max_frame_bytes` (rejected before allocation).
+pub const ERR_DATA_PG_FRAME_TOO_LARGE: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 1121);
+
+/// Error code for a structured PostgreSQL `ErrorResponse` returned by the database server.
+pub const ERR_DATA_PG_SERVER_ERROR: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 1122);
+
+/// Error code when acquiring a connection from a saturated [`PgPool`] exceeds `acquire_timeout`.
+pub const ERR_DATA_PG_POOL_TIMEOUT: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 1123);
