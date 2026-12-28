@@ -64,6 +64,7 @@ pub mod health;
 pub mod observability;
 pub mod request_id;
 pub mod router;
+pub mod security_headers;
 pub mod static_files;
 pub mod validation;
 pub mod ws_route;
@@ -108,6 +109,11 @@ pub use request_id::{
     sanitize_request_id,
 };
 pub use router::{BoxHandler, Router, WebFuture};
+pub use security_headers::{
+    DEFAULT_HSTS_MAX_AGE_SECS, DEFAULT_REFERRER_POLICY, FrameOptions, HstsConfig,
+    HttpsRedirectStatus, SecurityHeadersConfig, SecurityHeadersMiddleware, SecurityHeadersService,
+    validate_redirect_host,
+};
 pub use static_files::{
     StaticFilesConfig, StaticFilesMiddleware, StaticFilesService, detect_mime_type,
     resolve_safe_static_path, serve_static_file,
@@ -135,3 +141,6 @@ pub const ERR_WEB_PATH_TRAVERSAL: ErrorCode = ErrorCode::new(ErrorDomain::Founda
 pub const ERR_WEB_STATIC_IO: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 706);
 /// Error code for malformed or checksum-invalid HTTP compression payloads.
 pub const ERR_WEB_COMPRESSION: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 707);
+/// Error code for invalid [`SecurityHeadersConfig`] header values or host allowlists.
+pub const ERR_WEB_INVALID_SECURITY_HEADERS: ErrorCode =
+    ErrorCode::new(ErrorDomain::Foundation, 708);

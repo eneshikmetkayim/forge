@@ -4,6 +4,10 @@ use std::collections::VecDeque;
 use std::path::{Component, Path, PathBuf};
 
 use forge_foundation::{ErrorCode, ErrorDomain, ForgeError, Result};
+use forge_win32::{
+    Win32FileDialogKind, Win32FileDialogResult, Win32FileDialogSpec, Win32FileFilter,
+    probe_com_file_dialog_available, show_open_dialog, show_save_dialog,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::paths::validate_windows_segment;
@@ -298,6 +302,87 @@ pub trait FileDialogService {
     /// Returns a structured [`ForgeError`] in [`ErrorDomain::Platform`] if `spec` is
     /// invalid or the underlying dialog provider fails.
     fn show(&mut self, spec: &FileDialogSpec) -> Result<FileDialogResult>;
+}
+
+/// Probes whether real Windows COM `IFileOpenDialog` and `IFileSaveDialog` can be
+/// instantiated and configured cleanly on this host **without** displaying any modal UI.
+///
+/// Safe and non-blocking on headless Windows CI runners.
+///
+/// # Errors
+///
+/// Returns a [`ForgeError`] in [`ErrorDomain::Platform`] if COM initialization,
+/// `CoCreateInstance`, or dialog option/filter configuration fails.
+pub fn probe_native_dialogs_available() -> Result<bool> {
+    probe_com_file_dialog_available()
+}
+
+/// Production Windows 11 [`FileDialogService`] backed by COM `IFileOpenDialog` and
+/// `IFileSaveDialog` in `forge-win32`.
+///
+/// Always validates incoming [`FileDialogSpec`] values before invoking COM.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Win32FileDialogBackend;
+
+impl Win32FileDialogBackend {
+    /// Creates a new [`Win32FileDialogBackend`].
+    pub const fn new() -> Self {
+        Self
+    }
+
+    /// Probes real Windows COM `IFileOpenDialog` and `IFileSaveDialog` availability without
+    /// opening a modal dialog window.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] in [`ErrorDomain::Platform`] if COM dialog creation or
+    /// configuration fails.
+    pub fn probe_available(&self) -> Result<bool> {
+        probe_native_dialogs_available()
+    }
+}
+
+impl FileDialogService for Win32FileDialogBackend {
+    fn show(&mut self, spec: &FileDialogSpec) -> Result<FileDialogResult> {
+        spec.validate()?;
+        let win32_spec = to_win32_spec(spec);
+        let outcome = match spec.kind {
+            FileDialogKind::SaveFile => show_save_dialog(&win32_spec)?,
+            FileDialogKind::OpenFile
+            | FileDialogKind::OpenMultipleFiles
+            | FileDialogKind::PickFolder => show_open_dialog(&win32_spec)?,
+        };
+        Ok(from_win32_result(outcome))
+    }
+}
+
+fn to_win32_spec(spec: &FileDialogSpec) -> Win32FileDialogSpec {
+    let kind = match spec.kind {
+        FileDialogKind::OpenFile => Win32FileDialogKind::OpenFile,
+        FileDialogKind::OpenMultipleFiles => Win32FileDialogKind::OpenMultipleFiles,
+        FileDialogKind::SaveFile => Win32FileDialogKind::SaveFile,
+        FileDialogKind::PickFolder => Win32FileDialogKind::PickFolder,
+    };
+    let filters = spec
+        .filters
+        .iter()
+        .map(|f| Win32FileFilter::new(f.label(), f.win32_spec_pattern()))
+        .collect();
+    Win32FileDialogSpec {
+        kind,
+        title: spec.title.clone(),
+        default_directory: spec.default_directory.clone(),
+        default_file_name: spec.default_file_name.clone(),
+        filters,
+    }
+}
+
+fn from_win32_result(result: Win32FileDialogResult) -> FileDialogResult {
+    match result {
+        Win32FileDialogResult::Cancelled => FileDialogResult::Cancelled,
+        Win32FileDialogResult::Selected(path) => FileDialogResult::Selected(path),
+        Win32FileDialogResult::SelectedMultiple(paths) => FileDialogResult::SelectedMultiple(paths),
+    }
 }
 
 /// Deterministic in-memory [`FileDialogService`] for headless automated testing.

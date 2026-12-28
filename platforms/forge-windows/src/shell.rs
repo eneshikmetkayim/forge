@@ -4,7 +4,13 @@
 use std::collections::HashSet;
 
 use forge_foundation::{ErrorCode, ErrorDomain, ForgeError, Result};
+use forge_win32::{
+    DEFAULT_TRAY_CALLBACK_MESSAGE, TRAY_TOOLTIP_BUF_LEN, Win32TrayIcon, decode_utf16_fixed,
+    encode_utf16_fixed,
+};
 use serde::{Deserialize, Serialize};
+
+use crate::window::AppWindow;
 
 /// Platform error code for invalid system tray or toast notification specifications.
 pub const PLATFORM_CODE_SHELL: u16 = 100;
@@ -181,6 +187,130 @@ impl TrayIconSpec {
         }
         Ok(())
     }
+
+    /// Validates this [`TrayIconSpec`] and converts it into a deterministic Win32
+    /// `NOTIFYICONDATAW`-compatible mapping ([`TrayWin32Mapping`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns a structured [`ForgeError`] in [`ErrorDomain::Platform`] with
+    /// [`PLATFORM_CODE_SHELL`] if this specification fails [`Self::validate`].
+    pub fn to_win32_mapping(&self) -> Result<TrayWin32Mapping> {
+        self.validate()?;
+        Ok(TrayWin32Mapping {
+            numeric_id: stable_tray_numeric_id(&self.id),
+            callback_message: DEFAULT_TRAY_CALLBACK_MESSAGE,
+            tooltip_utf16: encode_utf16_fixed::<TRAY_TOOLTIP_BUF_LEN>(&self.tooltip),
+        })
+    }
+}
+
+/// Validated, pure-safe Win32 `NOTIFYICONDATAW` payload derived from a [`TrayIconSpec`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrayWin32Mapping {
+    /// Deterministic non-zero 32-bit tray icon identifier (`NOTIFYICONDATAW::uID`).
+    pub numeric_id: u32,
+    /// Custom Win32 callback message ID (`NOTIFYICONDATAW::uCallbackMessage`).
+    pub callback_message: u32,
+    /// NUL-terminated fixed-capacity UTF-16 hover tooltip buffer (`NOTIFYICONDATAW::szTip`).
+    pub tooltip_utf16: [u16; TRAY_TOOLTIP_BUF_LEN],
+}
+
+impl TrayWin32Mapping {
+    /// Decodes [`Self::tooltip_utf16`] back to a UTF-8 `String` for verification/logging.
+    pub fn decoded_tooltip(&self) -> String {
+        decode_utf16_fixed(&self.tooltip_utf16)
+    }
+}
+
+/// Safe `#![forbid(unsafe_code)]` RAII handle driving a real Windows 11 system tray icon
+/// (`Shell_NotifyIconW`) from a validated [`TrayIconSpec`] attached to an [`AppWindow`].
+#[derive(Debug)]
+pub struct Win32TrayIconHandle {
+    spec: TrayIconSpec,
+    inner: Win32TrayIcon,
+}
+
+impl Win32TrayIconHandle {
+    /// Validates `spec` and registers a real Windows 11 notification-area tray icon bound
+    /// to `window`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `spec` fails validation or `Shell_NotifyIconW(NIM_ADD, ...)`
+    /// fails.
+    pub fn attach(window: &AppWindow, spec: TrayIconSpec) -> Result<Self> {
+        let mapping = spec.to_win32_mapping()?;
+        let inner = Win32TrayIcon::add_for_window(
+            window.raw_win32_window(),
+            mapping.numeric_id,
+            mapping.callback_message,
+            &spec.tooltip,
+        )?;
+        Ok(Self { spec, inner })
+    }
+
+    /// Returns the most recently applied [`TrayIconSpec`].
+    pub const fn spec(&self) -> &TrayIconSpec {
+        &self.spec
+    }
+
+    /// Returns the Win32 numeric icon identifier (`uID`).
+    pub const fn numeric_id(&self) -> u32 {
+        self.inner.id()
+    }
+
+    /// Returns `true` while the tray icon remains registered with the Windows shell.
+    pub const fn is_active(&self) -> bool {
+        self.inner.is_active()
+    }
+
+    /// Validates `spec` and updates the live tray icon's hover tooltip via
+    /// `Shell_NotifyIconW(NIM_MODIFY, ...)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `spec` fails validation, the icon was removed, or
+    /// `Shell_NotifyIconW` fails.
+    pub fn update_spec(&mut self, spec: TrayIconSpec) -> Result<()> {
+        spec.validate()?;
+        self.inner.update_tooltip(&spec.tooltip)?;
+        self.spec = spec;
+        Ok(())
+    }
+
+    /// Validates `toast` and displays a Windows shell balloon notification via
+    /// `Shell_NotifyIconW(NIM_MODIFY, NIF_INFO)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `toast` fails validation, the icon was removed, or
+    /// `Shell_NotifyIconW` fails.
+    pub fn show_toast_balloon(&mut self, toast: &ToastNotificationSpec) -> Result<()> {
+        toast.validate()?;
+        self.inner.show_balloon(&toast.title, &toast.body)
+    }
+
+    /// Explicitly removes the tray icon from the Windows shell (`NIM_DELETE`).
+    ///
+    /// Dropping [`Win32TrayIconHandle`] also invokes `NIM_DELETE` automatically if still active.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `Shell_NotifyIconW(NIM_DELETE, ...)` reports a failure.
+    pub fn remove(&mut self) -> Result<()> {
+        self.inner.remove()
+    }
+}
+
+fn stable_tray_numeric_id(id: &str) -> u32 {
+    // Deterministic 32-bit FNV-1a hash; remap 0 to 1 so Win32 tray uID is always non-zero.
+    let mut hash: u32 = 0x811C_9DC5;
+    for byte in id.as_bytes() {
+        hash ^= u32::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    if hash == 0 { 1 } else { hash }
 }
 
 /// Windows 11 Toast notification urgency and presentation scenario (`toast/@scenario`).

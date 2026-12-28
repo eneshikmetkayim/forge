@@ -3,19 +3,26 @@
 //!
 //! Provides:
 //! - Configurable [`HttpClientConfig`] (`timeout_ms`, `max_response_bytes`,
-//!   `default_headers`, optional `base_url`).
+//!   `default_headers`, optional `base_url`, pluggable [`TlsConnector`], and
+//!   [`TlsConfig`]).
 //! - Ergonomic [`HttpClientRequestBuilder`] supporting `GET`, `POST`, `PUT`,
 //!   `DELETE`, and `HEAD`, custom headers, Bearer authentication, JSON/raw
 //!   bodies, and per-request timeouts.
-//! - Strict URL validation (`http://host[:port]/path[?query]`) rejecting
-//!   non-HTTP schemes, missing hosts, invalid ports, userinfo spoofing, and
+//! - Strict URL validation (`http://` and `https://`) rejecting unsupported
+//!   schemes, missing hosts, invalid ports, userinfo spoofing, and
 //!   control-character / CRLF header injection with structured [`ForgeError`]s.
+//! - Fail-closed `https://` transport: never downgrades to plaintext when no
+//!   [`TlsConnector`] is configured ([`ERR_HTTP_TLS_NOT_CONFIGURED`]), validates
+//!   RFC 6066 SNI hostnames, enforces minimum TLS version and peer verification,
+//!   and surfaces negotiated [`TlsSessionInfo`] on [`HttpClientResponse`].
 //! - End-to-end request timeout enforcement via [`tokio::time::timeout`] and
 //!   streaming chunk-by-chunk `max_response_bytes` enforcement to prevent
 //!   unbounded memory allocation.
 
+use core::fmt;
 use core::time::Duration;
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 use bytes::Bytes;
 use forge_foundation::{ForgeError, Result};
@@ -25,14 +32,18 @@ use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::task::JoinHandle;
 
+use crate::tls::{
+    TlsConfig, TlsConnector, TlsSessionInfo, validate_sni_hostname, verify_tls_session,
+};
 use crate::types::{HttpRequest, HttpResponse};
 use crate::{
     ERR_HTTP_BODY_PARSE, ERR_HTTP_CLIENT, ERR_HTTP_CLIENT_INVALID_CONFIG,
     ERR_HTTP_CLIENT_INVALID_URL, ERR_HTTP_CLIENT_RESPONSE_TOO_LARGE, ERR_HTTP_CLIENT_TIMEOUT,
-    ERR_HTTP_INVALID_HEADER,
+    ERR_HTTP_INVALID_HEADER, ERR_HTTP_TLS_NOT_CONFIGURED,
 };
 
 /// Default HTTP client request timeout in milliseconds (30 seconds).
@@ -111,7 +122,7 @@ pub async fn send_http1_request(addr: SocketAddr, request: HttpRequest) -> Resul
 }
 
 /// Configuration for [`ForgeHttpClient`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct HttpClientConfig {
     /// Default per-request timeout in milliseconds (default: `30_000`).
     pub timeout_ms: u64,
@@ -119,19 +130,39 @@ pub struct HttpClientConfig {
     pub max_response_bytes: usize,
     /// Default HTTP headers attached to every outgoing request.
     pub default_headers: Vec<(String, String)>,
-    /// Optional base URL (`http://host[:port][/prefix]`) used to resolve relative request paths.
+    /// Optional base URL (`http://` or `https://`) used to resolve relative request paths.
     pub base_url: Option<String>,
+    /// Optional explicit [`TlsConfig`] applied to `https://` requests (defaults
+    /// to [`TlsConfig::default`] when `None`).
+    pub tls_config: Option<TlsConfig>,
+    tls_connector: Option<Arc<dyn TlsConnector>>,
+}
+
+impl fmt::Debug for HttpClientConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpClientConfig")
+            .field("timeout_ms", &self.timeout_ms)
+            .field("max_response_bytes", &self.max_response_bytes)
+            .field("default_headers", &self.default_headers)
+            .field("base_url", &self.base_url)
+            .field("tls_config", &self.tls_config)
+            .field("tls_connector_configured", &self.tls_connector.is_some())
+            .finish()
+    }
 }
 
 impl HttpClientConfig {
     /// Creates an [`HttpClientConfig`] with production-safe defaults
-    /// (`timeout_ms = 30_000`, `max_response_bytes = 4 MiB`).
+    /// (`timeout_ms = 30_000`, `max_response_bytes = 4 MiB`, no TLS connector
+    /// attached so `https://` fails closed until configured).
     pub const fn new() -> Self {
         Self {
             timeout_ms: DEFAULT_CLIENT_TIMEOUT_MS,
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
             default_headers: Vec::new(),
             base_url: None,
+            tls_config: None,
+            tls_connector: None,
         }
     }
 
@@ -167,11 +198,36 @@ impl HttpClientConfig {
         self
     }
 
-    /// Sets the base URL (`http://host[:port][/prefix]`) used to resolve relative paths.
+    /// Sets the base URL (`http://` or `https://`) used to resolve relative paths.
     #[must_use]
     pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
         self.base_url = Some(base_url.into());
         self
+    }
+
+    /// Configures the pluggable [`TlsConnector`] used for `https://` requests.
+    #[must_use]
+    pub fn with_tls_connector(mut self, connector: Arc<dyn TlsConnector>) -> Self {
+        self.tls_connector = Some(connector);
+        self
+    }
+
+    /// Overrides the [`TlsConfig`] enforced on `https://` handshakes.
+    #[must_use]
+    pub fn with_tls_config(mut self, config: TlsConfig) -> Self {
+        self.tls_config = Some(config);
+        self
+    }
+
+    /// Returns the configured [`TlsConnector`], if any.
+    pub fn tls_connector(&self) -> Option<&Arc<dyn TlsConnector>> {
+        self.tls_connector.as_ref()
+    }
+
+    /// Returns the effective [`TlsConfig`] (falling back to fail-closed
+    /// [`TlsConfig::default`] when none was explicitly set).
+    pub fn effective_tls_config(&self) -> TlsConfig {
+        self.tls_config.clone().unwrap_or_default()
     }
 }
 
@@ -187,6 +243,7 @@ pub struct HttpClientResponse {
     status: StatusCode,
     headers: HeaderMap,
     body: Bytes,
+    tls_session: Option<TlsSessionInfo>,
 }
 
 impl HttpClientResponse {
@@ -219,6 +276,12 @@ impl HttpClientResponse {
     /// Returns the raw response body bytes.
     pub fn body_bytes(&self) -> &[u8] {
         &self.body
+    }
+
+    /// Returns negotiated [`TlsSessionInfo`] metadata when the response was
+    /// served over `https://`, or `None` for plaintext `http://`.
+    pub const fn tls_session(&self) -> Option<&TlsSessionInfo> {
+        self.tls_session.as_ref()
     }
 
     /// Decodes the response body as a UTF-8 [`String`].
@@ -281,6 +344,10 @@ impl ForgeHttpClient {
             ));
         }
 
+        if let Some(ref tls_cfg) = config.tls_config {
+            tls_cfg.validate()?;
+        }
+
         let mut parsed_default_headers = Vec::with_capacity(config.default_headers.len());
         for (name, value) in &config.default_headers {
             parsed_default_headers.push(parse_validated_header(name, value)?);
@@ -317,13 +384,39 @@ impl ForgeHttpClient {
         }
     }
 
-    /// Creates a [`ForgeHttpClient`] configured with a validated `base_url`.
+    /// Creates a [`ForgeHttpClient`] configured with a validated `base_url`
+    /// (`http://` or `https://`).
     ///
     /// # Errors
     ///
-    /// Returns [`ERR_HTTP_CLIENT_INVALID_URL`] if `base_url` is not a valid `http://` URL.
+    /// Returns [`ERR_HTTP_CLIENT_INVALID_URL`] if `base_url` is not a valid
+    /// `http://` or `https://` URL.
     pub fn with_base_url(base_url: impl Into<String>) -> Result<Self> {
         Self::new(HttpClientConfig::new().with_base_url(base_url))
+    }
+
+    /// Attaches a pluggable [`TlsConnector`] for `https://` requests.
+    #[must_use]
+    pub fn with_tls_connector(mut self, connector: Arc<dyn TlsConnector>) -> Self {
+        self.config = self.config.with_tls_connector(connector);
+        self
+    }
+
+    /// Overrides the [`TlsConfig`] enforced on `https://` requests.
+    #[must_use]
+    pub fn with_tls_config(mut self, config: TlsConfig) -> Self {
+        self.config = self.config.with_tls_config(config);
+        self
+    }
+
+    /// Returns `true` if a [`TlsConnector`] is configured on this client.
+    pub fn has_tls_connector(&self) -> bool {
+        self.config.tls_connector().is_some()
+    }
+
+    /// Returns the effective [`TlsConfig`] applied to `https://` requests.
+    pub fn effective_tls_config(&self) -> TlsConfig {
+        self.config.effective_tls_config()
     }
 
     /// Returns the [`HttpClientConfig`] backing this client.
@@ -529,14 +622,20 @@ impl HttpClientRequestBuilder<'_> {
         self
     }
 
-    /// Validates the request, executes it over HTTP/1.1 with strict timeout and
-    /// bounded streaming response limits, and returns [`HttpClientResponse`].
+    /// Validates the request, executes it over HTTP/1.1 (or TLS + HTTP/1.1 for
+    /// `https://`) with strict timeout and bounded streaming response limits,
+    /// and returns [`HttpClientResponse`].
     ///
     /// # Errors
     ///
     /// - [`ERR_HTTP_INVALID_HEADER`] for invalid headers or CRLF injection attempts.
-    /// - [`ERR_HTTP_CLIENT_INVALID_URL`] for malformed or non-`http://` URLs.
-    /// - [`ERR_HTTP_CLIENT_INVALID_CONFIG`] if a zero-duration timeout was supplied.
+    /// - [`ERR_HTTP_CLIENT_INVALID_URL`] for malformed or unsupported URL schemes.
+    /// - [`ERR_HTTP_TLS_NOT_CONFIGURED`] if `https://` is requested without a
+    ///   configured [`TlsConnector`] (fail-closed; never downgrades to plaintext).
+    /// - [`crate::ERR_HTTP_TLS_INVALID_SNI`], [`crate::ERR_HTTP_TLS_VERSION_TOO_LOW`],
+    ///   or [`crate::ERR_HTTP_TLS_HANDSHAKE_FAILED`] if TLS validation or handshake fails.
+    /// - [`ERR_HTTP_CLIENT_INVALID_CONFIG`] if a zero-duration timeout or invalid
+    ///   TLS configuration was supplied.
     /// - [`ERR_HTTP_CLIENT_TIMEOUT`] if the operation exceeds its timeout.
     /// - [`ERR_HTTP_CLIENT_RESPONSE_TOO_LARGE`] if the response body exceeds `max_response_bytes`.
     /// - [`ERR_HTTP_CLIENT`] or [`ERR_HTTP_BODY_PARSE`] for transport/protocol failures.
@@ -561,6 +660,29 @@ impl HttpClientRequestBuilder<'_> {
 
         let parsed_url = self.client.resolve_url(&self.url)?;
 
+        let tls_ctx = if parsed_url.is_tls {
+            let connector = self.client.config.tls_connector().cloned().ok_or_else(|| {
+                ForgeError::new(
+                    ERR_HTTP_TLS_NOT_CONFIGURED,
+                    format!(
+                        "cannot send https:// request to '{}' without a configured TlsConnector",
+                        parsed_url.display_target()
+                    ),
+                )
+                .with_context(parsed_url.display_target())
+            })?;
+            let tls_config = self.client.effective_tls_config();
+            tls_config.validate()?;
+            let server_name = validate_sni_hostname(&parsed_url.host)?;
+            Some(TlsRequestContext {
+                connector,
+                tls_config,
+                server_name,
+            })
+        } else {
+            None
+        };
+
         let mut header_map = HeaderMap::new();
         for (name, value) in &self.client.parsed_default_headers {
             header_map.insert(name.clone(), value.clone());
@@ -581,7 +703,14 @@ impl HttpClientRequestBuilder<'_> {
         let body = self.body;
         let url_context = parsed_url.display_target();
 
-        let fut = execute_http1_request(parsed_url, method, header_map, body, max_response_bytes);
+        let fut = execute_http1_request(
+            parsed_url,
+            method,
+            header_map,
+            body,
+            max_response_bytes,
+            tls_ctx,
+        );
 
         match tokio::time::timeout(effective_timeout, fut).await {
             Ok(result) => result,
@@ -605,12 +734,19 @@ impl Drop for AbortOnDrop {
     }
 }
 
+struct TlsRequestContext {
+    connector: Arc<dyn TlsConnector>,
+    tls_config: TlsConfig,
+    server_name: String,
+}
+
 async fn execute_http1_request(
     parsed_url: ParsedHttpUrl,
     method: Method,
     headers: HeaderMap,
     body: Bytes,
     max_response_bytes: usize,
+    tls_ctx: Option<TlsRequestContext>,
 ) -> Result<HttpClientResponse> {
     let target_label = parsed_url.display_target();
     let stream = TcpStream::connect((parsed_url.host.as_str(), parsed_url.port))
@@ -624,6 +760,53 @@ async fn execute_http1_request(
             .with_source(err)
         })?;
 
+    if let Some(tls) = tls_ctx {
+        let tls_stream = tls
+            .connector
+            .connect(stream, &tls.server_name, &tls.tls_config)
+            .await?;
+        let session_info = tls_stream.session_info().clone();
+        verify_tls_session(&session_info, &tls.tls_config, &tls.server_name)?;
+        execute_http1_over_io(
+            tls_stream,
+            Some(session_info),
+            target_label,
+            parsed_url.path_and_query,
+            method,
+            headers,
+            body,
+            max_response_bytes,
+        )
+        .await
+    } else {
+        execute_http1_over_io(
+            stream,
+            None,
+            target_label,
+            parsed_url.path_and_query,
+            method,
+            headers,
+            body,
+            max_response_bytes,
+        )
+        .await
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_http1_over_io<I>(
+    stream: I,
+    tls_session: Option<TlsSessionInfo>,
+    target_label: String,
+    path_and_query: Uri,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+    max_response_bytes: usize,
+) -> Result<HttpClientResponse>
+where
+    I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let io = TokioIo::new(stream);
     let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
         .await
@@ -640,9 +823,7 @@ async fn execute_http1_request(
     }));
 
     let is_head = method == Method::HEAD;
-    let mut builder = hyper::Request::builder()
-        .method(method)
-        .uri(parsed_url.path_and_query);
+    let mut builder = hyper::Request::builder().method(method).uri(path_and_query);
     if let Some(req_headers) = builder.headers_mut() {
         *req_headers = headers;
     }
@@ -709,11 +890,13 @@ async fn execute_http1_request(
         status: parts.status,
         headers: parts.headers,
         body: Bytes::from(body_buf),
+        tls_session,
     })
 }
 
 #[derive(Debug, Clone)]
 struct ParsedHttpUrl {
+    is_tls: bool,
     host: String,
     port: u16,
     is_ipv6: bool,
@@ -764,18 +947,24 @@ fn parse_http_url(raw: &str) -> Result<ParsedHttpUrl> {
     let Some((scheme, rest)) = raw.split_once("://") else {
         return Err(ForgeError::new(
             ERR_HTTP_CLIENT_INVALID_URL,
-            format!("invalid URL '{raw}': missing 'http://' scheme"),
+            format!("invalid URL '{raw}': missing 'http://' or 'https://' scheme"),
         )
         .with_context(raw));
     };
 
-    if !scheme.eq_ignore_ascii_case("http") {
+    let (is_tls, default_port) = if scheme.eq_ignore_ascii_case("http") {
+        (false, 80_u16)
+    } else if scheme.eq_ignore_ascii_case("https") {
+        (true, 443_u16)
+    } else {
         return Err(ForgeError::new(
             ERR_HTTP_CLIENT_INVALID_URL,
-            format!("unsupported URL scheme '{scheme}'; only 'http://' is supported"),
+            format!(
+                "unsupported URL scheme '{scheme}'; only 'http://' and 'https://' are supported"
+            ),
         )
         .with_context(scheme));
-    }
+    };
 
     let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
     let authority = &rest[..authority_end];
@@ -797,7 +986,7 @@ fn parse_http_url(raw: &str) -> Result<ParsedHttpUrl> {
         .with_context(raw));
     }
 
-    let (host, port, is_ipv6) = parse_authority(authority, raw)?;
+    let (host, port, is_ipv6) = parse_authority(authority, default_port, raw)?;
 
     let (path_and_query_str, has_query) = if remainder.is_empty() {
         ("/".to_owned(), false)
@@ -817,18 +1006,19 @@ fn parse_http_url(raw: &str) -> Result<ParsedHttpUrl> {
     })?;
 
     let host_header = if is_ipv6 {
-        if port == 80 {
+        if port == default_port {
             format!("[{host}]")
         } else {
             format!("[{host}]:{port}")
         }
-    } else if port == 80 {
+    } else if port == default_port {
         host.clone()
     } else {
         format!("{host}:{port}")
     };
 
     Ok(ParsedHttpUrl {
+        is_tls,
         host,
         port,
         is_ipv6,
@@ -838,7 +1028,11 @@ fn parse_http_url(raw: &str) -> Result<ParsedHttpUrl> {
     })
 }
 
-fn parse_authority(authority: &str, raw_url: &str) -> Result<(String, u16, bool)> {
+fn parse_authority(
+    authority: &str,
+    default_port: u16,
+    raw_url: &str,
+) -> Result<(String, u16, bool)> {
     if let Some(after_open) = authority.strip_prefix('[') {
         let Some((ipv6_host, after_close)) = after_open.split_once(']') else {
             return Err(ForgeError::new(
@@ -861,7 +1055,7 @@ fn parse_authority(authority: &str, raw_url: &str) -> Result<(String, u16, bool)
         }
 
         let port = if after_close.is_empty() {
-            80
+            default_port
         } else if let Some(port_str) = after_close.strip_prefix(':') {
             parse_port(port_str, raw_url)?
         } else {
@@ -877,7 +1071,7 @@ fn parse_authority(authority: &str, raw_url: &str) -> Result<(String, u16, bool)
 
     let (host, port) = match authority.split_once(':') {
         Some((h, port_str)) => (h, parse_port(port_str, raw_url)?),
-        None => (authority, 80),
+        None => (authority, default_port),
     };
 
     if host.is_empty()
@@ -993,27 +1187,45 @@ mod tests {
     #[test]
     fn url_validation_accepts_valid_http_and_rejects_malformed_or_non_http() -> Result<()> {
         let parsed = parse_http_url("http://127.0.0.1:8080/api/items?limit=10")?;
+        assert!(!parsed.is_tls);
         assert_eq!(parsed.host, "127.0.0.1");
         assert_eq!(parsed.port, 8080);
         assert_eq!(parsed.host_header, "127.0.0.1:8080");
         assert_eq!(parsed.path_and_query.to_string(), "/api/items?limit=10");
 
         let default_port = parse_http_url("http://localhost")?;
+        assert!(!default_port.is_tls);
         assert_eq!(default_port.port, 80);
         assert_eq!(default_port.host_header, "localhost");
         assert_eq!(default_port.path_and_query.to_string(), "/");
 
+        let https_default = parse_http_url("https://api.forge.local/v1/items")?;
+        assert!(https_default.is_tls);
+        assert_eq!(https_default.host, "api.forge.local");
+        assert_eq!(https_default.port, 443);
+        assert_eq!(https_default.host_header, "api.forge.local");
+        assert_eq!(https_default.path_and_query.to_string(), "/v1/items");
+
+        let https_custom = parse_http_url("https://[::1]:8443/secure")?;
+        assert!(https_custom.is_tls);
+        assert_eq!(https_custom.host, "::1");
+        assert_eq!(https_custom.port, 8443);
+        assert_eq!(https_custom.host_header, "[::1]:8443");
+
         let ipv6 = parse_http_url("http://[::1]:9090/health")?;
+        assert!(!ipv6.is_tls);
         assert_eq!(ipv6.host, "::1");
         assert_eq!(ipv6.port, 9090);
         assert_eq!(ipv6.host_header, "[::1]:9090");
 
         let rejected_urls = [
             "",
-            "https://127.0.0.1:8080/secure",
             "ftp://127.0.0.1/file",
             "file:///etc/passwd",
+            "ws://127.0.0.1:8080/ws",
+            "wss://127.0.0.1:8443/ws",
             "http:///missing-host",
+            "https:///missing-host",
             "http://:8080/missing-host",
             "http://127.0.0.1:/empty-port",
             "http://127.0.0.1:0/zero-port",
@@ -1052,11 +1264,29 @@ mod tests {
             Err(ref e) if e.code() == ERR_HTTP_INVALID_HEADER
         ));
 
-        let bad_base = ForgeHttpClient::with_base_url("https://127.0.0.1:8080");
+        let bad_base = ForgeHttpClient::with_base_url("ftp://127.0.0.1:8080");
         assert!(matches!(
             bad_base,
             Err(ref e) if e.code() == ERR_HTTP_CLIENT_INVALID_URL
         ));
+    }
+
+    #[tokio::test]
+    async fn https_request_without_tls_connector_fails_closed() -> Result<()> {
+        let client = ForgeHttpClient::with_defaults();
+        let err = client.get("https://127.0.0.1:443/secure").send().await;
+        assert!(matches!(
+            err,
+            Err(ref e) if e.code() == ERR_HTTP_TLS_NOT_CONFIGURED
+        ));
+
+        let base_client = ForgeHttpClient::with_base_url("https://127.0.0.1:8443")?;
+        let base_err = base_client.get("/status").send().await;
+        assert!(matches!(
+            base_err,
+            Err(ref e) if e.code() == ERR_HTTP_TLS_NOT_CONFIGURED
+        ));
+        Ok(())
     }
 
     #[tokio::test]
