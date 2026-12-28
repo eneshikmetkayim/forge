@@ -24,6 +24,9 @@
 //! - **Authenticated Encryption (`SealBox`):** Domain-separated HKDF-SHA256 +
 //!   SHA-256-CTR + HMAC-SHA256 Encrypt-then-MAC sealing with verify-before-decrypt
 //!   constant-time tag authentication via [`SealBox`].
+//! - **Pure-Safe RFC 8032 Ed25519 & Detached Signed Manifests:** [`Ed25519SigningKey`],
+//!   [`Ed25519VerifyingKey`], [`Ed25519Signature`], [`SignedManifest`], [`sign_manifest`],
+//!   and [`verify_manifest`] with strict canonical `S < L` and small-order rejection.
 //!
 //! # Examples
 //!
@@ -54,18 +57,27 @@
 #![deny(missing_docs)]
 
 pub mod crypto;
+pub mod ed25519;
 pub mod kdf;
 pub mod password;
 pub mod seal;
 pub mod secret;
+pub mod signed_manifest;
 pub mod totp;
 
-use forge_foundation::{ErrorCode, ErrorDomain};
+use forge_foundation::{ErrorCode, ErrorDomain, ForgeError};
+
+/// Structured error type returned by `forge-security` cryptographic operations.
+pub type SecurityError = ForgeError;
 
 pub use crypto::{
     MIN_TRUNCATED_HMAC_LEN, SHA256_DIGEST_LEN, constant_time_verify_token, decode_hex,
     encode_hex_lower, hmac_sha256, hmac_sha256_hex, sha256, sha256_hex, verify_hmac_sha256,
     verify_hmac_sha256_truncated,
+};
+pub use ed25519::{
+    ED25519_PUBLIC_KEY_LEN, ED25519_SEED_LEN, ED25519_SIGNATURE_LEN, Ed25519Signature,
+    Ed25519SigningKey, Ed25519VerifyingKey,
 };
 pub use kdf::{
     HKDF_SHA256_MAX_OUTPUT_LEN, hkdf_expand, hkdf_extract, hkdf_sha256, pbkdf2_hmac_sha256,
@@ -79,6 +91,10 @@ pub use seal::{
     SEAL_VERSION_V1, SealBox,
 };
 pub use secret::{REDACTED_PLACEHOLDER, SecretBytes, SecretString, ct_eq_bytes};
+pub use signed_manifest::{
+    SIGNED_MANIFEST_ALGORITHM_ED25519, SIGNED_MANIFEST_DOMAIN_V1, SignedManifest, sign_manifest,
+    verify_manifest,
+};
 pub use totp::{
     DEFAULT_TOTP_PERIOD_SECS, DEFAULT_TOTP_SKEW_STEPS, MAX_OTP_DIGITS, MAX_RECOVERY_CODE_COUNT,
     MIN_OTP_DIGITS, MIN_RECOVERY_SEED_LEN, OtpAlgorithm, ProvisioningUri, RecoveryCodeSet,
@@ -119,3 +135,14 @@ pub const ERR_SECURITY_INVALID_PROVISIONING_URI: ErrorCode =
 /// Error code for invalid MFA recovery code generation or salt parameters.
 pub const ERR_SECURITY_INVALID_RECOVERY_CODE_PARAMS: ErrorCode =
     ErrorCode::new(ErrorDomain::Foundation, 1008);
+
+/// Error code for an invalid, non-canonical, or small-order Ed25519 key.
+pub const ERR_SECURITY_INVALID_ED25519_KEY: ErrorCode =
+    ErrorCode::new(ErrorDomain::Foundation, 1009);
+
+/// Error code for an invalid, non-canonical, or unverified Ed25519 signature.
+pub const ERR_SECURITY_INVALID_ED25519_SIGNATURE: ErrorCode =
+    ErrorCode::new(ErrorDomain::Foundation, 1010);
+
+/// Error code for a malformed or tampered detached [`SignedManifest`].
+pub const ERR_SECURITY_INVALID_MANIFEST: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 1011);

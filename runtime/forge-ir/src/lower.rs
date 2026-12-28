@@ -28,7 +28,7 @@ const TYPE_ATTR_INTERFACE: u32 = 0x0000_0020;
 /// Built-in runtime `TypeId` of `System.Object` (matches `forge_gc::TypeId::OBJECT`).
 const TYPE_ID_OBJECT: u32 = 1;
 /// First user-defined runtime `TypeId` (matches `forge_gc::TypeId::FIRST_USER_TYPE_ID`).
-const FIRST_USER_TYPE_ID: u32 = 339;
+const FIRST_USER_TYPE_ID: u32 = 350;
 
 /// Result of attempting to lower a `CIL` method or call-graph into `forge-ir`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -150,6 +150,7 @@ enum BitIntrinsicKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum JitArrayElemKind {
     U8,
+    U16,
     I32,
     I64,
     F32,
@@ -670,6 +671,8 @@ impl AssemblyLayoutMap {
                         if matches!(
                             **inner,
                             ElementType::U1
+                                | ElementType::Char
+                                | ElementType::U2
                                 | ElementType::I4
                                 | ElementType::I8
                                 | ElementType::U8
@@ -743,6 +746,7 @@ fn resolve_jit_array_elem_token(
     };
     Ok(match (ns, name) {
         ("System", "Byte") => Some(JitArrayElemKind::U8),
+        ("System", "Char" | "UInt16") => Some(JitArrayElemKind::U16),
         ("System", "Int32") => Some(JitArrayElemKind::I32),
         ("System", "Int64" | "UInt64") => Some(JitArrayElemKind::I64),
         ("System", "Single") => Some(JitArrayElemKind::F32),
@@ -1838,6 +1842,10 @@ fn lower_verified_body(
                             dst,
                             length: len_val,
                         }),
+                        JitArrayElemKind::U16 => ir_insts.push(IrInst::AllocArrayU16 {
+                            dst,
+                            length: len_val,
+                        }),
                         JitArrayElemKind::I32 => ir_insts.push(IrInst::AllocArrayI32 {
                             dst,
                             length: len_val,
@@ -1867,6 +1875,7 @@ fn lower_verified_body(
                     sym_stack.push((dst, IrType::I32));
                 }
                 Instruction::LdElemU1
+                | Instruction::LdElemU2
                 | Instruction::LdElemI4
                 | Instruction::LdElemI8
                 | Instruction::LdElemR4
@@ -1883,7 +1892,9 @@ fn lower_verified_body(
                         idx_val = conv_dst;
                     }
                     let elem_ty = match decoded.instruction {
-                        Instruction::LdElemU1 | Instruction::LdElemI4 => IrType::I32,
+                        Instruction::LdElemU1 | Instruction::LdElemU2 | Instruction::LdElemI4 => {
+                            IrType::I32
+                        }
                         Instruction::LdElemI8 => IrType::I64,
                         Instruction::LdElemR4 => IrType::F32,
                         Instruction::LdElemR8 => IrType::F64,
@@ -1892,6 +1903,11 @@ fn lower_verified_body(
                     let dst = alloc_value(&mut value_types, elem_ty)?;
                     match decoded.instruction {
                         Instruction::LdElemU1 => ir_insts.push(IrInst::LoadArrayElemU8 {
+                            dst,
+                            array: arr_val,
+                            index: idx_val,
+                        }),
+                        Instruction::LdElemU2 => ir_insts.push(IrInst::LoadArrayElemU16 {
                             dst,
                             array: arr_val,
                             index: idx_val,
@@ -1921,6 +1937,7 @@ fn lower_verified_body(
                     sym_stack.push((dst, elem_ty));
                 }
                 Instruction::StElemI1
+                | Instruction::StElemI2
                 | Instruction::StElemI4
                 | Instruction::StElemI8
                 | Instruction::StElemR4
@@ -1939,6 +1956,11 @@ fn lower_verified_body(
                     }
                     match decoded.instruction {
                         Instruction::StElemI1 => ir_insts.push(IrInst::StoreArrayElemU8 {
+                            array: arr_val,
+                            index: idx_val,
+                            value: val,
+                        }),
+                        Instruction::StElemI2 => ir_insts.push(IrInst::StoreArrayElemU16 {
                             array: arr_val,
                             index: idx_val,
                             value: val,
@@ -2642,11 +2664,13 @@ fn check_instruction_supported(inst: Instruction, tables: &LoweringTables<'_>) -
         | Instruction::StLoc(_)
         | Instruction::LdLen
         | Instruction::LdElemU1
+        | Instruction::LdElemU2
         | Instruction::LdElemI4
         | Instruction::LdElemI8
         | Instruction::LdElemR4
         | Instruction::LdElemR8
         | Instruction::StElemI1
+        | Instruction::StElemI2
         | Instruction::StElemI4
         | Instruction::StElemI8
         | Instruction::StElemR4
@@ -2982,6 +3006,7 @@ fn simulate_type_step(
             Ok(TypeStepFlow::Continue)
         }
         Instruction::LdElemU1
+        | Instruction::LdElemU2
         | Instruction::LdElemI4
         | Instruction::LdElemI8
         | Instruction::LdElemR4
@@ -2998,7 +3023,9 @@ fn simulate_type_step(
             let arr_ty = pop_ty(fn_name, off, stack, "ldelem array")?;
             check_ty_eq(fn_name, off, IrType::GC_REF, arr_ty, "ldelem array")?;
             let elem_ty = match decoded.instruction {
-                Instruction::LdElemU1 | Instruction::LdElemI4 => IrType::I32,
+                Instruction::LdElemU1 | Instruction::LdElemU2 | Instruction::LdElemI4 => {
+                    IrType::I32
+                }
                 Instruction::LdElemI8 => IrType::I64,
                 Instruction::LdElemR4 => IrType::F32,
                 Instruction::LdElemR8 => IrType::F64,
@@ -3008,12 +3035,15 @@ fn simulate_type_step(
             Ok(TypeStepFlow::Continue)
         }
         Instruction::StElemI1
+        | Instruction::StElemI2
         | Instruction::StElemI4
         | Instruction::StElemI8
         | Instruction::StElemR4
         | Instruction::StElemR8 => {
             let expected_val = match decoded.instruction {
-                Instruction::StElemI1 | Instruction::StElemI4 => IrType::I32,
+                Instruction::StElemI1 | Instruction::StElemI2 | Instruction::StElemI4 => {
+                    IrType::I32
+                }
                 Instruction::StElemI8 => IrType::I64,
                 Instruction::StElemR4 => IrType::F32,
                 Instruction::StElemR8 => IrType::F64,

@@ -30,7 +30,7 @@ fn forge_bench_smoke_json_and_table_verify_tier0_vs_tier1_parity() -> Result<(),
     assert!(report.smoke_mode);
     assert_eq!(report.filter, None);
     assert_eq!(report.measured_iterations, SMOKE_ITERATIONS);
-    assert_eq!(report.kernels.len(), 12);
+    assert_eq!(report.kernels.len(), 14);
 
     let expected_names = [
         "fib_iter",
@@ -45,6 +45,8 @@ fn forge_bench_smoke_json_and_table_verify_tier0_vs_tier1_parity() -> Result<(),
         "array_mix_i64",
         "bitops_hash_u64",
         "byte_fnv1a_u8",
+        "checked_sum_ovf_i32",
+        "clamp_round_f64",
     ];
     for (kernel, expected_name) in report.kernels.iter().zip(expected_names.iter()) {
         assert_eq!(kernel.name, *expected_name);
@@ -215,7 +217,27 @@ fn forge_bench_smoke_json_and_table_verify_tier0_vs_tier1_parity() -> Result<(),
         byte_kernel.tier2_bounds_checks_eliminated
     );
 
-    // Verify --filter f64 runs only the 5 IEEE-754 f64 SSE2 kernels cleanly.
+    // Verify Phase 33A 13th/14th kernels (checked_sum_ovf_i32 and clamp_round_f64).
+    let ovf_kernel = report
+        .kernels
+        .iter()
+        .find(|k| k.name == "checked_sum_ovf_i32")
+        .ok_or("missing checked_sum_ovf_i32 kernel")?;
+    assert!(ovf_kernel.verified_equal);
+    assert_eq!(ovf_kernel.tier0_output, ovf_kernel.tier1_output);
+    assert_eq!(ovf_kernel.tier0_output, ovf_kernel.tier2_output);
+
+    let clamp_kernel = report
+        .kernels
+        .iter()
+        .find(|k| k.name == "clamp_round_f64")
+        .ok_or("missing clamp_round_f64 kernel")?;
+    assert!(clamp_kernel.verified_equal);
+    assert_eq!(clamp_kernel.value_kind, "f64");
+    assert_eq!(clamp_kernel.tier0_f64_bits, clamp_kernel.tier1_f64_bits);
+    assert_eq!(clamp_kernel.tier0_f64_bits, clamp_kernel.tier2_f64_bits);
+
+    // Verify --filter f64 runs only the 6 IEEE-754 f64 SSE2 kernels cleanly.
     let filtered_out = Command::new(bin)
         .args(["--smoke", "--filter", "f64", "--json"])
         .output()?;
@@ -239,6 +261,7 @@ fn forge_bench_smoke_json_and_table_verify_tier0_vs_tier1_parity() -> Result<(),
             "newton_sqrt_f64",
             "array_dot_f64",
             "sqrt_inlined_norm_f64",
+            "clamp_round_f64",
         ]
     );
 
@@ -249,7 +272,7 @@ fn forge_bench_smoke_json_and_table_verify_tier0_vs_tier1_parity() -> Result<(),
     assert!(!unmatched_out.status.success());
     assert!(String::from_utf8_lossy(&unmatched_out.stderr).contains("FORGE-TOOL-"));
 
-    // Verify Markdown/text table mode succeeds cleanly for all 12 kernels.
+    // Verify Markdown/text table mode succeeds cleanly for all 14 kernels.
     let text_out = Command::new(bin).args(["--smoke"]).output()?;
     assert!(
         text_out.status.success(),

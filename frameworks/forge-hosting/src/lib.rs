@@ -66,6 +66,8 @@
 
 /// Pure-safe in-process topic event bus, backpressure policies, and dead-letter queue.
 pub mod event_bus;
+/// Transactional outbox store and deterministic relay processor with dead-lettering.
+pub mod outbox;
 /// Deterministic 5-field cron parser and fault-isolated job scheduler.
 pub mod scheduler;
 /// Supervised background worker runner, restart policies, and reverse-order graceful shutdown.
@@ -88,6 +90,11 @@ pub use crate::event_bus::{
     BackpressurePolicy, DeadLetterEntry, DispatchReport, EventBus, EventBusBackgroundService,
     EventBusClock, EventBusMetrics, EventEnvelope, EventHandler, ManualEventBusClock,
     PublishReport, SubscriptionId, SystemEventBusClock, TopicPattern, validate_topic,
+};
+pub use crate::outbox::{
+    InMemoryOutboxStore, ManualOutboxClock, OutboxClock, OutboxDispatcher, OutboxInsertOutcome,
+    OutboxMessage, OutboxPollReport, OutboxRelay, OutboxRelayConfig, OutboxStatus,
+    SystemOutboxClock,
 };
 pub use crate::scheduler::{
     CronSchedule, JobHandler, JobRunSummary, JobScheduler, JobTrigger, ManualSchedulerClock,
@@ -120,6 +127,12 @@ pub const ERR_EVENT_BUS_SHUTDOWN: ErrorCode = ErrorCode::new(ErrorDomain::Founda
 /// Error code returned when a Dead-Letter Queue entry identifier cannot be found for replay.
 pub const ERR_EVENT_BUS_DEAD_LETTER_NOT_FOUND: ErrorCode =
     ErrorCode::new(ErrorDomain::Foundation, 409);
+/// Error code returned when an [`OutboxRelayConfig`] is invalid.
+pub const ERR_OUTBOX_INVALID_CONFIG: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 410);
+/// Error code returned when an [`OutboxMessage`] topic or deduplication key is invalid.
+pub const ERR_OUTBOX_INVALID_MESSAGE: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 411);
+/// Error code returned when an [`OutboxMessage`] identifier cannot be found in [`InMemoryOutboxStore`].
+pub const ERR_OUTBOX_MESSAGE_NOT_FOUND: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 412);
 
 const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 

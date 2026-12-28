@@ -1240,6 +1240,7 @@ const fn element_type_for_array_kind(kind: ArrayElementKind) -> ElementType {
     match kind {
         ArrayElementKind::Bool => ElementType::Boolean,
         ArrayElementKind::U8 => ElementType::U1,
+        ArrayElementKind::U16 => ElementType::U2,
         ArrayElementKind::I32 => ElementType::I4,
         ArrayElementKind::I64 => ElementType::I8,
         ArrayElementKind::F32 => ElementType::R4,
@@ -1257,12 +1258,10 @@ fn element_type_to_array_kind(
     match elem_ty {
         ElementType::Boolean => Ok(ArrayElementKind::Bool),
         ElementType::U1 => Ok(ArrayElementKind::U8),
-        ElementType::Char
-        | ElementType::I1
-        | ElementType::I2
-        | ElementType::U2
-        | ElementType::I4
-        | ElementType::U4 => Ok(ArrayElementKind::I32),
+        ElementType::Char | ElementType::U2 => Ok(ArrayElementKind::U16),
+        ElementType::I1 | ElementType::I2 | ElementType::I4 | ElementType::U4 => {
+            Ok(ArrayElementKind::I32)
+        }
         ElementType::I8 | ElementType::U8 | ElementType::IntPtr | ElementType::UIntPtr => {
             Ok(ArrayElementKind::I64)
         }

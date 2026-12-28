@@ -123,13 +123,15 @@ pub use pagination::{
     DEFAULT_MAX_PAGE_SIZE, KeysetCursor, PageRequest, PageResponse, paginate_rows,
 };
 pub use pgwire::{
-    BackendMessage, DEFAULT_MAX_FRAME_BYTES, DEFAULT_PG_APPLICATION_NAME,
-    DEFAULT_PG_CONNECT_TIMEOUT, DEFAULT_PG_IO_TIMEOUT, DEFAULT_PG_POOL_ACQUIRE_TIMEOUT,
-    DEFAULT_PG_POOL_MAX_CONNECTIONS, DEFAULT_PG_PORT, FrontendMessage, MAX_SCRAM_ITERATIONS,
-    MIN_PG_FRAME_BYTES, OID_BOOL, OID_BPCHAR, OID_BYTEA, OID_FLOAT4, OID_FLOAT8, OID_INT2,
-    OID_INT4, OID_INT8, OID_TEXT, OID_VARCHAR, PG_PROTOCOL_VERSION_3_0, PgClientConfig,
-    PgColumnDescription, PgConnection, PgErrorDetails, PgFieldFormat, PgPool, PgPoolConfig,
-    PgPoolStats, PgQueryResult, PgRow, PgTargetKind, PgTransactionStatus, PgTx, PooledPgConnection,
+    BackendMessage, DEFAULT_MAX_COPY_BYTES, DEFAULT_MAX_FRAME_BYTES, DEFAULT_MAX_NOTIFICATIONS,
+    DEFAULT_PG_APPLICATION_NAME, DEFAULT_PG_CONNECT_TIMEOUT, DEFAULT_PG_IO_TIMEOUT,
+    DEFAULT_PG_POOL_ACQUIRE_TIMEOUT, DEFAULT_PG_POOL_MAX_CONNECTIONS, DEFAULT_PG_PORT,
+    FrontendMessage, MAX_SCRAM_ITERATIONS, MIN_PG_FRAME_BYTES, OID_BOOL, OID_BPCHAR, OID_BYTEA,
+    OID_FLOAT4, OID_FLOAT8, OID_INT2, OID_INT4, OID_INT8, OID_TEXT, OID_VARCHAR,
+    PG_PROTOCOL_VERSION_3_0, PG_SSL_REQUEST_CODE, PgClientConfig, PgColumnDescription, PgConfig,
+    PgConnection, PgCopyFormat, PgCopyResponse, PgErrorDetails, PgFieldFormat, PgIoStream,
+    PgNotification, PgPool, PgPoolConfig, PgPoolStats, PgQueryResult, PgRow, PgSslMode,
+    PgTargetKind, PgTlsUpgrader, PgTransactionStatus, PgTx, PooledPgConnection,
     SCRAM_CLIENT_NONCE_BYTES, SCRAM_SHA_256_MECHANISM, ScramClient,
 };
 pub use query::{
@@ -219,3 +221,14 @@ pub const ERR_DATA_PG_SERVER_ERROR: ErrorCode = ErrorCode::new(ErrorDomain::Foun
 
 /// Error code when acquiring a connection from a saturated [`PgPool`] exceeds `acquire_timeout`.
 pub const ERR_DATA_PG_POOL_TIMEOUT: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 1123);
+
+/// Error code when PostgreSQL TLS (`SSLRequest`) is required by [`PgSslMode::Require`]
+/// (or accepted by the server with `'S'`) but unavailable or refused by the server (`'N'`).
+pub const ERR_DATA_PG_TLS_REQUIRED: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 1124);
+
+/// Error code when a PostgreSQL `COPY OUT` stream exceeds the configured `max_copy_bytes` bound.
+pub const ERR_DATA_PG_COPY_LIMIT_EXCEEDED: ErrorCode =
+    ErrorCode::new(ErrorDomain::Foundation, 1125);
+
+/// Error code when a PostgreSQL `COPY IN` operation is aborted via `CopyFail`.
+pub const ERR_DATA_PG_COPY_FAILED: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 1126);

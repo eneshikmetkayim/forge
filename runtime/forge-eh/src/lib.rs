@@ -73,7 +73,7 @@
 //!         assert_eq!(plan.pending_handlers.len(), 1);
 //!         assert_eq!(plan.pending_handlers[0].handler_offset, 10);
 //!     }
-//!     ThrowResolution::Unhandled { .. } | ThrowResolution::UnsupportedFilter { .. } => {
+//!     ThrowResolution::Unhandled { .. } | ThrowResolution::EvaluateFilter(_) => {
 //!         unreachable!()
 //!     }
 //! }
@@ -91,9 +91,9 @@ mod hierarchy;
 mod tests;
 
 pub use dispatcher::{
-    ActiveCatch, EhFrameView, ExceptionDispatcher, LeavePlan, PendingHandler, ResolvedClause,
-    ResolvedClauseKind, ThrowResolution, UnwindPlan, resolve_clauses,
-    resolve_clauses_in_assemblies,
+    ActiveCatch, EhFrameView, ExceptionDispatcher, FilterEvalPlan, FilterSearchCursor, LeavePlan,
+    PendingHandler, ResolvedClause, ResolvedClauseKind, ThrowResolution, UnwindPlan,
+    resolve_clauses, resolve_clauses_in_assemblies,
 };
 pub use hierarchy::{
     BuiltInExceptionKind, allocate_exception, exception_message, is_exception_type,
