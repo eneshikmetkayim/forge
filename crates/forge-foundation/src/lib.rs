@@ -54,6 +54,8 @@
 pub mod contracts;
 pub mod entropy;
 pub mod error;
+pub mod timestamp;
+pub mod uuid;
 
 pub use contracts::{
     CompatibilityLevel, CompatibilityStatus, ExecutionPlane, PlatformTarget, TargetAbi, TargetArch,
@@ -63,3 +65,11 @@ pub use entropy::{
     ERR_OS_ENTROPY_FAILED, EntropySource, OsEntropySource, fill_os_random_bytes, os_random_array,
 };
 pub use error::{ErrorCode, ErrorDomain, ForgeError, Result};
+pub use timestamp::{
+    ERR_INVALID_TIMESTAMP, MAX_RFC3339_YEAR, MIN_RFC3339_YEAR, TimestampError, UtcTimestamp,
+    days_in_month, is_leap_year,
+};
+pub use uuid::{
+    ERR_INVALID_UUID, EntropyError, MAX_V7_TIMESTAMP_MILLIS, MonotonicUuidV7Generator, Uuid,
+    UuidParseError, UuidVariant,
+};

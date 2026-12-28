@@ -168,6 +168,17 @@ pub(crate) enum WsAsyncOp {
     },
 }
 
+/// Lock acquisition mode for blocking `System.Threading.ReaderWriterLockSlim` waits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RwLockMode {
+    /// Shared concurrent read lock (`EnterReadLock` / `TryEnterReadLock`).
+    Read,
+    /// Upgradeable read lock (`EnterUpgradeableReadLock` / `TryEnterUpgradeableReadLock`).
+    UpgradeableRead,
+    /// Exclusive write lock (`EnterWriteLock` / `TryEnterWriteLock`).
+    Write,
+}
+
 /// Blocking synchronization action executed AFTER releasing Level 1 `SharedRuntimeState`.
 #[derive(Debug)]
 pub(crate) enum BlockingAction {
@@ -257,6 +268,27 @@ pub(crate) enum BlockingAction {
         bc_ref: GcRef,
         cts_ref: Option<GcRef>,
     },
+    /// Blocking `System.Threading.Lock.{Enter,EnterScope,TryEnter}` outside Level 1 lock.
+    ThreadingLockEnter {
+        lock_ref: GcRef,
+        timeout_ms: Option<i32>,
+        returns_scope: bool,
+        returns_bool: bool,
+    },
+    /// Blocking `System.Threading.ReaderWriterLockSlim.{Enter*,TryEnter*}` outside Level 1 lock.
+    RwLockAcquire {
+        rwl_ref: GcRef,
+        mode: RwLockMode,
+        timeout_ms: Option<i32>,
+        returns_bool: bool,
+    },
+    /// Blocking `System.Threading.CountdownEvent.Wait(...)` outside Level 1 lock.
+    CountdownWait {
+        cd_ref: GcRef,
+        timeout_ms: Option<i32>,
+        cts_ref: Option<GcRef>,
+        returns_bool: bool,
+    },
 }
 
 fn push_byref_root(target: ByRefTarget, out: &mut Vec<GcRef>) {
@@ -311,6 +343,20 @@ impl BlockingAction {
                 sem_ref, cts_ref, ..
             } => {
                 out.push(*sem_ref);
+                if let Some(r) = cts_ref {
+                    out.push(*r);
+                }
+            }
+            Self::ThreadingLockEnter { lock_ref, .. } => {
+                out.push(*lock_ref);
+            }
+            Self::RwLockAcquire { rwl_ref, .. } => {
+                out.push(*rwl_ref);
+            }
+            Self::CountdownWait {
+                cd_ref, cts_ref, ..
+            } => {
+                out.push(*cd_ref);
                 if let Some(r) = cts_ref {
                     out.push(*r);
                 }
@@ -779,6 +825,7 @@ pub(crate) struct ThreadRegistry {
     cctors: Mutex<HashMap<TypeId, Arc<CctorLatch>>>,
     lazy_latches: Mutex<HashMap<GcRef, Arc<CctorLatch>>>,
     semaphore_epochs: Mutex<HashMap<GcRef, Arc<SignalEpoch>>>,
+    sync_epochs: Mutex<HashMap<GcRef, Arc<SignalEpoch>>>,
     bc_epochs: Mutex<HashMap<GcRef, Arc<SignalEpoch>>>,
     periodic_timer_epochs: Mutex<HashMap<GcRef, Arc<SignalEpoch>>>,
     cts_linked_epochs: Mutex<HashMap<GcRef, Vec<Arc<SignalEpoch>>>>,
@@ -930,6 +977,13 @@ impl ThreadRegistry {
         for ep in bc_epochs {
             ep.bump();
         }
+        let sync_epochs: Vec<Arc<SignalEpoch>> = {
+            let map = lock_unpoisoned(&self.sync_epochs);
+            map.values().cloned().collect()
+        };
+        for ep in sync_epochs {
+            ep.bump();
+        }
         let ws_conns: Vec<Arc<Mutex<WsClientConnection>>> = {
             let mut map = lock_unpoisoned(&self.ws_connections);
             map.drain().map(|(_, c)| c).collect()
@@ -993,6 +1047,24 @@ impl ThreadRegistry {
         }
     }
 
+    pub(crate) fn sync_epoch(&self, obj_ref: GcRef) -> Arc<SignalEpoch> {
+        let mut map = lock_unpoisoned(&self.sync_epochs);
+        Arc::clone(
+            map.entry(obj_ref)
+                .or_insert_with(|| Arc::new(SignalEpoch::new())),
+        )
+    }
+
+    pub(crate) fn notify_sync_object(&self, obj_ref: GcRef) {
+        let ep = {
+            let map = lock_unpoisoned(&self.sync_epochs);
+            map.get(&obj_ref).cloned()
+        };
+        if let Some(e) = ep {
+            e.bump();
+        }
+    }
+
     pub(crate) fn attach_cts_epoch(&self, cts_ref: GcRef, ep: Arc<SignalEpoch>) {
         let mut map = lock_unpoisoned(&self.cts_linked_epochs);
         let list = map.entry(cts_ref).or_default();
@@ -1021,6 +1093,13 @@ impl ThreadRegistry {
             map.values().cloned().collect()
         };
         for ep in bc_epochs {
+            ep.bump();
+        }
+        let sync_epochs: Vec<Arc<SignalEpoch>> = {
+            let map = lock_unpoisoned(&self.sync_epochs);
+            map.values().cloned().collect()
+        };
+        for ep in sync_epochs {
             ep.bump();
         }
         let ws_conns: Vec<Arc<Mutex<WsClientConnection>>> = {

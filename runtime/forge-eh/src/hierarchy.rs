@@ -89,6 +89,8 @@ pub enum BuiltInExceptionKind {
     CryptographicException,
     /// `System.Security.Cryptography.AuthenticationTagMismatchException`.
     AuthenticationTagMismatchException,
+    /// `System.Threading.LockRecursionException`.
+    LockRecursionException,
 }
 
 impl BuiltInExceptionKind {
@@ -138,6 +140,7 @@ impl BuiltInExceptionKind {
             Self::AuthenticationTagMismatchException => {
                 TypeId::AUTHENTICATION_TAG_MISMATCH_EXCEPTION
             }
+            Self::LockRecursionException => TypeId::LOCK_RECURSION_EXCEPTION,
         }
     }
 
@@ -187,6 +190,7 @@ impl BuiltInExceptionKind {
             Self::AuthenticationTagMismatchException => {
                 "System.Security.Cryptography.AuthenticationTagMismatchException"
             }
+            Self::LockRecursionException => "System.Threading.LockRecursionException",
         }
     }
 
@@ -252,6 +256,9 @@ impl BuiltInExceptionKind {
             Self::AuthenticationTagMismatchException => {
                 "The computed authentication tag did not match the input authentication tag."
             }
+            Self::LockRecursionException => {
+                "Recursive read lock acquisitions not allowed in this mode."
+            }
         }
     }
 
@@ -315,6 +322,7 @@ impl BuiltInExceptionKind {
             ("System.Security.Cryptography", "AuthenticationTagMismatchException") => {
                 Some(Self::AuthenticationTagMismatchException)
             }
+            ("System.Threading", "LockRecursionException") => Some(Self::LockRecursionException),
             _ => None,
         }
     }
@@ -365,6 +373,7 @@ impl BuiltInExceptionKind {
             TypeId::AUTHENTICATION_TAG_MISMATCH_EXCEPTION => {
                 Some(Self::AuthenticationTagMismatchException)
             }
+            TypeId::LOCK_RECURSION_EXCEPTION => Some(Self::LockRecursionException),
             _ => None,
         }
     }

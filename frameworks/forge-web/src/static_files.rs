@@ -10,11 +10,12 @@ use std::sync::Arc;
 use forge_foundation::{ForgeError, Result};
 use forge_http::{
     BoxHttpFuture, Bytes, ERR_HTTP_METHOD_NOT_ALLOWED, ERR_HTTP_NOT_FOUND, HeaderValue,
-    HttpRequest, HttpResponse, Method, StatusCode, header,
+    HttpRequest, HttpResponse, Method, RangeError, StatusCode, format_content_range, header,
+    parse_byte_range_header, resolve_single_range,
 };
 use tower::{Layer, Service};
 
-use crate::etag::with_etag_response;
+use crate::etag::{ETag, etag_matches_if_none_match, with_etag_response};
 use crate::{ERR_WEB_PATH_TRAVERSAL, ERR_WEB_STATIC_IO};
 
 /// Configuration for path-traversal-hardened static file serving.
@@ -315,9 +316,64 @@ pub fn serve_static_file(
     };
 
     let mime = detect_mime_type(&resolved);
+    build_static_file_response(request, config, mime, bytes)
+}
+
+fn build_static_file_response(
+    request: &HttpRequest,
+    config: &StaticFilesConfig,
+    mime: &'static str,
+    bytes: Vec<u8>,
+) -> HttpResponse {
+    let total_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+
+    let full_etag = config.enable_etag.then(|| ETag::strong_from_bytes(&bytes));
+
+    // Evaluate If-None-Match before Range per RFC 9110 Section 13.2.2.
+    if let Some(ref etag) = full_etag
+        && let Some(inm) = request.header("if-none-match")
+        && etag_matches_if_none_match(inm, etag)
+    {
+        let mut not_mod = HttpResponse::new(StatusCode::NOT_MODIFIED)
+            .with_header(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        if let Ok(val) = HeaderValue::from_str(&etag.to_header_value()) {
+            not_mod.headers_mut().insert(header::ETAG, val);
+        }
+        if let Some(cache_control) = &config.cache_control
+            && let Ok(cc_val) = HeaderValue::from_str(cache_control)
+        {
+            not_mod.headers_mut().insert(header::CACHE_CONTROL, cc_val);
+        }
+        return not_mod;
+    }
+
+    // Handle RFC 9110 Section 14 single byte-range requests (206 Partial Content / 416).
+    if let Some(raw_range) = request.header("range") {
+        match parse_byte_range_header(raw_range) {
+            Ok(specs) if specs.len() == 1 => {
+                return build_single_range_response(
+                    request,
+                    config,
+                    mime,
+                    &bytes,
+                    total_len,
+                    specs[0],
+                    full_etag.as_ref(),
+                );
+            }
+            Err(RangeError::InvalidSyntax(_)) => {
+                return build_range_not_satisfiable_response(total_len);
+            }
+            // Per RFC 9110 §14.2, unknown range units or unsupported multi-range lists
+            // fall through to serving the complete 200 OK representation.
+            Ok(_) | Err(RangeError::UnsupportedUnit(_) | RangeError::Unsatisfiable { .. }) => {}
+        }
+    }
+
     let content_len = bytes.len();
     let mut response = HttpResponse::new(StatusCode::OK)
         .with_header(header::CONTENT_TYPE, HeaderValue::from_static(mime))
+        .with_header(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"))
         .with_body(Bytes::from(bytes));
 
     if let Ok(len_val) = HeaderValue::from_str(&content_len.to_string()) {
@@ -340,6 +396,65 @@ pub fn serve_static_file(
         response.set_body(Bytes::new());
     }
 
+    response
+}
+
+fn build_single_range_response(
+    request: &HttpRequest,
+    config: &StaticFilesConfig,
+    mime: &'static str,
+    bytes: &[u8],
+    total_len: u64,
+    spec: forge_http::ByteRangeSpec,
+    full_etag: Option<&ETag>,
+) -> HttpResponse {
+    let Ok(resolved) = resolve_single_range(spec, total_len) else {
+        return build_range_not_satisfiable_response(total_len);
+    };
+
+    let Some(slice) = resolved.slice(bytes) else {
+        return build_range_not_satisfiable_response(total_len);
+    };
+
+    let content_range = format_content_range(Some(resolved), total_len);
+    let mut response = HttpResponse::new(StatusCode::PARTIAL_CONTENT)
+        .with_header(header::CONTENT_TYPE, HeaderValue::from_static(mime))
+        .with_header(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+
+    if let Ok(cr_val) = HeaderValue::from_str(&content_range) {
+        response.headers_mut().insert(header::CONTENT_RANGE, cr_val);
+    }
+    if let Ok(len_val) = HeaderValue::from_str(&slice.len().to_string()) {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_LENGTH, len_val);
+    }
+    if let Some(cache_control) = &config.cache_control
+        && let Ok(cc_val) = HeaderValue::from_str(cache_control)
+    {
+        response.headers_mut().insert(header::CACHE_CONTROL, cc_val);
+    }
+    if let Some(etag) = full_etag
+        && let Ok(val) = HeaderValue::from_str(&etag.to_header_value())
+    {
+        response.headers_mut().insert(header::ETAG, val);
+    }
+
+    if *request.method() != Method::HEAD {
+        response.set_body(Bytes::copy_from_slice(slice));
+    }
+
+    response
+}
+
+fn build_range_not_satisfiable_response(total_len: u64) -> HttpResponse {
+    let content_range = format_content_range(None, total_len);
+    let mut response = HttpResponse::new(StatusCode::RANGE_NOT_SATISFIABLE)
+        .with_header(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"))
+        .with_header(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
+    if let Ok(cr_val) = HeaderValue::from_str(&content_range) {
+        response.headers_mut().insert(header::CONTENT_RANGE, cr_val);
+    }
     response
 }
 
@@ -712,6 +827,57 @@ mod tests {
         let post_resp = serve_static_file(&post_req, &cfg, Some("/"));
         assert_eq!(post_resp.status(), StatusCode::METHOD_NOT_ALLOWED);
         assert_eq!(post_resp.header("allow"), Some("GET, HEAD"));
+        Ok(())
+    }
+
+    #[test]
+    fn serve_static_file_supports_rfc9110_206_partial_content_and_416_unsatisfiable() -> Result<()>
+    {
+        let dir = TempDirGuard::new("ranges")?;
+        std::fs::write(dir.path().join("blob.bin"), b"0123456789ABCDEF")
+            .map_err(|err| ForgeError::new(ERR_WEB_STATIC_IO, err.to_string()))?;
+
+        let cfg = StaticFilesConfig::new(dir.path());
+
+        // Full GET advertises Accept-Ranges: bytes
+        let full_resp = serve_static_file(&HttpRequest::get("/blob.bin")?, &cfg, Some("/"));
+        assert_eq!(full_resp.status(), StatusCode::OK);
+        assert_eq!(full_resp.header("accept-ranges"), Some("bytes"));
+        assert_eq!(full_resp.header("content-length"), Some("16"));
+
+        // Explicit start-end range -> 206 Partial Content
+        let range_req = HttpRequest::get("/blob.bin")?.try_with_header("range", "bytes=2-5")?;
+        let partial = serve_static_file(&range_req, &cfg, Some("/"));
+        assert_eq!(partial.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(partial.header("accept-ranges"), Some("bytes"));
+        assert_eq!(partial.header("content-range"), Some("bytes 2-5/16"));
+        assert_eq!(partial.header("content-length"), Some("4"));
+        assert_eq!(partial.body().as_ref(), b"2345");
+
+        // Suffix range -> 206 Partial Content
+        let suffix_req = HttpRequest::get("/blob.bin")?.try_with_header("range", "bytes=-4")?;
+        let suffix_resp = serve_static_file(&suffix_req, &cfg, Some("/"));
+        assert_eq!(suffix_resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(suffix_resp.header("content-range"), Some("bytes 12-15/16"));
+        assert_eq!(suffix_resp.header("content-length"), Some("4"));
+        assert_eq!(suffix_resp.body().as_ref(), b"CDEF");
+
+        // HEAD range preserves headers with empty body
+        let head_range = HttpRequest::builder(Method::HEAD, "/blob.bin")?
+            .try_with_header("range", "bytes=0-3")?;
+        let head_partial = serve_static_file(&head_range, &cfg, Some("/"));
+        assert_eq!(head_partial.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(head_partial.header("content-range"), Some("bytes 0-3/16"));
+        assert_eq!(head_partial.header("content-length"), Some("4"));
+        assert_eq!(head_partial.body().as_ref(), b"");
+
+        // Out-of-bounds range -> 416 Range Not Satisfiable + Content-Range: bytes */16
+        let oob_req = HttpRequest::get("/blob.bin")?.try_with_header("range", "bytes=50-60")?;
+        let oob_resp = serve_static_file(&oob_req, &cfg, Some("/"));
+        assert_eq!(oob_resp.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(oob_resp.header("accept-ranges"), Some("bytes"));
+        assert_eq!(oob_resp.header("content-range"), Some("bytes */16"));
+        assert_eq!(oob_resp.header("content-length"), Some("0"));
         Ok(())
     }
 }

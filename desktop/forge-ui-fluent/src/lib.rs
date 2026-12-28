@@ -33,9 +33,11 @@ pub mod auto_suggest;
 pub mod badge;
 pub mod breadcrumb;
 pub mod chart;
+pub mod code_editor;
 pub mod color_picker;
 pub mod combo_box;
 pub mod command_bar;
+pub mod command_palette;
 pub mod content_dialog;
 pub mod data_grid;
 pub mod date_picker;
@@ -48,10 +50,12 @@ mod scene_controls;
 pub mod scene_pickers;
 pub mod scene_productivity;
 pub mod scene_settings;
+pub mod scene_workspace;
 pub mod settings;
 pub mod split_pane;
 pub mod tab_view;
 pub mod theme;
+pub mod toast_host;
 pub mod tooltip;
 pub mod tree_view;
 pub mod widget;
@@ -69,6 +73,11 @@ pub use chart::{
     ChartAxisTick, ChartColorToken, ChartKind, ChartLayout, ChartPlottedPoint, ChartPoint,
     ChartSeries, ChartTooltipHit, DataChart,
 };
+pub use code_editor::{
+    BracketMatch, CodeEditorState, CodeEditorUiaMetadata, DEFAULT_CODE_LINE_HEIGHT_PX,
+    DEFAULT_CODE_VIEWPORT_HEIGHT_PX, FindMatch, FindOptions, SelectionMode, SyntaxLanguage,
+    SyntaxSpan, TextPosition, TextSelection, TokenKind, tokenize_line,
+};
 pub use color_picker::{
     ColorChannel, ColorParseError, ColorPicker, HsvColor, RgbColor, WCAG_AA_LARGE_THRESHOLD,
     WCAG_AA_NORMAL_THRESHOLD, WCAG_AAA_LARGE_THRESHOLD, WCAG_AAA_NORMAL_THRESHOLD,
@@ -80,6 +89,10 @@ pub use command_bar::{
     COMMAND_BAR_HEIGHT, COMMAND_BAR_OVERFLOW_BUTTON_WIDTH, COMMAND_BAR_SEPARATOR_WIDTH,
     CommandBarItem, CommandBarPartition, CommandBarState, MENU_FLYOUT_ITEM_HEIGHT,
     MENU_FLYOUT_SEPARATOR_HEIGHT, MenuFlyoutItem, MenuFlyoutOutcome, MenuFlyoutState,
+};
+pub use command_palette::{
+    CommandPaletteEvent, CommandPaletteItem, CommandPaletteState, CommandPaletteUiaMetadata,
+    DEFAULT_PALETTE_MAX_VISIBLE, DEFAULT_PALETTE_PAGE_STEP, RankedCommand, fuzzy_score,
 };
 pub use content_dialog::{
     CONTENT_DIALOG_CLOSE_MS, CONTENT_DIALOG_MIN_SCALE, CONTENT_DIALOG_OPEN_MS,
@@ -94,7 +107,7 @@ pub use date_picker::{
     CalendarDatePicker, CalendarDatePickerUiaMetadata, CalendarGridCell, MAX_CALENDAR_YEAR,
     MIN_CALENDAR_YEAR, Weekday, days_in_month, is_leap_year, month_name,
 };
-pub use info_bar::{InfoBarAction, InfoBarSeverity, ToastEntry, ToastHostState};
+pub use info_bar::{InfoBarAction, InfoBarSeverity, ToastEntry};
 pub use nav_view::{
     NAV_BREAKPOINT_COMPACT, NAV_BREAKPOINT_EXPANDED, NAV_HEADER_HEIGHT_MINIMAL,
     NAV_PANE_WIDTH_COMPACT, NAV_PANE_WIDTH_EXPANDED, NavigationItem, NavigationPaneMode,
@@ -124,6 +137,7 @@ pub use scene_settings::{
     NumberBoxMetrics, PinnedSettingItem, SettingsExpanderMetrics, SettingsInspectorState,
     SettingsSnapshot, SliderMetrics, SplitPaneMetrics,
 };
+pub use scene_workspace::{CodeEditorMetrics, CommandPaletteMetrics, ToastStackMetrics};
 pub use settings::{
     EXPANDER_DEFAULT_ANIMATION_MS, ExpandDirection, Expander, SettingsActionSlot, SettingsCard,
     SettingsExpander, UiaExpandCollapseMetadata,
@@ -136,6 +150,9 @@ pub use tab_view::{TAB_STRIP_HEIGHT, TabItem, TabViewState};
 pub use theme::{
     FluentAccentRamp, FluentCornerRadius, FluentSpacing, FluentTheme, FontWeight, TextStyle,
     TextStyleMetrics, ThemeMode,
+};
+pub use toast_host::{
+    DEFAULT_TOAST_MAX_VISIBLE, ToastHostEvent, ToastHostState, ToastItem, ToastSeverity,
 };
 pub use tooltip::{
     TOOLTIP_DEFAULT_HIDE_DELAY_SECS, TOOLTIP_DEFAULT_SHOW_DELAY_SECS, TOOLTIP_TARGET_GAP,

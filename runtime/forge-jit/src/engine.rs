@@ -463,6 +463,8 @@ impl<'a> JitRuntimeContext<'a> {
             7 => (ArrayElementKind::I64, true),
             8 => (ArrayElementKind::U8, false),
             9 => (ArrayElementKind::U8, true),
+            10 => (ArrayElementKind::U16, false),
+            11 => (ArrayElementKind::U16, true),
             _ => return 0,
         };
         let Some((addr, len)) = self.heap.array_primitive_raw_view(arr_ref, expected_kind) else {
@@ -681,6 +683,13 @@ impl<'a> JitRuntimeContext<'a> {
         if type_id == TypeId::BYTE.raw() {
             return self.alloc_array_kind(
                 ArrayElementKind::U8,
+                field_count.cast_signed(),
+                jit_frame_roots,
+            );
+        }
+        if type_id == TypeId::CHAR.raw() || type_id == TypeId::UINT16.raw() {
+            return self.alloc_array_kind(
+                ArrayElementKind::U16,
                 field_count.cast_signed(),
                 jit_frame_roots,
             );

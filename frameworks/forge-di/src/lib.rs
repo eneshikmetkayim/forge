@@ -73,6 +73,7 @@ pub const ERR_CAPTIVE_DEPENDENCY: ErrorCode = ErrorCode::new(ErrorDomain::Founda
 
 type AnyArc = Box<dyn Any + Send + Sync>;
 type ServiceFactory = Arc<dyn Fn(&ServiceResolver<'_>) -> Result<AnyArc> + Send + Sync>;
+type ScopeDisposer = Box<dyn FnOnce() + Send + 'static>;
 
 /// Lifetime policy controlling how service instances are created and cached.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -209,6 +210,86 @@ impl ServiceCollection {
         F: Fn(&ServiceResolver<'_>) -> Result<Arc<T>> + Send + Sync + 'static,
     {
         self.register_factory(ServiceLifetime::Transient, factory)
+    }
+
+    /// Wraps an already-registered service `T` (Singleton, Scoped, or Transient)
+    /// with an outer decorator closure in deterministic registration order.
+    ///
+    /// Repeated calls to [`Self::decorate`] chain outermost-last: the first
+    /// decorator wraps the base registration, the second wraps the first
+    /// decorator, and so on. Preserves the underlying service's
+    /// [`ServiceLifetime`], circular-dependency detection, and captive-dependency
+    /// lifetime enforcement.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ERR_SERVICE_NOT_REGISTERED`] if `T` is not currently registered.
+    pub fn decorate<T, F>(&mut self, decorator: F) -> Result<&mut Self>
+    where
+        T: ?Sized + Send + Sync + 'static,
+        F: Fn(Arc<T>, &ServiceResolver<'_>) -> Result<Arc<T>> + Send + Sync + 'static,
+    {
+        let type_id = TypeId::of::<T>();
+        let Some(descriptor) = self.descriptors.get_mut(&type_id) else {
+            return Err(ForgeError::new(
+                ERR_SERVICE_NOT_REGISTERED,
+                format!(
+                    "cannot decorate unregistered service '{}'",
+                    type_name::<T>()
+                ),
+            )
+            .with_context(type_name::<T>()));
+        };
+
+        let inner_factory = Arc::clone(&descriptor.factory);
+        let expected_name = descriptor.type_name;
+        let wrapped: ServiceFactory = Arc::new(move |resolver| {
+            let inner_any = inner_factory(resolver)?;
+            let inner_arc = downcast_arc::<T>(inner_any.as_ref(), expected_name)?;
+            let decorated = decorator(inner_arc, resolver)?;
+            Ok(Box::new(decorated))
+        });
+
+        descriptor.factory = wrapped;
+        descriptor.prebuilt = None;
+        Ok(self)
+    }
+
+    /// Wraps an already-registered keyed service `(T, key)` with an outer
+    /// decorator closure in deterministic registration order.
+    ///
+    /// # Errors
+    ///
+    /// - Returns [`ERR_INVALID_SERVICE_KEY`] if `key` is empty or whitespace-only.
+    /// - Returns [`ERR_SERVICE_NOT_REGISTERED`] if `(T, key)` is not registered.
+    pub fn decorate_keyed<T, F>(&mut self, key: &str, decorator: F) -> Result<&mut Self>
+    where
+        T: ?Sized + Send + Sync + 'static,
+        F: Fn(Arc<T>, &ServiceResolver<'_>) -> Result<Arc<T>> + Send + Sync + 'static,
+    {
+        validate_service_key(key)?;
+        let cache_key = (TypeId::of::<T>(), key.to_owned());
+        let Some(descriptor) = self.keyed_descriptors.get_mut(&cache_key) else {
+            let label = format!("{}[key=\"{key}\"]", type_name::<T>());
+            return Err(ForgeError::new(
+                ERR_SERVICE_NOT_REGISTERED,
+                format!("cannot decorate unregistered keyed service '{label}'"),
+            )
+            .with_context(label));
+        };
+
+        let inner_factory = Arc::clone(&descriptor.factory);
+        let expected_name = descriptor.type_name;
+        let wrapped: ServiceFactory = Arc::new(move |resolver| {
+            let inner_any = inner_factory(resolver)?;
+            let inner_arc = downcast_arc::<T>(inner_any.as_ref(), expected_name)?;
+            let decorated = decorator(inner_arc, resolver)?;
+            Ok(Box::new(decorated))
+        });
+
+        descriptor.factory = wrapped;
+        descriptor.prebuilt = None;
+        Ok(self)
     }
 
     /// Registers a pre-built keyed singleton instance for `(T, key)`.
@@ -835,9 +916,15 @@ struct ProviderInner {
     collection_singletons: Mutex<HashMap<(TypeId, usize), AnyArc>>,
 }
 
+struct DisposerState {
+    hooks: Vec<ScopeDisposer>,
+    disposed: bool,
+}
+
 struct ScopeCache {
     unkeyed: Mutex<HashMap<TypeId, AnyArc>>,
     keyed: Mutex<HashMap<(TypeId, String), AnyArc>>,
+    disposers: Mutex<DisposerState>,
 }
 
 impl ScopeCache {
@@ -845,6 +932,10 @@ impl ScopeCache {
         Self {
             unkeyed: Mutex::new(HashMap::new()),
             keyed: Mutex::new(HashMap::new()),
+            disposers: Mutex::new(DisposerState {
+                hooks: Vec::new(),
+                disposed: false,
+            }),
         }
     }
 
@@ -860,6 +951,61 @@ impl ScopeCache {
             .unwrap_or_else(PoisonError::into_inner)
             .len();
         u + k
+    }
+
+    fn register_disposer(&self, hook: ScopeDisposer) {
+        let mut guard = self
+            .disposers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if guard.disposed {
+            drop(guard);
+            hook();
+            return;
+        }
+        guard.hooks.push(hook);
+    }
+
+    fn dispose(&self) {
+        let hooks = {
+            let mut guard = self
+                .disposers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if guard.disposed {
+                return;
+            }
+            guard.disposed = true;
+            core::mem::take(&mut guard.hooks)
+        };
+
+        for hook in hooks.into_iter().rev() {
+            hook();
+        }
+
+        self.unkeyed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        self.keyed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+
+    fn is_disposed(&self) -> bool {
+        self.disposers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .disposed
+    }
+
+    fn pending_disposer_count(&self) -> usize {
+        self.disposers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .hooks
+            .len()
     }
 }
 
@@ -1109,6 +1255,43 @@ impl ServiceScope {
         };
         resolver.resolve_all::<T>()
     }
+
+    /// Registers a deterministic cleanup hook to run in reverse registration
+    /// order (LIFO) when [`Self::dispose`] is called or when this scope is dropped.
+    ///
+    /// If the scope has already been disposed, `disposer` runs immediately.
+    pub fn register_disposer<F>(&self, disposer: F)
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        self.scope_cache.register_disposer(Box::new(disposer));
+    }
+
+    /// Deterministically runs all registered cleanup hooks in reverse (LIFO)
+    /// registration order and releases cached scoped service instances.
+    ///
+    /// This method is strictly idempotent: repeated calls to `dispose()` and
+    /// the subsequent [`Drop`] of the [`ServiceScope`] are guaranteed to run
+    /// registered disposers at most once.
+    pub fn dispose(&self) {
+        self.scope_cache.dispose();
+    }
+
+    /// Returns `true` if [`Self::dispose`] has already been executed on this scope.
+    pub fn is_disposed(&self) -> bool {
+        self.scope_cache.is_disposed()
+    }
+
+    /// Returns the number of registered disposers still pending execution.
+    pub fn disposer_count(&self) -> usize {
+        self.scope_cache.pending_disposer_count()
+    }
+}
+
+impl Drop for ServiceScope {
+    fn drop(&mut self) {
+        self.dispose();
+    }
 }
 
 impl fmt::Debug for ServiceScope {
@@ -1152,6 +1335,22 @@ impl ServiceResolver<'_> {
         self.provider
             .keyed_descriptors
             .contains_key(&(TypeId::of::<T>(), key.to_owned()))
+    }
+
+    /// Registers a LIFO cleanup hook on the currently active [`ServiceScope`],
+    /// returning `true` when registered in a scope or `false` when resolving
+    /// outside a scope (for example at the root [`ServiceProvider`] or inside a
+    /// [`ServiceLifetime::Singleton`] factory).
+    pub fn register_scope_disposer<F>(&self, disposer: F) -> bool
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        if let Some(scope_cache) = self.scope_cache {
+            scope_cache.register_disposer(Box::new(disposer));
+            true
+        } else {
+            false
+        }
     }
 
     /// Resolves a dependency `T` while tracking the active resolution chain for

@@ -45,9 +45,11 @@ pub mod clipboard;
 pub mod dpi;
 pub mod file_dialog;
 pub mod jit_mem;
+pub mod lifecycle;
 pub mod paths;
 pub mod placement;
 pub mod probe;
+pub mod protocol;
 pub mod shell;
 pub mod surface;
 pub mod theme;
@@ -81,12 +83,25 @@ pub use jit_mem::{
     ExecutableCodeBuffer, JIT_PAGE_SIZE, UnwindFunctionEntry, UnwindRegionSpec,
     verify_unwind_entry_registered,
 };
+pub use lifecycle::{
+    ACTIVATION_WIRE_HEADER_LEN, ACTIVATION_WIRE_MAGIC, ACTIVATION_WIRE_VERSION, ActivationPayload,
+    AppInstanceId, InstanceRole, MAX_ACTIVATION_ARGS, MAX_ACTIVATION_FRAME_BYTES,
+    MAX_ACTIVATION_STRING_BYTES, MAX_APP_INSTANCE_ID_LEN, MAX_PENDING_FORWARDED_ACTIVATIONS,
+    PLATFORM_CODE_LIFECYCLE, PowerAwareBudget, PowerProfile, SingleInstanceCoordinator,
+};
 pub use paths::{AppPaths, KnownFolder, PLATFORM_CODE_PATHS};
 pub use placement::{
     FALLBACK_WORK_AREA_HEIGHT, FALLBACK_WORK_AREA_WIDTH, MonitorWorkArea, PLACEMENT_WIRE_VERSION,
     PLATFORM_CODE_PLACEMENT, WindowPlacement, clamp_placement_to_monitors, query_live_monitors,
 };
 pub use probe::{PlatformProbe, WindowsEnvironment, query_system_theme};
+pub use protocol::{
+    FileAssociationSpec, MAX_FILE_ASSOC_NAME_LEN, MAX_FILE_EXTENSION_LEN, MAX_PROTOCOL_SCHEME_LEN,
+    PLATFORM_CODE_PROTOCOL, ProtocolRegistrationSpec, RESERVED_WINDOWS_SCHEMES,
+    SHELL_INJECTION_METACHARS, render_appx_extensions_xml, validate_file_extension,
+    validate_no_command_injection, validate_protocol_scheme, validate_protocol_uri,
+    xml_escape as protocol_xml_escape,
+};
 pub use shell::{
     DismissedToast, InMemoryShellNotificationService, MAX_TOAST_ACTIONS, MAX_TRAY_TOOLTIP_UTF16,
     PLATFORM_CODE_SHELL, ShellNotificationService, ToastAction, ToastDismissReason,

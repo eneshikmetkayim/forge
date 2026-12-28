@@ -42,9 +42,11 @@
 #![deny(missing_docs)]
 
 mod aes_gcm;
+mod base64url_rune;
 mod bigint;
 mod bitops;
 mod calendar;
+mod chacha20_poly1305;
 mod collections;
 mod compression;
 mod console;
@@ -108,6 +110,7 @@ pub use aes_gcm::{
     AES_GCM_MAX_TAG_LEN, AES_GCM_MIN_TAG_LEN, AES_GCM_NONCE_LEN, AesGcmKeySchedule,
     aes_gcm_decrypt_into, aes_gcm_encrypt_into,
 };
+pub use base64url_rune::format_rune;
 pub use bigint::ForgeBigInt;
 pub use calendar::{
     MAX_DATEONLY_DAY_NUMBER, MAX_TIMEONLY_TICKS, MIN_DATEONLY_DAY_NUMBER, MIN_TIMEONLY_TICKS,
@@ -115,6 +118,10 @@ pub use calendar::{
     datetime_offset_local_ticks, decompose_day_number, decompose_timeonly_ticks, format_dateonly,
     format_datetime_offset, format_timeonly, parse_dateonly, parse_datetime_offset, parse_timeonly,
     time_to_ticks, timeonly_add_ticks, timeonly_is_between, validate_offset_ticks,
+};
+pub use chacha20_poly1305::{
+    CHACHA20_POLY1305_KEY_LEN, CHACHA20_POLY1305_NONCE_LEN, CHACHA20_POLY1305_TAG_LEN,
+    chacha20_poly1305_decrypt_into, chacha20_poly1305_encrypt_into,
 };
 pub use collections::{
     HashSetBulkOp, apply_hash_set_bulk_op, dispatch_blocking_collection_newobj,
@@ -131,10 +138,10 @@ pub use compression::{
     inflate_raw,
 };
 pub use crypto::{
-    CryptoHashKind, dispatch_random_generic_instance, dispose_crypto_object,
-    fill_secure_random_bytes, fill_secure_random_bytes_with_entropy, fixed_time_equals,
-    hkdf_derive_key, hkdf_expand, hkdf_extract, hmac_sha256, hmac_sha384, hmac_sha512, pbkdf2,
-    sha256, sha384, sha512,
+    CryptoHashKind, dispatch_random_generic_instance, dispatch_rng_generic_static,
+    dispose_crypto_object, fill_secure_random_bytes, fill_secure_random_bytes_with_entropy,
+    fixed_time_equals, hkdf_derive_key, hkdf_expand, hkdf_extract, hmac_sha256, hmac_sha384,
+    hmac_sha512, pbkdf2, sha256, sha384, sha512,
 };
 pub use datetime::{
     MAX_DATETIME_TICKS, MIN_DATETIME_TICKS, UNIX_EPOCH_TICKS, format_datetime, format_timespan,
@@ -846,6 +853,7 @@ impl CoreLibContext<'_> {
                 let elem_ty = match elem_kind {
                     ArrayElementKind::Bool => ElementType::Boolean,
                     ArrayElementKind::U8 => ElementType::U1,
+                    ArrayElementKind::U16 => ElementType::U2,
                     ArrayElementKind::I32 => ElementType::I4,
                     ArrayElementKind::I64 => ElementType::I8,
                     ArrayElementKind::F32 => ElementType::R4,
@@ -911,24 +919,7 @@ pub fn dispatch_newobj(
     args: &[CoreValue],
 ) -> Result<CoreLibOutcome> {
     match (namespace, type_name) {
-        ("System", "String") => match sig.params.as_slice() {
-            [ElementType::Char, ElementType::I4] => {
-                let ch_raw = require_arg(args, 0)?.expect_i32("String..ctor(char, int)")?;
-                let count = require_arg(args, 1)?.expect_i32("String..ctor(char, int)")?;
-                let Ok(cnt) = usize::try_from(count) else {
-                    return Ok(CoreLibOutcome::throw(
-                        BuiltInExceptionKind::ArgumentOutOfRangeException,
-                    ));
-                };
-                let ch = char::from_u32(u32::from(u16::try_from(ch_raw & 0xFFFF).unwrap_or(0)))
-                    .unwrap_or(char::REPLACEMENT_CHARACTER);
-                let text: String = core::iter::repeat_n(ch, cnt).collect();
-                ctx.maybe_gc(&[])?;
-                let s = ctx.heap.alloc_string(text)?;
-                Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(s))))
-            }
-            _ => Ok(CoreLibOutcome::NotHandled),
-        },
+        ("System", "String") => string::dispatch_ctor(ctx, sig, args),
         ("System.Text", "StringBuilder") => string_builder::dispatch_ctor(ctx, sig, args),
         ("System.Net.Http", "HttpClient") => http::dispatch_http_client_ctor(ctx, sig, args),
         ("System.Net.Http", "StringContent") => http::dispatch_string_content_ctor(ctx, sig, args),
@@ -948,6 +939,7 @@ pub fn dispatch_newobj(
         ("System", "TimeOnly") => calendar::dispatch_timeonly_ctor(ctx, sig, args),
         ("System", "DateTimeOffset") => calendar::dispatch_datetime_offset_ctor(ctx, sig, args),
         ("System", "Guid") => guid::dispatch_ctor(ctx, sig, args),
+        ("System.Text", "Rune") => base64url_rune::dispatch_rune_ctor(ctx, sig, args),
         ("System.Runtime.CompilerServices", "DefaultInterpolatedStringHandler") => {
             interpolated::dispatch_ctor(ctx, sig, args)
         }
@@ -990,6 +982,9 @@ pub fn dispatch_newobj(
         }
         ("System.Security.Cryptography", "AesGcm") => {
             aes_gcm::dispatch_aes_gcm_ctor(ctx, sig, args)
+        }
+        ("System.Security.Cryptography", "ChaCha20Poly1305") => {
+            chacha20_poly1305::dispatch_chacha20_poly1305_ctor(ctx, sig, args)
         }
         ("System.Security.Cryptography", "KeySizes") => {
             aes_gcm::dispatch_key_sizes_ctor(ctx, sig, args)
@@ -1226,6 +1221,7 @@ pub fn dispatch_instance_method(
                             | forge_gc::HeapObject::HmacSha384 { .. }
                             | forge_gc::HeapObject::HmacSha512 { .. }
                             | forge_gc::HeapObject::AesGcm { .. }
+                            | forge_gc::HeapObject::ChaCha20Poly1305 { .. }
                             | forge_gc::HeapObject::RandomNumberGenerator { .. }
                     ) =>
                 {
@@ -1237,6 +1233,7 @@ pub fn dispatch_instance_method(
                         ctx.heap.get(r)?,
                         forge_gc::HeapObject::JsonArrayEnumerator { .. }
                             | forge_gc::HeapObject::JsonObjectEnumerator { .. }
+                            | forge_gc::HeapObject::StringRuneEnumerator { .. }
                             | forge_gc::HeapObject::HttpClient { .. }
                             | forge_gc::HeapObject::HttpResponseMessage { .. }
                             | forge_gc::HeapObject::HttpContent { .. }
@@ -1274,6 +1271,18 @@ pub fn dispatch_instance_method(
             calendar::dispatch_datetime_offset_instance(ctx, method_name, sig, receiver, args)
         }
         ("System", "Guid") => guid::dispatch_instance(ctx, method_name, sig, receiver, args),
+        ("System.Text", "Rune") => {
+            base64url_rune::dispatch_rune_instance(ctx, method_name, sig, receiver, args)
+        }
+        ("System.Text", "StringRuneEnumerator") => {
+            base64url_rune::dispatch_string_rune_enumerator_instance(
+                ctx,
+                method_name,
+                sig,
+                receiver,
+                args,
+            )
+        }
         ("System.Runtime.CompilerServices", "DefaultInterpolatedStringHandler") => {
             interpolated::dispatch_instance(ctx, method_name, sig, receiver, args)
         }
@@ -1374,6 +1383,15 @@ pub fn dispatch_instance_method(
         }
         ("System.Security.Cryptography", "AesGcm") => {
             aes_gcm::dispatch_aes_gcm_instance(ctx, method_name, sig, receiver, args)
+        }
+        ("System.Security.Cryptography", "ChaCha20Poly1305") => {
+            chacha20_poly1305::dispatch_chacha20_poly1305_instance(
+                ctx,
+                method_name,
+                sig,
+                receiver,
+                args,
+            )
         }
         ("System.Security.Cryptography", "KeySizes") => {
             aes_gcm::dispatch_key_sizes_instance(ctx, method_name, sig, receiver)
@@ -1554,6 +1572,12 @@ pub fn dispatch_static_method(
             calendar::dispatch_datetime_offset_static(ctx, method_name, sig, args)
         }
         ("System", "Guid") => guid::dispatch_static(ctx, method_name, sig, args),
+        ("System.Buffers.Text", "Base64Url") => {
+            base64url_rune::dispatch_base64url_static(ctx, method_name, sig, args)
+        }
+        ("System.Text", "Rune") => {
+            base64url_rune::dispatch_rune_static(ctx, method_name, sig, args)
+        }
         ("System.Globalization", "CultureInfo")
             if method_name == "get_InvariantCulture" && sig.params.is_empty() =>
         {
@@ -1715,6 +1739,9 @@ pub fn dispatch_static_method(
         ("System.Security.Cryptography", "AesGcm") => {
             aes_gcm::dispatch_aes_gcm_static(ctx, method_name, sig)
         }
+        ("System.Security.Cryptography", "ChaCha20Poly1305") => Ok(
+            chacha20_poly1305::dispatch_chacha20_poly1305_static(method_name, sig),
+        ),
         ("System", "Random") => crypto::dispatch_random_static(ctx, method_name, sig, args),
         ("System", "Uri") => uri::dispatch_uri_static(ctx, method_name, sig, args),
         ("System.Net", "IPAddress") => net::dispatch_ip_address_static(ctx, method_name, sig, args),

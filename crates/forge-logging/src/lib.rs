@@ -36,6 +36,8 @@
 
 /// Structured JSON log line formatting with correlation metadata and secret redaction.
 pub mod json_format;
+/// Size-based rotating, secret-redacted NDJSON file sink.
+pub mod rotating_sink;
 
 use core::fmt;
 use core::str::FromStr;
@@ -52,6 +54,9 @@ use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
 
 pub use crate::json_format::{
     LogCorrelation, REDACTED_VALUE, format_json_log_line, is_sensitive_log_key, redact_log_fields,
+};
+pub use crate::rotating_sink::{
+    ERR_LOG_SINK_IO, RotatingNdjsonSink, RotatingSinkConfig, RotatingSinkMetrics,
 };
 
 /// Error code for invalid logging filter directives or configuration.
@@ -450,9 +455,9 @@ impl<S: Subscriber> Layer<S> for LogCaptureLayer {
 }
 
 #[derive(Default)]
-struct FieldCollector {
-    message: String,
-    fields: BTreeMap<String, String>,
+pub(crate) struct FieldCollector {
+    pub(crate) message: String,
+    pub(crate) fields: BTreeMap<String, String>,
 }
 
 impl FieldCollector {
