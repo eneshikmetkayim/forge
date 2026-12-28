@@ -28,6 +28,7 @@ use crate::compression::{CompressionConfig, CompressionMiddleware};
 use crate::context::RequestContext;
 use crate::drain::{DrainMiddleware, GracefulDrainController};
 use crate::etag::ETagMiddleware;
+use crate::group::RouteGroup;
 use crate::health::{
     HEALTH_LIVE_PATH, HEALTH_READY_PATH, HealthCheck, HealthRegistry, evaluate_health_report,
 };
@@ -166,6 +167,25 @@ impl WebAppBuilder {
     pub fn with_router(mut self, router: Router) -> Self {
         self.router = self.router.merge(router);
         self
+    }
+
+    /// Mounts a scoped [`RouteGroup`] (including all nested child groups and
+    /// group-scoped middleware) onto this web application.
+    #[must_use]
+    pub fn mount_group(mut self, group: RouteGroup) -> Self {
+        self.router = self.router.mount_group(group);
+        self
+    }
+
+    /// Creates, configures, and mounts a scoped [`RouteGroup`] rooted at
+    /// `prefix` directly onto this web application.
+    #[must_use]
+    pub fn group<F>(self, prefix: impl Into<String>, configure: F) -> Self
+    where
+        F: FnOnce(RouteGroup) -> RouteGroup,
+    {
+        let group = configure(RouteGroup::new(prefix));
+        self.mount_group(group)
     }
 
     /// Registers a route handler for `method` and `pattern`.

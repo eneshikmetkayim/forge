@@ -2016,7 +2016,9 @@ impl TypeTable {
             | TypeId::METER_LISTENER
             | TypeId::WEB_SOCKET
             | TypeId::CLIENT_WEB_SOCKET => target_def == TypeId::IDISPOSABLE,
-            TypeId::JSON_ARRAY_ENUMERATOR | TypeId::JSON_OBJECT_ENUMERATOR => matches!(
+            TypeId::JSON_ARRAY_ENUMERATOR
+            | TypeId::JSON_OBJECT_ENUMERATOR
+            | TypeId::STRING_RUNE_ENUMERATOR => matches!(
                 target_def,
                 TypeId::IENUMERABLE
                     | TypeId::IENUMERABLE_OF_T
@@ -5244,6 +5246,38 @@ impl TypeTable {
                 Some(TypeId::OBJECT),
                 FieldLayout::new(),
             ),
+            make_builtin(
+                TypeId::BASE64_URL,
+                "System.Buffers.Text",
+                "Base64Url",
+                0x0000_0181,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::RUNE,
+                "System.Text",
+                "Rune",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::STRING_RUNE_ENUMERATOR,
+                "System.Text",
+                "StringRuneEnumerator",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::OPERATION_STATUS,
+                "System.Buffers",
+                "OperationStatus",
+                0x0000_0101,
+                Some(TypeId::ENUM),
+                FieldLayout::new(),
+            ),
         ];
 
         for mut desc in builtins {
@@ -5734,6 +5768,10 @@ fn builtin_type_id_by_name(namespace: &str, name: &str) -> Option<TypeId> {
         ("System.Threading", "LockRecursionException") => Some(TypeId::LOCK_RECURSION_EXCEPTION),
         ("System.Threading", "CountdownEvent") => Some(TypeId::COUNTDOWN_EVENT),
         ("System.Security.Cryptography", "ChaCha20Poly1305") => Some(TypeId::CHACHA20_POLY1305),
+        ("System.Buffers.Text", "Base64Url") => Some(TypeId::BASE64_URL),
+        ("System.Text", "Rune") => Some(TypeId::RUNE),
+        ("System.Text", "StringRuneEnumerator") => Some(TypeId::STRING_RUNE_ENUMERATOR),
+        ("System.Buffers", "OperationStatus") => Some(TypeId::OPERATION_STATUS),
         _ => None,
     }
 }
@@ -5789,6 +5827,15 @@ fn populate_builtin_enum_metadata(desc: &mut TypeDescriptor) {
         TypeId::LOCK_RECURSION_POLICY => {
             Some((&[("NoRecursion", 0), ("SupportsRecursion", 1)], false))
         }
+        TypeId::OPERATION_STATUS => Some((
+            &[
+                ("Done", 0),
+                ("DestinationTooSmall", 1),
+                ("NeedMoreData", 2),
+                ("InvalidData", 3),
+            ],
+            false,
+        )),
         TypeId::ACTIVITY_KIND => Some((
             &[
                 ("Internal", 0),

@@ -7,10 +7,10 @@ use forge_clr::{
 };
 use forge_foundation::{ForgeError, Result, WorkspaceInfo};
 
-/// All 14 top-level subcommands exposed by the unified `forge` CLI.
-pub const ALL_SUBCOMMANDS: [&str; 14] = [
-    "doctor", "compat", "info", "audit", "new", "build", "test", "check", "bench", "pack", "sbom",
-    "inspect", "run", "help",
+/// All 16 top-level subcommands exposed by the unified `forge` CLI.
+pub const ALL_SUBCOMMANDS: [&str; 16] = [
+    "init", "clean", "doctor", "compat", "info", "audit", "new", "build", "test", "check", "bench",
+    "pack", "sbom", "inspect", "run", "help",
 ];
 
 /// Help topic requested by `--help` or `forge help [topic]`.
@@ -18,6 +18,10 @@ pub const ALL_SUBCOMMANDS: [&str; 14] = [
 pub enum HelpTopic {
     /// Top-level `forge` usage summary.
     General,
+    /// `forge init` help.
+    Init,
+    /// `forge clean` help.
+    Clean,
     /// `forge doctor` help.
     Doctor,
     /// `forge compat` help.
@@ -115,10 +119,42 @@ pub enum NewAction {
     Create(NewCreateOptions),
 }
 
+/// Options for `forge init [--kind <kind>] [--name <name>] [--dir <path>] [--tier <tier>] [--force] [--dry-run] [--json]`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct InitCliOptions {
+    /// Project kind (`managed-console`, `native-web`, `native-service`, `desktop-app`, `cli-tool`).
+    pub kind: Option<String>,
+    /// Optional explicit project name (inferred from target directory name when omitted).
+    pub name: Option<String>,
+    /// Target directory where `forge.toml` is initialized (defaults to `.`).
+    pub dir: Option<PathBuf>,
+    /// Optional runtime tier override (`tier0`, `tier1`, `tier2`; defaults to `tier0`).
+    pub tier: Option<String>,
+    /// Allow overwriting an existing `forge.toml`.
+    pub force: bool,
+    /// Validate and preview `forge.toml` without writing to disk.
+    pub dry_run: bool,
+    /// Emit deterministic JSON output.
+    pub json: bool,
+}
+
+/// Options for `forge clean [--dir <path>] [--staged-only] [--dry-run] [--json]`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CleanCliOptions {
+    /// Target project or workspace directory (defaults to `.`).
+    pub dir: Option<PathBuf>,
+    /// Clean only staged/cache directories (`dist`, `staging`, `.forge-cache`), preserving `target`.
+    pub staged_only: bool,
+    /// Report planned deletions and reclaimable bytes without deleting anything.
+    pub dry_run: bool,
+    /// Emit deterministic JSON output.
+    pub json: bool,
+}
+
 /// Options for scaffolding a project with `forge new <template> <output-dir>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewCreateOptions {
-    /// Template identifier (`managed-console`, `native-service`, `native-web`, `native-desktop`).
+    /// Template identifier (`managed-console`, `native-service`, `native-web`, `native-desktop`, `cli-tool`, `desktop-app`).
     pub template: String,
     /// Target directory where the project files will be generated.
     pub output_dir: PathBuf,
@@ -128,6 +164,8 @@ pub struct NewCreateOptions {
     pub forge_root: Option<PathBuf>,
     /// Allow writing into an existing non-empty directory.
     pub force: bool,
+    /// Preview planned files and byte counts without writing to disk.
+    pub dry_run: bool,
     /// Emit deterministic JSON output.
     pub json: bool,
 }
@@ -256,6 +294,10 @@ pub enum Command {
     Help(HelpTopic),
     /// Display `forge` version information.
     Version,
+    /// Initialize a validated `forge.toml` project manifest.
+    Init(InitCliOptions),
+    /// Remove known FORGE build and staging output directories safely within `--dir`.
+    Clean(CleanCliOptions),
     /// Probe and report host development environment readiness.
     Doctor(DoctorOptions),
     /// Report honest, evidence-backed FORGE compatibility coverage.
@@ -284,7 +326,7 @@ pub enum Command {
     Sbom(SbomCliOptions),
 }
 
-const TOP_USAGE: &str = "usage: forge <doctor|compat|info|audit|new|build|test|check|bench|pack|sbom|inspect|run|help> [options] | forge --version";
+const TOP_USAGE: &str = "usage: forge <init|clean|doctor|compat|info|audit|new|build|test|check|bench|pack|sbom|inspect|run|help> [options] | forge --version";
 
 /// Parses command-line arguments (excluding `argv[0]`) into a typed [`Command`].
 ///
@@ -306,6 +348,8 @@ where
         "-h" | "--help" => Ok(Command::Help(HelpTopic::General)),
         "-V" | "--version" | "version" => Ok(Command::Version),
         "help" => parse_help_args(rest),
+        "init" => parse_init_args(rest),
+        "clean" => parse_clean_args(rest),
         "doctor" => parse_doctor_args(rest),
         "compat" => parse_compat_args(rest),
         "info" => parse_info_args(rest),
@@ -330,6 +374,8 @@ fn parse_help_args(args: &[String]) -> Result<Command> {
     match args {
         [] => Ok(Command::Help(HelpTopic::General)),
         [topic] => match topic.as_str() {
+            "init" => Ok(Command::Help(HelpTopic::Init)),
+            "clean" => Ok(Command::Help(HelpTopic::Clean)),
             "doctor" => Ok(Command::Help(HelpTopic::Doctor)),
             "compat" => Ok(Command::Help(HelpTopic::Compat)),
             "info" => Ok(Command::Help(HelpTopic::Info)),
@@ -346,16 +392,153 @@ fn parse_help_args(args: &[String]) -> Result<Command> {
             "help" => Ok(Command::Help(HelpTopic::General)),
             other => Err(
                 ForgeError::tooling(701, format!("unknown help topic: {other}")).with_context(
-                    "valid topics: doctor, compat, info, audit, new, build, test, check, bench, pack, sbom, inspect, run, help",
+                    "valid topics: init, clean, doctor, compat, info, audit, new, build, test, check, bench, pack, sbom, inspect, run, help",
                 ),
             ),
         },
         _ => Err(
             ForgeError::tooling(702, "too many arguments to `forge help`").with_context(
-                "usage: forge help [doctor|compat|info|audit|new|build|test|check|bench|pack|sbom|inspect|run|help]",
+                "usage: forge help [init|clean|doctor|compat|info|audit|new|build|test|check|bench|pack|sbom|inspect|run|help]",
             ),
         ),
     }
+}
+
+fn parse_init_args(args: &[String]) -> Result<Command> {
+    const USAGE: &str = "usage: forge init [--kind <kind>] [--name <name>] [--dir <path>] [--tier <tier>] [--force] [--dry-run] [--json]";
+    let mut opts = InitCliOptions::default();
+    let mut idx = 0;
+
+    while let Some(arg) = args.get(idx) {
+        let (flag, inline) = match arg.split_once('=') {
+            Some((lhs, rhs)) => (lhs, Some(rhs)),
+            None => (arg.as_str(), None),
+        };
+        match flag {
+            "-h" | "--help" if inline.is_none() => return Ok(Command::Help(HelpTopic::Init)),
+            "--dry-run" if inline.is_none() => opts.dry_run = true,
+            "--force" if inline.is_none() => opts.force = true,
+            "--json" if inline.is_none() => opts.json = true,
+            "--kind" => {
+                let raw = take_flag_value(
+                    args,
+                    &mut idx,
+                    inline,
+                    751,
+                    "--kind requires a project kind value",
+                    USAGE,
+                )?;
+                opts.kind = Some(raw.to_owned());
+            }
+            "--name" => {
+                let raw = take_flag_value(
+                    args,
+                    &mut idx,
+                    inline,
+                    751,
+                    "--name requires a project name argument",
+                    USAGE,
+                )?;
+                opts.name = Some(raw.to_owned());
+            }
+            "--dir" | "--path" => {
+                let raw = take_flag_value(
+                    args,
+                    &mut idx,
+                    inline,
+                    751,
+                    "--dir requires a directory path argument",
+                    USAGE,
+                )?;
+                if raw.trim().is_empty() {
+                    return Err(ForgeError::tooling(
+                        751,
+                        "--dir requires a non-empty directory path",
+                    )
+                    .with_context(USAGE));
+                }
+                opts.dir = Some(PathBuf::from(raw));
+            }
+            "--tier" => {
+                let raw = take_flag_value(
+                    args,
+                    &mut idx,
+                    inline,
+                    751,
+                    "--tier requires a runtime tier value (tier0|tier1|tier2)",
+                    USAGE,
+                )?;
+                opts.tier = Some(raw.to_owned());
+            }
+            other => {
+                return Err(ForgeError::tooling(
+                    752,
+                    format!("unrecognized option or argument for `forge init`: {other}"),
+                )
+                .with_context(USAGE));
+            }
+        }
+        idx += 1;
+    }
+
+    Ok(Command::Init(opts))
+}
+
+fn parse_clean_args(args: &[String]) -> Result<Command> {
+    const USAGE: &str = "usage: forge clean [--dir <path>] [--staged-only] [--dry-run] [--json]";
+    let mut opts = CleanCliOptions::default();
+    let mut idx = 0;
+
+    while let Some(arg) = args.get(idx) {
+        let (flag, inline) = match arg.split_once('=') {
+            Some((lhs, rhs)) => (lhs, Some(rhs)),
+            None => (arg.as_str(), None),
+        };
+        match flag {
+            "-h" | "--help" if inline.is_none() => return Ok(Command::Help(HelpTopic::Clean)),
+            "--staged-only" if inline.is_none() => opts.staged_only = true,
+            "--dry-run" if inline.is_none() => opts.dry_run = true,
+            "--json" if inline.is_none() => opts.json = true,
+            "--dir" | "--path" => {
+                let raw = take_flag_value(
+                    args,
+                    &mut idx,
+                    inline,
+                    753,
+                    "--dir requires a directory path argument",
+                    USAGE,
+                )?;
+                if raw.trim().is_empty() {
+                    return Err(ForgeError::tooling(
+                        753,
+                        "--dir requires a non-empty directory path",
+                    )
+                    .with_context(USAGE));
+                }
+                opts.dir = Some(PathBuf::from(raw));
+            }
+            other if other.starts_with('-') => {
+                return Err(ForgeError::tooling(
+                    754,
+                    format!("unrecognized option for `forge clean`: {arg}"),
+                )
+                .with_context(USAGE));
+            }
+            positional => {
+                if opts.dir.is_some() {
+                    return Err(ForgeError::tooling(
+                        755,
+                        format!("unexpected extra positional argument: {positional}"),
+                    )
+                    .with_context(USAGE));
+                }
+                opts.dir = Some(PathBuf::from(positional));
+            }
+        }
+        idx += 1;
+    }
+
+    Ok(Command::Clean(opts))
 }
 
 fn parse_doctor_args(args: &[String]) -> Result<Command> {
@@ -688,13 +871,18 @@ fn take_flag_value<'a>(
         .ok_or_else(|| ForgeError::tooling(code, msg).with_context(usage))
 }
 
-fn finalize_new_create(
-    template_flag: Option<String>,
-    positionals: Vec<String>,
+struct NewCreateFlags {
     name: Option<String>,
     forge_root: Option<PathBuf>,
     force: bool,
+    dry_run: bool,
     json: bool,
+}
+
+fn finalize_new_create(
+    template_flag: Option<String>,
+    positionals: Vec<String>,
+    flags: NewCreateFlags,
     usage: &str,
 ) -> Result<Command> {
     let mut pos_iter = positionals.into_iter();
@@ -720,17 +908,19 @@ fn finalize_new_create(
     Ok(Command::New(NewAction::Create(NewCreateOptions {
         template,
         output_dir,
-        name,
-        forge_root,
-        force,
-        json,
+        name: flags.name,
+        forge_root: flags.forge_root,
+        force: flags.force,
+        dry_run: flags.dry_run,
+        json: flags.json,
     })))
 }
 
 fn parse_new_args(args: &[String]) -> Result<Command> {
-    const USAGE: &str = "usage: forge new --list [--json] | forge new [--template] <template> <output-dir> [--name <name>] [--forge-root <path>] [--force] [--json]";
+    const USAGE: &str = "usage: forge new --list [--json] | forge new [--template] <template> <output-dir> [--name <name>] [--forge-root <path>] [--force] [--dry-run] [--json]";
     let mut list = false;
     let mut force = false;
+    let mut dry_run = false;
     let mut json = false;
     let mut template_flag: Option<String> = None;
     let mut name: Option<String> = None;
@@ -747,6 +937,7 @@ fn parse_new_args(args: &[String]) -> Result<Command> {
             "-h" | "--help" if inline.is_none() => return Ok(Command::Help(HelpTopic::New)),
             "--list" if inline.is_none() => list = true,
             "--force" if inline.is_none() => force = true,
+            "--dry-run" if inline.is_none() => dry_run = true,
             "--json" if inline.is_none() => json = true,
             "--template" => {
                 let raw = take_flag_value(
@@ -799,6 +990,7 @@ fn parse_new_args(args: &[String]) -> Result<Command> {
             || name.is_some()
             || forge_root.is_some()
             || force
+            || dry_run
         {
             return Err(ForgeError::tooling(
                 723,
@@ -812,10 +1004,13 @@ fn parse_new_args(args: &[String]) -> Result<Command> {
     finalize_new_create(
         template_flag,
         positionals,
-        name,
-        forge_root,
-        force,
-        json,
+        NewCreateFlags {
+            name,
+            forge_root,
+            force,
+            dry_run,
+            json,
+        },
         USAGE,
     )
 }
@@ -1279,6 +1474,34 @@ pub fn render_version() -> String {
     )
 }
 
+const HELP_INIT: &str = "Usage:\n\
+   forge init [--kind <kind>] [--name <name>] [--dir <path>] [--tier <tier>] [--force] [--dry-run] [--json]\n\
+ \n\
+ Initializes a validated `forge.toml` project manifest (`[project]`, `[runtime]`,\n\
+ `[packaging]`) with strict Windows reserved-name and path-traversal checks.\n\
+ \n\
+ Options:\n\
+   --kind <kind>   Project kind: managed-console, native-web, native-service, desktop-app, cli-tool\n\
+   --name <name>   Project identifier (default: inferred from target directory)\n\
+   --dir <path>    Target directory for forge.toml (default: current directory)\n\
+   --tier <tier>   Execution tier: tier0, tier1, tier2 (default: tier0)\n\
+   --force         Overwrite an existing forge.toml\n\
+   --dry-run       Validate and preview forge.toml without writing to disk\n\
+   --json          Emit deterministic machine-readable JSON output\n";
+
+const HELP_CLEAN: &str = "Usage:\n\
+   forge clean [--dir <path>] [--staged-only] [--dry-run] [--json]\n\
+ \n\
+ Removes ONLY known FORGE output directories (`dist`, `staging`, `.forge-cache`,\n\
+ and `target` unless `--staged-only`) strictly verified as canonical descendants\n\
+ of `--dir` (rejecting symlinks, junctions, and escaping paths).\n\
+ \n\
+ Options:\n\
+   --dir <path>    Target directory to clean (default: current directory)\n\
+   --staged-only   Remove only dist, staging, and .forge-cache (preserve target)\n\
+   --dry-run       Report planned removals and reclaimable bytes without deleting\n\
+   --json          Emit deterministic machine-readable JSON output\n";
+
 const HELP_DOCTOR: &str = "Usage:\n\
    forge doctor [--json]\n\
  \n\
@@ -1337,13 +1560,15 @@ const HELP_RUN: &str = "Usage:\n\
 
 const HELP_NEW: &str = "Usage:\n\
    forge new --list [--json]\n\
-   forge new [--template] <template> <output-dir> [--name <name>] [--forge-root <path>] [--force] [--json]\n\
+   forge new [--template] <template> <output-dir> [--name <name>] [--forge-root <path>] [--force] [--dry-run] [--json]\n\
  \n\
  Templates:\n\
    managed-console  Minimal .NET 10.0 C# console app executable on ForgeCLR\n\
    native-service   Rust-native service (forge-config, forge-logging, forge-di, forge-hosting)\n\
    native-web       Rust-native HTTP web service (ObservabilityMiddleware /metrics, RequestIdMiddleware, CompressionMiddleware, health probes)\n\
    native-desktop   Windows 11 Direct2D/DirectWrite Fluent 2 desktop app (ADR-004)\n\
+   cli-tool         Rust-native CLI tool built on forge-foundation with structured errors & JSON output\n\
+   desktop-app      Windows 11 Direct2D/DirectWrite Fluent 2 desktop app with forge.toml manifest & theme/backdrop hooks\n\
  \n\
  Options:\n\
    --list               List available templates and descriptions\n\
@@ -1351,6 +1576,7 @@ const HELP_NEW: &str = "Usage:\n\
    --name <name>        Override the generated project/package name\n\
    --forge-root <path>  Local FORGE workspace root for native path dependencies\n\
    --force              Allow scaffolding into an existing non-empty directory\n\
+   --dry-run            Preview planned files and byte counts without writing to disk\n\
    --json               Emit deterministic machine-readable JSON output\n";
 
 const HELP_BUILD: &str = "Usage:\n\
@@ -1448,6 +1674,8 @@ pub fn render_help(topic: HelpTopic) -> String {
                forge --help\n\
              \n\
              Commands:\n\
+               init     Initialize a validated forge.toml project manifest (--dry-run supported)\n\
+               clean    Safely clean known FORGE output directories (dist, staging, .forge-cache, target)\n\
                doctor   Probe Rust, Cargo, .NET 10 SDK, and FORGE execution plane readiness\n\
                compat   Display honest, evidence-backed .NET 10 LTS compatibility coverage\n\
                info     Display fast workspace version, license, layer crate counts, and CLI subcommands\n\
@@ -1466,6 +1694,8 @@ pub fn render_help(topic: HelpTopic) -> String {
              Run `forge help <command>` for subcommand options.\n",
             version = WorkspaceInfo::current().workspace_version()
         ),
+        HelpTopic::Init => String::from(HELP_INIT),
+        HelpTopic::Clean => String::from(HELP_CLEAN),
         HelpTopic::Doctor => String::from(HELP_DOCTOR),
         HelpTopic::Compat => String::from(HELP_COMPAT),
         HelpTopic::Info => String::from(HELP_INFO),
@@ -1556,6 +1786,7 @@ mod tests {
                 name: Some(String::from("demo-web")),
                 forge_root: Some(PathBuf::from("C:/forge")),
                 force: true,
+                dry_run: false,
                 json: true,
             }))
         );
@@ -1600,19 +1831,73 @@ mod tests {
                 name: None,
                 forge_root: None,
                 force: false,
+                dry_run: false,
                 json: true,
             }))
         );
         assert_eq!(
-            parse_args(["new", "--template=native-web", "out/web-eq"])?,
+            parse_args(["new", "--template=native-web", "out/web-eq", "--dry-run"])?,
             Command::New(NewAction::Create(NewCreateOptions {
                 template: String::from("native-web"),
                 output_dir: PathBuf::from("out/web-eq"),
                 name: None,
                 forge_root: None,
                 force: false,
+                dry_run: true,
                 json: false,
             }))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn parses_init_and_clean_subcommands() -> Result<()> {
+        assert_eq!(
+            parse_args([
+                "init",
+                "--kind",
+                "cli-tool",
+                "--name",
+                "my-tool",
+                "--dir=out/tool",
+                "--tier",
+                "tier2",
+                "--dry-run",
+                "--json"
+            ])?,
+            Command::Init(InitCliOptions {
+                kind: Some(String::from("cli-tool")),
+                name: Some(String::from("my-tool")),
+                dir: Some(PathBuf::from("out/tool")),
+                tier: Some(String::from("tier2")),
+                force: false,
+                dry_run: true,
+                json: true,
+            })
+        );
+        assert_eq!(
+            parse_args([
+                "clean",
+                "--dir",
+                "work",
+                "--staged-only",
+                "--dry-run",
+                "--json"
+            ])?,
+            Command::Clean(CleanCliOptions {
+                dir: Some(PathBuf::from("work")),
+                staged_only: true,
+                dry_run: true,
+                json: true,
+            })
+        );
+        assert_eq!(
+            parse_args(["help", "init"])?,
+            Command::Help(HelpTopic::Init)
+        );
+        assert_eq!(
+            parse_args(["help", "clean"])?,
+            Command::Help(HelpTopic::Clean)
         );
         Ok(())
     }
@@ -1990,6 +2275,8 @@ mod tests {
 
         for topic in [
             HelpTopic::General,
+            HelpTopic::Init,
+            HelpTopic::Clean,
             HelpTopic::Doctor,
             HelpTopic::Compat,
             HelpTopic::Info,

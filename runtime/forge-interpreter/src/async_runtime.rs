@@ -434,12 +434,17 @@ where
                         &mut worker.unhandled_exception,
                         None,
                     );
-                    exec.prepare_frame_with_generics(
+                    let res = exec.prepare_frame_with_generics(
                         cont.move_next_token,
                         vec![Value::ObjectRef(cont.state_machine)],
                         cont.type_args,
                         Vec::new(),
-                    )
+                    );
+                    if let Ok(ref frame) = res {
+                        let entry = state.pinned_worker_roots.entry(worker_tid).or_default();
+                        frame.collect_roots(entry);
+                    }
+                    res
                 };
                 match frame_res {
                     Ok(frame) => {

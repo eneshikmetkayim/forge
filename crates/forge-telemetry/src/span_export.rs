@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use forge_foundation::{ErrorCode, ErrorDomain, ForgeError, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::redaction::TelemetryRedactor;
 use crate::w3c::W3cTraceParent;
 
 /// Error code returned when constructing an invalid span record or span
@@ -327,6 +328,31 @@ impl InMemorySpanExporter {
         guard.dropped_spans = 0;
     }
 
+    /// Redacts sensitive attributes using `redactor` before recording `span` into the
+    /// bounded ring buffer.
+    pub fn record_redacted(&self, mut span: SpanRecord, redactor: &TelemetryRedactor) {
+        let _ = redactor.redact_attributes_in_place(&mut span.attributes);
+        self.record(span);
+    }
+
+    /// Serializes the buffered spans into a clean, deterministic RFC 8259 JSON
+    /// trace payload after applying `redactor` to every span's attributes.
+    pub fn export_redacted_json(&self, redactor: &TelemetryRedactor) -> String {
+        let (max_spans, dropped_spans, spans) = {
+            let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            (
+                guard.max_spans,
+                guard.dropped_spans,
+                guard
+                    .spans
+                    .iter()
+                    .map(|span| redactor.redact_span(span))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        render_spans_json(max_spans, dropped_spans, &spans)
+    }
+
     /// Serializes the buffered spans into a clean, deterministic RFC 8259 JSON
     /// trace payload.
     pub fn export_json(&self) -> String {
@@ -338,28 +364,7 @@ impl InMemorySpanExporter {
                 guard.spans.iter().cloned().collect::<Vec<_>>(),
             )
         };
-
-        let mut out = String::new();
-        out.push_str("{\n");
-        out.push_str("  \"schema\": \"forge.trace.v1\",\n");
-        let _ = writeln!(out, "  \"max_spans\": {max_spans},");
-        let _ = writeln!(out, "  \"span_count\": {},", spans.len());
-        let _ = writeln!(out, "  \"dropped_spans\": {dropped_spans},");
-        if spans.is_empty() {
-            out.push_str("  \"spans\": []\n");
-        } else {
-            out.push_str("  \"spans\": [\n");
-            for (idx, span) in spans.iter().enumerate() {
-                write_span_json(span, &mut out);
-                if idx + 1 < spans.len() {
-                    out.push(',');
-                }
-                out.push('\n');
-            }
-            out.push_str("  ]\n");
-        }
-        out.push_str("}\n");
-        out
+        render_spans_json(max_spans, dropped_spans, &spans)
     }
 }
 
@@ -372,6 +377,30 @@ impl fmt::Debug for InMemorySpanExporter {
             .field("dropped_spans", &guard.dropped_spans)
             .finish()
     }
+}
+
+fn render_spans_json(max_spans: usize, dropped_spans: u64, spans: &[SpanRecord]) -> String {
+    let mut out = String::new();
+    out.push_str("{\n");
+    out.push_str("  \"schema\": \"forge.trace.v1\",\n");
+    let _ = writeln!(out, "  \"max_spans\": {max_spans},");
+    let _ = writeln!(out, "  \"span_count\": {},", spans.len());
+    let _ = writeln!(out, "  \"dropped_spans\": {dropped_spans},");
+    if spans.is_empty() {
+        out.push_str("  \"spans\": []\n");
+    } else {
+        out.push_str("  \"spans\": [\n");
+        for (idx, span) in spans.iter().enumerate() {
+            write_span_json(span, &mut out);
+            if idx + 1 < spans.len() {
+                out.push(',');
+            }
+            out.push('\n');
+        }
+        out.push_str("  ]\n");
+    }
+    out.push_str("}\n");
+    out
 }
 
 fn write_span_json(span: &SpanRecord, out: &mut String) {

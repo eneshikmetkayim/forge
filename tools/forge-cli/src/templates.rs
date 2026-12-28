@@ -8,6 +8,10 @@ use forge_foundation::{ExecutionPlane, ForgeError, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::cli::NewCreateOptions;
+use crate::manifest::{
+    ForgeManifest, ManifestProjectKind, RuntimeTier, validate_project_name,
+    validate_target_path_safety,
+};
 
 /// Built-in FORGE project template identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -21,16 +25,22 @@ pub enum TemplateKind {
     NativeWeb,
     /// Idiomatic Windows 11 Direct2D/DirectWrite Fluent 2 desktop application (`forge-ui-core`, `forge-ui-fluent`, `forge-ui-d2d`).
     NativeDesktop,
+    /// Idiomatic Rust-native command-line tool built on `forge-foundation` with `forge.toml`.
+    CliTool,
+    /// Windows 11 Direct2D/DirectWrite Fluent 2 desktop application with `forge.toml` and theme/backdrop hooks.
+    DesktopApp,
 }
 
 impl TemplateKind {
     /// Returns all supported built-in templates in canonical display order.
-    pub const fn all() -> [Self; 4] {
+    pub const fn all() -> [Self; 6] {
         [
             Self::ManagedConsole,
             Self::NativeService,
             Self::NativeWeb,
             Self::NativeDesktop,
+            Self::CliTool,
+            Self::DesktopApp,
         ]
     }
 
@@ -45,12 +55,14 @@ impl TemplateKind {
             "native-service" => Ok(Self::NativeService),
             "native-web" => Ok(Self::NativeWeb),
             "native-desktop" => Ok(Self::NativeDesktop),
+            "cli-tool" => Ok(Self::CliTool),
+            "desktop-app" => Ok(Self::DesktopApp),
             other => Err(ForgeError::tooling(
                 740,
                 format!("unknown template: {other}"),
             )
             .with_context(
-                "available templates: managed-console, native-service, native-web, native-desktop",
+                "available templates: managed-console, native-service, native-web, native-desktop, cli-tool, desktop-app",
             )),
         }
     }
@@ -62,6 +74,8 @@ impl TemplateKind {
             Self::NativeService => "native-service",
             Self::NativeWeb => "native-web",
             Self::NativeDesktop => "native-desktop",
+            Self::CliTool => "cli-tool",
+            Self::DesktopApp => "desktop-app",
         }
     }
 
@@ -69,9 +83,11 @@ impl TemplateKind {
     pub const fn execution_plane(self) -> ExecutionPlane {
         match self {
             Self::ManagedConsole => ExecutionPlane::ForgeClr,
-            Self::NativeService | Self::NativeWeb | Self::NativeDesktop => {
-                ExecutionPlane::RustNative
-            }
+            Self::NativeService
+            | Self::NativeWeb
+            | Self::NativeDesktop
+            | Self::CliTool
+            | Self::DesktopApp => ExecutionPlane::RustNative,
         }
     }
 
@@ -89,6 +105,12 @@ impl TemplateKind {
             }
             Self::NativeDesktop => {
                 "Windows 11 Direct2D/DirectWrite Fluent 2 desktop app using forge-ui-core, forge-ui-fluent, and forge-ui-d2d"
+            }
+            Self::CliTool => {
+                "Rust-native command-line tool built on forge-foundation with structured ForgeError diagnostics, --json output, and forge.toml"
+            }
+            Self::DesktopApp => {
+                "Windows 11 Direct2D/DirectWrite Fluent 2 desktop app with forge.toml manifest, DPI-aware config, and Light/Dark theme hooks (ADR-004)"
             }
         }
     }
@@ -119,7 +141,16 @@ pub struct TemplateListReport {
     pub templates: Vec<TemplateDescriptor>,
 }
 
-/// Structured output of `forge new <template> <output-dir> --json`.
+/// Single planned or written file entry inside [`ScaffoldReport`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlannedFile {
+    /// Relative path inside the target project directory.
+    pub path: String,
+    /// Exact UTF-8 byte length of the generated file contents.
+    pub bytes: usize,
+}
+
+/// Structured output of `forge new <template> <output-dir> [--dry-run] --json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScaffoldReport {
     /// Template identifier that was scaffolded.
@@ -128,13 +159,19 @@ pub struct ScaffoldReport {
     pub execution_plane: ExecutionPlane,
     /// Normalized project/package name used in generated manifests and source files.
     pub project_name: String,
-    /// Target directory where files were created.
+    /// Target directory where files were (or would be) created.
     pub output_dir: String,
+    /// Whether `--dry-run` prevented writing any files to disk.
+    pub dry_run: bool,
     /// Resolved FORGE workspace root used for local Rust path dependencies, if applicable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forge_root: Option<String>,
-    /// Relative paths of files generated inside `output_dir`.
+    /// Relative paths of files written inside `output_dir` (empty when `dry_run == true`).
     pub created_files: Vec<String>,
+    /// All planned files with their exact UTF-8 byte lengths.
+    pub planned_files: Vec<PlannedFile>,
+    /// Sum of UTF-8 byte lengths across all planned files.
+    pub total_bytes: usize,
 }
 
 /// Returns the structured list of all built-in templates.
@@ -148,7 +185,9 @@ pub fn list_templates() -> TemplateListReport {
                 TemplateKind::ManagedConsole => String::from("csharp"),
                 TemplateKind::NativeService
                 | TemplateKind::NativeWeb
-                | TemplateKind::NativeDesktop => String::from("rust"),
+                | TemplateKind::NativeDesktop
+                | TemplateKind::CliTool
+                | TemplateKind::DesktopApp => String::from("rust"),
             },
             description: kind.description().to_owned(),
         })
@@ -176,88 +215,136 @@ pub fn format_template_list_text(report: &TemplateListReport) -> String {
 /// Formats a [`ScaffoldReport`] for human-readable terminal output.
 pub fn format_scaffold_text(report: &ScaffoldReport) -> String {
     let mut out = String::new();
-    let _ = writeln!(
-        out,
-        "Created `{}` project `{}` in {}",
-        report.template, report.project_name, report.output_dir
-    );
+    if report.dry_run {
+        let _ = writeln!(
+            out,
+            "Dry-run: would create `{}` project `{}` in {} ({} bytes total)",
+            report.template, report.project_name, report.output_dir, report.total_bytes
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "Created `{}` project `{}` in {}",
+            report.template, report.project_name, report.output_dir
+        );
+    }
     if let Some(root) = &report.forge_root {
         let _ = writeln!(out, "FORGE workspace root: {root}");
     }
-    let _ = writeln!(out, "Files:");
-    for file in &report.created_files {
-        let _ = writeln!(out, "  - {file}");
+    let _ = writeln!(
+        out,
+        "{}",
+        if report.dry_run {
+            "Planned files:"
+        } else {
+            "Files:"
+        }
+    );
+    for file in &report.planned_files {
+        let _ = writeln!(out, "  - {} ({} bytes)", file.path, file.bytes);
     }
     out
 }
 
 /// Scaffolds a project from the template specified in `options`.
 ///
-/// Refuses to overwrite a non-empty existing directory unless `options.force` is `true`.
+/// Refuses to overwrite a non-empty existing directory unless `options.force` is `true`,
+/// and enforces strict path-traversal and Windows reserved device-name validation on both
+/// target paths and project names. When `options.dry_run` is `true`, validates everything
+/// and reports planned files and byte counts without touching the filesystem.
 ///
 /// # Errors
 ///
 /// Returns a structured [`ForgeError`] in [`forge_foundation::ErrorDomain::Tooling`] if the
-/// template is unknown, the project name is invalid, the target directory is non-empty
-/// without `--force`, the FORGE workspace root cannot be resolved for a native template,
-/// or filesystem I/O fails.
+/// template is unknown, the project name or output directory is invalid, the target directory
+/// is non-empty without `--force`, the FORGE workspace root cannot be resolved for a native
+/// template, or filesystem I/O fails.
 pub fn scaffold_project(options: &NewCreateOptions) -> Result<ScaffoldReport> {
     let kind = TemplateKind::parse(&options.template)?;
+    validate_target_path_safety(&options.output_dir)?;
     let raw_name = derive_raw_name(options.name.as_deref(), &options.output_dir)?;
+    let validated_raw_name = validate_project_name(&raw_name)?;
 
-    validate_target_dir(&options.output_dir, options.force)?;
+    if !options.dry_run {
+        validate_target_dir(&options.output_dir, options.force)?;
+    }
 
     let (project_name, resolved_root, files) = match kind {
         TemplateKind::ManagedConsole => {
-            let cs_name = sanitize_csharp_name(&raw_name)?;
+            let cs_name = sanitize_csharp_name(&validated_raw_name)?;
             let generated = generate_managed_console(&cs_name);
             (cs_name, None, generated)
         }
         TemplateKind::NativeService => {
-            let pkg_name = sanitize_rust_package_name(&raw_name)?;
+            let pkg_name = sanitize_rust_package_name(&validated_raw_name)?;
             let root = resolve_forge_root(options.forge_root.as_deref())?;
             let root_str = normalize_toml_path(&root);
             let generated = generate_native_service(&pkg_name, &root_str);
             (pkg_name, Some(root_str), generated)
         }
         TemplateKind::NativeWeb => {
-            let pkg_name = sanitize_rust_package_name(&raw_name)?;
+            let pkg_name = sanitize_rust_package_name(&validated_raw_name)?;
             let root = resolve_forge_root(options.forge_root.as_deref())?;
             let root_str = normalize_toml_path(&root);
             let generated = generate_native_web(&pkg_name, &root_str);
             (pkg_name, Some(root_str), generated)
         }
         TemplateKind::NativeDesktop => {
-            let pkg_name = sanitize_rust_package_name(&raw_name)?;
+            let pkg_name = sanitize_rust_package_name(&validated_raw_name)?;
             let root = resolve_forge_root(options.forge_root.as_deref())?;
             let root_str = normalize_toml_path(&root);
             let generated = generate_native_desktop(&pkg_name, &root_str);
             (pkg_name, Some(root_str), generated)
         }
+        TemplateKind::CliTool => {
+            let pkg_name = sanitize_rust_package_name(&validated_raw_name)?;
+            let root = resolve_forge_root(options.forge_root.as_deref())?;
+            let root_str = normalize_toml_path(&root);
+            let generated = generate_cli_tool(&pkg_name, &root_str)?;
+            (pkg_name, Some(root_str), generated)
+        }
+        TemplateKind::DesktopApp => {
+            let pkg_name = sanitize_rust_package_name(&validated_raw_name)?;
+            let root = resolve_forge_root(options.forge_root.as_deref())?;
+            let root_str = normalize_toml_path(&root);
+            let generated = generate_desktop_app(&pkg_name, &root_str)?;
+            (pkg_name, Some(root_str), generated)
+        }
     };
 
-    fs::create_dir_all(&options.output_dir).map_err(|err| {
-        ForgeError::tooling(741, "failed to create target project directory")
-            .with_context(options.output_dir.display().to_string())
-            .with_source(err)
-    })?;
+    let planned_files: Vec<PlannedFile> = files
+        .iter()
+        .map(|(rel_path, content)| PlannedFile {
+            path: rel_path.clone(),
+            bytes: content.len(),
+        })
+        .collect();
+    let total_bytes: usize = planned_files.iter().map(|f| f.bytes).sum();
 
-    let mut created_files = Vec::with_capacity(files.len());
-    for (rel_path, content) in files {
-        let full_path = options.output_dir.join(&rel_path);
-        if let Some(parent) = full_path.parent() {
-            fs::create_dir_all(parent).map_err(|err| {
-                ForgeError::tooling(742, "failed to create parent directory for template file")
-                    .with_context(parent.display().to_string())
-                    .with_source(err)
-            })?;
-        }
-        fs::write(&full_path, content).map_err(|err| {
-            ForgeError::tooling(743, "failed to write generated template file")
-                .with_context(full_path.display().to_string())
+    let mut created_files = Vec::new();
+    if !options.dry_run {
+        fs::create_dir_all(&options.output_dir).map_err(|err| {
+            ForgeError::tooling(741, "failed to create target project directory")
+                .with_context(options.output_dir.display().to_string())
                 .with_source(err)
         })?;
-        created_files.push(rel_path);
+
+        for (rel_path, content) in files {
+            let full_path = options.output_dir.join(&rel_path);
+            if let Some(parent) = full_path.parent() {
+                fs::create_dir_all(parent).map_err(|err| {
+                    ForgeError::tooling(742, "failed to create parent directory for template file")
+                        .with_context(parent.display().to_string())
+                        .with_source(err)
+                })?;
+            }
+            fs::write(&full_path, content).map_err(|err| {
+                ForgeError::tooling(743, "failed to write generated template file")
+                    .with_context(full_path.display().to_string())
+                    .with_source(err)
+            })?;
+            created_files.push(rel_path);
+        }
     }
 
     Ok(ScaffoldReport {
@@ -265,8 +352,11 @@ pub fn scaffold_project(options: &NewCreateOptions) -> Result<ScaffoldReport> {
         execution_plane: kind.execution_plane(),
         project_name,
         output_dir: options.output_dir.display().to_string(),
+        dry_run: options.dry_run,
         forge_root: resolved_root,
         created_files,
+        planned_files,
+        total_bytes,
     })
 }
 
@@ -1150,6 +1240,130 @@ fn main() -> ExitCode {{
     ]
 }
 
+fn generate_cli_tool(pkg_name: &str, forge_root: &str) -> Result<Vec<(String, String)>> {
+    let cargo_toml = format!(
+        r#"[workspace]
+
+[package]
+name = "{pkg_name}"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.0"
+publish = false
+
+[dependencies]
+forge-foundation = {{ path = "{forge_root}/crates/forge-foundation" }}
+serde = {{ version = "1.0", features = ["derive"] }}
+serde_json = "1.0"
+
+{WORKSPACE_LINTS_TOML}"#
+    );
+
+    let main_rs = format!(
+        r#"//! Rust-native FORGE CLI tool scaffolded via `forge new cli-tool`.
+
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+
+use std::env;
+use std::process::ExitCode;
+
+use forge_foundation::{{ForgeError, Result, WorkspaceInfo}};
+use serde::Serialize;
+
+#[derive(Debug, Serialize)]
+struct StatusPayload {{
+    tool: &'static str,
+    version: &'static str,
+    target: String,
+    ok: bool,
+}}
+
+fn run_cli<I>(args: I) -> Result<String>
+where
+    I: IntoIterator<Item = String>,
+{{
+    let mut json = false;
+    for arg in args {{
+        match arg.as_str() {{
+            "-h" | "--help" => {{
+                return Ok(String::from(
+                    "Usage: {pkg_name} [--json] [--help] [--version]\n",
+                ));
+            }}
+            "-V" | "--version" => {{
+                return Ok(String::from("{pkg_name} 0.1.0\n"));
+            }}
+            "--json" => json = true,
+            other => {{
+                return Err(ForgeError::tooling(
+                    901,
+                    format!("unrecognized argument: {{other}}"),
+                ));
+            }}
+        }}
+    }}
+
+    let info = WorkspaceInfo::current();
+    let payload = StatusPayload {{
+        tool: "{pkg_name}",
+        version: "0.1.0",
+        target: info.primary_target().to_string(),
+        ok: true,
+    }};
+
+    if json {{
+        let mut rendered = serde_json::to_string_pretty(&payload).map_err(|err| {{
+            ForgeError::tooling(902, "failed to serialize JSON output").with_source(err)
+        }})?;
+        rendered.push('\n');
+        Ok(rendered)
+    }} else {{
+        Ok(format!(
+            "{{}} v{{}} (target={{}}, ok={{}})\n",
+            payload.tool, payload.version, payload.target, payload.ok
+        ))
+    }}
+}}
+
+fn main() -> ExitCode {{
+    match run_cli(env::args().skip(1)) {{
+        Ok(output) => {{
+            print!("{{output}}");
+            ExitCode::SUCCESS
+        }}
+        Err(err) => {{
+            eprintln!("error: {{err}}");
+            ExitCode::FAILURE
+        }}
+    }}
+}}
+"#
+    );
+
+    let forge_toml =
+        ForgeManifest::new(pkg_name, ManifestProjectKind::CliTool, RuntimeTier::Tier0)?
+            .to_toml_string();
+
+    Ok(vec![
+        (String::from("Cargo.toml"), cargo_toml),
+        (String::from("forge.toml"), forge_toml),
+        (String::from("src/main.rs"), main_rs),
+    ])
+}
+
+fn generate_desktop_app(pkg_name: &str, forge_root: &str) -> Result<Vec<(String, String)>> {
+    let mut files = generate_native_desktop(pkg_name, forge_root);
+    let forge_toml = ForgeManifest::new(
+        pkg_name,
+        ManifestProjectKind::DesktopApp,
+        RuntimeTier::Tier0,
+    )?
+    .to_toml_string();
+    files.insert(1, (String::from("forge.toml"), forge_toml));
+    Ok(files)
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1200,6 +1414,7 @@ mod tests {
             name: Some(String::from("DemoApp")),
             forge_root: None,
             force: false,
+            dry_run: false,
             json: false,
         };
         let err = scaffold_project(&opts).err();
@@ -1222,14 +1437,16 @@ mod tests {
     }
 
     #[test]
-    fn lists_all_four_templates_and_round_trips_json()
+    fn lists_all_six_templates_and_round_trips_json()
     -> core::result::Result<(), Box<dyn std::error::Error>> {
         let list = list_templates();
-        assert_eq!(list.templates.len(), 4);
+        assert_eq!(list.templates.len(), 6);
         assert!(list.templates.iter().any(|t| t.id == "managed-console"));
         assert!(list.templates.iter().any(|t| t.id == "native-service"));
         assert!(list.templates.iter().any(|t| t.id == "native-web"));
         assert!(list.templates.iter().any(|t| t.id == "native-desktop"));
+        assert!(list.templates.iter().any(|t| t.id == "cli-tool"));
+        assert!(list.templates.iter().any(|t| t.id == "desktop-app"));
 
         let json = serde_json::to_string_pretty(&list)?;
         let decoded: TemplateListReport = serde_json::from_str(&json)?;
@@ -1238,12 +1455,15 @@ mod tests {
     }
 
     #[test]
-    fn all_templates_are_free_of_stale_license_claims_and_native_web_wires_probes_and_cors() {
+    fn all_templates_are_free_of_stale_license_claims_and_native_web_wires_probes_and_cors()
+    -> Result<()> {
         let all_files = [
             generate_managed_console("DemoConsole"),
             generate_native_service("demo-service", "C:/forge"),
             generate_native_web("demo-web", "C:/forge"),
             generate_native_desktop("demo-desktop", "C:/forge"),
+            generate_cli_tool("demo-cli", "C:/forge")?,
+            generate_desktop_app("demo-desktop-app", "C:/forge")?,
         ];
 
         for files in &all_files {
@@ -1281,5 +1501,6 @@ mod tests {
         assert!(web_main.contains("/health/ready"));
         assert!(web_main.contains("CorsPolicy"));
         assert!(web_main.contains("with_cors"));
+        Ok(())
     }
 }

@@ -479,6 +479,48 @@ impl Assembler {
         Ok(())
     }
 
+    /// Emits `movzx dst32, word ptr [base + index*scale]` (scale must be `1`, `2`, `4`, or `8`;
+    /// `index` must not be `Reg::Rsp`; zero-extends unsigned 16-bit element into 64-bit `dst`).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `index == Reg::Rsp` or `scale` is not in `{1, 2, 4, 8}`.
+    pub fn movzx_rm16_indexed(&mut self, dst: Reg, base: Reg, index: Reg, scale: u8) -> Result<()> {
+        let ss = sib_scale_bits(scale)?;
+        if index == Reg::Rsp {
+            return Err(ForgeError::runtime(
+                745,
+                "x64 SIB index register cannot be RSP",
+            ));
+        }
+        self.emit_rex(false, dst.is_ext(), index.is_ext(), base.is_ext(), false);
+        self.buf.extend_from_slice(&[0x0F, 0xB7]);
+        self.emit_sib_mem(dst.low3(), base, index, ss);
+        Ok(())
+    }
+
+    /// Emits `mov word ptr [base + index*scale], src16` (scale must be `1`, `2`, `4`, or `8`;
+    /// `index` must not be `Reg::Rsp`). Emits the legacy `0x66` operand-size override prefix
+    /// before any optional REX prefix as required by the x86-64 encoding rules.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `index == Reg::Rsp` or `scale` is not in `{1, 2, 4, 8}`.
+    pub fn mov_mr16_indexed(&mut self, base: Reg, index: Reg, scale: u8, src: Reg) -> Result<()> {
+        let ss = sib_scale_bits(scale)?;
+        if index == Reg::Rsp {
+            return Err(ForgeError::runtime(
+                745,
+                "x64 SIB index register cannot be RSP",
+            ));
+        }
+        self.buf.push(0x66);
+        self.emit_rex(false, src.is_ext(), index.is_ext(), base.is_ext(), false);
+        self.buf.push(0x89);
+        self.emit_sib_mem(src.low3(), base, index, ss);
+        Ok(())
+    }
+
     /// Emits `mov dword ptr [base + disp], imm32`.
     pub fn mov_mi32(&mut self, base: Reg, disp: i32, imm: i32) {
         if base.is_ext() {

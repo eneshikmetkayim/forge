@@ -57,9 +57,9 @@ use forge_corelib::{
     dispatch_task_generic_static, dispatch_task_of_t_instance, dispatch_value_task_of_t_ctor,
     dispatch_value_tuple2_instance, dispatch_value_tuple2_newobj, dispose_managed_stream_object,
     dispose_utf8_json_writer, dispose_zip_archive, find_concurrent_dict_key, format_boxed_value,
-    format_dateonly, format_datetime, format_datetime_offset, format_guid, format_timeonly,
-    format_timespan, inspect_cancellation_token, is_builtin_comparer, managed_value_hash_code,
-    managed_values_equal_with_types,
+    format_dateonly, format_datetime, format_datetime_offset, format_guid, format_rune,
+    format_timeonly, format_timespan, inspect_cancellation_token, is_builtin_comparer,
+    managed_value_hash_code, managed_values_equal_with_types,
 };
 use forge_cts::{
     CctorState, FieldDescriptor, ObjectIntrinsic, StaticStorage, TypeTable, VTableTarget,
@@ -689,6 +689,9 @@ impl<'a, H: HostIo> Interpreter<'a, H> {
                     core::mem::replace(&mut *guard, SharedRuntimeState::empty_placeholder());
             }
         }
+        self.state
+            .pinned_worker_roots
+            .remove(&ManagedThreadId::MAIN);
         let flush_res = self.state.drain_stdout_into(&mut self.host_io);
         let outcome = run_result?;
         flush_res?;
@@ -1151,6 +1154,12 @@ where
                     .with_completion(FrameCompletion::MarkCctorInitialized(owner_type));
                 self.call_stack.push(cctor_frame);
             }
+            // Pin any freshly allocated default value-type locals in the prepared frames BEFORE
+            // releasing Level 1 lock and registering in `GcSafepointCoordinator`.
+            let entry = state.pinned_worker_roots.entry(self.thread_id).or_default();
+            for prepared in &self.call_stack {
+                prepared.collect_roots(entry);
+            }
             return Ok(());
         }
     }
@@ -1352,6 +1361,22 @@ where
                 let step = exec.step_instruction(&mut self.call_stack, frame_pc, compiled_inst)?;
                 instructions_executed =
                     instructions_executed.saturating_add(exec.jit_steps_consumed());
+                if let StepOutcome::Returned(Some(
+                    Value::ObjectRef(r)
+                    | Value::FieldRef(r, _)
+                    | Value::ArrayElemRef(r, _)
+                    | Value::StringCharRef(r, _),
+                )) = step
+                {
+                    // Keep returned managed handles rooted across `run_loop` exit
+                    // (when `GcThreadGuard` unregisters this worker from STW GC)
+                    // until the spawning wrapper settles the Task/Thread result.
+                    state
+                        .pinned_worker_roots
+                        .entry(self.thread_id)
+                        .or_default()
+                        .push(r);
+                }
                 if let Some(io) = host_io.as_deref_mut() {
                     state.drain_stdout_into(io)?;
                 }
@@ -2046,6 +2071,9 @@ where
                                         };
                                         if is_matching_cancel {
                                             canceled_ref.store(true, Ordering::Release);
+                                            lock_unpoisoned(&shared_ref)
+                                                .pinned_worker_roots
+                                                .remove(&worker_tid);
                                         } else {
                                             {
                                                 let mut st = lock_unpoisoned(&shared_ref);
@@ -2053,12 +2081,16 @@ where
                                                     .entry(root_owner_tid)
                                                     .or_default()
                                                     .push(ex_ref);
+                                                st.pinned_worker_roots.remove(&worker_tid);
                                             }
                                             lock_unpoisoned(exceptions_ref).push(ex_ref);
                                         }
                                         stop_ref.store(true, Ordering::Release);
                                         break;
                                     }
+                                    lock_unpoisoned(&shared_ref)
+                                        .pinned_worker_roots
+                                        .remove(&worker_tid);
                                     let mut he = lock_unpoisoned(host_error_ref);
                                     if he.is_none() {
                                         *he = Some(err);
@@ -2066,9 +2098,13 @@ where
                                     stop_ref.store(true, Ordering::Release);
                                     break;
                                 }
+                                lock_unpoisoned(&shared_ref)
+                                    .pinned_worker_roots
+                                    .remove(&worker_tid);
                             }
 
                             let mut st = lock_unpoisoned(&shared_ref);
+                            st.pinned_worker_roots.remove(&worker_tid);
                             st.release_thread_cctors(worker_tid, &threads_ref);
                         });
                     }
@@ -4996,6 +5032,7 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 let elem_ty = match elem_kind {
                     ArrayElementKind::Bool => ElementType::Boolean,
                     ArrayElementKind::U8 => ElementType::U1,
+                    ArrayElementKind::U16 => ElementType::U2,
                     ArrayElementKind::I32 => ElementType::I4,
                     ArrayElementKind::I64 => ElementType::I8,
                     ArrayElementKind::F32 => ElementType::R4,
@@ -5819,15 +5856,22 @@ impl<'a, 'b> StepExec<'a, 'b> {
             }
             Instruction::StElemI2 => {
                 let raw = val.expect_i32("stelem.i2")?;
-                if elem_kind != ArrayElementKind::I32 {
-                    return Err(ForgeError::runtime(
-                        509,
-                        format!("stelem.i2 incompatible with array kind {elem_kind:?}"),
-                    )
-                    .with_context(format!("offset=0x{offset:04X}")));
-                }
                 let b = raw.to_le_bytes();
-                ManagedValue::I32(i32::from(i16::from_le_bytes([b[0], b[1]])))
+                match elem_kind {
+                    ArrayElementKind::U16 => {
+                        ManagedValue::I32(i32::from(u16::from_le_bytes([b[0], b[1]])))
+                    }
+                    ArrayElementKind::I32 => {
+                        ManagedValue::I32(i32::from(i16::from_le_bytes([b[0], b[1]])))
+                    }
+                    _ => {
+                        return Err(ForgeError::runtime(
+                            509,
+                            format!("stelem.i2 incompatible with array kind {elem_kind:?}"),
+                        )
+                        .with_context(format!("offset=0x{offset:04X}")));
+                    }
+                }
             }
             Instruction::StElemI4 => {
                 let raw = val.expect_i32("stelem.i4")?;
@@ -12143,6 +12187,20 @@ impl<'a, 'b> StepExec<'a, 'b> {
                             )?;
                         }
                     }
+                    ArrayElementKind::U16 => {
+                        for idx in 0..len {
+                            let start = idx * 2;
+                            let bytes = raw_data.get(start..start + 2).ok_or_else(|| {
+                                ForgeError::runtime(541, "truncated FieldRVA 16-bit array data")
+                            })?;
+                            let v = u16::from_le_bytes([bytes[0], bytes[1]]);
+                            self.state.heap.set_array_element(
+                                arr_ref,
+                                idx,
+                                ManagedValue::I32(i32::from(v)),
+                            )?;
+                        }
+                    }
                     ArrayElementKind::I32 => {
                         let elem_size = if len > 0 {
                             field_blob_size.map_or(4, |sz| sz / len)
@@ -12556,6 +12614,9 @@ impl<'a, 'b> StepExec<'a, 'b> {
             activity_listeners: &self.state.activity_listeners,
             current_activities: &self.state.current_activities,
             lazy_owners: &self.state.lazy_owners,
+            active_meters: &self.state.active_meters,
+            active_meter_listeners: &self.state.active_meter_listeners,
+            system_time_provider: self.state.system_time_provider,
             resource_limits: CoreLibResourceLimits {
                 max_array_elements: self.config.resources.max_array_elements,
                 max_temp_alloc_bytes: self.config.resources.max_temp_alloc_bytes,
@@ -13352,6 +13413,14 @@ impl<'a, 'b> StepExec<'a, 'b> {
         exception_type: TypeId,
     ) -> Result<()> {
         *self.unhandled_exception = Some(exception_ref);
+        // Atomically pin `exception_ref` under the Level 1 lock BEFORE `run_loop` exits and
+        // unregisters this thread from `GcSafepointCoordinator`, eliminating any STW GC race
+        // window while propagating uncaught worker exceptions into `Task` / `Thread` latches.
+        self.state
+            .pinned_worker_roots
+            .entry(self.thread_id)
+            .or_default()
+            .push(exception_ref);
         let type_name = self
             .state
             .types
@@ -13947,6 +14016,8 @@ impl<'a, 'b> StepExec<'a, 'b> {
                             | TypeId::DATE_TIME_OFFSET
                             | TypeId::PARALLEL_LOOP_RESULT
                             | TypeId::GUID
+                            | TypeId::RUNE
+                            | TypeId::STRING_RUNE_ENUMERATOR
                             | TypeId::INDEX
                             | TypeId::RANGE
                             | TypeId::DEFAULT_INTERPOLATED_STRING_HANDLER
@@ -14085,6 +14156,14 @@ impl<'a, 'b> StepExec<'a, 'b> {
                         }
                         TypeId::GUID => {
                             let r = self.state.heap.alloc_guid([0u8; 16])?;
+                            return Ok(Value::ObjectRef(r));
+                        }
+                        TypeId::RUNE => {
+                            let r = self.state.heap.alloc_rune(0)?;
+                            return Ok(Value::ObjectRef(r));
+                        }
+                        TypeId::STRING_RUNE_ENUMERATOR => {
+                            let r = self.state.heap.alloc_string_rune_enumerator(None)?;
                             return Ok(Value::ObjectRef(r));
                         }
                         TypeId::INDEX => {
@@ -19584,6 +19663,7 @@ impl LinqDriverHost for EngineLinqHost<'_, '_> {
                     offset_minutes,
                 } => Ok(format_datetime_offset(utc_ticks, offset_minutes, None)),
                 HeapObject::Guid { bytes } => Ok(format_guid(bytes, None).unwrap_or_default()),
+                HeapObject::Rune { value } => Ok(format_rune(value)),
                 HeapObject::Boxed { type_id, value } => {
                     if self
                         .state
@@ -19761,12 +19841,10 @@ pub(super) fn element_type_to_array_kind_in_table_multi(
     match elem_ty {
         ElementType::Boolean => Ok(ArrayElementKind::Bool),
         ElementType::U1 => Ok(ArrayElementKind::U8),
-        ElementType::Char
-        | ElementType::I1
-        | ElementType::I2
-        | ElementType::U2
-        | ElementType::I4
-        | ElementType::U4 => Ok(ArrayElementKind::I32),
+        ElementType::Char | ElementType::U2 => Ok(ArrayElementKind::U16),
+        ElementType::I1 | ElementType::I2 | ElementType::I4 | ElementType::U4 => {
+            Ok(ArrayElementKind::I32)
+        }
         ElementType::I8 | ElementType::U8 | ElementType::IntPtr | ElementType::UIntPtr => {
             Ok(ArrayElementKind::I64)
         }
@@ -20038,6 +20116,9 @@ struct InterpreterCoreHost<'a> {
     activity_listeners: &'a [GcRef],
     current_activities: &'a HashMap<ManagedThreadId, Option<GcRef>>,
     lazy_owners: &'a HashMap<GcRef, ManagedThreadId>,
+    active_meters: &'a [GcRef],
+    active_meter_listeners: &'a [GcRef],
+    system_time_provider: Option<GcRef>,
     resource_limits: CoreLibResourceLimits,
 }
 
@@ -20215,6 +20296,11 @@ impl CoreLibHost for InterpreterCoreHost<'_> {
             roots.push(*act);
         }
         roots.extend(self.lazy_owners.keys().copied());
+        roots.extend(self.active_meters.iter().copied());
+        roots.extend(self.active_meter_listeners.iter().copied());
+        if let Some(tp) = self.system_time_provider {
+            roots.push(tp);
+        }
         roots.extend_from_slice(extra_roots);
         let _ = heap.collect(&roots)?;
         Ok(())
