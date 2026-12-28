@@ -51,6 +51,7 @@ pub mod probe;
 pub mod shell;
 pub mod surface;
 pub mod theme;
+pub mod tls;
 pub mod window;
 
 pub use accessibility::{
@@ -69,11 +70,12 @@ pub use file_dialog::{
 pub use forge_win32::{
     BackdropMaterial, BackdropStatus, ColorRgba, CornerStyle, DEFAULT_TRAY_CALLBACK_MESSAGE,
     DpiInfo, DrawPrimitive, FramePalette, FrameStats, MAX_CLIPBOARD_UTF16_BYTES,
-    PLATFORM_CODE_CLIPBOARD, STANDARD_DPI, SystemTheme, SystemThemeInfo, TRAY_BALLOON_BODY_BUF_LEN,
+    MAX_HANDSHAKE_BUFFER_BYTES, MAX_SNI_HOSTNAME_LEN, PLATFORM_CODE_CLIPBOARD, PLATFORM_CODE_TLS,
+    STANDARD_DPI, SystemTheme, SystemThemeInfo, TRAY_BALLOON_BODY_BUF_LEN,
     TRAY_BALLOON_TITLE_BUF_LEN, TRAY_TOOLTIP_BUF_LEN, TextAlignment, TextMetrics, TextStyleKind,
-    Win32Event, Win32Key, Win32Modifiers, Win32MonitorInfo, Win32Rect, WindowSize,
-    WindowVisibility, WindowsVersion, decode_utf16_fixed, decode_utf16_nul, encode_utf16_fixed,
-    encode_utf16_nul,
+    TlsClientHelloSummary, Win32Event, Win32Key, Win32Modifiers, Win32MonitorInfo, Win32Rect,
+    WindowSize, WindowVisibility, WindowsVersion, decode_utf16_fixed, decode_utf16_nul,
+    encode_utf16_fixed, encode_utf16_nul, inspect_tls_client_hello, validate_server_name,
 };
 pub use jit_mem::{
     ExecutableCodeBuffer, JIT_PAGE_SIZE, UnwindFunctionEntry, UnwindRegionSpec,
@@ -93,4 +95,8 @@ pub use shell::{
 };
 pub use surface::{Direct2DSurface, DirectWriteMeasurer, SurfaceBuilder, SurfaceLoopContext};
 pub use theme::SurfaceTheme;
+pub use tls::{
+    WindowsSchannelStatus, WindowsTlsConfig, WindowsTlsConnectionInfo, WindowsTlsStream,
+    WindowsTlsVersion, probe_windows_tls,
+};
 pub use window::{AppWindow, WindowBuilder};
