@@ -58,18 +58,22 @@ pub use accessibility::{
 };
 pub use clipboard::{
     ClipboardService, DEFAULT_MAX_CLIPBOARD_BYTES, InMemoryClipboard, SystemClipboard,
-    WindowsClipboard,
+    Win32ClipboardBackend, WindowsClipboard,
 };
 pub use dpi::{DpiScale, MAX_VALID_DPI, MIN_CLAMPED_DPI, query_system_dpi, try_query_system_dpi};
 pub use file_dialog::{
     FileDialogFilter, FileDialogKind, FileDialogResult, FileDialogService, FileDialogSpec,
-    MockFileDialogService, PLATFORM_CODE_FILE_DIALOG,
+    MockFileDialogService, PLATFORM_CODE_FILE_DIALOG, Win32FileDialogBackend,
+    probe_native_dialogs_available,
 };
 pub use forge_win32::{
-    BackdropMaterial, BackdropStatus, ColorRgba, CornerStyle, DpiInfo, DrawPrimitive, FramePalette,
-    FrameStats, STANDARD_DPI, SystemTheme, SystemThemeInfo, TextAlignment, TextMetrics,
-    TextStyleKind, Win32Event, Win32Key, Win32Modifiers, WindowSize, WindowVisibility,
-    WindowsVersion,
+    BackdropMaterial, BackdropStatus, ColorRgba, CornerStyle, DEFAULT_TRAY_CALLBACK_MESSAGE,
+    DpiInfo, DrawPrimitive, FramePalette, FrameStats, MAX_CLIPBOARD_UTF16_BYTES,
+    PLATFORM_CODE_CLIPBOARD, STANDARD_DPI, SystemTheme, SystemThemeInfo, TRAY_BALLOON_BODY_BUF_LEN,
+    TRAY_BALLOON_TITLE_BUF_LEN, TRAY_TOOLTIP_BUF_LEN, TextAlignment, TextMetrics, TextStyleKind,
+    Win32Event, Win32Key, Win32Modifiers, Win32MonitorInfo, Win32Rect, WindowSize,
+    WindowVisibility, WindowsVersion, decode_utf16_fixed, decode_utf16_nul, encode_utf16_fixed,
+    encode_utf16_nul,
 };
 pub use jit_mem::{
     ExecutableCodeBuffer, JIT_PAGE_SIZE, UnwindFunctionEntry, UnwindRegionSpec,
@@ -78,13 +82,14 @@ pub use jit_mem::{
 pub use paths::{AppPaths, KnownFolder, PLATFORM_CODE_PATHS};
 pub use placement::{
     FALLBACK_WORK_AREA_HEIGHT, FALLBACK_WORK_AREA_WIDTH, MonitorWorkArea, PLACEMENT_WIRE_VERSION,
-    PLATFORM_CODE_PLACEMENT, WindowPlacement, clamp_placement_to_monitors,
+    PLATFORM_CODE_PLACEMENT, WindowPlacement, clamp_placement_to_monitors, query_live_monitors,
 };
 pub use probe::{PlatformProbe, WindowsEnvironment, query_system_theme};
 pub use shell::{
     DismissedToast, InMemoryShellNotificationService, MAX_TOAST_ACTIONS, MAX_TRAY_TOOLTIP_UTF16,
     PLATFORM_CODE_SHELL, ShellNotificationService, ToastAction, ToastDismissReason,
-    ToastNotificationSpec, ToastScenario, TrayIconSpec, TrayMenuItem,
+    ToastNotificationSpec, ToastScenario, TrayIconSpec, TrayMenuItem, TrayWin32Mapping,
+    Win32TrayIconHandle,
 };
 pub use surface::{Direct2DSurface, DirectWriteMeasurer, SurfaceBuilder, SurfaceLoopContext};
 pub use theme::SurfaceTheme;

@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 
 use forge_foundation::{ErrorCode, ErrorDomain, ForgeError, Result};
-use forge_win32::STANDARD_DPI;
+use forge_win32::{STANDARD_DPI, Win32MonitorInfo, enumerate_monitors};
 use serde::{Deserialize, Serialize};
 
 use crate::dpi::{DpiScale, MAX_VALID_DPI};
@@ -134,6 +134,18 @@ impl WindowPlacement {
         (self.y as i64) + (self.height as i64)
     }
 
+    /// Deterministically clamps this [`WindowPlacement`] onto `monitors` using
+    /// [`clamp_placement_to_monitors`].
+    #[must_use]
+    pub fn clamp_to_monitors(
+        self,
+        monitors: &[MonitorWorkArea],
+        min_width: u32,
+        min_height: u32,
+    ) -> Self {
+        clamp_placement_to_monitors(self, monitors, min_width, min_height)
+    }
+
     /// Serializes this placement into a deterministic, lossless canonical JSON wire string.
     pub fn to_wire_string(&self) -> String {
         format!(
@@ -204,6 +216,35 @@ impl WindowPlacement {
 
         validate_parsed_placement(version, x, y, width, height, maximized, dpi)
     }
+}
+
+/// Queries the host Windows 11 desktop's live connected display monitors via
+/// `EnumDisplayMonitors`, `GetMonitorInfoW`, and `GetDpiForMonitor`, converting each
+/// display into a [`MonitorWorkArea`] ready for [`WindowPlacement::clamp_to_monitors`].
+///
+/// # Errors
+///
+/// Returns a [`ForgeError`] in [`ErrorDomain::Platform`] if Windows display enumeration fails.
+pub fn query_live_monitors() -> Result<Vec<MonitorWorkArea>> {
+    let raw = enumerate_monitors()?;
+    Ok(raw.into_iter().map(monitor_work_area_from_win32).collect())
+}
+
+fn monitor_work_area_from_win32(info: Win32MonitorInfo) -> MonitorWorkArea {
+    let dpi = if info.dpi_x > 0 {
+        DpiScale::from_dpi_clamped(info.dpi_x).dpi()
+    } else {
+        STANDARD_DPI
+    };
+    MonitorWorkArea::new(
+        info.device_name,
+        info.work_rect.left,
+        info.work_rect.top,
+        info.work_rect.width(),
+        info.work_rect.height(),
+        dpi,
+        info.is_primary,
+    )
 }
 
 /// Deterministically clamps a persisted [`WindowPlacement`] onto the available
