@@ -29,17 +29,19 @@
 //!   IEEE CRC32 checksums, declarative [`MigrationAction`]s or transactional
 //!   [`EmbeddedTx`] closures, drift detection, and [`MigrationRunner::status`]) and
 //!   [`InMemoryDataStore`] migrations in [`MIGRATIONS_TABLE`] (`_forge_migrations`).
-//! - **Crash-Safe Durable WAL Storage, Secondary B-Tree Indexes & Query Planner:**
+//! - **Crash-Safe Durable WAL Storage, Secondary B-Tree Indexes, BM25 FTS & Query Planner:**
 //!   [`wal`] provides a pure-safe, IEEE `CRC32`-checksummed Write-Ahead Log
 //!   (`FGWL`) with torn-tail recovery, mid-log corruption detection, and atomic
 //!   snapshot compaction; [`EmbeddedDatabase`] executes DDL constraints (`PRIMARY
 //!   KEY`, `UNIQUE`, `NOT NULL`, `DEFAULT`, `FOREIGN KEY`), WAL-persisted &
 //!   checkpointed single/composite secondary B-Tree indexes ([`CreateIndexSpec`]),
-//!   ACID transactions with [`RowVersion`] optimistic concurrency, an index-aware
-//!   query planner with [`EmbeddedDatabase::explain_select`] ([`QueryExplainPlan`],
-//!   [`AccessPath`]), and [`SelectBuilder`]/[`QueryPlan`] relational queries
-//!   (`WHERE`, `INNER JOIN`/`LEFT JOIN`, `GROUP BY`, aggregates, `HAVING`,
-//!   `ORDER BY`, `LIMIT`/`OFFSET`).
+//!   pure-safe Okapi BM25 full-text search indexes ([`FtsIndexSpec`], [`FtsIndex`]),
+//!   ACID transactions with `UPSERT` (`ON CONFLICT DO NOTHING / DO UPDATE`), nested
+//!   `SAVEPOINT` / `ROLLBACK TO SAVEPOINT` / `RELEASE SAVEPOINT`, [`RowVersion`]
+//!   optimistic concurrency, an index-aware query planner with
+//!   [`EmbeddedDatabase::explain_select`] ([`QueryExplainPlan`], [`AccessPath`]),
+//!   and [`SelectBuilder`]/[`QueryPlan`] relational queries (`WHERE`, `INNER JOIN`/
+//!   `LEFT JOIN`, `GROUP BY`, aggregates, `HAVING`, `ORDER BY`, `LIMIT`/`OFFSET`).
 //!
 //! # Examples
 //!
@@ -70,6 +72,7 @@ pub mod batch;
 pub mod concurrency;
 pub mod ddl;
 pub mod embedded;
+pub mod fts;
 pub mod health;
 pub mod identifier;
 pub mod index;
@@ -91,8 +94,13 @@ pub use ddl::{
     IntoIdentifier, MAX_DECIMAL_PRECISION, ReferentialAction,
 };
 pub use embedded::{
-    AccessPath, CheckpointStats, CreateTableSpec, EmbeddedDatabase, EmbeddedTx, JoinExplainStep,
-    QueryExecutionStats, QueryExplainPlan, QueryPlan, StoredRow,
+    AccessPath, CheckpointStats, ConflictAction, ConflictTarget, CreateTableSpec, EmbeddedDatabase,
+    EmbeddedTx, JoinExplainStep, QueryExecutionStats, QueryExplainPlan, QueryPlan, StoredRow,
+    UpsertOutcome,
+};
+pub use fts::{
+    BM25_B, BM25_K1, ENGLISH_STOPWORDS, FtsHit, FtsIndex, FtsIndexSpec, FtsSearchOptions,
+    FtsTokenizer,
 };
 pub use health::{DatabaseHealthProbe, DatabaseHealthReport, DatabaseHealthStatus};
 pub use identifier::{Identifier, MAX_IDENTIFIER_LEN};
@@ -170,3 +178,6 @@ pub const ERR_DATA_INDEX_EXISTS: ErrorCode = ErrorCode::new(ErrorDomain::Foundat
 
 /// Error code when dropping or referencing a secondary index that does not exist.
 pub const ERR_DATA_INDEX_NOT_FOUND: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 1116);
+
+/// Error code when rolling back to or releasing a transaction savepoint that does not exist.
+pub const ERR_DATA_SAVEPOINT_NOT_FOUND: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 1117);

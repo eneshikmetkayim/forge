@@ -33,6 +33,7 @@ use crate::ddl::{
     ColumnDef as DdlColumnDef, ColumnType as DdlColumnType, CreateTableBuilder, DefaultValue,
     ForeignKeyDef, IntoIdentifier, ReferentialAction,
 };
+use crate::fts::{FtsHit, FtsIndex, FtsIndexSpec, FtsSearchOptions, extract_fts_pk};
 use crate::health::{DatabaseHealthReport, DatabaseHealthStatus};
 use crate::identifier::Identifier;
 use crate::index::{CreateIndexSpec, SecondaryIndex, ValueRangeBound};
@@ -47,8 +48,9 @@ use crate::wal::{
 };
 use crate::{
     ERR_DATA_CONCURRENCY_CONFLICT, ERR_DATA_INDEX_EXISTS, ERR_DATA_INDEX_NOT_FOUND,
-    ERR_DATA_INVALID_DDL, ERR_DATA_INVALID_QUERY, ERR_DATA_SCHEMA_VIOLATION, ERR_DATA_TABLE_EXISTS,
-    ERR_DATA_TABLE_NOT_FOUND, ERR_DATA_TX_CONFLICT, ERR_DATA_WAL_CORRUPTION, ERR_DATA_WAL_IO,
+    ERR_DATA_INVALID_DDL, ERR_DATA_INVALID_QUERY, ERR_DATA_SAVEPOINT_NOT_FOUND,
+    ERR_DATA_SCHEMA_VIOLATION, ERR_DATA_TABLE_EXISTS, ERR_DATA_TABLE_NOT_FOUND,
+    ERR_DATA_TX_CONFLICT, ERR_DATA_WAL_CORRUPTION, ERR_DATA_WAL_IO,
 };
 
 const WAL_FILENAME: &str = "db.wal";
@@ -418,6 +420,46 @@ pub struct StoredRow {
     pub row: Row,
 }
 
+/// Conflict detection target for [`EmbeddedTx::upsert`] and
+/// [`EmbeddedDatabase::upsert`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ConflictTarget {
+    /// Detect conflicts against the table's `PRIMARY KEY`.
+    PrimaryKey,
+    /// Detect conflicts against a named `UNIQUE` secondary index on the table.
+    UniqueIndex(Identifier),
+    /// Detect conflicts against an explicit set of columns backed by the
+    /// table's `PRIMARY KEY`, a column-level `UNIQUE` constraint, or a
+    /// `UNIQUE` secondary index.
+    Columns(Vec<Identifier>),
+}
+
+/// Resolution action applied when an `UPSERT` encounters a conflicting row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ConflictAction {
+    /// Leave the existing conflicting row untouched and return
+    /// [`UpsertOutcome::Ignored`].
+    DoNothing,
+    /// Update only the listed column names on the conflicting row using values
+    /// from the incoming row, increment [`RowVersion`], refresh affected
+    /// secondary and FTS indexes, validate constraints, and return
+    /// [`UpsertOutcome::Updated`].
+    DoUpdate(Vec<String>),
+}
+
+/// Outcome returned by [`EmbeddedTx::upsert`] and [`EmbeddedDatabase::upsert`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum UpsertOutcome {
+    /// No conflicting row existed; the incoming row was inserted cleanly.
+    Inserted,
+    /// A conflicting row existed and was updated in place via
+    /// [`ConflictAction::DoUpdate`].
+    Updated,
+    /// A conflicting row existed and was left untouched via
+    /// [`ConflictAction::DoNothing`].
+    Ignored,
+}
+
 /// Summary statistics returned by [`EmbeddedDatabase::checkpoint`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckpointStats {
@@ -741,6 +783,7 @@ struct DbState {
     version: u64,
     tables: BTreeMap<Identifier, EmbeddedTable>,
     indexes: BTreeMap<Identifier, SecondaryIndex>,
+    fts_indexes: BTreeMap<Identifier, FtsIndex>,
 }
 
 #[derive(Debug, Clone)]
@@ -764,6 +807,11 @@ enum WalOp {
     },
     CreateIndex(CreateIndexSpec),
     DropIndex {
+        name: Identifier,
+        if_exists: bool,
+    },
+    CreateFtsIndex(FtsIndexSpec),
+    DropFtsIndex {
         name: Identifier,
         if_exists: bool,
     },
@@ -809,6 +857,15 @@ impl WalOp {
                 enc.write_identifier(name)?;
                 enc.write_bool(*if_exists);
                 WalRecordTag::DropIndex
+            }
+            Self::CreateFtsIndex(spec) => {
+                spec.encode(&mut enc)?;
+                WalRecordTag::CreateFtsIndex
+            }
+            Self::DropFtsIndex { name, if_exists } => {
+                enc.write_identifier(name)?;
+                enc.write_bool(*if_exists);
+                WalRecordTag::DropFtsIndex
             }
         };
         Ok((tag, enc.into_bytes()))
@@ -875,6 +932,17 @@ impl WalOp {
                 dec.ensure_eof()?;
                 Some(Self::DropIndex { name, if_exists })
             }
+            WalRecordTag::CreateFtsIndex => {
+                let spec = FtsIndexSpec::decode(&mut dec)?;
+                dec.ensure_eof()?;
+                Some(Self::CreateFtsIndex(spec))
+            }
+            WalRecordTag::DropFtsIndex => {
+                let name = dec.read_identifier()?;
+                let if_exists = dec.read_bool()?;
+                dec.ensure_eof()?;
+                Some(Self::DropFtsIndex { name, if_exists })
+            }
             WalRecordTag::BeginTx
             | WalRecordTag::CommitTx
             | WalRecordTag::RollbackTx
@@ -907,6 +975,12 @@ impl DbState {
         enc.write_u32(index_count);
         for idx in self.indexes.values() {
             idx.spec().encode(&mut enc)?;
+        }
+        let fts_count = u32::try_from(self.fts_indexes.len())
+            .map_err(|_| wal_corrupt("FTS index count exceeds u32"))?;
+        enc.write_u32(fts_count);
+        for fts in self.fts_indexes.values() {
+            fts.spec().encode(&mut enc)?;
         }
         Ok(enc.into_bytes())
     }
@@ -973,11 +1047,31 @@ impl DbState {
                 indexes.insert(spec.name, idx);
             }
         }
+
+        let mut fts_indexes = BTreeMap::new();
+        if !dec.is_eof() {
+            let fts_count = usize::try_from(dec.read_u32()?)
+                .map_err(|_| wal_corrupt("FTS index count exceeds usize"))?;
+            for _ in 0..fts_count {
+                let spec = FtsIndexSpec::decode(&mut dec)?;
+                let tbl = tables.get(&spec.table).ok_or_else(|| {
+                    wal_corrupt(format!(
+                        "snapshot FTS index '{}' references missing table '{}'",
+                        spec.name, spec.table
+                    ))
+                })?;
+                let mut fts = FtsIndex::new(spec.clone());
+                fts.rebuild(&tbl.spec.primary_key, &tbl.rows);
+                fts_indexes.insert(spec.name, fts);
+            }
+        }
+
         dec.ensure_eof()?;
         Ok(Self {
             version: 0,
             tables,
             indexes,
+            fts_indexes,
         })
     }
 
@@ -992,10 +1086,15 @@ impl DbState {
             WalOp::DropTable { table, .. } => {
                 self.tables.remove(&table);
                 self.indexes.retain(|_, idx| idx.spec().table != table);
+                self.fts_indexes.retain(|_, fts| fts.spec().table != table);
             }
             WalOp::CreateIndex(spec) => self.replay_create_index(spec)?,
             WalOp::DropIndex { name, .. } => {
                 self.indexes.remove(&name);
+            }
+            WalOp::CreateFtsIndex(spec) => self.replay_create_fts_index(spec)?,
+            WalOp::DropFtsIndex { name, .. } => {
+                self.fts_indexes.remove(&name);
             }
             WalOp::InsertRow { table, stored } => self.replay_insert_row(&table, stored)?,
             WalOp::UpdateRow { table, stored } => self.replay_update_row(&table, &stored)?,
@@ -1026,11 +1125,28 @@ impl DbState {
         Ok(())
     }
 
+    fn replay_create_fts_index(&mut self, spec: FtsIndexSpec) -> Result<()> {
+        if self.fts_indexes.contains_key(&spec.name) {
+            return Ok(());
+        }
+        let tbl = self.tables.get(&spec.table).ok_or_else(|| {
+            wal_corrupt(format!(
+                "WAL replay create_fts_index '{}' references missing table '{}'",
+                spec.name, spec.table
+            ))
+        })?;
+        let mut fts = FtsIndex::new(spec.clone());
+        fts.rebuild(&tbl.spec.primary_key, &tbl.rows);
+        self.fts_indexes.insert(spec.name, fts);
+        Ok(())
+    }
+
     fn replay_insert_row(&mut self, table: &Identifier, stored: StoredRow) -> Result<()> {
         let tbl = self
             .tables
             .get_mut(table)
             .ok_or_else(|| wal_corrupt(format!("WAL replay references missing table '{table}'")))?;
+        let pk_key = extract_fts_pk(stored.row_id, &stored.row, &tbl.spec.primary_key);
         if stored.row_id >= tbl.next_row_id {
             tbl.next_row_id = stored.row_id.saturating_add(1);
         }
@@ -1051,6 +1167,11 @@ impl DbState {
                 })?;
             }
         }
+        for fts in self.fts_indexes.values_mut() {
+            if &fts.spec().table == table {
+                fts.index_row(stored.row_id, pk_key.clone(), &stored.row);
+            }
+        }
         if tbl.rows.last().is_some_and(|r| r.row_id >= stored.row_id) {
             let pos = tbl.rows.partition_point(|r| r.row_id < stored.row_id);
             tbl.rows.insert(pos, stored);
@@ -1066,6 +1187,7 @@ impl DbState {
                 "WAL replay update references missing table '{table}'"
             ))
         })?;
+        let pk_key = extract_fts_pk(stored.row_id, &stored.row, &tbl.spec.primary_key);
         let old_row = if let Ok(pos) = tbl.rows.binary_search_by_key(&stored.row_id, |r| r.row_id) {
             let prev = tbl.rows[pos].row.clone();
             tbl.rows[pos] = stored.clone();
@@ -1095,6 +1217,11 @@ impl DbState {
                     })?;
             }
         }
+        for fts in self.fts_indexes.values_mut() {
+            if &fts.spec().table == table {
+                fts.update_row(stored.row_id, pk_key.clone(), &stored.row);
+            }
+        }
         Ok(())
     }
 
@@ -1112,6 +1239,11 @@ impl DbState {
             for idx in self.indexes.values_mut() {
                 if &idx.spec().table == table {
                     idx.remove_row(row_id, &removed.row);
+                }
+            }
+            for fts in self.fts_indexes.values_mut() {
+                if &fts.spec().table == table {
+                    fts.remove_row(row_id);
                 }
             }
         }
@@ -1216,6 +1348,7 @@ impl DbState {
 
         self.tables.remove(table);
         self.indexes.retain(|_, idx| &idx.spec().table != table);
+        self.fts_indexes.retain(|_, fts| &fts.spec().table != table);
         ops.push(WalOp::DropTable {
             table: table.clone(),
             if_exists,
@@ -1288,6 +1421,108 @@ impl DbState {
         Ok(true)
     }
 
+    fn create_fts_index(&mut self, spec: &FtsIndexSpec, ops: &mut Vec<WalOp>) -> Result<()> {
+        spec.validate()?;
+        if self.fts_indexes.contains_key(&spec.name) {
+            if spec.if_not_exists {
+                return Ok(());
+            }
+            return Err(ForgeError::new(
+                ERR_DATA_INDEX_EXISTS,
+                format!("FTS index '{}' already exists", spec.name),
+            )
+            .with_context(spec.name.as_str()));
+        }
+
+        let tbl = self.tables.get(&spec.table).ok_or_else(|| {
+            ForgeError::new(
+                ERR_DATA_TABLE_NOT_FOUND,
+                format!(
+                    "table '{}' not found for FTS index '{}'",
+                    spec.table, spec.name
+                ),
+            )
+            .with_context(spec.table.as_str())
+        })?;
+
+        for col in &spec.columns {
+            if tbl.spec.column(col).is_none() {
+                return Err(ForgeError::new(
+                    ERR_DATA_SCHEMA_VIOLATION,
+                    format!(
+                        "FTS index '{}' references non-existent column '{}.{}'",
+                        spec.name, spec.table, col
+                    ),
+                )
+                .with_context(format!("{}.{col}", spec.table)));
+            }
+        }
+
+        let mut fts = FtsIndex::new(spec.clone());
+        fts.rebuild(&tbl.spec.primary_key, &tbl.rows);
+        self.fts_indexes.insert(spec.name.clone(), fts);
+        ops.push(WalOp::CreateFtsIndex(spec.clone()));
+        Ok(())
+    }
+
+    fn drop_fts_index(
+        &mut self,
+        name: &Identifier,
+        if_exists: bool,
+        ops: &mut Vec<WalOp>,
+    ) -> Result<bool> {
+        if !self.fts_indexes.contains_key(name) {
+            if if_exists {
+                return Ok(false);
+            }
+            return Err(ForgeError::new(
+                ERR_DATA_INDEX_NOT_FOUND,
+                format!("FTS index '{name}' not found"),
+            )
+            .with_context(name.as_str()));
+        }
+        self.fts_indexes.remove(name);
+        ops.push(WalOp::DropFtsIndex {
+            name: name.clone(),
+            if_exists,
+        });
+        Ok(true)
+    }
+
+    fn search_fts(
+        &self,
+        table: &Identifier,
+        index_name: &Identifier,
+        query: &str,
+        options: FtsSearchOptions,
+    ) -> Result<Vec<FtsHit>> {
+        if !self.tables.contains_key(table) {
+            return Err(ForgeError::new(
+                ERR_DATA_TABLE_NOT_FOUND,
+                format!("table '{table}' not found"),
+            )
+            .with_context(table.as_str()));
+        }
+        let fts = self.fts_indexes.get(index_name).ok_or_else(|| {
+            ForgeError::new(
+                ERR_DATA_INDEX_NOT_FOUND,
+                format!("FTS index '{index_name}' not found"),
+            )
+            .with_context(index_name.as_str())
+        })?;
+        if &fts.spec().table != table {
+            return Err(ForgeError::new(
+                ERR_DATA_SCHEMA_VIOLATION,
+                format!(
+                    "FTS index '{index_name}' belongs to table '{}', not '{table}'",
+                    fts.spec().table
+                ),
+            )
+            .with_context(index_name.as_str()));
+        }
+        Ok(fts.search(query, options.limit, options.require_all_terms))
+    }
+
     fn insert_row(
         &mut self,
         table: &Identifier,
@@ -1329,6 +1564,7 @@ impl DbState {
             version: RowVersion::INITIAL,
             row: normalized,
         };
+        let pk_key = extract_fts_pk(row_id, &stored.row, &tbl_mut.spec.primary_key);
         if let Some(pk) = tbl_mut.pk_index.as_mut() {
             pk.insert_row(row_id, &stored.row)?;
         }
@@ -1337,12 +1573,342 @@ impl DbState {
                 idx.insert_row(row_id, &stored.row)?;
             }
         }
+        for fts in self.fts_indexes.values_mut() {
+            if &fts.spec().table == table {
+                fts.index_row(row_id, pk_key.clone(), &stored.row);
+            }
+        }
         tbl_mut.rows.push(stored.clone());
         ops.push(WalOp::InsertRow {
             table: table.clone(),
             stored: stored.clone(),
         });
         Ok(stored)
+    }
+
+    fn find_upsert_conflict(
+        &self,
+        table: &Identifier,
+        normalized: &Row,
+        target: &ConflictTarget,
+    ) -> Result<Option<u64>> {
+        let tbl = self.tables.get(table).ok_or_else(|| {
+            ForgeError::new(
+                ERR_DATA_TABLE_NOT_FOUND,
+                format!("table '{table}' not found"),
+            )
+            .with_context(table.as_str())
+        })?;
+
+        match target {
+            ConflictTarget::PrimaryKey => find_pk_conflict(table, tbl, normalized),
+            ConflictTarget::UniqueIndex(idx_name) => {
+                self.find_unique_index_conflict(table, tbl, normalized, idx_name)
+            }
+            ConflictTarget::Columns(cols) => {
+                self.find_columns_conflict(table, tbl, normalized, cols)
+            }
+        }
+    }
+
+    fn find_unique_index_conflict(
+        &self,
+        table: &Identifier,
+        tbl: &EmbeddedTable,
+        normalized: &Row,
+        idx_name: &Identifier,
+    ) -> Result<Option<u64>> {
+        let idx = self.indexes.get(idx_name).ok_or_else(|| {
+            ForgeError::new(
+                ERR_DATA_INDEX_NOT_FOUND,
+                format!("UPSERT conflict target index '{idx_name}' not found"),
+            )
+            .with_context(idx_name.as_str())
+        })?;
+        if &idx.spec().table != table {
+            return Err(ForgeError::new(
+                ERR_DATA_SCHEMA_VIOLATION,
+                format!(
+                    "UPSERT conflict target index '{idx_name}' belongs to table '{}', not '{table}'",
+                    idx.spec().table
+                ),
+            ));
+        }
+        if !idx.spec().unique {
+            return Err(ForgeError::new(
+                ERR_DATA_SCHEMA_VIOLATION,
+                format!(
+                    "UPSERT conflict target index '{idx_name}' on table '{table}' must be UNIQUE"
+                ),
+            ));
+        }
+        let key_tuple = extract_tuple(normalized, &idx.spec().columns);
+        if key_tuple.iter().any(|v| matches!(v, ParamValue::Null)) {
+            return Ok(None);
+        }
+        let col_types = tbl.column_types_for(&idx.spec().columns);
+        let candidates = idx.seek_prefix(&key_tuple, &col_types);
+        for row_id in candidates {
+            if let Some(existing) = tbl.row_by_id(row_id)
+                && tuples_match(
+                    &extract_tuple(&existing.row, &idx.spec().columns),
+                    &key_tuple,
+                )
+            {
+                return Ok(Some(row_id));
+            }
+        }
+        Ok(None)
+    }
+
+    fn find_columns_conflict(
+        &self,
+        table: &Identifier,
+        tbl: &EmbeddedTable,
+        normalized: &Row,
+        cols: &[Identifier],
+    ) -> Result<Option<u64>> {
+        if cols.is_empty() {
+            return Err(ForgeError::new(
+                ERR_DATA_INVALID_QUERY,
+                "UPSERT conflict target column list must not be empty",
+            ));
+        }
+        for col in cols {
+            if tbl.spec.column(col).is_none() {
+                return Err(ForgeError::new(
+                    ERR_DATA_SCHEMA_VIOLATION,
+                    format!("UPSERT conflict column '{table}.{col}' does not exist"),
+                ));
+            }
+        }
+
+        let target_set: BTreeSet<&Identifier> = cols.iter().collect();
+        let pk_set: BTreeSet<&Identifier> = tbl.spec.primary_key.iter().collect();
+        if !tbl.spec.primary_key.is_empty()
+            && target_set.len() == tbl.spec.primary_key.len()
+            && target_set == pk_set
+        {
+            return find_pk_conflict(table, tbl, normalized);
+        }
+
+        for idx in self.indexes.values() {
+            if &idx.spec().table == table && idx.spec().unique {
+                let idx_set: BTreeSet<&Identifier> = idx.spec().columns.iter().collect();
+                if target_set.len() == idx.spec().columns.len() && target_set == idx_set {
+                    return self.find_unique_index_conflict(
+                        table,
+                        tbl,
+                        normalized,
+                        &idx.spec().name,
+                    );
+                }
+            }
+        }
+
+        if cols.len() == 1
+            && let Some(col_def) = tbl.spec.column(&cols[0])
+            && col_def.unique
+        {
+            let Some(val) = normalized.get(&col_def.name) else {
+                return Ok(None);
+            };
+            if matches!(val, ParamValue::Null) {
+                return Ok(None);
+            }
+            return Ok(tbl.rows.iter().find_map(|existing| {
+                existing
+                    .row
+                    .get(&col_def.name)
+                    .is_some_and(|other| {
+                        !matches!(other, ParamValue::Null) && other.matches_value(val)
+                    })
+                    .then_some(existing.row_id)
+            }));
+        }
+
+        Err(ForgeError::new(
+            ERR_DATA_SCHEMA_VIOLATION,
+            format!(
+                "UPSERT conflict target columns ({}) do not match PRIMARY KEY or any UNIQUE constraint/index on '{table}'",
+                join_identifiers(cols)
+            ),
+        ))
+    }
+
+    fn validate_upsert_input(
+        &self,
+        table: &Identifier,
+        row: Row,
+        action: &ConflictAction,
+    ) -> Result<(CreateTableSpec, Vec<Identifier>, Row)> {
+        let tbl = self.tables.get(table).ok_or_else(|| {
+            ForgeError::new(
+                ERR_DATA_TABLE_NOT_FOUND,
+                format!("table '{table}' not found"),
+            )
+            .with_context(table.as_str())
+        })?;
+        let normalized = validate_and_normalize_row(&tbl.spec, row)?;
+        let update_cols = match action {
+            ConflictAction::DoNothing => Vec::new(),
+            ConflictAction::DoUpdate(col_names) => {
+                if col_names.is_empty() {
+                    return Err(ForgeError::new(
+                        ERR_DATA_INVALID_QUERY,
+                        "UPSERT ON CONFLICT DO UPDATE requires at least one column to update",
+                    ));
+                }
+                let mut idents = Vec::with_capacity(col_names.len());
+                for raw_col in col_names {
+                    let ident = Identifier::new(raw_col.as_str())?;
+                    if tbl.spec.column(&ident).is_none() {
+                        return Err(ForgeError::new(
+                            ERR_DATA_SCHEMA_VIOLATION,
+                            format!("UPSERT update column '{table}.{ident}' does not exist"),
+                        ));
+                    }
+                    idents.push(ident);
+                }
+                idents
+            }
+        };
+        Ok((tbl.spec.clone(), update_cols, normalized))
+    }
+
+    fn upsert_row(
+        &mut self,
+        table: &Identifier,
+        row: Row,
+        target: &ConflictTarget,
+        action: &ConflictAction,
+        ops: &mut Vec<WalOp>,
+    ) -> Result<UpsertOutcome> {
+        let (spec, update_cols, normalized) = self.validate_upsert_input(table, row, action)?;
+        let conflict_row_id = self.find_upsert_conflict(table, &normalized, target)?;
+        let Some(row_id) = conflict_row_id else {
+            let _ = self.insert_row(table, normalized, ops)?;
+            return Ok(UpsertOutcome::Inserted);
+        };
+
+        if matches!(action, ConflictAction::DoNothing) {
+            return Ok(UpsertOutcome::Ignored);
+        }
+
+        self.apply_upsert_update(table, &spec, row_id, &update_cols, &normalized, ops)?;
+        Ok(UpsertOutcome::Updated)
+    }
+
+    fn apply_upsert_update(
+        &mut self,
+        table: &Identifier,
+        spec: &CreateTableSpec,
+        row_id: u64,
+        update_cols: &[Identifier],
+        normalized: &Row,
+        ops: &mut Vec<WalOp>,
+    ) -> Result<()> {
+        let mut candidate = self.clone();
+        let mut staged_ops = Vec::new();
+
+        let (pos, old_stored) = {
+            let tbl = candidate.tables.get(table).ok_or_else(|| {
+                ForgeError::new(
+                    ERR_DATA_TABLE_NOT_FOUND,
+                    format!("table '{table}' not found"),
+                )
+            })?;
+            let pos = tbl
+                .rows
+                .binary_search_by_key(&row_id, |r| r.row_id)
+                .map_err(|_| {
+                    ForgeError::new(
+                        ERR_DATA_SCHEMA_VIOLATION,
+                        format!("conflicting row_id {row_id} disappeared during UPSERT"),
+                    )
+                })?;
+            (pos, tbl.rows[pos].clone())
+        };
+
+        let mut new_row = old_stored.row.clone();
+        for col_ident in update_cols {
+            let incoming_val = normalized
+                .get(col_ident)
+                .cloned()
+                .unwrap_or(ParamValue::Null);
+            new_row.insert(col_ident.clone(), incoming_val);
+        }
+
+        let normalized_updated = validate_and_normalize_row(spec, new_row)?;
+        let next_ver = old_stored.version.next()?;
+
+        {
+            let tbl = candidate.tables.get(table).ok_or_else(|| {
+                ForgeError::new(
+                    ERR_DATA_TABLE_NOT_FOUND,
+                    format!("table '{table}' not found"),
+                )
+            })?;
+            check_uniqueness_constraints(
+                spec,
+                &tbl.rows,
+                &normalized_updated,
+                Some(old_stored.row_id),
+            )?;
+            for index in candidate.indexes.values() {
+                if &index.spec().table == table {
+                    index.check_unique(&normalized_updated, Some(old_stored.row_id))?;
+                }
+            }
+        }
+        check_child_foreign_keys(&candidate.tables, spec, &normalized_updated)?;
+
+        let updated_stored = StoredRow {
+            row_id: old_stored.row_id,
+            version: next_ver,
+            row: normalized_updated,
+        };
+        let pk_key = extract_fts_pk(
+            updated_stored.row_id,
+            &updated_stored.row,
+            &spec.primary_key,
+        );
+
+        if let Some(tbl_mut) = candidate.tables.get_mut(table) {
+            if let Some(pk) = tbl_mut.pk_index.as_mut() {
+                pk.update_row(old_stored.row_id, &old_stored.row, &updated_stored.row)?;
+            }
+            tbl_mut.rows[pos] = updated_stored.clone();
+        }
+        for index in candidate.indexes.values_mut() {
+            if &index.spec().table == table {
+                index.update_row(old_stored.row_id, &old_stored.row, &updated_stored.row)?;
+            }
+        }
+        for fts in candidate.fts_indexes.values_mut() {
+            if &fts.spec().table == table {
+                fts.update_row(old_stored.row_id, pk_key.clone(), &updated_stored.row);
+            }
+        }
+
+        staged_ops.push(WalOp::UpdateRow {
+            table: table.clone(),
+            stored: updated_stored.clone(),
+        });
+
+        enforce_parent_fk_on_update(
+            &mut candidate.tables,
+            &mut candidate.indexes,
+            &mut candidate.fts_indexes,
+            table,
+            &old_stored.row,
+            &updated_stored.row,
+            &mut staged_ops,
+        )?;
+
+        *self = candidate;
+        ops.extend(staged_ops);
+        Ok(())
     }
 
     fn find_update_targets(
@@ -1492,6 +2058,11 @@ impl DbState {
                 version: next_ver,
                 row: normalized,
             };
+            let pk_key = extract_fts_pk(
+                updated_stored.row_id,
+                &updated_stored.row,
+                &spec.primary_key,
+            );
             if let Some(tbl_mut) = candidate.tables.get_mut(table) {
                 if let Some(pk) = tbl_mut.pk_index.as_mut() {
                     pk.update_row(old_stored.row_id, &old_stored.row, &updated_stored.row)?;
@@ -1501,6 +2072,11 @@ impl DbState {
             for index in candidate.indexes.values_mut() {
                 if &index.spec().table == table {
                     index.update_row(old_stored.row_id, &old_stored.row, &updated_stored.row)?;
+                }
+            }
+            for fts in candidate.fts_indexes.values_mut() {
+                if &fts.spec().table == table {
+                    fts.update_row(old_stored.row_id, pk_key.clone(), &updated_stored.row);
                 }
             }
             staged_ops.push(WalOp::UpdateRow {
@@ -1513,6 +2089,7 @@ impl DbState {
             enforce_parent_fk_on_update(
                 &mut candidate.tables,
                 &mut candidate.indexes,
+                &mut candidate.fts_indexes,
                 table,
                 &old_stored.row,
                 &updated_stored.row,
@@ -1585,6 +2162,13 @@ impl DbState {
                 }
             }
         }
+        for fts in candidate.fts_indexes.values_mut() {
+            if &fts.spec().table == table {
+                for deleted in &matched_rows {
+                    fts.remove_row(deleted.row_id);
+                }
+            }
+        }
         for stored in &matched_rows {
             staged_ops.push(WalOp::DeleteRow {
                 table: table.clone(),
@@ -1597,6 +2181,7 @@ impl DbState {
             enforce_parent_fk_on_delete(
                 &mut candidate.tables,
                 &mut candidate.indexes,
+                &mut candidate.fts_indexes,
                 table,
                 &deleted.row,
                 &mut staged_ops,
@@ -1927,14 +2512,100 @@ fn check_child_foreign_keys(
     Ok(())
 }
 
+fn find_pk_conflict(
+    table: &Identifier,
+    tbl: &EmbeddedTable,
+    normalized: &Row,
+) -> Result<Option<u64>> {
+    if tbl.spec.primary_key.is_empty() {
+        return Err(ForgeError::new(
+            ERR_DATA_INVALID_QUERY,
+            format!(
+                "UPSERT ON CONFLICT PRIMARY KEY requires table '{table}' to define a PRIMARY KEY"
+            ),
+        ));
+    }
+    let pk_tuple = extract_tuple(normalized, &tbl.spec.primary_key);
+    if let Some(pk_idx) = &tbl.pk_index {
+        let col_types = tbl.column_types_for(&tbl.spec.primary_key);
+        let candidates = pk_idx.seek_prefix(&pk_tuple, &col_types);
+        for row_id in candidates {
+            if let Some(existing) = tbl.row_by_id(row_id)
+                && tuples_match(
+                    &extract_tuple(&existing.row, &tbl.spec.primary_key),
+                    &pk_tuple,
+                )
+            {
+                return Ok(Some(row_id));
+            }
+        }
+        return Ok(None);
+    }
+    Ok(tbl.rows.iter().find_map(|existing| {
+        tuples_match(
+            &extract_tuple(&existing.row, &tbl.spec.primary_key),
+            &pk_tuple,
+        )
+        .then_some(existing.row_id)
+    }))
+}
+
+fn apply_fk_cascade_delete(
+    tables: &mut BTreeMap<Identifier, EmbeddedTable>,
+    indexes: &mut BTreeMap<Identifier, SecondaryIndex>,
+    fts_indexes: &mut BTreeMap<Identifier, FtsIndex>,
+    child_name: &Identifier,
+    matching_child_rows: &[StoredRow],
+    ops: &mut Vec<WalOp>,
+) -> Result<()> {
+    let ids: BTreeSet<u64> = matching_child_rows.iter().map(|r| r.row_id).collect();
+    if let Some(child_tbl) = tables.get_mut(child_name) {
+        if let Some(pk) = child_tbl.pk_index.as_mut() {
+            for child_row in matching_child_rows {
+                pk.remove_row(child_row.row_id, &child_row.row);
+            }
+        }
+        child_tbl.rows.retain(|r| !ids.contains(&r.row_id));
+    }
+    for index in indexes.values_mut() {
+        if &index.spec().table == child_name {
+            for child_row in matching_child_rows {
+                index.remove_row(child_row.row_id, &child_row.row);
+            }
+        }
+    }
+    for fts in fts_indexes.values_mut() {
+        if &fts.spec().table == child_name {
+            for child_row in matching_child_rows {
+                fts.remove_row(child_row.row_id);
+            }
+        }
+    }
+    for child_row in matching_child_rows {
+        ops.push(WalOp::DeleteRow {
+            table: child_name.clone(),
+            row_id: child_row.row_id,
+        });
+        enforce_parent_fk_on_delete(
+            tables,
+            indexes,
+            fts_indexes,
+            child_name,
+            &child_row.row,
+            ops,
+        )?;
+    }
+    Ok(())
+}
+
 fn enforce_parent_fk_on_delete(
     tables: &mut BTreeMap<Identifier, EmbeddedTable>,
     indexes: &mut BTreeMap<Identifier, SecondaryIndex>,
+    fts_indexes: &mut BTreeMap<Identifier, FtsIndex>,
     parent_table: &Identifier,
     deleted_parent_row: &Row,
     ops: &mut Vec<WalOp>,
 ) -> Result<()> {
-    // Collect referencing (child_table, fk) pairs first to satisfy borrow checker cleanly.
     let referencing: Vec<(Identifier, ForeignKeyDef)> = tables
         .iter()
         .flat_map(|(child_name, child_tbl)| {
@@ -1955,7 +2626,6 @@ fn enforce_parent_fk_on_delete(
             continue;
         }
 
-        // If another remaining row in parent_table still holds this key, FK remains satisfied.
         let still_present = tables.get(parent_table).is_some_and(|pt| {
             pt.rows
                 .iter()
@@ -1972,7 +2642,6 @@ fn enforce_parent_fk_on_delete(
                 .cloned()
                 .collect()
         });
-
         if matching_child_rows.is_empty() {
             continue;
         }
@@ -1987,29 +2656,14 @@ fn enforce_parent_fk_on_delete(
                 ));
             }
             ReferentialAction::Cascade => {
-                let ids: BTreeSet<u64> = matching_child_rows.iter().map(|r| r.row_id).collect();
-                if let Some(child_tbl) = tables.get_mut(&child_name) {
-                    if let Some(pk) = child_tbl.pk_index.as_mut() {
-                        for child_row in &matching_child_rows {
-                            pk.remove_row(child_row.row_id, &child_row.row);
-                        }
-                    }
-                    child_tbl.rows.retain(|r| !ids.contains(&r.row_id));
-                }
-                for index in indexes.values_mut() {
-                    if index.spec().table == child_name {
-                        for child_row in &matching_child_rows {
-                            index.remove_row(child_row.row_id, &child_row.row);
-                        }
-                    }
-                }
-                for child_row in &matching_child_rows {
-                    ops.push(WalOp::DeleteRow {
-                        table: child_name.clone(),
-                        row_id: child_row.row_id,
-                    });
-                    enforce_parent_fk_on_delete(tables, indexes, &child_name, &child_row.row, ops)?;
-                }
+                apply_fk_cascade_delete(
+                    tables,
+                    indexes,
+                    fts_indexes,
+                    &child_name,
+                    &matching_child_rows,
+                    ops,
+                )?;
             }
             ReferentialAction::SetNull => {
                 for child_row in &matching_child_rows {
@@ -2020,6 +2674,7 @@ fn enforce_parent_fk_on_delete(
                     apply_fk_child_row_update(
                         tables,
                         indexes,
+                        fts_indexes,
                         &child_name,
                         child_row,
                         updated_row,
@@ -2035,6 +2690,7 @@ fn enforce_parent_fk_on_delete(
 fn enforce_parent_fk_on_update(
     tables: &mut BTreeMap<Identifier, EmbeddedTable>,
     indexes: &mut BTreeMap<Identifier, SecondaryIndex>,
+    fts_indexes: &mut BTreeMap<Identifier, FtsIndex>,
     parent_table: &Identifier,
     old_parent_row: &Row,
     new_parent_row: &Row,
@@ -2107,6 +2763,7 @@ fn enforce_parent_fk_on_update(
                     apply_fk_child_row_update(
                         tables,
                         indexes,
+                        fts_indexes,
                         &child_name,
                         child_row,
                         updated_row,
@@ -2122,6 +2779,7 @@ fn enforce_parent_fk_on_update(
 fn apply_fk_child_row_update(
     tables: &mut BTreeMap<Identifier, EmbeddedTable>,
     indexes: &mut BTreeMap<Identifier, SecondaryIndex>,
+    fts_indexes: &mut BTreeMap<Identifier, FtsIndex>,
     child_name: &Identifier,
     child_row: &StoredRow,
     updated_row: Row,
@@ -2148,6 +2806,7 @@ fn apply_fk_child_row_update(
         version: next_ver,
         row: normalized,
     };
+    let pk_key = extract_fts_pk(stored.row_id, &stored.row, &child_spec.primary_key);
     if let Some(child_tbl) = tables.get_mut(child_name) {
         if let Some(pk) = child_tbl.pk_index.as_mut() {
             pk.update_row(child_row.row_id, &child_row.row, &stored.row)?;
@@ -2163,6 +2822,11 @@ fn apply_fk_child_row_update(
     for index in indexes.values_mut() {
         if &index.spec().table == child_name {
             index.update_row(child_row.row_id, &child_row.row, &stored.row)?;
+        }
+    }
+    for fts in fts_indexes.values_mut() {
+        if &fts.spec().table == child_name {
+            fts.update_row(child_row.row_id, pk_key.clone(), &stored.row);
         }
     }
     ops.push(WalOp::UpdateRow {
@@ -2353,6 +3017,7 @@ impl EmbeddedDatabase {
             base_version: guard.version,
             staged: guard.clone(),
             ops: Vec::new(),
+            savepoints: Vec::new(),
             has_optimistic_check: false,
             finalized: false,
         })
@@ -2578,6 +3243,134 @@ impl EmbeddedDatabase {
     /// [`ERR_DATA_WAL_IO`].
     pub fn insert(&self, table: &Identifier, row: Row) -> Result<StoredRow> {
         self.execute_serialized_write(|state, ops| state.insert_row(table, row, ops))
+    }
+
+    /// Atomically executes an `UPSERT` (`INSERT ... ON CONFLICT`) against
+    /// `table`, resolving conflicts on `target` via `action`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ERR_DATA_TABLE_NOT_FOUND`], [`ERR_DATA_INDEX_NOT_FOUND`],
+    /// [`ERR_DATA_INVALID_QUERY`], [`ERR_DATA_SCHEMA_VIOLATION`], or
+    /// [`ERR_DATA_WAL_IO`].
+    pub fn upsert(
+        &self,
+        table: &Identifier,
+        row: Row,
+        target: &ConflictTarget,
+        action: &ConflictAction,
+    ) -> Result<UpsertOutcome> {
+        self.execute_serialized_write(|state, ops| {
+            state.upsert_row(table, row, target, action, ops)
+        })
+    }
+
+    /// Creates a pure-safe Okapi BM25 full-text search index atomically and
+    /// persists its metadata to the WAL.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ERR_DATA_INDEX_EXISTS`], [`ERR_DATA_TABLE_NOT_FOUND`],
+    /// [`ERR_DATA_INVALID_DDL`], [`ERR_DATA_SCHEMA_VIOLATION`], or
+    /// [`ERR_DATA_WAL_IO`].
+    pub fn create_fts_index(&self, spec: &FtsIndexSpec) -> Result<()> {
+        self.execute_serialized_write(|state, ops| state.create_fts_index(spec, ops))
+    }
+
+    /// Drops the full-text search index named `name` atomically. Returns
+    /// `Ok(true)` if dropped, or `Ok(false)` when `if_exists` is `true` and
+    /// the index did not exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ERR_DATA_INDEX_NOT_FOUND`] or [`ERR_DATA_WAL_IO`].
+    pub fn drop_fts_index(&self, name: &Identifier, if_exists: bool) -> Result<bool> {
+        self.execute_serialized_write(|state, ops| state.drop_fts_index(name, if_exists, ops))
+    }
+
+    /// Returns `true` if a full-text search index named `name` exists.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ERR_DATA_TX_CONFLICT`] if the internal lock is poisoned.
+    pub fn has_fts_index(&self, name: &Identifier) -> Result<bool> {
+        let guard = self.state.read().map_err(|_| {
+            ForgeError::new(
+                ERR_DATA_TX_CONFLICT,
+                "embedded database state lock is poisoned",
+            )
+        })?;
+        Ok(guard.fts_indexes.contains_key(name))
+    }
+
+    /// Returns the sorted list of existing full-text search index identifiers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ERR_DATA_TX_CONFLICT`] if the internal lock is poisoned.
+    pub fn fts_index_names(&self) -> Result<Vec<Identifier>> {
+        let guard = self.state.read().map_err(|_| {
+            ForgeError::new(
+                ERR_DATA_TX_CONFLICT,
+                "embedded database state lock is poisoned",
+            )
+        })?;
+        Ok(guard.fts_indexes.keys().cloned().collect())
+    }
+
+    /// Returns the [`FtsIndexSpec`] of full-text search index `name`, if present.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ERR_DATA_TX_CONFLICT`] if the internal lock is poisoned.
+    pub fn fts_index_spec(&self, name: &Identifier) -> Result<Option<FtsIndexSpec>> {
+        let guard = self.state.read().map_err(|_| {
+            ForgeError::new(
+                ERR_DATA_TX_CONFLICT,
+                "embedded database state lock is poisoned",
+            )
+        })?;
+        Ok(guard.fts_indexes.get(name).map(|fts| fts.spec().clone()))
+    }
+
+    /// Executes an Okapi BM25 full-text search (OR semantics) against
+    /// `index_name` on `table`, returning at most `limit` ranked [`FtsHit`]s.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ERR_DATA_TABLE_NOT_FOUND`], [`ERR_DATA_INDEX_NOT_FOUND`],
+    /// [`ERR_DATA_SCHEMA_VIOLATION`], or [`ERR_DATA_TX_CONFLICT`].
+    pub fn search_fts(
+        &self,
+        table: &Identifier,
+        index_name: &Identifier,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<FtsHit>> {
+        self.search_fts_with_options(table, index_name, query, FtsSearchOptions::new(limit))
+    }
+
+    /// Executes an Okapi BM25 full-text search with explicit [`FtsSearchOptions`]
+    /// (`limit` and `require_all_terms` AND vs OR semantics).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ERR_DATA_TABLE_NOT_FOUND`], [`ERR_DATA_INDEX_NOT_FOUND`],
+    /// [`ERR_DATA_SCHEMA_VIOLATION`], or [`ERR_DATA_TX_CONFLICT`].
+    pub fn search_fts_with_options(
+        &self,
+        table: &Identifier,
+        index_name: &Identifier,
+        query: &str,
+        options: FtsSearchOptions,
+    ) -> Result<Vec<FtsHit>> {
+        let guard = self.state.read().map_err(|_| {
+            ForgeError::new(
+                ERR_DATA_TX_CONFLICT,
+                "embedded database state lock is poisoned",
+            )
+        })?;
+        guard.search_fts(table, index_name, query, options)
     }
 
     /// Updates all committed rows in `table` where `filter_col == filter_val`
@@ -2929,18 +3722,29 @@ impl EmbeddedDatabase {
     }
 }
 
+#[derive(Debug, Clone)]
+struct SavepointFrame {
+    name: Identifier,
+    staged_state: DbState,
+    ops_len: usize,
+    has_optimistic_check: bool,
+}
+
 /// Isolated ACID transaction handle over an [`EmbeddedDatabase`].
 ///
 /// Mutations are staged in memory until [`EmbeddedTx::commit`] writes and syncs
 /// them atomically to the WAL and publishes them into live state. Calling
 /// [`EmbeddedTx::rollback`] or dropping the handle without committing leaves
-/// zero partial mutations in memory or on disk.
+/// zero partial mutations in memory or on disk. Nested savepoints are supported
+/// via [`EmbeddedTx::savepoint`], [`EmbeddedTx::rollback_to_savepoint`], and
+/// [`EmbeddedTx::release_savepoint`].
 #[derive(Debug)]
 pub struct EmbeddedTx<'a> {
     db: &'a EmbeddedDatabase,
     base_version: u64,
     staged: DbState,
     ops: Vec<WalOp>,
+    savepoints: Vec<SavepointFrame>,
     has_optimistic_check: bool,
     finalized: bool,
 }
@@ -2999,6 +3803,159 @@ impl EmbeddedTx<'_> {
         self.staged.tables.contains_key(table)
     }
 
+    /// Creates a nested transactional `SAVEPOINT` named `name`.
+    ///
+    /// Re-creating a savepoint with an existing name shadows the earlier one
+    /// per SQL standard semantics.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::ERR_DATA_INVALID_IDENTIFIER`] if `name` is empty or not
+    /// a valid SQL identifier.
+    pub fn savepoint(&mut self, name: &str) -> Result<()> {
+        let ident = Identifier::new(name)?;
+        self.savepoints.push(SavepointFrame {
+            name: ident,
+            staged_state: self.staged.clone(),
+            ops_len: self.ops.len(),
+            has_optimistic_check: self.has_optimistic_check,
+        });
+        Ok(())
+    }
+
+    /// Reverts all staged table rows, secondary indexes, FTS indexes, and
+    /// pending WAL operations back to the most recent savepoint named `name`,
+    /// preserving outer transaction mutations AND keeping the savepoint itself
+    /// active per SQL standard (`ROLLBACK TO SAVEPOINT`).
+    ///
+    /// Any inner savepoints created after `name` are discarded.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::ERR_DATA_INVALID_IDENTIFIER`] if `name` is invalid, or
+    /// [`ERR_DATA_SAVEPOINT_NOT_FOUND`] if no active savepoint has that name.
+    pub fn rollback_to_savepoint(&mut self, name: &str) -> Result<()> {
+        let ident = Identifier::new(name)?;
+        let pos = self
+            .savepoints
+            .iter()
+            .rposition(|sp| sp.name == ident)
+            .ok_or_else(|| {
+                ForgeError::new(
+                    ERR_DATA_SAVEPOINT_NOT_FOUND,
+                    format!("savepoint '{ident}' does not exist in active transaction"),
+                )
+                .with_context(ident.as_str())
+            })?;
+
+        self.savepoints.truncate(pos + 1);
+        let frame = &self.savepoints[pos];
+        self.staged = frame.staged_state.clone();
+        self.ops.truncate(frame.ops_len);
+        self.has_optimistic_check = frame.has_optimistic_check;
+        Ok(())
+    }
+
+    /// Discards the most recent savepoint named `name` along with any inner
+    /// savepoints created after it, keeping all staged mutations inside the
+    /// active transaction (`RELEASE SAVEPOINT`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::ERR_DATA_INVALID_IDENTIFIER`] if `name` is invalid, or
+    /// [`ERR_DATA_SAVEPOINT_NOT_FOUND`] if no active savepoint has that name.
+    pub fn release_savepoint(&mut self, name: &str) -> Result<()> {
+        let ident = Identifier::new(name)?;
+        let pos = self
+            .savepoints
+            .iter()
+            .rposition(|sp| sp.name == ident)
+            .ok_or_else(|| {
+                ForgeError::new(
+                    ERR_DATA_SAVEPOINT_NOT_FOUND,
+                    format!("savepoint '{ident}' does not exist in active transaction"),
+                )
+                .with_context(ident.as_str())
+            })?;
+
+        self.savepoints.truncate(pos);
+        Ok(())
+    }
+
+    /// Returns the number of currently active savepoints in this transaction.
+    pub const fn savepoint_depth(&self) -> usize {
+        self.savepoints.len()
+    }
+
+    /// Creates a pure-safe Okapi BM25 full-text search index inside this
+    /// transaction using `spec`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ERR_DATA_INDEX_EXISTS`], [`ERR_DATA_TABLE_NOT_FOUND`],
+    /// [`ERR_DATA_INVALID_DDL`], or [`ERR_DATA_SCHEMA_VIOLATION`].
+    pub fn create_fts_index(&mut self, spec: &FtsIndexSpec) -> Result<()> {
+        self.staged.create_fts_index(spec, &mut self.ops)
+    }
+
+    /// Drops a full-text search index inside this transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ERR_DATA_INDEX_NOT_FOUND`].
+    pub fn drop_fts_index(&mut self, name: &Identifier, if_exists: bool) -> Result<bool> {
+        self.staged.drop_fts_index(name, if_exists, &mut self.ops)
+    }
+
+    /// Returns `true` if `name` exists as a full-text search index in this
+    /// transaction's view.
+    pub fn has_fts_index(&self, name: &Identifier) -> bool {
+        self.staged.fts_indexes.contains_key(name)
+    }
+
+    /// Returns the [`FtsIndexSpec`] of `name` in this transaction's view, if present.
+    pub fn fts_index_spec(&self, name: &Identifier) -> Option<FtsIndexSpec> {
+        self.staged
+            .fts_indexes
+            .get(name)
+            .map(|fts| fts.spec().clone())
+    }
+
+    /// Executes an Okapi BM25 full-text search (OR semantics) against this
+    /// transaction's staged view.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ERR_DATA_TABLE_NOT_FOUND`], [`ERR_DATA_INDEX_NOT_FOUND`], or
+    /// [`ERR_DATA_SCHEMA_VIOLATION`].
+    pub fn search_fts(
+        &self,
+        table: &Identifier,
+        index_name: &Identifier,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<FtsHit>> {
+        self.staged
+            .search_fts(table, index_name, query, FtsSearchOptions::new(limit))
+    }
+
+    /// Executes an Okapi BM25 full-text search with explicit [`FtsSearchOptions`]
+    /// against this transaction's staged view.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ERR_DATA_TABLE_NOT_FOUND`], [`ERR_DATA_INDEX_NOT_FOUND`], or
+    /// [`ERR_DATA_SCHEMA_VIOLATION`].
+    pub fn search_fts_with_options(
+        &self,
+        table: &Identifier,
+        index_name: &Identifier,
+        query: &str,
+        options: FtsSearchOptions,
+    ) -> Result<Vec<FtsHit>> {
+        self.staged.search_fts(table, index_name, query, options)
+    }
+
     /// Inserts a validated row inside this transaction, returning the staged
     /// [`StoredRow`] with [`RowVersion::INITIAL`].
     ///
@@ -3007,6 +3964,25 @@ impl EmbeddedTx<'_> {
     /// Returns [`ERR_DATA_TABLE_NOT_FOUND`] or [`ERR_DATA_SCHEMA_VIOLATION`].
     pub fn insert(&mut self, table: &Identifier, row: Row) -> Result<StoredRow> {
         self.staged.insert_row(table, row, &mut self.ops)
+    }
+
+    /// Executes an `UPSERT` (`INSERT ... ON CONFLICT`) inside this transaction,
+    /// detecting conflicts on `target` (`PRIMARY KEY`, `UNIQUE` secondary index,
+    /// or unique column set) and applying `action` (`DoNothing` or `DoUpdate`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ERR_DATA_TABLE_NOT_FOUND`], [`ERR_DATA_INDEX_NOT_FOUND`],
+    /// [`ERR_DATA_INVALID_QUERY`], or [`ERR_DATA_SCHEMA_VIOLATION`].
+    pub fn upsert(
+        &mut self,
+        table: &Identifier,
+        row: Row,
+        target: &ConflictTarget,
+        action: &ConflictAction,
+    ) -> Result<UpsertOutcome> {
+        self.staged
+            .upsert_row(table, row, target, action, &mut self.ops)
     }
 
     /// Updates matching rows where `filter_col == filter_val`, returning the
@@ -3254,6 +4230,7 @@ impl EmbeddedTx<'_> {
     pub fn rollback(mut self) -> Result<()> {
         self.finalized = true;
         self.ops.clear();
+        self.savepoints.clear();
         Ok(())
     }
 }
@@ -3263,6 +4240,7 @@ impl Drop for EmbeddedTx<'_> {
         if !self.finalized {
             self.db.drop_rollbacks.fetch_add(1, AtomicOrdering::Relaxed);
             self.ops.clear();
+            self.savepoints.clear();
         }
     }
 }
