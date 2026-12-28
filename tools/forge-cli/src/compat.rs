@@ -55,17 +55,17 @@ pub fn build_compat_report() -> CompatReport {
 
     let unsupported_areas = vec![
         String::from(
-            "Full System.Net TLS/HTTPS, DNS, UDP, and non-loopback network sockets (loopback HTTP/1.1 HttpClient, loopback TCP TcpListener/TcpClient/NetworkStream, and pure-safe RFC 6455 loopback ClientWebSocket are verified)",
+            "Managed System.Net TLS/HTTPS (SslStream, wss://), DNS, UDP, and non-loopback network sockets (managed loopback HTTP/1.1 HttpClient + Http.Json, loopback TCP TcpListener/TcpClient/NetworkStream, and pure-safe RFC 6455 loopback ClientWebSocket are verified; Rust-native forge-http pluggable TLS 1.2/1.3 transport and Windows 11 OS SChannel SSPI client in forge-win32/forge-windows operate on the Rust-native plane)",
         ),
         String::from(
-            "Remaining BCL & runtime gaps (arbitrary user ref structs, custom IEqualityComparer<T> LINQ GroupBy/Join, PLINQ, EH filter clauses)",
+            "Remaining BCL & runtime gaps (arbitrary user ref structs, custom IEqualityComparer<T> LINQ GroupBy/Join, PLINQ, dynamic/DLR, and ECMA-335 EH filter/when clauses — explicitly rejected with structured error 535)",
         ),
         String::from("Reflection.Emit / dynamic code generation"),
         String::from("COM ABI interop & Windows Runtime (WinRT) projections"),
         String::from("Hardware SIMD intrinsics (SSE/AVX2) & EventPipe/CLR diagnostics"),
         String::from("Windows ARM64 (aarch64-pc-windows-msvc) native JIT & P/Invoke target"),
         String::from(
-            "Managed ASP.NET Core / EF Core (Rust-native web/data frameworks operate on the Rust-native plane)",
+            "Managed ASP.NET Core / EF Core (Rust-native web/data frameworks including forge-data embedded WAL+BM25 FTS and pgwire v3.0 client operate on the Rust-native plane)",
         ),
         String::from(
             "WinForms / WPF / WinUI 3 (excluded by ADR-004; custom Direct2D/DirectWrite Fluent 2 engine)",
@@ -94,7 +94,7 @@ fn build_tier_report(info: &WorkspaceInfo, level: CompatibilityLevel) -> Compati
             l1_capabilities(),
         ),
         CompatibilityLevel::L2ModernDotNet => (
-            "Broad CoreLib, Multi-Assembly/Enum/Comparer, Ordered/Frozen/SearchValues/.NET 6-10 LINQ, Index/Range/Memory/Immutable, ZipArchive/Sorted/LinkedList/Lazy, XML/JSON/PriorityQueue, Value Types/Calendar, Collections/Streams/Regex, System.Numerics/BitOps/FIPS Crypto/KDF/GZip, PeriodicTimer/W3C Activity/Concurrent Collections, LINQ/Span, Async/Parallel, Reflection, Multi-Threading & Loopback HTTP/TCP/WebSocket Subset Verified",
+            "Broad CoreLib, Multi-Assembly/.deps.json/Enum/Comparer, Ordered/Frozen/SearchValues/.NET 6-10 LINQ, Index/Range/Memory/Immutable, ZipArchive/Sorted/LinkedList/Lazy, XML/JSON/Http.Json/PriorityQueue, Value Types/Calendar/TimeProvider, Collections/Streams/Regex, System.Numerics/BitOps/FIPS Crypto/AesGcm/KDF/GZip, PeriodicTimer/W3C Activity/Diagnostics.Metrics/Concurrent Collections, LINQ/Span, Async/Parallel, Reflection, Multi-Threading & Loopback HTTP/TCP/WebSocket Subset Verified",
             None,
             l2_capabilities(),
         ),
@@ -127,25 +127,29 @@ fn l1_capabilities() -> Vec<String> {
             "CIL bytecode decoding and Tier 0 stack-machine interpretation (forge-cil, forge-interpreter)",
         ),
         String::from(
-            "Managed objects, fields, 1D arrays (including packed primitive ArrayStorage for int[]/long[]/float[]/double[]), VTable callvirt, InterfaceImpl dispatch, and isinst/castclass checks (forge-cts, forge-gc)",
+            "Managed objects, fields, 1D arrays (including packed primitive ArrayStorage for byte[]/int[]/long[]/float[]/double[]), VTable callvirt, InterfaceImpl dispatch, and isinst/castclass checks (forge-cts, forge-gc)",
         ),
-        String::from("Two-pass try/catch/finally/fault structured exception handling (forge-eh)"),
+        String::from(
+            "Two-pass try/catch/finally/fault structured exception handling (forge-eh; unsupported ECMA-335 filter/when clauses explicitly rejected with error 535)",
+        ),
         String::from(
             "Custom struct / record struct value semantics (copy-by-value isolation, ref/out/in, struct[], ValueType.Equals, constrained. calls) and Nullable<T> ECMA-335 III.4.1/III.4.33 box/unbox.any + lifted operators",
         ),
         String::from("Boxing/unboxing, delegates, and closed generic instantiations"),
-        String::from("Deterministic non-moving mark-sweep garbage collection (forge-gc)"),
         String::from(
-            "Multi-threaded OS execution runtime with lock-ordered SharedRuntimeState, MonitorTable, and ThreadRegistry (forge-threading, forge-interpreter)",
+            "Deterministic non-moving mark-sweep garbage collection with GcSafepointCoordinator stop-the-world multi-worker coordination and configurable RuntimeResourcePolicy byte budgets (forge-gc)",
+        ),
+        String::from(
+            "Multi-threaded OS execution runtime with lock-ordered SharedRuntimeState, MonitorTable, ThreadRegistry, unified Tier 0/1/2 max_steps budget, and configurable PInvokePolicy (forge-threading, forge-interpreter)",
         ),
         String::from(
             "IEEE-754 single/double floating-point (`float`/`double`, `r4`/`r8`) CIL arithmetic, comparisons, conversions, arrays, fields, and boxing",
         ),
         String::from(
-            "Multi-assembly sibling user .dll resolution and cross-assembly type/method/field execution (forge-clr, forge-cts)",
+            "Multi-assembly sibling user .dll and path-traversal-hardened .deps.json RID probing resolution with cross-assembly type/method/field execution (forge-metadata, forge-clr, forge-cts)",
         ),
         String::from(
-            "Custom Windows x64 Tier 1 baseline & Tier 2 optimizing JIT (forge-ir SSA passes incl. dominator CSE & sound inductive BCE + forge-jit GPR/SSE2 XMM register allocation, inline bounds-checked primitive arrays, BitOperations x64 rol/ror/bsf/bsr, guarded Math.Clamp, pure-SSE2 Floor/Ceiling/Truncate, Sign, DivRem & L1-cached safepoint poll, W^X, PE32+ SEH including UWOP_SAVE_XMM128, JIT GC allocation/write barriers & JIT-to-managed EH unwinding)",
+            "Custom Windows x64 Tier 1 baseline & Tier 2 optimizing JIT (forge-ir SSA passes incl. dominator CSE & sound inductive BCE + forge-jit GPR/SSE2 XMM register allocation, inline bounds-checked byte[]/int[]/long[]/float[]/double[] primitive arrays, checked overflow arithmetic add.ovf/sub.ovf/mul.ovf[.un], BitOperations x64 rol/ror/bsf/bsr, guarded Math.Clamp, pure-SSE2 Floor/Ceiling/Truncate, Sign, DivRem & L1-cached safepoint poll, W^X, PE32+ SEH including UWOP_SAVE_XMM128, JIT GC allocation/write barriers & JIT-to-managed EH unwinding)",
         ),
     ]
 }
@@ -159,10 +163,10 @@ fn l2_capabilities() -> Vec<String> {
             "System.String (Split, Join, Trim/TrimStart/TrimEnd, Replace, PadLeft/PadRight, OrdinalIgnoreCase, string.Format), C# 10+ DefaultInterpolatedStringHandler, and System.Text.StringBuilder",
         ),
         String::from(
-            "Multi-assembly sibling user .dll resolution (Assembly.GetExecutingAssembly(), Type.Assembly), symbolic System.Enum ([Flags], ToString, Parse/TryParse, GetNames, IsDefined), and StringComparer.Ordinal / OrdinalIgnoreCase",
+            "Multi-assembly sibling user .dll and path-traversal-hardened .deps.json RID probing resolution (Assembly.GetExecutingAssembly(), Type.Assembly), symbolic System.Enum ([Flags], ToString, Parse/TryParse, GetNames, IsDefined), and StringComparer.Ordinal / OrdinalIgnoreCase",
         ),
         String::from(
-            "Exact 96-bit base-10 System.Decimal (ToEven/AwayFromZero rounding, scale preservation), System.Numerics (BigInteger, BitOperations, Complex, Vector2, Vector3, Vector4, Matrix4x4, Quaternion), System.DateTime, System.DateOnly, System.TimeOnly, System.DateTimeOffset, System.TimeSpan, System.Guid, System.Nullable<T>, and thread-safe System.Lazy<T>",
+            "Exact 96-bit base-10 System.Decimal (ToEven/AwayFromZero rounding, scale preservation), System.Numerics (BigInteger, BitOperations, Complex, Vector2, Vector3, Vector4, Matrix4x4, Quaternion), System.DateTime, System.DateOnly, System.TimeOnly, System.DateTimeOffset, System.TimeSpan, System.TimeProvider (TimeProvider.System & custom subclasses), System.Guid, System.Nullable<T>, and thread-safe System.Lazy<T>",
         ),
         String::from(
             "System.Collections.Generic (List<T>, Dictionary<K,V>, HashSet<T> set algebra, Queue<T>, Stack<T>, PriorityQueue<TElement, TPriority>, SortedDictionary<K,V>, SortedSet<T>, LinkedList<T>/LinkedListNode<T>, .NET 9/10 OrderedDictionary<K,V>), .NET 8-10 System.Collections.Frozen (FrozenDictionary<K,V>, FrozenSet<T>), System.Collections.Immutable (ImmutableArray<T>, ImmutableList<T>, ImmutableDictionary<K, V> with builders & LINQ materializers), and thread-safe System.Collections.Concurrent (ConcurrentDictionary<K,V>, ConcurrentQueue<T>, ConcurrentBag<T>, bounded BlockingCollection<T>)",
@@ -171,7 +175,7 @@ fn l2_capabilities() -> Vec<String> {
             "System.Text.Encoding (UTF8/ASCII), System.Convert (Base64/Hex + primitive conversions), System.IO.Path / File / Directory / FileStream / MemoryStream / StreamReader / StreamWriter / BinaryReader / BinaryWriter, RFC 1951/1952 System.IO.Compression.GZipStream & DeflateStream, pure-safe PKWARE System.IO.Compression.ZipArchive / ZipArchiveEntry / ZipFile (bidirectional .NET 10 byte interop), and pure-safe bounded System.Text.RegularExpressions.Regex (IsMatch, Match/NextMatch/Matches, groups, Replace, Split, IgnoreCase/Multiline)",
         ),
         String::from(
-            "System.Security.Cryptography (pure-safe FIPS SHA256, SHA384, SHA512, HMACSHA256, HMACSHA384, HMACSHA512, HashAlgorithmName, Rfc2898DeriveBytes.Pbkdf2, HKDF, CryptographicOperations.FixedTimeEquals, RandomNumberGenerator) and System.Random (Next, NextDouble, NextBytes)",
+            "System.Security.Cryptography (pure-safe NIST SP 800-38D AesGcm AES-128/192/256-GCM with zeroize & bidirectional .NET 10 interop, FIPS SHA256, SHA384, SHA512, HMACSHA256, HMACSHA384, HMACSHA512, HashAlgorithmName, Rfc2898DeriveBytes.Pbkdf2, HKDF, CryptographicOperations.FixedTimeEquals, fail-closed OS CSPRNG RandomNumberGenerator via getrandom 0.3.4) and System.Random (Next, NextDouble, NextBytes, GetItems)",
         ),
         String::from(
             "IEnumerable<T> / IEnumerator<T> / IDisposable & foreach (arrays, List<T>, Dictionary<K,V>, HashSet<T>, Queue<T>, Stack<T>, ConcurrentDictionary<K,V>, string, and real Roslyn yield return / yield break iterator state machines with try/finally disposal)",
@@ -183,7 +187,7 @@ fn l2_capabilities() -> Vec<String> {
             "Pure-safe GC-rooted System.Span<T>, System.ReadOnlySpan<T>, System.MemoryExtensions (AsSpan, Slice, IndexOf, IndexOfAny, IndexOfAnyExcept, LastIndexOfAny, LastIndexOfAnyExcept, Contains, ContainsAny, ContainsAnyExcept, SequenceEqual, CopyTo, Fill, Clear, bounds-checked indexing), .NET 8-10 System.Buffers.SearchValues<char> / SearchValues<byte>, System.Index / System.Range (^1, 1..^2, RuntimeHelpers.GetSubArray<T>), GC-traced System.Memory<T> / System.ReadOnlyMemory<T> / System.ArraySegment<T>, and System.Buffers.ArrayPool<T>.Shared (Rent/Return)",
         ),
         String::from(
-            "System.Math / System.MathF (Abs, Min, Max, Clamp, Sign, DivRem, Sqrt, Pow, Floor, Ceiling, Round, Truncate, Sin/Cos/Tan/Exp/Log), System.Single/Double (IsNaN, IsInfinity), System.BitConverter, System.Diagnostics.Stopwatch, W3C System.Diagnostics.ActivitySource / Activity / ActivityListener / ActivityEvent, and System.Environment (NewLine, CurrentManagedThreadId, ProcessorCount, TickCount64, GetEnvironmentVariable)",
+            "System.Math / System.MathF (Abs, Min, Max, Clamp, Sign, DivRem, Sqrt, Pow, Floor, Ceiling, Round, Truncate, Sin/Cos/Tan/Exp/Log), System.Single/Double (IsNaN, IsInfinity), System.BitConverter, System.Diagnostics.Stopwatch, W3C System.Diagnostics.ActivitySource / Activity / ActivityListener / ActivityEvent, System.Diagnostics.Metrics (Meter, Counter<T>, UpDownCounter<T>, Histogram<T>, MeterListener), and System.Environment (NewLine, CurrentManagedThreadId, ProcessorCount, TickCount64, GetEnvironmentVariable)",
         ),
         String::from(
             "Pure-safe XML 1.0 System.Xml.Linq (XDocument, XElement, XAttribute, XmlException), System.Text.Json.JsonSerializer with JsonSerializerOptions (CamelCase, WriteIndented, PropertyNameCaseInsensitive), [JsonPropertyName]/[JsonIgnore], Utf8JsonWriter, and JsonDocument / JsonElement DOM (Parse, RootElement, ValueKind, GetProperty, TryGetProperty, EnumerateArray, EnumerateObject, GetRawText, Dispose)",
@@ -192,7 +196,7 @@ fn l2_capabilities() -> Vec<String> {
             "System.Reflection / forge-reflection (ldtoken, typeof, Object.GetType, Assembly.GetExecutingAssembly, Type.Assembly, Type, PropertyInfo, FieldInfo, ConstructorInfo, MethodBase.Invoke, Activator.CreateInstance, and ECMA-335 0x0C CustomAttribute GetCustomAttributes/IsDefined)",
         ),
         String::from(
-            "System.Uri / System.UriBuilder (RFC 3986 parsing, escaping, equality, UriFormatException), System.Net.Http.HttpClient loopback HTTP/1.1 (127.0.0.1 / localhost), loopback System.Net.Sockets (IPAddress, IPEndPoint, TcpListener, TcpClient, NetworkStream), and pure-safe RFC 6455 loopback System.Net.WebSockets.ClientWebSocket",
+            "System.Uri / System.UriBuilder (RFC 3986 parsing, escaping, equality, UriFormatException), System.Net.Http.HttpClient loopback HTTP/1.1 (127.0.0.1 / localhost) & System.Net.Http.Json (HttpClientJsonExtensions GetFromJsonAsync/PostAsJsonAsync, HttpContentJsonExtensions.ReadFromJsonAsync, JsonContent.Create), loopback System.Net.Sockets (IPAddress, IPEndPoint, TcpListener, TcpClient, NetworkStream), and pure-safe RFC 6455 loopback System.Net.WebSockets.ClientWebSocket (all sharing fail-closed loopback & DNS-rebinding policy)",
         ),
         String::from(
             "System.Threading.Thread (real OS threads, Start/Join/Sleep), Monitor/lock (re-entrant & cross-thread Wait/Pulse), Interlocked atomics, and System.Threading.PeriodicTimer",
@@ -224,13 +228,16 @@ fn l4_capabilities() -> Vec<String> {
             "Phase 16D native Windows x64 SSE2 Math/MathF intrinsics (Sqrt SQRTSD/SQRTSS, branchless Abs, Min/Max with bit-exact NaN/-0.0/+/-Inf parity) plus Tier 2 small-leaf function inlining, LICM, and integer strength reduction",
         ),
         String::from(
-            "Phase 18D/23C packed primitive ArrayStorage (`int[]`/`long[]`/`float[]`/`double[]`, incl. ArrayStorage::I64) + x64/SSE2 fast-path inline bounds-checked array loads/stores, loop-preheader array view hoisting (`helper_resolve_array_view`), and L1-cached inline GC safepoint poll (`ActiveHelperContext.gc_poll_needed`)",
+            "Phase 18D/23C/28B/29B packed primitive ArrayStorage (`byte[]`/`int[]`/`long[]`/`float[]`/`double[]`, incl. ArrayStorage::U8 & ArrayStorage::I64) + x64/SSE2 fast-path inline bounds-checked array loads/stores, loop-preheader array view hoisting (`helper_resolve_array_view`), and L1-cached inline GC safepoint poll (`ActiveHelperContext.gc_poll_needed`)",
         ),
         String::from(
-            "Phase 21C/23C Tier 2 dominator-scoped CSE, sound inductive loop Bounds-Check Elimination (BCE) across double[] & long[], and System.Numerics.BitOperations native x64 rol/ror/bsf/bsr lowering",
+            "Phase 21C/23C/28B Tier 2 dominator-scoped CSE, sound inductive loop Bounds-Check Elimination (BCE) across byte[], double[] & long[], and System.Numerics.BitOperations native x64 rol/ror/bsf/bsr lowering",
         ),
         String::from(
             "Phase 25C Tier 1 & Tier 2 Windows x64 JIT Math.Clamp (guarded min > max with ArgumentException unwind), pure-SSE2 Floor/Ceiling/Truncate, Sign, and DivRem lowering",
+        ),
+        String::from(
+            "Phase 31A Tier 1 & Tier 2 Windows x64 JIT checked overflow arithmetic (add.ovf, sub.ovf, mul.ovf, signed and unsigned .un) trapping into managed OverflowException with W^X and PE32+ SEH unwinding",
         ),
         String::from(
             "Tiered Tier 0 -> Tier 1 & Tier 2 hot-method promotion (JitCodeCache, forge run --tiered / --tier2), static field helpers, and live JIT-to-GC safepoint root preservation",
@@ -277,6 +284,7 @@ mod tests {
 
     const L2_EXPECTED_CAPABILITIES: &[&str] = &[
         "Assembly.GetExecutingAssembly",
+        ".deps.json",
         "System.Enum",
         "StringComparer.Ordinal",
         "DefaultInterpolatedStringHandler",
@@ -295,6 +303,7 @@ mod tests {
         "System.TimeOnly",
         "System.DateTimeOffset",
         "System.TimeSpan",
+        "System.TimeProvider",
         "System.Guid",
         "System.Nullable<T>",
         "System.Lazy<T>",
@@ -328,6 +337,7 @@ mod tests {
         "ZipArchive",
         "ZipArchiveEntry",
         "ZipFile",
+        "AesGcm",
         "SHA256",
         "SHA384",
         "SHA512",
@@ -366,6 +376,8 @@ mod tests {
         "ActivitySource",
         "ActivityListener",
         "ActivityEvent",
+        "System.Diagnostics.Metrics",
+        "MeterListener",
         "System.Xml.Linq",
         "XDocument",
         "JsonSerializer",
@@ -378,6 +390,8 @@ mod tests {
         "CustomAttribute",
         "System.Uri",
         "HttpClient",
+        "System.Net.Http.Json",
+        "GetFromJsonAsync",
         "TcpListener",
         "NetworkStream",
         "ClientWebSocket",
@@ -400,15 +414,15 @@ mod tests {
         assert_eq!(l2.level, CompatibilityLevel::L2ModernDotNet);
         for token in [
             "CoreLib",
-            "Multi-Assembly/Enum/Comparer",
+            "Multi-Assembly/.deps.json/Enum/Comparer",
             "Ordered/Frozen/SearchValues/.NET 6-10 LINQ",
             "Index/Range/Memory/Immutable",
             "ZipArchive/Sorted/LinkedList/Lazy",
-            "XML/JSON/PriorityQueue",
-            "Value Types/Calendar",
+            "XML/JSON/Http.Json/PriorityQueue",
+            "Value Types/Calendar/TimeProvider",
             "Collections/Streams/Regex",
-            "System.Numerics/BitOps/FIPS Crypto/KDF/GZip",
-            "PeriodicTimer/W3C Activity/Concurrent Collections",
+            "System.Numerics/BitOps/FIPS Crypto/AesGcm/KDF/GZip",
+            "PeriodicTimer/W3C Activity/Diagnostics.Metrics/Concurrent Collections",
             "LINQ/Span",
             "Async/Parallel",
             "Reflection",
@@ -434,6 +448,10 @@ mod tests {
             "SIMD",
             "EventPipe",
             "TLS/HTTPS",
+            "SChannel",
+            "pgwire",
+            "dynamic/DLR",
+            "error 535",
             "PLINQ",
             "ARM64",
         ] {
@@ -443,6 +461,10 @@ mod tests {
             );
         }
         for implemented in [
+            "AesGcm",
+            "System.Diagnostics.Metrics",
+            "System.TimeProvider",
+            "System.Net.Http.Json",
             "OrderedDictionary<K,V>",
             "FrozenDictionary<K,V>",
             "FrozenSet<T>",
@@ -527,7 +549,9 @@ mod tests {
             "LICM",
             "strength reduction",
             "ArrayStorage",
+            "ArrayStorage::U8",
             "ArrayStorage::I64",
+            "byte[]",
             "long[]",
             "inline bounds-checked",
             "safepoint poll",
@@ -537,6 +561,8 @@ mod tests {
             "Math.Clamp",
             "Floor/Ceiling/Truncate",
             "DivRem",
+            "add.ovf",
+            "OverflowException",
             "write barriers",
         ] {
             assert!(
