@@ -1,69 +1,72 @@
 # FORGE Tier 0 Interpreter vs Tier 1 Baseline vs Tier 2 Optimizing Windows x64 JIT Benchmark Results
 
-> **Latest Independent Reproduction:** Phase 24C — 11-Kernel Release Suite (`2026-12-27`, based on `origin/main` commit `5be974dfe1b214169fc63015a902b625b902f663`, post-PR #75 Phase 23C Tier 2 packed `ArrayStorage::I64` (`long[]`) fast-path + inductive BCE & post-PR #77 Phase 24B 11-kernel `forge-bench` expansion with `tier2_bounds_checks_eliminated` & `tier2_cse_eliminated` telemetry)  
+> **Latest Independent Reproduction:** Phase 31B — 12-Kernel Release Suite (`2026-12-28`, based on `origin/main` commit `cc4c12ab0ccc100a2f35c107583a0000f6c2efeb`, post-PR #90 Phase 28B packed `byte[]` `ArrayStorage::U8` + inductive BCE, post-PR #92 Phase 29B 12th `byte_fnv1a_u8` kernel, post-PR #95 `F-05` unified Tier 0/1/2 `max_steps` inline budget check, and post-PR #99 Phase 31A Tier 1/2 JIT checked overflow `add.ovf`/`sub.ovf`/`mul.ovf`)  
 > **Build Profile:** `release` (`cfg!(debug_assertions) == false`, optimized)  
-> **Methodology:** Every kernel (6 integer `i64` kernels including `array_mix_i64` and `bitops_hash_u64` + 5 IEEE-754 `f64` SSE2/array/intrinsic/inlined kernels) is compiled from real `net10.0` C# source via Microsoft's `.NET 10 LTS` SDK (`Release` configuration) into a temporary directory cleaned automatically via RAII. Before any timing begins, `forge-bench` proves exact 3-tier numeric output equality (`Tier 0 == Tier 1 == Tier 2`, including bit-exact `f64::to_bits()` parity on all 5 IEEE-754 `f64` kernels), confirms `jit_compiled_methods > 0`, verifies live Windows x64 SEH registration via `RtlLookupFunctionEntry` (covering `UWOP_PUSH_NONVOL` and `UWOP_SAVE_XMM128`), and confirms strict W^X `PAGE_EXECUTE_READ` page protection via `VirtualQuery` for both Tier 1 and Tier 2 native modules. For `array_dot_f64` and `array_mix_i64`, pre-timing verification also forces a live `GcHeap::collect` cycle (`with_force_collect_once(true)`) to prove GC safepoint root preservation across managed `double[]` and `long[]` allocations.
+> **Methodology:** Every kernel (7 integer `i64` kernels including `array_mix_i64`, `bitops_hash_u64`, and the new Phase 29B `byte_fnv1a_u8` + 5 IEEE-754 `f64` SSE2/array/intrinsic/inlined kernels) is compiled from real `net10.0` C# source via Microsoft's `.NET 10 LTS` SDK (`Release` configuration) into a temporary directory cleaned automatically via RAII. Before any timing begins, `forge-bench` proves exact 3-tier numeric output equality (`Tier 0 == Tier 1 == Tier 2`, including bit-exact `f64::to_bits()` parity on all 5 IEEE-754 `f64` kernels), confirms `jit_compiled_methods > 0`, verifies live Windows x64 SEH registration via `RtlLookupFunctionEntry` (covering `UWOP_PUSH_NONVOL` and `UWOP_SAVE_XMM128`), and confirms strict W^X `PAGE_EXECUTE_READ` page protection via `VirtualQuery` for both Tier 1 and Tier 2 native modules. For `array_dot_f64`, `array_mix_i64`, and `byte_fnv1a_u8`, pre-timing verification also forces a live `GcHeap::collect` cycle (`with_force_collect_once(true)`) to prove GC safepoint root preservation across managed `double[]`, `long[]`, and `byte[]` allocations.
 
 ## Exact Reproduction Command
 
 ```powershell
-cargo run --release -p forge-bench -- --warmup 3 --iterations 25 --json
+cargo run --release --locked -p forge-bench -- --warmup 3 --iterations 25 --json
 ```
 
 For a human-readable Markdown table instead of JSON:
 
 ```powershell
-cargo run --release -p forge-bench -- --warmup 3 --iterations 25
+cargo run --release --locked -p forge-bench -- --warmup 3 --iterations 25
 ```
 
-For fast smoke verification (used in CI; verifies all 11 kernels' 3-tier parity, bit-exact `f64::to_bits()`, SEH, W^X, register allocation, Tier 2 small-leaf inlining + LICM on `sqrt_inlined_norm_f64`, Tier 2 inductive BCE on `array_dot_f64` & `array_mix_i64`, Tier 2 dominator CSE on `bitops_hash_u64`, code-size reduction, and JSON schema without asserting brittle wall-clock thresholds):
+For fast smoke verification (used in CI; verifies all 12 kernels' 3-tier parity, bit-exact `f64::to_bits()`, SEH, W^X, register allocation, Tier 2 small-leaf inlining + LICM on `sqrt_inlined_norm_f64`, Tier 2 inductive BCE on `array_dot_f64`, `array_mix_i64` & `byte_fnv1a_u8`, Tier 2 dominator CSE on `bitops_hash_u64`, code-size reduction, and JSON schema without asserting brittle wall-clock thresholds):
 
 ```powershell
-cargo run --release -p forge-bench -- --smoke --json
+cargo run --release --locked -p forge-bench -- --smoke --json
 ```
 
-## Phase 24C (11-Kernel Suite: Post-Phase 23C `long[]` BCE & Phase 24B BCE/CSE Telemetry) Release Reproduction
+## Phase 31B (12-Kernel Suite: Post-Phase 28B/29B `byte_fnv1a_u8`, PR #95 `F-05` Unified `max_steps` & PR #99 Checked Overflow) Release Reproduction
 
 ### Measured Environment
 
 | Property | Value |
 |---|---|
-| **Base `origin/main` Commit SHA** | `5be974dfe1b214169fc63015a902b625b902f663` (post-PR #75 Phase 23C `long[]` `ArrayStorage::I64` fast-path + inductive BCE & post-PR #77 Phase 24B 11-kernel `forge-bench`) |
-| **Recorded Date** | `2026-12-27` |
+| **Base `origin/main` Commit SHA** | `cc4c12ab0ccc100a2f35c107583a0000f6c2efeb` (post-PRs #91–#100: Phases 29A–31A & Security Audit `F-01..F-18`) |
+| **Recorded Date** | `2026-12-28` |
 | **OS** | Microsoft Windows 11 Pro (`Microsoft Windows NT 10.0.26300.0`, Build `26300`, 64-bit) |
 | **CPU** | AMD Ryzen 7 8845HS w/ Radeon 780M Graphics (8 physical cores / 16 logical processors, 3801 MHz max clock) |
 | **Target Triple** | `x86_64-pc-windows-msvc` |
 | **Rust Toolchain** | `rustc 1.100.0 (0ef1bc386 2026-11-09)` / `cargo 1.100.0 (3acc79c0c 2026-11-05)` |
 | **Reference `.NET` SDK / Runtime** | `10.0.405` / `Microsoft.NETCore.App 10.0.16` (`.NET 10 LTS`) |
-| **Exact Command** | `cargo run --release -p forge-bench -- --warmup 3 --iterations 25 --json` |
+| **Exact Command** | `cargo run --release --locked -p forge-bench -- --warmup 3 --iterations 25 --json` |
 | **Build Profile** | `release` (`cfg!(debug_assertions) == false`) |
-| **Warmup / Measured Iterations** | `3` warmup / `25` measured iterations per kernel (`--smoke --json` also verified with exit `0`) |
+| **Warmup / Measured Iterations** | `3` warmup / `25` measured iterations per kernel (`--smoke --json` and `--smoke` Markdown table also verified with exit `0`) |
 
-### Freshly Measured 11-Kernel Release-Mode Results (Tier 0 vs Tier 1 vs Tier 2)
+### Freshly Measured 12-Kernel Release-Mode Results (Tier 0 vs Tier 1 vs Tier 2)
 
 | Kernel | Kind | Inputs | Verified Output (T0 == T1 == T2) | Tier 0 Median (µs) | Tier 1 Median (µs) | Tier 2 Median (µs) | Tier 2 P95 (µs) | T1 / T0 Speedup | T2 / T0 Speedup | T2 / T1 Speedup | Compile Time (T1 / T2 µs) | Code Size (T1 -> T2) | Regs Alloc | IR Opts (Inl / LICM) | `tier2_bounds_checks_eliminated` (BCE) | `tier2_cse_eliminated` (CSE) | W^X & SEH |
 |---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|:---:|
-| `fib_iter` | `i64` | `n=90, repeats=400` | `4800324486099460296` | `39607.4` | `153.0` | `44.9` | `48.7` | **258.87x** | **882.12x** | **3.41x** | `482.6 / 870.7` | `747 B -> 284 B` (-62.0%) | `15` | `10` (`0 / 0`) | `0` | `0` | Verified |
-| `prime_count` | `i64` | `limit=4000` | `550` | `41525.5` | `156.8` | `97.2` | `105.0` | **264.83x** | **427.22x** | **1.61x** | `132.9 / 449.1` | `682 B -> 348 B` (-49.0%) | `10` | `1` (`0 / 0`) | `0` | `0` | Verified |
-| `gcd_batch` | `i64` | `count=2000` | `3000` | `60921.5` | `204.9` | `143.2` | `158.7` | **297.32x** | **425.43x** | **1.43x** | `168.5 / 413.0` | `861 B -> 416 B` (-51.7%) | `16` | `9` (`0 / 0`) | `0` | `0` | Verified |
-| `sum_loop` | `i64` | `n=50000` | `3739094312` | `93981.5` | `435.7` | `85.5` | `89.1` | **215.70x** | **1099.20x** | **5.10x** | `131.2 / 307.4` | `509 B -> 160 B` (-68.6%) | `10` | `10` (`0 / 0`) | `0` | `0` | Verified |
-| `horner_poly_f64` | `f64` | `x=1.05, repeats=20000` | `31887.897752266956` (`0x40df23f974c5ec9f`) | `101902.8` | `1344.5` | `362.9` | `384.7` | **75.79x** | **280.80x** | **3.70x** | `176.2 / 507.6` | `1293 B -> 477 B` (-63.1%) | `24` | `25` (`0 / 0`) | `0` | `0` | Verified |
-| `harmonic_sum_f64` | `f64` | `n=25000` | `0.4291836740050813` (`0x3fdb77beccf50d82`) | `42010.5` | `259.1` | `160.7` | `166.6` | **162.14x** | **261.42x** | **1.61x** | `105.7 / 198.0` | `550 B -> 278 B` (-49.5%) | `10` | `4` (`0 / 0`) | `0` | `0` | Verified |
-| `newton_sqrt_f64` | `f64` | `count=4000` | `188624.83875061956` (`0x41070686b5c2e284`) | `101421.9` | `1184.6` | `329.6` | `354.0` | **85.62x** | **307.71x** | **3.59x** | `184.9 / 778.2` | `1206 B -> 598 B` (-50.4%) | `22` | `4` (`0 / 0`) | `0` | `0` | Verified |
-| `array_dot_f64` | `f64` | `len=512, rep=40` | `86625.27999999996` (`0x40f526147ae147ab`) | `48318.1` | `4705.3` | `40.6` | `91.2` | **10.27x** | **1190.10x** | **115.89x** | `331.6 / 971.2` | `2507 B -> 1691 B` (-32.5%) | `35` | `25` (`0 / 0`) | **`4`** | **`1`** | Verified |
-| `sqrt_inlined_norm_f64` | `f64` | `count=15000` | `164369455.26586017` (`0x41a398285e881ed3`) | `301325.8` | `844.3` | `245.2` | `259.3` | **356.89x** | **1228.90x** | **3.44x** | `178.7 / 1473.5` | `1188 B -> 628 B` (-47.1%) | `33` | `18` (`1 / 4`) | `0` | `0` | Verified |
-| `array_mix_i64` | `i64` | `len=512, rep=40` | `-3733614969423986048` | `169240.2` | `3150.4` | `35.4` | `44.2` | **53.72x** | **4780.80x** | **88.99x** | `152.0 / 673.6` | `1943 B -> 986 B` (-49.3%) | `30` | `26` (`0 / 0`) | **`2`** | **`1`** | Verified |
-| `bitops_hash_u64` | `i64` | `rounds=25000` | `7788499344537554076` | `872581.7` | `634.0` | `189.0` | `208.1` | **1376.31x** | **4616.83x** | **3.35x** | `204.3 / 1079.6` | `1762 B -> 497 B` (-71.8%) | `29` | `40` (`0 / 0`) | `0` | **`5`** | Verified |
+| `fib_iter` | `i64` | `n=90, repeats=400` | `4800324486099460296` | `38624.0` | `121.3` | `41.4` | `59.5` | **318.42x** | **932.95x** | **2.93x** | `464.8 / 762.5` | `891 B -> 415 B` (-53.4%) | `15` | `10` (`0 / 0`) | `0` | `0` | Verified |
+| `prime_count` | `i64` | `limit=4000` | `550` | `39215.6` | `180.0` | `144.9` | `155.1` | **217.86x** | **270.64x** | **1.24x** | `159.4 / 534.7` | `826 B -> 479 B` (-42.0%) | `10` | `1` (`0 / 0`) | `0` | `0` | Verified |
+| `gcd_batch` | `i64` | `count=2000` | `3000` | `60767.8` | `170.1` | `88.0` | `145.9` | **357.25x** | **690.54x** | **1.93x** | `213.4 / 465.2` | `1043 B -> 595 B` (-43.0%) | `16` | `9` (`0 / 0`) | `0` | `0` | Verified |
+| `sum_loop` | `i64` | `n=50000` | `3739094312` | `95927.2` | `315.9` | `94.9` | `116.2` | **303.66x** | **1010.82x** | **3.33x** | `135.9 / 297.1` | `616 B -> 260 B` (-57.8%) | `10` | `10` (`0 / 0`) | `0` | `0` | Verified |
+| `horner_poly_f64` | `f64` | `x=1.05, repeats=20000` | `31887.897752266956` (`0x40df23f974c5ec9f`) | `98689.3` | `1041.8` | `259.6` | `415.8` | **94.73x** | **380.16x** | **4.01x** | `171.2 / 463.7` | `1405 B -> 573 B` (-59.2%) | `24` | `25` (`0 / 0`) | `0` | `0` | Verified |
+| `harmonic_sum_f64` | `f64` | `n=25000` | `0.4291836740050813` (`0x3fdb77beccf50d82`) | `44885.6` | `343.8` | `111.3` | `167.5` | **130.56x** | **403.28x** | **3.09x** | `128.3 / 261.0` | `662 B -> 374 B` (-43.5%) | `10` | `4` (`0 / 0`) | `0` | `0` | Verified |
+| `newton_sqrt_f64` | `f64` | `count=4000` | `188624.83875061956` (`0x41070686b5c2e284`) | `101781.5` | `1059.5` | `235.8` | `451.4` | **96.07x** | **431.64x** | **4.49x** | `173.3 / 512.6` | `1350 B -> 726 B` (-46.2%) | `22` | `4` (`0 / 0`) | `0` | `0` | Verified |
+| `array_dot_f64` | `f64` | `len=512, rep=40` | `86625.27999999996` (`0x40f526147ae147ab`) | `40825.5` | `3384.4` | `76.5` | `154.0` | **12.06x** | **533.67x** | **44.24x** | `227.4 / 771.7` | `2683 B -> 1867 B` (-30.4%) | `35` | `25` (`0 / 0`) | **`4`** | **`1`** | Verified |
+| `sqrt_inlined_norm_f64` | `f64` | `count=15000` | `164369455.26586017` (`0x41a398285e881ed3`) | `320738.4` | `703.8` | `171.6` | `256.9` | **455.72x** | **1869.10x** | **4.10x** | `125.8 / 524.1` | `1380 B -> 724 B` (-47.5%) | `33` | `18` (`1 / 4`) | `0` | `0` | Verified |
+| `array_mix_i64` | `i64` | `len=512, rep=40` | `-3733614969423986048` | `178779.8` | `2875.5` | `66.1` | `105.9` | **62.17x** | **2704.69x** | **43.50x** | `191.5 / 877.8` | `2124 B -> 1154 B` (-45.7%) | `30` | `26` (`0 / 0`) | **`2`** | **`1`** | Verified |
+| `bitops_hash_u64` | `i64` | `rounds=25000` | `7788499344537554076` | `919691.1` | `789.7` | `135.3` | `213.9` | **1164.61x** | **6797.42x** | **5.84x** | `181.2 / 452.1` | `1869 B -> 595 B` (-68.2%) | `29` | `40` (`0 / 0`) | `0` | **`5`** | Verified |
+| `byte_fnv1a_u8` | `i64` | `len=512, rep=40` | `-1124527515854135296` | `79321.5` | `2930.0` | `49.4` | `79.7` | **27.07x** | **1605.70x** | **59.31x** | `194.3 / 1629.2` | `2436 B -> 1232 B` (-49.4%) | `42` | `27` (`0 / 1`) | **`3`** | `0` | Verified |
 
-**Summary highlights (11-kernel Phase 24C Release reproduction):**
-- **New `array_mix_i64` (Phase 23C packed `ArrayStorage::I64` `long[]` fast-path + inductive BCE + `BitOperations.RotateLeft/Right` x64 `rol`/`ror`):** Achieves **`4780.80x`** Tier 2 vs Tier 0 (**`88.99x`** over Tier 1; **`35.4 µs`** median vs `3150.4 µs` Tier 1 and `169240.2 µs` Tier 0) while eliminating **`2`** proven in-bounds checks via inductive BCE (`tier2_bounds_checks_eliminated = 2`), **`1`** redundant expression via dominator CSE (`tier2_cse_eliminated = 1`), **`26`** total IR optimizations, and shrinking emitted x86-64 code by **`-49.3%`** (`1943 B -> 986 B`), with exact 3-tier 64-bit output parity (`-3733614969423986048`) and live GC safepoint root preservation.
-- **New `bitops_hash_u64` (Phase 21C `System.Numerics.BitOperations` native x64 `rol`/`ror`/`bsf`/`bsr` + Tier 2 Dominator CSE):** Achieves **`4616.83x`** Tier 2 vs Tier 0 (**`3.35x`** over Tier 1; **`1376.31x`** Tier 1 vs Tier 0; **`189.0 µs`** median vs `634.0 µs` Tier 1 and `872581.7 µs` Tier 0) with **`5`** dominator-scoped CSE eliminations (`tier2_cse_eliminated = 5`, `tier2_opt_total = 40`) and the largest code-size reduction in the suite at **`-71.8%`** (`1762 B -> 497 B`), matching exact 64-bit output (`7788499344537554076`) across all 3 tiers.
-- **`array_dot_f64` (`double[]` fast-path SSE2 JIT + BCE + CSE):** Now explicitly reports **`tier2_bounds_checks_eliminated = 4`** and **`tier2_cse_eliminated = 1`** (`tier2_opt_total = 25`), delivering **`1190.10x`** Tier 2 vs Tier 0 (**`115.89x`** over Tier 1; **`40.6 µs`** median) and **`-32.5%`** code-size reduction (`2507 B -> 1691 B`) with bit-exact `f64::to_bits()` parity (`0x40f526147ae147ab`) and live GC safepoint root preservation.
-- **`sqrt_inlined_norm_f64` (Tier 2 inlining + LICM + native SSE2 `SQRTSD`/`Abs`):** Inlines `LeafNormStep` (`tier2_functions_inlined = 1`), hoists 4 loop-invariant expressions (`tier2_loop_invariants_hoisted = 4`, `tier2_opt_total = 18`), shrinks native code by **`-47.1%`** (`1188 B -> 628 B`), and achieves **`1228.90x`** Tier 2 vs Tier 0 (**`3.44x`** over Tier 1; `245.2 µs` median) with bit-exact `f64::to_bits()` parity (`0x41a398285e881ed3`).
-- **Core integer (`i64`) & scalar IEEE-754 `f64` SSE2 kernels:** `fib_iter`, `prime_count`, `gcd_batch`, and `sum_loop` deliver **`425.43x`–`1099.20x`** Tier 2 vs Tier 0 (**`1.43x`–`5.10x`** over Tier 1) with **`-49.0%` to `-68.6%`** code-size reductions; `horner_poly_f64`, `harmonic_sum_f64`, and `newton_sqrt_f64` deliver **`261.42x`–`307.71x`** Tier 2 vs Tier 0 (**`1.61x`–`3.70x`** over Tier 1) with bit-exact `f64::to_bits()` parity and **`-49.5%` to `-63.1%`** code-size reductions.
-- **Security & ABI invariants:** All **11 / 11 kernels** verified `verified_equal == true`, `jit_compiled_methods > 0` (`2` methods on `gcd_batch` and `sqrt_inlined_norm_f64`), strict W^X (`PAGE_EXECUTE_READ` via `VirtualQuery`) on both Tier 1 and Tier 2, and live Windows x64 SEH unwind entries (`RtlLookupFunctionEntry`) on both Tier 1 and Tier 2. Across all 11 kernels, Tier 2 shrinks emitted x86-64 machine code by **`-32.5%` to `-71.8%`**.
+**Summary highlights (12-kernel Phase 31B Release reproduction):**
+- **New 12th kernel `byte_fnv1a_u8` (Phase 28B/29B packed `ArrayStorage::U8` `byte[]` + native x64 `movzx` + inductive BCE + 64-bit FNV-1a pass):** Achieves **`1605.70x`** Tier 2 vs Tier 0 (**`59.31x`** over Tier 1; **`49.4 µs`** median vs `2930.0 µs` Tier 1 and `79321.5 µs` Tier 0) while eliminating **`3`** proven in-bounds checks via inductive BCE (`tier2_bounds_checks_eliminated = 3`), hoisting **`1`** loop-invariant expression (`tier2_loop_invariants_hoisted = 1`), applying **`27`** total IR optimizations across **`42`** allocated registers, and shrinking emitted x86-64 code by **`-49.4%`** (`2436 B -> 1232 B`), with exact 3-tier 64-bit output parity (`-1124527515854135296`) and live GC safepoint root preservation.
+- **`bitops_hash_u64` (Phase 21C `System.Numerics.BitOperations` native x64 `rol`/`ror`/`bsf`/`bsr` + Tier 2 Dominator CSE):** Leads the suite at **`6797.42x`** Tier 2 vs Tier 0 (**`5.84x`** over Tier 1; **`1164.61x`** Tier 1 vs Tier 0; **`135.3 µs`** median) with **`5`** dominator-scoped CSE eliminations (`tier2_cse_eliminated = 5`, `tier2_opt_total = 40`) and the largest code-size reduction in the suite at **`-68.2%`** (`1869 B -> 595 B`), matching exact 64-bit output (`7788499344537554076`) across all 3 tiers.
+- **`array_mix_i64` (Phase 23C packed `ArrayStorage::I64` `long[]` fast-path + inductive BCE + `BitOperations`):** Delivers **`2704.69x`** Tier 2 vs Tier 0 (**`43.50x`** over Tier 1; **`66.1 µs`** median) with **`2`** inductive BCE eliminations, **`1`** CSE elimination, **`26`** total IR optimizations, and **`-45.7%`** code-size reduction (`2124 B -> 1154 B`).
+- **`sqrt_inlined_norm_f64` (Tier 2 inlining + LICM + native SSE2 `SQRTSD`/`Abs`):** Inlines `LeafNormStep` (`tier2_functions_inlined = 1`), hoists 4 loop-invariant expressions (`tier2_loop_invariants_hoisted = 4`, `tier2_opt_total = 18`), shrinks native code by **`-47.5%`** (`1380 B -> 724 B`), and achieves **`1869.10x`** Tier 2 vs Tier 0 (**`4.10x`** over Tier 1; `171.6 µs` median) with bit-exact `f64::to_bits()` parity (`0x41a398285e881ed3`).
+- **`array_dot_f64` (`double[]` fast-path SSE2 JIT + BCE + CSE):** Reports **`tier2_bounds_checks_eliminated = 4`** and **`tier2_cse_eliminated = 1`** (`tier2_opt_total = 25`), delivering **`533.67x`** Tier 2 vs Tier 0 (**`44.24x`** over Tier 1; **`76.5 µs`** median) and **`-30.4%`** code-size reduction (`2683 B -> 1867 B`) with bit-exact `f64::to_bits()` parity (`0x40f526147ae147ab`) and live GC safepoint root preservation.
+- **Core integer (`i64`) & scalar IEEE-754 `f64` SSE2 kernels:** `fib_iter`, `prime_count`, `gcd_batch`, and `sum_loop` deliver **`270.64x`–`1010.82x`** Tier 2 vs Tier 0 (**`1.24x`–`3.33x`** over Tier 1) with **`-42.0%` to `-57.8%`** code-size reductions; `horner_poly_f64`, `harmonic_sum_f64`, and `newton_sqrt_f64` deliver **`380.16x`–`431.64x`** Tier 2 vs Tier 0 (**`3.09x`–`4.49x`** over Tier 1) with bit-exact `f64::to_bits()` parity and **`-43.5%` to `-59.2%`** code-size reductions.
+- **PR #95 `F-05` Unified `max_steps` Security Guardrail Accounting:** Compared to the Phase 24C snapshot, both Tier 1 and Tier 2 emitted code sizes reflect the ~96–182 B inline cumulative `max_steps` budget check added to JIT entries and loop back-edges in PR #95 (`F-05`, zero new `unsafe` sites), while preserving **`-30.4%` to `-68.2%`** Tier 2 code-size reductions across all **12 / 12** kernels.
+- **Security & ABI invariants:** All **12 / 12 kernels** verified `verified_equal == true` (`T0 == T1 == T2`, bit-exact `f64::to_bits()`), `jit_compiled_methods > 0` (`2` methods on `gcd_batch` and `sqrt_inlined_norm_f64`), strict W^X (`PAGE_EXECUTE_READ` via `VirtualQuery`) on both Tier 1 and Tier 2, and live Windows x64 SEH unwind entries (`RtlLookupFunctionEntry`) on both Tier 1 and Tier 2.
 
-### Exact Raw JSON Output Captured (Phase 24C — 11-Kernel Release Suite, base `5be974dfe1b214169fc63015a902b625b902f663`)
+### Exact Raw JSON Output Captured (Phase 31B — 12-Kernel Release Suite, base `cc4c12ab0ccc100a2f35c107583a0000f6c2efeb`)
 
 ```json
 {
@@ -97,25 +100,25 @@ cargo run --release -p forge-bench -- --smoke --json
       "wx_execute_read_only": true,
       "tier2_unwind_entry_verified": true,
       "tier2_wx_execute_read_only": true,
-      "jit_compile_us": 482.6,
-      "tier2_compile_us": 870.7,
-      "tier1_code_size_bytes": 747,
-      "tier2_code_size_bytes": 284,
+      "jit_compile_us": 464.8,
+      "tier2_compile_us": 762.5,
+      "tier1_code_size_bytes": 891,
+      "tier2_code_size_bytes": 415,
       "tier2_registers_allocated": 15,
       "tier2_opt_total": 10,
       "tier2_functions_inlined": 0,
       "tier2_loop_invariants_hoisted": 0,
       "tier2_bounds_checks_eliminated": 0,
       "tier2_cse_eliminated": 0,
-      "tier0_median_us": 39607.4,
-      "tier0_p95_us": 42602.5,
-      "tier1_median_us": 153.0,
-      "tier1_p95_us": 167.3,
-      "tier2_median_us": 44.9,
-      "tier2_p95_us": 48.7,
-      "speedup_median_x": 258.87,
-      "tier2_vs_tier0_speedup_x": 882.12,
-      "tier2_vs_tier1_speedup_x": 3.41
+      "tier0_median_us": 38624.0,
+      "tier0_p95_us": 41937.9,
+      "tier1_median_us": 121.3,
+      "tier1_p95_us": 211.8,
+      "tier2_median_us": 41.4,
+      "tier2_p95_us": 59.5,
+      "speedup_median_x": 318.42,
+      "tier2_vs_tier0_speedup_x": 932.95,
+      "tier2_vs_tier1_speedup_x": 2.93
     },
     {
       "name": "prime_count",
@@ -134,25 +137,25 @@ cargo run --release -p forge-bench -- --smoke --json
       "wx_execute_read_only": true,
       "tier2_unwind_entry_verified": true,
       "tier2_wx_execute_read_only": true,
-      "jit_compile_us": 132.9,
-      "tier2_compile_us": 449.1,
-      "tier1_code_size_bytes": 682,
-      "tier2_code_size_bytes": 348,
+      "jit_compile_us": 159.4,
+      "tier2_compile_us": 534.7,
+      "tier1_code_size_bytes": 826,
+      "tier2_code_size_bytes": 479,
       "tier2_registers_allocated": 10,
       "tier2_opt_total": 1,
       "tier2_functions_inlined": 0,
       "tier2_loop_invariants_hoisted": 0,
       "tier2_bounds_checks_eliminated": 0,
       "tier2_cse_eliminated": 0,
-      "tier0_median_us": 41525.5,
-      "tier0_p95_us": 44631.6,
-      "tier1_median_us": 156.8,
-      "tier1_p95_us": 191.5,
-      "tier2_median_us": 97.2,
-      "tier2_p95_us": 105.0,
-      "speedup_median_x": 264.83,
-      "tier2_vs_tier0_speedup_x": 427.22,
-      "tier2_vs_tier1_speedup_x": 1.61
+      "tier0_median_us": 39215.6,
+      "tier0_p95_us": 46338.2,
+      "tier1_median_us": 180.0,
+      "tier1_p95_us": 233.6,
+      "tier2_median_us": 144.9,
+      "tier2_p95_us": 155.1,
+      "speedup_median_x": 217.86,
+      "tier2_vs_tier0_speedup_x": 270.64,
+      "tier2_vs_tier1_speedup_x": 1.24
     },
     {
       "name": "gcd_batch",
@@ -171,25 +174,25 @@ cargo run --release -p forge-bench -- --smoke --json
       "wx_execute_read_only": true,
       "tier2_unwind_entry_verified": true,
       "tier2_wx_execute_read_only": true,
-      "jit_compile_us": 168.5,
-      "tier2_compile_us": 413.0,
-      "tier1_code_size_bytes": 861,
-      "tier2_code_size_bytes": 416,
+      "jit_compile_us": 213.4,
+      "tier2_compile_us": 465.2,
+      "tier1_code_size_bytes": 1043,
+      "tier2_code_size_bytes": 595,
       "tier2_registers_allocated": 16,
       "tier2_opt_total": 9,
       "tier2_functions_inlined": 0,
       "tier2_loop_invariants_hoisted": 0,
       "tier2_bounds_checks_eliminated": 0,
       "tier2_cse_eliminated": 0,
-      "tier0_median_us": 60921.5,
-      "tier0_p95_us": 68754.8,
-      "tier1_median_us": 204.9,
-      "tier1_p95_us": 229.4,
-      "tier2_median_us": 143.2,
-      "tier2_p95_us": 158.7,
-      "speedup_median_x": 297.32,
-      "tier2_vs_tier0_speedup_x": 425.43,
-      "tier2_vs_tier1_speedup_x": 1.43
+      "tier0_median_us": 60767.8,
+      "tier0_p95_us": 69048.8,
+      "tier1_median_us": 170.1,
+      "tier1_p95_us": 465.9,
+      "tier2_median_us": 88.0,
+      "tier2_p95_us": 145.9,
+      "speedup_median_x": 357.25,
+      "tier2_vs_tier0_speedup_x": 690.54,
+      "tier2_vs_tier1_speedup_x": 1.93
     },
     {
       "name": "sum_loop",
@@ -208,25 +211,25 @@ cargo run --release -p forge-bench -- --smoke --json
       "wx_execute_read_only": true,
       "tier2_unwind_entry_verified": true,
       "tier2_wx_execute_read_only": true,
-      "jit_compile_us": 131.2,
-      "tier2_compile_us": 307.4,
-      "tier1_code_size_bytes": 509,
-      "tier2_code_size_bytes": 160,
+      "jit_compile_us": 135.9,
+      "tier2_compile_us": 297.1,
+      "tier1_code_size_bytes": 616,
+      "tier2_code_size_bytes": 260,
       "tier2_registers_allocated": 10,
       "tier2_opt_total": 10,
       "tier2_functions_inlined": 0,
       "tier2_loop_invariants_hoisted": 0,
       "tier2_bounds_checks_eliminated": 0,
       "tier2_cse_eliminated": 0,
-      "tier0_median_us": 93981.5,
-      "tier0_p95_us": 97290.5,
-      "tier1_median_us": 435.7,
-      "tier1_p95_us": 470.0,
-      "tier2_median_us": 85.5,
-      "tier2_p95_us": 89.1,
-      "speedup_median_x": 215.7,
-      "tier2_vs_tier0_speedup_x": 1099.2,
-      "tier2_vs_tier1_speedup_x": 5.1
+      "tier0_median_us": 95927.2,
+      "tier0_p95_us": 104574.6,
+      "tier1_median_us": 315.9,
+      "tier1_p95_us": 450.9,
+      "tier2_median_us": 94.9,
+      "tier2_p95_us": 116.2,
+      "speedup_median_x": 303.66,
+      "tier2_vs_tier0_speedup_x": 1010.82,
+      "tier2_vs_tier1_speedup_x": 3.33
     },
     {
       "name": "horner_poly_f64",
@@ -251,25 +254,25 @@ cargo run --release -p forge-bench -- --smoke --json
       "wx_execute_read_only": true,
       "tier2_unwind_entry_verified": true,
       "tier2_wx_execute_read_only": true,
-      "jit_compile_us": 176.2,
-      "tier2_compile_us": 507.6,
-      "tier1_code_size_bytes": 1293,
-      "tier2_code_size_bytes": 477,
+      "jit_compile_us": 171.2,
+      "tier2_compile_us": 463.7,
+      "tier1_code_size_bytes": 1405,
+      "tier2_code_size_bytes": 573,
       "tier2_registers_allocated": 24,
       "tier2_opt_total": 25,
       "tier2_functions_inlined": 0,
       "tier2_loop_invariants_hoisted": 0,
       "tier2_bounds_checks_eliminated": 0,
       "tier2_cse_eliminated": 0,
-      "tier0_median_us": 101902.8,
-      "tier0_p95_us": 106862.4,
-      "tier1_median_us": 1344.5,
-      "tier1_p95_us": 1607.1,
-      "tier2_median_us": 362.9,
-      "tier2_p95_us": 384.7,
-      "speedup_median_x": 75.79,
-      "tier2_vs_tier0_speedup_x": 280.8,
-      "tier2_vs_tier1_speedup_x": 3.7
+      "tier0_median_us": 98689.3,
+      "tier0_p95_us": 118288.4,
+      "tier1_median_us": 1041.8,
+      "tier1_p95_us": 1802.4,
+      "tier2_median_us": 259.6,
+      "tier2_p95_us": 415.8,
+      "speedup_median_x": 94.73,
+      "tier2_vs_tier0_speedup_x": 380.16,
+      "tier2_vs_tier1_speedup_x": 4.01
     },
     {
       "name": "harmonic_sum_f64",
@@ -294,25 +297,25 @@ cargo run --release -p forge-bench -- --smoke --json
       "wx_execute_read_only": true,
       "tier2_unwind_entry_verified": true,
       "tier2_wx_execute_read_only": true,
-      "jit_compile_us": 105.7,
-      "tier2_compile_us": 198.0,
-      "tier1_code_size_bytes": 550,
-      "tier2_code_size_bytes": 278,
+      "jit_compile_us": 128.3,
+      "tier2_compile_us": 261.0,
+      "tier1_code_size_bytes": 662,
+      "tier2_code_size_bytes": 374,
       "tier2_registers_allocated": 10,
       "tier2_opt_total": 4,
       "tier2_functions_inlined": 0,
       "tier2_loop_invariants_hoisted": 0,
       "tier2_bounds_checks_eliminated": 0,
       "tier2_cse_eliminated": 0,
-      "tier0_median_us": 42010.5,
-      "tier0_p95_us": 45961.3,
-      "tier1_median_us": 259.1,
-      "tier1_p95_us": 306.5,
-      "tier2_median_us": 160.7,
-      "tier2_p95_us": 166.6,
-      "speedup_median_x": 162.14,
-      "tier2_vs_tier0_speedup_x": 261.42,
-      "tier2_vs_tier1_speedup_x": 1.61
+      "tier0_median_us": 44885.6,
+      "tier0_p95_us": 49055.1,
+      "tier1_median_us": 343.8,
+      "tier1_p95_us": 367.5,
+      "tier2_median_us": 111.3,
+      "tier2_p95_us": 167.5,
+      "speedup_median_x": 130.56,
+      "tier2_vs_tier0_speedup_x": 403.28,
+      "tier2_vs_tier1_speedup_x": 3.09
     },
     {
       "name": "newton_sqrt_f64",
@@ -337,25 +340,25 @@ cargo run --release -p forge-bench -- --smoke --json
       "wx_execute_read_only": true,
       "tier2_unwind_entry_verified": true,
       "tier2_wx_execute_read_only": true,
-      "jit_compile_us": 184.9,
-      "tier2_compile_us": 778.2,
-      "tier1_code_size_bytes": 1206,
-      "tier2_code_size_bytes": 598,
+      "jit_compile_us": 173.3,
+      "tier2_compile_us": 512.6,
+      "tier1_code_size_bytes": 1350,
+      "tier2_code_size_bytes": 726,
       "tier2_registers_allocated": 22,
       "tier2_opt_total": 4,
       "tier2_functions_inlined": 0,
       "tier2_loop_invariants_hoisted": 0,
       "tier2_bounds_checks_eliminated": 0,
       "tier2_cse_eliminated": 0,
-      "tier0_median_us": 101421.9,
-      "tier0_p95_us": 118141.2,
-      "tier1_median_us": 1184.6,
-      "tier1_p95_us": 1812.5,
-      "tier2_median_us": 329.6,
-      "tier2_p95_us": 354.0,
-      "speedup_median_x": 85.62,
-      "tier2_vs_tier0_speedup_x": 307.71,
-      "tier2_vs_tier1_speedup_x": 3.59
+      "tier0_median_us": 101781.5,
+      "tier0_p95_us": 108227.7,
+      "tier1_median_us": 1059.5,
+      "tier1_p95_us": 1246.3,
+      "tier2_median_us": 235.8,
+      "tier2_p95_us": 451.4,
+      "speedup_median_x": 96.07,
+      "tier2_vs_tier0_speedup_x": 431.64,
+      "tier2_vs_tier1_speedup_x": 4.49
     },
     {
       "name": "array_dot_f64",
@@ -380,25 +383,25 @@ cargo run --release -p forge-bench -- --smoke --json
       "wx_execute_read_only": true,
       "tier2_unwind_entry_verified": true,
       "tier2_wx_execute_read_only": true,
-      "jit_compile_us": 331.6,
-      "tier2_compile_us": 971.2,
-      "tier1_code_size_bytes": 2507,
-      "tier2_code_size_bytes": 1691,
+      "jit_compile_us": 227.4,
+      "tier2_compile_us": 771.7,
+      "tier1_code_size_bytes": 2683,
+      "tier2_code_size_bytes": 1867,
       "tier2_registers_allocated": 35,
       "tier2_opt_total": 25,
       "tier2_functions_inlined": 0,
       "tier2_loop_invariants_hoisted": 0,
       "tier2_bounds_checks_eliminated": 4,
       "tier2_cse_eliminated": 1,
-      "tier0_median_us": 48318.1,
-      "tier0_p95_us": 55798.3,
-      "tier1_median_us": 4705.3,
-      "tier1_p95_us": 5360.7,
-      "tier2_median_us": 40.6,
-      "tier2_p95_us": 91.2,
-      "speedup_median_x": 10.27,
-      "tier2_vs_tier0_speedup_x": 1190.1,
-      "tier2_vs_tier1_speedup_x": 115.89
+      "tier0_median_us": 40825.5,
+      "tier0_p95_us": 47619.5,
+      "tier1_median_us": 3384.4,
+      "tier1_p95_us": 4785.5,
+      "tier2_median_us": 76.5,
+      "tier2_p95_us": 154.0,
+      "speedup_median_x": 12.06,
+      "tier2_vs_tier0_speedup_x": 533.67,
+      "tier2_vs_tier1_speedup_x": 44.24
     },
     {
       "name": "sqrt_inlined_norm_f64",
@@ -423,25 +426,25 @@ cargo run --release -p forge-bench -- --smoke --json
       "wx_execute_read_only": true,
       "tier2_unwind_entry_verified": true,
       "tier2_wx_execute_read_only": true,
-      "jit_compile_us": 178.7,
-      "tier2_compile_us": 1473.5,
-      "tier1_code_size_bytes": 1188,
-      "tier2_code_size_bytes": 628,
+      "jit_compile_us": 125.8,
+      "tier2_compile_us": 524.1,
+      "tier1_code_size_bytes": 1380,
+      "tier2_code_size_bytes": 724,
       "tier2_registers_allocated": 33,
       "tier2_opt_total": 18,
       "tier2_functions_inlined": 1,
       "tier2_loop_invariants_hoisted": 4,
       "tier2_bounds_checks_eliminated": 0,
       "tier2_cse_eliminated": 0,
-      "tier0_median_us": 301325.8,
-      "tier0_p95_us": 316573.8,
-      "tier1_median_us": 844.3,
-      "tier1_p95_us": 886.9,
-      "tier2_median_us": 245.2,
-      "tier2_p95_us": 259.3,
-      "speedup_median_x": 356.89,
-      "tier2_vs_tier0_speedup_x": 1228.9,
-      "tier2_vs_tier1_speedup_x": 3.44
+      "tier0_median_us": 320738.4,
+      "tier0_p95_us": 343963.2,
+      "tier1_median_us": 703.8,
+      "tier1_p95_us": 1360.8,
+      "tier2_median_us": 171.6,
+      "tier2_p95_us": 256.9,
+      "speedup_median_x": 455.72,
+      "tier2_vs_tier0_speedup_x": 1869.1,
+      "tier2_vs_tier1_speedup_x": 4.1
     },
     {
       "name": "array_mix_i64",
@@ -460,25 +463,25 @@ cargo run --release -p forge-bench -- --smoke --json
       "wx_execute_read_only": true,
       "tier2_unwind_entry_verified": true,
       "tier2_wx_execute_read_only": true,
-      "jit_compile_us": 152.0,
-      "tier2_compile_us": 673.6,
-      "tier1_code_size_bytes": 1943,
-      "tier2_code_size_bytes": 986,
+      "jit_compile_us": 191.5,
+      "tier2_compile_us": 877.8,
+      "tier1_code_size_bytes": 2124,
+      "tier2_code_size_bytes": 1154,
       "tier2_registers_allocated": 30,
       "tier2_opt_total": 26,
       "tier2_functions_inlined": 0,
       "tier2_loop_invariants_hoisted": 0,
       "tier2_bounds_checks_eliminated": 2,
       "tier2_cse_eliminated": 1,
-      "tier0_median_us": 169240.2,
-      "tier0_p95_us": 179759.8,
-      "tier1_median_us": 3150.4,
-      "tier1_p95_us": 3552.3,
-      "tier2_median_us": 35.4,
-      "tier2_p95_us": 44.2,
-      "speedup_median_x": 53.72,
-      "tier2_vs_tier0_speedup_x": 4780.8,
-      "tier2_vs_tier1_speedup_x": 88.99
+      "tier0_median_us": 178779.8,
+      "tier0_p95_us": 190699.6,
+      "tier1_median_us": 2875.5,
+      "tier1_p95_us": 4089.0,
+      "tier2_median_us": 66.1,
+      "tier2_p95_us": 105.9,
+      "speedup_median_x": 62.17,
+      "tier2_vs_tier0_speedup_x": 2704.69,
+      "tier2_vs_tier1_speedup_x": 43.5
     },
     {
       "name": "bitops_hash_u64",
@@ -497,33 +500,86 @@ cargo run --release -p forge-bench -- --smoke --json
       "wx_execute_read_only": true,
       "tier2_unwind_entry_verified": true,
       "tier2_wx_execute_read_only": true,
-      "jit_compile_us": 204.3,
-      "tier2_compile_us": 1079.6,
-      "tier1_code_size_bytes": 1762,
-      "tier2_code_size_bytes": 497,
+      "jit_compile_us": 181.2,
+      "tier2_compile_us": 452.1,
+      "tier1_code_size_bytes": 1869,
+      "tier2_code_size_bytes": 595,
       "tier2_registers_allocated": 29,
       "tier2_opt_total": 40,
       "tier2_functions_inlined": 0,
       "tier2_loop_invariants_hoisted": 0,
       "tier2_bounds_checks_eliminated": 0,
       "tier2_cse_eliminated": 5,
-      "tier0_median_us": 872581.7,
-      "tier0_p95_us": 1226631.4,
-      "tier1_median_us": 634.0,
-      "tier1_p95_us": 817.0,
-      "tier2_median_us": 189.0,
-      "tier2_p95_us": 208.1,
-      "speedup_median_x": 1376.31,
-      "tier2_vs_tier0_speedup_x": 4616.83,
-      "tier2_vs_tier1_speedup_x": 3.35
+      "tier0_median_us": 919691.1,
+      "tier0_p95_us": 1014651.2,
+      "tier1_median_us": 789.7,
+      "tier1_p95_us": 947.3,
+      "tier2_median_us": 135.3,
+      "tier2_p95_us": 213.9,
+      "speedup_median_x": 1164.61,
+      "tier2_vs_tier0_speedup_x": 6797.42,
+      "tier2_vs_tier1_speedup_x": 5.84
+    },
+    {
+      "name": "byte_fnv1a_u8",
+      "value_kind": "i64",
+      "description": "Phase 28B byte[] ArrayStorage::U8 + native x64 movzx + inductive BCE + 64-bit FNV-1a pass",
+      "input_summary": "len=512, rep=40",
+      "build_profile": "release",
+      "warmup": 3,
+      "iterations": 25,
+      "tier0_output": -1124527515854135296,
+      "tier1_output": -1124527515854135296,
+      "tier2_output": -1124527515854135296,
+      "verified_equal": true,
+      "jit_compiled_methods": 1,
+      "unwind_entry_verified": true,
+      "wx_execute_read_only": true,
+      "tier2_unwind_entry_verified": true,
+      "tier2_wx_execute_read_only": true,
+      "jit_compile_us": 194.3,
+      "tier2_compile_us": 1629.2,
+      "tier1_code_size_bytes": 2436,
+      "tier2_code_size_bytes": 1232,
+      "tier2_registers_allocated": 42,
+      "tier2_opt_total": 27,
+      "tier2_functions_inlined": 0,
+      "tier2_loop_invariants_hoisted": 1,
+      "tier2_bounds_checks_eliminated": 3,
+      "tier2_cse_eliminated": 0,
+      "tier0_median_us": 79321.5,
+      "tier0_p95_us": 87224.4,
+      "tier1_median_us": 2930.0,
+      "tier1_p95_us": 3854.3,
+      "tier2_median_us": 49.4,
+      "tier2_p95_us": 79.7,
+      "speedup_median_x": 27.07,
+      "tier2_vs_tier0_speedup_x": 1605.7,
+      "tier2_vs_tier1_speedup_x": 59.31
     }
   ]
 }
 ```
 
-## Historical Snapshot Comparison (Phase 22C, Phase 19B, Phase 17C, Phase 14 `14F`, Phase 13 `P13-02` & Phase 7D Reference)
+## Historical Snapshot Comparison (Phase 24C, Phase 22C, Phase 19B, Phase 17C, Phase 14 `14F`, Phase 13 `P13-02` & Phase 7D Reference)
 
-The tables below preserve the earlier Release snapshots on the same hardware class (`AMD Ryzen 7 8845HS`, Windows 11 x64, `rustc 1.100.0`, `.NET 10.0.405`) for side-by-side comparison against the Phase 24C (`5be974df`) 11-kernel reproduction above:
+The tables below preserve the earlier Release snapshots on the same hardware class (`AMD Ryzen 7 8845HS`, Windows 11 x64, `rustc 1.100.0`, `.NET 10.0.405`) for side-by-side comparison against the Phase 31B (`cc4c12ab`) 12-kernel reproduction above:
+
+### Phase 24C (`5be974dfe1b214169fc63015a902b625b902f663`) 11-Kernel Snapshot (Pre-`byte_fnv1a_u8` & Pre-PR #95 `F-05` Inline `max_steps`)
+
+| Kernel | Kind | Phase 24C T0 Med (µs) | Phase 24C T1 Med (µs) | Phase 24C T2 Med (µs) | Phase 24C T2 / T0 | Phase 24C T2 / T1 | Code Size (T1 -> T2) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `fib_iter` | `i64` | `39607.4` | `153.0` | `44.9` | `882.12x` | `3.41x` | `747 B -> 284 B` (-62.0%) |
+| `prime_count` | `i64` | `41525.5` | `156.8` | `97.2` | `427.22x` | `1.61x` | `682 B -> 348 B` (-49.0%) |
+| `gcd_batch` | `i64` | `60921.5` | `204.9` | `143.2` | `425.43x` | `1.43x` | `861 B -> 416 B` (-51.7%) |
+| `sum_loop` | `i64` | `93981.5` | `435.7` | `85.5` | `1099.20x` | `5.10x` | `509 B -> 160 B` (-68.6%) |
+| `horner_poly_f64` | `f64` | `101902.8` | `1344.5` | `362.9` | `280.80x` | `3.70x` | `1293 B -> 477 B` (-63.1%) |
+| `harmonic_sum_f64` | `f64` | `42010.5` | `259.1` | `160.7` | `261.42x` | `1.61x` | `550 B -> 278 B` (-49.5%) |
+| `newton_sqrt_f64` | `f64` | `101421.9` | `1184.6` | `329.6` | `307.71x` | `3.59x` | `1206 B -> 598 B` (-50.4%) |
+| `array_dot_f64` | `f64` | `48318.1` | `4705.3` | `40.6` | `1190.10x` | `115.89x` | `2507 B -> 1691 B` (-32.5%) |
+| `sqrt_inlined_norm_f64` | `f64` | `301325.8` | `844.3` | `245.2` | `1228.90x` | `3.44x` | `1188 B -> 628 B` (-47.1%) |
+| `array_mix_i64` | `i64` | `169240.2` | `3150.4` | `35.4` | `4780.80x` | `88.99x` | `1943 B -> 986 B` (-49.3%) |
+| `bitops_hash_u64` | `i64` | `872581.7` | `634.0` | `189.0` | `4616.83x` | `3.35x` | `1762 B -> 497 B` (-71.8%) |
 
 ### Phase 22C (`67e1693861a7b57724c1909f8c4b39fde3e9c066`) 9-Kernel Snapshot (Post-Phase 21C BCE & Dominator CSE, Pre-Phase 23C `long[]` & 11-Kernel Expansion)
 
@@ -598,13 +654,13 @@ The tables below preserve the earlier Release snapshots on the same hardware cla
 | `sum_loop` | `68831.4` | `441.9` | `80.2` | `858.25x` | `5.51x` | `509 B -> 149 B` (-70.7%) |
 
 **Comparison findings:**
-- **Exact numeric & security invariants reproduced bit-for-bit identically** across Phase 7D, Phase 13 (`e50d6d80`), Phase 14 (`5a3af29f`), Phase 17C (`c7ffd874`), Phase 19B (`eff05535`), Phase 22C (`67e16938`), and Phase 24C (`5be974df`): exact 3-tier outputs across all 11 kernels (including all 5 `f64::to_bits()` patterns and both new 64-bit integer kernels), Tier 1 baseline code sizes, W^X (`PAGE_EXECUTE_READ`), and PE32+ SEH (`RtlLookupFunctionEntry`) verification.
-- **Phase 23C packed `ArrayStorage::I64` (`long[]`) + inductive BCE and Phase 21C `BitOperations` + dominator CSE headline the 11-kernel suite:** `array_mix_i64` hits **`4780.80x`** T2/T0 (**`88.99x`** T2/T1, `35.4 µs` median, `2` BCE + `1` CSE, `-49.3%` code size), while `bitops_hash_u64` hits **`4616.83x`** T2/T0 (**`3.35x`** T2/T1, `189.0 µs` median, `5` CSE, `-71.8%` code size).
-- **`array_dot_f64` sustains >1100x Tier 2 acceleration with direct BCE/CSE telemetry:** `40.6 µs` median (**`1190.10x`** T2/T0, **`115.89x`** T2/T1) with `tier2_bounds_checks_eliminated = 4`, `tier2_cse_eliminated = 1`, `1691 B` Tier 2 code (`-32.5%` vs Tier 1), exact bit-for-bit parity, and live GC safepoint safety.
+- **Exact numeric & security invariants reproduced bit-for-bit identically** across Phase 7D, Phase 13 (`e50d6d80`), Phase 14 (`5a3af29f`), Phase 17C (`c7ffd874`), Phase 19B (`eff05535`), Phase 22C (`67e16938`), Phase 24C (`5be974df`), and Phase 31B (`cc4c12ab`): exact 3-tier outputs across all 12 kernels (including all 5 `f64::to_bits()` patterns and `byte_fnv1a_u8`), strict W^X (`PAGE_EXECUTE_READ`), and PE32+ SEH (`RtlLookupFunctionEntry`) verification.
+- **New Phase 28B/29B `byte_fnv1a_u8` (`byte[]` `ArrayStorage::U8` + native x64 `movzx` + inductive BCE) joins the 12-kernel suite:** `byte_fnv1a_u8` hits **`1605.70x`** T2/T0 (**`59.31x`** T2/T1, `49.4 µs` median, `3` BCE, `1` LICM hoist, `42` allocated registers, `-49.4%` code size), while `bitops_hash_u64` reaches **`6797.42x`** T2/T0 (`5.84x` T2/T1, `135.3 µs` median, `5` CSE, `-68.2%` code size) and `array_mix_i64` reaches **`2704.69x`** T2/T0 (`43.50x` T2/T1, `66.1 µs` median, `2` BCE, `1` CSE, `-45.7%` code size).
+- **Security-hardened JIT (`F-05` inline `max_steps`):** Emitted Tier 1 and Tier 2 sizes reflect the PR #95 `F-05` unified cumulative `max_steps` inline check (+96 to +182 B per kernel) while preserving `-30.4%` to `-68.2%` Tier 2 code-size reductions and triple-to-quadruple-digit speedups over Tier 0 across all 12 kernels.
 
 ## Notes on Honest Interpretation
 
-- These numbers measure **steady-state execution** of FORGE's Tier 0 reference CIL interpreter (`forge-interpreter`), Tier 1 baseline custom Windows x64 JIT (`OptLevel::Tier1Baseline`), and Tier 2 optimizing custom Windows x64 JIT (`OptLevel::Tier2Optimizing`: multi-pass `forge-ir` SSA optimizer with Phase 16D small-leaf inlining, LICM, and integer strength reduction + Phase 18D/23C packed primitive `ArrayStorage` (`int[]`/`long[]`/`float[]`/`double[]`), loop-preheader array view hoisting, inline bounds-checked primitive array loads/stores, and L1-cached inline GC safepoint checks + Phase 21C/23C dominator-scoped CSE, sound inductive loop Bounds-Check Elimination (BCE across `double[]` and `long[]`), and `System.Numerics.BitOperations` native x64 `rol`/`ror`/`bsf`/`bsr` + linear-scan & loop-weighted GPR/`XMM` register allocation + direct register-to-register x64 & scalar SSE2/`SQRTSD`/`Abs`/`Min`/`Max` codegen, zero Cranelift) on pure integer compute, recursive call, scalar IEEE-754 `f64`, managed `double[]`/`long[]` array, `BitOperations` hash, and inlined SSE2 math workloads.
-- One-time compilation + W^X sealing + `RtlAddFunctionTable` SEH registration latency is measured and reported separately (Phase 24C 11-kernel reproduction: `jit_compile_us`: `105.7 µs`–`482.6 µs` for Tier 1; `tier2_compile_us`: `198.0 µs`–`1473.5 µs` for Tier 2).
-- Tier 2 shrinks emitted x86-64 machine code by **32.5%–71.8%** across all 11 kernels by eliminating stack-slot round-trips, folding constants/immediates, eliminating redundant expressions via dominator-scoped CSE, eliminating proven in-bounds checks in inductive array loops via sound BCE, coalescing local reads, inlining small pure leaf callees, hoisting loop-invariant expressions and primitive array views into preheaders, and keeping hot loop variables in Windows x64 non-volatile GPRs (`RBX`, `R12`–`R15`, `RSI`, `RDI`) and callee-saved SSE2 registers (`XMM6`–`XMM15` with `UWOP_SAVE_XMM128` SEH unwind records).
+- These numbers measure **steady-state execution** of FORGE's Tier 0 reference CIL interpreter (`forge-interpreter`), Tier 1 baseline custom Windows x64 JIT (`OptLevel::Tier1Baseline`), and Tier 2 optimizing custom Windows x64 JIT (`OptLevel::Tier2Optimizing`: multi-pass `forge-ir` SSA optimizer with Phase 16D small-leaf inlining, LICM, and integer strength reduction + Phase 18D/23C/28B packed primitive `ArrayStorage` (`byte[]`/`int[]`/`long[]`/`float[]`/`double[]`), loop-preheader array view hoisting, inline bounds-checked primitive array loads/stores, and L1-cached inline GC safepoint checks + Phase 21C/23C/28B dominator-scoped CSE, sound inductive loop Bounds-Check Elimination (BCE across `byte[]`, `double[]`, and `long[]`), and `System.Numerics.BitOperations` native x64 `rol`/`ror`/`bsf`/`bsr` + Phase 25C guarded `Math.Clamp`/SSE2 rounding/`Sign`/`DivRem` + Phase 31A checked overflow `add.ovf`/`sub.ovf`/`mul.ovf` + linear-scan & loop-weighted GPR/`XMM` register allocation + direct register-to-register x64 & scalar SSE2/`SQRTSD`/`Abs`/`Min`/`Max` codegen, zero Cranelift) on pure integer compute, recursive call, scalar IEEE-754 `f64`, managed `byte[]`/`double[]`/`long[]` array, `BitOperations` hash, and inlined SSE2 math workloads.
+- One-time compilation + W^X sealing + `RtlAddFunctionTable` SEH registration latency is measured and reported separately (Phase 31B 12-kernel reproduction: `jit_compile_us`: `125.8 µs`–`464.8 µs` for Tier 1; `tier2_compile_us`: `261.0 µs`–`1629.2 µs` for Tier 2).
+- Tier 2 shrinks emitted x86-64 machine code by **30.4%–68.2%** across all 12 kernels by eliminating stack-slot round-trips, folding constants/immediates, eliminating redundant expressions via dominator-scoped CSE, eliminating proven in-bounds checks in inductive array loops via sound BCE, coalescing local reads, inlining small pure leaf callees, hoisting loop-invariant expressions and primitive array views into preheaders, and keeping hot loop variables in Windows x64 non-volatile GPRs (`RBX`, `R12`–`R15`, `RSI`, `RDI`) and callee-saved SSE2 registers (`XMM6`–`XMM15` with `UWOP_SAVE_XMM128` SEH unwind records).
 - These measurements do **not** claim parity with `.NET 10` RyuJIT cross-assembly heuristic inlining, escape analysis / stack allocation, profile-guided optimization (PGO), or AVX2/SIMD vectorization.
