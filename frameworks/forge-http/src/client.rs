@@ -36,6 +36,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::task::JoinHandle;
 
+use crate::sse::{DEFAULT_MAX_SSE_EVENT_BYTES, SseEvent, parse_sse_stream};
 use crate::tls::{
     TlsConfig, TlsConnector, TlsSessionInfo, validate_sni_hostname, verify_tls_session,
 };
@@ -43,7 +44,8 @@ use crate::types::{HttpRequest, HttpResponse};
 use crate::{
     ERR_HTTP_BODY_PARSE, ERR_HTTP_CLIENT, ERR_HTTP_CLIENT_INVALID_CONFIG,
     ERR_HTTP_CLIENT_INVALID_URL, ERR_HTTP_CLIENT_RESPONSE_TOO_LARGE, ERR_HTTP_CLIENT_TIMEOUT,
-    ERR_HTTP_INVALID_HEADER, ERR_HTTP_TLS_NOT_CONFIGURED,
+    ERR_HTTP_HTTPS_DOWNGRADE, ERR_HTTP_INVALID_HEADER, ERR_HTTP_INVALID_REDIRECT,
+    ERR_HTTP_SSE_INVALID_RESPONSE, ERR_HTTP_TLS_NOT_CONFIGURED, ERR_HTTP_TOO_MANY_REDIRECTS,
 };
 
 /// Default HTTP client request timeout in milliseconds (30 seconds).
@@ -121,6 +123,18 @@ pub async fn send_http1_request(addr: SocketAddr, request: HttpRequest) -> Resul
     Ok(response)
 }
 
+/// Policy controlling whether [`ForgeHttpClient`] automatically follows HTTP
+/// `301`, `302`, `303`, `307`, and `308` redirect responses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum RedirectPolicy {
+    /// Do not follow redirects; return `3xx` responses directly to the caller (default).
+    #[default]
+    None,
+    /// Follow up to the configured number of redirect hops before failing with
+    /// [`ERR_HTTP_TOO_MANY_REDIRECTS`].
+    Limited(usize),
+}
+
 /// Configuration for [`ForgeHttpClient`].
 #[derive(Clone)]
 pub struct HttpClientConfig {
@@ -132,6 +146,10 @@ pub struct HttpClientConfig {
     pub default_headers: Vec<(String, String)>,
     /// Optional base URL (`http://` or `https://`) used to resolve relative request paths.
     pub base_url: Option<String>,
+    /// HTTP redirect following policy (default: [`RedirectPolicy::None`]).
+    pub redirect_policy: RedirectPolicy,
+    /// Whether redirects from `https://` to `http://` are allowed (default: `false`).
+    pub allow_https_downgrade: bool,
     /// Optional explicit [`TlsConfig`] applied to `https://` requests (defaults
     /// to [`TlsConfig::default`] when `None`).
     pub tls_config: Option<TlsConfig>,
@@ -145,6 +163,8 @@ impl fmt::Debug for HttpClientConfig {
             .field("max_response_bytes", &self.max_response_bytes)
             .field("default_headers", &self.default_headers)
             .field("base_url", &self.base_url)
+            .field("redirect_policy", &self.redirect_policy)
+            .field("allow_https_downgrade", &self.allow_https_downgrade)
             .field("tls_config", &self.tls_config)
             .field("tls_connector_configured", &self.tls_connector.is_some())
             .finish()
@@ -153,14 +173,17 @@ impl fmt::Debug for HttpClientConfig {
 
 impl HttpClientConfig {
     /// Creates an [`HttpClientConfig`] with production-safe defaults
-    /// (`timeout_ms = 30_000`, `max_response_bytes = 4 MiB`, no TLS connector
-    /// attached so `https://` fails closed until configured).
+    /// (`timeout_ms = 30_000`, `max_response_bytes = 4 MiB`,
+    /// `redirect_policy = RedirectPolicy::None`, `allow_https_downgrade = false`,
+    /// no TLS connector attached so `https://` fails closed until configured).
     pub const fn new() -> Self {
         Self {
             timeout_ms: DEFAULT_CLIENT_TIMEOUT_MS,
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
             default_headers: Vec::new(),
             base_url: None,
+            redirect_policy: RedirectPolicy::None,
+            allow_https_downgrade: false,
             tls_config: None,
             tls_connector: None,
         }
@@ -202,6 +225,21 @@ impl HttpClientConfig {
     #[must_use]
     pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
         self.base_url = Some(base_url.into());
+        self
+    }
+
+    /// Configures the [`RedirectPolicy`] applied to `301`/`302`/`303`/`307`/`308` responses.
+    #[must_use]
+    pub const fn with_redirect_policy(mut self, policy: RedirectPolicy) -> Self {
+        self.redirect_policy = policy;
+        self
+    }
+
+    /// Controls whether redirects from `https://` to `http://` are permitted
+    /// (default `false` for transport security).
+    #[must_use]
+    pub const fn with_allow_https_downgrade(mut self, allow: bool) -> Self {
+        self.allow_https_downgrade = allow;
         self
     }
 
@@ -463,6 +501,77 @@ impl ForgeHttpClient {
         self.request(Method::HEAD, url)
     }
 
+    /// Sends an HTTP `GET` request with `Accept: text/event-stream`, verifies
+    /// `200 OK` and a `text/event-stream` `Content-Type`, and parses the stream
+    /// into typed [`SseEvent`] frames bounded by `min(DEFAULT_MAX_SSE_EVENT_BYTES, max_response_bytes)`.
+    ///
+    /// # Errors
+    ///
+    /// - Returns [`ERR_HTTP_SSE_INVALID_RESPONSE`] if the HTTP status is not
+    ///   `200 OK` or the response `Content-Type` is not `text/event-stream`.
+    /// - Returns [`crate::ERR_HTTP_SSE_EVENT_TOO_LARGE`] or [`crate::ERR_HTTP_INVALID_SSE`]
+    ///   if an SSE event exceeds the configured size bound or is malformed.
+    /// - Propagates any transport, timeout, redirect, or TLS error from [`HttpClientRequestBuilder::send`].
+    pub async fn get_sse(&self, url: &str) -> Result<Vec<SseEvent>> {
+        let limit = DEFAULT_MAX_SSE_EVENT_BYTES
+            .min(self.config.max_response_bytes)
+            .max(1);
+        self.get_sse_with_limit(url, limit).await
+    }
+
+    /// Variant of [`Self::get_sse`] enforcing an explicit per-event byte bound
+    /// (`max_event_bytes`) in [`crate::sse::SseParser`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ERR_HTTP_CLIENT_INVALID_CONFIG`] if `max_event_bytes == 0`,
+    /// [`ERR_HTTP_SSE_INVALID_RESPONSE`] if the server does not reply `200 OK`
+    /// with `text/event-stream`, [`crate::ERR_HTTP_SSE_EVENT_TOO_LARGE`] if an
+    /// event exceeds `max_event_bytes`, or any transport/redirect/TLS error.
+    pub async fn get_sse_with_limit(
+        &self,
+        url: &str,
+        max_event_bytes: usize,
+    ) -> Result<Vec<SseEvent>> {
+        if max_event_bytes == 0 {
+            return Err(ForgeError::new(
+                ERR_HTTP_CLIENT_INVALID_CONFIG,
+                "get_sse_with_limit max_event_bytes must be greater than zero",
+            ));
+        }
+
+        let resp = self
+            .get(url)
+            .header("accept", "text/event-stream")
+            .send()
+            .await?;
+
+        if resp.status_code() != StatusCode::OK {
+            return Err(ForgeError::new(
+                ERR_HTTP_SSE_INVALID_RESPONSE,
+                format!(
+                    "expected HTTP 200 OK for SSE stream at '{url}', got {}",
+                    resp.status()
+                ),
+            )
+            .with_context(url));
+        }
+
+        let content_type = resp.header("content-type").unwrap_or("");
+        let media_type = content_type.split(';').next().unwrap_or("").trim();
+        if !media_type.eq_ignore_ascii_case("text/event-stream") {
+            return Err(ForgeError::new(
+                ERR_HTTP_SSE_INVALID_RESPONSE,
+                format!(
+                    "expected 'text/event-stream' Content-Type for SSE stream at '{url}', got '{content_type}'"
+                ),
+            )
+            .with_context(url));
+        }
+
+        parse_sse_stream(resp.body_bytes(), max_event_bytes)
+    }
+
     fn resolve_url(&self, raw_url: &str) -> Result<ParsedHttpUrl> {
         if raw_url.is_empty() {
             return Err(ForgeError::new(
@@ -660,29 +769,6 @@ impl HttpClientRequestBuilder<'_> {
 
         let parsed_url = self.client.resolve_url(&self.url)?;
 
-        let tls_ctx = if parsed_url.is_tls {
-            let connector = self.client.config.tls_connector().cloned().ok_or_else(|| {
-                ForgeError::new(
-                    ERR_HTTP_TLS_NOT_CONFIGURED,
-                    format!(
-                        "cannot send https:// request to '{}' without a configured TlsConnector",
-                        parsed_url.display_target()
-                    ),
-                )
-                .with_context(parsed_url.display_target())
-            })?;
-            let tls_config = self.client.effective_tls_config();
-            tls_config.validate()?;
-            let server_name = validate_sni_hostname(&parsed_url.host)?;
-            Some(TlsRequestContext {
-                connector,
-                tls_config,
-                server_name,
-            })
-        } else {
-            None
-        };
-
         let mut header_map = HeaderMap::new();
         for (name, value) in &self.client.parsed_default_headers {
             header_map.insert(name.clone(), value.clone());
@@ -690,26 +776,23 @@ impl HttpClientRequestBuilder<'_> {
         for (name, value) in self.headers {
             header_map.insert(name, value);
         }
-        if !header_map.contains_key(header::HOST) {
-            let host_val = HeaderValue::from_str(&parsed_url.host_header).map_err(|err| {
-                ForgeError::new(ERR_HTTP_INVALID_HEADER, "invalid derived Host header value")
-                    .with_context(parsed_url.host_header.clone())
-                    .with_source(err)
-            })?;
-            header_map.insert(header::HOST, host_val);
-        }
 
+        let client = self.client;
+        let redirect_policy = client.config.redirect_policy;
+        let allow_https_downgrade = client.config.allow_https_downgrade;
+        let initial_url_context = parsed_url.display_target();
         let method = self.method;
         let body = self.body;
-        let url_context = parsed_url.display_target();
 
-        let fut = execute_http1_request(
+        let fut = execute_with_redirects(
+            client,
             parsed_url,
             method,
             header_map,
             body,
             max_response_bytes,
-            tls_ctx,
+            redirect_policy,
+            allow_https_downgrade,
         );
 
         match tokio::time::timeout(effective_timeout, fut).await {
@@ -717,13 +800,274 @@ impl HttpClientRequestBuilder<'_> {
             Err(_elapsed) => Err(ForgeError::new(
                 ERR_HTTP_CLIENT_TIMEOUT,
                 format!(
-                    "HTTP client request to '{url_context}' timed out after {} ms",
+                    "HTTP client request to '{initial_url_context}' timed out after {} ms",
                     effective_timeout.as_millis()
                 ),
             )
-            .with_context(url_context)),
+            .with_context(initial_url_context)),
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_with_redirects(
+    client: &ForgeHttpClient,
+    mut current_url: ParsedHttpUrl,
+    mut current_method: Method,
+    mut current_headers: HeaderMap,
+    mut current_body: Bytes,
+    max_response_bytes: usize,
+    redirect_policy: RedirectPolicy,
+    allow_https_downgrade: bool,
+) -> Result<HttpClientResponse> {
+    let mut hops = 0_usize;
+    let preserve_initial_host = current_headers.contains_key(header::HOST);
+
+    loop {
+        if hops > 0 || !preserve_initial_host {
+            let host_val = HeaderValue::from_str(&current_url.host_header).map_err(|err| {
+                ForgeError::new(ERR_HTTP_INVALID_HEADER, "invalid derived Host header value")
+                    .with_context(current_url.host_header.clone())
+                    .with_source(err)
+            })?;
+            current_headers.insert(header::HOST, host_val);
+        }
+
+        let tls_ctx = build_tls_context(client, &current_url)?;
+        let resp = execute_http1_request(
+            current_url.clone(),
+            current_method.clone(),
+            current_headers.clone(),
+            Bytes::clone(&current_body),
+            max_response_bytes,
+            tls_ctx,
+        )
+        .await?;
+
+        let status = resp.status_code();
+        if !is_redirect_status(status) {
+            return Ok(resp);
+        }
+
+        let RedirectPolicy::Limited(max_hops) = redirect_policy else {
+            return Ok(resp);
+        };
+
+        if hops >= max_hops {
+            return Err(ForgeError::new(
+                ERR_HTTP_TOO_MANY_REDIRECTS,
+                format!("HTTP client exceeded maximum redirect limit of {max_hops} hops"),
+            )
+            .with_context(format!("max_hops={max_hops}")));
+        }
+
+        let raw_location = resp.header("location").ok_or_else(|| {
+            ForgeError::new(
+                ERR_HTTP_INVALID_REDIRECT,
+                format!(
+                    "HTTP {status} redirect response from '{}' is missing a valid Location header",
+                    current_url.display_target()
+                ),
+            )
+        })?;
+
+        let next_url = resolve_redirect_location(&current_url, raw_location)?;
+
+        if current_url.is_tls && !next_url.is_tls && !allow_https_downgrade {
+            return Err(ForgeError::new(
+                ERR_HTTP_HTTPS_DOWNGRADE,
+                format!(
+                    "refused https:// to http:// redirect downgrade from '{}' to '{}'",
+                    current_url.display_target(),
+                    next_url.display_target()
+                ),
+            ));
+        }
+
+        if !same_origin(&current_url, &next_url) {
+            current_headers.remove(header::AUTHORIZATION);
+            current_headers.remove(header::COOKIE);
+            current_headers.remove(header::PROXY_AUTHORIZATION);
+        }
+
+        apply_redirect_method_and_body_rules(
+            status,
+            &mut current_method,
+            &mut current_body,
+            &mut current_headers,
+        );
+
+        current_url = next_url;
+        hops = hops.saturating_add(1);
+    }
+}
+
+fn build_tls_context(
+    client: &ForgeHttpClient,
+    parsed_url: &ParsedHttpUrl,
+) -> Result<Option<TlsRequestContext>> {
+    if !parsed_url.is_tls {
+        return Ok(None);
+    }
+    let connector = client.config.tls_connector().cloned().ok_or_else(|| {
+        ForgeError::new(
+            ERR_HTTP_TLS_NOT_CONFIGURED,
+            format!(
+                "cannot send https:// request to '{}' without a configured TlsConnector",
+                parsed_url.display_target()
+            ),
+        )
+        .with_context(parsed_url.display_target())
+    })?;
+    let tls_config = client.effective_tls_config();
+    tls_config.validate()?;
+    let server_name = validate_sni_hostname(&parsed_url.host)?;
+    Ok(Some(TlsRequestContext {
+        connector,
+        tls_config,
+        server_name,
+    }))
+}
+
+const fn is_redirect_status(status: StatusCode) -> bool {
+    matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308)
+}
+
+fn same_origin(a: &ParsedHttpUrl, b: &ParsedHttpUrl) -> bool {
+    a.is_tls == b.is_tls && a.port == b.port && a.host.eq_ignore_ascii_case(&b.host)
+}
+
+fn apply_redirect_method_and_body_rules(
+    status: StatusCode,
+    method: &mut Method,
+    body: &mut Bytes,
+    headers: &mut HeaderMap,
+) {
+    let rewrite_to_get = match status.as_u16() {
+        303 => *method != Method::GET && *method != Method::HEAD,
+        301 | 302 => *method == Method::POST,
+        // 307 / 308 strictly preserve original method and body per RFC 9110.
+        _ => false,
+    };
+
+    if rewrite_to_get {
+        *method = Method::GET;
+        *body = Bytes::new();
+        headers.remove(header::CONTENT_LENGTH);
+        headers.remove(header::CONTENT_TYPE);
+        headers.remove(header::TRANSFER_ENCODING);
+        headers.remove(header::CONTENT_ENCODING);
+    }
+}
+
+fn resolve_redirect_location(base: &ParsedHttpUrl, raw_location: &str) -> Result<ParsedHttpUrl> {
+    if raw_location
+        .bytes()
+        .any(|b| b < 0x20 || b == 0x7F || b == b'\r' || b == b'\n')
+    {
+        return Err(ForgeError::new(
+            ERR_HTTP_INVALID_REDIRECT,
+            "redirect Location header contains forbidden control characters",
+        ));
+    }
+    let trimmed = raw_location.trim();
+    if trimmed.is_empty() || contains_url_control_or_whitespace(trimmed) {
+        return Err(ForgeError::new(
+            ERR_HTTP_INVALID_REDIRECT,
+            "redirect Location header is empty or contains forbidden control/whitespace characters",
+        ));
+    }
+
+    // Strip RFC 3986 fragment (`#...`) from Location before issuing the next HTTP request.
+    let without_fragment = trimmed.split('#').next().unwrap_or(trimmed);
+    if without_fragment.is_empty() {
+        return Err(ForgeError::new(
+            ERR_HTTP_INVALID_REDIRECT,
+            "redirect Location header resolves to an empty target",
+        ));
+    }
+
+    let scheme = if base.is_tls { "https" } else { "http" };
+    let candidate = if without_fragment.contains("://") {
+        without_fragment.to_owned()
+    } else if let Some(rest) = without_fragment.strip_prefix("//") {
+        format!("{scheme}://{rest}")
+    } else if without_fragment.starts_with('/') {
+        format!("{scheme}://{}{without_fragment}", base.host_header)
+    } else if without_fragment.starts_with('?') {
+        format!(
+            "{scheme}://{}{}{without_fragment}",
+            base.host_header,
+            base.path_and_query.path()
+        )
+    } else if has_explicit_scheme_prefix(without_fragment) {
+        return Err(ForgeError::new(
+            ERR_HTTP_INVALID_REDIRECT,
+            format!("unsupported redirect Location scheme in '{without_fragment}'"),
+        ));
+    } else {
+        let base_path = base.path_and_query.path();
+        let dir = match base_path.rfind('/') {
+            Some(idx) => &base_path[..=idx],
+            None => "/",
+        };
+        let (rel_path, rel_query) = match without_fragment.split_once('?') {
+            Some((p, q)) => (p, Some(q)),
+            None => (without_fragment, None),
+        };
+        let merged = normalize_dot_segments(&format!("{dir}{rel_path}"));
+        match rel_query {
+            Some(q) => format!("{scheme}://{}{merged}?{q}", base.host_header),
+            None => format!("{scheme}://{}{merged}", base.host_header),
+        }
+    };
+
+    parse_http_url(&candidate).map_err(|err| {
+        ForgeError::new(
+            ERR_HTTP_INVALID_REDIRECT,
+            format!(
+                "invalid redirect Location target '{raw_location}': {}",
+                err.message()
+            ),
+        )
+        .with_source(err)
+    })
+}
+
+fn has_explicit_scheme_prefix(input: &str) -> bool {
+    input.split_once(':').is_some_and(|(prefix, _)| {
+        !prefix.is_empty()
+            && !prefix.contains('/')
+            && prefix
+                .bytes()
+                .all(|b| b.is_ascii_alphabetic() || matches!(b, b'+' | b'-' | b'.'))
+    })
+}
+
+fn normalize_dot_segments(path: &str) -> String {
+    let mut stack: Vec<&str> = Vec::new();
+    let trailing_slash = path.ends_with('/') || path.ends_with("/.") || path.ends_with("/..");
+
+    for segment in path.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                let _ = stack.pop();
+            }
+            other => stack.push(other),
+        }
+    }
+
+    if stack.is_empty() {
+        return "/".to_owned();
+    }
+
+    let mut normalized = String::from("/");
+    normalized.push_str(&stack.join("/"));
+    if trailing_slash && !normalized.ends_with('/') {
+        normalized.push('/');
+    }
+    normalized
 }
 
 struct AbortOnDrop(JoinHandle<()>);
