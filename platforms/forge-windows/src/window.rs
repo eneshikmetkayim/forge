@@ -152,6 +152,12 @@ impl AppWindow {
         &self.environment
     }
 
+    /// Crate-private accessor for platform adapters (such as [`crate::shell::Win32TrayIconHandle`])
+    /// that bind Win32 shell resources to this window without exposing raw `HWND`s publicly.
+    pub(crate) const fn raw_win32_window(&self) -> &Win32Window {
+        &self.window
+    }
+
     /// Returns the active [`SurfaceTheme`].
     pub const fn theme(&self) -> &SurfaceTheme {
         &self.theme

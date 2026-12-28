@@ -17,6 +17,12 @@ pub const PLATFORM_CODE_CLIPBOARD: u16 = 40;
 pub const PLATFORM_CODE_ACCESSIBILITY: u16 = 50;
 /// Platform error number for JIT W^X executable memory and x64 SEH unwind registration.
 pub const PLATFORM_CODE_JIT_MEM: u16 = 60;
+/// Platform error number for COM file and folder dialog operations.
+pub const PLATFORM_CODE_FILE_DIALOG: u16 = 80;
+/// Platform error number for live multi-monitor display enumeration.
+pub const PLATFORM_CODE_MONITORS: u16 = 90;
+/// Platform error number for Win32 `Shell_NotifyIconW` system tray operations.
+pub const PLATFORM_CODE_TRAY: u16 = 100;
 
 /// Maps a [`windows_core::Error`] into a [`ForgeError`] in [`ErrorDomain::Platform`].
 pub fn from_windows_error(
