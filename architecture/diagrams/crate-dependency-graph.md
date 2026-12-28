@@ -1,8 +1,8 @@
 # FORGE Cargo Workspace Dependency Graph
 
-> **Baseline:** `dad8cc70c5d64ba36df0b3ab40bcd77e354a6042` (Phase 28C — Post-Phases 27A–28A `origin/main` Cargo metadata verification, 2026-12-27).  
+> **Baseline:** `cc4c12ab0ccc100a2f35c107583a0000f6c2efeb` (Phase 31B — Post-Phases 29A–31A & Security Audit Remediation `F-01..F-18` [PRs #91–#100] `origin/main` Cargo metadata verification, 2026-12-28).  
 > **Workspace:** 44 Cargo members.
-> **Sync Note:** Programmatically verified against `cargo metadata --format-version 1 --no-deps` and `forge audit --json` after PRs #85–#88 (`44/44` workspace crates, `149` direct normal edges, `13` dev-only edges, `0` diffs). Nodes and edges in this diagram match the live workspace member manifests 1-to-1.
+> **Sync Note:** Programmatically verified against `cargo metadata --format-version 1 --no-deps` and `forge audit --json` after PRs #91–#100 (`44/44` workspace crates, `149` direct normal edges, `13` dev-only edges, `windows`/`windows-core` isolated strictly in `platforms/forge-win32`, `0` `runtime/* -> desktop/*` edges, `0` diffs; PR #95 added `getrandom 0.3.4` to `crates/forge-foundation` and `[dev-dependencies]` RustCrypto `sha2`/`hmac` cross-checks in `runtime/forge-corelib` with `0` new internal DAG edges). Nodes and edges in this diagram match the live workspace member manifests 1-to-1.
 
 This diagram shows **direct internal Cargo path dependencies only**, derived directly from `cargo metadata --format-version 1 --no-deps`. A solid arrow `A --> B` means crate A declares B as a direct normal `[dependencies]` path dependency (149 edges); a dashed arrow `A -.-> B` means crate A declares B only under `[dev-dependencies]` (13 edges). External crates, target-specific details, optional features, and transitive dependencies are omitted. The root `Cargo.toml` and each member's `Cargo.toml` are authoritative; this visualization must be regenerated or reviewed whenever manifests change.
 
