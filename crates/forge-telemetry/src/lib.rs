@@ -19,6 +19,9 @@
 //!   registry with labeled counters, gauges, and cumulative histograms.
 //! - [`span_export::InMemorySpanExporter`]: bounded W3C Trace Context linked
 //!   span ring-buffer and deterministic JSON trace exporter.
+//! - [`otlp`]: pure-safe OpenTelemetry OTLP/JSON v1 trace (`resourceSpans`) &
+//!   metric (`resourceMetrics`) exporters and deterministic distributed samplers
+//!   ([`otlp::TraceIdRatioSampler`], [`otlp::ParentBasedSampler`]).
 //!
 //! # Examples
 //!
@@ -52,6 +55,9 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+/// Pure-safe OpenTelemetry OTLP/JSON v1 trace & metric exporter and
+/// deterministic W3C Trace-ID samplers.
+pub mod otlp;
 /// Prometheus 0.0.4 metrics registry and deterministic text exposition.
 pub mod prometheus;
 /// W3C Trace Context linked span ring-buffer and JSON trace exporter.
@@ -76,6 +82,11 @@ use opentelemetry_sdk::trace::{
 };
 use serde::{Deserialize, Serialize};
 
+pub use crate::otlp::{
+    AlwaysOffSampler, AlwaysOnSampler, OtlpAnyValue, OtlpResource, ParentBasedSampler,
+    SamplingDecision, TraceIdRatioSampler, TraceSampler, export_otlp_metrics_json,
+    export_otlp_traces_json,
+};
 pub use crate::prometheus::{
     DEFAULT_LATENCY_BUCKETS, ERR_INVALID_PROMETHEUS_NAME, ERR_INVALID_PROMETHEUS_OPERATION,
     MetricType, PrometheusCounter, PrometheusGauge, PrometheusHistogram, PrometheusRegistry,

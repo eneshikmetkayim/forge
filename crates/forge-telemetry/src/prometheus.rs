@@ -562,6 +562,90 @@ impl PrometheusRegistry {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(crate) enum PrometheusCounterSnapshot {
+    Int(u64),
+    Float(f64),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PrometheusHistogramSnapshot {
+    pub(crate) cumulative_buckets: Vec<u64>,
+    pub(crate) count: u64,
+    pub(crate) sum: f64,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum PrometheusFamilySnapshot {
+    Counter(Vec<(BTreeMap<String, String>, PrometheusCounterSnapshot)>),
+    Gauge(Vec<(BTreeMap<String, String>, f64)>),
+    Histogram {
+        buckets: Vec<f64>,
+        series: Vec<(BTreeMap<String, String>, PrometheusHistogramSnapshot)>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PrometheusMetricSnapshot {
+    pub(crate) name: String,
+    pub(crate) help: String,
+    pub(crate) data: PrometheusFamilySnapshot,
+}
+
+impl PrometheusRegistry {
+    /// Captures a deterministic sorted snapshot of all registered metric
+    /// families for internal serializers such as OTLP/JSON export.
+    pub(crate) fn snapshot_families(&self) -> Vec<PrometheusMetricSnapshot> {
+        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard
+            .families
+            .iter()
+            .map(|(name, family)| {
+                let data = match &family.data {
+                    MetricFamilyData::Counter(series) => PrometheusFamilySnapshot::Counter(
+                        series
+                            .iter()
+                            .map(|(labels, value)| {
+                                let snap = match *value {
+                                    CounterValue::Int(v) => PrometheusCounterSnapshot::Int(v),
+                                    CounterValue::Float(v) => PrometheusCounterSnapshot::Float(v),
+                                };
+                                (labels.clone(), snap)
+                            })
+                            .collect(),
+                    ),
+                    MetricFamilyData::Gauge(series) => PrometheusFamilySnapshot::Gauge(
+                        series.iter().map(|(l, &v)| (l.clone(), v)).collect(),
+                    ),
+                    MetricFamilyData::Histogram { buckets, series } => {
+                        PrometheusFamilySnapshot::Histogram {
+                            buckets: buckets.clone(),
+                            series: series
+                                .iter()
+                                .map(|(labels, hist)| {
+                                    (
+                                        labels.clone(),
+                                        PrometheusHistogramSnapshot {
+                                            cumulative_buckets: hist.bucket_counts.clone(),
+                                            count: hist.count,
+                                            sum: hist.sum,
+                                        },
+                                    )
+                                })
+                                .collect(),
+                        }
+                    }
+                };
+                PrometheusMetricSnapshot {
+                    name: name.clone(),
+                    help: family.help.clone(),
+                    data,
+                }
+            })
+            .collect()
+    }
+}
+
 impl fmt::Debug for PrometheusRegistry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PrometheusRegistry")

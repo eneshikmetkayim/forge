@@ -34,7 +34,7 @@ use forge_corelib::{
     dispatch_immutable_array_static_generic, dispatch_immutable_dict_builder_instance,
     dispatch_immutable_dict_instance, dispatch_immutable_dict_static_generic,
     dispatch_immutable_list_builder_instance, dispatch_immutable_list_instance,
-    dispatch_immutable_list_static_generic, dispatch_instance_method,
+    dispatch_immutable_list_static_generic, dispatch_instance_method, dispatch_instrument_instance,
     dispatch_interpolated_append_generic, dispatch_json_deserialize, dispatch_json_serialize,
     dispatch_kvp_instance, dispatch_kvp_newobj, dispatch_linked_list_get_enumerator,
     dispatch_linked_list_method, dispatch_linked_list_newobj, dispatch_linked_list_node_method,
@@ -109,6 +109,8 @@ use crate::threading::{
 mod async_runtime;
 #[path = "p27c_runtime.rs"]
 mod p27c_runtime;
+#[path = "p29b_runtime.rs"]
+mod p29b_runtime;
 #[path = "sockets_reflection.rs"]
 mod sockets_reflection;
 
@@ -188,6 +190,9 @@ struct SharedRuntimeState {
     pending_stdout: Vec<String>,
     activity_listeners: Vec<GcRef>,
     current_activities: HashMap<ManagedThreadId, Option<GcRef>>,
+    active_meters: Vec<GcRef>,
+    active_meter_listeners: Vec<GcRef>,
+    system_time_provider: Option<GcRef>,
 }
 
 impl SharedRuntimeState {
@@ -220,6 +225,9 @@ impl SharedRuntimeState {
             pending_stdout: Vec::new(),
             activity_listeners: Vec::new(),
             current_activities: HashMap::new(),
+            active_meters: Vec::new(),
+            active_meter_listeners: Vec::new(),
+            system_time_provider: None,
         }
     }
 
@@ -259,6 +267,11 @@ impl SharedRuntimeState {
             out.push(*act);
         }
         out.extend(self.lazy_owners.keys().copied());
+        out.extend(self.active_meters.iter().copied());
+        out.extend(self.active_meter_listeners.iter().copied());
+        if let Some(tp) = self.system_time_provider {
+            out.push(tp);
+        }
     }
 
     fn collect_shared_roots(&self, out: &mut Vec<GcRef>) {
@@ -3257,6 +3270,15 @@ impl<'a, 'b> StepExec<'a, 'b> {
                                     &core_args,
                                 )
                             })?;
+                            if tr.type_namespace == "System.Diagnostics.Metrics"
+                                && tr.type_name == "Meter"
+                                && let CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
+                                    meter_ref,
+                                ))) = &outcome
+                                && !self.state.active_meters.contains(meter_ref)
+                            {
+                                self.state.active_meters.push(*meter_ref);
+                            }
                             if self.apply_corelib_outcome(call_stack, outcome)? {
                                 return Ok(());
                             }
@@ -6191,6 +6213,76 @@ impl<'a, 'b> StepExec<'a, 'b> {
                         )?;
                         self.apply_corelib_outcome(call_stack, outcome)
                     }
+                    (
+                        "System.Diagnostics.Metrics",
+                        "Meter",
+                        "CreateCounter" | "CreateUpDownCounter" | "CreateHistogram",
+                    ) => {
+                        let sig = MethodSig::parse(member_ref.signature)?;
+                        self.execute_meter_create_instrument(
+                            call_stack,
+                            member_ref.name,
+                            &sig,
+                            &method_args,
+                        )
+                    }
+                    (
+                        "System.Diagnostics.Metrics",
+                        "MeterListener",
+                        "SetMeasurementEventCallback",
+                    ) => {
+                        let sig = MethodSig::parse(member_ref.signature)?;
+                        self.execute_meter_listener_set_callback(call_stack, &sig, &method_args)
+                    }
+                    ("System.Net.Http.Json", "HttpClientJsonExtensions", "GetFromJsonAsync") => {
+                        let sig = MethodSig::parse(member_ref.signature)?;
+                        self.execute_http_client_get_from_json_async(
+                            call_stack,
+                            asm_idx,
+                            &sig,
+                            &method_args,
+                        )
+                    }
+                    ("System.Net.Http.Json", "HttpClientJsonExtensions", "PostAsJsonAsync") => {
+                        let sig = MethodSig::parse(member_ref.signature)?;
+                        self.execute_http_client_post_as_json_async(
+                            call_stack,
+                            asm_idx,
+                            &sig,
+                            &method_args,
+                        )
+                    }
+                    ("System.Net.Http.Json", "HttpContentJsonExtensions", "ReadFromJsonAsync") => {
+                        let sig = MethodSig::parse(member_ref.signature)?;
+                        self.execute_http_content_read_from_json_async(
+                            call_stack,
+                            asm_idx,
+                            &sig,
+                            &method_args,
+                        )
+                    }
+                    ("System.Net.Http.Json", "JsonContent", "Create") => {
+                        let sig = MethodSig::parse(member_ref.signature)?;
+                        self.execute_json_content_create(call_stack, asm_idx, &sig, &method_args)
+                    }
+                    ("System.Collections.Generic", "KeyValuePair", "Create") => {
+                        let sig = MethodSig::parse(member_ref.signature)?;
+                        let key_ty = method_args.first().cloned().unwrap_or(ElementType::Object);
+                        let val_ty = method_args.get(1).cloned().unwrap_or(ElementType::Object);
+                        let kvp_id = self
+                            .state
+                            .types
+                            .instantiate_generic_type_by_id_in_assemblies(
+                                TypeId::KEY_VALUE_PAIR,
+                                vec![key_ty.clone(), val_ty.clone()],
+                                self.metadatas,
+                            )?;
+                        let core_args = pop_core_args(call_stack, sig.params.len())?;
+                        let outcome = self.run_corelib(call_stack, |ctx| {
+                            dispatch_kvp_newobj(ctx, kvp_id, &key_ty, &val_ty, &sig, &core_args)
+                        })?;
+                        self.apply_corelib_outcome(call_stack, outcome)
+                    }
                     ("System.Runtime.CompilerServices", "RuntimeHelpers", "GetSubArray") => {
                         let sig = MethodSig::parse(member_ref.signature)?;
                         let elem_ty = method_args.first().cloned().unwrap_or(ElementType::Object);
@@ -8171,6 +8263,12 @@ impl<'a, 'b> StepExec<'a, 'b> {
             FrameCompletion::ActivityDispatch(task) => {
                 return self.advance_activity_dispatch(call_stack, *task, return_value);
             }
+            FrameCompletion::MetricsDispatch(task) => {
+                return self.advance_metrics_dispatch(call_stack, *task);
+            }
+            FrameCompletion::TimeProvider(task) => {
+                return self.advance_time_provider_task(call_stack, task, return_value);
+            }
             FrameCompletion::Normal => {}
         }
 
@@ -8873,6 +8971,31 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 })?;
                 if self.apply_corelib_outcome(call_stack, outcome)? {
                     return Ok(());
+                }
+            }
+
+            if matches!(
+                self.state.types.get(owner_type_id)?.generic_def,
+                Some(
+                    TypeId::COUNTER_OF_T
+                        | TypeId::UP_DOWN_COUNTER_OF_T
+                        | TypeId::HISTOGRAM_OF_T
+                        | TypeId::INSTRUMENT_OF_T
+                )
+            ) && sig.has_this
+            {
+                if matches!(member_ref.name, "Add" | "Record") {
+                    if self.execute_metric_instrument_record(call_stack, &sig)? {
+                        return Ok(());
+                    }
+                } else {
+                    let (receiver, _) = pop_core_receiver_and_args(call_stack, sig.params.len())?;
+                    let outcome = self.run_corelib(call_stack, |ctx| {
+                        dispatch_instrument_instance(ctx, member_ref.name, &sig, receiver)
+                    })?;
+                    if self.apply_corelib_outcome(call_stack, outcome)? {
+                        return Ok(());
+                    }
                 }
             }
 
@@ -11406,7 +11529,7 @@ impl<'a, 'b> StepExec<'a, 'b> {
                             vec![ElementType::String],
                             self.metadatas,
                         )?,
-                    "GetAsync" => self
+                    "GetAsync" | "PostAsync" => self
                         .state
                         .types
                         .instantiate_generic_type_by_id_in_assemblies(
@@ -11435,7 +11558,11 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 }
             }
 
-            if type_ref.type_namespace == "System.Net.Http" && type_ref.type_name == "HttpContent" {
+            if matches!(
+                (type_ref.type_namespace, type_ref.type_name),
+                ("System.Net.Http", "HttpContent" | "StringContent")
+                    | ("System.Net.Http.Json", "JsonContent")
+            ) {
                 let task_string_id = self
                     .state
                     .types
@@ -11576,6 +11703,30 @@ impl<'a, 'b> StepExec<'a, 'b> {
                     type_ref.type_name,
                     member_ref.name,
                     &sig,
+                )?
+            {
+                return Ok(());
+            }
+
+            if type_ref.type_namespace == "System.Diagnostics.Metrics"
+                && matches!(type_ref.type_name, "Meter" | "MeterListener")
+                && self.try_dispatch_metrics_instance(
+                    call_stack,
+                    type_ref.type_name,
+                    member_ref.name,
+                    &sig,
+                )?
+            {
+                return Ok(());
+            }
+
+            if type_ref.type_namespace == "System"
+                && type_ref.type_name == "TimeProvider"
+                && self.try_dispatch_time_provider_instance(
+                    call_stack,
+                    member_ref.name,
+                    &sig,
+                    is_virtual,
                 )?
             {
                 return Ok(());
@@ -11723,6 +11874,13 @@ impl<'a, 'b> StepExec<'a, 'b> {
                     member_ref.name,
                     &sig,
                 )?
+            {
+                return Ok(());
+            }
+
+            if type_ref.type_namespace == "System"
+                && type_ref.type_name == "TimeProvider"
+                && self.try_dispatch_time_provider_static(call_stack, member_ref.name, &sig)?
             {
                 return Ok(());
             }
@@ -17267,6 +17425,14 @@ impl<'a, 'b> StepExec<'a, 'b> {
                     self.dispose_activity_listener_locked(recv_ref)?;
                     Ok(true)
                 }
+                HeapObject::Meter { .. } => {
+                    let _ = self.dispose_meter_locked(call_stack, recv_ref)?;
+                    Ok(true)
+                }
+                HeapObject::MeterListener { .. } => {
+                    let _ = self.dispose_meter_listener_locked(call_stack, recv_ref)?;
+                    Ok(true)
+                }
                 HeapObject::Activity { .. } => {
                     let _ = self.start_activity_stop_pipeline(call_stack, recv_ref)?;
                     Ok(true)
@@ -17281,6 +17447,7 @@ impl<'a, 'b> StepExec<'a, 'b> {
                 }
                 HeapObject::HttpClient { .. }
                 | HeapObject::HttpResponseMessage { .. }
+                | HeapObject::HttpContent { .. }
                 | HeapObject::Instance {
                     type_id: TypeId::HTTP_CONTENT,
                     ..

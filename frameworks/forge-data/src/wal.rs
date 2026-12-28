@@ -141,6 +141,10 @@ pub enum WalRecordTag {
     CreateIndex = 10,
     /// Drop an existing secondary B-Tree index.
     DropIndex = 11,
+    /// Create a full-text search (BM25) index with its full specification.
+    CreateFtsIndex = 12,
+    /// Drop an existing full-text search (BM25) index.
+    DropFtsIndex = 13,
 }
 
 impl WalRecordTag {
@@ -158,6 +162,8 @@ impl WalRecordTag {
             9 => Some(Self::Checkpoint),
             10 => Some(Self::CreateIndex),
             11 => Some(Self::DropIndex),
+            12 => Some(Self::CreateFtsIndex),
+            13 => Some(Self::DropFtsIndex),
             _ => None,
         }
     }
@@ -952,7 +958,9 @@ fn group_wal_records(
             | WalRecordTag::UpdateRow
             | WalRecordTag::DeleteRow
             | WalRecordTag::CreateIndex
-            | WalRecordTag::DropIndex => {
+            | WalRecordTag::DropIndex
+            | WalRecordTag::CreateFtsIndex
+            | WalRecordTag::DropFtsIndex => {
                 if !rolled_back.contains(&record.tx_id) {
                     pending.entry(record.tx_id).or_default().push(record);
                 }
