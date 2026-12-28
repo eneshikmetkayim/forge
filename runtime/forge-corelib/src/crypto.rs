@@ -1559,6 +1559,10 @@ pub fn dispose_crypto_object(ctx: &mut CoreLibContext<'_>, obj_ref: GcRef) -> Re
             h_subkey.zeroize();
             *disposed = true;
         }
+        HeapObject::ChaCha20Poly1305 { key, disposed } => {
+            key.zeroize();
+            *disposed = true;
+        }
         _ => {}
     }
     Ok(())
@@ -2580,6 +2584,7 @@ pub(crate) fn dispatch_crypto_ops_static(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) fn dispatch_rng_static(
     ctx: &mut CoreLibContext<'_>,
     method_name: &str,
@@ -2659,6 +2664,187 @@ pub(crate) fn dispatch_rng_static(
             ctx.maybe_gc(&roots)?;
             let r = ctx.heap.alloc_rng()?;
             Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(r))))
+        }
+        ("GetHexString", [ElementType::I4, ElementType::Boolean]) => {
+            let string_len = require_arg(args, 0)?
+                .expect_i32("RandomNumberGenerator.GetHexString(int, bool)")?;
+            let lowercase = require_arg(args, 1)?
+                .expect_i32("RandomNumberGenerator.GetHexString lowercase")?
+                != 0;
+            let Ok(out_len) = usize::try_from(string_len) else {
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::ArgumentOutOfRangeException,
+                    "Non-negative number required. (Parameter 'stringLength')",
+                ));
+            };
+            let limits = ctx.resource_limits();
+            let max_chars = limits
+                .max_crypto_output_bytes
+                .min(limits.max_temp_alloc_bytes)
+                .min(limits.max_array_elements);
+            if out_len > max_chars {
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::OutOfMemoryException,
+                    format!(
+                        "RandomNumberGenerator.GetHexString length {out_len} exceeds policy limit ({max_chars})."
+                    ),
+                ));
+            }
+            let byte_len = out_len.div_ceil(2);
+            let mut raw = Zeroizing::new(
+                match try_alloc_zeroed_bytes(
+                    byte_len,
+                    max_chars,
+                    "RandomNumberGenerator.GetHexString",
+                ) {
+                    Ok(buf) => buf,
+                    Err(outcome) => return Ok(outcome),
+                },
+            );
+            fill_secure_random_bytes_with_entropy(&mut raw, ctx.entropy_source())?;
+            let hex_alphabet: &[u8; 16] = if lowercase {
+                b"0123456789abcdef"
+            } else {
+                b"0123456789ABCDEF"
+            };
+            let mut s = String::new();
+            if s.try_reserve_exact(out_len).is_err() {
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::OutOfMemoryException,
+                    "RandomNumberGenerator.GetHexString: failed to reserve string buffer.",
+                ));
+            }
+            for &b in raw.iter() {
+                if s.len() < out_len {
+                    s.push(char::from(hex_alphabet[usize::from(b >> 4)]));
+                }
+                if s.len() < out_len {
+                    s.push(char::from(hex_alphabet[usize::from(b & 0x0F)]));
+                }
+            }
+            ctx.maybe_gc(&roots)?;
+            let s_ref = ctx.heap.alloc_string(s)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(s_ref))))
+        }
+        ("GetHexString", [ElementType::GenericInst { .. }, ElementType::Boolean]) => {
+            let dst_arg = require_arg(args, 0)?;
+            let lowercase = require_arg(args, 1)?
+                .expect_i32("RandomNumberGenerator.GetHexString lowercase")?
+                != 0;
+            let resolved = match dst_arg {
+                CoreValue::ByRef(t) => ctx.load_byref(t)?,
+                other => other,
+            };
+            let CoreValue::ObjectRef(dst_span_ref) = resolved else {
+                return Ok(CoreLibOutcome::Returned(None));
+            };
+            let (_, is_ro, _, backing, offset, dst_len) = ctx.heap.span_info(dst_span_ref)?;
+            if is_ro {
+                return Err(ForgeError::runtime(
+                    509,
+                    "RandomNumberGenerator.GetHexString(Span<char>, bool) cannot write to ReadOnlySpan<char>",
+                ));
+            }
+            if dst_len == 0 {
+                return Ok(CoreLibOutcome::Returned(None));
+            }
+            let SpanBacking::Array(arr_ref) = backing else {
+                return Ok(CoreLibOutcome::Returned(None));
+            };
+            let limits = ctx.resource_limits();
+            let max_bytes = limits
+                .max_crypto_output_bytes
+                .min(limits.max_temp_alloc_bytes);
+            let byte_len = dst_len.div_ceil(2);
+            let mut raw = Zeroizing::new(
+                match try_alloc_zeroed_bytes(
+                    byte_len,
+                    max_bytes,
+                    "RandomNumberGenerator.GetHexString",
+                ) {
+                    Ok(buf) => buf,
+                    Err(outcome) => return Ok(outcome),
+                },
+            );
+            fill_secure_random_bytes_with_entropy(&mut raw, ctx.entropy_source())?;
+            let hex_alphabet: &[u8; 16] = if lowercase {
+                b"0123456789abcdef"
+            } else {
+                b"0123456789ABCDEF"
+            };
+            let mut idx = 0usize;
+            for &b in raw.iter() {
+                if idx < dst_len {
+                    ctx.heap.set_array_element(
+                        arr_ref,
+                        offset + idx,
+                        ManagedValue::I32(i32::from(hex_alphabet[usize::from(b >> 4)])),
+                    )?;
+                    idx += 1;
+                }
+                if idx < dst_len {
+                    ctx.heap.set_array_element(
+                        arr_ref,
+                        offset + idx,
+                        ManagedValue::I32(i32::from(hex_alphabet[usize::from(b & 0x0F)])),
+                    )?;
+                    idx += 1;
+                }
+            }
+            Ok(CoreLibOutcome::Returned(None))
+        }
+        ("GetString", [ElementType::GenericInst { .. }, ElementType::I4]) => {
+            let choices = read_span_managed_elements(ctx, require_arg(args, 0)?)?;
+            if choices.is_empty() {
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::ArgumentException,
+                    "Choices cannot be empty.",
+                ));
+            }
+            let length =
+                require_arg(args, 1)?.expect_i32("RandomNumberGenerator.GetString length")?;
+            let Ok(out_len) = usize::try_from(length) else {
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::ArgumentOutOfRangeException,
+                    "Non-negative number required. (Parameter 'length')",
+                ));
+            };
+            let limits = ctx.resource_limits();
+            let max_chars = limits
+                .max_crypto_output_bytes
+                .min(limits.max_temp_alloc_bytes / 2)
+                .min(limits.max_array_elements);
+            let mut units = match try_reserve_temp_vec::<u16>(
+                out_len,
+                max_chars,
+                limits.max_temp_alloc_bytes,
+                "RandomNumberGenerator.GetString",
+            ) {
+                Ok(buf) => buf,
+                Err(outcome) => return Ok(outcome),
+            };
+            let choice_len_i32 = i32::try_from(choices.len()).map_err(|_| {
+                ForgeError::runtime(
+                    541,
+                    "RandomNumberGenerator.GetString choices length exceeds i32::MAX",
+                )
+            })?;
+            for _ in 0..out_len {
+                let idx_i32 = rng_get_int32_range(0, choice_len_i32, ctx.entropy_source())?;
+                let idx = usize::try_from(idx_i32).unwrap_or(0);
+                let ManagedValue::I32(ch) = choices[idx] else {
+                    return Err(ForgeError::runtime(
+                        506,
+                        "RandomNumberGenerator.GetString expected char element",
+                    ));
+                };
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                units.push((ch & 0xFFFF) as u16);
+            }
+            let s = String::from_utf16_lossy(&units);
+            ctx.maybe_gc(&roots)?;
+            let s_ref = ctx.heap.alloc_string(s)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(s_ref))))
         }
         _ => Ok(CoreLibOutcome::NotHandled),
     }
@@ -3017,6 +3203,162 @@ fn read_span_managed_elements(
             509,
             format!("expected ReadOnlySpan<T>, found {other}"),
         )),
+    }
+}
+
+/// Dispatches generic static methods on `System.Security.Cryptography.RandomNumberGenerator`
+/// (`GetItems<T>(ReadOnlySpan<T>, int)`, `GetItems<T>(ReadOnlySpan<T>, Span<T>)`, and
+/// `Shuffle<T>(Span<T>)`) backed strictly by the shared OS CSPRNG entropy source.
+///
+/// # Errors
+///
+/// Returns a [`ForgeError`] if argument conversion, entropy generation, or heap access fails.
+#[allow(clippy::too_many_lines)]
+pub fn dispatch_rng_generic_static(
+    ctx: &mut CoreLibContext<'_>,
+    elem_kind: ArrayElementKind,
+    method_name: &str,
+    sig: &MethodSig,
+    args: &[CoreValue],
+) -> Result<CoreLibOutcome> {
+    let roots = collect_roots(None, args);
+
+    match (method_name, sig.params.as_slice()) {
+        ("Shuffle", [ElementType::GenericInst { .. }]) => {
+            let resolved = match require_arg(args, 0)? {
+                CoreValue::ByRef(t) => ctx.load_byref(t)?,
+                other => other,
+            };
+            let CoreValue::ObjectRef(span_ref) = resolved else {
+                return Ok(CoreLibOutcome::Returned(None));
+            };
+            let (_, is_ro, _, backing, offset, len) = ctx.heap.span_info(span_ref)?;
+            if is_ro {
+                return Err(ForgeError::runtime(
+                    509,
+                    "RandomNumberGenerator.Shuffle<T>(Span<T>) cannot mutate a ReadOnlySpan<T>",
+                ));
+            }
+            if len <= 1 {
+                return Ok(CoreLibOutcome::Returned(None));
+            }
+            let SpanBacking::Array(arr_ref) = backing else {
+                return Ok(CoreLibOutcome::Returned(None));
+            };
+            let len_i32 = i32::try_from(len).map_err(|_| {
+                ForgeError::runtime(
+                    541,
+                    "RandomNumberGenerator.Shuffle span length exceeds i32::MAX",
+                )
+            })?;
+            for i in 0..(len - 1) {
+                let i_i32 = i32::try_from(i).unwrap_or(0);
+                let j_i32 = rng_get_int32_range(i_i32, len_i32, ctx.entropy_source())?;
+                let j = usize::try_from(j_i32).unwrap_or(i);
+                if j != i {
+                    let (_, vi) = ctx.heap.get_array_element(arr_ref, offset + i)?;
+                    let (_, vj) = ctx.heap.get_array_element(arr_ref, offset + j)?;
+                    ctx.heap.set_array_element(arr_ref, offset + i, vj)?;
+                    ctx.heap.set_array_element(arr_ref, offset + j, vi)?;
+                }
+            }
+            Ok(CoreLibOutcome::Returned(None))
+        }
+        ("GetItems", [ElementType::GenericInst { .. }, ElementType::I4]) => {
+            let choices = read_span_managed_elements(ctx, require_arg(args, 0)?)?;
+            if choices.is_empty() {
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::ArgumentException,
+                    "Choices cannot be empty.",
+                ));
+            }
+            let length =
+                require_arg(args, 1)?.expect_i32("RandomNumberGenerator.GetItems length")?;
+            let Ok(out_len) = usize::try_from(length) else {
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::ArgumentOutOfRangeException,
+                    "Non-negative number required. (Parameter 'length')",
+                ));
+            };
+            let limits = ctx.resource_limits();
+            let max_items = limits
+                .max_array_elements
+                .min(limits.max_crypto_output_bytes);
+            let mut result = match try_reserve_temp_vec::<ManagedValue>(
+                out_len,
+                max_items,
+                limits.max_temp_alloc_bytes,
+                "RandomNumberGenerator.GetItems",
+            ) {
+                Ok(buf) => buf,
+                Err(outcome) => return Ok(outcome),
+            };
+            let choice_len_i32 = i32::try_from(choices.len()).map_err(|_| {
+                ForgeError::runtime(
+                    541,
+                    "RandomNumberGenerator.GetItems choices length exceeds i32::MAX",
+                )
+            })?;
+            for _ in 0..out_len {
+                let idx_i32 = rng_get_int32_range(0, choice_len_i32, ctx.entropy_source())?;
+                let idx = usize::try_from(idx_i32).unwrap_or(0);
+                result.push(choices[idx]);
+            }
+            ctx.maybe_gc(&roots)?;
+            let out_arr = ctx.heap.alloc_array_with_elements(elem_kind, result)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(
+                out_arr,
+            ))))
+        }
+        (
+            "GetItems",
+            [
+                ElementType::GenericInst { .. },
+                ElementType::GenericInst { .. },
+            ],
+        ) => {
+            let choices = read_span_managed_elements(ctx, require_arg(args, 0)?)?;
+            if choices.is_empty() {
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::ArgumentException,
+                    "Choices cannot be empty.",
+                ));
+            }
+            let dst_resolved = match require_arg(args, 1)? {
+                CoreValue::ByRef(t) => ctx.load_byref(t)?,
+                other => other,
+            };
+            let CoreValue::ObjectRef(dst_span_ref) = dst_resolved else {
+                return Ok(CoreLibOutcome::Returned(None));
+            };
+            let (_, is_ro, _, backing, offset, dst_len) = ctx.heap.span_info(dst_span_ref)?;
+            if is_ro {
+                return Err(ForgeError::runtime(
+                    509,
+                    "RandomNumberGenerator.GetItems<T>(ReadOnlySpan<T>, Span<T>) cannot write to ReadOnlySpan<T>",
+                ));
+            }
+            if dst_len == 0 {
+                return Ok(CoreLibOutcome::Returned(None));
+            }
+            let SpanBacking::Array(arr_ref) = backing else {
+                return Ok(CoreLibOutcome::Returned(None));
+            };
+            let choice_len_i32 = i32::try_from(choices.len()).map_err(|_| {
+                ForgeError::runtime(
+                    541,
+                    "RandomNumberGenerator.GetItems choices length exceeds i32::MAX",
+                )
+            })?;
+            for i in 0..dst_len {
+                let idx_i32 = rng_get_int32_range(0, choice_len_i32, ctx.entropy_source())?;
+                let idx = usize::try_from(idx_i32).unwrap_or(0);
+                ctx.heap
+                    .set_array_element(arr_ref, offset + i, choices[idx])?;
+            }
+            Ok(CoreLibOutcome::Returned(None))
+        }
+        _ => Ok(CoreLibOutcome::NotHandled),
     }
 }
 

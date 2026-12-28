@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 
 use forge_cts::TypeTable;
-use forge_foundation::{ForgeError, Result};
+use forge_foundation::Result;
 use forge_gc::{GcRef, TypeId};
 use forge_metadata::{ElementType, ExceptionClause, ExceptionClauseKind, Metadata};
 
@@ -105,12 +105,7 @@ pub fn resolve_clauses_in_assemblies(
             ExceptionClauseKind::Finally => ResolvedClauseKind::Finally,
             ExceptionClauseKind::Fault => ResolvedClauseKind::Fault,
             ExceptionClauseKind::Filter { filter_offset } => {
-                return Err(ForgeError::runtime(
-                    535,
-                    format!(
-                        "unsupported ECMA-335 exception filter (`when`) clause at filter_offset=0x{filter_offset:04X}"
-                    ),
-                ));
+                ResolvedClauseKind::Filter { filter_offset }
             }
         };
         resolved.push(ResolvedClause {
@@ -174,26 +169,54 @@ pub struct UnwindPlan {
     pub active_handler: Option<PendingHandler>,
 }
 
-/// Outcome of two-pass exception resolution via [`ExceptionDispatcher::plan_throw`].
+/// Cursor indicating where to resume Pass-1 exception search after an evaluated `Filter`
+/// clause returns `0` (`exception_continue_search`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FilterSearchCursor {
+    /// 0-based index within the `frames` slice passed to [`ExceptionDispatcher::plan_throw_from`].
+    pub view_index: usize,
+    /// Next clause index within `frames[view_index].clauses` to inspect.
+    pub next_clause_index: usize,
+}
+
+/// Pass-1 pause descriptor instructing the runtime to evaluate a `Filter` clause at
+/// `filter_offset` in `filter_frame_index` BEFORE unwinding any `Finally`/`Fault` blocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FilterEvalPlan {
+    /// Managed exception object being propagated (MUST be traced as a precise GC root).
+    pub exception_ref: GcRef,
+    /// Runtime [`TypeId`] of the thrown exception object.
+    pub exception_type: TypeId,
+    /// 0-based frame index in the interpreter's call stack that owns this filter clause.
+    pub filter_frame_index: usize,
+    /// 0-based index within the `frames` slice passed to [`ExceptionDispatcher::plan_throw_from`].
+    pub filter_view_index: usize,
+    /// Index of the `Filter` clause within `frames[filter_view_index].clauses`.
+    pub clause_index: usize,
+    /// Byte offset of the filter block within the method's `CIL` bytecode.
+    pub filter_offset: u32,
+    /// Byte offset of the associated handler block executed if the filter returns non-zero.
+    pub handler_offset: u32,
+    /// Byte length of the associated handler block.
+    pub handler_length: u32,
+}
+
+/// Outcome of two-pass exception resolution via [`ExceptionDispatcher::plan_throw`] or
+/// [`ExceptionDispatcher::plan_throw_from`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ThrowResolution {
     /// Pass 1 matched a `Catch` clause and Pass 2 produced an [`UnwindPlan`].
     Handled(UnwindPlan),
-    /// Pass 1 reached the bottom of the call stack without finding a matching `Catch` clause.
+    /// Pass 1 reached the bottom of the call stack without finding a matching handler.
     Unhandled {
         /// Managed exception object that went unhandled.
         exception_ref: GcRef,
         /// Runtime [`TypeId`] of the unhandled exception object.
         exception_type: TypeId,
     },
-    /// Pass 1 encountered an enclosing user-defined exception filter (`when`) clause, which is
-    /// not yet implemented and must be explicitly rejected rather than silently matched or skipped.
-    UnsupportedFilter {
-        /// 0-based frame index containing the unsupported filter clause.
-        frame_index: usize,
-        /// Byte offset of the filter block within the method's `CIL` bytecode.
-        filter_offset: u32,
-    },
+    /// Pass 1 encountered an enclosing `Filter` (`when`) clause whose filter block MUST be
+    /// evaluated before unwinding any `Finally`/`Fault` handlers (`ECMA-335` I §12.4.2.5).
+    EvaluateFilter(FilterEvalPlan),
 }
 
 /// Ordered queue of `Finally` handlers to execute during a normal `leave` / `leave.s` exit
@@ -250,10 +273,52 @@ impl ExceptionDispatcher {
         exception_ref: GcRef,
         types: &TypeTable,
     ) -> ThrowResolution {
+        Self::plan_throw_from(frames, thrown_type, exception_ref, types, None)
+    }
+
+    /// Executes **Pass 1 (Search)** starting from `resume_from` (or the top frame when `None`),
+    /// pausing whenever an enclosing `Filter` clause must be evaluated prior to Pass-2 unwind,
+    /// or producing a complete Pass-2 [`UnwindPlan`] upon matching a `Catch` clause.
+    pub fn plan_throw_from(
+        frames: &[EhFrameView<'_>],
+        thrown_type: TypeId,
+        exception_ref: GcRef,
+        types: &TypeTable,
+        resume_from: Option<FilterSearchCursor>,
+    ) -> ThrowResolution {
+        if frames.is_empty() {
+            return ThrowResolution::Unhandled {
+                exception_ref,
+                exception_type: thrown_type,
+            };
+        }
+
+        let (start_view, start_clause) = match resume_from {
+            Some(cursor) if cursor.view_index < frames.len() => {
+                (cursor.view_index, cursor.next_clause_index)
+            }
+            Some(_) => {
+                return ThrowResolution::Unhandled {
+                    exception_ref,
+                    exception_type: thrown_type,
+                };
+            }
+            None => (frames.len() - 1, 0),
+        };
+
         // --- Pass 1: Search ---
-        let mut matched: Option<(usize, usize, ResolvedClause)> = None;
-        for (view_idx, frame) in frames.iter().enumerate().rev() {
-            for (clause_idx, &clause) in frame.clauses.iter().enumerate() {
+        for view_idx in (0..=start_view).rev() {
+            let frame = frames[view_idx];
+            let first_clause = if view_idx == start_view {
+                start_clause
+            } else {
+                0
+            };
+            if first_clause >= frame.clauses.len() {
+                continue;
+            }
+            for (offset_idx, &clause) in frame.clauses[first_clause..].iter().enumerate() {
+                let clause_idx = first_clause + offset_idx;
                 if !clause.covers_try(frame.fault_offset) {
                     continue;
                 }
@@ -261,31 +326,50 @@ impl ExceptionDispatcher {
                     ResolvedClauseKind::Catch(catch_type)
                         if types.is_assignable_to(thrown_type, catch_type) =>
                     {
-                        matched = Some((view_idx, clause_idx, clause));
-                        break;
+                        if let Some(plan) = Self::plan_unwind_for_clause(
+                            frames,
+                            exception_ref,
+                            view_idx,
+                            clause_idx,
+                        ) {
+                            return ThrowResolution::Handled(plan);
+                        }
                     }
                     ResolvedClauseKind::Filter { filter_offset } => {
-                        return ThrowResolution::UnsupportedFilter {
-                            frame_index: frame.frame_index,
+                        return ThrowResolution::EvaluateFilter(FilterEvalPlan {
+                            exception_ref,
+                            exception_type: thrown_type,
+                            filter_frame_index: frame.frame_index,
+                            filter_view_index: view_idx,
+                            clause_index: clause_idx,
                             filter_offset,
-                        };
+                            handler_offset: clause.handler_offset,
+                            handler_length: clause.handler_length,
+                        });
                     }
                     _ => {}
                 }
             }
-            if matched.is_some() {
-                break;
-            }
         }
 
-        let Some((catch_view_idx, catch_clause_idx, catch_clause)) = matched else {
-            return ThrowResolution::Unhandled {
-                exception_ref,
-                exception_type: thrown_type,
-            };
-        };
+        ThrowResolution::Unhandled {
+            exception_ref,
+            exception_type: thrown_type,
+        }
+    }
 
-        // --- Pass 2: Unwind & Finally/Fault Queue ---
+    /// Executes **Pass 2 (Unwind & Finally/Fault Queue)** once Pass 1 has selected a handler
+    /// clause (`Catch` or accepted `Filter`) at `(catch_view_idx, catch_clause_idx)` within
+    /// `frames`.
+    pub fn plan_unwind_for_clause(
+        frames: &[EhFrameView<'_>],
+        exception_ref: GcRef,
+        catch_view_idx: usize,
+        catch_clause_idx: usize,
+    ) -> Option<UnwindPlan> {
+        let catch_frame = *frames.get(catch_view_idx)?;
+        let catch_clause = *catch_frame.clauses.get(catch_clause_idx)?;
+
         let mut pending_handlers = VecDeque::new();
         for (view_idx, frame) in frames.iter().enumerate().rev() {
             if view_idx < catch_view_idx {
@@ -313,9 +397,9 @@ impl ExceptionDispatcher {
             }
         }
 
-        ThrowResolution::Handled(UnwindPlan {
+        Some(UnwindPlan {
             exception_ref,
-            catch_frame_index: frames[catch_view_idx].frame_index,
+            catch_frame_index: catch_frame.frame_index,
             catch_handler_offset: catch_clause.handler_offset,
             catch_handler_length: catch_clause.handler_length,
             pending_handlers,

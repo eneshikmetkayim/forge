@@ -686,8 +686,22 @@ impl TypeId {
     pub const AES_GCM: Self = Self(337);
     /// Built-in runtime type identifier for `System.Security.Cryptography.KeySizes`.
     pub const KEY_SIZES: Self = Self(338);
+    /// Built-in runtime type identifier for `System.Threading.Lock`.
+    pub const THREADING_LOCK: Self = Self(339);
+    /// Built-in runtime type identifier for `System.Threading.Lock+Scope`.
+    pub const THREADING_LOCK_SCOPE: Self = Self(340);
+    /// Built-in runtime type identifier for `System.Threading.ReaderWriterLockSlim`.
+    pub const READER_WRITER_LOCK_SLIM: Self = Self(341);
+    /// Built-in runtime type identifier for `System.Threading.LockRecursionPolicy`.
+    pub const LOCK_RECURSION_POLICY: Self = Self(342);
+    /// Built-in runtime type identifier for `System.Threading.LockRecursionException`.
+    pub const LOCK_RECURSION_EXCEPTION: Self = Self(343);
+    /// Built-in runtime type identifier for `System.Threading.CountdownEvent`.
+    pub const COUNTDOWN_EVENT: Self = Self(344);
+    /// Built-in runtime type identifier for `System.Security.Cryptography.ChaCha20Poly1305`.
+    pub const CHACHA20_POLY1305: Self = Self(345);
     /// First runtime type identifier allocated for user-defined assembly `TypeDef` rows.
-    pub const FIRST_USER_TYPE_ID: u32 = 339;
+    pub const FIRST_USER_TYPE_ID: u32 = 346;
 
     /// Constructs a [`TypeId`] from a raw non-zero numeric identifier.
     pub const fn from_raw(raw: u32) -> Self {
@@ -2754,6 +2768,50 @@ pub enum HeapObject {
         /// Step between valid sizes.
         skip_size: i32,
     },
+    /// Managed `System.Security.Cryptography.ChaCha20Poly1305` RFC 8439 AEAD cipher instance.
+    ChaCha20Poly1305 {
+        /// Raw 256-bit (32-byte) `ChaCha20` key (zeroized on `Dispose()`).
+        key: [u8; 32],
+        /// Whether `Dispose()` has been called.
+        disposed: bool,
+    },
+    /// Managed `System.Threading.Lock` (C# 13 / .NET 9–10) reentrant mutual-exclusion lock.
+    ThreadingLock {
+        /// Raw `ManagedThreadId` currently owning this lock (`None` when unlocked).
+        owner_thread: Option<u64>,
+        /// Reentrant recursion depth held by `owner_thread` (`0` when unlocked).
+        recursion_count: u32,
+    },
+    /// Managed `System.Threading.Lock+Scope` ref-struct RAII guard returned by `Lock.EnterScope()`.
+    ThreadingLockScope {
+        /// Underlying `System.Threading.Lock` handle (`None` when default-initialized or disposed).
+        lock_ref: Option<GcRef>,
+    },
+    /// Managed `System.Threading.ReaderWriterLockSlim` supporting concurrent readers,
+    /// exclusive writers, upgradeable read-to-write promotion, and optional recursion.
+    ReaderWriterLockSlim {
+        /// `0` = `LockRecursionPolicy.NoRecursion`, `1` = `LockRecursionPolicy.SupportsRecursion`.
+        recursion_policy: i32,
+        /// Active read-lock holders as `(raw_thread_id, recursion_count)` pairs.
+        read_holders: Vec<(u64, u32)>,
+        /// Active upgradeable-read holder as `(raw_thread_id, recursion_count)`.
+        upgradeable_holder: Option<(u64, u32)>,
+        /// Active exclusive write-lock holder as `(raw_thread_id, recursion_count)`.
+        write_holder: Option<(u64, u32)>,
+        /// Number of threads currently waiting to enter write mode.
+        waiting_write_count: u32,
+        /// Whether `Dispose()` has been called.
+        disposed: bool,
+    },
+    /// Managed `System.Threading.CountdownEvent` multi-threaded fan-out/fan-in barrier.
+    CountdownEvent {
+        /// Initial count configured at construction or via `Reset(int)`.
+        initial_count: i32,
+        /// Remaining count before the event becomes signaled (`0` = signaled).
+        current_count: i32,
+        /// Whether `Dispose()` has been called.
+        disposed: bool,
+    },
     /// Managed `System.Security.Cryptography.RandomNumberGenerator` instance.
     RandomNumberGenerator {
         /// Whether `Dispose()` has been called.
@@ -3690,6 +3748,11 @@ impl HeapObject {
             Self::HmacSha512 { .. } => TypeId::HMAC_SHA512,
             Self::AesGcm { .. } => TypeId::AES_GCM,
             Self::KeySizes { .. } => TypeId::KEY_SIZES,
+            Self::ChaCha20Poly1305 { .. } => TypeId::CHACHA20_POLY1305,
+            Self::ThreadingLock { .. } => TypeId::THREADING_LOCK,
+            Self::ThreadingLockScope { .. } => TypeId::THREADING_LOCK_SCOPE,
+            Self::ReaderWriterLockSlim { .. } => TypeId::READER_WRITER_LOCK_SLIM,
+            Self::CountdownEvent { .. } => TypeId::COUNTDOWN_EVENT,
             Self::RandomNumberGenerator { .. } => TypeId::RANDOM_NUMBER_GENERATOR,
             Self::Random { .. } => TypeId::RANDOM,
             Self::CompressionStream { kind, .. } => match kind {
@@ -3856,6 +3919,10 @@ impl HeapObject {
             | Self::HmacSha512 { key, .. } => key.len(),
             Self::AesGcm { round_keys, .. } => {
                 round_keys.len().saturating_mul(4).saturating_add(16)
+            }
+            Self::ChaCha20Poly1305 { .. } => 32,
+            Self::ReaderWriterLockSlim { read_holders, .. } => {
+                read_holders.len().saturating_mul(size_of::<(u64, u32)>())
             }
             Self::ZipArchive { entries, .. } => entries.len().saturating_mul(size_of::<GcRef>()),
             Self::ZipArchiveEntry {
