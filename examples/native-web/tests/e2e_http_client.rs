@@ -29,8 +29,8 @@ use forge_foundation::Result as ForgeResult;
 use forge_hosting::ShutdownToken;
 use forge_http::{
     ERR_HTTP_CLIENT_INVALID_URL, ERR_HTTP_CLIENT_RESPONSE_TOO_LARGE, ERR_HTTP_CLIENT_TIMEOUT,
-    ERR_HTTP_INVALID_HEADER, ForgeHttpClient, HttpClientConfig, HttpResponse, REQUEST_ID_HEADER,
-    StatusCode,
+    ERR_HTTP_INVALID_HEADER, ERR_HTTP_TLS_NOT_CONFIGURED, ForgeHttpClient, HttpClientConfig,
+    HttpResponse, REQUEST_ID_HEADER, StatusCode,
 };
 use forge_security::SecretBytes;
 use forge_web::{
@@ -304,11 +304,18 @@ async fn p20b_forge_http_client_loopback_end_to_end() -> Result<(), Box<dyn Erro
         Err(ref e) if e.code() == ERR_HTTP_CLIENT_TIMEOUT
     ));
 
-    // 7. Pre-flight security validation rejects non-HTTP schemes and CRLF injection with zero network I/O.
-    let bad_scheme = client.get("https://127.0.0.1:443/nope").send().await;
+    // 7. Pre-flight security validation rejects unsupported schemes, fails closed on
+    //    https:// without a TlsConnector, and blocks CRLF injection with zero network I/O.
+    let bad_scheme = client.get("ftp://127.0.0.1:21/nope").send().await;
     assert!(matches!(
         bad_scheme,
         Err(ref e) if e.code() == ERR_HTTP_CLIENT_INVALID_URL
+    ));
+
+    let unconfigured_tls = client.get("https://127.0.0.1:443/nope").send().await;
+    assert!(matches!(
+        unconfigured_tls,
+        Err(ref e) if e.code() == ERR_HTTP_TLS_NOT_CONFIGURED
     ));
 
     let crlf_header = client
