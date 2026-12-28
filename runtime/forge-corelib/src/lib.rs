@@ -68,6 +68,7 @@ mod json;
 mod list;
 mod math;
 mod memory;
+mod metrics;
 mod modern_collections;
 mod monitor;
 mod net;
@@ -84,6 +85,7 @@ mod string;
 mod string_builder;
 mod string_comparer;
 mod task;
+mod time_provider;
 mod uri;
 mod websocket;
 mod xml;
@@ -146,7 +148,11 @@ pub use enumerable::{
 };
 pub use float::{format_f32_invariant, format_f64_invariant};
 pub use guid::format_guid;
-pub use http::{dispatch_http_client_instance, dispatch_http_content_instance};
+pub use http::{
+    dispatch_http_client_get_from_json_async, dispatch_http_client_instance,
+    dispatch_http_client_post_as_json_async, dispatch_http_content_instance,
+    dispatch_http_content_read_from_json_async, dispatch_json_content_create,
+};
 pub use immutable::{
     dispatch_immutable_array_builder_instance, dispatch_immutable_array_instance,
     dispatch_immutable_array_static_generic, dispatch_immutable_dict_builder_instance,
@@ -168,6 +174,10 @@ pub use memory::{
     dispatch_array_pool_instance, dispatch_array_segment_instance, dispatch_array_segment_newobj,
     dispatch_array_segment_static, dispatch_memory_instance, dispatch_memory_newobj,
     dispatch_memory_static,
+};
+pub use metrics::{
+    dispatch_instrument_instance, dispatch_meter_listener_set_callback,
+    element_type_to_metric_value_kind,
 };
 pub use modern_collections::{
     FrozenSetBulkOp, apply_frozen_set_bulk_op, dispatch_frozen_dict_method,
@@ -219,6 +229,10 @@ pub use task::{
     dispatch_builder_of_t_instance, dispatch_builder_of_t_static, dispatch_task_awaiter_instance,
     dispatch_task_generic_static, dispatch_task_of_t_instance, dispatch_value_task_of_t_ctor,
     inspect_cancellation_token,
+};
+pub use time_provider::{
+    TIME_PROVIDER_TICKS_PER_SECOND, alloc_current_utc_datetime_offset, alloc_elapsed_timespan,
+    compute_elapsed_ticks, default_get_timestamp, default_timestamp_frequency,
 };
 pub use uri::{ParsedUri, escape_data_string, parse_uri, unescape_data_string};
 pub use websocket::{
@@ -911,6 +925,14 @@ pub fn dispatch_newobj(
         },
         ("System.Text", "StringBuilder") => string_builder::dispatch_ctor(ctx, sig, args),
         ("System.Net.Http", "HttpClient") => http::dispatch_http_client_ctor(ctx, sig, args),
+        ("System.Net.Http", "StringContent") => http::dispatch_string_content_ctor(ctx, sig, args),
+        ("System.Net.Http.Headers", "MediaTypeHeaderValue") => {
+            http::dispatch_media_type_header_value_ctor(ctx, sig, args)
+        }
+        ("System.Diagnostics.Metrics", "Meter") => metrics::dispatch_meter_newobj(ctx, sig, args),
+        ("System.Diagnostics.Metrics", "MeterListener") => {
+            metrics::dispatch_meter_listener_newobj(ctx, sig)
+        }
         ("System", "Decimal") => decimal::dispatch_ctor(ctx, sig, args),
         ("System", "Index") => index_range::dispatch_index_newobj(ctx, sig, args),
         ("System", "Range") => index_range::dispatch_range_newobj(ctx, sig, args),
@@ -1118,6 +1140,21 @@ pub fn dispatch_instance_method(
         ("System.Net.Http", "HttpResponseMessage") => {
             http::dispatch_http_response_instance(ctx, method_name, sig, receiver)
         }
+        ("System.Net.Http.Headers", "HttpContentHeaders") => {
+            http::dispatch_http_content_headers_instance(ctx, method_name, sig, receiver, args)
+        }
+        ("System.Net.Http.Headers", "MediaTypeHeaderValue") => {
+            http::dispatch_media_type_header_value_instance(ctx, method_name, sig, receiver, args)
+        }
+        ("System.Diagnostics.Metrics", "Meter") => {
+            metrics::dispatch_meter_instance(ctx, method_name, sig, receiver)
+        }
+        ("System.Diagnostics.Metrics", "Instrument") => {
+            dispatch_instrument_instance(ctx, method_name, sig, receiver)
+        }
+        ("System.Diagnostics.Metrics", "MeterListener") => {
+            metrics::dispatch_meter_listener_instance(ctx, method_name, sig, receiver, args)
+        }
         ("System.Net.Http", "HttpMessageInvoker")
             if method_name == "Dispose" && sig.params.is_empty() =>
         {
@@ -1189,6 +1226,7 @@ pub fn dispatch_instance_method(
                             | forge_gc::HeapObject::JsonObjectEnumerator { .. }
                             | forge_gc::HeapObject::HttpClient { .. }
                             | forge_gc::HeapObject::HttpResponseMessage { .. }
+                            | forge_gc::HeapObject::HttpContent { .. }
                             | forge_gc::HeapObject::Instance {
                                 type_id: TypeId::HTTP_CONTENT,
                                 ..
@@ -1576,6 +1614,9 @@ pub fn dispatch_static_method(
         }
         ("System.Diagnostics", "ActivitySpanId") => {
             diagnostics::dispatch_activity_span_id_static(ctx, method_name, sig, args)
+        }
+        ("System.Net.Http.Headers", "MediaTypeHeaderValue") => {
+            http::dispatch_media_type_header_value_static(ctx, method_name, sig, args)
         }
         ("System.Text.RegularExpressions", "Regex") => {
             regex::dispatch_regex_static(ctx, method_name, sig, args)

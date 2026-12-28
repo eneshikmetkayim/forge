@@ -268,6 +268,123 @@ impl ActivityDispatchTask {
     }
 }
 
+/// Synchronous callback pipeline for `System.Diagnostics.Metrics` (`Meter`, `Instrument`,
+/// `MeterListener`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MetricsDispatchTask {
+    /// Invoking `MeterListener.InstrumentPublished(instrument, listener)` for each
+    /// `(instrument_ref, listener_ref)` pair, optionally pushing `return_instrument` when done.
+    Publish {
+        /// Ordered `(instrument_ref, listener_ref)` pairs to notify.
+        pairs: Vec<(GcRef, GcRef)>,
+        /// Next pair index.
+        index: usize,
+        /// Optional instrument handle to push onto the caller stack upon completion.
+        return_instrument: Option<GcRef>,
+    },
+    /// Invoking `MeasurementCallback<T>(instrument, measurement, tags_span, state)` for each
+    /// subscribed `(delegate_ref, optional_state_ref)` pair.
+    Record {
+        /// Instrument handle being recorded.
+        instrument_ref: GcRef,
+        /// Numeric measurement value passed directly to `MeasurementCallback<T>`.
+        measurement: Value,
+        /// `ReadOnlySpan<KeyValuePair<string, object?>>` handle for tags.
+        tags_span_ref: GcRef,
+        /// Snapshot of `(callback_delegate_ref, optional_state_ref)` entries.
+        callbacks: Vec<(GcRef, Option<GcRef>)>,
+        /// Next callback index.
+        index: usize,
+    },
+    /// Invoking `MeterListener.MeasurementsCompleted(instrument, state)` on disposal.
+    Completed {
+        /// Snapshot of `(delegate_ref, instrument_ref, optional_state_ref)` entries.
+        items: Vec<(GcRef, GcRef, Option<GcRef>)>,
+        /// Next entry index.
+        index: usize,
+    },
+}
+
+impl MetricsDispatchTask {
+    /// Appends all live [`GcRef`] handles owned by this task to `out`.
+    pub fn collect_roots(&self, out: &mut Vec<GcRef>) {
+        match self {
+            Self::Publish {
+                pairs,
+                return_instrument,
+                ..
+            } => {
+                for (inst, listener) in pairs {
+                    out.push(*inst);
+                    out.push(*listener);
+                }
+                if let Some(inst) = return_instrument {
+                    out.push(*inst);
+                }
+            }
+            Self::Record {
+                instrument_ref,
+                measurement,
+                tags_span_ref,
+                callbacks,
+                ..
+            } => {
+                out.push(*instrument_ref);
+                if let Value::ObjectRef(r) = measurement {
+                    out.push(*r);
+                }
+                out.push(*tags_span_ref);
+                for (cb, state) in callbacks {
+                    out.push(*cb);
+                    if let Some(s) = state {
+                        out.push(*s);
+                    }
+                }
+            }
+            Self::Completed { items, .. } => {
+                for (cb, inst, state) in items {
+                    out.push(*cb);
+                    out.push(*inst);
+                    if let Some(s) = state {
+                        out.push(*s);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Continuation state for `System.TimeProvider` helper methods that invoke virtual overrides
+/// on managed subclasses (e.g., `FakeTimeProvider`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimeProviderTask {
+    /// Resumes `GetElapsedTime(long startingTimestamp)` after virtual `GetTimestamp()` returns.
+    ElapsedAfterTimestamp {
+        /// Target `TimeProvider` subclass handle (GC-traced).
+        receiver: GcRef,
+        /// Starting timestamp captured by caller.
+        starting_timestamp: i64,
+    },
+    /// Resumes `GetElapsedTime(long, long)` after virtual `get_TimestampFrequency()` returns.
+    ElapsedAfterFrequency {
+        /// Starting timestamp.
+        starting_timestamp: i64,
+        /// Ending timestamp.
+        ending_timestamp: i64,
+    },
+    /// Resumes `GetLocalNow()` after virtual `GetUtcNow()` returns a `DateTimeOffset`.
+    LocalNowAfterUtc,
+}
+
+impl TimeProviderTask {
+    /// Appends all live [`GcRef`] handles owned by this task to `out`.
+    pub fn collect_roots(&self, out: &mut Vec<GcRef>) {
+        if let Self::ElapsedAfterTimestamp { receiver, .. } = self {
+            out.push(*receiver);
+        }
+    }
+}
+
 /// Action executed by the interpreter when a [`CallFrame`] returns.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FrameCompletion {
@@ -321,6 +438,10 @@ pub enum FrameCompletion {
     },
     /// Resume an `ActivitySource.StartActivity` or `Activity.Stop`/`Dispose` listener callback pipeline.
     ActivityDispatch(Box<ActivityDispatchTask>),
+    /// Resume a `System.Diagnostics.Metrics` callback dispatch pipeline.
+    MetricsDispatch(Box<MetricsDispatchTask>),
+    /// Resume a `System.TimeProvider` helper (`GetElapsedTime` / `GetLocalNow`) after virtual dispatch.
+    TimeProvider(TimeProviderTask),
 }
 
 /// Active activation record for a single managed method invocation.
@@ -551,6 +672,8 @@ impl CallFrame {
                 out.push(*instance_ref);
             }
             FrameCompletion::ActivityDispatch(task) => task.collect_roots(out),
+            FrameCompletion::MetricsDispatch(task) => task.collect_roots(out),
+            FrameCompletion::TimeProvider(task) => task.collect_roots(out),
             _ => {}
         }
     }

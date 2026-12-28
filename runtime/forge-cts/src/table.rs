@@ -1974,6 +1974,8 @@ impl TypeTable {
             TypeId::HTTP_CLIENT
             | TypeId::HTTP_RESPONSE_MESSAGE
             | TypeId::HTTP_CONTENT
+            | TypeId::JSON_CONTENT
+            | TypeId::STRING_CONTENT
             | TypeId::STREAM
             | TypeId::MEMORY_STREAM
             | TypeId::FILE_STREAM
@@ -2006,6 +2008,8 @@ impl TypeTable {
             | TypeId::ACTIVITY_SOURCE
             | TypeId::ACTIVITY
             | TypeId::ACTIVITY_LISTENER
+            | TypeId::METER
+            | TypeId::METER_LISTENER
             | TypeId::WEB_SOCKET
             | TypeId::CLIENT_WEB_SOCKET => target_def == TypeId::IDISPOSABLE,
             TypeId::JSON_ARRAY_ENUMERATOR | TypeId::JSON_OBJECT_ENUMERATOR => matches!(
@@ -5028,6 +5032,126 @@ impl TypeTable {
                 Some(TypeId::OBJECT),
                 FieldLayout::new(),
             ),
+            make_builtin(
+                TypeId::METER,
+                "System.Diagnostics.Metrics",
+                "Meter",
+                0x0000_0001,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::INSTRUMENT,
+                "System.Diagnostics.Metrics",
+                "Instrument",
+                0x0000_0081,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::INSTRUMENT_OF_T,
+                "System.Diagnostics.Metrics",
+                "Instrument`1",
+                0x0000_0081,
+                Some(TypeId::INSTRUMENT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::COUNTER_OF_T,
+                "System.Diagnostics.Metrics",
+                "Counter`1",
+                0x0000_0101,
+                Some(TypeId::INSTRUMENT_OF_T),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::UP_DOWN_COUNTER_OF_T,
+                "System.Diagnostics.Metrics",
+                "UpDownCounter`1",
+                0x0000_0101,
+                Some(TypeId::INSTRUMENT_OF_T),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::HISTOGRAM_OF_T,
+                "System.Diagnostics.Metrics",
+                "Histogram`1",
+                0x0000_0101,
+                Some(TypeId::INSTRUMENT_OF_T),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::METER_LISTENER,
+                "System.Diagnostics.Metrics",
+                "MeterListener",
+                0x0000_0101,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::MEASUREMENT_CALLBACK,
+                "System.Diagnostics.Metrics",
+                "MeasurementCallback`1",
+                0x0000_0101,
+                Some(TypeId::MULTICAST_DELEGATE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::TIME_PROVIDER,
+                "System",
+                "TimeProvider",
+                0x0000_0081,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::HTTP_CLIENT_JSON_EXTENSIONS,
+                "System.Net.Http.Json",
+                "HttpClientJsonExtensions",
+                0x0000_0181,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::HTTP_CONTENT_JSON_EXTENSIONS,
+                "System.Net.Http.Json",
+                "HttpContentJsonExtensions",
+                0x0000_0181,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::JSON_CONTENT,
+                "System.Net.Http.Json",
+                "JsonContent",
+                0x0000_0101,
+                Some(TypeId::HTTP_CONTENT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::HTTP_CONTENT_HEADERS,
+                "System.Net.Http.Headers",
+                "HttpContentHeaders",
+                0x0000_0101,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::MEDIA_TYPE_HEADER_VALUE,
+                "System.Net.Http.Headers",
+                "MediaTypeHeaderValue",
+                0x0000_0001,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::STRING_CONTENT,
+                "System.Net.Http",
+                "StringContent",
+                0x0000_0001,
+                Some(TypeId::HTTP_CONTENT),
+                FieldLayout::new(),
+            ),
         ];
 
         for mut desc in builtins {
@@ -5480,6 +5604,29 @@ fn builtin_type_id_by_name(namespace: &str, name: &str) -> Option<TypeId> {
             Some(TypeId::BLOCKING_COLLECTION)
         }
         ("System.Text", "CompositeFormat") => Some(TypeId::COMPOSITE_FORMAT),
+        ("System.Diagnostics.Metrics", "Meter") => Some(TypeId::METER),
+        ("System.Diagnostics.Metrics", "Instrument") => Some(TypeId::INSTRUMENT),
+        ("System.Diagnostics.Metrics", "Instrument`1") => Some(TypeId::INSTRUMENT_OF_T),
+        ("System.Diagnostics.Metrics", "Counter`1") => Some(TypeId::COUNTER_OF_T),
+        ("System.Diagnostics.Metrics", "UpDownCounter`1") => Some(TypeId::UP_DOWN_COUNTER_OF_T),
+        ("System.Diagnostics.Metrics", "Histogram`1") => Some(TypeId::HISTOGRAM_OF_T),
+        ("System.Diagnostics.Metrics", "MeterListener") => Some(TypeId::METER_LISTENER),
+        ("System.Diagnostics.Metrics", "MeasurementCallback`1") => {
+            Some(TypeId::MEASUREMENT_CALLBACK)
+        }
+        ("System", "TimeProvider") => Some(TypeId::TIME_PROVIDER),
+        ("System.Net.Http.Json", "HttpClientJsonExtensions") => {
+            Some(TypeId::HTTP_CLIENT_JSON_EXTENSIONS)
+        }
+        ("System.Net.Http.Json", "HttpContentJsonExtensions") => {
+            Some(TypeId::HTTP_CONTENT_JSON_EXTENSIONS)
+        }
+        ("System.Net.Http.Json", "JsonContent") => Some(TypeId::JSON_CONTENT),
+        ("System.Net.Http.Headers", "HttpContentHeaders") => Some(TypeId::HTTP_CONTENT_HEADERS),
+        ("System.Net.Http.Headers", "MediaTypeHeaderValue") => {
+            Some(TypeId::MEDIA_TYPE_HEADER_VALUE)
+        }
+        ("System.Net.Http", "StringContent") => Some(TypeId::STRING_CONTENT),
         _ => None,
     }
 }
