@@ -173,6 +173,34 @@ fn fluent_gallery_smoke_test_exits_zero_and_verifies_phase_9c_mica_animation_and
         stdout.contains("p26b_uia_roles_ok=true"),
         "stdout:\n{stdout}"
     );
+    assert!(
+        stdout.contains("FORGE Phase 32A Workspace & Editor Smoke Test: PASS"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("p32a_page_selected=workspace"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("p32a_editor_replace_undo_ok=true"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("p32a_toast_pinned_survived=true"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("p32a_palette_executed=ws.lang.json"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("p32a_all_themes_ok=true"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("p32a_uia_roles_ok=true"),
+        "stdout:\n{stdout}"
+    );
     let (initial_w, initial_h) = parse_dimensions(&stdout, "initial_frame")?;
     let (resized_w, resized_h) = parse_dimensions(&stdout, "resized_client")?;
     // The smoke test starts at 960x620 and requests a resize to 1040x740.

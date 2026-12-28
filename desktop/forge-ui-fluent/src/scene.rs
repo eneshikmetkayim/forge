@@ -22,6 +22,7 @@ use crate::scene_settings::{
     BreadcrumbBarMetrics, NumberBoxMetrics, SettingsExpanderMetrics, SliderMetrics,
     SplitPaneMetrics, SplitPaneNodes,
 };
+use crate::scene_workspace::{CodeEditorMetrics, CommandPaletteMetrics, ToastStackMetrics};
 use crate::theme::{FluentCornerRadius, FluentSpacing, FluentTheme, TextStyle};
 use crate::widget::{BadgeTone, ButtonVariant, ButtonVisualState, VirtualItemProvider, Widget};
 
@@ -289,6 +290,12 @@ pub struct BuiltScene {
     pub color_pickers: Vec<ColorPickerMetrics>,
     /// Vector data charts compiled in this frame (paint order).
     pub data_charts: Vec<DataChartMetrics>,
+    /// Command palettes compiled in this frame (paint order).
+    pub command_palettes: Vec<CommandPaletteMetrics>,
+    /// Phase 32A toast notification stacks compiled in this frame (paint order).
+    pub toast_stacks: Vec<ToastStackMetrics>,
+    /// Virtualized syntax-highlighted code editors compiled in this frame (paint order).
+    pub code_editors: Vec<CodeEditorMetrics>,
     key_to_node: HashMap<String, NodeId>,
     node_to_key: HashMap<NodeId, String>,
     extra_rects: HashMap<NodeId, Rect>,
@@ -445,6 +452,29 @@ impl BuiltScene {
     pub fn data_chart_by_key(&self, key: &str) -> Option<&DataChartMetrics> {
         self.data_charts.iter().find(|dc| dc.key == key)
     }
+
+    /// Looks up compiled [`CommandPaletteMetrics`] by `key`.
+    pub fn command_palette_by_key(&self, key: &str) -> Option<&CommandPaletteMetrics> {
+        self.command_palettes.iter().find(|cp| cp.key == key)
+    }
+
+    /// Looks up compiled [`ToastStackMetrics`] by `key`.
+    pub fn toast_stack_by_key(&self, key: &str) -> Option<&ToastStackMetrics> {
+        self.toast_stacks.iter().find(|ts| ts.key == key)
+    }
+
+    /// Looks up compiled [`CodeEditorMetrics`] by `key`.
+    pub fn code_editor_by_key(&self, key: &str) -> Option<&CodeEditorMetrics> {
+        self.code_editors.iter().find(|ce| ce.key == key)
+    }
+
+    /// Finds the topmost [`CodeEditorMetrics`] containing `point`, if any.
+    pub fn code_editor_at(&self, point: Point) -> Option<&CodeEditorMetrics> {
+        self.code_editors
+            .iter()
+            .rev()
+            .find(|ce| ce.rect.contains(point))
+    }
 }
 
 /// Compiles `root_widget` into a [`BuiltScene`] for the given `viewport`, `theme`,
@@ -509,6 +539,9 @@ pub fn build_scene(
         auto_suggest_boxes: Vec::new(),
         color_pickers: Vec::new(),
         data_charts: Vec::new(),
+        command_palettes: Vec::new(),
+        toast_stacks: Vec::new(),
+        code_editors: Vec::new(),
         pending_help_text: Vec::new(),
         a11y_nodes: Vec::new(),
     };
@@ -570,6 +603,9 @@ pub fn build_scene(
     let auto_suggest_boxes = emitter.auto_suggest_boxes;
     let color_pickers = emitter.color_pickers;
     let data_charts = emitter.data_charts;
+    let command_palettes = emitter.command_palettes;
+    let toast_stacks = emitter.toast_stacks;
+    let code_editors = emitter.code_editors;
     let extra_rects = emitter.extra_rects;
 
     BuiltScene {
@@ -596,6 +632,9 @@ pub fn build_scene(
         auto_suggest_boxes,
         color_pickers,
         data_charts,
+        command_palettes,
+        toast_stacks,
+        code_editors,
         key_to_node,
         node_to_key,
         extra_rects,
@@ -1161,6 +1200,19 @@ impl<'a> LowerContext<'a> {
                 Self::data_chart_layout_style(chart, *width, *height),
                 key.as_deref(),
             ),
+            Widget::CommandPalette { key, .. } => {
+                (Self::command_palette_layout_style(), key.as_deref())
+            }
+            Widget::ToastStack { key, .. } => (Self::toast_stack_layout_style(), key.as_deref()),
+            Widget::CodeEditor {
+                state,
+                width,
+                height,
+                key,
+            } => (
+                Self::code_editor_layout_style(state, *width, *height),
+                key.as_deref(),
+            ),
             Widget::Spacer { width, height } => (
                 LayoutStyle::spacer()
                     .with_width(*width)
@@ -1292,6 +1344,9 @@ pub(crate) struct EmitContext<'a> {
     pub(crate) auto_suggest_boxes: Vec<AutoSuggestBoxMetrics>,
     pub(crate) color_pickers: Vec<ColorPickerMetrics>,
     pub(crate) data_charts: Vec<DataChartMetrics>,
+    pub(crate) command_palettes: Vec<CommandPaletteMetrics>,
+    pub(crate) toast_stacks: Vec<ToastStackMetrics>,
+    pub(crate) code_editors: Vec<CodeEditorMetrics>,
     pub(crate) pending_help_text: Vec<(String, String)>,
     pub(crate) a11y_nodes: Vec<AccessibleNode>,
 }
@@ -1586,6 +1641,15 @@ impl EmitContext<'_> {
             }
             Widget::DataChart { chart, key, .. } => {
                 self.emit_data_chart(node_id, rect, chart, key.as_deref())
+            }
+            Widget::CommandPalette { state, key } => {
+                self.emit_command_palette(node_id, rect, state, key.as_deref())
+            }
+            Widget::ToastStack { state, key } => {
+                self.emit_toast_stack(node_id, rect, state, key.as_deref())
+            }
+            Widget::CodeEditor { state, key, .. } => {
+                self.emit_code_editor(node_id, rect, state, key.as_deref())
             }
             Widget::Spacer { .. } => Vec::new(),
         }
