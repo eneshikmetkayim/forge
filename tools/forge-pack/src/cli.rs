@@ -11,11 +11,18 @@ use crate::bundle::{
     PortableBundleSpec, StageReleaseSpec, create_portable_bundle, extract_portable_bundle,
     stage_release_bundle, verify_portable_bundle, verify_staged_bundle,
 };
+use crate::diff::{diff_staged_bundles, format_bundle_diff_human, format_bundle_diff_json};
 use crate::manifest::{
     DEFAULT_MIN_WINDOWS_11_VERSION, MsixManifestSpec, generate_appx_manifest,
     validate_appx_manifest,
 };
-use crate::sbom::{DEFAULT_DETERMINISTIC_TIMESTAMP, SbomOptions, generate_spdx_sbom_json};
+use crate::provenance::{
+    DEFAULT_BUILDER_ID, DEFAULT_REPO_URI, ProvenanceRequest, generate_slsa_provenance_json,
+    verify_slsa_provenance,
+};
+use crate::sbom::{
+    DEFAULT_DETERMINISTIC_TIMESTAMP, POLYFORM_SPDX_ID, SbomOptions, generate_spdx_sbom_json,
+};
 use crate::{ERR_PACK_INVALID_ARGUMENT, ERR_PACK_IO};
 
 /// Parsed arguments for `forge-pack bundle`.
@@ -130,6 +137,40 @@ pub struct StageArgs {
     pub json: bool,
 }
 
+/// Parsed arguments for `forge-pack provenance`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProvenanceArgs {
+    /// Staged bundle directory to attest or verify.
+    pub dir: PathBuf,
+    /// Optional output path for generated SLSA Provenance v1.0 JSON (prints to stdout when omitted).
+    pub output: Option<PathBuf>,
+    /// Git commit SHA (required when generating provenance, ignored during `--verify`).
+    pub commit: Option<String>,
+    /// Optional path to an existing SLSA Provenance v1.0 JSON file to verify against `dir`.
+    pub verify: Option<PathBuf>,
+    /// Canonical repository URI (defaults to FORGE repository).
+    pub repo_uri: String,
+    /// SLSA builder identifier URI.
+    pub builder_id: String,
+    /// Rust compiler version string.
+    pub rustc_version: String,
+    /// SPDX license identifier (defaults to `PolyForm-Noncommercial-1.0.0`).
+    pub license_spdx: String,
+    /// Emit machine-readable JSON output.
+    pub json: bool,
+}
+
+/// Parsed arguments for `forge-pack diff`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffArgs {
+    /// Baseline staged bundle directory.
+    pub before: PathBuf,
+    /// Target staged bundle directory.
+    pub after: PathBuf,
+    /// Emit machine-readable JSON output.
+    pub json: bool,
+}
+
 /// Parsed `forge-pack` CLI command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliCommand {
@@ -149,6 +190,10 @@ pub enum CliCommand {
     Manifest(ManifestArgs),
     /// Generate a deterministic SPDX 2.3 JSON SBOM from `Cargo.lock` and workspace notices.
     Sbom(SbomArgs),
+    /// Generate or verify a deterministic SLSA Provenance v1.0 attestation for a staged bundle.
+    Provenance(ProvenanceArgs),
+    /// Diff two staged bundle directories deterministically.
+    Diff(DiffArgs),
 }
 
 /// Rendered output and exit code from [`execute_command`].
@@ -168,6 +213,15 @@ struct SbomWriteCliReport {
     package_count: usize,
     relationship_count: usize,
     created: String,
+}
+
+#[derive(Debug, Serialize)]
+struct ProvenanceWriteCliReport {
+    output_path: String,
+    statement_type: String,
+    predicate_type: String,
+    subject_count: usize,
+    invocation_id: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -211,10 +265,12 @@ where
         "extract" => parse_extract_args(&items[1..]),
         "manifest" => parse_manifest_args(&items[1..]),
         "sbom" => parse_sbom_args(&items[1..]),
+        "provenance" => parse_provenance_args(&items[1..]),
+        "diff" => parse_diff_args(&items[1..]),
         other => Err(ForgeError::new(
             ERR_PACK_INVALID_ARGUMENT,
             format!(
-                "unknown subcommand `{other}` (expected `bundle`, `stage`, `verify`, `extract`, `manifest`, or `sbom`)"
+                "unknown subcommand `{other}` (expected `bundle`, `stage`, `verify`, `extract`, `manifest`, `sbom`, `provenance`, or `diff`)"
             ),
         )),
     }
@@ -241,6 +297,8 @@ pub fn execute_command(command: CliCommand) -> Result<CliOutput> {
         CliCommand::Extract(args) => execute_extract(&args),
         CliCommand::Manifest(args) => execute_manifest(args),
         CliCommand::Sbom(args) => execute_sbom(&args),
+        CliCommand::Provenance(args) => execute_provenance(&args),
+        CliCommand::Diff(args) => execute_diff(&args),
     }
 }
 
@@ -408,6 +466,145 @@ fn execute_sbom(args: &SbomArgs) -> Result<CliOutput> {
             cli_report.relationship_count
         );
         out
+    };
+    Ok(CliOutput {
+        stdout,
+        exit_code: 0,
+    })
+}
+
+fn execute_provenance(args: &ProvenanceArgs) -> Result<CliOutput> {
+    if let Some(verify_path) = &args.verify {
+        return execute_provenance_verify(args, verify_path);
+    }
+    execute_provenance_generate(args)
+}
+
+fn execute_provenance_verify(
+    args: &ProvenanceArgs,
+    verify_path: &std::path::Path,
+) -> Result<CliOutput> {
+    let json_text = fs::read_to_string(verify_path).map_err(|err| {
+        ForgeError::new(
+            ERR_PACK_IO,
+            format!(
+                "failed to read SLSA provenance file `{}`",
+                verify_path.display()
+            ),
+        )
+        .with_source(err)
+    })?;
+    let report = verify_slsa_provenance(&args.dir, &json_text)?;
+    let exit_code = i32::from(!report.verified);
+    let stdout = if args.json {
+        serialize_json(&report)?
+    } else {
+        let mut out = String::new();
+        let _ = writeln!(out, "Provenance verified: {}", report.verified);
+        let _ = writeln!(out, "Staged directory:    {}", report.staged_dir);
+        let _ = writeln!(
+            out,
+            "Subjects verified:   {}/{}",
+            report.verified_count, report.subject_count
+        );
+        if !report.missing_files.is_empty() {
+            let _ = writeln!(out, "Missing files:       {}", report.missing_files.len());
+        }
+        if !report.extra_files.is_empty() {
+            let _ = writeln!(out, "Extra files:         {}", report.extra_files.len());
+        }
+        if !report.tampered_files.is_empty() {
+            let _ = writeln!(out, "Tampered files:      {}", report.tampered_files.len());
+        }
+        out
+    };
+    Ok(CliOutput { stdout, exit_code })
+}
+
+fn execute_provenance_generate(args: &ProvenanceArgs) -> Result<CliOutput> {
+    let commit_sha = args.commit.clone().ok_or_else(|| {
+        ForgeError::new(
+            ERR_PACK_INVALID_ARGUMENT,
+            "missing required flag `--commit` for `forge-pack provenance` (or pass `--verify <file>`)",
+        )
+    })?;
+
+    let request = ProvenanceRequest {
+        staged_dir: args.dir.clone(),
+        repo_uri: args.repo_uri.clone(),
+        commit_sha,
+        builder_id: args.builder_id.clone(),
+        rustc_version: args.rustc_version.clone(),
+        license_spdx: args.license_spdx.clone(),
+    };
+    let (statement, json) = generate_slsa_provenance_json(&request)?;
+
+    let Some(out_path) = &args.output else {
+        return Ok(CliOutput {
+            stdout: json,
+            exit_code: 0,
+        });
+    };
+
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|err| {
+            ForgeError::new(
+                ERR_PACK_IO,
+                format!("failed to create directory `{}`", parent.display()),
+            )
+            .with_source(err)
+        })?;
+    }
+    fs::write(out_path, json.as_bytes()).map_err(|err| {
+        ForgeError::new(
+            ERR_PACK_IO,
+            format!("failed to write SLSA provenance `{}`", out_path.display()),
+        )
+        .with_source(err)
+    })?;
+
+    let cli_report = ProvenanceWriteCliReport {
+        output_path: out_path.display().to_string(),
+        statement_type: statement.statement_type,
+        predicate_type: statement.predicate_type,
+        subject_count: statement.subject.len(),
+        invocation_id: statement.predicate.run_details.metadata.invocation_id,
+    };
+    let stdout = if args.json {
+        serialize_json(&cli_report)?
+    } else {
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "Generated SLSA Provenance v1.0: {}",
+            cli_report.output_path
+        );
+        let _ = writeln!(
+            out,
+            "Subjects attested:              {}",
+            cli_report.subject_count
+        );
+        let _ = writeln!(
+            out,
+            "Invocation ID:                  {}",
+            cli_report.invocation_id
+        );
+        out
+    };
+    Ok(CliOutput {
+        stdout,
+        exit_code: 0,
+    })
+}
+
+fn execute_diff(args: &DiffArgs) -> Result<CliOutput> {
+    let report = diff_staged_bundles(&args.before, &args.after)?;
+    let stdout = if args.json {
+        format_bundle_diff_json(&report)?
+    } else {
+        format_bundle_diff_human(&report)
     };
     Ok(CliOutput {
         stdout,
@@ -820,6 +1017,97 @@ fn parse_manifest_args(args: &[String]) -> Result<CliCommand> {
     }))
 }
 
+fn parse_provenance_args(args: &[String]) -> Result<CliCommand> {
+    let mut dir: Option<PathBuf> = None;
+    let mut output: Option<PathBuf> = None;
+    let mut commit: Option<String> = None;
+    let mut verify: Option<PathBuf> = None;
+    let mut repo_uri = String::from(DEFAULT_REPO_URI);
+    let mut builder_id = String::from(DEFAULT_BUILDER_ID);
+    let mut rustc_version = String::from("1.100.0");
+    let mut license_spdx = String::from(POLYFORM_SPDX_ID);
+    let mut json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => return Ok(CliCommand::Help),
+            "--dir" => dir = Some(PathBuf::from(take_value(args, &mut i, "--dir")?)),
+            "--output" | "--out" => {
+                output = Some(PathBuf::from(take_value(args, &mut i, "--output")?));
+            }
+            "--commit" => commit = Some(take_value(args, &mut i, "--commit")?),
+            "--verify" => verify = Some(PathBuf::from(take_value(args, &mut i, "--verify")?)),
+            "--repo" | "--repo-uri" => repo_uri = take_value(args, &mut i, "--repo")?,
+            "--builder-id" => builder_id = take_value(args, &mut i, "--builder-id")?,
+            "--rustc-version" => rustc_version = take_value(args, &mut i, "--rustc-version")?,
+            "--license" => license_spdx = take_value(args, &mut i, "--license")?,
+            "--json" => json = true,
+            other => {
+                return Err(ForgeError::new(
+                    ERR_PACK_INVALID_ARGUMENT,
+                    format!("unrecognized flag `{other}` for `forge-pack provenance`"),
+                ));
+            }
+        }
+        i += 1;
+    }
+
+    if verify.is_some() && output.is_some() {
+        return Err(ForgeError::new(
+            ERR_PACK_INVALID_ARGUMENT,
+            "`--verify` cannot be combined with `--output` for `forge-pack provenance`",
+        ));
+    }
+
+    Ok(CliCommand::Provenance(ProvenanceArgs {
+        dir: require_flag(dir, "--dir", "provenance")?,
+        output,
+        commit,
+        verify,
+        repo_uri,
+        builder_id,
+        rustc_version,
+        license_spdx,
+        json,
+    }))
+}
+
+fn parse_diff_args(args: &[String]) -> Result<CliCommand> {
+    let mut before: Option<PathBuf> = None;
+    let mut after: Option<PathBuf> = None;
+    let mut json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => return Ok(CliCommand::Help),
+            "--before" => before = Some(PathBuf::from(take_value(args, &mut i, "--before")?)),
+            "--after" => after = Some(PathBuf::from(take_value(args, &mut i, "--after")?)),
+            "--json" => json = true,
+            other if !other.starts_with('-') && before.is_none() => {
+                before = Some(PathBuf::from(other));
+            }
+            other if !other.starts_with('-') && after.is_none() => {
+                after = Some(PathBuf::from(other));
+            }
+            other => {
+                return Err(ForgeError::new(
+                    ERR_PACK_INVALID_ARGUMENT,
+                    format!("unrecognized flag `{other}` for `forge-pack diff`"),
+                ));
+            }
+        }
+        i += 1;
+    }
+
+    Ok(CliCommand::Diff(DiffArgs {
+        before: require_flag(before, "--before", "diff")?,
+        after: require_flag(after, "--after", "diff")?,
+        json,
+    }))
+}
+
 fn take_value(args: &[String], index: &mut usize, flag: &str) -> Result<String> {
     *index += 1;
     args.get(*index).cloned().ok_or_else(|| {
@@ -863,6 +1151,9 @@ USAGE:\n\
   forge-pack extract  --bundle <zip> --checksums <SHA256SUMS.txt> --output <dir> [--json]\n\
   forge-pack manifest --name <id> --publisher <CN=...> --version <4-part> \\\n\
                       --executable <exe> --display-name <title> --output <AppxManifest.xml> [--json]\n\
-  forge-pack sbom     [workspace_root] [--out <path>] [--deterministic-timestamp <iso>] [--json]\n",
+  forge-pack sbom     [workspace_root] [--out <path>] [--deterministic-timestamp <iso>] [--json]\n\
+  forge-pack provenance --dir <staged_dir> --commit <sha> [--output <path>] [--json]\n\
+  forge-pack provenance --dir <staged_dir> --verify <provenance.json> [--json]\n\
+  forge-pack diff     --before <dir> --after <dir> [--json]\n",
     )
 }
