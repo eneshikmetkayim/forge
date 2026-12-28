@@ -285,8 +285,9 @@ namespace Phase31CThreadingSyncDiff
             // 3. ReaderWriterLockSlim: concurrent readers + exclusive writer + upgradeable promotion
             using (var rwl = new ReaderWriterLockSlim(LockRecursionPolicy.NoRecursion))
             {
-                // Prove two readers hold read lock concurrently via CountdownEvent rendezvous!
+                // Prove two readers hold read lock concurrently via deterministic CountdownEvent rendezvous!
                 using var bothInRead = new CountdownEvent(2);
+                using var bothObserved = new CountdownEvent(2);
                 using var releaseReaders = new CountdownEvent(1);
                 int maxObservedReaders = 0;
                 var obsLock = new Lock();
@@ -300,6 +301,7 @@ namespace Phase31CThreadingSyncDiff
                         bothInRead.Wait();
                         int cur = rwl.CurrentReadCount;
                         lock (obsLock) { if (cur > maxObservedReaders) maxObservedReaders = cur; }
+                        bothObserved.Signal();
                         releaseReaders.Wait();
                     }
                     finally
@@ -316,6 +318,7 @@ namespace Phase31CThreadingSyncDiff
                         bothInRead.Wait();
                         int cur = rwl.CurrentReadCount;
                         lock (obsLock) { if (cur > maxObservedReaders) maxObservedReaders = cur; }
+                        bothObserved.Signal();
                         releaseReaders.Wait();
                     }
                     finally
@@ -325,7 +328,7 @@ namespace Phase31CThreadingSyncDiff
                 });
                 r1.Start();
                 r2.Start();
-                bothInRead.Wait();
+                bothObserved.Wait();
                 bool writerBlockedWhileReading = !rwl.TryEnterWriteLock(0);
                 releaseReaders.Signal();
                 r1.Join();
@@ -400,13 +403,16 @@ namespace Phase31CThreadingSyncDiff
                 cd.AddCount(3); // now 4
                 cdOk &= cd.CurrentCount == 4 && cd.TryAddCount(1) && cd.CurrentCount == 5;
 
+                using var startGate = new CountdownEvent(1);
                 int workerDone = 0;
+                int zeroSignals = 0;
                 var workers = new Thread[4];
                 for (int w = 0; w < 4; w++)
                 {
                     int id = w;
                     workers[w] = new Thread(() =>
                     {
+                        startGate.Wait();
                         // Allocate garbage under contention to exercise GC safepoints while Main waits!
                         for (int k = 0; k < 25; k++)
                         {
@@ -415,17 +421,18 @@ namespace Phase31CThreadingSyncDiff
                         }
                         if (id == 0) GC.Collect();
                         Interlocked.Increment(ref workerDone);
-                        cd.Signal();
+                        if (cd.Signal()) Interlocked.Increment(ref zeroSignals);
                     });
                     workers[w].Start();
                 }
 
-                // Signal our own initial count and wait for all 4 workers!
+                // Deterministically signal our own initial count (5 -> 4) BEFORE releasing workers via startGate!
                 bool becameZeroEarly = cd.Signal();
+                startGate.Signal();
                 cd.Wait();
                 for (int w = 0; w < 4; w++) workers[w].Join();
 
-                cdOk &= !becameZeroEarly && cd.IsSet && cd.CurrentCount == 0 && workerDone == 4;
+                cdOk &= !becameZeroEarly && zeroSignals == 1 && cd.IsSet && cd.CurrentCount == 0 && workerDone == 4;
                 cdOk &= !cd.TryAddCount();
 
                 // Reset(2) + Signal(2) + canceled Wait(CancellationToken)
