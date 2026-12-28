@@ -547,6 +547,12 @@ pub struct SchemaObject {
     /// Closed set of allowed JSON values (`enum` keyword).
     #[serde(rename = "enum", default, skip_serializing_if = "Vec::is_empty")]
     pub enum_values: Vec<serde_json::Value>,
+    /// Optional default JSON value declared by this schema (`default` keyword).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<serde_json::Value>,
+    /// Optional illustrative example JSON value declared by this schema (`example` keyword).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub example: Option<serde_json::Value>,
 }
 
 impl SchemaObject {
@@ -739,6 +745,20 @@ impl SchemaObject {
             .into_iter()
             .map(|v| serde_json::Value::String(v.into()))
             .collect();
+        self
+    }
+
+    /// Sets the `default` JSON value declared by this schema.
+    #[must_use]
+    pub fn with_default(mut self, value: serde_json::Value) -> Self {
+        self.default = Some(value);
+        self
+    }
+
+    /// Sets the `example` JSON value declared by this schema.
+    #[must_use]
+    pub fn with_example(mut self, value: serde_json::Value) -> Self {
+        self.example = Some(value);
         self
     }
 }
