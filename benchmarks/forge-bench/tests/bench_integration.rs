@@ -30,7 +30,7 @@ fn forge_bench_smoke_json_and_table_verify_tier0_vs_tier1_parity() -> Result<(),
     assert!(report.smoke_mode);
     assert_eq!(report.filter, None);
     assert_eq!(report.measured_iterations, SMOKE_ITERATIONS);
-    assert_eq!(report.kernels.len(), 11);
+    assert_eq!(report.kernels.len(), 12);
 
     let expected_names = [
         "fib_iter",
@@ -44,6 +44,7 @@ fn forge_bench_smoke_json_and_table_verify_tier0_vs_tier1_parity() -> Result<(),
         "sqrt_inlined_norm_f64",
         "array_mix_i64",
         "bitops_hash_u64",
+        "byte_fnv1a_u8",
     ];
     for (kernel, expected_name) in report.kernels.iter().zip(expected_names.iter()) {
         assert_eq!(kernel.name, *expected_name);
@@ -203,6 +204,17 @@ fn forge_bench_smoke_json_and_table_verify_tier0_vs_tier1_parity() -> Result<(),
         bitops_kernel.tier2_cse_eliminated
     );
 
+    let byte_kernel = report
+        .kernels
+        .iter()
+        .find(|k| k.name == "byte_fnv1a_u8")
+        .ok_or("missing byte_fnv1a_u8 kernel")?;
+    assert!(
+        byte_kernel.tier2_bounds_checks_eliminated > 0,
+        "expected Tier 2 inductive BCE on byte_fnv1a_u8 (byte[]), got {}",
+        byte_kernel.tier2_bounds_checks_eliminated
+    );
+
     // Verify --filter f64 runs only the 5 IEEE-754 f64 SSE2 kernels cleanly.
     let filtered_out = Command::new(bin)
         .args(["--smoke", "--filter", "f64", "--json"])
@@ -237,7 +249,7 @@ fn forge_bench_smoke_json_and_table_verify_tier0_vs_tier1_parity() -> Result<(),
     assert!(!unmatched_out.status.success());
     assert!(String::from_utf8_lossy(&unmatched_out.stderr).contains("FORGE-TOOL-"));
 
-    // Verify Markdown/text table mode succeeds cleanly for all 11 kernels.
+    // Verify Markdown/text table mode succeeds cleanly for all 12 kernels.
     let text_out = Command::new(bin).args(["--smoke"]).output()?;
     assert!(
         text_out.status.success(),

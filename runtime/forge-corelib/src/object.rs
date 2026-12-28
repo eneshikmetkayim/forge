@@ -341,6 +341,17 @@ pub fn default_object_to_string(ctx: &mut CoreLibContext<'_>, receiver: GcRef) -
         HeapObject::HttpResponseMessage { .. } => {
             String::from("System.Net.Http.HttpResponseMessage")
         }
+        HeapObject::HttpContentHeaders { .. } => {
+            String::from("System.Net.Http.Headers.HttpContentHeaders")
+        }
+        HeapObject::MediaTypeHeaderValue {
+            media_type,
+            char_set,
+        } => crate::http::format_media_type_header_value(media_type, char_set.as_deref()),
+        HeapObject::Meter { .. } => String::from("System.Diagnostics.Metrics.Meter"),
+        HeapObject::MeterListener { .. } => {
+            String::from("System.Diagnostics.Metrics.MeterListener")
+        }
         HeapObject::CancellationTokenSource { .. } => {
             String::from("System.Threading.CancellationTokenSource")
         }
@@ -372,7 +383,9 @@ pub fn default_object_to_string(ctx: &mut CoreLibContext<'_>, receiver: GcRef) -
         | HeapObject::ConcurrentQueue { type_id, .. }
         | HeapObject::ConcurrentBag { type_id, .. }
         | HeapObject::BlockingCollection { type_id, .. }
-        | HeapObject::BlockingCollectionConsumingEnumerable { type_id, .. } => ctx
+        | HeapObject::BlockingCollectionConsumingEnumerable { type_id, .. }
+        | HeapObject::HttpContent { type_id, .. }
+        | HeapObject::MetricInstrument { type_id, .. } => ctx
             .types
             .get(*type_id)
             .map_or("System.Object", |d| d.full_name.as_str())
