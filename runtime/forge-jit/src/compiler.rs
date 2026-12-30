@@ -416,6 +416,8 @@ impl FrameLayout {
                     | IrInst::LoadStaticF64 { .. }
                     | IrInst::StoreStaticF64 { .. }
                     | IrInst::LoadArrayLen { .. }
+                    | IrInst::LoadStringLen { .. }
+                    | IrInst::LoadStringChar { .. }
                     | IrInst::LoadArrayElemI32 { .. }
                     | IrInst::StoreArrayElemI32 { .. }
                     | IrInst::LoadArrayElemI64 { .. }
@@ -1623,7 +1625,8 @@ fn emit_function(
                     emit_check_trap_slot(asm, trap_slot_addr, epilogue_label);
                     asm.mov_mr64(Reg::Rbp, layout.value_disp(*dst)?, Reg::Rax);
                 }
-                IrInst::LoadArrayLen { dst, array } => {
+                IrInst::LoadArrayLen { dst, array }
+                | IrInst::LoadStringLen { dst, string: array } => {
                     needs_helper_fault_stub = true;
                     emit_guard_runtime_context(asm, trap_helper_fault_label);
 
@@ -1641,6 +1644,11 @@ fn emit_function(
                 | IrInst::LoadArrayElemI64 { dst, array, index }
                 | IrInst::LoadArrayElemU8 { dst, array, index }
                 | IrInst::LoadArrayElemU16 { dst, array, index }
+                | IrInst::LoadStringChar {
+                    dst,
+                    string: array,
+                    index,
+                }
                 | IrInst::LoadArrayElemF32 { dst, array, index }
                 | IrInst::LoadArrayElemF64 { dst, array, index } => {
                     needs_helper_fault_stub = true;
@@ -1653,7 +1661,8 @@ fn emit_function(
                     let (helper_off, is_64) = match inst {
                         IrInst::LoadArrayElemI32 { .. }
                         | IrInst::LoadArrayElemU8 { .. }
-                        | IrInst::LoadArrayElemU16 { .. } => (helper_array_load_off, false),
+                        | IrInst::LoadArrayElemU16 { .. }
+                        | IrInst::LoadStringChar { .. } => (helper_array_load_off, false),
                         IrInst::LoadArrayElemF32 { .. } => (helper_array_load_f32_off, false),
                         IrInst::LoadArrayElemI64 { .. } | IrInst::LoadArrayElemF64 { .. } => {
                             (helper_array_load_f64_off, true)
@@ -1979,6 +1988,14 @@ fn emit_function(
                     asm.mov_mr8_indexed(Reg::Rdx, Reg::Rax, 1, Reg::Rcx)?;
                 }
                 IrInst::FastLoadArrayElemU16 {
+                    dst,
+                    data_ptr,
+                    len,
+                    index,
+                    bounds_proven,
+                    ..
+                }
+                | IrInst::FastLoadStringChar {
                     dst,
                     data_ptr,
                     len,
@@ -2615,6 +2632,8 @@ const fn inst_dst(inst: &IrInst) -> Option<ValueId> {
         | IrInst::AllocArrayF32 { dst, .. }
         | IrInst::AllocArrayF64 { dst, .. }
         | IrInst::LoadArrayLen { dst, .. }
+        | IrInst::LoadStringLen { dst, .. }
+        | IrInst::LoadStringChar { dst, .. }
         | IrInst::LoadArrayElemI32 { dst, .. }
         | IrInst::LoadArrayElemI64 { dst, .. }
         | IrInst::LoadArrayElemU8 { dst, .. }
@@ -2628,6 +2647,7 @@ const fn inst_dst(inst: &IrInst) -> Option<ValueId> {
         | IrInst::FastLoadArrayElemI64 { dst, .. }
         | IrInst::FastLoadArrayElemU8 { dst, .. }
         | IrInst::FastLoadArrayElemU16 { dst, .. }
+        | IrInst::FastLoadStringChar { dst, .. }
         | IrInst::FastLoadArrayElemF32 { dst, .. }
         | IrInst::FastLoadArrayElemF64 { dst, .. }
         | IrInst::AllocInstance { dst, .. }
@@ -2738,6 +2758,7 @@ fn visit_inst_uses(inst: &IrInst, mut f: impl FnMut(ValueId)) {
         | IrInst::AllocArrayF32 { length, .. }
         | IrInst::AllocArrayF64 { length, .. } => f(*length),
         IrInst::LoadArrayLen { array, .. }
+        | IrInst::LoadStringLen { string: array, .. }
         | IrInst::ResolveArrayDataPtr { array, .. }
         | IrInst::ResolveArrayLen { array, .. } => f(*array),
         IrInst::FastLoadArrayLen {
@@ -2773,6 +2794,13 @@ fn visit_inst_uses(inst: &IrInst, mut f: impl FnMut(ValueId)) {
         }
         | IrInst::FastLoadArrayElemU16 {
             array,
+            data_ptr,
+            len,
+            index,
+            ..
+        }
+        | IrInst::FastLoadStringChar {
+            string: array,
             data_ptr,
             len,
             index,
@@ -2855,6 +2883,11 @@ fn visit_inst_uses(inst: &IrInst, mut f: impl FnMut(ValueId)) {
         | IrInst::LoadArrayElemI64 { array, index, .. }
         | IrInst::LoadArrayElemU8 { array, index, .. }
         | IrInst::LoadArrayElemU16 { array, index, .. }
+        | IrInst::LoadStringChar {
+            string: array,
+            index,
+            ..
+        }
         | IrInst::LoadArrayElemF32 { array, index, .. }
         | IrInst::LoadArrayElemF64 { array, index, .. } => {
             f(*array);

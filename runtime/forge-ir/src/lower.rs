@@ -28,7 +28,7 @@ const TYPE_ATTR_INTERFACE: u32 = 0x0000_0020;
 /// Built-in runtime `TypeId` of `System.Object` (matches `forge_gc::TypeId::OBJECT`).
 const TYPE_ID_OBJECT: u32 = 1;
 /// First user-defined runtime `TypeId` (matches `forge_gc::TypeId::FIRST_USER_TYPE_ID`).
-const FIRST_USER_TYPE_ID: u32 = 350;
+const FIRST_USER_TYPE_ID: u32 = 366;
 
 /// Result of attempting to lower a `CIL` method or call-graph into `forge-ir`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,6 +157,12 @@ enum JitArrayElemKind {
     F64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StringIntrinsicKind {
+    GetLength,
+    GetChars,
+}
+
 struct LoweringTables<'a> {
     callees: &'a HashMap<MetadataToken, CalleeDescriptor>,
     static_fields: &'a HashMap<MetadataToken, StaticFieldDescriptor>,
@@ -166,6 +172,7 @@ struct LoweringTables<'a> {
     array_elem_tokens: &'a HashMap<MetadataToken, JitArrayElemKind>,
     math_intrinsics: &'a HashMap<MetadataToken, MathIntrinsicKind>,
     bit_intrinsics: &'a HashMap<MetadataToken, BitIntrinsicKind>,
+    string_intrinsics: &'a HashMap<MetadataToken, StringIntrinsicKind>,
 }
 
 /// Lowers a single decoded `CIL` method into a validated [`IrFunction`].
@@ -193,6 +200,7 @@ pub fn lower_cil_method(
     let empty_arr_toks = HashMap::new();
     let empty_math = HashMap::new();
     let empty_bit = HashMap::new();
+    let empty_str = HashMap::new();
     let tables = LoweringTables {
         callees: &empty_callees,
         static_fields: &empty_statics,
@@ -202,6 +210,7 @@ pub fn lower_cil_method(
         array_elem_tokens: &empty_arr_toks,
         math_intrinsics: &empty_math,
         bit_intrinsics: &empty_bit,
+        string_intrinsics: &empty_str,
     };
     lower_cil_method_with_tables(
         metadata,
@@ -253,6 +262,7 @@ pub fn lower_assembly_method_group(
     let mut array_elem_tokens: HashMap<MetadataToken, JitArrayElemKind> = HashMap::new();
     let mut math_intrinsics: HashMap<MetadataToken, MathIntrinsicKind> = HashMap::new();
     let mut bit_intrinsics: HashMap<MetadataToken, BitIntrinsicKind> = HashMap::new();
+    let mut string_intrinsics: HashMap<MetadataToken, StringIntrinsicKind> = HashMap::new();
     let mut queue: VecDeque<MetadataToken> = VecDeque::new();
     let mut decoded_cache: HashMap<
         MetadataToken,
@@ -321,6 +331,10 @@ pub fn lower_assembly_method_group(
                         bit_intrinsics.insert(callee_tok, intrinsic);
                         continue;
                     }
+                    if let Some(intrinsic) = resolve_string_intrinsic(metadata, callee_tok)? {
+                        string_intrinsics.insert(callee_tok, intrinsic);
+                        continue;
+                    }
                     if callee_tok.table() != Some(TableId::MethodDef) {
                         return Ok(unsupported(format!(
                             "method `{}` calls external or generic target {callee_tok}",
@@ -337,6 +351,16 @@ pub fn lower_assembly_method_group(
                         ordered_tokens.push(callee_tok);
                         queue.push_back(callee_tok);
                     }
+                }
+                Instruction::CallVirt(callee_tok) => {
+                    if let Some(intrinsic) = resolve_string_intrinsic(metadata, callee_tok)? {
+                        string_intrinsics.insert(callee_tok, intrinsic);
+                        continue;
+                    }
+                    return Ok(unsupported(format!(
+                        "method `{}` uses unsupported virtual call target {callee_tok}",
+                        method_def.name
+                    )));
                 }
                 Instruction::NewArr(elem_tok) => {
                     let Some(arr_kind) = resolve_jit_array_elem_token(metadata, elem_tok)? else {
@@ -498,6 +522,7 @@ pub fn lower_assembly_method_group(
         array_elem_tokens: &array_elem_tokens,
         math_intrinsics: &math_intrinsics,
         bit_intrinsics: &bit_intrinsics,
+        string_intrinsics: &string_intrinsics,
     };
 
     let mut functions = Vec::with_capacity(ordered_tokens.len());
@@ -934,6 +959,39 @@ fn resolve_bit_intrinsic(
     })
 }
 
+fn resolve_string_intrinsic(
+    metadata: &Metadata<'_>,
+    token: MetadataToken,
+) -> Result<Option<StringIntrinsicKind>> {
+    if token.table() != Some(TableId::MemberRef) {
+        return Ok(None);
+    }
+    let mr = metadata.member_ref(token.row_index())?;
+    let (ns, type_name) = match mr.class.table() {
+        Some(TableId::TypeRef) => {
+            let tr = metadata.type_ref(mr.class.row_index())?;
+            (tr.type_namespace, tr.type_name)
+        }
+        Some(TableId::TypeDef) => {
+            let td = metadata.type_def(mr.class.row_index())?;
+            (td.type_namespace, td.type_name)
+        }
+        _ => return Ok(None),
+    };
+    if ns != "System" || type_name != "String" {
+        return Ok(None);
+    }
+    let sig = MethodSig::parse(mr.signature)?;
+    if !sig.has_this || sig.generic_param_count > 0 {
+        return Ok(None);
+    }
+    Ok(match (mr.name, sig.params.as_slice(), &sig.return_type) {
+        ("get_Length", [], ElementType::I4) => Some(StringIntrinsicKind::GetLength),
+        ("get_Chars", [ElementType::I4], ElementType::Char) => Some(StringIntrinsicKind::GetChars),
+        _ => None,
+    })
+}
+
 fn is_system_object_ctor(metadata: &Metadata<'_>, token: MetadataToken) -> Result<bool> {
     if token.table() != Some(TableId::MemberRef) {
         return Ok(false);
@@ -1081,6 +1139,7 @@ pub fn lower_cil_instructions<S: BuildHasher>(
     let empty_arr_toks = HashMap::new();
     let empty_math = HashMap::new();
     let empty_bit = HashMap::new();
+    let empty_str = HashMap::new();
     let tables = LoweringTables {
         callees: &callees_owned,
         static_fields: &empty_statics,
@@ -1090,6 +1149,7 @@ pub fn lower_cil_instructions<S: BuildHasher>(
         array_elem_tokens: &empty_arr_toks,
         math_intrinsics: &empty_math,
         bit_intrinsics: &empty_bit,
+        string_intrinsics: &empty_str,
     };
     lower_verified_body(
         fn_name.to_owned(),
@@ -2111,7 +2171,50 @@ fn lower_verified_body(
                         }
                     }
                 }
+                Instruction::CallVirt(callee_tok) => {
+                    let Some(&intrinsic) = tables.string_intrinsics.get(&callee_tok) else {
+                        return Err(ForgeError::runtime(
+                            730,
+                            format!("missing string intrinsic descriptor for {callee_tok}"),
+                        ));
+                    };
+                    match intrinsic {
+                        StringIntrinsicKind::GetLength => {
+                            let (string, _) = pop_val(&fn_name, decoded.offset, &mut sym_stack)?;
+                            let dst = alloc_value(&mut value_types, IrType::I32)?;
+                            ir_insts.push(IrInst::LoadStringLen { dst, string });
+                            sym_stack.push((dst, IrType::I32));
+                        }
+                        StringIntrinsicKind::GetChars => {
+                            let (index, _) = pop_val(&fn_name, decoded.offset, &mut sym_stack)?;
+                            let (string, _) = pop_val(&fn_name, decoded.offset, &mut sym_stack)?;
+                            let dst = alloc_value(&mut value_types, IrType::I32)?;
+                            ir_insts.push(IrInst::LoadStringChar { dst, string, index });
+                            sym_stack.push((dst, IrType::I32));
+                        }
+                    }
+                }
                 Instruction::Call(callee_tok) => {
+                    if let Some(&intrinsic) = tables.string_intrinsics.get(&callee_tok) {
+                        match intrinsic {
+                            StringIntrinsicKind::GetLength => {
+                                let (string, _) =
+                                    pop_val(&fn_name, decoded.offset, &mut sym_stack)?;
+                                let dst = alloc_value(&mut value_types, IrType::I32)?;
+                                ir_insts.push(IrInst::LoadStringLen { dst, string });
+                                sym_stack.push((dst, IrType::I32));
+                            }
+                            StringIntrinsicKind::GetChars => {
+                                let (index, _) = pop_val(&fn_name, decoded.offset, &mut sym_stack)?;
+                                let (string, _) =
+                                    pop_val(&fn_name, decoded.offset, &mut sym_stack)?;
+                                let dst = alloc_value(&mut value_types, IrType::I32)?;
+                                ir_insts.push(IrInst::LoadStringChar { dst, string, index });
+                                sym_stack.push((dst, IrType::I32));
+                            }
+                        }
+                        continue;
+                    }
                     if tables.noop_object_ctors.contains(&callee_tok) {
                         // `System.Object::.ctor()` is an empty no-op taking `this`.
                         let _ = pop_val(&fn_name, decoded.offset, &mut sym_stack)?;
@@ -2733,10 +2836,18 @@ fn check_instruction_supported(inst: Instruction, tables: &LoweringTables<'_>) -
                 || tables.noop_object_ctors.contains(&tok)
                 || tables.math_intrinsics.contains_key(&tok)
                 || tables.bit_intrinsics.contains_key(&tok)
+                || tables.string_intrinsics.contains_key(&tok)
             {
                 None
             } else {
                 Some(format!("unsupported call target {tok}"))
+            }
+        }
+        Instruction::CallVirt(tok) => {
+            if tables.string_intrinsics.contains_key(&tok) {
+                None
+            } else {
+                Some(format!("unsupported callvirt target {tok}"))
             }
         }
         Instruction::NewArr(tok) => {
@@ -3094,7 +3205,59 @@ fn simulate_type_step(
             check_ty_eq(fn_name, off, IrType::GC_REF, obj_ty, "stfld object")?;
             Ok(TypeStepFlow::Continue)
         }
+        Instruction::CallVirt(tok) => {
+            let Some(&intrinsic) = tables.string_intrinsics.get(&tok) else {
+                return Err(ForgeError::runtime(
+                    730,
+                    format!("missing string intrinsic descriptor for {tok}"),
+                ));
+            };
+            match intrinsic {
+                StringIntrinsicKind::GetLength => {
+                    let s_ty = pop_ty(fn_name, off, stack, "String.get_Length")?;
+                    check_ty_eq(fn_name, off, IrType::GC_REF, s_ty, "String.get_Length")?;
+                    stack.push(IrType::I32);
+                }
+                StringIntrinsicKind::GetChars => {
+                    let idx_ty = pop_ty(fn_name, off, stack, "String.get_Chars index")?;
+                    check_ty_eq(fn_name, off, IrType::I32, idx_ty, "String.get_Chars index")?;
+                    let s_ty = pop_ty(fn_name, off, stack, "String.get_Chars receiver")?;
+                    check_ty_eq(
+                        fn_name,
+                        off,
+                        IrType::GC_REF,
+                        s_ty,
+                        "String.get_Chars receiver",
+                    )?;
+                    stack.push(IrType::I32);
+                }
+            }
+            Ok(TypeStepFlow::Continue)
+        }
         Instruction::Call(tok) => {
+            if let Some(&intrinsic) = tables.string_intrinsics.get(&tok) {
+                match intrinsic {
+                    StringIntrinsicKind::GetLength => {
+                        let s_ty = pop_ty(fn_name, off, stack, "String.get_Length")?;
+                        check_ty_eq(fn_name, off, IrType::GC_REF, s_ty, "String.get_Length")?;
+                        stack.push(IrType::I32);
+                    }
+                    StringIntrinsicKind::GetChars => {
+                        let idx_ty = pop_ty(fn_name, off, stack, "String.get_Chars index")?;
+                        check_ty_eq(fn_name, off, IrType::I32, idx_ty, "String.get_Chars index")?;
+                        let s_ty = pop_ty(fn_name, off, stack, "String.get_Chars receiver")?;
+                        check_ty_eq(
+                            fn_name,
+                            off,
+                            IrType::GC_REF,
+                            s_ty,
+                            "String.get_Chars receiver",
+                        )?;
+                        stack.push(IrType::I32);
+                    }
+                }
+                return Ok(TypeStepFlow::Continue);
+            }
             if tables.noop_object_ctors.contains(&tok) {
                 let this_ty = pop_ty(fn_name, off, stack, "object .ctor")?;
                 check_ty_eq(fn_name, off, IrType::GC_REF, this_ty, "object .ctor")?;

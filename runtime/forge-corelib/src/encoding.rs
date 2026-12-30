@@ -366,6 +366,109 @@ pub(crate) fn dispatch_encoding_instance(
             let s_ref = ctx.heap.alloc_string(text)?;
             Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(s_ref))))
         }
+        ("GetBytes", [ElementType::String, ElementType::GenericInst { .. }]) => {
+            let str_arg = require_arg(args, 0)?;
+            let CoreValue::ObjectRef(str_ref) = str_arg else {
+                if str_arg == CoreValue::Null {
+                    return Ok(CoreLibOutcome::throw_with_message(
+                        BuiltInExceptionKind::ArgumentNullException,
+                        "Value cannot be null. (Parameter 's')",
+                    ));
+                }
+                return Err(ForgeError::runtime(
+                    509,
+                    format!(
+                        "Encoding.GetBytes(string, Span<byte>) expected string, found {str_arg}"
+                    ),
+                ));
+            };
+            let bytes = encode_text(kind, ctx.heap.get_string(str_ref)?);
+            let span_arg = require_arg(args, 1)?;
+            let span_resolved = match span_arg {
+                CoreValue::ByRef(t) => ctx.load_byref(t)?,
+                other => other,
+            };
+            let (backing, offset, length) = match span_resolved {
+                CoreValue::Null => (forge_gc::SpanBacking::Empty, 0, 0),
+                CoreValue::ObjectRef(sp_ref) => {
+                    let (_, _, _, b, off, len) = ctx.heap.span_info(sp_ref)?;
+                    (b, off, len)
+                }
+                other => {
+                    return Err(ForgeError::runtime(
+                        509,
+                        format!("Encoding.GetBytes expected Span<byte>, found {other}"),
+                    ));
+                }
+            };
+            if bytes.len() > length {
+                return Ok(CoreLibOutcome::throw_with_message(
+                    BuiltInExceptionKind::ArgumentException,
+                    "Destination span is too short.",
+                ));
+            }
+            if let forge_gc::SpanBacking::Array(dst_arr) = backing {
+                for (i, &b) in bytes.iter().enumerate() {
+                    ctx.heap.set_array_element(
+                        dst_arr,
+                        offset + i,
+                        ManagedValue::I32(i32::from(b)),
+                    )?;
+                }
+            }
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::I32(
+                i32::try_from(bytes.len()).unwrap_or(i32::MAX),
+            ))))
+        }
+        ("GetString", [ElementType::GenericInst { .. }]) => {
+            let arg = require_arg(args, 0)?;
+            let resolved = match arg {
+                CoreValue::ByRef(t) => ctx.load_byref(t)?,
+                other => other,
+            };
+            let raw: Vec<u8> = match resolved {
+                CoreValue::Null => Vec::new(),
+                CoreValue::ObjectRef(r) => match ctx.heap.get(r)? {
+                    HeapObject::Span {
+                        backing,
+                        offset,
+                        length,
+                        ..
+                    } => {
+                        let (b, off, len) = (*backing, *offset, *length);
+                        crate::span::snapshot_span_elements(ctx.heap, b, off, len)?
+                            .into_iter()
+                            .map(|mv| match mv {
+                                ManagedValue::I32(v) => v.to_le_bytes()[0],
+                                _ => 0,
+                            })
+                            .collect()
+                    }
+                    HeapObject::ReadOnlySequence { .. } => {
+                        crate::pipelines::snapshot_readonly_sequence_bytes(ctx.heap, r)?
+                    }
+                    other => {
+                        return Err(ForgeError::runtime(
+                            506,
+                            format!(
+                                "Encoding.GetString expected ReadOnlySpan<byte> or ReadOnlySequence<byte>, found {}",
+                                other.runtime_type_id()
+                            ),
+                        ));
+                    }
+                },
+                other => {
+                    return Err(ForgeError::runtime(
+                        509,
+                        format!("Encoding.GetString expected span/sequence, found {other}"),
+                    ));
+                }
+            };
+            let text = decode_text(kind, &raw);
+            ctx.maybe_gc(&roots)?;
+            let s_ref = ctx.heap.alloc_string(text)?;
+            Ok(CoreLibOutcome::Returned(Some(CoreValue::ObjectRef(s_ref))))
+        }
         ("GetByteCount", [ElementType::String]) => {
             let arg = require_arg(args, 0)?;
             let CoreValue::ObjectRef(str_ref) = arg else {

@@ -2026,6 +2026,20 @@ impl TypeTable {
                     | TypeId::IENUMERATOR_OF_T
                     | TypeId::IDISPOSABLE
             ),
+            TypeId::JSON_OBJECT => matches!(
+                target_def,
+                TypeId::IENUMERABLE | TypeId::IENUMERABLE_OF_T | TypeId::ICOLLECTION_OF_T
+            ),
+            TypeId::JSON_ARRAY => matches!(
+                target_def,
+                TypeId::IENUMERABLE
+                    | TypeId::IENUMERABLE_OF_T
+                    | TypeId::ICOLLECTION_OF_T
+                    | TypeId::ILIST_OF_T
+                    | TypeId::IREADONLY_COLLECTION_OF_T
+                    | TypeId::IREADONLY_LIST_OF_T
+            ),
+            TypeId::PIPE_WRITER => target_def == TypeId::IBUFFER_WRITER_OF_T,
             TypeId::STRING_COMPARER => matches!(
                 target_def,
                 TypeId::IEQUALITY_COMPARER_OF_T | TypeId::ICOMPARER_OF_T
@@ -5278,6 +5292,134 @@ impl TypeTable {
                 Some(TypeId::ENUM),
                 FieldLayout::new(),
             ),
+            make_builtin(
+                TypeId::JSON_NODE,
+                "System.Text.Json.Nodes",
+                "JsonNode",
+                0x0000_0081,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::JSON_OBJECT,
+                "System.Text.Json.Nodes",
+                "JsonObject",
+                0x0000_0101,
+                Some(TypeId::JSON_NODE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::JSON_ARRAY,
+                "System.Text.Json.Nodes",
+                "JsonArray",
+                0x0000_0101,
+                Some(TypeId::JSON_NODE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::JSON_VALUE,
+                "System.Text.Json.Nodes",
+                "JsonValue",
+                0x0000_0081,
+                Some(TypeId::JSON_NODE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::JSON_NODE_OPTIONS,
+                "System.Text.Json.Nodes",
+                "JsonNodeOptions",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::SEQUENCE_POSITION,
+                "System",
+                "SequencePosition",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::READONLY_SEQUENCE_OF_T,
+                "System.Buffers",
+                "ReadOnlySequence`1",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::BUFFERS_EXTENSIONS,
+                "System.Buffers",
+                "BuffersExtensions",
+                0x0000_0181,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::IBUFFER_WRITER_OF_T,
+                "System.Buffers",
+                "IBufferWriter`1",
+                0x0000_00A1,
+                None,
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::PIPE_OPTIONS,
+                "System.IO.Pipelines",
+                "PipeOptions",
+                0x0000_0001,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::PIPE,
+                "System.IO.Pipelines",
+                "Pipe",
+                0x0000_0101,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::PIPE_WRITER,
+                "System.IO.Pipelines",
+                "PipeWriter",
+                0x0000_0081,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::PIPE_READER,
+                "System.IO.Pipelines",
+                "PipeReader",
+                0x0000_0081,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::PIPE_READ_RESULT,
+                "System.IO.Pipelines",
+                "ReadResult",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::PIPE_FLUSH_RESULT,
+                "System.IO.Pipelines",
+                "FlushResult",
+                0x0000_0101,
+                Some(TypeId::VALUE_TYPE),
+                FieldLayout::new(),
+            ),
+            make_builtin(
+                TypeId::PIPE_SCHEDULER,
+                "System.IO.Pipelines",
+                "PipeScheduler",
+                0x0000_0081,
+                Some(TypeId::OBJECT),
+                FieldLayout::new(),
+            ),
         ];
 
         for mut desc in builtins {
@@ -5772,6 +5914,22 @@ fn builtin_type_id_by_name(namespace: &str, name: &str) -> Option<TypeId> {
         ("System.Text", "Rune") => Some(TypeId::RUNE),
         ("System.Text", "StringRuneEnumerator") => Some(TypeId::STRING_RUNE_ENUMERATOR),
         ("System.Buffers", "OperationStatus") => Some(TypeId::OPERATION_STATUS),
+        ("System.Text.Json.Nodes", "JsonNode") => Some(TypeId::JSON_NODE),
+        ("System.Text.Json.Nodes", "JsonObject") => Some(TypeId::JSON_OBJECT),
+        ("System.Text.Json.Nodes", "JsonArray") => Some(TypeId::JSON_ARRAY),
+        ("System.Text.Json.Nodes", "JsonValue") => Some(TypeId::JSON_VALUE),
+        ("System.Text.Json.Nodes", "JsonNodeOptions") => Some(TypeId::JSON_NODE_OPTIONS),
+        ("System", "SequencePosition") => Some(TypeId::SEQUENCE_POSITION),
+        ("System.Buffers", "ReadOnlySequence`1") => Some(TypeId::READONLY_SEQUENCE_OF_T),
+        ("System.Buffers", "BuffersExtensions") => Some(TypeId::BUFFERS_EXTENSIONS),
+        ("System.Buffers", "IBufferWriter`1") => Some(TypeId::IBUFFER_WRITER_OF_T),
+        ("System.IO.Pipelines", "PipeOptions") => Some(TypeId::PIPE_OPTIONS),
+        ("System.IO.Pipelines", "Pipe") => Some(TypeId::PIPE),
+        ("System.IO.Pipelines", "PipeWriter") => Some(TypeId::PIPE_WRITER),
+        ("System.IO.Pipelines", "PipeReader") => Some(TypeId::PIPE_READER),
+        ("System.IO.Pipelines", "ReadResult") => Some(TypeId::PIPE_READ_RESULT),
+        ("System.IO.Pipelines", "FlushResult") => Some(TypeId::PIPE_FLUSH_RESULT),
+        ("System.IO.Pipelines", "PipeScheduler") => Some(TypeId::PIPE_SCHEDULER),
         _ => None,
     }
 }

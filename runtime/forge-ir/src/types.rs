@@ -62,7 +62,7 @@ impl IrType {
     }
 
     /// Maps a JIT-supported `ECMA-335` [`ElementType`] into an [`IrType`], returning
-    /// `None` for types outside the active JIT subset (e.g., `String`, `string[]`,
+    /// `None` for types outside the active JIT subset (e.g., `string[]`,
     /// `ValueType`, `ByRef`, `GenericInst`, or `Void`).
     pub fn from_element_type(elem: &ElementType) -> Option<Self> {
         match elem {
@@ -79,7 +79,7 @@ impl IrType {
             }
             ElementType::R4 => Some(Self::F32),
             ElementType::R8 => Some(Self::F64),
-            ElementType::Object | ElementType::Class(_) => Some(Self::GC_REF),
+            ElementType::String | ElementType::Object | ElementType::Class(_) => Some(Self::GC_REF),
             ElementType::SzArray(inner)
                 if matches!(
                     **inner,
