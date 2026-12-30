@@ -1496,6 +1496,13 @@ pub(crate) trait LinqDriverHost {
     ///
     /// Returns a [`ForgeError`] if `dict_type_id` lacks generic type arguments.
     fn resolve_kvp_type_for_dictionary(&mut self, dict_type_id: TypeId) -> Result<TypeId>;
+    /// Resolves (or instantiates) the closed `KeyValuePair<string, JsonNode>` `TypeId`
+    /// for `JsonObject` enumeration.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if generic instantiation fails.
+    fn resolve_kvp_type_for_json_object(&mut self) -> Result<TypeId>;
     /// Returns `true` if `instance_ref` implements `IDisposable.Dispose()`.
     fn has_managed_dispose(&self, instance_ref: GcRef) -> bool;
 }
@@ -1726,6 +1733,45 @@ fn start_get_enumerator_step(
                 TypeId::LINQ_ENUMERATOR,
                 EnumeratorKind::Snapshot {
                     items,
+                    index: 0,
+                    current: ManagedValue::Null,
+                },
+            )?;
+            return Ok(StepProgress::Signal(LinqSignal::CallReturn(Some(
+                Value::ObjectRef(enum_ref),
+            ))));
+        }
+        HeapObject::JsonObject { properties, .. } => {
+            let props_clone = properties.clone();
+            let kvp_type_id = host.resolve_kvp_type_for_json_object()?;
+            let mut entries = Vec::with_capacity(props_clone.len());
+            for (k, v_opt) in props_clone {
+                let k_ref = host.heap_mut().alloc_string(k)?;
+                let v_mv = v_opt.map_or(ManagedValue::Null, ManagedValue::Object);
+                entries.push((ManagedValue::Object(k_ref), v_mv));
+            }
+            let enum_ref = host.heap_mut().alloc_enumerator(
+                TypeId::LINQ_ENUMERATOR,
+                EnumeratorKind::SnapshotKvp {
+                    entries,
+                    kvp_type_id,
+                    index: 0,
+                    current: ManagedValue::Null,
+                },
+            )?;
+            return Ok(StepProgress::Signal(LinqSignal::CallReturn(Some(
+                Value::ObjectRef(enum_ref),
+            ))));
+        }
+        HeapObject::JsonArray { items, .. } => {
+            let snapshot: Vec<ManagedValue> = items
+                .iter()
+                .map(|v| v.map_or(ManagedValue::Null, ManagedValue::Object))
+                .collect();
+            let enum_ref = host.heap_mut().alloc_enumerator(
+                TypeId::LINQ_ENUMERATOR,
+                EnumeratorKind::Snapshot {
+                    items: snapshot,
                     index: 0,
                     current: ManagedValue::Null,
                 },

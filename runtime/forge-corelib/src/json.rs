@@ -1147,7 +1147,7 @@ fn deserialize_poco(
 /// Escapes a string matching `.NET 10` `System.Text.Json` default `JavaScriptEncoder.Default`
 /// semantics (escaping `"`, `<`, `>`, `&`, `'`, `+`, and backtick as `\uXXXX` while using
 /// standard `\\`, `\n`, `\r`, `\t`, `\b`, `\f` escapes).
-fn push_escaped_json_string(s: &str, out: &mut String) -> Result<()> {
+pub(crate) fn push_escaped_json_string(s: &str, out: &mut String) -> Result<()> {
     // Validate and escape control/JSON characters through serde_json first, then normalize
     // the HTML/JS-sensitive characters that .NET 10's default encoder emits as `\u00XX`.
     let base = serde_json::to_string(s).map_err(|err| {

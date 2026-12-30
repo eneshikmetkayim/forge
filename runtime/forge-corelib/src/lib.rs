@@ -68,6 +68,7 @@ mod interlocked;
 mod interpolated;
 mod io;
 mod json;
+mod json_nodes;
 mod list;
 mod math;
 mod memory;
@@ -78,6 +79,7 @@ mod net;
 mod nullable;
 mod numerics;
 mod object;
+mod pipelines;
 mod reflection;
 mod regex;
 mod sorted_collections;
@@ -182,6 +184,10 @@ pub use interpolated::{
 };
 pub use io::write_lines_to_path;
 pub use json::{dispatch_json_deserialize, dispatch_json_serialize, dispose_utf8_json_writer};
+pub use json_nodes::{
+    dispatch_json_node_generic_instance, dispatch_json_value_generic_static,
+    format_json_node_to_string,
+};
 pub use math::dispatch_math_divrem_tuple;
 pub use memory::{
     dispatch_array_pool_instance, dispatch_array_segment_instance, dispatch_array_segment_newobj,
@@ -211,6 +217,12 @@ pub use numerics::{ForgeComplex, ForgeMat4, ForgeQuat, ForgeVec2, ForgeVec3, For
 pub use object::{
     default_object_to_string, format_boxed_value, managed_value_hash_code, managed_values_equal,
     managed_values_equal_with_types,
+};
+pub use pipelines::{
+    DEFAULT_MINIMUM_SEGMENT_SIZE, DEFAULT_PAUSE_WRITER_THRESHOLD, DEFAULT_RESUME_WRITER_THRESHOLD,
+    append_bytes_to_pipe_uncommitted, dispatch_buffers_extensions_generic,
+    dispatch_pipe_writer_buffer_method, dispatch_readonly_sequence_instance,
+    dispatch_readonly_sequence_newobj, extract_memory_bytes_heap, read_sequence_position_heap,
 };
 pub use reflection::{
     dispatch_reflection_instance, dispatch_reflection_static, runtime_type_for_id,
@@ -1014,6 +1026,19 @@ pub fn dispatch_newobj(
         ("System.Text.Json", "Utf8JsonWriter") => {
             json::dispatch_utf8_json_writer_ctor(ctx, sig, args)
         }
+        ("System.Text.Json.Nodes", "JsonObject") => {
+            json_nodes::dispatch_json_object_ctor(ctx, sig, args)
+        }
+        ("System.Text.Json.Nodes", "JsonArray") => {
+            json_nodes::dispatch_json_array_ctor(ctx, sig, args)
+        }
+        ("System", "SequencePosition") => {
+            pipelines::dispatch_sequence_position_ctor(ctx, sig, args)
+        }
+        ("System.IO.Pipelines", "PipeOptions") => {
+            pipelines::dispatch_pipe_options_ctor(ctx, sig, args)
+        }
+        ("System.IO.Pipelines", "Pipe") => pipelines::dispatch_pipe_ctor(ctx, sig, args),
         ("System.Diagnostics", "ActivitySource") => {
             diagnostics::dispatch_activity_source_newobj(ctx, sig, args)
         }
@@ -1364,6 +1389,27 @@ pub fn dispatch_instance_method(
         ("System.Text.Json", "Utf8JsonWriter") => {
             json::dispatch_utf8_json_writer_instance(ctx, method_name, sig, receiver, args)
         }
+        ("System.Text.Json.Nodes", "JsonNode" | "JsonObject" | "JsonArray" | "JsonValue") => {
+            json_nodes::dispatch_json_node_instance(ctx, method_name, sig, receiver, args)
+        }
+        ("System.Text.Json.Nodes", "JsonNodeOptions") => {
+            json_nodes::dispatch_json_node_options_instance(ctx, method_name, sig, receiver, args)
+        }
+        ("System", "SequencePosition") => {
+            pipelines::dispatch_sequence_position_instance(ctx, method_name, sig, receiver, args)
+        }
+        ("System.IO.Pipelines", "PipeOptions") => {
+            pipelines::dispatch_pipe_options_instance(ctx, method_name, sig, receiver)
+        }
+        ("System.IO.Pipelines", "Pipe") => {
+            pipelines::dispatch_pipe_instance(ctx, method_name, sig, receiver)
+        }
+        ("System.IO.Pipelines", "ReadResult") => {
+            pipelines::dispatch_pipe_read_result_instance(ctx, method_name, sig, receiver, args)
+        }
+        ("System.IO.Pipelines", "FlushResult") => {
+            pipelines::dispatch_pipe_flush_result_instance(ctx, method_name, sig, receiver, args)
+        }
         ("System.Xml.Linq", "XName") => {
             xml::dispatch_xname_instance(ctx, method_name, sig, receiver, args)
         }
@@ -1692,6 +1738,15 @@ pub fn dispatch_static_method(
         }
         ("System.Text.Json", "JsonNamingPolicy") => {
             json::dispatch_json_naming_policy_static(ctx, method_name, sig)
+        }
+        ("System.Text.Json.Nodes", "JsonNode") => {
+            json_nodes::dispatch_json_node_static(ctx, method_name, sig, args)
+        }
+        ("System.Text.Json.Nodes", "JsonValue") => {
+            json_nodes::dispatch_json_value_static(ctx, method_name, sig, args)
+        }
+        ("System.IO.Pipelines", "PipeOptions") => {
+            pipelines::dispatch_pipe_options_static(ctx, method_name, sig)
         }
         ("System.Xml.Linq", "XName") => xml::dispatch_xname_static(ctx, method_name, sig, args),
         ("System.Xml.Linq", "XAttribute") => {

@@ -12,6 +12,9 @@ use forge_ui_core::{
 
 use crate::data_grid::DataGridSort;
 use crate::nav_view::NavigationPaneMode;
+use crate::scene_ide::{
+    ContextMenuMetrics, DiffViewerMetrics, DockLayoutMetrics, StatusBarMetrics,
+};
 use crate::scene_pickers::{
     AutoSuggestBoxMetrics, CalendarDatePickerMetrics, ColorPickerMetrics, DataChartMetrics,
 };
@@ -296,6 +299,14 @@ pub struct BuiltScene {
     pub toast_stacks: Vec<ToastStackMetrics>,
     /// Virtualized syntax-highlighted code editors compiled in this frame (paint order).
     pub code_editors: Vec<CodeEditorMetrics>,
+    /// Multi-pane tiling dock layouts compiled in this frame (paint order).
+    pub dock_layouts: Vec<DockLayoutMetrics>,
+    /// Virtualized `O(visible)` diff viewers compiled in this frame (paint order).
+    pub diff_viewers: Vec<DiffViewerMetrics>,
+    /// Multi-segment status bars compiled in this frame (paint order).
+    pub status_bars: Vec<StatusBarMetrics>,
+    /// Viewport-clamped context menus compiled in this frame (paint order).
+    pub context_menus: Vec<ContextMenuMetrics>,
     key_to_node: HashMap<String, NodeId>,
     node_to_key: HashMap<NodeId, String>,
     extra_rects: HashMap<NodeId, Rect>,
@@ -475,6 +486,26 @@ impl BuiltScene {
             .rev()
             .find(|ce| ce.rect.contains(point))
     }
+
+    /// Looks up compiled [`DockLayoutMetrics`] by `key`.
+    pub fn dock_layout_by_key(&self, key: &str) -> Option<&DockLayoutMetrics> {
+        self.dock_layouts.iter().find(|dl| dl.key == key)
+    }
+
+    /// Looks up compiled [`DiffViewerMetrics`] by `key`.
+    pub fn diff_viewer_by_key(&self, key: &str) -> Option<&DiffViewerMetrics> {
+        self.diff_viewers.iter().find(|dv| dv.key == key)
+    }
+
+    /// Looks up compiled [`StatusBarMetrics`] by `key`.
+    pub fn status_bar_by_key(&self, key: &str) -> Option<&StatusBarMetrics> {
+        self.status_bars.iter().find(|sb| sb.key == key)
+    }
+
+    /// Looks up compiled [`ContextMenuMetrics`] by `key`.
+    pub fn context_menu_by_key(&self, key: &str) -> Option<&ContextMenuMetrics> {
+        self.context_menus.iter().find(|cm| cm.key == key)
+    }
 }
 
 /// Compiles `root_widget` into a [`BuiltScene`] for the given `viewport`, `theme`,
@@ -542,6 +573,10 @@ pub fn build_scene(
         command_palettes: Vec::new(),
         toast_stacks: Vec::new(),
         code_editors: Vec::new(),
+        dock_layouts: Vec::new(),
+        diff_viewers: Vec::new(),
+        status_bars: Vec::new(),
+        context_menus: Vec::new(),
         pending_help_text: Vec::new(),
         a11y_nodes: Vec::new(),
     };
@@ -606,6 +641,10 @@ pub fn build_scene(
     let command_palettes = emitter.command_palettes;
     let toast_stacks = emitter.toast_stacks;
     let code_editors = emitter.code_editors;
+    let dock_layouts = emitter.dock_layouts;
+    let diff_viewers = emitter.diff_viewers;
+    let status_bars = emitter.status_bars;
+    let context_menus = emitter.context_menus;
     let extra_rects = emitter.extra_rects;
 
     BuiltScene {
@@ -635,6 +674,10 @@ pub fn build_scene(
         command_palettes,
         toast_stacks,
         code_editors,
+        dock_layouts,
+        diff_viewers,
+        status_bars,
+        context_menus,
         key_to_node,
         node_to_key,
         extra_rects,
@@ -1213,6 +1256,25 @@ impl<'a> LowerContext<'a> {
                 Self::code_editor_layout_style(state, *width, *height),
                 key.as_deref(),
             ),
+            Widget::DockLayout {
+                width, height, key, ..
+            } => (
+                Self::dock_layout_layout_style(*width, *height),
+                key.as_deref(),
+            ),
+            Widget::DiffViewer {
+                state,
+                width,
+                height,
+                key,
+            } => (
+                Self::diff_viewer_layout_style(state, *width, *height),
+                key.as_deref(),
+            ),
+            Widget::StatusBar { width, key, .. } => {
+                (Self::status_bar_layout_style(*width), key.as_deref())
+            }
+            Widget::ContextMenu { key, .. } => (Self::context_menu_layout_style(), key.as_deref()),
             Widget::Spacer { width, height } => (
                 LayoutStyle::spacer()
                     .with_width(*width)
@@ -1347,6 +1409,10 @@ pub(crate) struct EmitContext<'a> {
     pub(crate) command_palettes: Vec<CommandPaletteMetrics>,
     pub(crate) toast_stacks: Vec<ToastStackMetrics>,
     pub(crate) code_editors: Vec<CodeEditorMetrics>,
+    pub(crate) dock_layouts: Vec<DockLayoutMetrics>,
+    pub(crate) diff_viewers: Vec<DiffViewerMetrics>,
+    pub(crate) status_bars: Vec<StatusBarMetrics>,
+    pub(crate) context_menus: Vec<ContextMenuMetrics>,
     pub(crate) pending_help_text: Vec<(String, String)>,
     pub(crate) a11y_nodes: Vec<AccessibleNode>,
 }
@@ -1650,6 +1716,29 @@ impl EmitContext<'_> {
             }
             Widget::CodeEditor { state, key, .. } => {
                 self.emit_code_editor(node_id, rect, state, key.as_deref())
+            }
+            Widget::DockLayout {
+                state,
+                min_pane_px,
+                divider_px,
+                key,
+                ..
+            } => self.emit_dock_layout(
+                node_id,
+                rect,
+                state,
+                *min_pane_px,
+                *divider_px,
+                key.as_deref(),
+            ),
+            Widget::DiffViewer { state, key, .. } => {
+                self.emit_diff_viewer(node_id, rect, state, key.as_deref())
+            }
+            Widget::StatusBar { state, key, .. } => {
+                self.emit_status_bar(node_id, rect, state, key.as_deref())
+            }
+            Widget::ContextMenu { state, key } => {
+                self.emit_context_menu(node_id, state, key.as_deref())
             }
             Widget::Spacer { .. } => Vec::new(),
         }

@@ -38,13 +38,15 @@ use forge_ui_fluent::{
     CalendarDatePicker, ChartColorToken, ChartKind, ChartPoint, ChartSeries, CodeEditorState,
     ColorPicker, ComboBoxState, CommandBarItem, CommandBarState, CommandPaletteEvent,
     CommandPaletteItem, CommandPaletteState, ContentDialogDefaultButton, ContentDialogResult,
-    ContentDialogState, DataChart, DataGridColumn, DataGridRow, DataGridState, FindOptions,
-    FluentSpacing, FluentTheme, InfoBarAction, InfoBarSeverity, KEY_SETTINGS_BREADCRUMB,
-    KEY_SETTINGS_DISPLAY_EXPANDER, KEY_SETTINGS_SCALE_NUMBER_BOX, ListViewState, MenuFlyoutItem,
-    MenuFlyoutOutcome, MenuFlyoutState, NavigationItem, NavigationViewState, ProgressState,
-    ProgressStatus, RgbColor, SettingsInspectorState, SortDirection, SyntaxLanguage, TabItem,
-    TabViewState, TextStyle, TextTone, ThemeMode, ToastHostState, ToastSeverity, TooltipState,
-    TreeViewState, VirtualItem, Widget, build_scene,
+    ContentDialogState, ContextMenuItem, ContextMenuOutcome, ContextMenuState, DataChart,
+    DataGridColumn, DataGridRow, DataGridState, DiffViewMode, DiffViewerState, DockAxis,
+    DockLayout, DockTab, FindOptions, FluentSpacing, FluentTheme, InfoBarAction, InfoBarSeverity,
+    KEY_SETTINGS_BREADCRUMB, KEY_SETTINGS_DISPLAY_EXPANDER, KEY_SETTINGS_SCALE_NUMBER_BOX,
+    ListViewState, MenuFlyoutItem, MenuFlyoutOutcome, MenuFlyoutState, NavigationItem,
+    NavigationViewState, ProgressState, ProgressStatus, RgbColor, SettingsInspectorState,
+    SortDirection, StatusBarAlignment, StatusBarItem, StatusBarSeverity, StatusBarState,
+    SyntaxLanguage, TabItem, TabViewState, TextStyle, TextTone, ThemeMode, ToastHostState,
+    ToastSeverity, TooltipState, TreeViewState, VirtualItem, Widget, build_scene,
 };
 use forge_windows::{BackdropMaterial, UiaControlKind, WindowVisibility};
 
@@ -109,6 +111,19 @@ const ACTION_WS_TOAST_PINNED: &str = "p32a_toast_pinned";
 const ACTION_WS_TOAST_DISMISS_ALL: &str = "p32a_toast_dismiss_all";
 const KEY_WS_TOAST_STACK: &str = "p32a_toast_stack";
 const KEY_WS_COMMAND_PALETTE: &str = "p32a_command_palette";
+const KEY_WS_DOCK_LAYOUT: &str = "p34a_dock_layout";
+const KEY_WS_DIFF_VIEWER: &str = "p34a_diff_viewer";
+const KEY_WS_STATUS_BAR: &str = "p34a_status_bar";
+const KEY_WS_CONTEXT_MENU: &str = "p34a_context_menu";
+const ACTION_WS_DOCK_SPLIT_H: &str = "p34a_dock_split_h";
+const ACTION_WS_DOCK_SPLIT_V: &str = "p34a_dock_split_v";
+const ACTION_WS_DOCK_FOCUS_NEXT: &str = "p34a_dock_focus_next";
+const ACTION_WS_DIFF_TOGGLE: &str = "p34a_diff_toggle";
+const ACTION_WS_DIFF_MODE: &str = "p34a_diff_mode";
+const ACTION_WS_DIFF_NEXT_HUNK: &str = "p34a_diff_next_hunk";
+const ACTION_WS_OPEN_CTX_MENU: &str = "p34a_open_ctx_menu";
+
+const SAMPLE_RUST_DIFF_AFTER: &str = "// FORGE Phase 34A — Fluent 2 IDE Shell (Rust)\npub fn evaluate_frame(metric: usize) -> Result<usize, &'static str> {\n    let scaled = (metric * 2) + [1, 2, 3][0];\n    if scaled > 0 {\n        Ok(scaled + 1)\n    } else {\n        Err(\"empty\")\n    }\n}\npub const IDE_SHELL_READY: bool = true;";
 
 const SAMPLE_RUST_CODE: &str = "// FORGE Phase 32A — Fluent 2 CodeEditor (Rust)\npub fn evaluate_frame(value: usize) -> Result<usize, &'static str> {\n    let scaled = (value * 2) + [1, 2, 3][0];\n    if scaled > 0 {\n        Ok(scaled)\n    } else {\n        Err(\"empty\")\n    }\n}";
 
@@ -180,6 +195,13 @@ struct FluentGalleryApp {
     ws_last_replaced: usize,
     ws_toasts: ToastHostState,
     command_palette: CommandPaletteState,
+    ws_dock: DockLayout,
+    ws_dock_seq: u32,
+    ws_diff: DiffViewerState,
+    ws_show_diff: bool,
+    ws_status_bar: StatusBarState,
+    ws_context_menu: ContextMenuState,
+    last_viewport_height: f32,
 }
 
 impl FluentGalleryApp {
@@ -424,6 +446,61 @@ impl FluentGalleryApp {
                 .shortcut_hint("Ctrl+Y"),
         ]);
 
+        let mut ws_dock = DockLayout::new(
+            "pane_1",
+            vec![
+                DockTab::new("workspace.rs", "workspace.rs").closable(false),
+                DockTab::new("scene_ide.rs", "scene_ide.rs").modified(true),
+            ],
+        );
+        let _ = ws_dock.split_pane(
+            "pane_1",
+            DockAxis::Horizontal,
+            DockTab::new("diff.patch", "diff.patch"),
+        );
+
+        let mut ws_diff =
+            DiffViewerState::new("workspace.rs", SAMPLE_RUST_CODE, SAMPLE_RUST_DIFF_AFTER)
+                .with_labels("Phase 32A", "Phase 34A");
+        ws_diff.viewport_height_px = 180.0;
+
+        let ws_status_bar = StatusBarState::new(vec![
+            StatusBarItem::new("branch", "main · 2 panes")
+                .alignment(StatusBarAlignment::Left)
+                .severity(StatusBarSeverity::Info)
+                .clickable(true)
+                .tooltip("Cycle dock pane focus"),
+            StatusBarItem::new("diff_stats", "Diff: +4 -3 · 2 hunks")
+                .alignment(StatusBarAlignment::Center)
+                .severity(StatusBarSeverity::Warning)
+                .clickable(true)
+                .tooltip("Toggle DiffViewer visibility"),
+            StatusBarItem::new("mode", "Side-by-Side")
+                .alignment(StatusBarAlignment::Right)
+                .severity(StatusBarSeverity::Neutral)
+                .clickable(true)
+                .tooltip("Switch DiffViewer Side-by-Side / Unified mode"),
+            StatusBarItem::new("encoding", "UTF-8 · Rust")
+                .alignment(StatusBarAlignment::Right)
+                .severity(StatusBarSeverity::Neutral),
+        ]);
+
+        let ws_context_menu = ContextMenuState::new(vec![
+            ContextMenuItem::action("ws.ctx.diff", "Toggle Diff Viewer").shortcut("Ctrl+D"),
+            ContextMenuItem::separator(),
+            ContextMenuItem::action("ws.ctx.disabled", "Locked Action").enabled(false),
+            ContextMenuItem::submenu(
+                "ws.ctx.dock",
+                "Dock Layout",
+                vec![
+                    ContextMenuItem::action("ws.ctx.split_h", "Split Right"),
+                    ContextMenuItem::action("ws.ctx.split_v", "Split Down"),
+                    ContextMenuItem::action("ws.ctx.focus_next", "Focus Next Pane"),
+                ],
+            ),
+            ContextMenuItem::action("ws.ctx.mode", "Switch Diff Mode"),
+        ]);
+
         Self {
             nav,
             counter: 0,
@@ -471,6 +548,13 @@ impl FluentGalleryApp {
             ws_last_replaced: 0,
             ws_toasts: ToastHostState::new().with_max_visible(4),
             command_palette,
+            ws_dock,
+            ws_dock_seq: 1,
+            ws_diff,
+            ws_show_diff: false,
+            ws_status_bar,
+            ws_context_menu,
+            last_viewport_height: 620.0,
         }
     }
 
@@ -1154,6 +1238,66 @@ impl FluentGalleryApp {
         }
     }
 
+    fn sync_ws_status_bar(&mut self) {
+        let _ = self.ws_status_bar.set_label(
+            "branch",
+            format!("main · {} pane(s)", self.ws_dock.pane_count()),
+        );
+        let stats = self.ws_diff.document.stats;
+        let _ = self.ws_status_bar.set_label(
+            "diff_stats",
+            format!(
+                "Diff: +{} -{} · {} hunk(s)",
+                stats.added, stats.removed, stats.hunk_count
+            ),
+        );
+        let _ = self
+            .ws_status_bar
+            .set_label("mode", self.ws_diff.mode.display_name());
+        let _ = self.ws_status_bar.set_label(
+            "encoding",
+            format!("UTF-8 · {}", self.code_editor.language.display_name()),
+        );
+    }
+
+    fn execute_ws_context_action(&mut self, id: &str) {
+        match id {
+            "ws.ctx.diff" => {
+                self.ws_show_diff = !self.ws_show_diff;
+            }
+            "ws.ctx.split_h" => {
+                if let Some(target) = self.ws_dock.focused_pane().map(str::to_owned) {
+                    let seq = self.ws_dock_seq;
+                    self.ws_dock_seq = self.ws_dock_seq.saturating_add(1);
+                    let _ = self.ws_dock.split_pane(
+                        &target,
+                        DockAxis::Horizontal,
+                        DockTab::new(format!("split_{seq}.rs"), format!("split_{seq}.rs")),
+                    );
+                }
+            }
+            "ws.ctx.split_v" => {
+                if let Some(target) = self.ws_dock.focused_pane().map(str::to_owned) {
+                    let seq = self.ws_dock_seq;
+                    self.ws_dock_seq = self.ws_dock_seq.saturating_add(1);
+                    let _ = self.ws_dock.split_pane(
+                        &target,
+                        DockAxis::Vertical,
+                        DockTab::new(format!("term_{seq}"), format!("Terminal {seq}")),
+                    );
+                }
+            }
+            "ws.ctx.focus_next" => {
+                let _ = self.ws_dock.focus_next_pane();
+            }
+            "ws.ctx.mode" => {
+                let _ = self.ws_diff.toggle_mode();
+            }
+            _ => {}
+        }
+        self.sync_ws_status_bar();
+    }
+
     #[allow(clippy::too_many_lines)]
     fn build_workspace_page(&self, ctx: &ViewContext<'_>) -> Widget {
         let cursor = self.code_editor.cursor();
@@ -1182,111 +1326,167 @@ impl FluentGalleryApp {
             .find_all(self.ws_find_input.text(), FindOptions::new(true, true))
             .len();
 
-        Widget::scroll_view(
-            self.scroll,
-            vec![
-                Self::build_header(ctx),
-                Widget::divider(),
-                Widget::card(vec![
-                    Widget::row(vec![
-                        Widget::text(
-                            "Command Palette (Ctrl+K) & ToastHost Notification Stack",
-                            TextStyle::Subtitle,
-                        ),
-                        Widget::spacer(),
-                        Widget::badge(palette_badge, BadgeTone::Accent),
-                        Widget::badge(toast_badge, BadgeTone::Success),
-                    ])
-                    .gap(FluentSpacing::SM),
-                    Widget::row(vec![
-                        Widget::button("Open Command Palette (Ctrl+K)", ButtonVariant::Accent)
-                            .key(ACTION_WS_OPEN_PALETTE),
-                        Widget::button("Push Timed Toast", ButtonVariant::Standard)
-                            .key(ACTION_WS_TOAST_TIMED),
-                        Widget::button("Push Pinned Alert", ButtonVariant::Standard)
-                            .key(ACTION_WS_TOAST_PINNED),
-                        Widget::button("Dismiss All Toasts", ButtonVariant::Subtle)
-                            .key(ACTION_WS_TOAST_DISMISS_ALL),
-                    ])
-                    .gap(FluentSpacing::SM),
-                ])
-                .gap(FluentSpacing::SM),
-                Widget::card(vec![
-                    Widget::row(vec![
-                        Widget::text(
-                            "Virtualized Syntax-Highlighted CodeEditor",
-                            TextStyle::Subtitle,
-                        ),
-                        Widget::spacer(),
-                        Widget::badge(editor_status, BadgeTone::Accent),
-                        Widget::badge(
-                            format!(
-                                "Matches: {match_count} · Replaced: {}",
-                                self.ws_last_replaced
+        let mut ide_children = vec![
+            Widget::row(vec![
+                Widget::text(
+                    "Phase 34A IDE Shell: DockLayout, DiffViewer & ContextMenu",
+                    TextStyle::Subtitle,
+                ),
+                Widget::spacer(),
+                Widget::badge(
+                    format!("Panes: {}", self.ws_dock.pane_count()),
+                    BadgeTone::Accent,
+                ),
+                Widget::badge(
+                    format!("Diff: {}", self.ws_diff.mode.display_name()),
+                    BadgeTone::Success,
+                ),
+            ])
+            .gap(FluentSpacing::SM),
+            Widget::row(vec![
+                Widget::button("Split Right", ButtonVariant::Standard).key(ACTION_WS_DOCK_SPLIT_H),
+                Widget::button("Split Down", ButtonVariant::Standard).key(ACTION_WS_DOCK_SPLIT_V),
+                Widget::button("Next Pane", ButtonVariant::Subtle).key(ACTION_WS_DOCK_FOCUS_NEXT),
+                Widget::button(
+                    if self.ws_show_diff {
+                        "Hide DiffViewer"
+                    } else {
+                        "Show DiffViewer"
+                    },
+                    ButtonVariant::Accent,
+                )
+                .key(ACTION_WS_DIFF_TOGGLE),
+                Widget::button("Diff Mode", ButtonVariant::Standard).key(ACTION_WS_DIFF_MODE),
+                Widget::button("Next Hunk", ButtonVariant::Subtle).key(ACTION_WS_DIFF_NEXT_HUNK),
+                Widget::button("Context Menu", ButtonVariant::Subtle).key(ACTION_WS_OPEN_CTX_MENU),
+            ])
+            .gap(FluentSpacing::SM),
+            Widget::dock_layout(&self.ws_dock)
+                .width(Length::Fill)
+                .height(Length::Fixed(180.0))
+                .key(KEY_WS_DOCK_LAYOUT),
+        ];
+        if self.ws_show_diff {
+            ide_children.push(
+                Widget::diff_viewer(&self.ws_diff)
+                    .width(Length::Fill)
+                    .height(Length::Fixed(180.0))
+                    .key(KEY_WS_DIFF_VIEWER),
+            );
+        }
+
+        Widget::column(vec![
+            Widget::scroll_view(
+                self.scroll,
+                vec![
+                    Self::build_header(ctx),
+                    Widget::divider(),
+                    Widget::card(vec![
+                        Widget::row(vec![
+                            Widget::text(
+                                "Command Palette (Ctrl+K) & ToastHost Notification Stack",
+                                TextStyle::Subtitle,
                             ),
-                            BadgeTone::Neutral,
-                        ),
+                            Widget::spacer(),
+                            Widget::badge(palette_badge, BadgeTone::Accent),
+                            Widget::badge(toast_badge, BadgeTone::Success),
+                        ])
+                        .gap(FluentSpacing::SM),
+                        Widget::row(vec![
+                            Widget::button("Open Command Palette (Ctrl+K)", ButtonVariant::Accent)
+                                .key(ACTION_WS_OPEN_PALETTE),
+                            Widget::button("Push Timed Toast", ButtonVariant::Standard)
+                                .key(ACTION_WS_TOAST_TIMED),
+                            Widget::button("Push Pinned Alert", ButtonVariant::Standard)
+                                .key(ACTION_WS_TOAST_PINNED),
+                            Widget::button("Dismiss All Toasts", ButtonVariant::Subtle)
+                                .key(ACTION_WS_TOAST_DISMISS_ALL),
+                        ])
+                        .gap(FluentSpacing::SM),
                     ])
                     .gap(FluentSpacing::SM),
-                    Widget::row(vec![
-                        Widget::button(
-                            "Rust",
-                            if self.code_editor.language == SyntaxLanguage::Rust {
-                                ButtonVariant::Accent
-                            } else {
-                                ButtonVariant::Standard
-                            },
-                        )
-                        .key(ACTION_WS_LANG_RUST),
-                        Widget::button(
-                            "C#",
-                            if self.code_editor.language == SyntaxLanguage::CSharp {
-                                ButtonVariant::Accent
-                            } else {
-                                ButtonVariant::Standard
-                            },
-                        )
-                        .key(ACTION_WS_LANG_CSHARP),
-                        Widget::button(
-                            "JSON",
-                            if self.code_editor.language == SyntaxLanguage::Json {
-                                ButtonVariant::Accent
-                            } else {
-                                ButtonVariant::Standard
-                            },
-                        )
-                        .key(ACTION_WS_LANG_JSON),
-                        Widget::spacer(),
-                        Widget::button("Undo", ButtonVariant::Standard)
-                            .enabled(self.code_editor.can_undo())
-                            .key(ACTION_WS_UNDO),
-                        Widget::button("Redo", ButtonVariant::Standard)
-                            .enabled(self.code_editor.can_redo())
-                            .key(ACTION_WS_REDO),
+                    Widget::card(vec![
+                        Widget::row(vec![
+                            Widget::text(
+                                "Virtualized Syntax-Highlighted CodeEditor",
+                                TextStyle::Subtitle,
+                            ),
+                            Widget::spacer(),
+                            Widget::badge(editor_status, BadgeTone::Accent),
+                            Widget::badge(
+                                format!(
+                                    "Matches: {match_count} · Replaced: {}",
+                                    self.ws_last_replaced
+                                ),
+                                BadgeTone::Neutral,
+                            ),
+                        ])
+                        .gap(FluentSpacing::SM),
+                        Widget::row(vec![
+                            Widget::button(
+                                "Rust",
+                                if self.code_editor.language == SyntaxLanguage::Rust {
+                                    ButtonVariant::Accent
+                                } else {
+                                    ButtonVariant::Standard
+                                },
+                            )
+                            .key(ACTION_WS_LANG_RUST),
+                            Widget::button(
+                                "C#",
+                                if self.code_editor.language == SyntaxLanguage::CSharp {
+                                    ButtonVariant::Accent
+                                } else {
+                                    ButtonVariant::Standard
+                                },
+                            )
+                            .key(ACTION_WS_LANG_CSHARP),
+                            Widget::button(
+                                "JSON",
+                                if self.code_editor.language == SyntaxLanguage::Json {
+                                    ButtonVariant::Accent
+                                } else {
+                                    ButtonVariant::Standard
+                                },
+                            )
+                            .key(ACTION_WS_LANG_JSON),
+                            Widget::spacer(),
+                            Widget::button("Undo", ButtonVariant::Standard)
+                                .enabled(self.code_editor.can_undo())
+                                .key(ACTION_WS_UNDO),
+                            Widget::button("Redo", ButtonVariant::Standard)
+                                .enabled(self.code_editor.can_redo())
+                                .key(ACTION_WS_REDO),
+                        ])
+                        .gap(FluentSpacing::SM),
+                        Widget::row(vec![
+                            Widget::text_box(&self.ws_find_input, "Find whole word...")
+                                .width(Length::Fixed(180.0))
+                                .key(KEY_WS_FIND_BOX),
+                            Widget::text_box(&self.ws_replace_input, "Replace with...")
+                                .width(Length::Fixed(180.0))
+                                .key(KEY_WS_REPLACE_BOX),
+                            Widget::button("Replace All", ButtonVariant::Standard)
+                                .key(ACTION_WS_REPLACE_ALL),
+                        ])
+                        .gap(FluentSpacing::SM),
+                        Widget::code_editor(&self.code_editor)
+                            .width(Length::Fill)
+                            .height(Length::Fixed(240.0))
+                            .key(KEY_WS_EDITOR),
                     ])
                     .gap(FluentSpacing::SM),
-                    Widget::row(vec![
-                        Widget::text_box(&self.ws_find_input, "Find whole word...")
-                            .width(Length::Fixed(180.0))
-                            .key(KEY_WS_FIND_BOX),
-                        Widget::text_box(&self.ws_replace_input, "Replace with...")
-                            .width(Length::Fixed(180.0))
-                            .key(KEY_WS_REPLACE_BOX),
-                        Widget::button("Replace All", ButtonVariant::Standard)
-                            .key(ACTION_WS_REPLACE_ALL),
-                    ])
-                    .gap(FluentSpacing::SM),
-                    Widget::code_editor(&self.code_editor)
-                        .width(Length::Fill)
-                        .height(Length::Fixed(240.0))
-                        .key(KEY_WS_EDITOR),
-                ])
-                .gap(FluentSpacing::SM),
-            ],
-        )
-        .padding(Edges::all(FluentSpacing::XL))
-        .gap(FluentSpacing::MD)
-        .key(KEY_SCROLL)
+                    Widget::card(ide_children).gap(FluentSpacing::SM),
+                ],
+            )
+            .padding(Edges::all(FluentSpacing::XL))
+            .gap(FluentSpacing::MD)
+            .height(Length::Fill)
+            .key(KEY_SCROLL),
+            Widget::status_bar(&self.ws_status_bar).key(KEY_WS_STATUS_BAR),
+        ])
+        .width(Length::Fill)
+        .height(Length::Fill)
     }
 
     fn active_page_widget(&self, ctx: &ViewContext<'_>) -> Widget {
@@ -1311,6 +1511,9 @@ impl FluentApp for FluentGalleryApp {
         let mut layers = vec![shell];
         if self.context_menu.is_open() {
             layers.push(Widget::menu_flyout_from_state(&self.context_menu).key(KEY_MENU_FLYOUT));
+        }
+        if self.ws_context_menu.is_open() {
+            layers.push(Widget::context_menu(&self.ws_context_menu).key(KEY_WS_CONTEXT_MENU));
         }
         if !self.toasts.is_empty() {
             layers.push(Widget::toast_host(&self.toasts).key(KEY_TOAST_HOST));
@@ -1373,6 +1576,26 @@ impl FluentApp for FluentGalleryApp {
             .handle_action(KEY_WS_TOAST_STACK, action)
             .is_some()
         {
+            return;
+        }
+        if let ContextMenuOutcome::Invoked(id) = self
+            .ws_context_menu
+            .handle_action(KEY_WS_CONTEXT_MENU, action)
+        {
+            self.execute_ws_context_action(&id);
+            return;
+        }
+        if self.ws_dock.handle_action(KEY_WS_DOCK_LAYOUT, action) {
+            self.sync_ws_status_bar();
+            return;
+        }
+        if let Some(status_id) = self.ws_status_bar.handle_action(KEY_WS_STATUS_BAR, action) {
+            match status_id.as_str() {
+                "branch" => self.execute_ws_context_action("ws.ctx.focus_next"),
+                "diff_stats" => self.execute_ws_context_action("ws.ctx.diff"),
+                "mode" => self.execute_ws_context_action("ws.ctx.mode"),
+                _ => {}
+            }
             return;
         }
         if action == format!("{KEY_WS_COMMAND_PALETTE}::search") {
@@ -1581,6 +1804,22 @@ impl FluentApp for FluentGalleryApp {
             ACTION_WS_TOAST_TIMED => self.execute_palette_command("ws.toast.timed"),
             ACTION_WS_TOAST_PINNED => self.execute_palette_command("ws.toast.pinned"),
             ACTION_WS_TOAST_DISMISS_ALL => self.ws_toasts.dismiss_all(),
+            ACTION_WS_DOCK_SPLIT_H => self.execute_ws_context_action("ws.ctx.split_h"),
+            ACTION_WS_DOCK_SPLIT_V => self.execute_ws_context_action("ws.ctx.split_v"),
+            ACTION_WS_DOCK_FOCUS_NEXT => self.execute_ws_context_action("ws.ctx.focus_next"),
+            ACTION_WS_DIFF_TOGGLE => self.execute_ws_context_action("ws.ctx.diff"),
+            ACTION_WS_DIFF_MODE => self.execute_ws_context_action("ws.ctx.mode"),
+            ACTION_WS_DIFF_NEXT_HUNK => {
+                let _ = self.ws_diff.next_hunk();
+            }
+            ACTION_WS_OPEN_CTX_MENU => {
+                self.ws_context_menu.open_at(
+                    self.last_viewport_width - 12.0,
+                    self.last_viewport_height - 12.0,
+                    self.last_viewport_width,
+                    self.last_viewport_height,
+                );
+            }
             _ => {}
         }
     }
@@ -1651,6 +1890,10 @@ impl FluentApp for FluentGalleryApp {
         } else if scroll_key == KEY_WS_EDITOR {
             let before = self.code_editor.scroll_top_px;
             let after = self.code_editor.scroll_by(delta_y);
+            (after - before).abs() > f32::EPSILON
+        } else if scroll_key == KEY_WS_DIFF_VIEWER {
+            let before = self.ws_diff.scroll_top_px;
+            let after = self.ws_diff.scroll_by(delta_y);
             (after - before).abs() > f32::EPSILON
         } else if scroll_key == KEY_SCROLL {
             self.scroll
@@ -1771,6 +2014,17 @@ impl FluentApp for FluentGalleryApp {
         if self.nav.selected_id() == Some("settings") {
             return self.settings_inspector.handle_pointer(event, scene);
         }
+        if self.nav.selected_id() == Some("workspace")
+            && let PointerEvent::SecondaryDown(point) = event
+        {
+            self.ws_context_menu.open_at(
+                point.x,
+                point.y,
+                self.last_viewport_width,
+                self.last_viewport_height,
+            );
+            return true;
+        }
         if self.nav.selected_id() == Some("pickers") {
             match event {
                 PointerEvent::Down(point) => {
@@ -1837,6 +2091,14 @@ impl FluentApp for FluentGalleryApp {
         if self.command_palette.is_open() {
             return false;
         }
+        if self.ws_context_menu.is_open() {
+            let outcome = self.ws_context_menu.handle_key(event);
+            if let ContextMenuOutcome::Invoked(id) = outcome {
+                self.execute_ws_context_action(&id);
+                return true;
+            }
+            return outcome != ContextMenuOutcome::Ignored;
+        }
         if self.context_menu.is_open() {
             return !matches!(
                 self.context_menu.handle_key(event),
@@ -1883,6 +2145,9 @@ impl FluentApp for FluentGalleryApp {
 
     fn on_escape(&mut self, _ctx: &mut AppContext) -> bool {
         if self.command_palette.close() == CommandPaletteEvent::Closed {
+            return true;
+        }
+        if self.ws_context_menu.close() {
             return true;
         }
         if self.context_menu.close() {
@@ -3094,6 +3359,165 @@ fn verify_phase_32a_workspace_shell(
     })
 }
 
+#[allow(clippy::struct_excessive_bools)]
+struct Phase34aCheckReport {
+    dock_panes_after_split: usize,
+    dock_json_roundtrip_ok: bool,
+    diff_mode_toggled: String,
+    status_bar_summary_ok: bool,
+    ctx_menu_clamped_ok: bool,
+    ctx_menu_submenu_invoked: String,
+    all_themes_ok: bool,
+    uia_roles_ok: bool,
+}
+
+#[allow(clippy::too_many_lines)]
+fn verify_phase_34a_ide_shell(
+    window: &mut FluentWindow<FluentGalleryApp>,
+) -> Result<Phase34aCheckReport> {
+    // Switch to the 8th page: Workspace & Editor (item::7).
+    let nav_ws_rect = require_rect(window, &format!("{KEY_NAV}::item::7"))?;
+    let _ = window.simulate_pointer_click(nav_ws_rect.center())?;
+    window.app_mut().scroll.set_offset(0.0);
+    let _ = window.render_frame()?;
+
+    // 1. Click StatusBar 'diff_stats' segment to reveal DiffViewer & 'mode' to switch to Unified.
+    let sb_diff_rect = require_rect(window, &format!("{KEY_WS_STATUS_BAR}::item::diff_stats"))?;
+    let _ = window.simulate_pointer_click(sb_diff_rect.center())?;
+    let sb_mode_rect = require_rect(window, &format!("{KEY_WS_STATUS_BAR}::item::mode"))?;
+    let _ = window.simulate_pointer_click(sb_mode_rect.center())?;
+    let diff_mode_toggled = window.app().ws_diff.mode.display_name().to_owned();
+    let status_bar_summary_ok = window.app().ws_show_diff
+        && window.app().ws_diff.mode == DiffViewMode::Unified
+        && window
+            .last_scene()
+            .and_then(|s| s.status_bar_by_key(KEY_WS_STATUS_BAR))
+            .is_some_and(|m| m.summary.contains("Unified") && m.summary.contains("Diff:"));
+    if !status_bar_summary_ok {
+        return Err(ForgeError::new(
+            ErrorCode::INTERNAL_INVARIANT,
+            "Phase 34A StatusBar click or DiffViewer toggle failed",
+        ));
+    }
+
+    // 2. Right-click near bottom-right corner -> verify viewport-clamped ContextMenu + nested submenu.
+    let vp = window.dip_size();
+    window.app_mut().last_viewport_width = vp.width;
+    window.app_mut().last_viewport_height = vp.height;
+    let _ = window.simulate_pointer_event(PointerEvent::SecondaryDown(Point::new(
+        vp.width - 8.0,
+        vp.height - 8.0,
+    )))?;
+    let popup = window.app().ws_context_menu.popup_rect;
+    let ctx_menu_clamped_ok = window.app().ws_context_menu.is_open()
+        && popup.x >= 0.0
+        && popup.y >= 0.0
+        && popup.right() <= vp.width + 0.5
+        && popup.bottom() <= vp.height + 0.5;
+    if !ctx_menu_clamped_ok {
+        return Err(ForgeError::new(
+            ErrorCode::INTERNAL_INVARIANT,
+            format!("ContextMenu clipped viewport {vp:?}: {popup:?}"),
+        ));
+    }
+
+    // Verify UIA roles while DockLayout, DiffViewer, StatusBar, and ContextMenu are all live.
+    window.accessibility().verify_tree_integrity()?;
+    let report = window.accessibility().inspect();
+    let uia_roles_ok = report.valid
+        && report.has_role(AccessibleRole::Tab)
+        && report.has_role(AccessibleRole::TabItem)
+        && report.has_role(AccessibleRole::Splitter)
+        && report.has_role(AccessibleRole::Status)
+        && report.has_role(AccessibleRole::Menu)
+        && report.has_role(AccessibleRole::MenuItem);
+    if !uia_roles_ok {
+        return Err(ForgeError::new(
+            ErrorCode::INTERNAL_INVARIANT,
+            format!("Phase 34A IDE shell failed UIA role check: {report:?}"),
+        ));
+    }
+
+    // Navigate ContextMenu: Down (skips separator + disabled -> Dock Layout submenu), Right (opens submenu), Enter -> ws.ctx.split_h.
+    let _ = window.simulate_key(KeyEvent::Down(Modifiers::NONE))?;
+    let _ = window.simulate_key(KeyEvent::Right(Modifiers::NONE))?;
+    let _ = window.simulate_key(KeyEvent::Enter)?;
+    let ctx_menu_submenu_invoked = window
+        .app()
+        .ws_context_menu
+        .last_invoked
+        .clone()
+        .unwrap_or_default();
+    let dock_panes_after_split = window.app().ws_dock.pane_count();
+    let json = window.app().ws_dock.to_json();
+    let dock_json_roundtrip_ok = DockLayout::from_json(&json).as_ref() == Ok(&window.app().ws_dock);
+    if ctx_menu_submenu_invoked != "ws.ctx.split_h"
+        || dock_panes_after_split != 3
+        || !dock_json_roundtrip_ok
+    {
+        return Err(ForgeError::new(
+            ErrorCode::INTERNAL_INVARIANT,
+            format!(
+                "Phase 34A ContextMenu/DockLayout check failed (invoked='{ctx_menu_submenu_invoked}', panes={dock_panes_after_split}, json_ok={dock_json_roundtrip_ok})"
+            ),
+        ));
+    }
+
+    // 3. Verify Light, Dark, and High-Contrast rendering with all Phase 34A controls active.
+    let env = *window.environment();
+    let dpi = window.window_dpi()?;
+    let backdrop = window.backdrop_status();
+    let animations = AnimationTimeline::new();
+    let input = InputState::new();
+    let test_vp = Size::new(1024.0, 768.0);
+    let mut all_themes_ok = true;
+    for theme in [
+        FluentTheme::light(),
+        FluentTheme::dark(),
+        FluentTheme::high_contrast(),
+    ] {
+        let ctx = ViewContext {
+            environment: &env,
+            theme: &theme,
+            dpi,
+            viewport: test_vp,
+            frames_rendered: 1,
+            accessibility_node_count: 0,
+            backdrop,
+            animations: &animations,
+        };
+        let widget = window.app().view(&ctx);
+        let scene = build_scene(&widget, test_vp, &theme, &input, &EstimatedTextMeasurer);
+        scene.accessibility.verify_tree_integrity()?;
+        if scene.dock_layout_by_key(KEY_WS_DOCK_LAYOUT).is_none()
+            || scene.diff_viewer_by_key(KEY_WS_DIFF_VIEWER).is_none()
+            || scene.status_bar_by_key(KEY_WS_STATUS_BAR).is_none()
+        {
+            all_themes_ok = false;
+        }
+    }
+    if !all_themes_ok {
+        return Err(ForgeError::new(
+            ErrorCode::INTERNAL_INVARIANT,
+            "Phase 34A IDE shell failed Light/Dark/High-Contrast scene check",
+        ));
+    }
+
+    // Navigate back cleanly to controls.
+    let _ = window.simulate_key(KeyEvent::Left(Modifiers::ALT))?;
+
+    Ok(Phase34aCheckReport {
+        dock_panes_after_split,
+        dock_json_roundtrip_ok,
+        diff_mode_toggled,
+        status_bar_summary_ok,
+        ctx_menu_clamped_ok,
+        ctx_menu_submenu_invoked,
+        all_themes_ok,
+        uia_roles_ok,
+    })
+}
+
 fn verify_toggle_and_thumb_animation(
     window: &mut FluentWindow<FluentGalleryApp>,
     initial_theme: ThemeMode,
@@ -3150,6 +3574,7 @@ struct SmokeReport<'a> {
     p22a_report: &'a Phase22aCheckReport,
     p26b_report: &'a Phase26bCheckReport,
     p32a_report: &'a Phase32aCheckReport,
+    p34a_report: &'a Phase34aCheckReport,
 }
 
 #[allow(clippy::too_many_lines)]
@@ -3164,6 +3589,7 @@ fn print_smoke_report(r: &SmokeReport<'_>) {
     println!("FORGE Phase 22A Settings & Inspector Smoke Test: PASS");
     println!("FORGE Phase 26B Data & Pickers Smoke Test: PASS");
     println!("FORGE Phase 32A Workspace & Editor Smoke Test: PASS");
+    println!("FORGE Phase 34A Fluent 2 IDE Shell Smoke Test: PASS");
     println!("os_version={}", env.version());
     println!("windows_11={}", env.is_windows_11());
     println!("window_dpi={}", r.dpi.dpi());
@@ -3257,6 +3683,7 @@ fn print_smoke_report(r: &SmokeReport<'_>) {
     println!("p22a_uia_roles_ok={}", r.p22a_report.uia_roles_ok);
     print_phase_26b_smoke_lines(r.p26b_report);
     print_phase_32a_smoke_lines(r.p32a_report);
+    print_phase_34a_smoke_lines(r.p34a_report);
     println!("resized_client={}x{}", r.resized.width, r.resized.height);
     println!("frames_rendered={}", r.final_frame.frames_rendered);
 }
@@ -3285,6 +3712,29 @@ fn print_phase_32a_smoke_lines(report: &Phase32aCheckReport) {
     println!("p32a_palette_executed={}", report.palette_executed);
     println!("p32a_all_themes_ok={}", report.all_themes_ok);
     println!("p32a_uia_roles_ok={}", report.uia_roles_ok);
+}
+
+fn print_phase_34a_smoke_lines(report: &Phase34aCheckReport) {
+    println!(
+        "p34a_dock_panes_after_split={}",
+        report.dock_panes_after_split
+    );
+    println!(
+        "p34a_dock_json_roundtrip_ok={}",
+        report.dock_json_roundtrip_ok
+    );
+    println!("p34a_diff_mode_toggled={}", report.diff_mode_toggled);
+    println!(
+        "p34a_status_bar_summary_ok={}",
+        report.status_bar_summary_ok
+    );
+    println!("p34a_ctx_menu_clamped_ok={}", report.ctx_menu_clamped_ok);
+    println!(
+        "p34a_ctx_menu_submenu_invoked={}",
+        report.ctx_menu_submenu_invoked
+    );
+    println!("p34a_all_themes_ok={}", report.all_themes_ok);
+    println!("p34a_uia_roles_ok={}", report.uia_roles_ok);
 }
 
 fn run_smoke_test(mut window: FluentWindow<FluentGalleryApp>) -> Result<()> {
@@ -3332,6 +3782,7 @@ fn run_smoke_test(mut window: FluentWindow<FluentGalleryApp>) -> Result<()> {
     let settings_report = verify_phase_22a_settings_inspector(&mut window)?;
     let pickers_report = verify_phase_26b_data_and_pickers(&mut window)?;
     let workspace_report = verify_phase_32a_workspace_shell(&mut window)?;
+    let ide_shell_report = verify_phase_34a_ide_shell(&mut window)?;
 
     let checked_announcements = window
         .accessibility()
@@ -3342,6 +3793,7 @@ fn run_smoke_test(mut window: FluentWindow<FluentGalleryApp>) -> Result<()> {
 
     let resized = window.resize(1040, 740)?;
     window.app_mut().last_viewport_width = window.dip_size().width;
+    window.app_mut().last_viewport_height = window.dip_size().height;
     let final_frame = window.render_frame()?;
     let dpi = window.window_dpi()?;
 
@@ -3367,6 +3819,7 @@ fn run_smoke_test(mut window: FluentWindow<FluentGalleryApp>) -> Result<()> {
         p22a_report: &settings_report,
         p26b_report: &pickers_report,
         p32a_report: &workspace_report,
+        p34a_report: &ide_shell_report,
     });
 
     drop(window);
@@ -3564,7 +4017,11 @@ mod tests {
                 }
                 if *page_id == "workspace" {
                     assert!(scene.accessibility.has_role(AccessibleRole::CodeEditor));
+                    assert!(scene.accessibility.has_role(AccessibleRole::Status));
+                    assert!(scene.accessibility.has_role(AccessibleRole::Splitter));
                     assert!(scene.code_editor_by_key(KEY_WS_EDITOR).is_some());
+                    assert!(scene.dock_layout_by_key(KEY_WS_DOCK_LAYOUT).is_some());
+                    assert!(scene.status_bar_by_key(KEY_WS_STATUS_BAR).is_some());
                     assert!(scene.rect_by_key(ACTION_WS_OPEN_PALETTE).is_some());
                 }
                 if let Some(m) = scene.navigation_view_by_key(KEY_NAV) {

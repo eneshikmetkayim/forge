@@ -435,23 +435,37 @@ impl<'a> JitRuntimeContext<'a> {
     }
 
     pub(crate) fn array_len(&mut self, array_handle: u64) -> Result<i64> {
-        let arr_ref = self.decode_non_null_ref(array_handle, "ldlen")?;
-        let (_, len) = self.heap.array_info(arr_ref)?;
+        let obj_ref = self.decode_non_null_ref(array_handle, "ldlen/String.get_Length")?;
+        if matches!(self.heap.get(obj_ref)?, forge_gc::HeapObject::String(_)) {
+            let len = self.heap.string_utf16_len(obj_ref)?;
+            return i64::try_from(len)
+                .map_err(|_| ForgeError::runtime(541, "string length exceeds i64 range in JIT"));
+        }
+        let (_, len) = self.heap.array_info(obj_ref)?;
         i64::try_from(len)
             .map_err(|_| ForgeError::runtime(541, "array length exceeds i64 range in JIT"))
     }
 
-    /// Non-throwing primitive array view resolver for Tier 2 hoisted loops.
+    /// Non-throwing primitive array / `System.String` UTF-16 view resolver for Tier 2 hoisted loops.
     ///
-    /// - `query_kind` `0` / `1` / `2` / `6` / `8`: returns backing buffer address for `I32` / `F32` / `F64` / `I64` / `U8`
-    /// - `query_kind` `3` / `4` / `5` / `7` / `9`: returns element count (`u32`) for `I32` / `F32` / `F64` / `I64` / `U8`
+    /// - `query_kind` `0`/`1`/`2`/`6`/`8`/`10`/`12`: returns backing buffer address for `I32`/`F32`/`F64`/`I64`/`U8`/`U16`/`StringUtf16`
+    /// - `query_kind` `3`/`4`/`5`/`7`/`9`/`11`/`13`: returns element count (`u32`) for `I32`/`F32`/`F64`/`I64`/`U8`/`U16`/`StringUtf16`
     ///
-    /// Returns `0` when `array_handle == 0` (null), stale, or not a packed primitive array of
-    /// the expected kind.
+    /// Returns `0` when `array_handle == 0` (null), stale, or does not match the expected kind.
     pub(crate) fn try_resolve_array_view(&mut self, array_handle: u64, query_kind: u32) -> u64 {
         let Some(arr_ref) = GcRef::from_raw_u64(array_handle) else {
             return 0;
         };
+        if query_kind == 12 || query_kind == 13 {
+            let Some((addr, len)) = self.heap.string_utf16_raw_view(arr_ref) else {
+                return 0;
+            };
+            return if query_kind == 13 {
+                u64::try_from(len).unwrap_or(0)
+            } else {
+                addr as u64
+            };
+        }
         let (expected_kind, want_len) = match query_kind {
             0 => (ArrayElementKind::I32, false),
             1 => (ArrayElementKind::F32, false),
@@ -478,9 +492,31 @@ impl<'a> JitRuntimeContext<'a> {
     }
 
     pub(crate) fn array_load_i32(&mut self, array_handle: u64, index: i32) -> Result<i64> {
-        let arr_ref = self.decode_non_null_ref(array_handle, "ldelem.i4")?;
-        let idx = self.check_array_bounds(arr_ref, index)?;
-        let (_, val) = self.heap.get_array_element(arr_ref, idx)?;
+        let obj_ref = self.decode_non_null_ref(array_handle, "ldelem.i4/String.get_Chars")?;
+        if matches!(self.heap.get(obj_ref)?, forge_gc::HeapObject::String(_)) {
+            let len = self.heap.string_utf16_len(obj_ref)?;
+            let Ok(idx) = usize::try_from(index) else {
+                self.set_fault(JitFaultKind::IndexOutOfRange);
+                return Err(ForgeError::runtime(
+                    542,
+                    format!(
+                        "System.IndexOutOfRangeException: negative string index {index} (length={len})"
+                    ),
+                ));
+            };
+            let Some(unit) = self.heap.string_utf16_char_at(obj_ref, idx)? else {
+                self.set_fault(JitFaultKind::IndexOutOfRange);
+                return Err(ForgeError::runtime(
+                    542,
+                    format!(
+                        "System.IndexOutOfRangeException: string index {idx} out of bounds (length={len})"
+                    ),
+                ));
+            };
+            return Ok(i64::from(unit));
+        }
+        let idx = self.check_array_bounds(obj_ref, index)?;
+        let (_, val) = self.heap.get_array_element(obj_ref, idx)?;
         match val {
             ManagedValue::I32(v) => Ok(i64::from(v)),
             other => Err(ForgeError::runtime(

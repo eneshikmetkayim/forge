@@ -290,6 +290,20 @@ pub fn default_object_to_string(ctx: &mut CoreLibContext<'_>, receiver: GcRef) -
         HeapObject::Guid { bytes } => format_guid(*bytes, None).unwrap_or_default(),
         HeapObject::Rune { value } => crate::format_rune(*value),
         HeapObject::StringRuneEnumerator { .. } => String::from("System.Text.StringRuneEnumerator"),
+        HeapObject::JsonObject { .. }
+        | HeapObject::JsonArray { .. }
+        | HeapObject::JsonValue { .. } => crate::format_json_node_to_string(ctx.heap, receiver),
+        HeapObject::JsonNodeOptions { .. } => {
+            String::from("System.Text.Json.Nodes.JsonNodeOptions")
+        }
+        HeapObject::SequencePosition { .. } => String::from("System.SequencePosition"),
+        HeapObject::ReadOnlySequence { .. } => String::from("System.Buffers.ReadOnlySequence`1"),
+        HeapObject::PipeOptions { .. } => String::from("System.IO.Pipelines.PipeOptions"),
+        HeapObject::Pipe { .. } => String::from("System.IO.Pipelines.Pipe"),
+        HeapObject::PipeWriter { .. } => String::from("System.IO.Pipelines.PipeWriter"),
+        HeapObject::PipeReader { .. } => String::from("System.IO.Pipelines.PipeReader"),
+        HeapObject::PipeReadResult { .. } => String::from("System.IO.Pipelines.ReadResult"),
+        HeapObject::PipeFlushResult { .. } => String::from("System.IO.Pipelines.FlushResult"),
         HeapObject::Nullable {
             type_id,
             has_value,

@@ -80,6 +80,8 @@ pub enum PointerEvent {
     Down(Point),
     /// Primary pointer button released at `Point`.
     Up(Point),
+    /// Secondary (right-click) pointer button pressed at `Point`.
+    SecondaryDown(Point),
     /// Pointer left the window client area.
     Leave,
     /// Vertical scroll wheel input at `point` with scroll delta `delta_y` in DIPs
@@ -444,6 +446,15 @@ impl InputState {
                     && pressed_id == hit_node.id
                 {
                     events.push(UiEvent::Activated(hit_node.id));
+                }
+            }
+            PointerEvent::SecondaryDown(point) => {
+                let next_hover = Self::hit_test(nodes, point)
+                    .filter(|node| node.enabled)
+                    .map(|node| node.id);
+                if next_hover != self.hovered {
+                    self.hovered = next_hover;
+                    events.push(UiEvent::HoverChanged(self.hovered));
                 }
             }
             PointerEvent::Leave => {
