@@ -31,6 +31,7 @@ pub mod diff;
 pub mod manifest;
 pub mod provenance;
 pub mod sbom;
+pub mod tar_archive;
 pub mod zip;
 
 use forge_foundation::{ErrorCode, ErrorDomain, ForgeError};
@@ -52,7 +53,7 @@ pub use bundle::{
 };
 pub use cli::{
     BundleArgs, CliCommand, CliOutput, DiffArgs, ExtractArgs, ManifestArgs, ProvenanceArgs,
-    SbomArgs, StageArgs, VerifyArgs, execute_command, parse_args,
+    SbomArgs, StageArgs, TarArgs, UntarArgs, VerifyArgs, execute_command, parse_args,
 };
 pub use diff::{
     BundleDiffReport, BundleFileSummary, ModifiedBundleFile, diff_staged_bundles,
@@ -76,6 +77,13 @@ pub use sbom::{
     SbomOptions, SpdxChecksum, SpdxCreationInfo, SpdxDocument, SpdxExternalRef, SpdxPackage,
     SpdxRelationship, ThirdPartyNoticeEntry, generate_spdx_sbom, generate_spdx_sbom_json,
     parse_cargo_lock, parse_third_party_notices, render_spdx_sbom_json, validate_iso_utc_timestamp,
+};
+pub use tar_archive::{
+    DEFAULT_MAX_EXTRACT_BYTES, DEFAULT_MAX_EXTRACT_FILES, ERR_PACK_INVALID_TAR,
+    MAX_USTAR_FILE_SIZE, REPRODUCIBLE_DIR_MODE, REPRODUCIBLE_FILE_MODE, TAR_BLOCK_SIZE,
+    TarExtractLimits, TarExtractSummary, TarPackSummary, USTAR_MAGIC, USTAR_VERSION,
+    build_ustar_header, compute_tar_checksum, extract_tar_hardened, pack_reproducible_tar,
+    validate_tar_entry_path,
 };
 pub use zip::{
     FIXED_DOS_DATE, FIXED_DOS_TIME, ZipEntry, crc32_ieee, normalize_archive_path, read_zip_archive,

@@ -55,6 +55,10 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+/// Deterministic virtual-clock alert rule evaluation engine with hysteresis and cooldown.
+pub mod alerts;
+/// Bounded, thread-safe, redacting batch span processor with atomic metrics.
+pub mod batch_processor;
 /// Cardinality-guarded metric label admission preventing unbounded series growth.
 pub mod cardinality;
 /// Pure-safe OpenTelemetry OTLP/JSON v1 trace & metric exporter and
@@ -88,6 +92,14 @@ use opentelemetry_sdk::trace::{
 };
 use serde::{Deserialize, Serialize};
 
+pub use crate::alerts::{
+    AlertEvent, AlertEventKind, AlertRule, AlertRuleEngine, AlertSeverity, AlertState, Comparator,
+    ERR_INVALID_ALERT_RULE,
+};
+pub use crate::batch_processor::{
+    BatchProcessorConfig, BatchProcessorMetrics, BatchSpanProcessor, DropPolicy,
+    ERR_INVALID_BATCH_PROCESSOR,
+};
 pub use crate::cardinality::{
     AdmittedLabels, CardinalityGuard, DEFAULT_OVERFLOW_LABEL_KEY, DEFAULT_OVERFLOW_LABEL_VALUE,
     ERR_INVALID_CARDINALITY_CONFIG,
