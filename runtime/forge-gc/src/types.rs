@@ -708,8 +708,40 @@ impl TypeId {
     pub const STRING_RUNE_ENUMERATOR: Self = Self(348);
     /// Built-in runtime type identifier for `System.Buffers.OperationStatus`.
     pub const OPERATION_STATUS: Self = Self(349);
+    /// Built-in runtime type identifier for `System.Text.Json.Nodes.JsonNode`.
+    pub const JSON_NODE: Self = Self(350);
+    /// Built-in runtime type identifier for `System.Text.Json.Nodes.JsonObject`.
+    pub const JSON_OBJECT: Self = Self(351);
+    /// Built-in runtime type identifier for `System.Text.Json.Nodes.JsonArray`.
+    pub const JSON_ARRAY: Self = Self(352);
+    /// Built-in runtime type identifier for `System.Text.Json.Nodes.JsonValue`.
+    pub const JSON_VALUE: Self = Self(353);
+    /// Built-in runtime type identifier for `System.Text.Json.Nodes.JsonNodeOptions`.
+    pub const JSON_NODE_OPTIONS: Self = Self(354);
+    /// Built-in runtime type identifier for `System.SequencePosition`.
+    pub const SEQUENCE_POSITION: Self = Self(355);
+    /// Built-in runtime type identifier for open generic `System.Buffers.ReadOnlySequence<T>`.
+    pub const READONLY_SEQUENCE_OF_T: Self = Self(356);
+    /// Built-in runtime type identifier for static class `System.Buffers.BuffersExtensions`.
+    pub const BUFFERS_EXTENSIONS: Self = Self(357);
+    /// Built-in runtime type identifier for open generic `System.Buffers.IBufferWriter<T>`.
+    pub const IBUFFER_WRITER_OF_T: Self = Self(358);
+    /// Built-in runtime type identifier for `System.IO.Pipelines.PipeOptions`.
+    pub const PIPE_OPTIONS: Self = Self(359);
+    /// Built-in runtime type identifier for `System.IO.Pipelines.Pipe`.
+    pub const PIPE: Self = Self(360);
+    /// Built-in runtime type identifier for `System.IO.Pipelines.PipeWriter`.
+    pub const PIPE_WRITER: Self = Self(361);
+    /// Built-in runtime type identifier for `System.IO.Pipelines.PipeReader`.
+    pub const PIPE_READER: Self = Self(362);
+    /// Built-in runtime type identifier for `System.IO.Pipelines.ReadResult`.
+    pub const PIPE_READ_RESULT: Self = Self(363);
+    /// Built-in runtime type identifier for `System.IO.Pipelines.FlushResult`.
+    pub const PIPE_FLUSH_RESULT: Self = Self(364);
+    /// Built-in runtime type identifier for `System.IO.Pipelines.PipeScheduler`.
+    pub const PIPE_SCHEDULER: Self = Self(365);
     /// First runtime type identifier allocated for user-defined assembly `TypeDef` rows.
-    pub const FIRST_USER_TYPE_ID: u32 = 350;
+    pub const FIRST_USER_TYPE_ID: u32 = 366;
 
     /// Constructs a [`TypeId`] from a raw non-zero numeric identifier.
     pub const fn from_raw(raw: u32) -> Self {
@@ -3707,6 +3739,159 @@ pub enum HeapObject {
         /// Most recently decoded Unicode scalar value (`Current`).
         current: u32,
     },
+    /// Mutable `System.Text.Json.Nodes.JsonObject` DOM node (traced by GC).
+    JsonObject {
+        /// Owning parent `JsonObject` or `JsonArray` handle (traced by GC).
+        parent: Option<GcRef>,
+        /// Whether property lookups are ASCII/Unicode case-insensitive (`JsonNodeOptions`).
+        case_insensitive: bool,
+        /// Ordered `(property_name, child_node_or_null)` entries (traced by GC).
+        properties: Vec<(String, Option<GcRef>)>,
+    },
+    /// Mutable `System.Text.Json.Nodes.JsonArray` DOM node (traced by GC).
+    JsonArray {
+        /// Owning parent `JsonObject` or `JsonArray` handle (traced by GC).
+        parent: Option<GcRef>,
+        /// Ordered child node handles (`None` represents JSON `null`, traced by GC).
+        items: Vec<Option<GcRef>>,
+    },
+    /// Mutable `System.Text.Json.Nodes.JsonValue` scalar DOM node (traced by GC).
+    JsonValue {
+        /// Owning parent `JsonObject` or `JsonArray` handle (traced by GC).
+        parent: Option<GcRef>,
+        /// Underlying scalar JSON value.
+        scalar: JsonNodeScalar,
+    },
+    /// Managed `System.Text.Json.Nodes.JsonNodeOptions` value type.
+    JsonNodeOptions {
+        /// Whether `JsonObject` property lookups are case-insensitive.
+        property_name_case_insensitive: bool,
+    },
+    /// Managed `System.SequencePosition` cursor value type.
+    SequencePosition {
+        /// Backing segment object handle (traced by GC), or `None` for `default`.
+        object: Option<GcRef>,
+        /// Non-negative offset within the segment.
+        integer: i32,
+    },
+    /// Managed `System.Buffers.ReadOnlySequence<T>` single-segment buffer sequence.
+    ReadOnlySequence {
+        /// Closed `ReadOnlySequence<T>` runtime [`TypeId`].
+        type_id: TypeId,
+        /// Element classification (`ArrayElementKind::U8` for `byte`).
+        element_kind: ArrayElementKind,
+        /// Backing managed `T[]` array handle (traced by GC), or `None` when empty.
+        data: Option<GcRef>,
+        /// Starting element offset within `data`.
+        start: usize,
+        /// Number of elements in this sequence slice.
+        length: usize,
+    },
+    /// Managed `System.IO.Pipelines.PipeOptions` configuration instance.
+    PipeOptions {
+        /// Unread byte count at which `PipeWriter.FlushAsync` pauses (0 = disabled).
+        pause_writer_threshold: i64,
+        /// Unread byte count below which paused writers resume.
+        resume_writer_threshold: i64,
+        /// Minimum segment buffer length returned by `PipeWriter.GetMemory`/`GetSpan`.
+        minimum_segment_size: i32,
+        /// `UseSynchronizationContext` option flag.
+        use_synchronization_context: bool,
+    },
+    /// Managed `System.IO.Pipelines.Pipe` bounded backpressure streaming queue.
+    Pipe {
+        /// Pause threshold in bytes (`0` disables backpressure pausing).
+        pause_writer_threshold: usize,
+        /// Resume threshold in bytes.
+        resume_writer_threshold: usize,
+        /// Minimum segment buffer length returned by `GetMemory`/`GetSpan`.
+        minimum_segment_size: usize,
+        /// Currently leased write buffer `byte[]` handle (traced by GC).
+        active_write_buffer: Option<GcRef>,
+        /// Cursor offset within `active_write_buffer` already advanced.
+        active_write_offset: usize,
+        /// Advanced but not-yet-flushed bytes staged by `PipeWriter.Advance`.
+        uncommitted_bytes: Vec<u8>,
+        /// Committed unread bytes visible to `PipeReader`.
+        unread_bytes: VecDeque<u8>,
+        /// Byte count from front of `unread_bytes` already examined by the reader.
+        last_examined_rel: usize,
+        /// Backing `byte[]` snapshot exposed by the current active read (traced by GC).
+        snapshot_data: Option<GcRef>,
+        /// Byte length of the active read snapshot.
+        snapshot_len: usize,
+        /// `true` between `ReadAsync`/`TryRead` returning data and `AdvanceTo`.
+        reading_in_progress: bool,
+        /// `true` once `PipeWriter.Complete` has been invoked.
+        writer_completed: bool,
+        /// Optional exception supplied to `PipeWriter.Complete(ex)` (traced by GC).
+        writer_exception: Option<GcRef>,
+        /// `true` once `PipeReader.Complete` has been invoked.
+        reader_completed: bool,
+        /// Optional exception supplied to `PipeReader.Complete(ex)` (traced by GC).
+        reader_exception: Option<GcRef>,
+        /// Pending cancellation flag set by `PipeReader.CancelPendingRead`.
+        read_canceled: bool,
+        /// Pending cancellation flag set by `PipeWriter.CancelPendingFlush`.
+        flush_canceled: bool,
+        /// Pending `Task<ReadResult>` awaiting data or writer completion (traced by GC).
+        pending_read: Option<GcRef>,
+        /// Pending `Task<FlushResult>` waiters paused by backpressure (traced by GC).
+        pending_flushes: VecDeque<GcRef>,
+        /// Cached `PipeReader` wrapper handle (traced by GC).
+        reader_ref: Option<GcRef>,
+        /// Cached `PipeWriter` wrapper handle (traced by GC).
+        writer_ref: Option<GcRef>,
+    },
+    /// Managed `System.IO.Pipelines.PipeWriter` wrapper referencing a [`HeapObject::Pipe`].
+    PipeWriter {
+        /// Owning [`HeapObject::Pipe`] handle (traced by GC).
+        pipe: GcRef,
+    },
+    /// Managed `System.IO.Pipelines.PipeReader` wrapper referencing a [`HeapObject::Pipe`].
+    PipeReader {
+        /// Owning [`HeapObject::Pipe`] handle (traced by GC).
+        pipe: GcRef,
+    },
+    /// Managed `System.IO.Pipelines.ReadResult` value type.
+    PipeReadResult {
+        /// `ReadOnlySequence<byte>` buffer handle (traced by GC).
+        buffer: GcRef,
+        /// `true` if the read was canceled via `CancelPendingRead`.
+        is_canceled: bool,
+        /// `true` if the writer has completed.
+        is_completed: bool,
+    },
+    /// Managed `System.IO.Pipelines.FlushResult` value type.
+    PipeFlushResult {
+        /// `true` if the flush was canceled via `CancelPendingFlush`.
+        is_canceled: bool,
+        /// `true` if the reader has completed.
+        is_completed: bool,
+    },
+}
+
+/// Scalar payload stored inside a managed `System.Text.Json.Nodes.JsonValue`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JsonNodeScalar {
+    /// JSON string scalar.
+    String(String),
+    /// JSON boolean scalar (`true` / `false`).
+    Bool(bool),
+    /// Signed 32-bit integer scalar.
+    I32(i32),
+    /// Signed 64-bit integer scalar.
+    I64(i64),
+    /// Unsigned 32-bit integer scalar.
+    U32(u32),
+    /// Unsigned 64-bit integer scalar.
+    U64(u64),
+    /// Single-precision IEEE-754 float stored as raw bits.
+    F32(u32),
+    /// Double-precision IEEE-754 float stored as raw bits.
+    F64(u64),
+    /// Raw JSON number lexeme preserved from `JsonNode.Parse(...)`.
+    ParsedNumber(String),
 }
 
 /// Kind of synchronous `System.Diagnostics.Metrics` instrument.
@@ -3789,7 +3974,8 @@ impl HeapObject {
             | Self::BlockingCollection { type_id, .. }
             | Self::BlockingCollectionConsumingEnumerable { type_id, .. }
             | Self::HttpContent { type_id, .. }
-            | Self::MetricInstrument { type_id, .. } => *type_id,
+            | Self::MetricInstrument { type_id, .. }
+            | Self::ReadOnlySequence { type_id, .. } => *type_id,
             Self::Array { .. } => TypeId::ARRAY,
             Self::StringBuilder { .. } => TypeId::STRING_BUILDER,
             Self::RuntimeType { .. } => TypeId::TYPE,
@@ -3891,6 +4077,17 @@ impl HeapObject {
             Self::MeterListener { .. } => TypeId::METER_LISTENER,
             Self::Rune { .. } => TypeId::RUNE,
             Self::StringRuneEnumerator { .. } => TypeId::STRING_RUNE_ENUMERATOR,
+            Self::JsonObject { .. } => TypeId::JSON_OBJECT,
+            Self::JsonArray { .. } => TypeId::JSON_ARRAY,
+            Self::JsonValue { .. } => TypeId::JSON_VALUE,
+            Self::JsonNodeOptions { .. } => TypeId::JSON_NODE_OPTIONS,
+            Self::SequencePosition { .. } => TypeId::SEQUENCE_POSITION,
+            Self::PipeOptions { .. } => TypeId::PIPE_OPTIONS,
+            Self::Pipe { .. } => TypeId::PIPE,
+            Self::PipeWriter { .. } => TypeId::PIPE_WRITER,
+            Self::PipeReader { .. } => TypeId::PIPE_READER,
+            Self::PipeReadResult { .. } => TypeId::PIPE_READ_RESULT,
+            Self::PipeFlushResult { .. } => TypeId::PIPE_FLUSH_RESULT,
         }
     }
 
@@ -3904,7 +4101,11 @@ impl HeapObject {
     pub fn estimated_bytes(&self) -> usize {
         let mv_size = size_of::<ManagedValue>();
         let extra = match self {
-            Self::String(s) => s.len(),
+            Self::String(s)
+            | Self::JsonValue {
+                scalar: JsonNodeScalar::String(s) | JsonNodeScalar::ParsedNumber(s),
+                ..
+            } => s.len(),
             Self::Instance { fields, .. } => fields.len().saturating_mul(mv_size),
             Self::Array { elements, .. } => elements.byte_len(),
             Self::StringBuilder { buffer } | Self::InterpolatedStringHandler { buffer } => {
@@ -4041,6 +4242,20 @@ impl HeapObject {
                 .map(|b| b.len().saturating_mul(size_of::<GcRef>()))
                 .fold(0usize, usize::saturating_add),
             Self::CompositeFormat { format, .. } => format.len(),
+            Self::JsonObject { properties, .. } => properties
+                .iter()
+                .map(|(k, _)| k.len().saturating_add(size_of::<(String, Option<GcRef>)>()))
+                .fold(0usize, usize::saturating_add),
+            Self::JsonArray { items, .. } => items.len().saturating_mul(size_of::<Option<GcRef>>()),
+            Self::Pipe {
+                uncommitted_bytes,
+                unread_bytes,
+                pending_flushes,
+                ..
+            } => uncommitted_bytes
+                .len()
+                .saturating_add(unread_bytes.len())
+                .saturating_add(pending_flushes.len().saturating_mul(size_of::<GcRef>())),
             _ => 0,
         };
         Self::OBJECT_HEADER_BYTES.saturating_add(extra)

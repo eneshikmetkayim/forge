@@ -60,7 +60,9 @@ pub mod jwt;
 pub mod keyring;
 pub mod pkce;
 pub mod policy;
+pub mod revocation;
 pub mod session;
+pub mod webhook;
 
 use forge_foundation::{ErrorCode, ErrorDomain, ForgeError};
 
@@ -88,8 +90,13 @@ pub use policy::{
     AuthPolicy, AuthRejection, WWW_AUTHENTICATE_BEARER, authorize_authorization_header,
     authorize_request,
 };
+pub use revocation::{RevocationStats, TokenRevocationList};
 pub use session::{
     IssuedRefreshToken, RefreshTokenStore, ReuseBreachEvent, RotatedRefreshToken, SessionConfig,
+};
+pub use webhook::{
+    VerifiedWebhook, WebhookSignatureScheme, WebhookSignatureVerifier, sign_webhook_ed25519_v2,
+    sign_webhook_hmac_v1,
 };
 
 /// Error code for an invalid or empty HS256 signing key.
@@ -129,6 +136,22 @@ pub const ERR_AUTH_INVALID_PKCE: ErrorCode = ErrorCode::new(ErrorDomain::Foundat
 
 /// Error code when a PKCE `code_verifier` does not match its expected `code_challenge`.
 pub const ERR_AUTH_PKCE_MISMATCH: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 1211);
+
+/// Error code for invalid [`TokenRevocationList`] capacity or empty `jti` input.
+pub const ERR_AUTH_INVALID_REVOCATION_CONFIG: ErrorCode =
+    ErrorCode::new(ErrorDomain::Foundation, 1212);
+
+/// Error code for malformed webhook signature headers.
+pub const ERR_AUTH_WEBHOOK_INVALID_HEADER: ErrorCode =
+    ErrorCode::new(ErrorDomain::Foundation, 1213);
+
+/// Error code when a webhook timestamp falls outside the allowed replay/skew window.
+pub const ERR_AUTH_WEBHOOK_TIMESTAMP_SKEW: ErrorCode =
+    ErrorCode::new(ErrorDomain::Foundation, 1214);
+
+/// Error code when a webhook signature fails cryptographic verification.
+pub const ERR_AUTH_WEBHOOK_INVALID_SIGNATURE: ErrorCode =
+    ErrorCode::new(ErrorDomain::Foundation, 1215);
 
 #[cfg(test)]
 mod tests {

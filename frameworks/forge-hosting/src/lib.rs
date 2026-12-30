@@ -66,6 +66,10 @@
 
 /// Pure-safe in-process topic event bus, backpressure policies, and dead-letter queue.
 pub mod event_bus;
+/// Structured liveness and readiness health probe registry with RFC 8259 JSON serialization.
+pub mod health_registry;
+/// Deterministic fencing-token lease manager preventing split-brain writes.
+pub mod lease;
 /// Transactional outbox store and deterministic relay processor with dead-lettering.
 pub mod outbox;
 /// Deterministic 5-field cron parser and fault-isolated job scheduler.
@@ -91,6 +95,11 @@ pub use crate::event_bus::{
     EventBusClock, EventBusMetrics, EventEnvelope, EventHandler, ManualEventBusClock,
     PublishReport, SubscriptionId, SystemEventBusClock, TopicPattern, validate_topic,
 };
+pub use crate::health_registry::{
+    HealthCheckEntry, HealthProbe, HealthRegistry, HealthReport, HealthStatus, ProbeKind,
+    ProbeOutcome,
+};
+pub use crate::lease::{LeaseGrant, LeaseManager};
 pub use crate::outbox::{
     InMemoryOutboxStore, ManualOutboxClock, OutboxClock, OutboxDispatcher, OutboxInsertOutcome,
     OutboxMessage, OutboxPollReport, OutboxRelay, OutboxRelayConfig, OutboxStatus,
@@ -133,6 +142,8 @@ pub const ERR_OUTBOX_INVALID_CONFIG: ErrorCode = ErrorCode::new(ErrorDomain::Fou
 pub const ERR_OUTBOX_INVALID_MESSAGE: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 411);
 /// Error code returned when an [`OutboxMessage`] identifier cannot be found in [`InMemoryOutboxStore`].
 pub const ERR_OUTBOX_MESSAGE_NOT_FOUND: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 412);
+/// Error code returned when a [`HealthRegistry`] probe registration has an empty or duplicate name.
+pub const ERR_HEALTH_INVALID_PROBE: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 413);
 
 const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 

@@ -287,7 +287,7 @@ impl Slider {
                 self.dragging = false;
                 was_dragging
             }
-            PointerEvent::Wheel { .. } => false,
+            PointerEvent::SecondaryDown(_) | PointerEvent::Wheel { .. } => false,
         }
     }
 

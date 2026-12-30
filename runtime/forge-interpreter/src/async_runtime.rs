@@ -16,11 +16,16 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use forge_corelib::{CoreValue, inspect_cancellation_token};
+use forge_corelib::{
+    CoreValue, append_bytes_to_pipe_uncommitted, dispatch_pipe_writer_buffer_method,
+    extract_memory_bytes_heap, inspect_cancellation_token, read_sequence_position_heap,
+};
 use forge_cts::default_value_for_element_type;
 use forge_eh::{BuiltInExceptionKind, allocate_exception};
 use forge_foundation::{ForgeError, Result};
-use forge_gc::{GcRef, HeapObject, ManagedValue, SpanBacking, TaskState, TypeId};
+use forge_gc::{
+    ArrayElementKind, ArrayStorage, GcRef, HeapObject, ManagedValue, SpanBacking, TaskState, TypeId,
+};
 use forge_metadata::{ElementType, MethodSig};
 use forge_threading::ManagedThreadId;
 
@@ -3241,6 +3246,861 @@ impl StepExec<'_, '_> {
                     self.state.register_cts_cancel_waiter(cts, wait_task)?;
                 }
                 current_frame_mut(call_stack)?.push(Value::ObjectRef(wait_task))?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    // ========================================================================
+    // System.IO.Pipelines.PipeWriter & PipeReader Async Backpressure Streaming
+    // ========================================================================
+
+    fn alloc_pipe_read_result_snapshot(
+        &mut self,
+        pipe_ref: GcRef,
+        is_canceled: bool,
+        is_completed: bool,
+    ) -> Result<GcRef> {
+        let bytes: Vec<u8> = match self.state.heap.get(pipe_ref)? {
+            HeapObject::Pipe { unread_bytes, .. } => unread_bytes.iter().copied().collect(),
+            _ => return Err(ForgeError::runtime(506, "expected Pipe object")),
+        };
+        let len = bytes.len();
+        let seq_type_id = self
+            .state
+            .types
+            .instantiate_generic_type_by_id_in_assemblies(
+                TypeId::READONLY_SEQUENCE_OF_T,
+                vec![ElementType::U1],
+                self.metadatas,
+            )?;
+        let data_opt = if len == 0 {
+            None
+        } else {
+            Some(
+                self.state
+                    .heap
+                    .alloc_array_with_storage(ArrayElementKind::U8, ArrayStorage::U8(bytes))?,
+            )
+        };
+        let seq_ref = self.state.heap.alloc_readonly_sequence(
+            seq_type_id,
+            ArrayElementKind::U8,
+            data_opt,
+            0,
+            len,
+        )?;
+        if let HeapObject::Pipe {
+            reading_in_progress,
+            snapshot_data,
+            snapshot_len,
+            ..
+        } = self.state.heap.get_mut(pipe_ref)?
+        {
+            *reading_in_progress = true;
+            *snapshot_data = data_opt;
+            *snapshot_len = len;
+        }
+        self.state
+            .heap
+            .alloc_pipe_read_result(seq_ref, is_canceled, is_completed)
+    }
+
+    fn wake_pipe_pending_reader_locked(
+        &mut self,
+        pipe_ref: GcRef,
+    ) -> Result<Vec<PendingContinuation>> {
+        let wake_info = match self.state.heap.get_mut(pipe_ref)? {
+            HeapObject::Pipe {
+                unread_bytes,
+                last_examined_rel,
+                writer_completed,
+                writer_exception,
+                read_canceled,
+                pending_read,
+                ..
+            } => {
+                let has_new_data = unread_bytes.len() > *last_examined_rel;
+                if pending_read.is_some() && (has_new_data || *writer_completed || *read_canceled) {
+                    let rt = pending_read.take();
+                    let was_canceled = core::mem::replace(read_canceled, false);
+                    rt.map(|t| (t, was_canceled, *writer_completed, *writer_exception))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        let Some((read_task, was_canceled, is_completed, writer_ex)) = wake_info else {
+            return Ok(Vec::new());
+        };
+        let is_pending = self
+            .state
+            .heap
+            .task_info(read_task)
+            .is_ok_and(|(_, st, _, _)| st == TaskState::Pending);
+        if !is_pending {
+            return Ok(Vec::new());
+        }
+        let transitioned = if let Some(ex_ref) = writer_ex {
+            self.state.heap.try_fault_task(read_task, ex_ref)?
+        } else {
+            let rr = self.alloc_pipe_read_result_snapshot(pipe_ref, was_canceled, is_completed)?;
+            self.state
+                .heap
+                .try_complete_task(read_task, ManagedValue::Object(rr))?
+        };
+        if transitioned {
+            self.state
+                .settle_task_and_collect_continuations(read_task, self.threads, None)
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    fn resume_pipe_pending_flushes_locked(
+        &mut self,
+        pipe_ref: GcRef,
+        force_canceled: bool,
+        force_completed: bool,
+    ) -> Result<Vec<PendingContinuation>> {
+        let (tasks, reader_completed, reader_ex) = match self.state.heap.get_mut(pipe_ref)? {
+            HeapObject::Pipe {
+                pause_writer_threshold,
+                resume_writer_threshold,
+                unread_bytes,
+                reader_completed,
+                reader_exception,
+                pending_flushes,
+                ..
+            } => {
+                if pending_flushes.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let below_resume = *pause_writer_threshold == 0
+                    || unread_bytes.len() < *resume_writer_threshold
+                    || (*resume_writer_threshold == 0 && unread_bytes.is_empty());
+                if !force_canceled && !force_completed && !*reader_completed && !below_resume {
+                    return Ok(Vec::new());
+                }
+                let drained: Vec<GcRef> = pending_flushes.drain(..).collect();
+                (
+                    drained,
+                    *reader_completed || force_completed,
+                    *reader_exception,
+                )
+            }
+            _ => return Ok(Vec::new()),
+        };
+
+        let mut ready = Vec::new();
+        for flush_task in tasks {
+            let is_pending = self
+                .state
+                .heap
+                .task_info(flush_task)
+                .is_ok_and(|(_, st, _, _)| st == TaskState::Pending);
+            if !is_pending {
+                continue;
+            }
+            let transitioned = if let Some(ex_ref) = reader_ex {
+                self.state.heap.try_fault_task(flush_task, ex_ref)?
+            } else {
+                let fr = self
+                    .state
+                    .heap
+                    .alloc_pipe_flush_result(force_canceled, reader_completed)?;
+                self.state
+                    .heap
+                    .try_complete_task(flush_task, ManagedValue::Object(fr))?
+            };
+            if transitioned {
+                ready.extend(self.state.settle_task_and_collect_continuations(
+                    flush_task,
+                    self.threads,
+                    None,
+                )?);
+            }
+        }
+        Ok(ready)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn perform_pipe_flush_async(
+        &mut self,
+        call_stack: &mut Vec<CallFrame>,
+        pipe_ref: GcRef,
+        ct_opt: Option<Value>,
+        offset: usize,
+    ) -> Result<()> {
+        let (cts_ref, is_canceled) = if let Some(ct_val) = ct_opt {
+            let (src, canc, _) = self.resolve_ct_arg(call_stack, ct_val, offset)?;
+            (src, canc)
+        } else {
+            (None, false)
+        };
+        let flush_task_type = self
+            .state
+            .types
+            .instantiate_generic_type_by_id_in_assemblies(
+                TypeId::TASK_OF_T,
+                vec![ElementType::Object],
+                self.metadatas,
+            )?;
+
+        let mut roots = vec![pipe_ref];
+        if let Some(c) = cts_ref {
+            roots.push(c);
+        }
+        self.maybe_collect_garbage(call_stack, &roots)?;
+
+        if is_canceled {
+            let ex_ref = allocate_exception(
+                &mut self.state.heap,
+                &self.state.types,
+                TypeId::TASK_CANCELED_EXCEPTION,
+                Some(BuiltInExceptionKind::TaskCanceledException.default_message()),
+            )?;
+            let task_ref = self.state.heap.alloc_task(
+                flush_task_type,
+                TaskState::Canceled,
+                ManagedValue::Null,
+                Some(ex_ref),
+            )?;
+            current_frame_mut(call_stack)?.push(Value::ObjectRef(task_ref))?;
+            return Ok(());
+        }
+
+        let (writer_completed, reader_completed, reader_ex, flush_canceled, should_pause) =
+            match self.state.heap.get_mut(pipe_ref)? {
+                HeapObject::Pipe {
+                    pause_writer_threshold,
+                    active_write_buffer,
+                    active_write_offset,
+                    uncommitted_bytes,
+                    unread_bytes,
+                    writer_completed,
+                    reader_completed,
+                    reader_exception,
+                    flush_canceled,
+                    ..
+                } => {
+                    if *writer_completed {
+                        (true, *reader_completed, *reader_exception, false, false)
+                    } else {
+                        if *reader_completed {
+                            uncommitted_bytes.clear();
+                        } else {
+                            unread_bytes.extend(uncommitted_bytes.drain(..));
+                        }
+                        *active_write_buffer = None;
+                        *active_write_offset = 0;
+                        let fc = core::mem::replace(flush_canceled, false);
+                        let pause = !fc
+                            && !*reader_completed
+                            && *pause_writer_threshold > 0
+                            && unread_bytes.len() >= *pause_writer_threshold;
+                        (false, *reader_completed, *reader_exception, fc, pause)
+                    }
+                }
+                _ => return Err(ForgeError::runtime(506, "expected Pipe object")),
+            };
+
+        if writer_completed {
+            return self.throw_builtin_with_message(
+                call_stack,
+                BuiltInExceptionKind::InvalidOperationException,
+                Some("Writing is not allowed after writer was completed."),
+            );
+        }
+
+        let ready_conts = self.wake_pipe_pending_reader_locked(pipe_ref)?;
+
+        if let Some(ex_ref) = reader_ex {
+            let fault_task = self.state.heap.alloc_task(
+                flush_task_type,
+                TaskState::Faulted,
+                ManagedValue::Null,
+                Some(ex_ref),
+            )?;
+            current_frame_mut(call_stack)?.push(Value::ObjectRef(fault_task))?;
+            if !ready_conts.is_empty() {
+                self.dispatch_settled_continuations(call_stack, ready_conts, true)?;
+            }
+            return Ok(());
+        }
+
+        if should_pause {
+            let pending_task = self.state.heap.alloc_task(
+                flush_task_type,
+                TaskState::Pending,
+                ManagedValue::Null,
+                None,
+            )?;
+            if let HeapObject::Pipe {
+                pending_flushes, ..
+            } = self.state.heap.get_mut(pipe_ref)?
+            {
+                pending_flushes.push_back(pending_task);
+            }
+            if let Some(cts) = cts_ref {
+                self.state.register_cts_cancel_waiter(cts, pending_task)?;
+            }
+            current_frame_mut(call_stack)?.push(Value::ObjectRef(pending_task))?;
+            if !ready_conts.is_empty() {
+                self.dispatch_settled_continuations(call_stack, ready_conts, true)?;
+            }
+            return Ok(());
+        }
+
+        let fr = self
+            .state
+            .heap
+            .alloc_pipe_flush_result(flush_canceled, reader_completed)?;
+        let done_task = self.state.heap.alloc_task(
+            flush_task_type,
+            TaskState::Completed,
+            ManagedValue::Object(fr),
+            None,
+        )?;
+        current_frame_mut(call_stack)?.push(Value::ObjectRef(done_task))?;
+        if !ready_conts.is_empty() {
+            self.dispatch_settled_continuations(call_stack, ready_conts, true)?;
+        }
+        Ok(())
+    }
+
+    /// Dispatches all methods on `System.IO.Pipelines.PipeWriter` (and `IBufferWriter<byte>`
+    /// calls routed to a `PipeWriter`).
+    #[allow(clippy::too_many_lines)]
+    pub(super) fn execute_pipe_writer_method(
+        &mut self,
+        call_stack: &mut Vec<CallFrame>,
+        method_name: &str,
+        sig: &MethodSig,
+        offset: usize,
+    ) -> Result<bool> {
+        if matches!(
+            method_name,
+            "GetMemory" | "GetSpan" | "Advance" | "get_UnflushedBytes"
+        ) {
+            let mem_byte_ty = self
+                .state
+                .types
+                .instantiate_generic_type_by_id_in_assemblies(
+                    TypeId::MEMORY_OF_T,
+                    vec![ElementType::U1],
+                    self.metadatas,
+                )?;
+            let span_byte_ty = self
+                .state
+                .types
+                .instantiate_generic_type_by_id_in_assemblies(
+                    TypeId::SPAN_OF_T,
+                    vec![ElementType::U1],
+                    self.metadatas,
+                )?;
+            let (receiver, core_args) = pop_core_receiver_and_args(call_stack, sig.params.len())?;
+            let outcome = self.run_corelib(call_stack, |ctx| {
+                dispatch_pipe_writer_buffer_method(
+                    ctx,
+                    mem_byte_ty,
+                    span_byte_ty,
+                    method_name,
+                    sig,
+                    receiver,
+                    &core_args,
+                )
+            })?;
+            return self.apply_corelib_outcome(call_stack, outcome);
+        }
+
+        let mut raw_args = Vec::with_capacity(sig.params.len());
+        let receiver = {
+            let frame = current_frame_mut(call_stack)?;
+            for _ in 0..sig.params.len() {
+                raw_args.push(frame.pop()?);
+            }
+            frame.pop()?
+        };
+        raw_args.reverse();
+
+        let Some(writer_ref) = self.expect_non_null_or_throw(call_stack, receiver, "PipeWriter")?
+        else {
+            return Ok(true);
+        };
+        let pipe_ref = match self.state.heap.get(writer_ref)? {
+            HeapObject::PipeWriter { pipe } => *pipe,
+            other => {
+                return Err(ForgeError::runtime(
+                    506,
+                    format!("expected PipeWriter, found {}", other.runtime_type_id()),
+                ));
+            }
+        };
+
+        match method_name {
+            "FlushAsync" if raw_args.len() <= 1 => {
+                self.perform_pipe_flush_async(
+                    call_stack,
+                    pipe_ref,
+                    raw_args.first().copied(),
+                    offset,
+                )?;
+                Ok(true)
+            }
+            "WriteAsync" if matches!(raw_args.len(), 1 | 2) => {
+                let src_core = raw_args[0].to_core_value()?;
+                let bytes = extract_memory_bytes_heap(&self.state.heap, src_core)?;
+                let max_temp = self.config.resources.max_temp_alloc_bytes;
+                if let Err(outcome) = append_bytes_to_pipe_uncommitted(
+                    &mut self.state.heap,
+                    pipe_ref,
+                    &bytes,
+                    max_temp,
+                )? {
+                    let _ = self.apply_corelib_outcome(call_stack, outcome)?;
+                    return Ok(true);
+                }
+                self.perform_pipe_flush_async(
+                    call_stack,
+                    pipe_ref,
+                    raw_args.get(1).copied(),
+                    offset,
+                )?;
+                Ok(true)
+            }
+            "Complete" | "CompleteAsync" if raw_args.len() <= 1 => {
+                let err_ref = match raw_args.first().copied() {
+                    Some(Value::ObjectRef(r)) => Some(r),
+                    _ => None,
+                };
+                if let HeapObject::Pipe {
+                    writer_completed,
+                    writer_exception,
+                    active_write_buffer,
+                    active_write_offset,
+                    ..
+                } = self.state.heap.get_mut(pipe_ref)?
+                    && !*writer_completed
+                {
+                    *writer_completed = true;
+                    *writer_exception = err_ref;
+                    *active_write_buffer = None;
+                    *active_write_offset = 0;
+                }
+                let ready_conts = self.wake_pipe_pending_reader_locked(pipe_ref)?;
+                if method_name == "CompleteAsync" {
+                    self.maybe_collect_garbage(call_stack, &[pipe_ref])?;
+                    let done = self.state.heap.alloc_task(
+                        TypeId::TASK,
+                        TaskState::Completed,
+                        ManagedValue::Null,
+                        None,
+                    )?;
+                    current_frame_mut(call_stack)?.push(Value::ObjectRef(done))?;
+                }
+                if !ready_conts.is_empty() {
+                    self.dispatch_settled_continuations(call_stack, ready_conts, true)?;
+                }
+                Ok(true)
+            }
+            "CancelPendingFlush" if raw_args.is_empty() => {
+                let ready_conts = self.resume_pipe_pending_flushes_locked(pipe_ref, true, false)?;
+                if ready_conts.is_empty()
+                    && let HeapObject::Pipe { flush_canceled, .. } =
+                        self.state.heap.get_mut(pipe_ref)?
+                {
+                    *flush_canceled = true;
+                }
+                if !ready_conts.is_empty() {
+                    self.dispatch_settled_continuations(call_stack, ready_conts, true)?;
+                }
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// Dispatches all methods on `System.IO.Pipelines.PipeReader`.
+    #[allow(clippy::too_many_lines)]
+    pub(super) fn execute_pipe_reader_method(
+        &mut self,
+        call_stack: &mut Vec<CallFrame>,
+        method_name: &str,
+        sig: &MethodSig,
+        offset: usize,
+    ) -> Result<bool> {
+        let mut raw_args = Vec::with_capacity(sig.params.len());
+        let receiver = {
+            let frame = current_frame_mut(call_stack)?;
+            for _ in 0..sig.params.len() {
+                raw_args.push(frame.pop()?);
+            }
+            frame.pop()?
+        };
+        raw_args.reverse();
+
+        let Some(reader_ref) = self.expect_non_null_or_throw(call_stack, receiver, "PipeReader")?
+        else {
+            return Ok(true);
+        };
+        let pipe_ref = match self.state.heap.get(reader_ref)? {
+            HeapObject::PipeReader { pipe } => *pipe,
+            other => {
+                return Err(ForgeError::runtime(
+                    506,
+                    format!("expected PipeReader, found {}", other.runtime_type_id()),
+                ));
+            }
+        };
+
+        match method_name {
+            "TryRead" if raw_args.len() == 1 => {
+                let out_addr = raw_args[0];
+                let (
+                    reader_completed,
+                    reading_in_progress,
+                    writer_ex,
+                    has_ready,
+                    was_canceled,
+                    writer_completed,
+                ) = match self.state.heap.get_mut(pipe_ref)? {
+                    HeapObject::Pipe {
+                        unread_bytes,
+                        last_examined_rel,
+                        reading_in_progress,
+                        writer_completed,
+                        writer_exception,
+                        reader_completed,
+                        read_canceled,
+                        ..
+                    } => {
+                        let ready = unread_bytes.len() > *last_examined_rel
+                            || *writer_completed
+                            || *read_canceled;
+                        let canc = if ready {
+                            core::mem::replace(read_canceled, false)
+                        } else {
+                            false
+                        };
+                        (
+                            *reader_completed,
+                            *reading_in_progress,
+                            *writer_exception,
+                            ready,
+                            canc,
+                            *writer_completed,
+                        )
+                    }
+                    _ => return Err(ForgeError::runtime(506, "expected Pipe object")),
+                };
+                if reader_completed || reading_in_progress {
+                    self.throw_builtin_with_message(
+                        call_stack,
+                        BuiltInExceptionKind::InvalidOperationException,
+                        Some("Reading is not allowed after reader was completed or while a read is already in progress."),
+                    )?;
+                    return Ok(true);
+                }
+                if let Some(ex_ref) = writer_ex {
+                    self.dispatch_managed_exception(call_stack, ex_ref)?;
+                    return Ok(true);
+                }
+                self.maybe_collect_garbage(call_stack, &[pipe_ref])?;
+                if has_ready {
+                    let rr = self.alloc_pipe_read_result_snapshot(
+                        pipe_ref,
+                        was_canceled,
+                        writer_completed,
+                    )?;
+                    self.write_managed_address(call_stack, out_addr, Value::ObjectRef(rr), offset)?;
+                    current_frame_mut(call_stack)?.push(Value::I32(1))?;
+                } else {
+                    let seq_ty = self
+                        .state
+                        .types
+                        .instantiate_generic_type_by_id_in_assemblies(
+                            TypeId::READONLY_SEQUENCE_OF_T,
+                            vec![ElementType::U1],
+                            self.metadatas,
+                        )?;
+                    let empty_seq = self.state.heap.alloc_readonly_sequence(
+                        seq_ty,
+                        ArrayElementKind::U8,
+                        None,
+                        0,
+                        0,
+                    )?;
+                    let empty_rr = self
+                        .state
+                        .heap
+                        .alloc_pipe_read_result(empty_seq, false, false)?;
+                    self.write_managed_address(
+                        call_stack,
+                        out_addr,
+                        Value::ObjectRef(empty_rr),
+                        offset,
+                    )?;
+                    current_frame_mut(call_stack)?.push(Value::I32(0))?;
+                }
+                Ok(true)
+            }
+            "ReadAsync" if raw_args.len() <= 1 => {
+                let (cts_ref, is_canceled) = if let Some(&ct_val) = raw_args.first() {
+                    let (src, canc, _) = self.resolve_ct_arg(call_stack, ct_val, offset)?;
+                    (src, canc)
+                } else {
+                    (None, false)
+                };
+                let read_task_type = self
+                    .state
+                    .types
+                    .instantiate_generic_type_by_id_in_assemblies(
+                        TypeId::TASK_OF_T,
+                        vec![ElementType::Object],
+                        self.metadatas,
+                    )?;
+                let mut roots = vec![pipe_ref];
+                if let Some(c) = cts_ref {
+                    roots.push(c);
+                }
+                self.maybe_collect_garbage(call_stack, &roots)?;
+
+                if is_canceled {
+                    let ex_ref = allocate_exception(
+                        &mut self.state.heap,
+                        &self.state.types,
+                        TypeId::TASK_CANCELED_EXCEPTION,
+                        Some(BuiltInExceptionKind::TaskCanceledException.default_message()),
+                    )?;
+                    let task_ref = self.state.heap.alloc_task(
+                        read_task_type,
+                        TaskState::Canceled,
+                        ManagedValue::Null,
+                        Some(ex_ref),
+                    )?;
+                    current_frame_mut(call_stack)?.push(Value::ObjectRef(task_ref))?;
+                    return Ok(true);
+                }
+
+                let (
+                    reader_completed,
+                    reading_in_progress,
+                    writer_ex,
+                    has_ready,
+                    was_canceled,
+                    writer_completed,
+                ) = match self.state.heap.get_mut(pipe_ref)? {
+                    HeapObject::Pipe {
+                        unread_bytes,
+                        last_examined_rel,
+                        reading_in_progress,
+                        writer_completed,
+                        writer_exception,
+                        reader_completed,
+                        read_canceled,
+                        ..
+                    } => {
+                        let ready = unread_bytes.len() > *last_examined_rel
+                            || *writer_completed
+                            || *read_canceled;
+                        let canc = if ready {
+                            core::mem::replace(read_canceled, false)
+                        } else {
+                            false
+                        };
+                        (
+                            *reader_completed,
+                            *reading_in_progress,
+                            *writer_exception,
+                            ready,
+                            canc,
+                            *writer_completed,
+                        )
+                    }
+                    _ => return Err(ForgeError::runtime(506, "expected Pipe object")),
+                };
+
+                if reader_completed || reading_in_progress {
+                    self.throw_builtin_with_message(
+                        call_stack,
+                        BuiltInExceptionKind::InvalidOperationException,
+                        Some("Reading is not allowed after reader was completed or while a read is already in progress."),
+                    )?;
+                    return Ok(true);
+                }
+                if let Some(ex_ref) = writer_ex {
+                    let fault_task = self.state.heap.alloc_task(
+                        read_task_type,
+                        TaskState::Faulted,
+                        ManagedValue::Null,
+                        Some(ex_ref),
+                    )?;
+                    current_frame_mut(call_stack)?.push(Value::ObjectRef(fault_task))?;
+                    return Ok(true);
+                }
+                if has_ready {
+                    let rr = self.alloc_pipe_read_result_snapshot(
+                        pipe_ref,
+                        was_canceled,
+                        writer_completed,
+                    )?;
+                    let done_task = self.state.heap.alloc_task(
+                        read_task_type,
+                        TaskState::Completed,
+                        ManagedValue::Object(rr),
+                        None,
+                    )?;
+                    current_frame_mut(call_stack)?.push(Value::ObjectRef(done_task))?;
+                    return Ok(true);
+                }
+
+                let pending_task = self.state.heap.alloc_task(
+                    read_task_type,
+                    TaskState::Pending,
+                    ManagedValue::Null,
+                    None,
+                )?;
+                if let HeapObject::Pipe { pending_read, .. } = self.state.heap.get_mut(pipe_ref)? {
+                    *pending_read = Some(pending_task);
+                }
+                if let Some(cts) = cts_ref {
+                    self.state.register_cts_cancel_waiter(cts, pending_task)?;
+                }
+                current_frame_mut(call_stack)?.push(Value::ObjectRef(pending_task))?;
+                Ok(true)
+            }
+            "AdvanceTo" if matches!(raw_args.len(), 1 | 2) => {
+                let consumed_core = raw_args[0].to_core_value()?;
+                let examined_core = raw_args
+                    .get(1)
+                    .copied()
+                    .unwrap_or(raw_args[0])
+                    .to_core_value()?;
+                let (c_obj, c_int) = read_sequence_position_heap(&self.state.heap, consumed_core)?;
+                let (e_obj, e_int) = read_sequence_position_heap(&self.state.heap, examined_core)?;
+
+                let (reading_in_progress, snap_data, snap_len) =
+                    match self.state.heap.get(pipe_ref)? {
+                        HeapObject::Pipe {
+                            reading_in_progress,
+                            snapshot_data,
+                            snapshot_len,
+                            ..
+                        } => (*reading_in_progress, *snapshot_data, *snapshot_len),
+                        _ => return Err(ForgeError::runtime(506, "expected Pipe object")),
+                    };
+                if !reading_in_progress {
+                    self.throw_builtin_with_message(
+                        call_stack,
+                        BuiltInExceptionKind::InvalidOperationException,
+                        Some("No reading operation to complete."),
+                    )?;
+                    return Ok(true);
+                }
+
+                let validate_pos = |obj: Option<GcRef>, int: i32| -> Option<usize> {
+                    let u = usize::try_from(int).ok()?;
+                    if snap_len == 0 {
+                        (u == 0 && (obj.is_none() || obj == snap_data)).then_some(0)
+                    } else if obj == snap_data && u <= snap_len {
+                        Some(u)
+                    } else {
+                        None
+                    }
+                };
+                let (Some(c_rel), Some(e_rel)) =
+                    (validate_pos(c_obj, c_int), validate_pos(e_obj, e_int))
+                else {
+                    self.throw_builtin(
+                        call_stack,
+                        BuiltInExceptionKind::ArgumentOutOfRangeException,
+                    )?;
+                    return Ok(true);
+                };
+                if c_rel > e_rel {
+                    self.throw_builtin(
+                        call_stack,
+                        BuiltInExceptionKind::ArgumentOutOfRangeException,
+                    )?;
+                    return Ok(true);
+                }
+
+                if let HeapObject::Pipe {
+                    unread_bytes,
+                    last_examined_rel,
+                    reading_in_progress,
+                    snapshot_data,
+                    snapshot_len,
+                    ..
+                } = self.state.heap.get_mut(pipe_ref)?
+                {
+                    let drain_n = c_rel.min(unread_bytes.len());
+                    unread_bytes.drain(..drain_n);
+                    *last_examined_rel = e_rel.saturating_sub(drain_n).min(unread_bytes.len());
+                    *reading_in_progress = false;
+                    *snapshot_data = None;
+                    *snapshot_len = 0;
+                }
+
+                let ready_conts =
+                    self.resume_pipe_pending_flushes_locked(pipe_ref, false, false)?;
+                if !ready_conts.is_empty() {
+                    self.dispatch_settled_continuations(call_stack, ready_conts, true)?;
+                }
+                Ok(true)
+            }
+            "Complete" | "CompleteAsync" if raw_args.len() <= 1 => {
+                let err_ref = match raw_args.first().copied() {
+                    Some(Value::ObjectRef(r)) => Some(r),
+                    _ => None,
+                };
+                if let HeapObject::Pipe {
+                    unread_bytes,
+                    last_examined_rel,
+                    reading_in_progress,
+                    snapshot_data,
+                    snapshot_len,
+                    reader_completed,
+                    reader_exception,
+                    ..
+                } = self.state.heap.get_mut(pipe_ref)?
+                    && !*reader_completed
+                {
+                    *reader_completed = true;
+                    *reader_exception = err_ref;
+                    unread_bytes.clear();
+                    *last_examined_rel = 0;
+                    *reading_in_progress = false;
+                    *snapshot_data = None;
+                    *snapshot_len = 0;
+                }
+                let ready_conts = self.resume_pipe_pending_flushes_locked(pipe_ref, false, true)?;
+                if method_name == "CompleteAsync" {
+                    self.maybe_collect_garbage(call_stack, &[pipe_ref])?;
+                    let done = self.state.heap.alloc_task(
+                        TypeId::TASK,
+                        TaskState::Completed,
+                        ManagedValue::Null,
+                        None,
+                    )?;
+                    current_frame_mut(call_stack)?.push(Value::ObjectRef(done))?;
+                }
+                if !ready_conts.is_empty() {
+                    self.dispatch_settled_continuations(call_stack, ready_conts, true)?;
+                }
+                Ok(true)
+            }
+            "CancelPendingRead" if raw_args.is_empty() => {
+                if let HeapObject::Pipe { read_canceled, .. } = self.state.heap.get_mut(pipe_ref)? {
+                    *read_canceled = true;
+                }
+                let ready_conts = self.wake_pipe_pending_reader_locked(pipe_ref)?;
+                if !ready_conts.is_empty() {
+                    self.dispatch_settled_continuations(call_stack, ready_conts, true)?;
+                }
                 Ok(true)
             }
             _ => Ok(false),

@@ -113,6 +113,10 @@ struct Slot {
     generation: u32,
     allocated_bytes: usize,
     object: Option<HeapObject>,
+    /// Lazily materialized contiguous UTF-16 code-unit buffer for immutable
+    /// [`HeapObject::String`] instances, cleared on sweep so JIT `String.get_Chars`
+    /// and `String.get_Length` can obtain a GC-safe `(ptr, len)` view with zero `unsafe`.
+    string_utf16: Option<Vec<u16>>,
 }
 
 const fn next_generation(current: u32) -> u32 {
@@ -4083,6 +4087,77 @@ impl GcHeap {
         }
     }
 
+    /// Returns the raw UTF-16 code-unit backing-buffer base address and length `(addr, len)`
+    /// for a live immutable [`HeapObject::String`], lazily materializing and caching a
+    /// contiguous `Vec<u16>` inside the non-moving slot.
+    ///
+    /// Returns `None` if `r` is stale or does not refer to a [`HeapObject::String`].
+    /// Because `System.String` is immutable and [`GcHeap`] is non-moving mark-sweep, the
+    /// returned pointer remains valid as long as `r` remains rooted and is not swept.
+    pub fn string_utf16_raw_view(&mut self, r: GcRef) -> Option<(usize, usize)> {
+        let idx = self.resolve_slot(r).ok()?;
+        let slot = self.slots.get_mut(idx)?;
+        let Some(HeapObject::String(s)) = &slot.object else {
+            return None;
+        };
+        let buf = slot
+            .string_utf16
+            .get_or_insert_with(|| s.encode_utf16().collect());
+        Some((buf.as_ptr().addr(), buf.len()))
+    }
+
+    /// Returns the UTF-16 code-unit length of a live [`HeapObject::String`], populating the
+    /// slot's cached UTF-16 buffer if not yet materialized.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is stale/invalid or not a [`HeapObject::String`].
+    pub fn string_utf16_len(&mut self, r: GcRef) -> Result<usize> {
+        let idx = self.resolve_slot(r)?;
+        let slot = &mut self.slots[idx];
+        let Some(HeapObject::String(s)) = &slot.object else {
+            let actual = slot
+                .object
+                .as_ref()
+                .map_or(TypeId::OBJECT, HeapObject::runtime_type_id);
+            return Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a System.String"),
+            )
+            .with_context(format!("actual_type={actual}")));
+        };
+        let buf = slot
+            .string_utf16
+            .get_or_insert_with(|| s.encode_utf16().collect());
+        Ok(buf.len())
+    }
+
+    /// Reads the UTF-16 code unit at `index` from a live [`HeapObject::String`], returning
+    /// `Ok(None)` if `index` is out of bounds.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if `r` is stale/invalid or not a [`HeapObject::String`].
+    pub fn string_utf16_char_at(&mut self, r: GcRef, index: usize) -> Result<Option<u16>> {
+        let idx = self.resolve_slot(r)?;
+        let slot = &mut self.slots[idx];
+        let Some(HeapObject::String(s)) = &slot.object else {
+            let actual = slot
+                .object
+                .as_ref()
+                .map_or(TypeId::OBJECT, HeapObject::runtime_type_id);
+            return Err(ForgeError::runtime(
+                506,
+                format!("managed object {r} is not a System.String"),
+            )
+            .with_context(format!("actual_type={actual}")));
+        };
+        let buf = slot
+            .string_utf16
+            .get_or_insert_with(|| s.encode_utf16().collect());
+        Ok(buf.get(index).copied())
+    }
+
     /// Allocates a managed `System.Text.CompositeFormat` object on the heap.
     ///
     /// # Errors
@@ -4717,6 +4792,200 @@ impl GcHeap {
         })
     }
 
+    /// Allocates a mutable `System.Text.Json.Nodes.JsonObject` node.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap allocation limit is exceeded.
+    pub fn alloc_json_object(&mut self, case_insensitive: bool) -> Result<GcRef> {
+        self.alloc(HeapObject::JsonObject {
+            parent: None,
+            case_insensitive,
+            properties: Vec::new(),
+        })
+    }
+
+    /// Allocates a mutable `System.Text.Json.Nodes.JsonArray` node.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap allocation limit is exceeded.
+    pub fn alloc_json_array(&mut self) -> Result<GcRef> {
+        self.alloc(HeapObject::JsonArray {
+            parent: None,
+            items: Vec::new(),
+        })
+    }
+
+    /// Allocates a mutable `System.Text.Json.Nodes.JsonValue` scalar node.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap allocation limit is exceeded.
+    pub fn alloc_json_value(&mut self, scalar: crate::types::JsonNodeScalar) -> Result<GcRef> {
+        self.alloc(HeapObject::JsonValue {
+            parent: None,
+            scalar,
+        })
+    }
+
+    /// Allocates a `System.Text.Json.Nodes.JsonNodeOptions` value-type instance.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap allocation limit is exceeded.
+    pub fn alloc_json_node_options(
+        &mut self,
+        property_name_case_insensitive: bool,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::JsonNodeOptions {
+            property_name_case_insensitive,
+        })
+    }
+
+    /// Allocates a `System.SequencePosition` cursor value.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap allocation limit is exceeded.
+    pub fn alloc_sequence_position(
+        &mut self,
+        object: Option<GcRef>,
+        integer: i32,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::SequencePosition { object, integer })
+    }
+
+    /// Allocates a single-segment `System.Buffers.ReadOnlySequence<T>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap allocation limit is exceeded.
+    pub fn alloc_readonly_sequence(
+        &mut self,
+        type_id: TypeId,
+        element_kind: ArrayElementKind,
+        data: Option<GcRef>,
+        start: usize,
+        length: usize,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::ReadOnlySequence {
+            type_id,
+            element_kind,
+            data,
+            start,
+            length,
+        })
+    }
+
+    /// Allocates a `System.IO.Pipelines.PipeOptions` configuration instance.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap allocation limit is exceeded.
+    pub fn alloc_pipe_options(
+        &mut self,
+        pause_writer_threshold: i64,
+        resume_writer_threshold: i64,
+        minimum_segment_size: i32,
+        use_synchronization_context: bool,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::PipeOptions {
+            pause_writer_threshold,
+            resume_writer_threshold,
+            minimum_segment_size,
+            use_synchronization_context,
+        })
+    }
+
+    /// Allocates a `System.IO.Pipelines.Pipe` bounded backpressure streaming queue.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap allocation limit is exceeded.
+    pub fn alloc_pipe(
+        &mut self,
+        pause_writer_threshold: usize,
+        resume_writer_threshold: usize,
+        minimum_segment_size: usize,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::Pipe {
+            pause_writer_threshold,
+            resume_writer_threshold,
+            minimum_segment_size,
+            active_write_buffer: None,
+            active_write_offset: 0,
+            uncommitted_bytes: Vec::new(),
+            unread_bytes: VecDeque::new(),
+            last_examined_rel: 0,
+            snapshot_data: None,
+            snapshot_len: 0,
+            reading_in_progress: false,
+            writer_completed: false,
+            writer_exception: None,
+            reader_completed: false,
+            reader_exception: None,
+            read_canceled: false,
+            flush_canceled: false,
+            pending_read: None,
+            pending_flushes: VecDeque::new(),
+            reader_ref: None,
+            writer_ref: None,
+        })
+    }
+
+    /// Allocates a `System.IO.Pipelines.PipeWriter` wrapper bound to `pipe`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap allocation limit is exceeded.
+    pub fn alloc_pipe_writer(&mut self, pipe: GcRef) -> Result<GcRef> {
+        self.alloc(HeapObject::PipeWriter { pipe })
+    }
+
+    /// Allocates a `System.IO.Pipelines.PipeReader` wrapper bound to `pipe`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap allocation limit is exceeded.
+    pub fn alloc_pipe_reader(&mut self, pipe: GcRef) -> Result<GcRef> {
+        self.alloc(HeapObject::PipeReader { pipe })
+    }
+
+    /// Allocates a `System.IO.Pipelines.ReadResult` value.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap allocation limit is exceeded.
+    pub fn alloc_pipe_read_result(
+        &mut self,
+        buffer: GcRef,
+        is_canceled: bool,
+        is_completed: bool,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::PipeReadResult {
+            buffer,
+            is_canceled,
+            is_completed,
+        })
+    }
+
+    /// Allocates a `System.IO.Pipelines.FlushResult` value.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ForgeError`] if the heap allocation limit is exceeded.
+    pub fn alloc_pipe_flush_result(
+        &mut self,
+        is_canceled: bool,
+        is_completed: bool,
+    ) -> Result<GcRef> {
+        self.alloc(HeapObject::PipeFlushResult {
+            is_canceled,
+            is_completed,
+        })
+    }
+
     /// Returns every outgoing [`GcRef`] directly referenced by the live object `r`
     /// (visiting all [`ManagedValue::Object`] entries in `Instance.fields` and
     /// `Array.elements`).
@@ -4785,6 +5054,7 @@ impl GcHeap {
                     surviving_bytes = surviving_bytes.saturating_add(obj_bytes);
                 } else {
                     slot.object = None;
+                    slot.string_utf16 = None;
                     slot.allocated_bytes = 0;
                     slot.generation = next_generation(slot.generation);
                     if let Ok(slot_u32) = u32::try_from(idx) {
@@ -4825,6 +5095,7 @@ impl GcHeap {
             })?;
             slot.allocated_bytes = obj_bytes;
             slot.object = Some(obj);
+            slot.string_utf16 = None;
             GcRef::new(slot_u32, slot.generation)
         } else {
             let slot_u32 = u32::try_from(self.slots.len()).map_err(|_| {
@@ -4834,6 +5105,7 @@ impl GcHeap {
                 generation: 1,
                 allocated_bytes: obj_bytes,
                 object: Some(obj),
+                string_utf16: None,
             });
             GcRef::new(slot_u32, 1)
         };
@@ -4947,7 +5219,83 @@ impl GcHeap {
             | HeapObject::WebSocketReceiveResult { .. }
             | HeapObject::CompositeFormat { .. }
             | HeapObject::MediaTypeHeaderValue { .. }
-            | HeapObject::Rune { .. } => {}
+            | HeapObject::Rune { .. }
+            | HeapObject::JsonNodeOptions { .. }
+            | HeapObject::PipeOptions { .. }
+            | HeapObject::PipeFlushResult { .. } => {}
+            HeapObject::JsonObject {
+                parent, properties, ..
+            } => {
+                if let Some(p) = parent {
+                    out.push(*p);
+                }
+                for (_, val) in properties {
+                    if let Some(v) = val {
+                        out.push(*v);
+                    }
+                }
+            }
+            HeapObject::JsonArray { parent, items } => {
+                if let Some(p) = parent {
+                    out.push(*p);
+                }
+                out.extend(items.iter().flatten().copied());
+            }
+            HeapObject::JsonValue { parent, .. } => {
+                if let Some(p) = parent {
+                    out.push(*p);
+                }
+            }
+            HeapObject::SequencePosition { object, .. } => {
+                if let Some(obj) = object {
+                    out.push(*obj);
+                }
+            }
+            HeapObject::ReadOnlySequence { data, .. } => {
+                if let Some(d) = data {
+                    out.push(*d);
+                }
+            }
+            HeapObject::Pipe {
+                active_write_buffer,
+                snapshot_data,
+                writer_exception,
+                reader_exception,
+                pending_read,
+                pending_flushes,
+                reader_ref,
+                writer_ref,
+                ..
+            } => {
+                if let Some(b) = active_write_buffer {
+                    out.push(*b);
+                }
+                if let Some(s) = snapshot_data {
+                    out.push(*s);
+                }
+                if let Some(e) = writer_exception {
+                    out.push(*e);
+                }
+                if let Some(e) = reader_exception {
+                    out.push(*e);
+                }
+                if let Some(r) = pending_read {
+                    out.push(*r);
+                }
+                out.extend(pending_flushes.iter().copied());
+                if let Some(r) = reader_ref {
+                    out.push(*r);
+                }
+                if let Some(w) = writer_ref {
+                    out.push(*w);
+                }
+            }
+            HeapObject::PipeWriter { pipe } | HeapObject::PipeReader { pipe } => {
+                out.push(*pipe);
+            }
+            HeapObject::PipeReadResult { buffer, .. } => {
+                out.push(*buffer);
+            }
             HeapObject::StringRuneEnumerator { text, .. } => {
                 if let Some(t) = text {
                     out.push(*t);

@@ -47,6 +47,8 @@ pub mod hedge;
 pub mod idempotency;
 pub mod pipeline;
 pub mod retry;
+pub mod retry_budget;
+pub mod sliding_breaker;
 pub mod timeout;
 
 use forge_foundation::{ErrorCode, ErrorDomain};
@@ -67,6 +69,10 @@ pub use pipeline::{
 pub use retry::{
     BackoffSleeper, BackoffStrategy, BoxSleepFuture, RecordingSleeper, RetryPolicy, TokioSleeper,
     always_retry,
+};
+pub use retry_budget::{RetryBudget, RetryBudgetConfig, RetryBudgetSnapshot};
+pub use sliding_breaker::{
+    SlidingBreakerConfig, SlidingBreakerSnapshot, SlidingWindowCircuitBreaker,
 };
 pub use timeout::TimeoutPolicy;
 
