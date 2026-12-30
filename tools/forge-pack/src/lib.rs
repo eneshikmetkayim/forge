@@ -27,11 +27,16 @@
 pub mod audit;
 pub mod bundle;
 pub mod cli;
+pub mod diff;
 pub mod manifest;
+pub mod provenance;
 pub mod sbom;
 pub mod zip;
 
-use forge_foundation::{ErrorCode, ErrorDomain};
+use forge_foundation::{ErrorCode, ErrorDomain, ForgeError};
+
+/// Error type returned by `forge-pack` packaging, provenance, diff, and audit APIs.
+pub type PackError = ForgeError;
 
 pub use audit::{
     APPROVED_UNSAFE_CRATES, CrateUnsafeStatus, UnsafeSite, UnsafeSiteKind, WorkspaceUnsafeAudit,
@@ -46,12 +51,24 @@ pub use bundle::{
     verify_staged_bundle, write_directory_sha256sums,
 };
 pub use cli::{
-    BundleArgs, CliCommand, CliOutput, ExtractArgs, ManifestArgs, SbomArgs, StageArgs, VerifyArgs,
-    execute_command, parse_args,
+    BundleArgs, CliCommand, CliOutput, DiffArgs, ExtractArgs, ManifestArgs, ProvenanceArgs,
+    SbomArgs, StageArgs, VerifyArgs, execute_command, parse_args,
+};
+pub use diff::{
+    BundleDiffReport, BundleFileSummary, ModifiedBundleFile, diff_staged_bundles,
+    format_bundle_diff_human, format_bundle_diff_json,
 };
 pub use manifest::{
     DEFAULT_MAX_VERSION_TESTED, DEFAULT_MIN_WINDOWS_11_VERSION, ManifestValidationReport,
     MsixManifestSpec, generate_appx_manifest, validate_appx_manifest, xml_escape,
+};
+pub use provenance::{
+    DEFAULT_BUILDER_ID, DEFAULT_REPO_URI, IN_TOTO_STATEMENT_TYPE, ProvenanceRequest,
+    ProvenanceVerifyReport, SLSA_BUILD_TYPE, SLSA_PROVENANCE_PREDICATE_TYPE, SlsaBuildDefinition,
+    SlsaBuildMetadata, SlsaBuilder, SlsaExternalParameters, SlsaInternalParameters,
+    SlsaProvenancePredicate, SlsaProvenanceStatement, SlsaResourceDescriptor, SlsaRunDetails,
+    SlsaSubject, TamperedSubject, generate_slsa_provenance, generate_slsa_provenance_json,
+    render_slsa_provenance_json, verify_slsa_provenance,
 };
 pub use sbom::{
     CargoLockDocument, CargoLockPackage, DEFAULT_DETERMINISTIC_TIMESTAMP, DEFAULT_SBOM_FILENAME,

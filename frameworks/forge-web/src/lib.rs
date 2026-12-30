@@ -61,12 +61,14 @@ pub mod compression;
 pub mod context;
 pub mod drain;
 pub mod etag;
+pub mod group;
 pub mod health;
 pub mod observability;
 pub mod problem;
 pub mod request_id;
 pub mod router;
 pub mod security_headers;
+pub mod sse_response;
 pub mod static_files;
 pub mod validation;
 pub mod ws_route;
@@ -99,6 +101,7 @@ pub use forge_http::{
     RateLimitPolicy, RateLimiterMiddleware, SseEvent, SseResponse, StatusCode,
     SystemRateLimitClock, WsConfig, WsConnection, WsFrame, WsOpcode,
 };
+pub use group::{GroupMiddleware, RouteGroup, normalize_group_path};
 pub use health::{
     HEALTH_LIVE_PATH, HEALTH_READY_PATH, HealthCheck, HealthCheckFuture, HealthCheckResult,
     HealthRegistry, HealthReport, HealthStatus,
@@ -126,6 +129,7 @@ pub use security_headers::{
     HttpsRedirectStatus, SecurityHeadersConfig, SecurityHeadersMiddleware, SecurityHeadersService,
     validate_redirect_host,
 };
+pub use sse_response::SseStreamResponse;
 pub use static_files::{
     StaticFilesConfig, StaticFilesMiddleware, StaticFilesService, detect_mime_type,
     resolve_safe_static_path, serve_static_file,

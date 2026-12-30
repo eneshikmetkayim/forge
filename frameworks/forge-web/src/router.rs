@@ -173,6 +173,26 @@ impl Router {
         self
     }
 
+    /// Mounts all routes (with normalized paths and scoped middleware wrappers)
+    /// from a [`crate::RouteGroup`] into this router.
+    #[must_use]
+    pub fn mount_group(self, group: crate::group::RouteGroup) -> Self {
+        self.merge(group.into_router())
+    }
+
+    pub(crate) fn push_boxed_route(
+        &mut self,
+        method: Method,
+        pattern: String,
+        handler: BoxHandler,
+    ) {
+        self.pending.push(PendingRoute {
+            method,
+            pattern,
+            handler,
+        });
+    }
+
     /// Returns the list of registered `(Method, pattern)` pairs in registration order.
     pub fn routes(&self) -> Vec<(Method, String)> {
         self.pending

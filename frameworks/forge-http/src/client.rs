@@ -34,8 +34,11 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
-use tokio::task::JoinHandle;
 
+use crate::pool::{
+    HttpConnectionPool, HttpPoolConfig, OriginKey, PoolStats, PooledHttp1Connection,
+    is_keep_alive_eligible,
+};
 use crate::sse::{DEFAULT_MAX_SSE_EVENT_BYTES, SseEvent, parse_sse_stream};
 use crate::tls::{
     TlsConfig, TlsConnector, TlsSessionInfo, validate_sni_hostname, verify_tls_session,
@@ -153,6 +156,8 @@ pub struct HttpClientConfig {
     /// Optional explicit [`TlsConfig`] applied to `https://` requests (defaults
     /// to [`TlsConfig::default`] when `None`).
     pub tls_config: Option<TlsConfig>,
+    /// Optional bounded HTTP/1.1 Keep-Alive connection pool configuration.
+    pub pool_config: Option<HttpPoolConfig>,
     tls_connector: Option<Arc<dyn TlsConnector>>,
 }
 
@@ -166,6 +171,7 @@ impl fmt::Debug for HttpClientConfig {
             .field("redirect_policy", &self.redirect_policy)
             .field("allow_https_downgrade", &self.allow_https_downgrade)
             .field("tls_config", &self.tls_config)
+            .field("pool_config", &self.pool_config)
             .field("tls_connector_configured", &self.tls_connector.is_some())
             .finish()
     }
@@ -185,6 +191,7 @@ impl HttpClientConfig {
             redirect_policy: RedirectPolicy::None,
             allow_https_downgrade: false,
             tls_config: None,
+            pool_config: None,
             tls_connector: None,
         }
     }
@@ -254,6 +261,20 @@ impl HttpClientConfig {
     #[must_use]
     pub fn with_tls_config(mut self, config: TlsConfig) -> Self {
         self.tls_config = Some(config);
+        self
+    }
+
+    /// Enables HTTP/1.1 Keep-Alive connection pooling with an explicit [`HttpPoolConfig`].
+    #[must_use]
+    pub const fn with_pool_config(mut self, pool_config: HttpPoolConfig) -> Self {
+        self.pool_config = Some(pool_config);
+        self
+    }
+
+    /// Enables HTTP/1.1 Keep-Alive connection pooling using [`HttpPoolConfig::default`].
+    #[must_use]
+    pub const fn with_keep_alive_pool(mut self) -> Self {
+        self.pool_config = Some(HttpPoolConfig::new());
         self
     }
 
@@ -363,6 +384,7 @@ pub struct ForgeHttpClient {
     config: HttpClientConfig,
     parsed_default_headers: Vec<(HeaderName, HeaderValue)>,
     normalized_base_url: Option<String>,
+    pool: Option<HttpConnectionPool>,
 }
 
 impl ForgeHttpClient {
@@ -370,7 +392,8 @@ impl ForgeHttpClient {
     ///
     /// # Errors
     ///
-    /// - [`ERR_HTTP_CLIENT_INVALID_CONFIG`] if `timeout_ms` is `0`.
+    /// - [`ERR_HTTP_CLIENT_INVALID_CONFIG`] if `timeout_ms` is `0` or
+    ///   `pool_config` is invalid.
     /// - [`ERR_HTTP_INVALID_HEADER`] if any default header contains invalid
     ///   syntax or control/CRLF characters.
     /// - [`ERR_HTTP_CLIENT_INVALID_URL`] if `base_url` is present and invalid.
@@ -385,6 +408,11 @@ impl ForgeHttpClient {
         if let Some(ref tls_cfg) = config.tls_config {
             tls_cfg.validate()?;
         }
+
+        let pool = match config.pool_config {
+            Some(pool_cfg) => Some(HttpConnectionPool::new(pool_cfg)?),
+            None => None,
+        };
 
         let mut parsed_default_headers = Vec::with_capacity(config.default_headers.len());
         for (name, value) in &config.default_headers {
@@ -410,6 +438,7 @@ impl ForgeHttpClient {
             config,
             parsed_default_headers,
             normalized_base_url,
+            pool,
         })
     }
 
@@ -419,7 +448,29 @@ impl ForgeHttpClient {
             config: HttpClientConfig::new(),
             parsed_default_headers: Vec::new(),
             normalized_base_url: None,
+            pool: None,
         }
+    }
+
+    /// Attaches an existing [`HttpConnectionPool`] (which may be shared across
+    /// cloned clients) for HTTP/1.1 Keep-Alive connection reuse.
+    #[must_use]
+    pub fn with_pool(mut self, pool: HttpConnectionPool) -> Self {
+        self.config.pool_config = Some(pool.config());
+        self.pool = Some(pool);
+        self
+    }
+
+    /// Returns a reference to the active [`HttpConnectionPool`], if pooling is enabled.
+    pub const fn pool(&self) -> Option<&HttpConnectionPool> {
+        self.pool.as_ref()
+    }
+
+    /// Returns the current [`PoolStats`] metrics (or all zeroes if pooling is not enabled).
+    pub fn pool_stats(&self) -> PoolStats {
+        self.pool
+            .as_ref()
+            .map_or_else(PoolStats::default, HttpConnectionPool::stats)
     }
 
     /// Creates a [`ForgeHttpClient`] configured with a validated `base_url`
@@ -841,6 +892,7 @@ async fn execute_with_redirects(
             Bytes::clone(&current_body),
             max_response_bytes,
             tls_ctx,
+            client.pool.as_ref(),
         )
         .await?;
 
@@ -1070,18 +1122,23 @@ fn normalize_dot_segments(path: &str) -> String {
     normalized
 }
 
-struct AbortOnDrop(JoinHandle<()>);
-
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
 struct TlsRequestContext {
     connector: Arc<dyn TlsConnector>,
     tls_config: TlsConfig,
     server_name: String,
+}
+
+enum SendAttemptError {
+    StaleSocket(ForgeError),
+    Fatal(ForgeError),
+}
+
+impl SendAttemptError {
+    fn into_error(self) -> ForgeError {
+        match self {
+            Self::StaleSocket(err) | Self::Fatal(err) => err,
+        }
+    }
 }
 
 async fn execute_http1_request(
@@ -1091,8 +1148,82 @@ async fn execute_http1_request(
     body: Bytes,
     max_response_bytes: usize,
     tls_ctx: Option<TlsRequestContext>,
+    pool: Option<&HttpConnectionPool>,
 ) -> Result<HttpClientResponse> {
     let target_label = parsed_url.display_target();
+    let origin_key = OriginKey::new(
+        if parsed_url.is_tls { "https" } else { "http" },
+        &parsed_url.host,
+        parsed_url.port,
+    );
+
+    if let Some(pool) = pool {
+        if let Some(mut pooled) = pool.checkout(&origin_key) {
+            match send_on_connection(
+                &mut pooled,
+                &target_label,
+                &parsed_url.path_and_query,
+                &method,
+                &headers,
+                &body,
+                max_response_bytes,
+            )
+            .await
+            {
+                Ok((resp, keep_alive)) => {
+                    if keep_alive {
+                        pool.checkin(origin_key, pooled);
+                    }
+                    return Ok(resp);
+                }
+                Err(SendAttemptError::StaleSocket(_))
+                    if matches!(method, Method::GET | Method::HEAD) =>
+                {
+                    drop(pooled);
+                    pool.record_stale_retry();
+                }
+                Err(err) => return Err(err.into_error()),
+            }
+        }
+
+        let mut fresh = dial_http1_connection(&parsed_url, &target_label, tls_ctx.as_ref()).await?;
+        let (resp, keep_alive) = send_on_connection(
+            &mut fresh,
+            &target_label,
+            &parsed_url.path_and_query,
+            &method,
+            &headers,
+            &body,
+            max_response_bytes,
+        )
+        .await
+        .map_err(SendAttemptError::into_error)?;
+        if keep_alive {
+            pool.checkin(origin_key, fresh);
+        }
+        return Ok(resp);
+    }
+
+    let mut conn = dial_http1_connection(&parsed_url, &target_label, tls_ctx.as_ref()).await?;
+    let (resp, _) = send_on_connection(
+        &mut conn,
+        &target_label,
+        &parsed_url.path_and_query,
+        &method,
+        &headers,
+        &body,
+        max_response_bytes,
+    )
+    .await
+    .map_err(SendAttemptError::into_error)?;
+    Ok(resp)
+}
+
+async fn dial_http1_connection(
+    parsed_url: &ParsedHttpUrl,
+    target_label: &str,
+    tls_ctx: Option<&TlsRequestContext>,
+) -> Result<PooledHttp1Connection> {
     let stream = TcpStream::connect((parsed_url.host.as_str(), parsed_url.port))
         .await
         .map_err(|err| {
@@ -1100,7 +1231,7 @@ async fn execute_http1_request(
                 ERR_HTTP_CLIENT,
                 format!("failed to connect HTTP client to {target_label}"),
             )
-            .with_context(target_label.clone())
+            .with_context(target_label.to_owned())
             .with_source(err)
         })?;
 
@@ -1111,86 +1242,125 @@ async fn execute_http1_request(
             .await?;
         let session_info = tls_stream.session_info().clone();
         verify_tls_session(&session_info, &tls.tls_config, &tls.server_name)?;
-        execute_http1_over_io(
-            tls_stream,
-            Some(session_info),
-            target_label,
-            parsed_url.path_and_query,
-            method,
-            headers,
-            body,
-            max_response_bytes,
-        )
-        .await
+        handshake_http1_io(tls_stream, Some(session_info), target_label).await
     } else {
-        execute_http1_over_io(
-            stream,
-            None,
-            target_label,
-            parsed_url.path_and_query,
-            method,
-            headers,
-            body,
-            max_response_bytes,
-        )
-        .await
+        handshake_http1_io(stream, None, target_label).await
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn execute_http1_over_io<I>(
+async fn handshake_http1_io<I>(
     stream: I,
     tls_session: Option<TlsSessionInfo>,
-    target_label: String,
-    path_and_query: Uri,
-    method: Method,
-    headers: HeaderMap,
-    body: Bytes,
-    max_response_bytes: usize,
-) -> Result<HttpClientResponse>
+    target_label: &str,
+) -> Result<PooledHttp1Connection>
 where
     I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let io = TokioIo::new(stream);
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+    let (sender, conn) = hyper::client::conn::http1::handshake(io)
         .await
         .map_err(|err| {
             ForgeError::new(ERR_HTTP_CLIENT, "HTTP/1.1 client handshake failed")
-                .with_context(target_label.clone())
+                .with_context(target_label.to_owned())
                 .with_source(err)
         })?;
 
-    let _conn_guard = AbortOnDrop(tokio::spawn(async move {
+    let conn_task = tokio::spawn(async move {
         if let Err(err) = conn.await {
             tracing::debug!(error = %err, "HTTP/1.1 client connection closed with error");
         }
-    }));
+    });
 
-    let is_head = method == Method::HEAD;
-    let mut builder = hyper::Request::builder().method(method).uri(path_and_query);
-    if let Some(req_headers) = builder.headers_mut() {
-        *req_headers = headers;
+    Ok(PooledHttp1Connection::new(sender, conn_task, tls_session))
+}
+
+async fn send_on_connection(
+    conn: &mut PooledHttp1Connection,
+    target_label: &str,
+    path_and_query: &Uri,
+    method: &Method,
+    headers: &HeaderMap,
+    body: &Bytes,
+    max_response_bytes: usize,
+) -> core::result::Result<(HttpClientResponse, bool), SendAttemptError> {
+    if let Err(err) = conn.sender.ready().await {
+        let forge_err = ForgeError::new(
+            ERR_HTTP_CLIENT,
+            format!("HTTP client connection to {target_label} closed before request"),
+        )
+        .with_context(target_label.to_owned())
+        .with_source(err);
+        return Err(SendAttemptError::StaleSocket(forge_err));
     }
 
-    let hyper_req = builder.body(Full::new(body)).map_err(|err| {
-        ForgeError::new(ERR_HTTP_CLIENT, "failed to construct HTTP client request").with_source(err)
+    let is_head = *method == Method::HEAD;
+    let mut builder = hyper::Request::builder()
+        .method(method.clone())
+        .uri(path_and_query.clone());
+    if let Some(req_headers) = builder.headers_mut() {
+        *req_headers = headers.clone();
+    }
+
+    let hyper_req = builder.body(Full::new(Bytes::clone(body))).map_err(|err| {
+        SendAttemptError::Fatal(
+            ForgeError::new(ERR_HTTP_CLIENT, "failed to construct HTTP client request")
+                .with_source(err),
+        )
     })?;
 
-    let hyper_resp = sender.send_request(hyper_req).await.map_err(|err| {
-        ForgeError::new(
+    let hyper_resp = conn.sender.send_request(hyper_req).await.map_err(|err| {
+        let has_io_source = std::error::Error::source(&err)
+            .is_some_and(<dyn std::error::Error + 'static>::is::<std::io::Error>);
+        let is_stale =
+            err.is_closed() || err.is_incomplete_message() || err.is_canceled() || has_io_source;
+        let forge_err = ForgeError::new(
             ERR_HTTP_CLIENT,
             format!("failed to send HTTP client request to {target_label}"),
         )
-        .with_context(target_label.clone())
-        .with_source(err)
+        .with_context(target_label.to_owned())
+        .with_source(err);
+        if is_stale {
+            SendAttemptError::StaleSocket(forge_err)
+        } else {
+            SendAttemptError::Fatal(forge_err)
+        }
     })?;
 
-    let (parts, mut incoming) = hyper_resp.into_parts();
+    let (parts, incoming) = hyper_resp.into_parts();
+    let body_bytes = read_bounded_body(
+        incoming,
+        &parts.headers,
+        is_head,
+        target_label,
+        max_response_bytes,
+    )
+    .await
+    .map_err(SendAttemptError::Fatal)?;
 
-    // Fast-fail before allocating when Content-Length already exceeds the configured DoS cap.
+    let keep_alive =
+        is_keep_alive_eligible(parts.version, headers, &parts.headers, method, parts.status)
+            && !conn.is_closed();
+
+    Ok((
+        HttpClientResponse {
+            status: parts.status,
+            headers: parts.headers,
+            body: body_bytes,
+            tls_session: conn.tls_session.clone(),
+        },
+        keep_alive,
+    ))
+}
+
+async fn read_bounded_body(
+    mut incoming: hyper::body::Incoming,
+    resp_headers: &HeaderMap,
+    is_head: bool,
+    target_label: &str,
+    max_response_bytes: usize,
+) -> Result<Bytes> {
     if !is_head
-        && let Some(content_len) = parts
-            .headers
+        && let Some(content_len) = resp_headers
             .get(header::CONTENT_LENGTH)
             .and_then(|val| val.to_str().ok())
             .and_then(|s| s.trim().parse::<usize>().ok())
@@ -1212,7 +1382,7 @@ where
                 ERR_HTTP_BODY_PARSE,
                 "failed to stream HTTP client response body",
             )
-            .with_context(target_label.clone())
+            .with_context(target_label.to_owned())
             .with_source(err)
         })?;
         if let Ok(data) = frame.into_data() {
@@ -1229,13 +1399,7 @@ where
             body_buf.extend_from_slice(&data);
         }
     }
-
-    Ok(HttpClientResponse {
-        status: parts.status,
-        headers: parts.headers,
-        body: Bytes::from(body_buf),
-        tls_session,
-    })
+    Ok(Bytes::from(body_buf))
 }
 
 #[derive(Debug, Clone)]
@@ -1789,6 +1953,129 @@ mod tests {
             err,
             Err(ref e) if e.code() == ERR_HTTP_CLIENT_RESPONSE_TOO_LARGE
         ));
+
+        let _ = server_task.await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn keep_alive_pool_reuses_connections_respects_connection_close_and_evicts_ttl()
+    -> Result<()> {
+        let shutdown = ShutdownToken::new();
+        let svc = service_fn(|req: HttpRequest| async move {
+            if req.path() == "/close" {
+                HttpResponse::text(StatusCode::OK, "closing").try_with_header("connection", "close")
+            } else {
+                Ok::<HttpResponse, ForgeError>(HttpResponse::text(StatusCode::OK, "keep-alive-ok"))
+            }
+        });
+
+        let server = HttpServer::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
+        let addr = server.local_addr();
+        let handle = server.spawn(svc, shutdown);
+
+        let pool_cfg = HttpPoolConfig::new()
+            .with_max_idle_per_origin(4)
+            .with_max_total_idle(8)
+            .with_idle_ttl_ms(60);
+
+        let client = ForgeHttpClient::new(
+            HttpClientConfig::new()
+                .with_base_url(format!("http://{addr}"))
+                .with_pool_config(pool_cfg),
+        )?;
+
+        // 4 sequential requests -> 1 miss + 3 hits reusing the same persistent TcpStream!
+        for _ in 0..4 {
+            let resp = client.get("/ok").send().await?;
+            assert_eq!(resp.status(), 200);
+            assert_eq!(resp.text()?, "keep-alive-ok");
+        }
+        let stats = client.pool_stats();
+        assert_eq!(stats.misses, 1);
+        assert_eq!(stats.hits, 3);
+        assert_eq!(stats.active_idle, 1);
+
+        // Response with Connection: close is NOT returned to the pool (active_idle drops to 0).
+        let close_resp = client.get("/close").send().await?;
+        assert_eq!(close_resp.status(), 200);
+        let after_close = client.pool_stats();
+        assert_eq!(after_close.hits, 4);
+        assert_eq!(after_close.active_idle, 0);
+
+        // Refill one idle socket, then wait past idle_ttl_ms so TTL eviction triggers cleanly.
+        let _ = client.get("/ok").send().await?;
+        assert_eq!(client.pool_stats().active_idle, 1);
+        tokio::time::sleep(Duration::from_millis(85)).await;
+        let _ = client.get("/ok").send().await?;
+        let after_ttl = client.pool_stats();
+        assert!(after_ttl.evictions >= 1);
+        assert_eq!(after_ttl.misses, 3);
+
+        handle.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn keep_alive_pool_retries_once_on_stale_socket_eof_for_idempotent_get_only() -> Result<()>
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .map_err(|err| ForgeError::new(ERR_HTTP_CLIENT, "bind failed").with_source(err))?;
+        let addr = listener.local_addr().map_err(|err| {
+            ForgeError::new(ERR_HTTP_CLIENT, "local_addr failed").with_source(err)
+        })?;
+
+        // Connection 1: serves 1st GET with keep-alive, then silently drops socket on 2nd request!
+        // Connection 2: serves retried 2nd GET with keep-alive, then silently drops socket on POST!
+        let server_task = tokio::spawn(async move {
+            for conn_idx in 0..2_u8 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0_u8; 1024];
+                if sock.read(&mut buf).await.unwrap_or(0) == 0 {
+                    continue;
+                }
+                let body = if conn_idx == 0 { "first" } else { "retried" };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+
+                // Wait for the reused request bytes, then abruptly close to force stale-socket EOF!
+                let _ = sock.read(&mut buf).await;
+                drop(sock);
+            }
+        });
+
+        let client = ForgeHttpClient::new(
+            HttpClientConfig::new()
+                .with_base_url(format!("http://{addr}"))
+                .with_keep_alive_pool(),
+        )?;
+
+        // Request 1: miss, populates pool with connection 1.
+        let r1 = client.get("/one").send().await?;
+        assert_eq!(r1.text()?, "first");
+        assert_eq!(client.pool_stats().active_idle, 1);
+
+        // Request 2 (idempotent GET): checks out stale connection 1 -> EOF -> retries ONCE on connection 2!
+        let r2 = client.get("/two").send().await?;
+        assert_eq!(r2.text()?, "retried");
+        let mid_stats = client.pool_stats();
+        assert_eq!(mid_stats.hits, 1);
+        assert_eq!(mid_stats.stale_retries, 1);
+        assert_eq!(mid_stats.active_idle, 1);
+
+        // Request 3 (non-idempotent POST): checks out stale connection 2 -> EOF -> MUST NOT retry!
+        let post_res = client.post("/mutate").body("payload").send().await;
+        assert!(post_res.is_err());
+        assert_eq!(client.pool_stats().stale_retries, 1);
 
         let _ = server_task.await;
         Ok(())
