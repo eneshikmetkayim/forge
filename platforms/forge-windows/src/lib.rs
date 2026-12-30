@@ -46,11 +46,13 @@ pub mod dpi;
 pub mod file_dialog;
 pub mod jit_mem;
 pub mod lifecycle;
+pub mod palette;
 pub mod paths;
 pub mod placement;
 pub mod probe;
 pub mod protocol;
 pub mod shell;
+pub mod snap_layout;
 pub mod surface;
 pub mod theme;
 pub mod tls;
@@ -89,6 +91,10 @@ pub use lifecycle::{
     MAX_ACTIVATION_STRING_BYTES, MAX_APP_INSTANCE_ID_LEN, MAX_PENDING_FORWARDED_ACTIVATIONS,
     PLATFORM_CODE_LIFECYCLE, PowerAwareBudget, PowerProfile, SingleInstanceCoordinator,
 };
+pub use palette::{
+    AdaptiveFluentPalette, RgbColor, ThemeMode, WCAG_AA_CONTRAST, WCAG_AAA_CONTRAST,
+    contrast_ratio, relative_luminance,
+};
 pub use paths::{AppPaths, KnownFolder, PLATFORM_CODE_PATHS};
 pub use placement::{
     FALLBACK_WORK_AREA_HEIGHT, FALLBACK_WORK_AREA_WIDTH, MonitorWorkArea, PLACEMENT_WIRE_VERSION,
@@ -107,6 +113,11 @@ pub use shell::{
     PLATFORM_CODE_SHELL, ShellNotificationService, ToastAction, ToastDismissReason,
     ToastNotificationSpec, ToastScenario, TrayIconSpec, TrayMenuItem, TrayWin32Mapping,
     Win32TrayIconHandle,
+};
+pub use snap_layout::{
+    DEFAULT_SNAP_GUTTER_DIP, DEFAULT_SNAP_MIN_HEIGHT_DIP, DEFAULT_SNAP_MIN_WIDTH_DIP,
+    DEFAULT_SNAP_OUTER_MARGIN_DIP, PLATFORM_CODE_SNAP_LAYOUT, SnapLayoutConfig, SnapLayoutEngine,
+    SnapPreset, SnapRect,
 };
 pub use surface::{Direct2DSurface, DirectWriteMeasurer, SurfaceBuilder, SurfaceLoopContext};
 pub use theme::SurfaceTheme;

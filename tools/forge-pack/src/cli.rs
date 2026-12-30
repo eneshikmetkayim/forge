@@ -23,6 +23,10 @@ use crate::provenance::{
 use crate::sbom::{
     DEFAULT_DETERMINISTIC_TIMESTAMP, POLYFORM_SPDX_ID, SbomOptions, generate_spdx_sbom_json,
 };
+use crate::tar_archive::{
+    DEFAULT_MAX_EXTRACT_BYTES, DEFAULT_MAX_EXTRACT_FILES, TarExtractLimits, extract_tar_hardened,
+    pack_reproducible_tar,
+};
 use crate::{ERR_PACK_INVALID_ARGUMENT, ERR_PACK_IO};
 
 /// Parsed arguments for `forge-pack bundle`.
@@ -171,6 +175,32 @@ pub struct DiffArgs {
     pub json: bool,
 }
 
+/// Parsed arguments for `forge-pack tar`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TarArgs {
+    /// Source directory to archive into a reproducible POSIX USTAR `.tar` file.
+    pub input: PathBuf,
+    /// Destination `.tar` archive path.
+    pub output: PathBuf,
+    /// Emit machine-readable JSON output.
+    pub json: bool,
+}
+
+/// Parsed arguments for `forge-pack untar`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UntarArgs {
+    /// Input `.tar` archive path to validate and extract.
+    pub archive: PathBuf,
+    /// Destination directory where verified contents are extracted.
+    pub output: PathBuf,
+    /// Maximum number of regular files permitted during extraction.
+    pub max_files: usize,
+    /// Maximum cumulative payload bytes permitted during extraction.
+    pub max_total_bytes: u64,
+    /// Emit machine-readable JSON output.
+    pub json: bool,
+}
+
 /// Parsed `forge-pack` CLI command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliCommand {
@@ -194,6 +224,10 @@ pub enum CliCommand {
     Provenance(ProvenanceArgs),
     /// Diff two staged bundle directories deterministically.
     Diff(DiffArgs),
+    /// Create a reproducible POSIX USTAR `.tar` archive from a directory.
+    Tar(TarArgs),
+    /// Validate and extract a POSIX USTAR `.tar` archive under hardened security limits.
+    Untar(UntarArgs),
 }
 
 /// Rendered output and exit code from [`execute_command`].
@@ -267,10 +301,12 @@ where
         "sbom" => parse_sbom_args(&items[1..]),
         "provenance" => parse_provenance_args(&items[1..]),
         "diff" => parse_diff_args(&items[1..]),
+        "tar" => parse_tar_args(&items[1..]),
+        "untar" => parse_untar_args(&items[1..]),
         other => Err(ForgeError::new(
             ERR_PACK_INVALID_ARGUMENT,
             format!(
-                "unknown subcommand `{other}` (expected `bundle`, `stage`, `verify`, `extract`, `manifest`, `sbom`, `provenance`, or `diff`)"
+                "unknown subcommand `{other}` (expected `bundle`, `stage`, `verify`, `extract`, `manifest`, `sbom`, `provenance`, `diff`, `tar`, or `untar`)"
             ),
         )),
     }
@@ -299,6 +335,8 @@ pub fn execute_command(command: CliCommand) -> Result<CliOutput> {
         CliCommand::Sbom(args) => execute_sbom(&args),
         CliCommand::Provenance(args) => execute_provenance(&args),
         CliCommand::Diff(args) => execute_diff(&args),
+        CliCommand::Tar(args) => execute_tar(&args),
+        CliCommand::Untar(args) => execute_untar(&args),
     }
 }
 
@@ -605,6 +643,53 @@ fn execute_diff(args: &DiffArgs) -> Result<CliOutput> {
         format_bundle_diff_json(&report)?
     } else {
         format_bundle_diff_human(&report)
+    };
+    Ok(CliOutput {
+        stdout,
+        exit_code: 0,
+    })
+}
+
+fn execute_tar(args: &TarArgs) -> Result<CliOutput> {
+    let summary = pack_reproducible_tar(&args.input, &args.output)?;
+    let stdout = if args.json {
+        serialize_json(&summary)?
+    } else {
+        let mut out = String::new();
+        let _ = writeln!(out, "Created reproducible tar: {}", summary.output_path);
+        let _ = writeln!(out, "Source directory:         {}", summary.source_dir);
+        let _ = writeln!(out, "Files archived:           {}", summary.file_count);
+        let _ = writeln!(out, "Archive bytes:            {}", summary.archive_bytes);
+        let _ = writeln!(out, "Archive SHA-256:          {}", summary.archive_sha256);
+        out
+    };
+    Ok(CliOutput {
+        stdout,
+        exit_code: 0,
+    })
+}
+
+fn execute_untar(args: &UntarArgs) -> Result<CliOutput> {
+    let limits = TarExtractLimits::new(args.max_files, args.max_total_bytes);
+    let summary = extract_tar_hardened(&args.archive, &args.output, limits)?;
+    let stdout = if args.json {
+        serialize_json(&summary)?
+    } else {
+        let mut out = String::new();
+        let _ = writeln!(out, "Extracted verified tar:   {}", summary.archive_path);
+        let _ = writeln!(out, "Destination directory:    {}", summary.dest_dir);
+        let _ = writeln!(
+            out,
+            "Files extracted:          {}",
+            summary.extracted_files.len()
+        );
+        let _ = writeln!(
+            out,
+            "Total bytes extracted:    {}",
+            summary.total_bytes_extracted
+        );
+        let _ = writeln!(out, "Archive SHA-256:          {}", summary.archive_sha256);
+        out
     };
     Ok(CliOutput {
         stdout,
@@ -1108,6 +1193,106 @@ fn parse_diff_args(args: &[String]) -> Result<CliCommand> {
     }))
 }
 
+fn parse_tar_args(args: &[String]) -> Result<CliCommand> {
+    let mut input: Option<PathBuf> = None;
+    let mut output: Option<PathBuf> = None;
+    let mut json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => return Ok(CliCommand::Help),
+            "--input" | "--dir" => {
+                input = Some(PathBuf::from(take_value(args, &mut i, "--input")?));
+            }
+            "--output" | "--out" => {
+                output = Some(PathBuf::from(take_value(args, &mut i, "--output")?));
+            }
+            "--json" => json = true,
+            other if !other.starts_with('-') && input.is_none() => {
+                input = Some(PathBuf::from(other));
+            }
+            other if !other.starts_with('-') && output.is_none() => {
+                output = Some(PathBuf::from(other));
+            }
+            other => {
+                return Err(ForgeError::new(
+                    ERR_PACK_INVALID_ARGUMENT,
+                    format!("unrecognized flag `{other}` for `forge-pack tar`"),
+                ));
+            }
+        }
+        i += 1;
+    }
+
+    Ok(CliCommand::Tar(TarArgs {
+        input: require_flag(input, "--input", "tar")?,
+        output: require_flag(output, "--output", "tar")?,
+        json,
+    }))
+}
+
+fn parse_untar_args(args: &[String]) -> Result<CliCommand> {
+    let mut archive: Option<PathBuf> = None;
+    let mut output: Option<PathBuf> = None;
+    let mut max_files = DEFAULT_MAX_EXTRACT_FILES;
+    let mut max_total_bytes = DEFAULT_MAX_EXTRACT_BYTES;
+    let mut json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => return Ok(CliCommand::Help),
+            "--archive" | "--input" => {
+                archive = Some(PathBuf::from(take_value(args, &mut i, "--archive")?));
+            }
+            "--output" | "--dest" => {
+                output = Some(PathBuf::from(take_value(args, &mut i, "--output")?));
+            }
+            "--max-files" => {
+                let raw = take_value(args, &mut i, "--max-files")?;
+                max_files = raw.parse::<usize>().map_err(|_| {
+                    ForgeError::new(
+                        ERR_PACK_INVALID_ARGUMENT,
+                        format!("invalid integer for `--max-files`: `{raw}`"),
+                    )
+                })?;
+            }
+            "--max-total-bytes" => {
+                let raw = take_value(args, &mut i, "--max-total-bytes")?;
+                max_total_bytes = raw.parse::<u64>().map_err(|_| {
+                    ForgeError::new(
+                        ERR_PACK_INVALID_ARGUMENT,
+                        format!("invalid integer for `--max-total-bytes`: `{raw}`"),
+                    )
+                })?;
+            }
+            "--json" => json = true,
+            other if !other.starts_with('-') && archive.is_none() => {
+                archive = Some(PathBuf::from(other));
+            }
+            other if !other.starts_with('-') && output.is_none() => {
+                output = Some(PathBuf::from(other));
+            }
+            other => {
+                return Err(ForgeError::new(
+                    ERR_PACK_INVALID_ARGUMENT,
+                    format!("unrecognized flag `{other}` for `forge-pack untar`"),
+                ));
+            }
+        }
+        i += 1;
+    }
+
+    Ok(CliCommand::Untar(UntarArgs {
+        archive: require_flag(archive, "--archive", "untar")?,
+        output: require_flag(output, "--output", "untar")?,
+        max_files,
+        max_total_bytes,
+        json,
+    }))
+}
+
 fn take_value(args: &[String], index: &mut usize, flag: &str) -> Result<String> {
     *index += 1;
     args.get(*index).cloned().ok_or_else(|| {
@@ -1154,6 +1339,8 @@ USAGE:\n\
   forge-pack sbom     [workspace_root] [--out <path>] [--deterministic-timestamp <iso>] [--json]\n\
   forge-pack provenance --dir <staged_dir> --commit <sha> [--output <path>] [--json]\n\
   forge-pack provenance --dir <staged_dir> --verify <provenance.json> [--json]\n\
-  forge-pack diff     --before <dir> --after <dir> [--json]\n",
+  forge-pack diff     --before <dir> --after <dir> [--json]\n\
+  forge-pack tar      --input <dir> --output <archive.tar> [--json]\n\
+  forge-pack untar    --archive <archive.tar> --output <dir> [--max-files <n>] [--max-total-bytes <n>] [--json]\n",
     )
 }
