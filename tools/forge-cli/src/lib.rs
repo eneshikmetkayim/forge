@@ -2,6 +2,11 @@
 //!
 //! Provides both the programmatic command API and the `forge` binary entrypoint covering:
 //!
+//! - `forge init [--kind <kind>] [--name <name>] [--dir <path>] [--tier <tier>] [--force] [--dry-run] [--json]` —
+//!   validated `forge.toml` project manifest creation with `--dry-run` preview and strict Windows
+//!   reserved-name / path-traversal checks.
+//! - `forge clean [--dir <path>] [--staged-only] [--dry-run] [--json]` — path-contained cleanup of
+//!   known FORGE output directories (`dist`, `staging`, `.forge-cache`, `target`).
 //! - `forge doctor [--json]` — host OS/arch, Rust/Cargo, `.NET 10` SDK, and execution-plane
 //!   readiness diagnostics.
 //! - `forge compat [--json]` — honest, evidence-backed compatibility reporting across `L1`-`L4`.
@@ -50,11 +55,13 @@
 
 pub mod audit;
 pub mod bench;
+pub mod clean;
 pub mod cli;
 pub mod compat;
 pub mod doctor;
 pub mod info;
 pub mod inspect;
+pub mod manifest;
 pub mod pack;
 pub mod run;
 pub mod templates;
@@ -72,11 +79,15 @@ pub use bench::{
     BenchCommandPlan, BenchReport, find_bench_workspace_root_from, format_bench_text,
     looks_like_bench_workspace, plan_bench_command, resolve_bench_workspace_root, run_bench,
 };
+pub use clean::{
+    ALL_OUTPUT_DIRS, CleanReport, CleanedEntry, STAGED_OUTPUT_DIRS, format_clean_text, run_clean,
+    verify_contained_dir,
+};
 pub use cli::{
-    ALL_SUBCOMMANDS, AuditCliOptions, BenchCliOptions, BuildCliOptions, CheckCliOptions, Command,
-    CompatOptions, DoctorOptions, HelpTopic, InfoCliOptions, InspectCliOptions, NewAction,
-    NewCreateOptions, PackCliOptions, RunCliOptions, SbomCliOptions, TestCliOptions, parse_args,
-    render_help, render_version,
+    ALL_SUBCOMMANDS, AuditCliOptions, BenchCliOptions, BuildCliOptions, CheckCliOptions,
+    CleanCliOptions, Command, CompatOptions, DoctorOptions, HelpTopic, InfoCliOptions,
+    InitCliOptions, InspectCliOptions, NewAction, NewCreateOptions, PackCliOptions, RunCliOptions,
+    SbomCliOptions, TestCliOptions, parse_args, render_help, render_version,
 };
 pub use compat::{CompatReport, CompatibilityTierReport, build_compat_report, format_compat_text};
 pub use doctor::{
@@ -93,6 +104,12 @@ pub use inspect::{
     InspectReport, MetadataRootSummary, MethodDefSummary, MethodDisasmSummary, inspect_structured,
     inspect_structured_bytes, inspect_text,
 };
+pub use manifest::{
+    DEFAULT_MANIFEST_VERSION, ForgeManifest, InitReport, ManifestDiagnostic, ManifestProjectKind,
+    PackagingManifestSection, ProjectManifestSection, RuntimeManifestSection, RuntimeTier,
+    WINDOWS_RESERVED_DEVICE_NAMES, format_init_text, is_windows_reserved_device_name,
+    parse_manifest_detailed, run_init, validate_project_name, validate_target_path_safety,
+};
 pub use pack::{
     DEFAULT_LICENSE_FILE, DEFAULT_PACK_NAME, DEFAULT_PACK_OUTPUT_DIR,
     DEFAULT_THIRD_PARTY_NOTICES_FILE, PackCommandPlan, PackReport, SbomCommandPlan, SbomReport,
@@ -104,9 +121,9 @@ pub use run::{
     jit_opt_level_label, run_buffered, run_streaming,
 };
 pub use templates::{
-    ScaffoldReport, TemplateDescriptor, TemplateKind, TemplateListReport, format_scaffold_text,
-    format_template_list_text, list_templates, sanitize_csharp_name, sanitize_rust_package_name,
-    scaffold_project,
+    PlannedFile, ScaffoldReport, TemplateDescriptor, TemplateKind, TemplateListReport,
+    format_scaffold_text, format_template_list_text, list_templates, sanitize_csharp_name,
+    sanitize_rust_package_name, scaffold_project,
 };
 pub use workflow::{
     BuildReport, CheckReport, CheckStepPlan, CheckStepReport, DetectedProject, ProjectKind,
@@ -148,6 +165,8 @@ pub fn execute_command(command: Command) -> Result<CommandOutput> {
     match command {
         Command::Help(topic) => Ok(CommandOutput::ok(render_help(topic))),
         Command::Version => Ok(CommandOutput::ok(render_version())),
+        Command::Init(opts) => render_ok(&run_init(&opts)?, opts.json, format_init_text),
+        Command::Clean(opts) => render_ok(&run_clean(&opts)?, opts.json, format_clean_text),
         Command::Doctor(opts) => render_ok(&run_doctor(), opts.json, format_doctor_text),
         Command::Compat(opts) => render_ok(&build_compat_report(), opts.json, format_compat_text),
         Command::Info(opts) => render_ok(&run_info(&opts)?, opts.json, format_info_text),

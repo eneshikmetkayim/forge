@@ -11,6 +11,9 @@ use forge_foundation::{ExecutionPlane, ForgeError, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::cli::{BuildCliOptions, CheckCliOptions, TestCliOptions};
+use crate::manifest::{
+    ForgeManifest, ManifestDiagnostic, ManifestProjectKind, parse_manifest_detailed,
+};
 
 /// Auto-detected project ecosystem for `forge build` and `forge test`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -209,12 +212,15 @@ pub struct CheckReport {
     pub project_name: String,
     /// Project directory that was checked.
     pub project_dir: String,
-    /// Manifest path (`Cargo.toml` or `*.csproj`).
+    /// Manifest path (`Cargo.toml`, `*.csproj`, or `forge.toml`).
     pub manifest_path: String,
     /// Whether every check step succeeded.
     pub success: bool,
     /// Overall exit code (`0` if all steps succeeded, otherwise the first non-zero exit code).
     pub exit_code: i32,
+    /// Structured line-numbered validation errors when `forge.toml` is present and malformed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub manifest_errors: Vec<ManifestDiagnostic>,
     /// Individual step execution outcomes in order.
     pub steps: Vec<CheckStepReport>,
 }
@@ -457,20 +463,72 @@ pub fn plan_check_commands(project: &DetectedProject) -> Vec<CheckStepPlan> {
     }
 }
 
-/// Detects the project at `options.path`, executes every planned verification step
-/// (`cargo fmt --check` + `cargo clippy --all-targets -- -D warnings` for Rust-native,
-/// or `dotnet build --no-incremental --warnaserror` for managed `.NET`), and returns
-/// a structured [`CheckReport`].
+/// Detects the project at `options.path`, validates `forge.toml` when present (returning
+/// structured line-numbered diagnostics on malformed manifests), executes every planned
+/// verification step (`cargo fmt --check` + `cargo clippy --all-targets -- -D warnings` for
+/// Rust-native, or `dotnet build --no-incremental --warnaserror` for managed `.NET`), and
+/// returns a structured [`CheckReport`].
 ///
 /// # Errors
 ///
-/// Returns a structured [`ForgeError`] if project detection fails or a check
-/// toolchain executable (`cargo` or `dotnet`) cannot be spawned.
+/// Returns a structured [`ForgeError`] if project detection fails (and no `forge.toml` is
+/// present) or a check toolchain executable (`cargo` or `dotnet`) cannot be spawned.
 pub fn run_check(options: &CheckCliOptions) -> Result<CheckReport> {
-    let project = detect_project(&options.path)?;
-    let plans = plan_check_commands(&project);
-    let mut steps = Vec::with_capacity(plans.len());
+    let forge_toml_path = options.path.join("forge.toml");
+    let has_forge_toml = forge_toml_path.is_file();
+    let detected = detect_project(&options.path);
 
+    let (manifest_step, manifest_errors, parsed_manifest) = if has_forge_toml {
+        let (step, errors, parsed) = validate_forge_toml_step(&forge_toml_path)?;
+        (Some(step), errors, parsed)
+    } else {
+        (None, Vec::new(), None)
+    };
+
+    let project = match detected {
+        Ok(proj) => proj,
+        Err(err) => {
+            if let Some(step) = manifest_step {
+                let (project_kind, execution_plane, project_name) =
+                    manifest_fallback_identity(parsed_manifest.as_ref(), &options.path);
+                let success = step.success;
+                let exit_code = step.exit_code;
+                return Ok(CheckReport {
+                    project_kind,
+                    execution_plane,
+                    project_name,
+                    project_dir: options.path.display().to_string(),
+                    manifest_path: forge_toml_path.display().to_string(),
+                    success,
+                    exit_code,
+                    manifest_errors,
+                    steps: vec![step],
+                });
+            }
+            return Err(err);
+        }
+    };
+
+    let mut steps = Vec::new();
+    if let Some(step) = manifest_step {
+        let manifest_ok = step.success;
+        steps.push(step);
+        if !manifest_ok {
+            return Ok(CheckReport {
+                project_kind: project.kind,
+                execution_plane: project.execution_plane,
+                project_name: project.project_name,
+                project_dir: project.root_dir.display().to_string(),
+                manifest_path: project.manifest_path.display().to_string(),
+                success: false,
+                exit_code: 1,
+                manifest_errors,
+                steps,
+            });
+        }
+    }
+
+    let plans = plan_check_commands(&project);
     for plan in &plans {
         let output = Command::new(&plan.program)
             .args(&plan.args)
@@ -514,8 +572,93 @@ pub fn run_check(options: &CheckCliOptions) -> Result<CheckReport> {
         manifest_path: project.manifest_path.display().to_string(),
         success,
         exit_code,
+        manifest_errors,
         steps,
     })
+}
+
+fn validate_forge_toml_step(
+    forge_toml_path: &Path,
+) -> Result<(
+    CheckStepReport,
+    Vec<ManifestDiagnostic>,
+    Option<ForgeManifest>,
+)> {
+    let content = fs::read_to_string(forge_toml_path).map_err(|err| {
+        ForgeError::tooling(778, "failed to read forge.toml during `forge check`")
+            .with_context(forge_toml_path.display().to_string())
+            .with_source(err)
+    })?;
+
+    let command = vec![
+        String::from("forge"),
+        String::from("manifest-validate"),
+        forge_toml_path.display().to_string(),
+    ];
+
+    match parse_manifest_detailed(&content) {
+        Ok(manifest) => Ok((
+            CheckStepReport {
+                name: String::from("forge-manifest"),
+                command,
+                success: true,
+                exit_code: 0,
+                stdout: format!(
+                    "forge.toml valid: project={} kind={} tier={}\n",
+                    manifest.project.name,
+                    manifest.project.kind.as_str(),
+                    manifest.runtime.tier.as_str()
+                ),
+                stderr: String::new(),
+            },
+            Vec::new(),
+            Some(manifest),
+        )),
+        Err(diagnostics) => {
+            let mut stderr = String::new();
+            for diag in &diagnostics {
+                let _ = writeln!(stderr, "forge.toml:{}: {}", diag.line, diag.message);
+            }
+            Ok((
+                CheckStepReport {
+                    name: String::from("forge-manifest"),
+                    command,
+                    success: false,
+                    exit_code: 1,
+                    stdout: String::new(),
+                    stderr,
+                },
+                diagnostics,
+                None,
+            ))
+        }
+    }
+}
+
+fn manifest_fallback_identity(
+    manifest: Option<&ForgeManifest>,
+    dir: &Path,
+) -> (ProjectKind, ExecutionPlane, String) {
+    if let Some(m) = manifest {
+        let kind = match m.project.kind {
+            ManifestProjectKind::ManagedConsole => ProjectKind::ManagedDotnet,
+            ManifestProjectKind::NativeWeb
+            | ManifestProjectKind::NativeService
+            | ManifestProjectKind::DesktopApp
+            | ManifestProjectKind::CliTool => ProjectKind::RustNative,
+        };
+        return (kind, kind.execution_plane(), m.project.name.clone());
+    }
+    let fallback_name = dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| String::from("unknown"), ToOwned::to_owned);
+    (
+        ProjectKind::RustNative,
+        ExecutionPlane::RustNative,
+        fallback_name,
+    )
 }
 
 /// Formats a [`CheckReport`] for human-readable terminal output.

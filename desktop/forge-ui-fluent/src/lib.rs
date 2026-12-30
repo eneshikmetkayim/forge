@@ -41,18 +41,22 @@ pub mod command_palette;
 pub mod content_dialog;
 pub mod data_grid;
 pub mod date_picker;
+pub mod diff_viewer;
+pub mod dock_layout;
 pub mod info_bar;
 pub mod nav_view;
 pub mod numeric;
 pub mod progress;
 pub mod scene;
 mod scene_controls;
+pub mod scene_ide;
 pub mod scene_pickers;
 pub mod scene_productivity;
 pub mod scene_settings;
 pub mod scene_workspace;
 pub mod settings;
 pub mod split_pane;
+pub mod status_bar;
 pub mod tab_view;
 pub mod theme;
 pub mod toast_host;
@@ -107,6 +111,17 @@ pub use date_picker::{
     CalendarDatePicker, CalendarDatePickerUiaMetadata, CalendarGridCell, MAX_CALENDAR_YEAR,
     MIN_CALENDAR_YEAR, Weekday, days_in_month, is_leap_year, month_name,
 };
+pub use diff_viewer::{
+    DEFAULT_DIFF_ROW_HEIGHT_PX, DEFAULT_DIFF_VIEWPORT_HEIGHT_PX, DEFAULT_MAX_DIFF_LINES,
+    DiffDocument, DiffHunk, DiffRow, DiffRowKind, DiffStats, DiffViewMode, DiffViewerState,
+    DiffViewerUiaMetadata, compute_line_diff, compute_line_diff_bounded,
+};
+pub use dock_layout::{
+    DOCK_DEFAULT_DIVIDER_PX, DOCK_DEFAULT_MIN_PANE_PX, DOCK_DEFAULT_RATIO, DOCK_MAX_RATIO,
+    DOCK_MIN_RATIO, DOCK_PANE_HEADER_HEIGHT_PX, DockAxis, DockDividerRect, DockLayout,
+    DockLayoutGeometry, DockLayoutJsonError, DockNode, DockPaneRect, DockTab, DockZone,
+    SplitBranch,
+};
 pub use info_bar::{InfoBarAction, InfoBarSeverity, ToastEntry};
 pub use nav_view::{
     NAV_BREAKPOINT_COMPACT, NAV_BREAKPOINT_EXPANDED, NAV_HEADER_HEIGHT_MINIMAL,
@@ -122,6 +137,7 @@ pub use scene::{
     BuiltScene, ComboBoxMetrics, DataGridMetrics, ListViewMetrics, NavigationViewMetrics,
     ScrollViewMetrics, build_scene,
 };
+pub use scene_ide::{ContextMenuMetrics, DiffViewerMetrics, DockLayoutMetrics, StatusBarMetrics};
 pub use scene_pickers::{
     AutoSuggestBoxMetrics, CalendarDatePickerMetrics, ColorPickerMetrics, DataChartMetrics,
 };
@@ -145,6 +161,12 @@ pub use settings::{
 pub use split_pane::{
     SPLIT_PANE_DEFAULT_DIVIDER_THICKNESS, SPLIT_PANE_DEFAULT_KEYBOARD_STEP,
     SPLIT_PANE_DEFAULT_RATIO, SplitOrientation, SplitPane,
+};
+pub use status_bar::{
+    CONTEXT_MENU_ITEM_HEIGHT_PX, CONTEXT_MENU_MAX_WIDTH_PX, CONTEXT_MENU_MIN_WIDTH_PX,
+    CONTEXT_MENU_PADDING_PX, CONTEXT_MENU_SEPARATOR_HEIGHT_PX, CONTEXT_MENU_VIEWPORT_MARGIN_PX,
+    ContextMenuItem, ContextMenuOutcome, ContextMenuPanel, ContextMenuState, STATUS_BAR_HEIGHT_PX,
+    StatusBarAlignment, StatusBarItem, StatusBarSeverity, StatusBarState,
 };
 pub use tab_view::{TAB_STRIP_HEIGHT, TabItem, TabViewState};
 pub use theme::{

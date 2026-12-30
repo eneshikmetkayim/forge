@@ -24,6 +24,8 @@ use crate::data_grid::{
     DataGridState,
 };
 use crate::date_picker::CalendarDatePicker;
+use crate::diff_viewer::DiffViewerState;
+use crate::dock_layout::{DOCK_DEFAULT_DIVIDER_PX, DOCK_DEFAULT_MIN_PANE_PX, DockLayout};
 use crate::info_bar::{InfoBarAction, InfoBarSeverity, ToastEntry, ToastHostState};
 use crate::nav_view::{NavigationItem, NavigationViewState};
 use crate::numeric::{NumberBox, Slider};
@@ -34,6 +36,7 @@ use crate::progress::{
 use crate::scene::{BuiltScene, build_scene};
 use crate::settings::{SettingsCard, SettingsExpander};
 use crate::split_pane::SplitPane;
+use crate::status_bar::{ContextMenuState, StatusBarState};
 use crate::tab_view::{TabItem, TabViewState};
 use crate::theme::{FluentSpacing, FluentTheme, TextStyle};
 use crate::tooltip::TooltipState;
@@ -895,6 +898,48 @@ pub enum Widget {
         /// Optional stable key (defaults to `"code_editor"`).
         key: Option<String>,
     },
+    /// Multi-pane tiling [`DockLayout`] workspace manager.
+    DockLayout {
+        /// Dock layout tree state.
+        state: DockLayout,
+        /// Minimum pane dimension along a split axis in DIPs.
+        min_pane_px: f32,
+        /// Split divider thickness in DIPs.
+        divider_px: f32,
+        /// Width sizing behavior.
+        width: Length,
+        /// Height sizing behavior.
+        height: Length,
+        /// Optional stable key (defaults to `"dock_layout"`).
+        key: Option<String>,
+    },
+    /// Pure-safe `O(visible)` LCS [`DiffViewerState`] surface (`SideBySide` / `Unified`).
+    DiffViewer {
+        /// Diff viewer controller state.
+        state: DiffViewerState,
+        /// Width sizing behavior.
+        width: Length,
+        /// Height sizing behavior.
+        height: Length,
+        /// Optional stable key (defaults to `"diff_viewer"`).
+        key: Option<String>,
+    },
+    /// Multi-segment Fluent 2 [`StatusBarState`] strip with `Left`/`Center`/`Right` slots.
+    StatusBar {
+        /// Status bar controller state.
+        state: StatusBarState,
+        /// Width sizing behavior.
+        width: Length,
+        /// Optional stable key (defaults to `"status_bar"`).
+        key: Option<String>,
+    },
+    /// Viewport-clamped Fluent 2 [`ContextMenuState`] popup overlay with nested submenus.
+    ContextMenu {
+        /// Context menu controller state.
+        state: ContextMenuState,
+        /// Optional stable key (defaults to `"context_menu"`).
+        key: Option<String>,
+    },
     /// Flexible empty spacer consuming remaining axis space.
     Spacer {
         /// Width sizing behavior.
@@ -1463,6 +1508,46 @@ impl Widget {
         }
     }
 
+    /// Creates a Fluent 2 multi-pane tiling [`Widget::DockLayout`] from a [`DockLayout`].
+    pub fn dock_layout(state: &DockLayout) -> Self {
+        Self::DockLayout {
+            state: state.clone(),
+            min_pane_px: DOCK_DEFAULT_MIN_PANE_PX,
+            divider_px: DOCK_DEFAULT_DIVIDER_PX,
+            width: Length::Fill,
+            height: Length::Auto,
+            key: None,
+        }
+    }
+
+    /// Creates a Fluent 2 `O(visible)` [`Widget::DiffViewer`] from a [`DiffViewerState`].
+    pub fn diff_viewer(state: &DiffViewerState) -> Self {
+        Self::DiffViewer {
+            state: state.clone(),
+            width: Length::Fill,
+            height: Length::Auto,
+            key: None,
+        }
+    }
+
+    /// Creates a Fluent 2 multi-segment [`Widget::StatusBar`] from a [`StatusBarState`].
+    pub fn status_bar(state: &StatusBarState) -> Self {
+        Self::StatusBar {
+            state: state.clone(),
+            width: Length::Fill,
+            key: None,
+        }
+    }
+
+    /// Creates a Fluent 2 viewport-clamped [`Widget::ContextMenu`] overlay from a
+    /// [`ContextMenuState`].
+    pub fn context_menu(state: &ContextMenuState) -> Self {
+        Self::ContextMenu {
+            state: state.clone(),
+            key: None,
+        }
+    }
+
     /// Creates a flexible [`Widget::Spacer`].
     pub const fn spacer() -> Self {
         Self::Spacer {
@@ -1542,6 +1627,9 @@ impl Widget {
             | Self::ColorPicker { width, .. }
             | Self::DataChart { width, .. }
             | Self::CodeEditor { width, .. }
+            | Self::DockLayout { width, .. }
+            | Self::DiffViewer { width, .. }
+            | Self::StatusBar { width, .. }
             | Self::Spacer { width, .. } => {
                 *width = value;
             }
@@ -1564,6 +1652,8 @@ impl Widget {
             | Self::SplitPane { height, .. }
             | Self::DataChart { height, .. }
             | Self::CodeEditor { height, .. }
+            | Self::DockLayout { height, .. }
+            | Self::DiffViewer { height, .. }
             | Self::Spacer { height, .. } => {
                 *height = value;
             }
@@ -1819,7 +1909,11 @@ impl Widget {
             | Self::DataChart { key, .. }
             | Self::CommandPalette { key, .. }
             | Self::ToastStack { key, .. }
-            | Self::CodeEditor { key, .. } => {
+            | Self::CodeEditor { key, .. }
+            | Self::DockLayout { key, .. }
+            | Self::DiffViewer { key, .. }
+            | Self::StatusBar { key, .. }
+            | Self::ContextMenu { key, .. } => {
                 *key = Some(value.into());
             }
             _ => {}

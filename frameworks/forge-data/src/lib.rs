@@ -89,6 +89,7 @@ pub mod migration;
 pub mod pagination;
 pub mod pgwire;
 pub mod query;
+pub mod sql_exec;
 pub mod store;
 pub mod wal;
 
@@ -139,6 +140,11 @@ pub use query::{
     HavingExpr, InsertBuilder, JoinClause, JoinSpec, JoinType, ParamValue, QueryBuilder,
     SelectBuilder, SelectProjection, SortDirection, SqlDialect, SqlValue, UpdateBuilder,
     WherePredicate,
+};
+pub use sql_exec::{
+    DEFAULT_MAX_EXPR_DEPTH, DEFAULT_MAX_SQL_BYTES, SqlCountExpr, SqlDeleteStmt, SqlExecResult,
+    SqlExpr, SqlInsertStmt, SqlParseError, SqlParserLimits, SqlSelectStmt, SqlStatement,
+    SqlUpdateStmt, SqlValueExpr, parse_sql, parse_sql_with_limits,
 };
 pub use store::{
     ColumnDef, ColumnType, DataStore, InMemoryDataStore, InMemoryTx, Row, TableSchema, Transaction,
@@ -232,3 +238,7 @@ pub const ERR_DATA_PG_COPY_LIMIT_EXCEEDED: ErrorCode =
 
 /// Error code when a PostgreSQL `COPY IN` operation is aborted via `CopyFail`.
 pub const ERR_DATA_PG_COPY_FAILED: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 1126);
+
+/// Error code when the safe SQL-subset lexer or parser rejects invalid syntax,
+/// multi-statement smuggling, or `DoS` limit violations.
+pub const ERR_DATA_SQL_PARSE: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 1127);
