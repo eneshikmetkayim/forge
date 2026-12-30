@@ -26,6 +26,7 @@ use tower::{Layer, Service, ServiceBuilder};
 
 use crate::compression::{CompressionConfig, CompressionMiddleware};
 use crate::context::RequestContext;
+use crate::csrf::{CsrfConfig, CsrfMiddleware};
 use crate::drain::{DrainMiddleware, GracefulDrainController};
 use crate::etag::ETagMiddleware;
 use crate::group::RouteGroup;
@@ -81,6 +82,7 @@ pub struct WebAppBuilder {
     compression_middleware: Option<CompressionMiddleware>,
     request_id_middleware: Option<RequestIdMiddleware>,
     security_headers_middleware: Option<SecurityHeadersMiddleware>,
+    csrf_middleware: Option<CsrfMiddleware>,
     drain_middleware: Option<DrainMiddleware>,
     observability_state: Option<ObservabilityState>,
     observability_middleware: Option<ObservabilityMiddleware>,
@@ -462,6 +464,21 @@ impl WebAppBuilder {
         self
     }
 
+    /// Attaches a Double-Submit Cookie [`CsrfMiddleware`] protecting state-changing
+    /// HTTP methods (`POST`, `PUT`, `PATCH`, `DELETE`).
+    #[must_use]
+    pub fn with_csrf(mut self, config: CsrfConfig) -> Self {
+        self.csrf_middleware = Some(CsrfMiddleware::new(config));
+        self
+    }
+
+    /// Attaches a pre-constructed [`CsrfMiddleware`].
+    #[must_use]
+    pub fn with_csrf_middleware(mut self, middleware: CsrfMiddleware) -> Self {
+        self.csrf_middleware = Some(middleware);
+        self
+    }
+
     /// Attaches a [`DrainMiddleware`] backed by `controller` (default
     /// `Retry-After: 5`) for graceful shutdown draining.
     #[must_use]
@@ -700,6 +717,9 @@ impl WebAppBuilder {
         if let Some(ref security_mw) = self.security_headers_middleware {
             security_mw.config().validate()?;
         }
+        if let Some(ref csrf_mw) = self.csrf_middleware {
+            csrf_mw.config().validate()?;
+        }
 
         let compiled_router = self.router.compile()?;
         let compiled_ws_router = self.ws_registry.compile()?;
@@ -723,6 +743,7 @@ impl WebAppBuilder {
             compression_middleware: self.compression_middleware,
             request_id_middleware: self.request_id_middleware,
             security_headers_middleware: self.security_headers_middleware,
+            csrf_middleware: self.csrf_middleware,
             drain_middleware: self.drain_middleware,
             drain_controller,
             observability_state,
@@ -763,6 +784,7 @@ pub struct WebApp {
     compression_middleware: Option<CompressionMiddleware>,
     request_id_middleware: Option<RequestIdMiddleware>,
     security_headers_middleware: Option<SecurityHeadersMiddleware>,
+    csrf_middleware: Option<CsrfMiddleware>,
     drain_middleware: Option<DrainMiddleware>,
     drain_controller: Option<GracefulDrainController>,
     observability_state: Option<ObservabilityState>,
@@ -842,6 +864,7 @@ impl WebApp {
             .layer(OptionalLayer::new(self.cors_middleware))
             .layer(OptionalLayer::new(self.body_limit_middleware))
             .layer(OptionalLayer::new(self.rate_limiter_middleware))
+            .layer(OptionalLayer::new(self.csrf_middleware))
             .layer(OptionalLayer::new(self.etag_middleware))
             .service(router_service);
 

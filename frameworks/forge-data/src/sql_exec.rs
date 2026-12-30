@@ -10,11 +10,11 @@
 //! # Supported SQL Subset
 //!
 //! - `CREATE TABLE [IF NOT EXISTS] <name> (<col> <INT|TEXT|BOOL|FLOAT|BLOB> [PRIMARY KEY] [NOT NULL] [UNIQUE], ...)`
-//! - `INSERT INTO <table> [(<cols>)] VALUES ($1, $2, ...)[, (...)]`
-//! - `SELECT <cols|*> FROM <table> [WHERE <expr>] [ORDER BY <col> [ASC|DESC], ...] [LIMIT <n>] [OFFSET <n>]`
+//! - `INSERT INTO <table> [(<cols>)] VALUES ($1, $2, ...)[, (...)] [ON CONFLICT [(<cols>)] DO NOTHING | ON CONFLICT (<cols>) DO UPDATE SET <col> = <val|EXCLUDED.col>, ...]`
+//! - `SELECT <cols|aggregates|*> FROM <table> [[AS] <alias>] [(INNER|LEFT [OUTER]) JOIN <t> [[AS] <a>] ON <l> = <r>, ...] [WHERE <expr>] [GROUP BY <col>, ...] [HAVING <agg_expr> <op> <val> [AND ...]] [ORDER BY <col> [ASC|DESC], ...] [LIMIT <n>] [OFFSET <n>]`
 //! - `UPDATE <table> SET <col> = <val>, ... [WHERE <expr>]`
 //! - `DELETE FROM <table> [WHERE <expr>]`
-//! - `EXPLAIN SELECT ...` returning [`QueryExplainPlan`] (proving B-Tree index seeks fire through the SQL frontend)
+//! - `EXPLAIN SELECT ...` returning [`QueryExplainPlan`] (proving B-Tree index seeks and join probes fire through the SQL frontend)
 
 use core::cmp::Ordering;
 use core::fmt;
@@ -24,12 +24,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::ddl::{ColumnDef as DdlColumnDef, ColumnType as DdlColumnType};
 use crate::embedded::{
-    AccessPath, CreateTableSpec, DbState, QueryExplainPlan, QueryPlan, WalOp, cmp_param_total,
-    compare_sql,
+    ConflictTarget, CreateTableSpec, DbState, QueryExplainPlan, QueryPlan, SqlRowResolver,
+    UpsertOutcome, WalOp, compare_sql,
 };
 use crate::identifier::Identifier;
 use crate::query::{
-    ColumnRef, ComparisonOp, ParamValue, SelectProjection, SortDirection, SqlValue, WherePredicate,
+    AggregateFunction, ColumnRef, ComparisonOp, HavingClause, HavingExpr, JoinClause, JoinType,
+    ParamValue, SelectProjection, SortDirection, SqlValue, WherePredicate,
 };
 use crate::store::Row;
 use crate::{
@@ -220,7 +221,45 @@ pub enum SqlExpr {
     Or(Box<Self>, Box<Self>),
 }
 
-/// Parsed `INSERT INTO` statement.
+/// Value expression on the right-hand side of `ON CONFLICT ... DO UPDATE SET <col> = <val>`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum SqlUpsertValue {
+    /// Bound positional parameter (`$1..$n`) or constant SQL literal.
+    Expr(SqlValueExpr),
+    /// Reference to the conflicting incoming row's value (`EXCLUDED.<col>`).
+    Excluded(Identifier),
+}
+
+/// Resolution action for an `INSERT ... ON CONFLICT` clause.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum SqlConflictAction {
+    /// `DO NOTHING`: leave the existing conflicting row untouched.
+    DoNothing,
+    /// `DO UPDATE SET <col> = <val>, ...`: update listed columns on the conflicting row.
+    DoUpdate(Vec<(Identifier, SqlUpsertValue)>),
+}
+
+/// Parsed `ON CONFLICT [(<cols>)] DO NOTHING | DO UPDATE SET ...` clause.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SqlOnConflictClause {
+    /// Target conflict columns (`empty` defaults to `PRIMARY KEY` for `DO NOTHING`).
+    pub target_columns: Vec<Identifier>,
+    /// Conflict resolution action.
+    pub action: SqlConflictAction,
+}
+
+/// Parsed `HAVING` predicate term (`<agg_or_col> <op> <val>`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SqlHavingClause {
+    /// Left-hand aggregate or column expression (`COUNT(*)`, `SUM(col)`, etc.).
+    pub expr: HavingExpr,
+    /// Comparison operator.
+    pub op: ComparisonOp,
+    /// Right-hand bound parameter or constant literal.
+    pub value: SqlValueExpr,
+}
+
+/// Parsed `INSERT INTO` statement with optional `ON CONFLICT` upsert handling.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SqlInsertStmt {
     /// Target table identifier.
@@ -229,17 +268,32 @@ pub struct SqlInsertStmt {
     pub columns: Vec<Identifier>,
     /// One or more value rows (`VALUES (...), (...)`).
     pub rows: Vec<Vec<SqlValueExpr>>,
+    /// Optional `ON CONFLICT` upsert specification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_conflict: Option<SqlOnConflictClause>,
 }
 
-/// Parsed `SELECT` statement.
+/// Parsed `SELECT` statement supporting `JOIN`, aggregates, `GROUP BY`, and `HAVING`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SqlSelectStmt {
     /// Target table identifier.
     pub table: Identifier,
-    /// Projected columns (`empty` represents `SELECT *`).
+    /// Optional table alias (`FROM <table> [AS] <alias>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table_alias: Option<Identifier>,
+    /// Projected columns and aggregate expressions (`empty` represents `SELECT *`).
     pub projections: Vec<SelectProjection>,
+    /// Ordered `INNER JOIN` and `LEFT JOIN` clauses.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub joins: Vec<JoinClause>,
     /// Optional `WHERE` filter expression.
     pub where_clause: Option<SqlExpr>,
+    /// `GROUP BY` column references.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub group_by: Vec<ColumnRef>,
+    /// Compound `AND` `HAVING` predicates.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub having: Vec<SqlHavingClause>,
     /// Ordered `ORDER BY` sort keys.
     pub order_by: Vec<(ColumnRef, SortDirection)>,
     /// Optional `LIMIT` clause.
@@ -871,6 +925,10 @@ impl Parser {
         &self.current().kind
     }
 
+    fn peek_next_kind(&self) -> Option<&TokenKind> {
+        self.tokens.get(self.pos + 1).map(|t| &t.kind)
+    }
+
     fn advance(&mut self) -> Token {
         let tok = self.current().clone();
         if self.pos + 1 < self.tokens.len() {
@@ -1195,11 +1253,86 @@ impl Parser {
             }
         }
 
+        let on_conflict = if self.consume_keyword("ON") {
+            Some(self.parse_on_conflict()?)
+        } else {
+            None
+        };
+
         Ok(SqlStatement::Insert(SqlInsertStmt {
             table,
             columns,
             rows,
+            on_conflict,
         }))
+    }
+
+    fn parse_on_conflict(&mut self) -> core::result::Result<SqlOnConflictClause, SqlParseError> {
+        self.expect_keyword("CONFLICT")?;
+
+        let mut target_columns = Vec::new();
+        if matches!(self.peek_kind(), TokenKind::LParen) {
+            let _ = self.advance();
+            if matches!(self.peek_kind(), TokenKind::RParen) {
+                return Err(
+                    self.err_here("ON CONFLICT (...) target must specify at least one column")
+                );
+            }
+            loop {
+                target_columns.push(self.expect_ident()?);
+                if matches!(self.peek_kind(), TokenKind::Comma) {
+                    let _ = self.advance();
+                } else {
+                    break;
+                }
+            }
+            self.expect_token(&TokenKind::RParen, "')'")?;
+        }
+
+        self.expect_keyword("DO")?;
+        if self.consume_keyword("NOTHING") {
+            return Ok(SqlOnConflictClause {
+                target_columns,
+                action: SqlConflictAction::DoNothing,
+            });
+        }
+
+        if self.consume_keyword("UPDATE") {
+            if target_columns.is_empty() {
+                return Err(self.err_here(
+                    "ON CONFLICT DO UPDATE requires explicit conflict target column(s) in parentheses",
+                ));
+            }
+            self.expect_keyword("SET")?;
+            let mut assignments = Vec::new();
+            loop {
+                let col = self.expect_ident()?;
+                self.expect_token(&TokenKind::Eq, "'='")?;
+                let val = self.parse_upsert_value()?;
+                assignments.push((col, val));
+                if matches!(self.peek_kind(), TokenKind::Comma) {
+                    let _ = self.advance();
+                } else {
+                    break;
+                }
+            }
+            return Ok(SqlOnConflictClause {
+                target_columns,
+                action: SqlConflictAction::DoUpdate(assignments),
+            });
+        }
+
+        Err(self.err_here("expected 'NOTHING' or 'UPDATE' after 'ON CONFLICT ... DO'"))
+    }
+
+    fn parse_upsert_value(&mut self) -> core::result::Result<SqlUpsertValue, SqlParseError> {
+        if self.is_keyword("EXCLUDED") && matches!(self.peek_next_kind(), Some(TokenKind::Dot)) {
+            let _ = self.advance(); // EXCLUDED
+            let _ = self.advance(); // '.'
+            let col = self.expect_ident()?;
+            return Ok(SqlUpsertValue::Excluded(col));
+        }
+        Ok(SqlUpsertValue::Expr(self.parse_value_expr()?))
     }
 
     fn parse_select(&mut self) -> core::result::Result<SqlSelectStmt, SqlParseError> {
@@ -1210,13 +1343,7 @@ impl Parser {
             let _ = self.advance();
         } else {
             loop {
-                let col = self.parse_column_ref()?;
-                let alias = if self.consume_keyword("AS") {
-                    Some(self.expect_ident()?)
-                } else {
-                    None
-                };
-                projections.push(SelectProjection::Column { column: col, alias });
+                projections.push(self.parse_select_projection()?);
                 if matches!(self.peek_kind(), TokenKind::Comma) {
                     let _ = self.advance();
                 } else {
@@ -1227,11 +1354,48 @@ impl Parser {
 
         self.expect_keyword("FROM")?;
         let table = self.expect_ident()?;
+        let table_alias = self.parse_optional_table_alias()?;
+
+        let mut joins = Vec::new();
+        while let Some(join_kind) = self.try_consume_join_kind()? {
+            let join_table = self.expect_ident()?;
+            let join_alias = self.parse_optional_table_alias()?;
+            self.expect_keyword("ON")?;
+            let left_col = self.parse_column_ref()?;
+            self.expect_token(&TokenKind::Eq, "'='")?;
+            let right_col = self.parse_column_ref()?;
+            joins.push(JoinClause {
+                kind: join_kind,
+                table: join_table,
+                alias: join_alias,
+                left_col,
+                right_col,
+            });
+        }
 
         let where_clause = if self.consume_keyword("WHERE") {
             Some(self.parse_expr()?)
         } else {
             None
+        };
+
+        let mut group_by = Vec::new();
+        if self.consume_keyword("GROUP") {
+            self.expect_keyword("BY")?;
+            loop {
+                group_by.push(self.parse_column_ref()?);
+                if matches!(self.peek_kind(), TokenKind::Comma) {
+                    let _ = self.advance();
+                } else {
+                    break;
+                }
+            }
+        }
+
+        let having = if self.consume_keyword("HAVING") {
+            self.parse_having_clauses()?
+        } else {
+            Vec::new()
         };
 
         let mut order_by = Vec::new();
@@ -1268,12 +1432,190 @@ impl Parser {
 
         Ok(SqlSelectStmt {
             table,
+            table_alias,
             projections,
+            joins,
             where_clause,
+            group_by,
+            having,
             order_by,
             limit,
             offset,
         })
+    }
+
+    fn parse_select_projection(&mut self) -> core::result::Result<SelectProjection, SqlParseError> {
+        if let TokenKind::Ident(func_name) = self.peek_kind().clone()
+            && matches!(self.peek_next_kind(), Some(TokenKind::LParen))
+        {
+            let agg = self.parse_aggregate_expr(&func_name)?;
+            let alias = if self.consume_keyword("AS") {
+                Some(self.expect_ident()?)
+            } else {
+                None
+            };
+            return Ok(match agg {
+                HavingExpr::CountAll => SelectProjection::CountAll { alias },
+                HavingExpr::Aggregate { func, column } => SelectProjection::Aggregate {
+                    func,
+                    column,
+                    alias,
+                },
+                HavingExpr::Column(column) => SelectProjection::Column { column, alias },
+            });
+        }
+
+        let col = self.parse_column_ref()?;
+        let alias = if self.consume_keyword("AS") {
+            Some(self.expect_ident()?)
+        } else {
+            None
+        };
+        Ok(SelectProjection::Column { column: col, alias })
+    }
+
+    fn parse_aggregate_expr(
+        &mut self,
+        func_name: &str,
+    ) -> core::result::Result<HavingExpr, SqlParseError> {
+        let span = self.current().span;
+        let _ = self.advance(); // function name
+        self.expect_token(&TokenKind::LParen, "'('")?;
+
+        if func_name.eq_ignore_ascii_case("COUNT") {
+            if matches!(self.peek_kind(), TokenKind::Star) {
+                let _ = self.advance();
+                self.expect_token(&TokenKind::RParen, "')'")?;
+                return Ok(HavingExpr::CountAll);
+            }
+            let column = self.parse_column_ref()?;
+            self.expect_token(&TokenKind::RParen, "')'")?;
+            return Ok(HavingExpr::Aggregate {
+                func: AggregateFunction::Count,
+                column,
+            });
+        }
+
+        let func = if func_name.eq_ignore_ascii_case("SUM") {
+            AggregateFunction::Sum
+        } else if func_name.eq_ignore_ascii_case("AVG") {
+            AggregateFunction::Avg
+        } else if func_name.eq_ignore_ascii_case("MIN") {
+            AggregateFunction::Min
+        } else if func_name.eq_ignore_ascii_case("MAX") {
+            AggregateFunction::Max
+        } else {
+            return Err(Self::err_at(
+                span,
+                format!(
+                    "unsupported SQL aggregate function '{func_name}'; expected COUNT, SUM, AVG, MIN, or MAX"
+                ),
+            ));
+        };
+
+        let column = self.parse_column_ref()?;
+        self.expect_token(&TokenKind::RParen, "')'")?;
+        Ok(HavingExpr::Aggregate { func, column })
+    }
+
+    fn parse_optional_table_alias(
+        &mut self,
+    ) -> core::result::Result<Option<Identifier>, SqlParseError> {
+        if self.consume_keyword("AS") {
+            return Ok(Some(self.expect_ident()?));
+        }
+        if let TokenKind::Ident(word) = self.peek_kind()
+            && !is_select_clause_keyword(word)
+        {
+            return Ok(Some(self.expect_ident()?));
+        }
+        Ok(None)
+    }
+
+    fn try_consume_join_kind(&mut self) -> core::result::Result<Option<JoinType>, SqlParseError> {
+        if self.consume_keyword("INNER") {
+            self.expect_keyword("JOIN")?;
+            Ok(Some(JoinType::Inner))
+        } else if self.consume_keyword("LEFT") {
+            let _ = self.consume_keyword("OUTER");
+            self.expect_keyword("JOIN")?;
+            Ok(Some(JoinType::Left))
+        } else if self.consume_keyword("JOIN") {
+            Ok(Some(JoinType::Inner))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn parse_having_clauses(
+        &mut self,
+    ) -> core::result::Result<Vec<SqlHavingClause>, SqlParseError> {
+        let mut clauses = Vec::new();
+        self.parse_having_conjunction(&mut clauses)?;
+        Ok(clauses)
+    }
+
+    fn parse_having_conjunction(
+        &mut self,
+        out: &mut Vec<SqlHavingClause>,
+    ) -> core::result::Result<(), SqlParseError> {
+        self.enter_expr()?;
+        let result = (|| {
+            let mut chain = 0_usize;
+            loop {
+                if matches!(self.peek_kind(), TokenKind::LParen) {
+                    let _ = self.advance();
+                    self.parse_having_conjunction(out)?;
+                    self.expect_token(&TokenKind::RParen, "')'")?;
+                } else {
+                    out.push(self.parse_single_having_term()?);
+                }
+
+                if self.consume_keyword("AND") {
+                    chain += 1;
+                    if self.expr_depth.saturating_add(chain) > self.max_expr_depth {
+                        return Err(self.err_here(format!(
+                            "SQL expression nesting exceeded max_expr_depth limit ({})",
+                            self.max_expr_depth
+                        )));
+                    }
+                } else {
+                    break;
+                }
+            }
+            Ok(())
+        })();
+        self.exit_expr();
+        result
+    }
+
+    fn parse_single_having_term(&mut self) -> core::result::Result<SqlHavingClause, SqlParseError> {
+        let expr = if let TokenKind::Ident(func_name) = self.peek_kind().clone()
+            && matches!(self.peek_next_kind(), Some(TokenKind::LParen))
+        {
+            self.parse_aggregate_expr(&func_name)?
+        } else {
+            HavingExpr::Column(self.parse_column_ref()?)
+        };
+
+        let op_tok = self.current().clone();
+        let op = match op_tok.kind {
+            TokenKind::Eq => ComparisonOp::Eq,
+            TokenKind::Ne => ComparisonOp::Ne,
+            TokenKind::Lt => ComparisonOp::Lt,
+            TokenKind::Lte => ComparisonOp::Lte,
+            TokenKind::Gt => ComparisonOp::Gt,
+            TokenKind::Gte => ComparisonOp::Gte,
+            _ => {
+                return Err(Self::err_at(
+                    op_tok.span,
+                    "expected comparison operator (=, !=, <>, <, <=, >, >=) in HAVING clause",
+                ));
+            }
+        };
+        let _ = self.advance();
+        let value = self.parse_value_expr()?;
+        Ok(SqlHavingClause { expr, op, value })
     }
 
     fn parse_update(&mut self) -> core::result::Result<SqlStatement, SqlParseError> {
@@ -1612,10 +1954,10 @@ impl BoundExpr {
         }
     }
 
-    fn eval_row(&self, row: &Row) -> Result<bool> {
+    fn eval_with_resolver(&self, resolver: &dyn SqlRowResolver) -> Result<bool> {
         match self {
             Self::Compare { column, op, value } => {
-                let cell = row.get(column.column()).unwrap_or(&ParamValue::Null);
+                let cell = resolver.resolve_col(column)?;
                 let matched = match op {
                     ComparisonOp::Eq => compare_sql(cell, value) == Some(Ordering::Equal),
                     ComparisonOp::Ne => matches!(
@@ -1635,24 +1977,26 @@ impl BoundExpr {
                 };
                 Ok(matched)
             }
-            Self::IsNull(col) => Ok(matches!(
-                row.get(col.column()).unwrap_or(&ParamValue::Null),
-                ParamValue::Null
-            )),
-            Self::IsNotNull(col) => Ok(!matches!(
-                row.get(col.column()).unwrap_or(&ParamValue::Null),
-                ParamValue::Null
-            )),
+            Self::IsNull(col) => Ok(matches!(resolver.resolve_col(col)?, ParamValue::Null)),
+            Self::IsNotNull(col) => Ok(!matches!(resolver.resolve_col(col)?, ParamValue::Null)),
             Self::InList { column, values } => {
-                let cell = row.get(column.column()).unwrap_or(&ParamValue::Null);
+                let cell = resolver.resolve_col(column)?;
                 Ok(!matches!(cell, ParamValue::Null)
                     && values
                         .iter()
                         .any(|v| compare_sql(cell, v) == Some(Ordering::Equal)))
             }
-            Self::And(l, r) => Ok(l.eval_row(row)? && r.eval_row(row)?),
-            Self::Or(l, r) => Ok(l.eval_row(row)? || r.eval_row(row)?),
+            Self::And(l, r) => {
+                Ok(l.eval_with_resolver(resolver)? && r.eval_with_resolver(resolver)?)
+            }
+            Self::Or(l, r) => {
+                Ok(l.eval_with_resolver(resolver)? || r.eval_with_resolver(resolver)?)
+            }
         }
+    }
+
+    fn eval_row(&self, row: &Row) -> Result<bool> {
+        self.eval_with_resolver(row)
     }
 
     fn format_display(&self) -> String {
@@ -1823,13 +2167,94 @@ fn execute_insert_stmt(
     // Stage into a cloned DbState for multi-row atomicity.
     let mut candidate = state.clone();
     let mut staged_ops = Vec::new();
-    for row in rows_to_insert {
-        let _ = candidate.insert_row_internal(&stmt.table, row, &mut staged_ops)?;
-    }
-    let count = stmt.rows.len();
+    let affected = match &stmt.on_conflict {
+        None => {
+            for row in rows_to_insert {
+                let _ = candidate.insert_row_internal(&stmt.table, row, &mut staged_ops)?;
+            }
+            stmt.rows.len()
+        }
+        Some(conflict) => execute_upsert_rows(
+            &mut candidate,
+            &stmt.table,
+            &spec,
+            rows_to_insert,
+            conflict,
+            params,
+            &mut staged_ops,
+        )?,
+    };
+
     *state = candidate;
     ops.extend(staged_ops);
-    Ok(count)
+    Ok(affected)
+}
+
+fn execute_upsert_rows(
+    candidate: &mut DbState,
+    table: &Identifier,
+    spec: &CreateTableSpec,
+    rows: Vec<Row>,
+    conflict: &SqlOnConflictClause,
+    params: &[SqlValue],
+    staged_ops: &mut Vec<WalOp>,
+) -> Result<usize> {
+    let target = if conflict.target_columns.is_empty() {
+        ConflictTarget::PrimaryKey
+    } else {
+        ConflictTarget::Columns(conflict.target_columns.clone())
+    };
+    let mut affected = 0_usize;
+
+    for row in rows {
+        let outcome = match &conflict.action {
+            SqlConflictAction::DoNothing => {
+                candidate.upsert_row_with_overrides(table, row, &target, None, staged_ops)?
+            }
+            SqlConflictAction::DoUpdate(assignments) => {
+                let normalized_incoming = candidate.normalize_row_for_table(table, row)?;
+                let resolved_updates =
+                    resolve_upsert_updates(table, spec, assignments, &normalized_incoming, params)?;
+                candidate.upsert_row_with_overrides(
+                    table,
+                    normalized_incoming,
+                    &target,
+                    Some(&resolved_updates),
+                    staged_ops,
+                )?
+            }
+        };
+        if outcome != UpsertOutcome::Ignored {
+            affected += 1;
+        }
+    }
+    Ok(affected)
+}
+
+fn resolve_upsert_updates(
+    table: &Identifier,
+    spec: &CreateTableSpec,
+    assignments: &[(Identifier, SqlUpsertValue)],
+    incoming: &Row,
+    params: &[SqlValue],
+) -> Result<Vec<(Identifier, ParamValue)>> {
+    let mut out = Vec::with_capacity(assignments.len());
+    for (col, val_expr) in assignments {
+        let val = match val_expr {
+            SqlUpsertValue::Expr(expr) => expr.resolve(params)?,
+            SqlUpsertValue::Excluded(excl_col) => {
+                if spec.column(excl_col).is_none() {
+                    return Err(ForgeError::new(
+                        ERR_DATA_SCHEMA_VIOLATION,
+                        format!("EXCLUDED column '{excl_col}' does not exist in table '{table}'"),
+                    ));
+                }
+                incoming.get(excl_col).cloned().unwrap_or(ParamValue::Null)
+            }
+        };
+        out.push((col.clone(), val));
+    }
+    Ok(out)
 }
 
 fn execute_update_stmt(
@@ -1915,17 +2340,6 @@ pub(crate) fn explain_select_stmt(
     stmt: &SqlSelectStmt,
     params: &[SqlValue],
 ) -> Result<QueryExplainPlan> {
-    let spec = state
-        .table_spec_ref(&stmt.table)
-        .ok_or_else(|| {
-            ForgeError::new(
-                ERR_DATA_TABLE_NOT_FOUND,
-                format!("table '{}' not found", stmt.table),
-            )
-            .with_context(stmt.table.as_str())
-        })?
-        .clone();
-
     let limit = match stmt.limit {
         Some(l) => Some(l.resolve("LIMIT", params)?),
         None => None,
@@ -1936,13 +2350,10 @@ pub(crate) fn explain_select_stmt(
     };
 
     let bound_where = match &stmt.where_clause {
-        Some(expr) => {
-            let bound = BoundExpr::from_ast(expr, params)?;
-            bound.validate_for_table(&stmt.table, &spec)?;
-            Some(bound)
-        }
+        Some(expr) => Some(BoundExpr::from_ast(expr, params)?),
         None => None,
     };
+    let bound_having = bind_having_clauses(&stmt.having, params)?;
 
     let mut conjunctive_preds = Vec::new();
     let is_conjunctive = bound_where
@@ -1950,37 +2361,18 @@ pub(crate) fn explain_select_stmt(
         .is_none_or(|b| b.try_flatten_conjunction(&mut conjunctive_preds));
 
     if is_conjunctive {
-        let plan = build_query_plan(stmt, conjunctive_preds, limit, offset);
+        let plan = build_query_plan(stmt, conjunctive_preds, bound_having, limit, offset);
         return state.explain_plan_ref(&plan);
     }
 
-    // Disjunctive (OR) query: validate projections & ORDER BY, then report TableScan + residual OR filter.
-    validate_select_columns(&stmt.table, &spec, stmt)?;
-    Ok(QueryExplainPlan {
-        access_path: AccessPath::TableScan {
-            table: stmt.table.clone(),
-        },
-        pushed_predicates: Vec::new(),
-        residual_filters: bound_where
-            .as_ref()
-            .map_or_default(|b| vec![b.format_display()]),
-        joins: Vec::new(),
-        group_by: Vec::new(),
-        having: Vec::new(),
-        order_by: stmt
-            .order_by
-            .iter()
-            .map(|(c, d)| {
-                let dir = match d {
-                    SortDirection::Asc => "ASC",
-                    SortDirection::Desc => "DESC",
-                };
-                format!("{} {dir}", format_col_label(c))
-            })
-            .collect(),
-        limit,
-        offset,
-    })
+    // Disjunctive (OR) WHERE query: plan the base query without pushed predicates,
+    // validate column references, and record the OR expression as a residual filter.
+    let base_plan = build_query_plan(stmt, Vec::new(), bound_having, limit, offset);
+    let mut explained = state.explain_plan_ref(&base_plan)?;
+    if let Some(ref expr) = bound_where {
+        explained.residual_filters.push(expr.format_display());
+    }
+    Ok(explained)
 }
 
 pub(crate) fn execute_select_stmt(
@@ -1988,17 +2380,6 @@ pub(crate) fn execute_select_stmt(
     stmt: &SqlSelectStmt,
     params: &[SqlValue],
 ) -> Result<Vec<Row>> {
-    let spec = state
-        .table_spec_ref(&stmt.table)
-        .ok_or_else(|| {
-            ForgeError::new(
-                ERR_DATA_TABLE_NOT_FOUND,
-                format!("table '{}' not found", stmt.table),
-            )
-            .with_context(stmt.table.as_str())
-        })?
-        .clone();
-
     let limit = match stmt.limit {
         Some(l) => Some(l.resolve("LIMIT", params)?),
         None => None,
@@ -2009,13 +2390,10 @@ pub(crate) fn execute_select_stmt(
     };
 
     let bound_where = match &stmt.where_clause {
-        Some(expr) => {
-            let bound = BoundExpr::from_ast(expr, params)?;
-            bound.validate_for_table(&stmt.table, &spec)?;
-            Some(bound)
-        }
+        Some(expr) => Some(BoundExpr::from_ast(expr, params)?),
         None => None,
     };
+    let bound_having = bind_having_clauses(&stmt.having, params)?;
 
     let mut conjunctive_preds = Vec::new();
     let is_conjunctive = bound_where
@@ -2023,132 +2401,278 @@ pub(crate) fn execute_select_stmt(
         .is_none_or(|b| b.try_flatten_conjunction(&mut conjunctive_preds));
 
     if is_conjunctive {
-        // Delegates directly to EmbeddedDatabase's B-Tree index-aware QueryPlan executor!
-        let plan = build_query_plan(stmt, conjunctive_preds, limit, offset);
+        // Delegates directly to EmbeddedDatabase's B-Tree index-aware QueryPlan executor
+        // (supporting INNER/LEFT JOIN, GROUP BY, aggregates, HAVING, ORDER BY, LIMIT, OFFSET)!
+        let plan = build_query_plan(stmt, conjunctive_preds, bound_having, limit, offset);
         let (rows, _) = state.execute_plan_ref(&plan)?;
         return Ok(rows);
     }
 
-    // Disjunctive (OR) WHERE evaluation over table rows with full projection, ORDER BY, OFFSET, LIMIT.
-    validate_select_columns(&stmt.table, &spec, stmt)?;
-    let all_rows = state.all_rows_internal(&stmt.table)?;
+    // Disjunctive (OR) WHERE evaluation over QueryPlan (including JOIN/GROUP BY/HAVING).
+    let plan = build_query_plan(stmt, Vec::new(), bound_having, limit, offset);
+    let Some(ref expr) = bound_where else {
+        let (rows, _) = state.execute_plan_ref(&plan)?;
+        return Ok(rows);
+    };
+    let (rows, _) =
+        state.execute_plan_with_filter_ref(&plan, |resolve| expr.eval_with_resolver(resolve))?;
+    Ok(rows)
+}
 
-    let mut matched = Vec::new();
-    for row in all_rows {
-        if let Some(expr) = &bound_where
-            && !expr.eval_row(&row)?
-        {
-            continue;
-        }
-        let projected = project_row(&row, &stmt.projections);
-        matched.push((projected, row));
-    }
-
-    if !stmt.order_by.is_empty() {
-        matched.sort_by(|(proj_a, src_a), (proj_b, src_b)| {
-            for (col_ref, dir) in &stmt.order_by {
-                let va = resolve_sort_val(proj_a, src_a, col_ref);
-                let vb = resolve_sort_val(proj_b, src_b, col_ref);
-                let ord = cmp_param_total(va, vb);
-                let directed = match dir {
-                    SortDirection::Asc => ord,
-                    SortDirection::Desc => ord.reverse(),
-                };
-                if directed != Ordering::Equal {
-                    return directed;
-                }
-            }
-            Ordering::Equal
+fn bind_having_clauses(
+    clauses: &[SqlHavingClause],
+    params: &[SqlValue],
+) -> Result<Vec<HavingClause>> {
+    let mut out = Vec::with_capacity(clauses.len());
+    for clause in clauses {
+        out.push(HavingClause {
+            expr: clause.expr.clone(),
+            op: clause.op,
+            value: clause.value.resolve(params)?,
         });
     }
-
-    let off = offset.map_or(0_usize, |v| usize::try_from(v).unwrap_or(usize::MAX));
-    let iter = matched.into_iter().skip(off).map(|(proj, _)| proj);
-    let result = match limit {
-        Some(lim) => iter
-            .take(usize::try_from(lim).unwrap_or(usize::MAX))
-            .collect(),
-        None => iter.collect(),
-    };
-    Ok(result)
+    Ok(out)
 }
 
 fn build_query_plan(
     stmt: &SqlSelectStmt,
     predicates: Vec<WherePredicate>,
+    having: Vec<HavingClause>,
     limit: Option<u64>,
     offset: Option<u64>,
 ) -> QueryPlan {
     QueryPlan {
         table: stmt.table.clone(),
-        table_alias: None,
+        table_alias: stmt.table_alias.clone(),
         projections: stmt.projections.clone(),
-        joins: Vec::new(),
+        joins: stmt.joins.clone(),
         predicates,
-        group_by: Vec::new(),
-        having: Vec::new(),
+        group_by: stmt.group_by.clone(),
+        having,
         order_by: stmt.order_by.clone(),
         limit,
         offset,
     }
 }
 
-fn validate_select_columns(
-    table: &Identifier,
-    spec: &CreateTableSpec,
-    stmt: &SqlSelectStmt,
-) -> Result<()> {
-    for proj in &stmt.projections {
-        if let SelectProjection::Column { column, .. } = proj {
-            validate_col_for_table(table, spec, column)?;
-        }
-    }
-    for (col_ref, _) in &stmt.order_by {
-        let is_alias = col_ref.qualifier().is_none()
-            && stmt.projections.iter().any(|p| {
-                matches!(
-                    p,
-                    SelectProjection::Column { alias: Some(a), .. } if a == col_ref.column()
-                )
-            });
-        if !is_alias {
-            validate_col_for_table(table, spec, col_ref)?;
-        }
-    }
-    Ok(())
-}
-
-fn project_row(src: &Row, projections: &[SelectProjection]) -> Row {
-    if projections.is_empty() {
-        return src.clone();
-    }
-    let mut out = Row::new();
-    for proj in projections {
-        if let SelectProjection::Column { column, alias } = proj {
-            let val = src
-                .get(column.column())
-                .cloned()
-                .unwrap_or(ParamValue::Null);
-            let out_key = alias.clone().unwrap_or_else(|| column.column().clone());
-            out.insert(out_key, val);
-        }
-    }
-    out
-}
-
-fn resolve_sort_val<'a>(proj: &'a Row, src: &'a Row, col_ref: &ColumnRef) -> &'a ParamValue {
-    if col_ref.qualifier().is_none()
-        && let Some(v) = proj.get(col_ref.column())
-    {
-        return v;
-    }
-    src.get(col_ref.column()).unwrap_or(&ParamValue::Null)
+fn is_select_clause_keyword(word: &str) -> bool {
+    word.eq_ignore_ascii_case("WHERE")
+        || word.eq_ignore_ascii_case("INNER")
+        || word.eq_ignore_ascii_case("LEFT")
+        || word.eq_ignore_ascii_case("RIGHT")
+        || word.eq_ignore_ascii_case("FULL")
+        || word.eq_ignore_ascii_case("CROSS")
+        || word.eq_ignore_ascii_case("OUTER")
+        || word.eq_ignore_ascii_case("JOIN")
+        || word.eq_ignore_ascii_case("ON")
+        || word.eq_ignore_ascii_case("GROUP")
+        || word.eq_ignore_ascii_case("HAVING")
+        || word.eq_ignore_ascii_case("ORDER")
+        || word.eq_ignore_ascii_case("LIMIT")
+        || word.eq_ignore_ascii_case("OFFSET")
+        || word.eq_ignore_ascii_case("UNION")
+        || word.eq_ignore_ascii_case("SET")
+        || word.eq_ignore_ascii_case("VALUES")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{CreateIndexSpec, EmbeddedDatabase};
+    use crate::{AccessPath, CreateIndexSpec, EmbeddedDatabase};
+
+    fn seed_analytical_fixture() -> Result<EmbeddedDatabase> {
+        let db = EmbeddedDatabase::open_in_memory();
+        db.execute_sql(
+            "CREATE TABLE customers (id INT PRIMARY KEY, region TEXT NOT NULL, name TEXT NOT NULL)",
+            &[],
+        )?;
+        db.execute_sql(
+            "CREATE TABLE orders (id INT PRIMARY KEY, customer_id INT NOT NULL, amount INT, status TEXT NOT NULL)",
+            &[],
+        )?;
+        db.create_index(&CreateIndexSpec::new(
+            "idx_orders_customer",
+            "orders",
+            ["customer_id"],
+        )?)?;
+        db.execute_sql(
+            "INSERT INTO customers (id, region, name) VALUES
+             (1, 'east', 'Ada'), (2, 'east', 'Lin'), (3, 'west', 'Kai'), (4, 'north', 'Zoe')",
+            &[],
+        )?;
+        db.execute_sql(
+            "INSERT INTO orders (id, customer_id, amount, status) VALUES
+             (10, 1, 100, 'paid'), (11, 1, 200, 'paid'), (12, 2, 150, 'paid'),
+             (13, 3, 50, 'paid'), (14, 3, NULL, 'paid'), (15, 2, 500, 'void')",
+            &[],
+        )?;
+        Ok(db)
+    }
+
+    #[test]
+    fn analytical_sql_joins_group_by_aggregates_and_having() -> Result<()> {
+        let db = seed_analytical_fixture()?;
+
+        // INNER JOIN + GROUP BY + COUNT(*)/COUNT(col)/SUM/AVG/MIN/MAX + HAVING + ORDER BY
+        let rows = db.query_sql(
+            "SELECT c.region,
+                    COUNT(*) AS order_cnt,
+                    COUNT(o.amount) AS priced_cnt,
+                    SUM(o.amount) AS total_amount,
+                    AVG(o.amount) AS avg_amount,
+                    MIN(o.amount) AS min_amount,
+                    MAX(o.amount) AS max_amount
+             FROM customers c
+             INNER JOIN orders o ON c.id = o.customer_id
+             WHERE o.status = $1
+             GROUP BY c.region
+             HAVING COUNT(*) >= $2 AND SUM(o.amount) > $3
+             ORDER BY c.region ASC",
+            &[
+                SqlValue::Text("paid".to_owned()),
+                SqlValue::I64(2),
+                SqlValue::I64(100),
+            ],
+        )?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].get_by_name("region"),
+            Some(&SqlValue::Text("east".to_owned()))
+        );
+        assert_eq!(rows[0].get_by_name("order_cnt"), Some(&SqlValue::I64(3)));
+        assert_eq!(rows[0].get_by_name("priced_cnt"), Some(&SqlValue::I64(3)));
+        assert_eq!(
+            rows[0].get_by_name("total_amount"),
+            Some(&SqlValue::I64(450))
+        );
+        assert_eq!(
+            rows[0].get_by_name("avg_amount"),
+            Some(&SqlValue::F64(150.0))
+        );
+        assert_eq!(rows[0].get_by_name("min_amount"), Some(&SqlValue::I64(100)));
+        assert_eq!(rows[0].get_by_name("max_amount"), Some(&SqlValue::I64(200)));
+
+        // LEFT JOIN preserves customer 4 ('north') with 0 orders (COUNT(o.id) == 0)
+        let left_rows = db.query_sql(
+            "SELECT c.name, COUNT(o.id) AS placed
+             FROM customers AS c
+             LEFT JOIN orders AS o ON c.id = o.customer_id
+             GROUP BY c.name
+             ORDER BY c.name ASC",
+            &[],
+        )?;
+        assert_eq!(left_rows.len(), 4);
+        assert_eq!(
+            left_rows[3].get_by_name("name"),
+            Some(&SqlValue::Text("Zoe".to_owned()))
+        );
+        assert_eq!(left_rows[3].get_by_name("placed"), Some(&SqlValue::I64(0)));
+
+        // EXPLAIN SELECT reports JOIN, GROUP BY, and HAVING metadata
+        let explain = db.explain_sql(
+            "EXPLAIN SELECT c.region, COUNT(*) AS cnt
+             FROM customers c
+             INNER JOIN orders o ON c.id = o.customer_id
+             GROUP BY c.region
+             HAVING COUNT(*) >= $1",
+            &[SqlValue::I64(1)],
+        )?;
+        assert_eq!(explain.joins.len(), 1);
+        assert_eq!(explain.group_by.len(), 1);
+        assert_eq!(explain.having.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn sql_insert_on_conflict_do_nothing_and_do_update_with_wal_persistence() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("forge-sql-upsert-wal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        {
+            let db = EmbeddedDatabase::open(&dir)?;
+            db.execute_sql(
+                "CREATE TABLE metrics (
+                    id INT PRIMARY KEY,
+                    key TEXT NOT NULL UNIQUE,
+                    hits INT NOT NULL,
+                    label TEXT NOT NULL
+                )",
+                &[],
+            )?;
+
+            // Initial insert
+            let inserted = db.execute_sql(
+                "INSERT INTO metrics (id, key, hits, label) VALUES ($1, $2, $3, $4)
+                 ON CONFLICT (id) DO NOTHING",
+                &[
+                    SqlValue::I64(1),
+                    SqlValue::Text("req.home".to_owned()),
+                    SqlValue::I64(10),
+                    SqlValue::Text("v1".to_owned()),
+                ],
+            )?;
+            assert_eq!(inserted, SqlExecResult::AffectedRows(1));
+
+            // Conflicting PK with DO NOTHING -> 0 affected rows, original preserved
+            let ignored = db.execute_sql(
+                "INSERT INTO metrics (id, key, hits, label) VALUES ($1, $2, $3, $4)
+                 ON CONFLICT (id) DO NOTHING",
+                &[
+                    SqlValue::I64(1),
+                    SqlValue::Text("req.home".to_owned()),
+                    SqlValue::I64(999),
+                    SqlValue::Text("ignored".to_owned()),
+                ],
+            )?;
+            assert_eq!(ignored, SqlExecResult::AffectedRows(0));
+
+            // Conflicting PK with DO UPDATE SET using both $param and EXCLUDED.<col>
+            let updated = db.execute_sql(
+                "INSERT INTO metrics (id, key, hits, label) VALUES ($1, $2, $3, $4)
+                 ON CONFLICT (id) DO UPDATE SET hits = EXCLUDED.hits, label = $5",
+                &[
+                    SqlValue::I64(1),
+                    SqlValue::Text("req.home".to_owned()),
+                    SqlValue::I64(42),
+                    SqlValue::Text("unused".to_owned()),
+                    SqlValue::Text("v2".to_owned()),
+                ],
+            )?;
+            assert_eq!(updated, SqlExecResult::AffectedRows(1));
+
+            // Conflict on UNIQUE column (`key`)
+            let updated_unique = db.execute_sql(
+                "INSERT INTO metrics (id, key, hits, label) VALUES ($1, $2, $3, $4)
+                 ON CONFLICT (key) DO UPDATE SET hits = $5",
+                &[
+                    SqlValue::I64(99),
+                    SqlValue::Text("req.home".to_owned()),
+                    SqlValue::I64(1),
+                    SqlValue::Text("v3".to_owned()),
+                    SqlValue::I64(77),
+                ],
+            )?;
+            assert_eq!(updated_unique, SqlExecResult::AffectedRows(1));
+        }
+
+        // Reopen from WAL and verify upserted state survived crash-safe recovery!
+        {
+            let reopened = EmbeddedDatabase::open(&dir)?;
+            let rows = reopened.query_sql(
+                "SELECT id, key, hits, label FROM metrics WHERE id = $1",
+                &[SqlValue::I64(1)],
+            )?;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].get_by_name("hits"), Some(&SqlValue::I64(77)));
+            assert_eq!(
+                rows[0].get_by_name("label"),
+                Some(&SqlValue::Text("v2".to_owned()))
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
 
     #[test]
     fn sql_crud_predicates_or_in_null_order_limit_offset_and_transactions() -> Result<()> {

@@ -306,6 +306,20 @@ pub struct HttpClientResponse {
 }
 
 impl HttpClientResponse {
+    pub(crate) const fn from_parts(
+        status: StatusCode,
+        headers: HeaderMap,
+        body: Bytes,
+        tls_session: Option<TlsSessionInfo>,
+    ) -> Self {
+        Self {
+            status,
+            headers,
+            body,
+            tls_session,
+        }
+    }
+
     /// Returns the numeric HTTP status code (for example `200`, `304`, `401`, `422`).
     pub const fn status(&self) -> u16 {
         self.status.as_u16()
@@ -621,6 +635,18 @@ impl ForgeHttpClient {
         }
 
         parse_sse_stream(resp.body_bytes(), max_event_bytes)
+    }
+
+    /// Returns a slice of the pre-validated default request headers.
+    pub(crate) fn parsed_default_headers(&self) -> &[(HeaderName, HeaderValue)] {
+        &self.parsed_default_headers
+    }
+
+    /// Resolves `raw_url` against `base_url` (if relative) and returns its
+    /// RFC 9111 normalized cache URL (`scheme://host[:non-default-port]/path[?query]`).
+    pub(crate) fn resolve_normalized_url(&self, raw_url: &str) -> Result<String> {
+        let parsed = self.resolve_url(raw_url)?;
+        Ok(parsed.normalized_url())
     }
 
     fn resolve_url(&self, raw_url: &str) -> Result<ParsedHttpUrl> {
@@ -1421,6 +1447,24 @@ impl ParsedHttpUrl {
             format!("{}:{}", self.host, self.port)
         }
     }
+
+    fn normalized_url(&self) -> String {
+        let scheme = if self.is_tls { "https" } else { "http" };
+        let default_port = if self.is_tls { 443_u16 } else { 80_u16 };
+        let host_lower = self.host.to_ascii_lowercase();
+        let authority = if self.is_ipv6 {
+            if self.port == default_port {
+                format!("[{host_lower}]")
+            } else {
+                format!("[{host_lower}]:{}", self.port)
+            }
+        } else if self.port == default_port {
+            host_lower
+        } else {
+            format!("{host_lower}:{}", self.port)
+        };
+        format!("{scheme}://{authority}{}", self.path_and_query)
+    }
 }
 
 fn contains_url_control_or_whitespace(input: &str) -> bool {
@@ -1629,7 +1673,7 @@ fn parse_port(port_str: &str, raw_url: &str) -> Result<u16> {
     Ok(port)
 }
 
-fn parse_validated_header(name: &str, value: &str) -> Result<(HeaderName, HeaderValue)> {
+pub(crate) fn parse_validated_header(name: &str, value: &str) -> Result<(HeaderName, HeaderValue)> {
     if name.is_empty()
         || name
             .bytes()

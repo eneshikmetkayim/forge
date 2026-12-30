@@ -59,6 +59,7 @@
 pub mod app;
 pub mod compression;
 pub mod context;
+pub mod csrf;
 pub mod drain;
 pub mod etag;
 pub mod group;
@@ -87,6 +88,10 @@ pub use compression::{
     negotiate_encoding,
 };
 pub use context::RequestContext;
+pub use csrf::{
+    CSRF_PROBLEM_TYPE, CsrfConfig, CsrfMiddleware, CsrfService, DEFAULT_CSRF_COOKIE_NAME,
+    DEFAULT_CSRF_HEADER_NAME, constant_time_eq,
+};
 pub use drain::{
     DEFAULT_DRAIN_RETRY_AFTER_SECS, DrainMiddleware, DrainOutcome, DrainService,
     GracefulDrainController, InFlightGuard,
@@ -125,8 +130,9 @@ pub use request_id::{
 };
 pub use router::{BoxHandler, Router, WebFuture};
 pub use security_headers::{
-    DEFAULT_HSTS_MAX_AGE_SECS, DEFAULT_REFERRER_POLICY, FrameOptions, HstsConfig,
-    HttpsRedirectStatus, SecurityHeadersConfig, SecurityHeadersMiddleware, SecurityHeadersService,
+    ContentSecurityPolicy, DEFAULT_HSTS_MAX_AGE_SECS, DEFAULT_REFERRER_POLICY, FrameOptions,
+    HstsConfig, HttpsRedirectStatus, PermissionsAllowlist, PermissionsPolicy,
+    SecurityHeadersConfig, SecurityHeadersMiddleware, SecurityHeadersService,
     validate_redirect_host,
 };
 pub use sse_response::SseStreamResponse;
@@ -160,3 +166,5 @@ pub const ERR_WEB_COMPRESSION: ErrorCode = ErrorCode::new(ErrorDomain::Foundatio
 /// Error code for invalid [`SecurityHeadersConfig`] header values or host allowlists.
 pub const ERR_WEB_INVALID_SECURITY_HEADERS: ErrorCode =
     ErrorCode::new(ErrorDomain::Foundation, 708);
+/// Error code for invalid [`CsrfConfig`] cookie/header names or origin allowlists.
+pub const ERR_WEB_INVALID_CSRF_CONFIG: ErrorCode = ErrorCode::new(ErrorDomain::Foundation, 709);
