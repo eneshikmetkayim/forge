@@ -20,6 +20,7 @@
 //!   `400 Bad Request`.
 
 use core::task::{Context, Poll};
+use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
@@ -161,6 +162,380 @@ impl HttpsRedirectStatus {
             Self::MovedPermanently301 => StatusCode::MOVED_PERMANENTLY,
         }
     }
+}
+
+/// Structured, injection-safe builder for RFC/W3C `Content-Security-Policy`
+/// response headers.
+///
+/// Validates every directive name and source expression against CRLF, control
+/// characters, whitespace, commas, and semicolons (preventing directive
+/// injection such as `"'self'; script-src 'unsafe-inline'"`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ContentSecurityPolicy {
+    directives: BTreeMap<String, Vec<String>>,
+    upgrade_insecure_requests: bool,
+}
+
+impl ContentSecurityPolicy {
+    /// Creates an empty [`ContentSecurityPolicy`] builder.
+    pub const fn new() -> Self {
+        Self {
+            directives: BTreeMap::new(),
+            upgrade_insecure_requests: false,
+        }
+    }
+
+    /// Sets the `default-src` directive sources (for example `["'self'"]`).
+    #[must_use]
+    pub fn default_src<I, S>(self, sources: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.directive("default-src", sources)
+    }
+
+    /// Sets the `script-src` directive sources.
+    #[must_use]
+    pub fn script_src<I, S>(self, sources: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.directive("script-src", sources)
+    }
+
+    /// Sets the `style-src` directive sources.
+    #[must_use]
+    pub fn style_src<I, S>(self, sources: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.directive("style-src", sources)
+    }
+
+    /// Sets the `img-src` directive sources.
+    #[must_use]
+    pub fn img_src<I, S>(self, sources: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.directive("img-src", sources)
+    }
+
+    /// Sets the `connect-src` directive sources.
+    #[must_use]
+    pub fn connect_src<I, S>(self, sources: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.directive("connect-src", sources)
+    }
+
+    /// Sets the `font-src` directive sources.
+    #[must_use]
+    pub fn font_src<I, S>(self, sources: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.directive("font-src", sources)
+    }
+
+    /// Sets the `object-src` directive sources (commonly `["'none'"]`).
+    #[must_use]
+    pub fn object_src<I, S>(self, sources: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.directive("object-src", sources)
+    }
+
+    /// Sets the `base-uri` directive sources.
+    #[must_use]
+    pub fn base_uri<I, S>(self, sources: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.directive("base-uri", sources)
+    }
+
+    /// Sets the `form-action` directive sources.
+    #[must_use]
+    pub fn form_action<I, S>(self, sources: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.directive("form-action", sources)
+    }
+
+    /// Sets the `frame-ancestors` clickjacking defense directive (for example `["'none'"]`).
+    #[must_use]
+    pub fn frame_ancestors<I, S>(self, sources: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.directive("frame-ancestors", sources)
+    }
+
+    /// Enables or disables the `upgrade-insecure-requests` directive.
+    #[must_use]
+    pub const fn upgrade_insecure_requests(mut self, enabled: bool) -> Self {
+        self.upgrade_insecure_requests = enabled;
+        self
+    }
+
+    /// Adds or replaces an arbitrary CSP directive with its source list.
+    #[must_use]
+    pub fn directive<I, S>(mut self, name: impl Into<String>, sources: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.directives
+            .insert(name.into(), sources.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// Validates all directives and source tokens and renders the canonical
+    /// `Content-Security-Policy` header string.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ERR_WEB_INVALID_SECURITY_HEADERS`] if the policy is empty or any
+    /// directive name or source token contains CRLF, control bytes, whitespace,
+    /// semicolons (`;`), or commas (`,`).
+    pub fn build(&self) -> Result<String> {
+        if self.directives.is_empty() && !self.upgrade_insecure_requests {
+            return Err(ForgeError::new(
+                ERR_WEB_INVALID_SECURITY_HEADERS,
+                "ContentSecurityPolicy must specify at least one directive",
+            ));
+        }
+
+        let mut segments =
+            Vec::with_capacity(self.directives.len() + usize::from(self.upgrade_insecure_requests));
+
+        // Emit `default-src` first when present for clean canonical readability.
+        if let Some(default_sources) = self.directives.get("default-src") {
+            segments.push(format_csp_directive("default-src", default_sources)?);
+        }
+        for (name, sources) in &self.directives {
+            if name == "default-src" {
+                continue;
+            }
+            segments.push(format_csp_directive(name, sources)?);
+        }
+        if self.upgrade_insecure_requests {
+            segments.push(String::from("upgrade-insecure-requests"));
+        }
+
+        let rendered = segments.join("; ");
+        let _ = validate_header_value(HEADER_CONTENT_SECURITY_POLICY, &rendered)?;
+        Ok(rendered)
+    }
+}
+
+fn format_csp_directive(name: &str, sources: &[String]) -> Result<String> {
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Err(ForgeError::new(
+            ERR_WEB_INVALID_SECURITY_HEADERS,
+            format!("invalid CSP directive name '{name}'"),
+        )
+        .with_context(HEADER_CONTENT_SECURITY_POLICY));
+    }
+    if sources.is_empty() {
+        return Err(ForgeError::new(
+            ERR_WEB_INVALID_SECURITY_HEADERS,
+            format!("CSP directive '{name}' must contain at least one source expression"),
+        )
+        .with_context(name));
+    }
+
+    for src in sources {
+        if src.is_empty()
+            || src
+                .bytes()
+                .any(|b| b <= 0x20 || b >= 0x7F || matches!(b, b';' | b','))
+        {
+            return Err(ForgeError::new(
+                ERR_WEB_INVALID_SECURITY_HEADERS,
+                format!(
+                    "CSP source expression in '{name}' contains forbidden control, whitespace, semicolon, or comma characters"
+                ),
+            )
+            .with_context(name));
+        }
+    }
+
+    Ok(format!("{name} {}", sources.join(" ")))
+}
+
+/// Allowlist policy for a single browser feature in [`PermissionsPolicy`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PermissionsAllowlist {
+    /// Disable feature for all origins (`feature=()`).
+    None,
+    /// Allow feature only for same-origin (`feature=(self)`).
+    SelfOnly,
+    /// Allow feature for all origins (`feature=*`).
+    All,
+    /// Allow feature for specific origins (optionally including `self`).
+    Origins {
+        /// Whether `self` is included in the allowlist.
+        include_self: bool,
+        /// Explicit `http://` or `https://` origin strings.
+        origins: Vec<String>,
+    },
+}
+
+/// Structured, injection-safe builder for W3C `Permissions-Policy` headers.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PermissionsPolicy {
+    features: BTreeMap<String, PermissionsAllowlist>,
+}
+
+impl PermissionsPolicy {
+    /// Creates an empty [`PermissionsPolicy`] builder.
+    pub const fn new() -> Self {
+        Self {
+            features: BTreeMap::new(),
+        }
+    }
+
+    /// Configures an arbitrary browser feature with `allowlist`.
+    #[must_use]
+    pub fn feature(mut self, feature: impl Into<String>, allowlist: PermissionsAllowlist) -> Self {
+        self.features.insert(feature.into(), allowlist);
+        self
+    }
+
+    /// Denies `feature` across all origins (`feature=()`).
+    #[must_use]
+    pub fn deny(self, feature: impl Into<String>) -> Self {
+        self.feature(feature, PermissionsAllowlist::None)
+    }
+
+    /// Allows `feature` only for `self` (`feature=(self)`).
+    #[must_use]
+    pub fn allow_self(self, feature: impl Into<String>) -> Self {
+        self.feature(feature, PermissionsAllowlist::SelfOnly)
+    }
+
+    /// Configures the `geolocation` permission policy.
+    #[must_use]
+    pub fn geolocation(self, allowlist: PermissionsAllowlist) -> Self {
+        self.feature("geolocation", allowlist)
+    }
+
+    /// Configures the `camera` permission policy.
+    #[must_use]
+    pub fn camera(self, allowlist: PermissionsAllowlist) -> Self {
+        self.feature("camera", allowlist)
+    }
+
+    /// Configures the `microphone` permission policy.
+    #[must_use]
+    pub fn microphone(self, allowlist: PermissionsAllowlist) -> Self {
+        self.feature("microphone", allowlist)
+    }
+
+    /// Configures the `payment` permission policy.
+    #[must_use]
+    pub fn payment(self, allowlist: PermissionsAllowlist) -> Self {
+        self.feature("payment", allowlist)
+    }
+
+    /// Configures the `fullscreen` permission policy.
+    #[must_use]
+    pub fn fullscreen(self, allowlist: PermissionsAllowlist) -> Self {
+        self.feature("fullscreen", allowlist)
+    }
+
+    /// Validates all feature names and origin entries and renders the canonical
+    /// `Permissions-Policy` header string.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ERR_WEB_INVALID_SECURITY_HEADERS`] if empty or if any feature
+    /// name or origin contains forbidden control, CRLF, quote, semicolon, or
+    /// comma characters.
+    pub fn build(&self) -> Result<String> {
+        if self.features.is_empty() {
+            return Err(ForgeError::new(
+                ERR_WEB_INVALID_SECURITY_HEADERS,
+                "PermissionsPolicy must specify at least one feature directive",
+            ));
+        }
+
+        let mut parts = Vec::with_capacity(self.features.len());
+        for (feature, allowlist) in &self.features {
+            if feature.is_empty()
+                || !feature
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            {
+                return Err(ForgeError::new(
+                    ERR_WEB_INVALID_SECURITY_HEADERS,
+                    format!("invalid Permissions-Policy feature name '{feature}'"),
+                )
+                .with_context(HEADER_PERMISSIONS_POLICY));
+            }
+
+            let rendered_list = match allowlist {
+                PermissionsAllowlist::None => String::from("()"),
+                PermissionsAllowlist::SelfOnly => String::from("(self)"),
+                PermissionsAllowlist::All => String::from("*"),
+                PermissionsAllowlist::Origins {
+                    include_self,
+                    origins,
+                } => {
+                    let mut items = Vec::with_capacity(origins.len() + usize::from(*include_self));
+                    if *include_self {
+                        items.push(String::from("self"));
+                    }
+                    for origin in origins {
+                        validate_permissions_origin(feature, origin)?;
+                        items.push(format!("\"{origin}\""));
+                    }
+                    format!("({})", items.join(" "))
+                }
+            };
+            parts.push(format!("{feature}={rendered_list}"));
+        }
+
+        let rendered = parts.join(", ");
+        let _ = validate_header_value(HEADER_PERMISSIONS_POLICY, &rendered)?;
+        Ok(rendered)
+    }
+}
+
+fn validate_permissions_origin(feature: &str, origin: &str) -> Result<()> {
+    let valid_scheme = origin.starts_with("https://") || origin.starts_with("http://");
+    if origin.is_empty()
+        || !valid_scheme
+        || origin.bytes().any(|b| {
+            b <= 0x20 || b >= 0x7F || matches!(b, b'"' | b';' | b',' | b'(' | b')' | b'\\')
+        })
+    {
+        return Err(ForgeError::new(
+            ERR_WEB_INVALID_SECURITY_HEADERS,
+            format!("invalid Permissions-Policy origin '{origin}' for feature '{feature}'"),
+        )
+        .with_context(feature));
+    }
+    Ok(())
 }
 
 /// Configuration for [`SecurityHeadersMiddleware`].
@@ -311,11 +686,33 @@ impl SecurityHeadersConfig {
         self
     }
 
+    /// Validates and applies a structured [`ContentSecurityPolicy`] builder.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ERR_WEB_INVALID_SECURITY_HEADERS`] if the CSP builder is empty
+    /// or contains forbidden CRLF/semicolon/comma/control injection characters.
+    pub fn with_csp(mut self, policy: &ContentSecurityPolicy) -> Result<Self> {
+        self.content_security_policy = Some(policy.build()?);
+        Ok(self)
+    }
+
     /// Sets the `Permissions-Policy` header value.
     #[must_use]
     pub fn with_permissions_policy(mut self, policy: impl Into<String>) -> Self {
         self.permissions_policy = Some(policy.into());
         self
+    }
+
+    /// Validates and applies a structured [`PermissionsPolicy`] builder.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ERR_WEB_INVALID_SECURITY_HEADERS`] if the policy builder is
+    /// empty or contains invalid feature names or malformed origins.
+    pub fn with_permissions(mut self, policy: &PermissionsPolicy) -> Result<Self> {
+        self.permissions_policy = Some(policy.build()?);
+        Ok(self)
     }
 
     /// Sets the `Cross-Origin-Opener-Policy` header value.
@@ -873,6 +1270,68 @@ mod tests {
     use tower::{ServiceBuilder, ServiceExt, service_fn};
 
     use super::*;
+
+    #[test]
+    fn structured_csp_and_permissions_policy_builders_render_and_reject_injection() -> Result<()> {
+        let csp = ContentSecurityPolicy::new()
+            .default_src(["'self'"])
+            .script_src(["'self'", "https://cdn.forge.test"])
+            .style_src(["'self'"])
+            .img_src(["'self'", "data:"])
+            .connect_src(["'self'"])
+            .frame_ancestors(["'none'"])
+            .upgrade_insecure_requests(true);
+
+        let rendered_csp = csp.build()?;
+        assert_eq!(
+            rendered_csp,
+            "default-src 'self'; connect-src 'self'; frame-ancestors 'none'; img-src 'self' data:; script-src 'self' https://cdn.forge.test; style-src 'self'; upgrade-insecure-requests"
+        );
+
+        let perms = PermissionsPolicy::new()
+            .camera(PermissionsAllowlist::None)
+            .microphone(PermissionsAllowlist::None)
+            .geolocation(PermissionsAllowlist::Origins {
+                include_self: true,
+                origins: vec![String::from("https://maps.forge.test")],
+            });
+        assert_eq!(
+            perms.build()?,
+            "camera=(), geolocation=(self \"https://maps.forge.test\"), microphone=()"
+        );
+
+        // Semicolon directive injection and CRLF injection MUST be rejected!
+        let semi_inject =
+            ContentSecurityPolicy::new().script_src(["'self'; script-src 'unsafe-inline'"]);
+        assert_eq!(
+            semi_inject.build().err().map(|e| e.code()),
+            Some(ERR_WEB_INVALID_SECURITY_HEADERS)
+        );
+        let crlf_inject = ContentSecurityPolicy::new().default_src(["'self'\r\nX-Injected: yes"]);
+        assert_eq!(
+            crlf_inject.build().err().map(|e| e.code()),
+            Some(ERR_WEB_INVALID_SECURITY_HEADERS)
+        );
+        let bad_perm = PermissionsPolicy::new().geolocation(PermissionsAllowlist::Origins {
+            include_self: false,
+            origins: vec![String::from("https://evil.test\r\nX-Bad: 1")],
+        });
+        assert_eq!(
+            bad_perm.build().err().map(|e| e.code()),
+            Some(ERR_WEB_INVALID_SECURITY_HEADERS)
+        );
+
+        // Clean wiring into SecurityHeadersConfig & SecurityHeadersMiddleware
+        let cfg = SecurityHeadersConfig::new()
+            .with_csp(&csp)?
+            .with_permissions(&perms)?;
+        let mw = SecurityHeadersMiddleware::try_new(cfg)?;
+        assert_eq!(
+            mw.config().content_security_policy.as_deref(),
+            Some(rendered_csp.as_str())
+        );
+        Ok(())
+    }
 
     #[test]
     fn hsts_formatting_and_config_validation_reject_crlf() {

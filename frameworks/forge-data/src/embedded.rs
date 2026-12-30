@@ -2318,8 +2318,70 @@ impl DbState {
         self.insert_row(table, row, ops)
     }
 
-    pub(crate) fn all_rows_internal(&self, table: &Identifier) -> Result<Vec<Row>> {
-        self.all_rows(table)
+    pub(crate) fn upsert_row_with_overrides(
+        &mut self,
+        table: &Identifier,
+        row: Row,
+        target: &ConflictTarget,
+        override_updates: Option<&[(Identifier, ParamValue)]>,
+        ops: &mut Vec<WalOp>,
+    ) -> Result<UpsertOutcome> {
+        let Some(overrides) = override_updates else {
+            return self.upsert_row(table, row, target, &ConflictAction::DoNothing, ops);
+        };
+        if overrides.is_empty() {
+            return Err(ForgeError::new(
+                ERR_DATA_INVALID_QUERY,
+                "UPSERT ON CONFLICT DO UPDATE requires at least one column assignment",
+            ));
+        }
+
+        let (spec, normalized, update_cols) = {
+            let tbl = self.tables.get(table).ok_or_else(|| {
+                ForgeError::new(
+                    ERR_DATA_TABLE_NOT_FOUND,
+                    format!("table '{table}' not found"),
+                )
+                .with_context(table.as_str())
+            })?;
+            let normalized = validate_and_normalize_row(&tbl.spec, row)?;
+            let mut cols = Vec::with_capacity(overrides.len());
+            for (col, val) in overrides {
+                let col_def = tbl.spec.column(col).ok_or_else(|| {
+                    ForgeError::new(
+                        ERR_DATA_SCHEMA_VIOLATION,
+                        format!("UPSERT update column '{table}.{col}' does not exist"),
+                    )
+                })?;
+                validate_column_value(&tbl.spec.table, col_def, val)?;
+                cols.push(col.clone());
+            }
+            (tbl.spec.clone(), normalized, cols)
+        };
+
+        let conflict_row_id = self.find_upsert_conflict(table, &normalized, target)?;
+        let Some(row_id) = conflict_row_id else {
+            let _ = self.insert_row(table, normalized, ops)?;
+            return Ok(UpsertOutcome::Inserted);
+        };
+
+        let mut merged_incoming = normalized;
+        for (col, val) in overrides {
+            merged_incoming.insert(col.clone(), val.clone());
+        }
+        self.apply_upsert_update(table, &spec, row_id, &update_cols, &merged_incoming, ops)?;
+        Ok(UpsertOutcome::Updated)
+    }
+
+    pub(crate) fn normalize_row_for_table(&self, table: &Identifier, row: Row) -> Result<Row> {
+        let tbl = self.tables.get(table).ok_or_else(|| {
+            ForgeError::new(
+                ERR_DATA_TABLE_NOT_FOUND,
+                format!("table '{table}' not found"),
+            )
+            .with_context(table.as_str())
+        })?;
+        validate_and_normalize_row(&tbl.spec, row)
     }
 
     pub(crate) fn explain_plan_ref(&self, plan: &QueryPlan) -> Result<QueryExplainPlan> {
@@ -2331,6 +2393,17 @@ impl DbState {
         plan: &QueryPlan,
     ) -> Result<(Vec<Row>, QueryExecutionStats)> {
         execute_query_plan_with_stats(self, plan)
+    }
+
+    pub(crate) fn execute_plan_with_filter_ref<F>(
+        &self,
+        plan: &QueryPlan,
+        row_filter: F,
+    ) -> Result<(Vec<Row>, QueryExecutionStats)>
+    where
+        F: Fn(&dyn SqlRowResolver) -> Result<bool>,
+    {
+        execute_query_plan_with_stats_and_filter(self, plan, Some(&row_filter))
     }
 
     pub(crate) fn update_where_internal<F>(
@@ -3853,6 +3926,87 @@ impl EmbeddedDatabase {
         self.explain_select(&plan)
     }
 
+    /// Executes an already-parsed [`SqlStatement`] (for example from
+    /// [`crate::PreparedSqlCache`]) with freshly bound positional `$1..$n`
+    /// parameters, skipping SQL lexing and parsing.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parameter-binding, schema, constraint, query, or WAL persistence errors.
+    pub fn execute_prepared_sql(
+        &self,
+        stmt: &SqlStatement,
+        params: &[SqlValue],
+    ) -> Result<SqlExecResult> {
+        match stmt {
+            SqlStatement::Select(_) | SqlStatement::ExplainSelect(_) => {
+                let guard = self.state.read().map_err(|_| {
+                    ForgeError::new(
+                        ERR_DATA_TX_CONFLICT,
+                        "embedded database state lock is poisoned",
+                    )
+                })?;
+                execute_read_statement(&guard, stmt, params)
+            }
+            SqlStatement::CreateTable(_)
+            | SqlStatement::Insert(_)
+            | SqlStatement::Update(_)
+            | SqlStatement::Delete(_) => self.execute_serialized_write(|state, ops| {
+                execute_write_statement(state, stmt, params, ops)
+            }),
+        }
+    }
+
+    /// Executes an already-parsed `SELECT` [`SqlStatement`] with freshly bound
+    /// positional `$1..$n` parameters.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ERR_DATA_INVALID_QUERY`] if `stmt` is not a `SELECT`, or
+    /// propagates parameter-binding or table/schema errors.
+    pub fn query_prepared_sql(&self, stmt: &SqlStatement, params: &[SqlValue]) -> Result<Vec<Row>> {
+        let SqlStatement::Select(select) = stmt else {
+            return Err(ForgeError::new(
+                ERR_DATA_INVALID_QUERY,
+                "query_prepared_sql requires a SELECT statement",
+            ));
+        };
+        let guard = self.state.read().map_err(|_| {
+            ForgeError::new(
+                ERR_DATA_TX_CONFLICT,
+                "embedded database state lock is poisoned",
+            )
+        })?;
+        execute_select_stmt(&guard, select, params)
+    }
+
+    /// Plans an already-parsed `SELECT` or `EXPLAIN SELECT` [`SqlStatement`]
+    /// with freshly bound positional `$1..$n` parameters.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ERR_DATA_INVALID_QUERY`] if `stmt` is not `SELECT` / `EXPLAIN SELECT`,
+    /// or propagates parameter-binding or table/schema errors.
+    pub fn explain_prepared_sql(
+        &self,
+        stmt: &SqlStatement,
+        params: &[SqlValue],
+    ) -> Result<QueryExplainPlan> {
+        let (SqlStatement::Select(select) | SqlStatement::ExplainSelect(select)) = stmt else {
+            return Err(ForgeError::new(
+                ERR_DATA_INVALID_QUERY,
+                "explain_prepared_sql requires a SELECT or EXPLAIN SELECT statement",
+            ));
+        };
+        let guard = self.state.read().map_err(|_| {
+            ForgeError::new(
+                ERR_DATA_TX_CONFLICT,
+                "embedded database state lock is poisoned",
+            )
+        })?;
+        explain_select_stmt(&guard, select, params)
+    }
+
     /// Parses and executes a parameterized SQL-subset statement (`CREATE TABLE`,
     /// `INSERT`, `SELECT`, `UPDATE`, `DELETE`, or `EXPLAIN SELECT`) with strict
     /// `$1..$n` positional parameter binding and default [`SqlParserLimits`].
@@ -4546,6 +4700,58 @@ impl EmbeddedTx<'_> {
     pub fn explain_select_builder(&self, builder: &SelectBuilder) -> Result<QueryExplainPlan> {
         let plan = QueryPlan::from_select(builder)?;
         self.explain_select(&plan)
+    }
+
+    /// Executes an already-parsed [`SqlStatement`] inside this transaction's
+    /// staged view with freshly bound positional `$1..$n` parameters.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parameter-binding, schema, constraint, or query errors.
+    pub fn execute_prepared_sql(
+        &mut self,
+        stmt: &SqlStatement,
+        params: &[SqlValue],
+    ) -> Result<SqlExecResult> {
+        execute_write_statement(&mut self.staged, stmt, params, &mut self.ops)
+    }
+
+    /// Executes an already-parsed `SELECT` [`SqlStatement`] against this
+    /// transaction's staged view.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ERR_DATA_INVALID_QUERY`] if `stmt` is not a `SELECT`, or
+    /// propagates parameter-binding or table/schema errors.
+    pub fn query_prepared_sql(&self, stmt: &SqlStatement, params: &[SqlValue]) -> Result<Vec<Row>> {
+        let SqlStatement::Select(select) = stmt else {
+            return Err(ForgeError::new(
+                ERR_DATA_INVALID_QUERY,
+                "query_prepared_sql requires a SELECT statement",
+            ));
+        };
+        execute_select_stmt(&self.staged, select, params)
+    }
+
+    /// Plans an already-parsed `SELECT` or `EXPLAIN SELECT` [`SqlStatement`]
+    /// against this transaction's staged view.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ERR_DATA_INVALID_QUERY`] if `stmt` is not `SELECT` / `EXPLAIN SELECT`,
+    /// or propagates parameter-binding or table/schema errors.
+    pub fn explain_prepared_sql(
+        &self,
+        stmt: &SqlStatement,
+        params: &[SqlValue],
+    ) -> Result<QueryExplainPlan> {
+        let (SqlStatement::Select(select) | SqlStatement::ExplainSelect(select)) = stmt else {
+            return Err(ForgeError::new(
+                ERR_DATA_INVALID_QUERY,
+                "explain_prepared_sql requires a SELECT or EXPLAIN SELECT statement",
+            ));
+        };
+        explain_select_stmt(&self.staged, select, params)
     }
 
     /// Executes a parameterized SQL-subset statement inside this transaction's
@@ -5622,9 +5828,35 @@ fn build_tight_range_bound(
     (ValueRangeBound { lower, upper }, matched)
 }
 
+pub(crate) trait SqlRowResolver {
+    fn resolve_col(&self, col: &ColumnRef) -> Result<&ParamValue>;
+}
+
+impl SqlRowResolver for EvalRow {
+    fn resolve_col(&self, col: &ColumnRef) -> Result<&ParamValue> {
+        self.resolve(col)
+    }
+}
+
+impl SqlRowResolver for Row {
+    fn resolve_col(&self, col: &ColumnRef) -> Result<&ParamValue> {
+        Ok(self.get(col.column()).unwrap_or(&ParamValue::Null))
+    }
+}
+
+type ExtraRowFilter<'a> = dyn Fn(&dyn SqlRowResolver) -> Result<bool> + 'a;
+
 fn execute_query_plan_with_stats(
     state: &DbState,
     plan: &QueryPlan,
+) -> Result<(Vec<Row>, QueryExecutionStats)> {
+    execute_query_plan_with_stats_and_filter(state, plan, None)
+}
+
+fn execute_query_plan_with_stats_and_filter(
+    state: &DbState,
+    plan: &QueryPlan,
+    extra_filter: Option<&ExtraRowFilter<'_>>,
 ) -> Result<(Vec<Row>, QueryExecutionStats)> {
     // 1. Plan query (validates tables, joins, column scopes, and selects optimal access paths).
     let planned = plan_query(state, plan)?;
@@ -5632,10 +5864,15 @@ fn execute_query_plan_with_stats(
     // 2. Load driving table rows via chosen access path and execute JOINs.
     let (current_rows, rows_scanned) = load_from_and_joins(state, plan, &planned)?;
 
-    // 3. Apply WHERE predicates (compound AND) — always verifies full SQL semantics.
+    // 3. Apply WHERE predicates (compound AND) + optional disjunctive SQL filter.
     let mut filtered = Vec::with_capacity(current_rows.len());
     for row in current_rows {
-        if eval_where_all(&row, &plan.predicates)? {
+        let pass_plan = eval_where_all(&row, &plan.predicates)?;
+        let pass_extra = match extra_filter {
+            Some(filter_fn) => filter_fn(&row)?,
+            None => true,
+        };
+        if pass_plan && pass_extra {
             filtered.push(row);
         }
     }

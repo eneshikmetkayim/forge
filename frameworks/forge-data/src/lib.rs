@@ -89,6 +89,7 @@ pub mod migration;
 pub mod pagination;
 pub mod pgwire;
 pub mod query;
+pub mod sql_cache;
 pub mod sql_exec;
 pub mod store;
 pub mod wal;
@@ -141,10 +142,12 @@ pub use query::{
     SelectBuilder, SelectProjection, SortDirection, SqlDialect, SqlValue, UpdateBuilder,
     WherePredicate,
 };
+pub use sql_cache::{DEFAULT_PREPARED_SQL_CACHE_CAPACITY, PreparedSqlCache, PreparedSqlCacheStats};
 pub use sql_exec::{
-    DEFAULT_MAX_EXPR_DEPTH, DEFAULT_MAX_SQL_BYTES, SqlCountExpr, SqlDeleteStmt, SqlExecResult,
-    SqlExpr, SqlInsertStmt, SqlParseError, SqlParserLimits, SqlSelectStmt, SqlStatement,
-    SqlUpdateStmt, SqlValueExpr, parse_sql, parse_sql_with_limits,
+    DEFAULT_MAX_EXPR_DEPTH, DEFAULT_MAX_SQL_BYTES, SqlConflictAction, SqlCountExpr, SqlDeleteStmt,
+    SqlExecResult, SqlExpr, SqlHavingClause, SqlInsertStmt, SqlOnConflictClause, SqlParseError,
+    SqlParserLimits, SqlSelectStmt, SqlStatement, SqlUpdateStmt, SqlUpsertValue, SqlValueExpr,
+    parse_sql, parse_sql_with_limits,
 };
 pub use store::{
     ColumnDef, ColumnType, DataStore, InMemoryDataStore, InMemoryTx, Row, TableSchema, Transaction,

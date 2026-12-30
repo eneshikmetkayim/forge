@@ -37,6 +37,7 @@ pub mod chunked;
 pub mod client;
 pub mod cookie;
 pub mod cors;
+pub mod http_cache;
 pub mod middleware;
 pub mod multipart;
 pub mod negotiation;
@@ -61,6 +62,13 @@ pub use client::{
 pub use cookie::{Cookie, SameSite, SetCookie, parse_cookie_header, parse_set_cookie};
 pub use cors::{CorsMiddleware, CorsPolicy, CorsPolicyBuilder, CorsService};
 pub use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header};
+pub use http_cache::{
+    CacheControlDirectives, CacheLookup, CachedHttpResponse, CachingHttpClient,
+    CachingRequestBuilder, DEFAULT_CACHE_MAX_BODY_BYTES, DEFAULT_CACHE_MAX_ENTRIES, HttpCacheClock,
+    HttpCacheConfig, HttpCacheKey, HttpCacheStats, HttpResponseCache, ManualHttpCacheClock,
+    SystemHttpCacheClock, VarySpec, parse_cache_control, parse_cache_control_str,
+    parse_vary_headers,
+};
 pub use middleware::{
     BoxHttpFuture, REQUEST_ID_HEADER, RequestIdLayer, RequestIdService, TelemetryLayer,
     TelemetryService,
