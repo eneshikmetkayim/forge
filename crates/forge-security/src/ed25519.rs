@@ -82,11 +82,19 @@ const ORDER_L: [u64; 4] = [
 // =============================================================================
 
 #[derive(Clone, Copy)]
-struct FieldElement([u64; 5]);
+pub(crate) struct FieldElement([u64; 5]);
 
 impl FieldElement {
-    const ZERO: Self = Self([0, 0, 0, 0, 0]);
-    const ONE: Self = Self([1, 0, 0, 0, 0]);
+    pub(crate) const ZERO: Self = Self([0, 0, 0, 0, 0]);
+    pub(crate) const ONE: Self = Self([1, 0, 0, 0, 0]);
+
+    pub(crate) const fn from_u64(value: u64) -> Self {
+        Self::reduce_limbs([value, 0, 0, 0, 0])
+    }
+
+    pub(crate) fn from_bytes_unreduced(bytes: &[u8; 32]) -> Self {
+        Self(Self::unpack_limbs_masked(bytes))
+    }
 
     const fn reduce_limbs(mut h: [u64; 5]) -> Self {
         h[1] += h[0] >> 51;
@@ -150,7 +158,7 @@ impl FieldElement {
         (h[4] + q) >> 51
     }
 
-    fn to_bytes(self) -> [u8; 32] {
+    pub(crate) fn to_bytes(self) -> [u8; 32] {
         let mut h = Self::reduce_limbs(self.0).0;
         let q = Self::ge_p_flag(h);
 
@@ -178,7 +186,7 @@ impl FieldElement {
         out
     }
 
-    const fn add(self, rhs: Self) -> Self {
+    pub(crate) const fn add(self, rhs: Self) -> Self {
         Self::reduce_limbs([
             self.0[0] + rhs.0[0],
             self.0[1] + rhs.0[1],
@@ -188,7 +196,7 @@ impl FieldElement {
         ])
     }
 
-    const fn sub(self, rhs: Self) -> Self {
+    pub(crate) const fn sub(self, rhs: Self) -> Self {
         Self::reduce_limbs([
             (self.0[0] + TWO_P0) - rhs.0[0],
             (self.0[1] + TWO_P1234) - rhs.0[1],
@@ -203,7 +211,7 @@ impl FieldElement {
     }
 
     #[allow(clippy::cast_possible_truncation)]
-    fn mul(self, rhs: Self) -> Self {
+    pub(crate) fn mul(self, rhs: Self) -> Self {
         let a0 = u128::from(self.0[0]);
         let a1 = u128::from(self.0[1]);
         let a2 = u128::from(self.0[2]);
@@ -256,7 +264,7 @@ impl FieldElement {
         Self([r0, r1, r2, r3, r4])
     }
 
-    fn square(self) -> Self {
+    pub(crate) fn square(self) -> Self {
         self.mul(self)
     }
 
@@ -295,7 +303,7 @@ impl FieldElement {
     }
 
     /// Computes `self^(p - 2) mod p` (`p - 2 = 2^255 - 21`).
-    fn invert(self) -> Self {
+    pub(crate) fn invert(self) -> Self {
         let t0 = self.square(); // x^2
         let t1 = t0.pow2k(2); // x^8
         let t2 = self.mul(t1); // x^9
@@ -438,7 +446,7 @@ impl EdwardsPoint {
     }
 
     /// Compresses this point to canonical 32-byte RFC 8032 §5.1.2 encoding.
-    fn to_bytes(self) -> [u8; 32] {
+    pub(crate) fn to_bytes(self) -> [u8; 32] {
         let recip = self.z.invert();
         let x = self.x.mul(recip);
         let y = self.y.mul(recip);
